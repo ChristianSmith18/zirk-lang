@@ -12212,7 +12212,7 @@ impl<'a> Checker<'a> {
             let replacement = if actual.nullable {
                 replacement.as_nullable()
             } else {
-                replacement.without_null()
+                replacement
             };
             base = replacement.base;
             nullable = replacement.nullable;
@@ -13201,7 +13201,7 @@ impl<'a> Checker<'a> {
             let mut replacement = if ty.nullable {
                 replacement.as_nullable()
             } else {
-                replacement.without_null()
+                *replacement
             };
             replacement.borrowed_scope = ty.borrowed_scope();
             return Some(replacement);
@@ -18851,7 +18851,7 @@ impl<'a> Checker<'a> {
             return if ty.nullable {
                 replacement.as_nullable()
             } else {
-                replacement.without_null()
+                replacement
             };
         }
         if let Base::Param(id) = ty.base

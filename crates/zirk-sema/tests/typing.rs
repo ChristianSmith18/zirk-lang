@@ -14114,3 +14114,30 @@ fn a_written_nullable_type_argument_belongs_to_its_own_call() {
         assert!(report.contains("cannot infer `T`"), "{body}: {report}");
     }
 }
+
+#[test]
+fn a_member_of_a_generic_class_keeps_the_nullability_of_its_argument() {
+    let program = |body: &str| {
+        format!(
+            "class Box<T> {{ mut v: T; construct(v: T) {{ this.v = v; }} get(): T {{ return this.v; }} }}
+             fn main(): Void {{ inmut m: Int32? = null; inmut a = Box(m); {body} }}"
+        )
+    };
+    accepted(&program(
+        "inmut x: Int32? = a.get(); inmut y: Int32? = a.v;",
+    ));
+    accepted(&program(
+        "inmut b = Box<Int32?>(1); inmut x: Int32? = b.get();",
+    ));
+    for body in [
+        "inmut x: Int32 = a.get();",
+        "inmut x: Int32 = a.v;",
+        "inmut b = Box<Int32?>(1); inmut x: Int32 = b.get();",
+    ] {
+        let report = rejected(&program(body));
+        assert!(
+            report.contains(codes::TYPE_MISMATCH.as_str()),
+            "{body}: {report}"
+        );
+    }
+}

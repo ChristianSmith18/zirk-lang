@@ -1,0 +1,27 @@
+import { stdout } from std.io;
+
+class Box<T> {
+    mut v: T;
+
+    construct(v: T) {
+        this.v = v;
+    }
+
+    get(): T {
+        return this.v;
+    }
+}
+
+fn main(): Void {
+    inmut written = Box<Int32?>(1);
+    inmut absent: Int32? = null;
+    inmut inferred = Box(absent);
+    stdout.println("{written.get()} {written.v} {inferred.get()}");
+
+    inmut text = Box<String?>("s");
+    stdout.println("{text.get()?.length}");
+    text.v = null;
+    stdout.println(text.get() ?? "none");
+}
+
+main();
