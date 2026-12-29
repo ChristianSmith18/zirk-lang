@@ -35,7 +35,15 @@ const NEVER_COLLECT: &[&str] = &[
     "zirk_rt_stack_check",
     "zirk_float_sqrt",
     "zirk_rt_index_out_of_bounds",
+    // Read or update the state of the thread or of its task.
+    "zirk_rt_has_pending_exception",
+    "zirk_rt_is_cancelled",
+    "zirk_rt_cancel_shield_enter",
+    "zirk_rt_cancel_shield_exit",
 ];
+
+/// Marks a function of the module that never reaches a safepoint.
+pub(crate) const QUIET: &str = "zirk-no-safepoint";
 
 pub(crate) fn write_roots_at_safepoints(module: &Module<'_>) {
     let context = module.get_context();
@@ -522,10 +530,20 @@ pub(crate) unsafe fn is_safepoint(instruction: LLVMValueRef) -> bool {
         if !LLVMIsAInlineAsm(LLVMGetCalledValue(instruction)).is_null() {
             return false;
         }
-        called_name(instruction).is_none_or(|name| {
-            !name.starts_with(b"llvm.")
-                && !NEVER_COLLECT.iter().any(|quiet| quiet.as_bytes() == name)
-        })
+        let callee = LLVMIsAFunction(LLVMGetCalledValue(instruction));
+        if callee.is_null() {
+            return true;
+        }
+        let name = name_of(callee);
+        !name.starts_with(b"llvm.")
+            && !NEVER_COLLECT.iter().any(|quiet| quiet.as_bytes() == name)
+            && LLVMGetStringAttributeAtIndex(
+                callee,
+                llvm_sys::LLVMAttributeFunctionIndex,
+                QUIET.as_ptr().cast(),
+                QUIET.len() as u32,
+            )
+            .is_null()
     }
 }
 

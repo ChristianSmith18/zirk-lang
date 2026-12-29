@@ -615,6 +615,9 @@ pub(crate) struct Run {
 #[repr(C)]
 pub(crate) struct ThreadHeap {
     pub(crate) runs: [Run; CLASS_COUNT],
+    /// Where generated code links its frames, or null until it first asks. It
+    /// is here so that one look at the thread's storage serves both.
+    pub(crate) frame_head: *mut *const super::LinkedFrame,
     /// Where each run started, to count what was allocated from it.
     starts: [usize; CLASS_COUNT],
     /// The length of the next run of each class, in bytes.
@@ -629,6 +632,10 @@ pub(crate) const OBJECT_SIZE_WORD: usize = SIZE_AT as usize;
 // Generated code takes these offsets from `heap_abi`.
 const _: () = {
     assert!(std::mem::offset_of!(ThreadHeap, runs) == 0);
+    assert!(
+        std::mem::offset_of!(ThreadHeap, frame_head)
+            == zirk_runtime_core::heap_abi::FRAME_HEAD_SLOT as usize
+    );
     assert!(size_of::<Run>() == RUN_STRIDE as usize);
     assert!(std::mem::offset_of!(Run, cursor) == RUN_CURSOR as usize);
     assert!(std::mem::offset_of!(Run, limit) == RUN_LIMIT as usize);
@@ -642,6 +649,7 @@ thread_local! {
             starts: [0; CLASS_COUNT],
             lengths: [0; CLASS_COUNT],
             heap: 0,
+            frame_head: std::ptr::null_mut(),
         })
     };
     static THREAD_EXIT: ForgetAtExit = const { ForgetAtExit };
