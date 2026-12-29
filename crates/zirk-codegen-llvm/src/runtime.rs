@@ -469,8 +469,10 @@ pub mod symbols {
     pub const SUPPRESSED: &str = "zirk_rt_suppressed";
     /// Attaches a suppressed exception before `throw` (roadmap Phase 4b).
     pub const SET_SUPPRESSED: &str = "zirk_rt_set_suppressed";
-    /// Reports an exception that escaped `main` uncaught and terminates
-    /// (roadmap Phase 4b).
+    /// Keeps the line reporting an exception that escaped `main`.
+    pub const HOLD_UNCAUGHT_REPORT: &str = "zirk_rt_hold_uncaught_report";
+    /// Reports an exception that escaped `main` uncaught and terminates, if
+    /// one did (roadmap Phase 4b).
     pub const UNCAUGHT_EXCEPTION: &str = "zirk_rt_uncaught_exception";
     /// Pushes this function activation's shadow-stack frame
     /// (`fase-4e-colector-mark-sweep`, design D2) — called once at function
@@ -1095,6 +1097,7 @@ pub struct Runtime<'ctx> {
     pub take_pending_exception: FunctionValue<'ctx>,
     pub is_instance: FunctionValue<'ctx>,
     pub uncaught_exception: FunctionValue<'ctx>,
+    pub hold_uncaught_report: FunctionValue<'ctx>,
     pub push_frame: FunctionValue<'ctx>,
     pub push_union_roots: FunctionValue<'ctx>,
     pub pop_frame: FunctionValue<'ctx>,
@@ -4223,6 +4226,11 @@ pub fn declare<'ctx>(context: &'ctx Context, module: &Module<'ctx>) -> Runtime<'
         bool_ty.fn_type(&[ptr.into(), i64.into()], false),
         external,
     );
+    let hold_uncaught_report = module.add_function(
+        symbols::HOLD_UNCAUGHT_REPORT,
+        void.fn_type(&[ptr.into()], false),
+        external,
+    );
     let uncaught_exception = module.add_function(
         symbols::UNCAUGHT_EXCEPTION,
         void.fn_type(&[], false),
@@ -4267,7 +4275,6 @@ pub fn declare<'ctx>(context: &'ctx Context, module: &Module<'ctx>) -> Runtime<'
         invalid_shift,
         float_nan,
         fatal_error,
-        uncaught_exception,
         index_out_of_bounds,
     ] {
         let noreturn = context.create_enum_attribute(
@@ -4573,6 +4580,7 @@ pub fn declare<'ctx>(context: &'ctx Context, module: &Module<'ctx>) -> Runtime<'
         take_pending_exception,
         is_instance,
         uncaught_exception,
+        hold_uncaught_report,
         push_frame,
         push_union_roots,
         pop_frame,

@@ -1642,7 +1642,7 @@ pub fn run(request: contract::Request) -> contract::Response {
         response.completion = None;
         return response;
     };
-    let module = zirk_ir::lower(&frontend.program, &frontend.checked);
+    let module = zirk_ir::lower_for_host(&frontend.program, &frontend.checked);
     if zirk_ir::verify(&module).is_err() {
         response.failure = Some(Failure {
             kind: FailureKind::Internal,
@@ -1863,7 +1863,7 @@ async fn run_with_fetch_async(
         return response;
     };
     let standard_sources = bundled_standard_source_ids(&frontend.sources);
-    let module = zirk_ir::lower(&frontend.program, &frontend.checked);
+    let module = zirk_ir::lower_for_host(&frontend.program, &frontend.checked);
     if zirk_ir::verify(&module).is_err() {
         response.failure = Some(Failure {
             kind: FailureKind::Internal,

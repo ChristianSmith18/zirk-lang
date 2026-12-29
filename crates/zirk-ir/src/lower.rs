@@ -57,6 +57,20 @@ struct FirstCleanupContext<'a> {
 
 /// Lowers a verified program into an IR module.
 pub fn lower(program: &ast::Program, checked: &CheckedProgram) -> Module {
+    let has_entry = program
+        .functions
+        .iter()
+        .any(|function| function.name.name == ast::GENERATED_ENTRYPOINT);
+    lower_reporting(program, checked, has_entry)
+}
+
+/// Like [`lower`], with [`crate::UNCAUGHT_REPORT`] for a host that enters the
+/// module at a function of its own, as the browser does at `main`.
+pub fn lower_for_host(program: &ast::Program, checked: &CheckedProgram) -> Module {
+    lower_reporting(program, checked, true)
+}
+
+fn lower_reporting(program: &ast::Program, checked: &CheckedProgram, report: bool) -> Module {
     // Specialization comes first (roadmap task 11.1, D5): one concrete copy
     // of a generic class per combination of type arguments the program
     // actually uses (`checked.generic_instances`, deduplicated by the
@@ -3074,6 +3088,19 @@ pub fn lower(program: &ast::Program, checked: &CheckedProgram) -> Module {
             enum_instance_base,
         );
         let function = lowering.run_native_raiser(name, class_id, &message, Span::empty(0));
+        module.functions.push(function);
+    }
+
+    // A module that is entered reports what escapes it.
+    if report && checked.native_exceptions.is_some() {
+        let lowering = FunctionLowering::new(
+            &mut module,
+            checked,
+            &declarations,
+            instance_base,
+            enum_instance_base,
+        );
+        let function = lowering.run_uncaught_report();
         module.functions.push(function);
     }
 
@@ -23691,6 +23718,140 @@ impl<'a> FunctionLowering<'a> {
             entry,
             span,
         }
+    }
+
+    /// The body of [`crate::UNCAUGHT_REPORT`]: takes the pending exception and
+    /// answers the line that reports it, its class and its `message()`. Both
+    /// engines run it. A `message()` that raises leaves the class alone, and
+    /// nothing is called for a `StackOverflowError`.
+    fn run_uncaught_report(mut self) -> Function {
+        let span = Span::empty(0);
+        let native = self
+            .checked
+            .native_exceptions
+            .expect("a program with an entry registers the exception hierarchy");
+        let throwable = self.throwable_object_id();
+        let throwable_ty = IrType::Object(throwable);
+        self.return_type = IrType::String;
+        let entry = self.new_block();
+        self.current = entry;
+        self.scopes.push(HashMap::new());
+
+        let exception = self.declare_slot("<uncaught>", throwable_ty, span);
+        let taken = self.emit(InstKind::TakePendingException, throwable_ty, span);
+        self.emit_effect(InstKind::Store(exception, taken), span);
+        let name = self.declare_slot("<uncaught name>", IrType::String, span);
+        let ask = self.new_block();
+
+        // The most derived first, so the first that matches is the class.
+        let mut classes = (0..self.module.objects.len() as u32)
+            .filter(|&id| {
+                self.module.objects[id as usize]
+                    .ancestors
+                    .contains(&throwable)
+                    && self
+                        .checked
+                        .classes
+                        .get(id as usize)
+                        .is_none_or(|class| class.kind != ast::ClassKind::Abstract)
+            })
+            .collect::<Vec<_>>();
+        classes
+            .sort_by_key(|&id| std::cmp::Reverse(self.module.objects[id as usize].ancestors.len()));
+
+        for id in classes {
+            let object = self.emit(InstKind::Load(exception), throwable_ty, span);
+            let is_one = self.emit(
+                InstKind::IsInstance {
+                    object,
+                    target_class: id,
+                },
+                IrType::Boolean,
+                span,
+            );
+            let matched = self.new_block();
+            let next = self.new_block();
+            self.terminate(Terminator::Branch {
+                condition: is_one,
+                then_block: matched,
+                else_block: next,
+            });
+            self.current = matched;
+            if id == native.stack_overflow {
+                let text = self.report_text(
+                    "stack overflow: a `StackOverflowError` escaped `main` uncaught",
+                    span,
+                );
+                self.terminate(Terminator::Return(Some(text)));
+            } else {
+                // A package prefixes the names of its classes.
+                let full = self.module.objects[id as usize].name.clone();
+                let short = full.rsplit('$').next().unwrap_or(&full);
+                let text = self.report_text(&format!("`{short}` escaped `main` uncaught"), span);
+                self.emit_effect(InstKind::Store(name, text), span);
+                self.terminate(Terminator::Jump(ask));
+            }
+            self.current = next;
+        }
+        let text = self.report_text("an exception escaped `main` uncaught", span);
+        self.terminate(Terminator::Return(Some(text)));
+
+        self.current = ask;
+        let message_index = self.checked.classes[native.throwable as usize]
+            .method("message")
+            .expect("`Throwable` declares `message`")
+            .index as u32;
+        let object = self.emit(InstKind::Load(exception), throwable_ty, span);
+        let message = self.emit(
+            InstKind::CallVirtual {
+                object,
+                index: message_index,
+                args: Vec::new(),
+            },
+            IrType::String,
+            span,
+        );
+        let held = self.spill(message, IrType::String, span);
+        let failed = self.emit(InstKind::HasPendingException, IrType::Boolean, span);
+        let bare = self.new_block();
+        let full = self.new_block();
+        self.terminate(Terminator::Branch {
+            condition: failed,
+            then_block: bare,
+            else_block: full,
+        });
+        self.current = bare;
+        self.emit(InstKind::TakePendingException, throwable_ty, span);
+        let text = self.emit(InstKind::Load(name), IrType::String, span);
+        self.terminate(Terminator::Return(Some(text)));
+
+        self.current = full;
+        let text = self.emit(InstKind::Load(name), IrType::String, span);
+        let separator = self.report_text(": ", span);
+        let message = self.emit(InstKind::Load(held), IrType::String, span);
+        let line = self.emit(
+            InstKind::ConcatParts(vec![text, separator, message]),
+            IrType::String,
+            span,
+        );
+        self.terminate(Terminator::Return(Some(line)));
+
+        self.scopes.pop();
+        Function {
+            name: crate::UNCAUGHT_REPORT.to_string(),
+            params: Vec::new(),
+            return_type: IrType::String,
+            gc_roots: gc_roots(self.module, &self.slots),
+            slots: self.slots,
+            blocks: self.blocks,
+            entry,
+            span,
+        }
+    }
+
+    fn report_text(&mut self, text: &str, span: Span) -> Operand {
+        let text = self.module.intern_string(text);
+        self.emit(InstKind::ConstString(text), IrType::String, span)
     }
 
     /// Raises `StackOverflowError` when the running stack cannot take this

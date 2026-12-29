@@ -798,7 +798,10 @@ fn emit_inner<'ctx>(
 
     builder.unset_current_debug_location();
     if let Some(entry) = functions.get(ENTRYPOINT) {
-        emit_c_entrypoint(context, &builder, &llvm, &runtime, *entry, module);
+        let report = *functions
+            .get(zirk_ir::UNCAUGHT_REPORT)
+            .expect("a module with an entry reports what escapes it");
+        emit_c_entrypoint(context, &builder, &llvm, &runtime, *entry, report, module);
     }
 
     if let Some(debug) = &debug {
@@ -2232,6 +2235,7 @@ fn emit_c_entrypoint<'ctx>(
     llvm: &LlvmModule<'ctx>,
     runtime: &runtime::Runtime<'ctx>,
     zirk_main: FunctionValue<'ctx>,
+    report: FunctionValue<'ctx>,
     module: &ir::Module,
 ) {
     let i32_type = context.i32_type();
@@ -2264,36 +2268,20 @@ fn emit_c_entrypoint<'ctx>(
     // `zirk_main` runs as the body of the cooperative executor's root task
     // (`ADR-017`) rather than being called directly, so a `main` that spawns
     // tasks is driven to completion before this returns.
-    let zirk_main_ptr = zirk_main.as_global_value().as_pointer_value();
+    let root = root_task(context, builder, llvm, runtime, zirk_main, report);
+    builder.position_at_end(entry);
+    let root = root.as_global_value().as_pointer_value();
     builder
-        .build_call(runtime.run_main_cli, &[zirk_main_ptr.into()], "")
+        .build_call(runtime.run_main_cli, &[root.into()], "")
         .expect("call to the executor entrypoint");
 
     // `main` itself may declare `throws` and still leave an exception
     // pending — nothing above it in the call chain checks (roadmap Phase
     // 4b, `docs/ERROR_RESOURCE_PERMISSION_SEMANTICS.md` section 3: "an
-    // uncaught `main` exception ... exits nonzero"). `zirk_rt_uncaught_exception`
-    // never returns, so the block after it is unreachable.
-    let pending = builder
-        .build_call(runtime.has_pending_exception, &[], "")
-        .expect("call to the pending-exception query")
-        .try_as_basic_value()
-        .basic()
-        .expect("has_pending_exception returns a value")
-        .into_int_value();
-    let uncaught_block = context.append_basic_block(main, "uncaught_exception");
-    let clean_block = context.append_basic_block(main, "clean_exit");
-    builder
-        .build_conditional_branch(pending, uncaught_block, clean_block)
-        .expect("branch on the pending exception");
-
-    builder.position_at_end(uncaught_block);
+    // uncaught `main` exception ... exits nonzero").
     builder
         .build_call(runtime.uncaught_exception, &[], "")
         .expect("call to the uncaught-exception handler");
-    builder.build_unreachable().expect("never returns");
-
-    builder.position_at_end(clean_block);
     builder
         .build_call(runtime.shutdown, &[], "")
         .expect("call to the runtime shutdown");
@@ -2301,6 +2289,59 @@ fn emit_c_entrypoint<'ctx>(
     builder
         .build_return(Some(&i32_type.const_int(0, false)))
         .expect("exit code");
+}
+
+/// The body of the root task: `zirk_main`, then the report of what escaped
+/// it, built while the exception object is still alive.
+fn root_task<'ctx>(
+    context: &'ctx Context,
+    builder: &Builder<'ctx>,
+    llvm: &LlvmModule<'ctx>,
+    runtime: &runtime::Runtime<'ctx>,
+    zirk_main: FunctionValue<'ctx>,
+    report: FunctionValue<'ctx>,
+) -> FunctionValue<'ctx> {
+    let root = llvm.add_function(
+        "zk.root_task",
+        context.void_type().fn_type(&[], false),
+        Some(Linkage::Internal),
+    );
+    set_uwtable(context, root);
+    let entry = context.append_basic_block(root, "entry");
+    let escaped = context.append_basic_block(root, "escaped");
+    let done = context.append_basic_block(root, "done");
+    builder.position_at_end(entry);
+    builder
+        .build_call(zirk_main, &[], "")
+        .expect("call to `main`");
+    let pending = builder
+        .build_call(runtime.has_pending_exception, &[], "")
+        .expect("call to the pending-exception query")
+        .try_as_basic_value()
+        .basic()
+        .expect("has_pending_exception returns a value")
+        .into_int_value();
+    builder
+        .build_conditional_branch(pending, escaped, done)
+        .expect("branch on the pending exception");
+
+    builder.position_at_end(escaped);
+    let line = builder
+        .build_call(report, &[], "")
+        .expect("call to the report of the exception")
+        .try_as_basic_value()
+        .basic()
+        .expect("the report answers a String");
+    builder
+        .build_call(runtime.hold_uncaught_report, &[line.into()], "")
+        .expect("call keeping the report");
+    builder
+        .build_unconditional_branch(done)
+        .expect("branch to the return");
+
+    builder.position_at_end(done);
+    builder.build_return(None).expect("return of the root task");
+    root
 }
 
 /// The descriptor of `String` objects, defined by the runtime.
@@ -15876,7 +15917,9 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     (outside, guard::Element::Address(address))
                 };
                 let result = instruction.result.expect("a check has a result");
-                self.guards.checked(result, *receiver, *index, element);
+                let movable = matches!(element, guard::Element::Address(_));
+                self.guards
+                    .checked(result, *receiver, *index, element, movable);
                 Some(outside.into())
             }
 

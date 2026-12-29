@@ -1327,6 +1327,8 @@ pub struct Interpreter<'module> {
     main_started: bool,
     main_paused: bool,
     pending_exception: Option<HeapId>,
+    /// The uncaught exception whose report is running.
+    reporting: Option<HeapId>,
     throwables: HashMap<HeapId, ThrowableInfo>,
     trace: Option<TraceState>,
     bundled_standard_sources: HashSet<FileId>,
@@ -1410,6 +1412,7 @@ impl<'module> Interpreter<'module> {
             main_started: false,
             main_paused: false,
             pending_exception: None,
+            reporting: None,
             throwables: HashMap::new(),
             trace: None,
             bundled_standard_sources: HashSet::new(),
@@ -2391,7 +2394,17 @@ impl<'module> Interpreter<'module> {
                     if self.frames.len() == 1
                         && let Some(exception) = self.pending_exception
                     {
-                        return self.uncaught_exception(exception);
+                        match self.report_function(exception) {
+                            Some(report) => {
+                                self.frames.clear();
+                                if let Err(limit) = self.push_frame(report, Vec::new(), None) {
+                                    return ExecutionResult::LimitFailure(limit);
+                                }
+                                self.reporting = Some(exception);
+                                continue;
+                            }
+                            None => return self.uncaught_exception(exception),
+                        }
                     }
                     let value = value.and_then(|operand| {
                         self.frames[frame_index].values.get(&operand.0).cloned()
@@ -2402,7 +2415,12 @@ impl<'module> Interpreter<'module> {
                         self.trace_record(TraceEventKind::Return { callee });
                     }
                     match returned.return_to {
-                        None => return ExecutionResult::Completed { value },
+                        None => {
+                            return match self.reporting.take() {
+                                Some(exception) => self.reported_exception(exception, value),
+                                None => ExecutionResult::Completed { value },
+                            };
+                        }
                         Some(destination) => {
                             let Some(caller) = self.frames.last_mut() else {
                                 return self
@@ -2810,6 +2828,42 @@ impl<'module> Interpreter<'module> {
             suppressed: Vec::new(),
         });
         Ok(id)
+    }
+
+    /// The function that reports exception `id`, when the module has one and
+    /// the exception is an object of a class it can ask for its `message()`.
+    fn report_function(&self, id: HeapId) -> Option<usize> {
+        let Some(HeapEntry::Object { layout, .. }) = self.heap.get(id) else {
+            return None;
+        };
+        let name = &self.module.objects.get(*layout as usize)?.name;
+        if name == "StackOverflowError" {
+            return None;
+        }
+        self.module
+            .functions
+            .iter()
+            .position(|function| function.name == zirk_ir::UNCAUGHT_REPORT)
+    }
+
+    /// The failure for exception `id`, with the message the report function's
+    /// line carries after the class.
+    fn reported_exception(&self, id: HeapId, line: Option<Value>) -> ExecutionResult {
+        let mut result = self.uncaught_exception(id);
+        let line = match line {
+            Some(Value::Heap(line)) => match self.heap.get(line) {
+                Some(HeapEntry::String(text)) => text.clone(),
+                _ => return result,
+            },
+            _ => return result,
+        };
+        if let ExecutionResult::RuntimeFailure(failure) = &mut result {
+            let head = format!("`{}` escaped `main` uncaught", failure.category);
+            if let Some(rest) = line.strip_prefix(&head) {
+                failure.message = rest.strip_prefix(": ").unwrap_or_default().to_string();
+            }
+        }
+        result
     }
 
     fn uncaught_exception(&self, id: HeapId) -> ExecutionResult {
@@ -6979,7 +7033,6 @@ impl<'module> Interpreter<'module> {
         if name.starts_with("zirk_float_") {
             return self.execute_float_intrinsic(name, arguments, ty);
         }
-        // The report of an uncaught exception names its class already.
         if name == "zirk_rt_slice_outside" || name == "zirk_rt_insertion_outside" {
             let number = |at| self.integer_from_value(arguments.get(at));
             let length = number(0)?;

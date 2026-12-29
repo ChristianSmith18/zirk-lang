@@ -24,6 +24,9 @@ struct Guard<P> {
     array: ir::SlotId,
     index: ir::SlotId,
     position: P,
+    /// Whether what `position` names can move: an address inside a `List`, as
+    /// opposed to a position in an `Array`.
+    movable: bool,
 }
 
 pub(super) struct Guards<P> {
@@ -53,6 +56,29 @@ impl<P> Default for Guards<P> {
             held: None,
         }
     }
+}
+
+/// Whether nothing `kind` does can move the storage of a list. There is no
+/// guessing: what is not listed may.
+fn keeps_elements_in_place(kind: &ir::InstKind) -> bool {
+    use ir::InstKind as Kind;
+    matches!(
+        kind,
+        Kind::Load(_)
+            | Kind::ConstInt(_)
+            | Kind::ConstBool(_)
+            | Kind::ConstString(_)
+            | Kind::ConstChar(_)
+            | Kind::ConstFloat(..)
+            | Kind::ConstDecimal(_)
+            | Kind::IntCast(_)
+            | Kind::WordCast(_)
+            | Kind::FloatCast(_)
+            | Kind::IntToFloat(_)
+            | Kind::FloatToInt(_)
+            | Kind::Unary { .. }
+            | Kind::Binary { .. }
+    )
 }
 
 impl<P: Copy> Guards<P> {
@@ -91,6 +117,20 @@ impl<P: Copy> Guards<P> {
             }
             return;
         }
+        let accessed = |held: &Guard<P>| match instruction.kind {
+            ir::InstKind::ArrayListLoad { receiver, index }
+            | ir::InstKind::ArrayListStore {
+                receiver, index, ..
+            } => {
+                self.reads.get(&receiver.0) == Some(&held.array)
+                    && self.reads.get(&index.0) == Some(&held.index)
+            }
+            _ => false,
+        };
+        // Anything else may grow a list, naming no variable of it.
+        if !keeps_elements_in_place(&instruction.kind) {
+            self.held.take_if(|held| held.movable && !accessed(held));
+        }
         for slot in instruction.kind.slots() {
             self.reads.retain(|_, read| *read != slot);
             self.held
@@ -105,12 +145,14 @@ impl<P: Copy> Guards<P> {
         array: ir::Operand,
         index: ir::Operand,
         position: P,
+        movable: bool,
     ) {
         if let (Some(&array), Some(&index)) = (self.reads.get(&array.0), self.reads.get(&index.0)) {
             let guard = Guard {
                 array,
                 index,
                 position,
+                movable,
             };
             self.pending = Some((result, guard));
         }
@@ -169,6 +211,15 @@ mod tests {
     /// The position the access gets when `between` runs after the variables are
     /// read for the check, and `admitted` in the admitted block before the access.
     fn position(between: &[ir::InstKind], admitted: &[ir::InstKind]) -> Option<u32> {
+        found(false, between, admitted)
+    }
+
+    /// The same for an address inside a list.
+    fn address(admitted: &[ir::InstKind]) -> Option<u32> {
+        found(true, &[], admitted)
+    }
+
+    fn found(movable: bool, between: &[ir::InstKind], admitted: &[ir::InstKind]) -> Option<u32> {
         let block = |id, terminator| ir::Block {
             id: ir::BlockId(id),
             instructions: vec![],
@@ -202,7 +253,7 @@ mod tests {
         guards.pass(&load(0, ARRAY));
         guards.pass(&load(1, INDEX));
         between.iter().for_each(|kind| guards.pass(&effect(kind)));
-        guards.checked(ir::ValueId(2), operand(0), operand(1), 7);
+        guards.checked(ir::ValueId(2), operand(0), operand(1), 7, movable);
         guards.leave(function.blocks[0].terminator.as_ref().expect("a branch"));
         guards.enter(&function.blocks[2]);
         admitted.iter().for_each(|kind| guards.pass(&effect(kind)));
@@ -223,6 +274,30 @@ mod tests {
             let exposed = ir::InstKind::PointerFromSlot(slot);
             assert_eq!(position(std::slice::from_ref(&exposed), &[]), None);
             assert_eq!(position(&[], &[exposed]), None);
+        }
+    }
+
+    #[test]
+    fn an_address_in_a_list_lasts_only_past_what_cannot_move_it() {
+        let call = ir::InstKind::Call {
+            callee: "f".into(),
+            args: Vec::new(),
+        };
+        let add = ir::InstKind::ListAdd {
+            receiver: operand(8),
+            value: operand(9),
+        };
+        let other = ir::InstKind::ArrayListStore {
+            receiver: operand(8),
+            index: operand(9),
+            value: operand(9),
+        };
+        assert_eq!(address(&[]), Some(7));
+        assert_eq!(address(&[ir::InstKind::ConstInt(1)]), Some(7));
+        for moving in [call, add, other] {
+            assert_eq!(address(std::slice::from_ref(&moving)), None);
+            // A position in an array is good whatever runs.
+            assert_eq!(position(&[], &[moving]), Some(7));
         }
     }
 }

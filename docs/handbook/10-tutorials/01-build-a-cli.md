@@ -31,28 +31,26 @@ requires {
 ## Program
 
 ```zirk
-import { File } from std.fs::fs;
+import { File, FileError } from std.fs::fs;
 import { Path } from std.path::path;
 import { System } from std.system;
 import { stderr, stdout } from std.io;
 
-fn run(arguments: List<String>): Result<Void, CliError> {
+enum CliError { Usage(message: String), File(error: FileError) }
+
+fn run(arguments: List<String>): Result<Int32, CliError> {
     if arguments.length != 1 {
         return Error(CliError.Usage("word-count <path>"));
     }
 
-    mut path = Path.of(arguments[0]);
-    match File.read_text(path, 8388608) {
-        Ok(text) => {
-            stdout.println(text.length);
-            return Ok();
-        }
-        Error(error) => return Error(CliError.File(error));
-    }
+    return match File.read_text(Path.of(arguments[0]), 8388608) {
+        Ok(text) => Ok(text.length);
+        Error(error) => Error(CliError.File(error));
+    };
 }
 
 match run(System.arguments) {
-    Ok(_) => {}
+    Ok(count) => stdout.println(count);
     Error(error) => stderr.println(error);
 }
 ```

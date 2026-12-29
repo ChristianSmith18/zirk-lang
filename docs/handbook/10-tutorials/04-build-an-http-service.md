@@ -15,7 +15,11 @@ import { HTTPError, HTTPMethod, HTTPRequest, HTTPResponse, HTTPRouteParameters, 
 import { stderr, stdout } from std.io;
 
 fn health(request: HTTPRequest, params: HTTPRouteParameters): HTTPResponse {
-    return HTTPResponse.from_json(200, { value: 42 });
+    try {
+        return HTTPResponse.from_json(200, { value: 42 });
+    } catch JsonConversionError(_) {
+        return HTTPResponse.from_text(500, "the response could not be encoded");
+    }
 }
 
 match HTTPServer.bind("tcp://127.0.0.1:8080") {
@@ -39,15 +43,17 @@ routes. The server preview uses a finite request bound; this example accepts
 one request, sends its response, and closes the listener. For a longer-lived
 service, choose an explicit request bound and supervise the serving task.
 
-Route handlers return `HTTPResponse`. `HTTPResponse.from_json` sets the JSON
-content type; its argument is already serialized JSON text. Use
-`HTTPResponse.from_stream` when a response should be produced incrementally.
+Route handlers return `HTTPResponse` and declare no errors.
+`HTTPResponse.from_json` serializes an object and sets the JSON content type; it
+throws `JsonConversionError` for a value with no JSON form, so the handler
+catches it. `HTTPResponse.from_json_text` takes JSON that is already serialized.
+Use `HTTPResponse.from_stream` when a response should be produced incrementally.
 The producer runs on its owning Zirk task, and the transport applies bounded
 backpressure while sending chunks.
 
 Exercise the service by starting it and sending one request to
-`http://127.0.0.1:8080/health`; the response status is 200 and its JSON body is
-`42`. The server and route APIs are a bounded preview; consult
+`http://127.0.0.1:8080/health`; the response status is 200, its body is
+`{"value":42}`, and the program then prints `1`, the number of requests served. The server and route APIs are a bounded preview; consult
 [`std.http`](../04-standard-library/12-std-http.md) for current protocol and
 lifecycle limitations.
 
