@@ -595,6 +595,51 @@ pub unsafe extern "C" fn zirk_rt_list_add(
     unsafe { bump_version(list) };
 }
 
+/// The elements of a list of references.
+///
+/// # Safety
+///
+/// `list` must be a live list of references that does not change for `'a`.
+pub(crate) unsafe fn references<'a>(list: *mut c_void) -> &'a [*mut c_void] {
+    let length = unsafe { zirk_rt_list_length(list) };
+    if length == 0 {
+        return &[];
+    }
+    unsafe {
+        let first = element_pointer(data_pointer(list), 0, WORD);
+        std::slice::from_raw_parts(first.cast(), length)
+    }
+}
+
+/// Forgets the elements after the first `length`.
+///
+/// # Safety
+///
+/// `list` must be a live list with at least that many elements.
+pub(crate) unsafe fn truncate(list: *mut c_void, length: usize) {
+    unsafe { write_usize(list, LENGTH_OFFSET, length) };
+    unsafe { bump_version(list) };
+}
+
+/// A list of references with no spare room.
+///
+/// # Safety
+///
+/// The caller must keep every value, and what holds the slice, rooted.
+pub(crate) unsafe fn from_references(values: &[*mut c_void]) -> *mut c_void {
+    let list = unsafe { zirk_rt_list_new(WORD, WORD, true) };
+    if !values.is_empty() {
+        let _list = crate::ordered::TemporaryRoots::keeping(list);
+        unsafe {
+            grow_buffer(list, values.len(), WORD, WORD, true);
+            let data = element_pointer(data_pointer(list), 0, WORD);
+            std::ptr::copy_nonoverlapping(values.as_ptr(), data.cast(), values.len());
+            write_usize(list, LENGTH_OFFSET, values.len());
+        }
+    }
+    list
+}
+
 /// A list of bytes.
 ///
 /// # Safety

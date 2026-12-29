@@ -225,7 +225,7 @@ impl<S: Sink> Walk<S> {
             return Err(());
         }
         let body = unsafe { &*dynamic_body(value) };
-        unsafe { self.tagged(body.tag, &body.bytes, depth) }
+        unsafe { self.tagged(body.tag, body.bytes(), depth) }
     }
 
     unsafe fn tagged(&mut self, tag: u32, bytes: &[u8], depth: usize) -> Result<(), ()> {

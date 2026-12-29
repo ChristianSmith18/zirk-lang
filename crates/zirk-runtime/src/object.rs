@@ -6,10 +6,11 @@
 //! bytes that merely resemble addresses. Properties and keys retain insertion
 //! order; replacing a property leaves it in place.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use zirk_runtime_core::display::{
     CONCEALED_FIELD_TAG, DYNAMIC_FIELD_TAG, LIST_ELEMENT_BOXED, LIST_ELEMENT_UNKNOWN, REDACTED,
     UNLISTED_FIELD_BIT,
@@ -20,6 +21,8 @@ use zirk_runtime_core::json_text::MAX_VALUES as JSON_VALUES;
 use crate::ordered::TemporaryRoots;
 
 // Named by path because a benchmark includes this file from another folder.
+#[path = "object_json_read.rs"]
+mod json_read;
 #[path = "object_json.rs"]
 mod json_write;
 
@@ -31,7 +34,8 @@ const JSON_NUMBER_TAG: u32 = 0xffff_fff0;
 
 #[derive(Clone)]
 struct Property {
-    key: Box<str>,
+    /// Shared by the objects of a document that have the same field.
+    key: Arc<str>,
     value: usize,
 }
 
@@ -92,8 +96,37 @@ fn with_body<R>(
 
 struct DynamicValueBody {
     tag: u32,
-    bytes: Box<[u8]>,
-    reference_offsets: Box<[usize]>,
+    /// Whether the first word of the payload is a reference.
+    first_reference: bool,
+    /// Where the references are, when it is not that one alone.
+    other_references: Option<Box<Box<[usize]>>>,
+    payload: Payload,
+}
+
+/// The bytes of a Dynamic. Nearly every value is small enough to need no
+/// memory of its own.
+enum Payload {
+    Inline {
+        length: u8,
+        bytes: [u8; INLINE_PAYLOAD],
+    },
+    Boxed(Box<[u8]>),
+}
+
+const INLINE_PAYLOAD: usize = 22;
+
+impl Payload {
+    fn new(value: &[u8]) -> Self {
+        if value.len() > INLINE_PAYLOAD {
+            return Self::Boxed(value.into());
+        }
+        let mut bytes = [0; INLINE_PAYLOAD];
+        bytes[..value.len()].copy_from_slice(value);
+        Self::Inline {
+            length: value.len() as u8,
+            bytes,
+        }
+    }
 }
 
 /// The tag of a Dynamic whose bytes point to a `Writer` that it owns. Only a
@@ -110,11 +143,37 @@ impl Drop for DynamicValueBody {
 }
 
 impl DynamicValueBody {
+    fn new(tag: u32, value: &[u8], references: &[usize]) -> Self {
+        Self {
+            tag,
+            first_reference: references == [0],
+            other_references: (!matches!(references, [] | [0]))
+                .then(|| Box::new(references.into())),
+            payload: Payload::new(value),
+        }
+    }
+
+    fn bytes(&self) -> &[u8] {
+        match &self.payload {
+            Payload::Inline { length, bytes } => &bytes[..usize::from(*length)],
+            Payload::Boxed(bytes) => bytes,
+        }
+    }
+
+    /// The byte offsets of the references in the payload.
+    fn references(&self) -> &[usize] {
+        match &self.other_references {
+            Some(offsets) => offsets,
+            None if self.first_reference => &[0],
+            None => &[],
+        }
+    }
+
     fn json_writer(&self) -> Option<*mut zirk_runtime_core::json_text::Writer> {
         if self.tag != JSON_WRITER_TAG {
             return None;
         }
-        let pointer = usize::from_ne_bytes(self.bytes.as_ref().try_into().ok()?);
+        let pointer = usize::from_ne_bytes(self.bytes().try_into().ok()?);
         Some(std::ptr::with_exposed_provenance_mut(pointer))
     }
 }
@@ -192,15 +251,20 @@ unsafe fn dynamic_body(value: *mut c_void) -> *mut DynamicValueBody {
     unsafe { (value as *mut u8).add(BODY_OFFSET).cast() }
 }
 
-fn key_text(key: *mut c_void) -> Option<Box<str>> {
+/// The normalized text of a key.
+///
+/// The result borrows from `key`, which the caller must keep live and
+/// unchanged for `'a`.
+fn key_text<'a>(key: *mut c_void) -> Option<Cow<'a, str>> {
     if key.is_null() {
         return None;
     }
     let text = unsafe { (*crate::string::payload_ptr(key)).as_str() };
-    Some(zirk_runtime_core::text::nfc(text).into())
+    Some(zirk_runtime_core::text::nfc(text))
 }
 
-fn key_text_bytes(key: *const u8, key_len: usize) -> Option<Box<str>> {
+/// As [`key_text`], for UTF-8 bytes.
+fn key_text_bytes<'a>(key: *const u8, key_len: usize) -> Option<Cow<'a, str>> {
     if key_len != 0 && key.is_null() {
         return None;
     }
@@ -210,7 +274,7 @@ fn key_text_bytes(key: *const u8, key_len: usize) -> Option<Box<str>> {
         unsafe { std::slice::from_raw_parts(key, key_len) }
     };
     let text = std::str::from_utf8(bytes).ok()?;
-    Some(zirk_runtime_core::text::nfc(text).into())
+    Some(zirk_runtime_core::text::nfc(text))
 }
 
 fn descriptor_implements_contract(descriptor: *mut c_void, contract: u32) -> bool {
@@ -323,25 +387,22 @@ fn holds_secret(object: *mut c_void) -> bool {
     })
 }
 
-unsafe fn checked_offsets(
+unsafe fn checked_offsets<'a>(
     offsets: *const usize,
     count: usize,
     size: usize,
-) -> Option<Box<[usize]>> {
+) -> Option<&'a [usize]> {
     if count == 0 {
-        return Some(Box::new([]));
+        return Some(&[]);
     }
     if offsets.is_null() {
         return None;
     }
     let offsets = unsafe { std::slice::from_raw_parts(offsets, count) };
-    if offsets
+    offsets
         .iter()
-        .any(|offset| offset.checked_add(WORD).is_none_or(|end| end > size))
-    {
-        return None;
-    }
-    Some(offsets.to_vec().into_boxed_slice())
+        .all(|offset| offset.checked_add(WORD).is_some_and(|end| end <= size))
+        .then_some(offsets)
 }
 
 /// Allocate an empty open object in the managed heap.
@@ -389,33 +450,34 @@ pub unsafe extern "C" fn zirk_rt_dynamic_value_new(
         return std::ptr::null_mut();
     };
     let payload = if size == 0 {
-        Box::new([])
+        &[]
     } else {
         unsafe { std::slice::from_raw_parts(bytes, size) }
-            .to_vec()
-            .into_boxed_slice()
     };
     // The box is allocated before it holds the references copied into it.
     let mut references = TemporaryRoots::new();
-    for &offset in reference_offsets.iter() {
+    for &offset in reference_offsets {
         let word = payload[offset..].as_ptr().cast::<*mut c_void>();
         references.keep(unsafe { word.read_unaligned() });
     }
-    let value = unsafe {
-        crate::memory::zirk_rt_alloc(
+    unsafe { new_dynamic(tag, payload, reference_offsets) }
+}
+
+/// Copies a value into a managed box.
+///
+/// # Safety
+/// `reference_offsets` must lie inside `payload`, and the caller must keep the
+/// references there rooted.
+unsafe fn new_dynamic(tag: u32, payload: &[u8], reference_offsets: &[usize]) -> *mut c_void {
+    unsafe {
+        let value = crate::memory::zirk_rt_alloc(
             BODY_OFFSET + std::mem::size_of::<DynamicValueBody>(),
             std::mem::align_of::<DynamicValueBody>(),
-        )
-    };
-    unsafe {
+        );
         crate::collector::set_descriptor(value, dynamic_value_descriptor());
-        dynamic_body(value).write(DynamicValueBody {
-            tag,
-            bytes: payload,
-            reference_offsets,
-        });
+        dynamic_body(value).write(DynamicValueBody::new(tag, payload, reference_offsets));
+        value
     }
-    value
 }
 
 /// Return the static runtime type tag for a dynamic value, or zero for an
@@ -452,11 +514,11 @@ pub unsafe extern "C" fn zirk_rt_dynamic_value_copy_to(
     if body.tag != expected_tag {
         return 1;
     }
-    if body.bytes.len() != size {
+    if body.bytes().len() != size {
         return -1;
     }
     if size != 0 {
-        unsafe { std::ptr::copy_nonoverlapping(body.bytes.as_ptr(), output, size) };
+        unsafe { std::ptr::copy_nonoverlapping(body.bytes().as_ptr(), output, size) };
     }
     0
 }
@@ -615,22 +677,9 @@ pub unsafe extern "C" fn zirk_rt_json_parse_dynamic(
             return -1;
         }
         let text = unsafe { (*crate::string::payload_ptr(document)).as_str() };
-        if zirk_runtime_core::json::validate_document(text).is_err() {
-            return 1;
-        }
-        let Ok(value) = zirk_runtime_core::json::parse_validated_document(text) else {
-            return 1;
-        };
-        let mut budget = 100_000usize;
-        let Ok(value) = (unsafe {
-            json_value_to_dynamic(
-                value,
-                list_dynamic_id,
-                zirk_runtime_core::json::MAX_NESTING_DEPTH,
-                0,
-                &mut budget,
-            )
-        }) else {
+        let limits = zirk_runtime_core::json::JsonLimits::default();
+        let read = unsafe { json_read::read(text, limits, JSON_VALUES, list_dynamic_id) };
+        let Some(value) = read else {
             return 1;
         };
         if value.is_null() {
@@ -818,22 +867,9 @@ pub unsafe extern "C" fn zirk_rt_json_parse_dynamic_with_limits(
             return 1;
         };
         let text = unsafe { (*crate::string::payload_ptr(document)).as_str() };
-        if zirk_runtime_core::json::validate_document_with_limits(text, limits).is_err() {
-            return 1;
-        }
-        let Ok(value) = zirk_runtime_core::json::parse_validated_document(text) else {
-            return 1;
-        };
-        let mut budget = text.len().saturating_add(1);
-        let Ok(value) = (unsafe {
-            json_value_to_dynamic(
-                value,
-                list_dynamic_id,
-                limits.max_nesting_depth,
-                0,
-                &mut budget,
-            )
-        }) else {
+        // The size of the document bounds how many values it has.
+        let read = unsafe { json_read::read(text, limits, usize::MAX, list_dynamic_id) };
+        let Some(value) = read else {
             return 1;
         };
         if value.is_null() {
@@ -1487,7 +1523,7 @@ pub(crate) unsafe fn dynamic_payload<'a>(value: *mut c_void) -> Option<(u32, &'a
         return None;
     }
     let body = unsafe { &*dynamic_body(value) };
-    Some((body.tag, body.bytes.as_ref()))
+    Some((body.tag, body.bytes()))
 }
 
 /// The JSON tree of a Dynamic, under the default limits.
@@ -1544,7 +1580,7 @@ impl Text {
             return;
         }
         let body = unsafe { &*dynamic_body(value) };
-        unsafe { self.tagged(body.tag, body.bytes.as_ref()) }
+        unsafe { self.tagged(body.tag, body.bytes()) }
     }
 
     unsafe fn tagged(&mut self, tag: u32, bytes: &[u8]) {
@@ -1780,12 +1816,12 @@ pub unsafe extern "C" fn zirk_rt_object_set(
     }
     if let Some(field) = descriptor_field(object, &key) {
         let dynamic = unsafe { &*dynamic_body(value) };
-        if dynamic.tag != field.tag || dynamic.bytes.len() != field.size {
+        if dynamic.tag != field.tag || dynamic.bytes().len() != field.size {
             return 2;
         }
         unsafe {
             std::ptr::copy_nonoverlapping(
-                dynamic.bytes.as_ptr(),
+                dynamic.bytes().as_ptr(),
                 (object as *mut u8).add(field.offset),
                 field.size,
             );
@@ -1793,11 +1829,7 @@ pub unsafe extern "C" fn zirk_rt_object_set(
         return 0;
     }
     with_body(object, true, |body| {
-        if let Some(property) = body
-            .properties
-            .iter_mut()
-            .find(|entry| entry.key.as_ref() == key.as_ref())
-        {
+        if let Some(property) = body.properties.iter_mut().find(|entry| *entry.key == *key) {
             property.value = value as usize;
             return 0;
         }
@@ -1805,7 +1837,7 @@ pub unsafe extern "C" fn zirk_rt_object_set(
             return 1;
         }
         body.properties.push(Property {
-            key,
+            key: key.into(),
             value: value as usize,
         });
         0
@@ -1856,7 +1888,7 @@ pub unsafe extern "C" fn zirk_rt_object_get(
         return 1;
     }
     with_body(object, false, |body| {
-        let Some(property) = body.properties.iter().find(|entry| entry.key == key) else {
+        let Some(property) = body.properties.iter().find(|entry| *entry.key == *key) else {
             return 0;
         };
         unsafe { value_out.write(property.value as *mut c_void) };
@@ -1909,7 +1941,7 @@ pub unsafe extern "C" fn zirk_rt_object_get_bytes(
         return 1;
     }
     with_body(object, false, |body| {
-        let Some(property) = body.properties.iter().find(|entry| entry.key == key) else {
+        let Some(property) = body.properties.iter().find(|entry| *entry.key == *key) else {
             return 0;
         };
         unsafe { value_out.write(property.value as *mut c_void) };
@@ -1938,7 +1970,7 @@ pub extern "C" fn zirk_rt_object_remove(object: *mut c_void, key: *mut c_void) -
         if body.sealed {
             return 2;
         }
-        let Some(index) = body.properties.iter().position(|entry| entry.key == key) else {
+        let Some(index) = body.properties.iter().position(|entry| *entry.key == *key) else {
             return 0;
         };
         body.properties.remove(index);
@@ -1988,7 +2020,7 @@ pub unsafe extern "C" fn zirk_rt_object_conform(
             let Some(key) = key_text_bytes(requirement.key, requirement.key_len) else {
                 return -1;
             };
-            let dynamic = body.properties.iter().find(|entry| entry.key == key);
+            let dynamic = body.properties.iter().find(|entry| *entry.key == *key);
             let declared = descriptor_field(object, &key);
             if dynamic.is_none() && declared.is_none() {
                 if !failed_index.is_null() {
@@ -2033,10 +2065,10 @@ pub unsafe extern "C" fn zirk_rt_dynamic_object_unbox(
     }
     let body = unsafe { &*dynamic_body(value) };
     let object_tag = (0x1_0000..0x2_0000).contains(&body.tag) || body.tag == 0x3_0000;
-    if !object_tag || body.bytes.len() != WORD {
+    if !object_tag || body.bytes().len() != WORD {
         return 1;
     }
-    let object = unsafe { body.bytes.as_ptr().cast::<*mut c_void>().read_unaligned() };
+    let object = unsafe { body.bytes().as_ptr().cast::<*mut c_void>().read_unaligned() };
     if object.is_null() {
         return 1;
     }
@@ -2087,7 +2119,7 @@ pub unsafe extern "C" fn zirk_rt_object_rest(
     destination.properties.extend(
         properties
             .iter()
-            .filter(|property| !excluded.contains(&property.key))
+            .filter(|property| !excluded.iter().any(|key| **key == *property.key))
             .map(|property| Property {
                 key: property.key.clone(),
                 value: property.value,
@@ -2128,22 +2160,20 @@ pub(crate) unsafe fn mark_properties(
     allocations: &crate::collector::AllocationSet,
     mark: &mut dyn FnMut(*mut c_void),
 ) {
-    let descriptor = unsafe { crate::collector::object_descriptor(object) };
-    let properties = if descriptor == object_descriptor() {
-        unsafe { &*object_body(object) }.properties.clone()
-    } else if CLASS_PROPERTIES_LEN.load(Ordering::Relaxed) == 0 {
-        return;
-    } else {
-        lock_class_properties()
-            .get(&(object as usize))
-            .map(|body| body.properties.clone())
-            .unwrap_or_default()
-    };
-    for property in properties {
-        let candidate = property.value as *mut c_void;
-        if allocations.contains(&(candidate as usize)) {
-            mark(candidate);
+    let mut visit = |properties: &[Property]| {
+        for property in properties {
+            if allocations.contains(&property.value) {
+                mark(property.value as *mut c_void);
+            }
         }
+    };
+    let descriptor = unsafe { crate::collector::object_descriptor(object) };
+    if descriptor == object_descriptor() {
+        visit(&unsafe { &*object_body(object) }.properties);
+    } else if CLASS_PROPERTIES_LEN.load(Ordering::Relaxed) != 0
+        && let Some(body) = lock_class_properties().get(&(object as usize))
+    {
+        visit(&body.properties);
     }
 }
 
@@ -2171,9 +2201,9 @@ pub(crate) unsafe fn mark_dynamic_value(
     mark: &mut dyn FnMut(*mut c_void),
 ) {
     let body = unsafe { &*dynamic_body(value) };
-    for &offset in &body.reference_offsets {
+    for &offset in body.references() {
         let candidate = unsafe {
-            body.bytes
+            body.bytes()
                 .as_ptr()
                 .add(offset)
                 .cast::<*mut c_void>()

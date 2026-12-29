@@ -15,6 +15,10 @@ use std::collections::HashSet;
 
 use crate::json::JsonLimits;
 
+mod events;
+
+pub use events::{Events, events};
+
 /// Values a document may hold, as in `JSON.parse`.
 const MAX_NODES: usize = 100_000;
 /// Containers a document may nest, as in `JSON.parse`.
@@ -436,17 +440,7 @@ pub fn read(document: &str) -> Option<Vec<u8>> {
 }
 
 fn read_with_limits(document: &str, limits: JsonLimits) -> Option<Vec<u8>> {
-    if document.len() > limits.max_document_bytes || u32::try_from(document.len()).is_err() {
-        return None;
-    }
-    let mut reader = Reader {
-        document,
-        bytes: document.as_bytes(),
-        at: 0,
-        limits,
-        records: Vec::with_capacity(16),
-        decoded: String::new(),
-    };
+    let mut reader = Reader::new(document, limits)?;
     reader.value((0, 0), 0)?;
     reader.whitespace();
     if reader.at != reader.bytes.len() {
@@ -457,14 +451,7 @@ fn read_with_limits(document: &str, limits: JsonLimits) -> Option<Vec<u8>> {
 
 /// Indexes a value that already is a tree.
 pub fn from_value(value: &serde_json::Value) -> Option<Vec<u8>> {
-    let mut reader = Reader {
-        document: "",
-        bytes: b"",
-        at: 0,
-        limits: JsonLimits::default(),
-        records: Vec::new(),
-        decoded: String::new(),
-    };
+    let mut reader = Reader::new("", JsonLimits::default())?;
     reader.index(value, (0, 0))?;
     reader.finish("")
 }
@@ -480,7 +467,22 @@ struct Reader<'a> {
     decoded: String,
 }
 
-impl Reader<'_> {
+impl<'a> Reader<'a> {
+    /// `None` when the document is larger than allowed.
+    fn new(document: &'a str, limits: JsonLimits) -> Option<Self> {
+        if document.len() > limits.max_document_bytes || u32::try_from(document.len()).is_err() {
+            return None;
+        }
+        Some(Self {
+            document,
+            bytes: document.as_bytes(),
+            at: 0,
+            limits,
+            records: Vec::new(),
+            decoded: String::new(),
+        })
+    }
+
     fn finish(self, document: &str) -> Option<Vec<u8>> {
         let mut output = Vec::with_capacity(
             HEADER + self.records.len() * RECORD + document.len() + self.decoded.len(),
@@ -945,17 +947,17 @@ mod tests {
     }
 
     /// A small deterministic generator, so a failure can be repeated.
-    struct Random(u64);
+    pub(super) struct Random(pub(super) u64);
 
     impl Random {
-        fn below(&mut self, bound: usize) -> usize {
+        pub(super) fn below(&mut self, bound: usize) -> usize {
             self.0 ^= self.0 << 13;
             self.0 ^= self.0 >> 7;
             self.0 ^= self.0 << 17;
             (self.0 % bound as u64) as usize
         }
 
-        fn pick<'a>(&mut self, options: &[&'a str]) -> &'a str {
+        pub(super) fn pick<'a>(&mut self, options: &[&'a str]) -> &'a str {
             options[self.below(options.len())]
         }
 
@@ -1010,7 +1012,7 @@ mod tests {
             ])
         }
 
-        fn document(&mut self, depth: usize) -> String {
+        pub(super) fn document(&mut self, depth: usize) -> String {
             let space = self.pick(&["", "", "", " ", "\n\t", "\r "]);
             let value = match self.below(if depth == 0 { 5 } else { 9 }) {
                 0 => "null".to_owned(),
