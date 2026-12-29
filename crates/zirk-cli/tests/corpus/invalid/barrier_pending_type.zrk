@@ -1,3 +1,0 @@
-fn inspect(value: Barrier): Void { }
-
-fn main(): Void { }

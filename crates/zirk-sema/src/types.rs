@@ -223,6 +223,60 @@ impl FloatWidth {
     }
 }
 
+/// Which synchronization primitive a [`Base::Mutex`] handle is. All of them are
+/// one managed cell with a waiting queue and an inline payload, so they share
+/// every root, capture and layout rule of `Mutex<T>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub enum SyncKind {
+    Mutex,
+    RwLock,
+    /// The gate behind `std.sync`'s `Semaphore`; its payload is the permit
+    /// count.
+    Semaphore,
+    /// The gate behind `std.sync`'s `Barrier`; its payload is the participant
+    /// count.
+    Barrier,
+    Once,
+}
+
+impl SyncKind {
+    /// The kind a type or constructor name stands for. The `__Zirk` names are
+    /// reserved for the `std.sync` package, which publishes them.
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "Mutex" => Some(Self::Mutex),
+            "__ZirkRwLock" => Some(Self::RwLock),
+            "__ZirkSemaphore" => Some(Self::Semaphore),
+            "__ZirkBarrier" => Some(Self::Barrier),
+            "__ZirkOnce" => Some(Self::Once),
+            _ => None,
+        }
+    }
+
+    /// The name diagnostics show.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Mutex => "Mutex",
+            Self::RwLock => "RwLock",
+            Self::Semaphore => "Semaphore",
+            Self::Barrier => "Barrier",
+            Self::Once => "Once",
+        }
+    }
+
+    /// Whether the handle has no type argument: its payload is a count.
+    pub fn is_gate(self) -> bool {
+        matches!(self, Self::Semaphore | Self::Barrier)
+    }
+}
+
+/// One interned synchronization type, indexed by [`Base::Mutex`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SyncCell {
+    pub kind: SyncKind,
+    pub payload: Type,
+}
+
 /// The part of a type that is not its nullability.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Base {
@@ -889,7 +943,16 @@ pub fn describe(ty: Type, names: &dyn TypeNames) -> String {
         Base::Job(id) => format!("Job<{}>", describe(names.job_result(id), names)),
         Base::Channel(id) => format!("Channel<{}>", describe(names.channel_element(id), names)),
         Base::Atomic(id) => format!("Atomic<{}>", describe(names.atomic_element(id), names)),
-        Base::Mutex(id) => format!("Mutex<{}>", describe(names.mutex_element(id), names)),
+        Base::Mutex(id) => match names.sync_kind(id) {
+            kind @ (SyncKind::Mutex | SyncKind::RwLock | SyncKind::Once) => {
+                format!(
+                    "{}<{}>",
+                    kind.name(),
+                    describe(names.mutex_element(id), names)
+                )
+            }
+            kind => kind.name().to_string(),
+        },
         Base::Class(id) => names.class_name(id),
         Base::Contract(id) => names.contract_name(id),
         Base::Param(id) => names.type_param_name(id),
@@ -950,6 +1013,9 @@ pub trait TypeNames {
     fn channel_element(&self, id: u32) -> Type;
     fn atomic_element(&self, id: u32) -> Type;
     fn mutex_element(&self, id: u32) -> Type;
+    fn sync_kind(&self, _id: u32) -> SyncKind {
+        SyncKind::Mutex
+    }
     fn class_name(&self, id: u32) -> String;
     fn contract_name(&self, id: u32) -> String;
     fn type_param_name(&self, id: u32) -> String;
@@ -1338,8 +1404,9 @@ pub fn pending_type(name: &str) -> Option<PendingType> {
     // `checker.rs` and is no longer pending here.
     const PHASE_4: &[&str] = &[];
     // Phase 5 brings the remaining concurrency handles. `Channel<T>` is
-    // already implemented and resolved by the dedicated channel type path.
-    const PHASE_5: &[&str] = &["Thread", "RwLock", "Semaphore", "Barrier", "Once"];
+    // already implemented and resolved by the dedicated channel type path; the
+    // synchronization types come from `std.sync`.
+    const PHASE_5: &[&str] = &["Thread"];
     // Phase 7 brings the stdlib, and with it the collection and temporal
     // families. They are compiler-known native types, not library objects:
     // what that phase adds is their implementation, not their existence.
@@ -1490,11 +1557,11 @@ mod tests {
             pending_type("Mutex").is_none(),
             "`Mutex<T>` is recognized by the checker"
         );
-        for name in ["Thread", "RwLock", "Semaphore", "Barrier", "Once"] {
-            assert_eq!(
-                pending_type(name).map(|t| t.phase),
-                Some(Phase::FIVE),
-                "{name}"
+        assert_eq!(pending_type("Thread").map(|t| t.phase), Some(Phase::FIVE));
+        for name in ["RwLock", "Semaphore", "Barrier", "Once"] {
+            assert!(
+                pending_type(name).is_none(),
+                "`{name}` comes from `std.sync`"
             );
         }
         assert!(pending_type("Map").is_none(), "`Map<K, V>` is implemented");

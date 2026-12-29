@@ -247,6 +247,8 @@ fn has_intrinsic_borrow_boundary(kind: &InstKind) -> bool {
             | InstKind::ServiceReady { .. }
             | InstKind::MutexAcquire { .. }
             | InstKind::MutexWithCall { .. }
+            | InstKind::OnceInit { .. }
+            | InstKind::SyncGate { .. }
             | InstKind::MutexNew { .. }
             | InstKind::ProjectGlobalInit { .. }
             | InstKind::ProjectGlobalGet { .. }
@@ -468,9 +470,7 @@ fn direct_call_effects(module: &Module) -> HashMap<String, bool> {
                         .or_default()
                         .push(function.name.clone());
                 }
-                InstKind::Call { callee, .. } => {
-                    effectful |= !is_non_safepoint_runtime_leaf(callee)
-                }
+                InstKind::Call { callee, .. } => effectful |= !is_borrow_safe_leaf(callee),
                 kind => effectful |= has_intrinsic_borrow_boundary(kind),
             }
         }
@@ -501,12 +501,20 @@ fn direct_call_effects(module: &Module) -> HashMap<String, bool> {
 
 fn may_suspend_or_spawn(kind: &InstKind, direct_effects: &HashMap<String, bool>) -> bool {
     match kind {
-        InstKind::Call { callee, .. } => direct_effects
-            .get(callee)
-            .copied()
-            .unwrap_or_else(|| !is_non_safepoint_runtime_leaf(callee)),
+        InstKind::Call { callee, .. } => {
+            !is_borrow_safe_leaf(callee) && direct_effects.get(callee).copied().unwrap_or(true)
+        }
         kind => has_intrinsic_borrow_boundary(kind),
     }
+}
+
+/// Calls that are harmless while a `BorrowedView` is live: the runtime leaves
+/// below, and the functions that raise a native error such as an arithmetic
+/// overflow. Those allocate the error and nothing else, the collector never
+/// moves the cell that holds the payload, and the caller keeps that cell
+/// rooted for the whole callback.
+fn is_borrow_safe_leaf(callee: &str) -> bool {
+    callee.starts_with(crate::NATIVE_RAISER) || is_non_safepoint_runtime_leaf(callee)
 }
 
 /// Runtime leaf calls proven not to allocate, suspend, block, or re-enter the
@@ -1627,11 +1635,67 @@ fn verify_instruction(
                 ));
             }
         }
+        InstKind::OnceInit {
+            once,
+            callback,
+            layout,
+        } => {
+            expect(
+                inst.ty,
+                IrType::Int(IntWidth::I32),
+                position,
+                "OnceInit",
+                report,
+            );
+            let payload = match type_of(once) {
+                Some(IrType::Mutex(id)) => module.mutex_types.get(id as usize).copied(),
+                _ => None,
+            };
+            if type_of(callback) != Some(IrType::Callable(*layout)) {
+                report(format!(
+                    "{position}: callback must have Callable({layout}) type"
+                ));
+            }
+            let fits = module
+                .closures
+                .get(*layout as usize)
+                .is_some_and(|callback| {
+                    callback.params.is_empty() && Some(callback.returns) == payload
+                });
+            if !fits {
+                report(format!(
+                    "{position}: OnceInit needs a Once handle and an initializer of its payload"
+                ));
+            }
+            if inst.result.is_none() {
+                report(format!(
+                    "{position}: OnceInit must produce its runtime status"
+                ));
+            }
+        }
+        InstKind::SyncGate { gate, .. } => {
+            expect(
+                inst.ty,
+                IrType::Int(IntWidth::I32),
+                position,
+                "SyncGate",
+                report,
+            );
+            if !matches!(type_of(gate), Some(IrType::Mutex(_))) {
+                report(format!("{position}: SyncGate requires a gate handle"));
+            }
+            if inst.result.is_none() {
+                report(format!(
+                    "{position}: SyncGate must produce its runtime status"
+                ));
+            }
+        }
         InstKind::MutexWithCall {
             mutex,
             callback,
             layout,
             result_slot,
+            mode: _,
         } => {
             expect(
                 inst.ty,
@@ -1706,6 +1770,7 @@ fn verify_instruction(
         InstKind::MutexNew {
             payload,
             mutex_type,
+            kind,
             object_slot,
         } => {
             expect(
@@ -1716,7 +1781,9 @@ fn verify_instruction(
                 report,
             );
             match module.mutex_types.get(*mutex_type as usize) {
-                Some(payload_ty) if type_of(payload) == Some(*payload_ty) => {}
+                Some(_) if payload.is_none() && *kind == zirk_sema::SyncKind::Once => {}
+                Some(payload_ty)
+                    if payload.and_then(|value| type_of(&value)) == Some(*payload_ty) => {}
                 Some(payload_ty) => report(format!(
                     "{position}: MutexNew payload type does not exactly match {}",
                     payload_ty.as_str()

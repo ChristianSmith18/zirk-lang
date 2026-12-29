@@ -1,8 +1,8 @@
 # `std.system`
 
-> **Availability:** this is a specified API surface, not an importable package
-> in the current toolchain. Consult the [standard-library
-> index](19-standard-library-indexes.md) for delivered package availability.
+> **Availability:** delivered for native programs, except shutdown signals
+> (`Signal`, `Signals`), which are specified only. The browser interpreter does
+> not run programs that use this package.
 
 `std.system` exposes the small, portable part of the current process and target
 platform that applications commonly need. It deliberately avoids exposing
@@ -11,19 +11,15 @@ variables belong to [`std.environment`](18-std-environment.md), child processes
 to [`std.process`](05-std-process.md), and filesystem paths to
 [`std.path`](04-std-path.md).
 
-> **Implementation status:** this chapter defines the target Zirk 1.x contract.
-> Unsupported platform properties and signals must be represented explicitly;
-> implementations must not guess or expose sensitive identifiers as fallback.
-
 ## Imports
 
 ```zirk
-import { System, Platform, Signal, Signals } from std.system;
+import { System, Platform } from std.system;
 ```
 
 `System` contains current-process operations. `Platform` describes host and
-target environments. `Signal` and `Signals` provide the portable shutdown
-surface.
+target environments. The enums they use, `SystemError` and `exit` are imported
+from the same package.
 
 ## Platform properties
 
@@ -41,15 +37,14 @@ stdout.println(Platform.is_unix);
 stdout.println(Platform.is_windows);
 ```
 
-`Platform.os` uses `OperatingSystem`, whose portable cases include `Linux`,
-`MacOS`, `Windows`, `Android`, `iOS`, `FreeBSD`, and `Unknown`. `Platform.arch`
-uses `Architecture`, with conventional technical cases such as `X86_64`,
-`AArch64`, and `Wasm32`. Unknown or newer targets remain representable without
-being mislabeled as an existing platform.
+These describe the target. `os` is an `OperatingSystem` (`Linux`, `MacOS`,
+`Windows`, `Android`, `iOS`, `FreeBSD` or `Unknown`), `arch` an `Architecture`
+(`X86_64`, `AArch64`, `Wasm32` or `Unknown`), `family` a `PlatformFamily`
+(`Unix`, `Windows`, `Wasm` or `Unknown`) and `abi` an `Abi` (`Gnu`, `Musl`,
+`Msvc` or `Unspecified`). The extensions are written without the dot, and
+`executable_extension` is empty where executables have none.
 
 `family` describes broad path and system conventions, not feature availability.
-Portable code tests an explicit capability or handles `UnsupportedError`
-instead of assuming that every Unix-family target exposes the same operation.
 
 ## Host and target
 
@@ -83,7 +78,8 @@ System.available_parallelism
 ```
 
 `process_id`, `arguments`, `executable`, and `available_parallelism` are
-read-only snapshots. `current_directory()` is an operation returning
+read-only snapshots. `arguments` holds what follows the program's own name, and
+`executable` is empty when the host does not give a path. `current_directory()` is an operation returning
 `Result<Path, SystemError>` because the directory may have been removed, become
 unavailable, or fail platform decoding. Changing the process-wide current
 directory is excluded: libraries use explicit paths, while child commands use
@@ -133,12 +129,17 @@ paths. It does not promise ordinary structured cleanup, application `finally`
 execution, or complete buffered output. Code that can return a status from
 `main` should do so instead.
 
+The compiler does not yet know that `exit` never returns, so a function that
+returns a value still needs a `return` after the call.
+
 ## Shutdown signals
+
+> Specified, not implemented.
 
 Native signal handlers cannot safely execute arbitrary Zirk callbacks. The
 runtime translates supported termination signals into a task-aware event flow:
 
-```zirk
+```text
 for signal in Signals.shutdown_events() {
     match signal {
         Signal.Interrupt => stdout.println("interrupt requested");
@@ -166,11 +167,9 @@ to an explicit low-level, platform-specific API with appropriate permissions.
 
 ## Errors and portability
 
-`SystemError` covers unavailable current-process state, decoding failures,
-unsupported capabilities, and permission denial through specific variants.
-Portable enum cases and property meanings remain stable; numeric signal values,
-path encodings, ABI spellings, and exact exit behavior after operating-system
-failure are platform-specific.
+`SystemError.Unavailable` and `SystemError.InvalidEncoding` report a current
+directory that cannot be read, or that is not text. Portable enum cases and
+property meanings remain stable.
 
 ---
 

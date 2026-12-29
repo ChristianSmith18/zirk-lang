@@ -920,6 +920,8 @@ fn bundled_standard_sources(
                     | "json"
                     | "net"
                     | "path"
+                    | "sync"
+                    | "system"
                     | "terminal"
                     | "testing"
                     | "time"
@@ -943,6 +945,9 @@ fn bundled_standard_sources(
         required_packages.insert("environment".into());
         required_packages.insert("net".into());
         required_packages.insert("json".into());
+    }
+    if required_packages.contains("system") {
+        required_packages.insert("path".into());
     }
     if uses_pipeline {
         required_packages.insert("collections".into());
@@ -1029,6 +1034,16 @@ fn bundled_standard_sources(
             "time",
             include_str!("../../../stdlib/std/time/package.zrk"),
             Vec::new(),
+        ),
+        (
+            "sync",
+            include_str!("../../../stdlib/std/sync/package.zrk"),
+            vec![],
+        ),
+        (
+            "system",
+            include_str!("../../../stdlib/std/system/package.zrk"),
+            vec![],
         ),
         (
             "testing",

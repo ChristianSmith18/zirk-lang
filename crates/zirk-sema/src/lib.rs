@@ -63,8 +63,8 @@ pub use scope::{Binding, ParamInfo, Scopes, Signature};
 pub use types::{
     AssociatedFieldInfo, Base, ClassType, ContractMethod, ContractType, EnumType, EnumVariantInfo,
     FieldInfo, FloatWidth, FnType, GenericContractInstance, GenericEnumInstance, GenericInstance,
-    IntWidth, MethodInfo, PendingType, StructuralProperty, StructuralType, TupleType, Type,
-    TypeNames, TypeParamInfo, VariantMapping, describe, is_ffi_safe, pending_type,
+    IntWidth, MethodInfo, PendingType, StructuralProperty, StructuralType, SyncCell, SyncKind,
+    TupleType, Type, TypeNames, TypeParamInfo, VariantMapping, describe, is_ffi_safe, pending_type,
 };
 
 /// Diagnostic codes of the checker.

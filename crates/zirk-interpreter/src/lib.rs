@@ -1112,6 +1112,9 @@ fn browser_extern_capability_message(name: &str) -> String {
     if name.starts_with("zirk_network_") {
         return "native network host access is unavailable in the browser".into();
     }
+    if name.starts_with("zirk_rt_system_") {
+        return "process information is unavailable in the browser".into();
+    }
     format!("extern `{name}` is unavailable in the browser")
 }
 
@@ -1226,7 +1229,8 @@ fn excluded_feature(kind: &InstKind) -> (String, String) {
         "DependentFrom" => "dependent references",
         name if name.starts_with("Atomic") => "managed `Atomic<T>` operations",
         "PinObject" | "UnpinObject" => "pinning",
-        "MutexAcquire" | "MutexRelease" => "synchronization locks",
+        "MutexAcquire" | "MutexRelease" | "MutexNew" | "MutexWithCall" | "OnceInit"
+        | "SyncGate" => "synchronization locks",
         name if name.starts_with("Channel") => "channels",
         name if name.starts_with("Pointer") => "`Pointer<T>` operations",
         name if name.starts_with("Weak") => "`Weak<T>`",
@@ -2111,6 +2115,15 @@ impl<'module> Interpreter<'module> {
                 self.frames[frame_index].instruction += 1;
                 // The preflight sees only the calls reachable from `main`
                 // directly; a `Clock` value reads the host through methods.
+                if let InstKind::Call { callee, .. } = &instruction.kind
+                    && callee.starts_with("zirk_rt_system_")
+                {
+                    return ExecutionResult::CapabilityFailure(CapabilityFailure {
+                        code: "ZB002".into(),
+                        message: "process information is unavailable in the browser".into(),
+                        span: Some(instruction.span),
+                    });
+                }
                 if let InstKind::Call { callee, .. } = &instruction.kind
                     && is_host_clock_extern(callee)
                 {
@@ -11719,7 +11732,9 @@ pub fn instruction_support(instruction: &InstKind) -> BrowserSupport {
         | InstKind::BorrowViewFieldLoad { .. }
         | InstKind::BorrowViewFieldStore { .. }
         | InstKind::MutexNew { .. }
-        | InstKind::MutexWithCall { .. } => BrowserSupport::Excluded,
+        | InstKind::MutexWithCall { .. }
+        | InstKind::OnceInit { .. }
+        | InstKind::SyncGate { .. } => BrowserSupport::Excluded,
         // Long-lived application services are hosted by the native executor
         // and have no browser lifecycle supervisor.
         InstKind::ServiceStart { .. } | InstKind::ServiceReady { .. } => BrowserSupport::Excluded,

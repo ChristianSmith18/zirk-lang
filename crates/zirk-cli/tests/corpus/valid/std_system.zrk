@@ -1,0 +1,20 @@
+// `std.system`: what a program may ask about its platform and process.
+import { stdout } from std.io;
+import { System, Platform } from std.system;
+
+fn main(): Void {
+    stdout.println(Platform.host.os == Platform.target.os);
+    stdout.println(Platform.os == Platform.target.os);
+    stdout.println(Platform.arch == Platform.target.arch);
+    stdout.println(Platform.is_unix != Platform.is_windows);
+    stdout.println(Platform.is_windows ==(Platform.path_separator == "\\"));
+    stdout.println(System.process_id > 0);
+    stdout.println(System.available_parallelism >= 1);
+    stdout.println(System.executable.length > 0);
+    stdout.println(System.arguments.length);
+    match System.current_directory() {
+        Ok(path) => stdout.println(path.to_string().length > 0);
+        Error(_) => stdout.println("no directory");
+    }
+}
+main();

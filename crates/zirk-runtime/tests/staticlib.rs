@@ -177,6 +177,12 @@ fn the_lifecycle_symbols_carry_no_mangling() {
         "zirk_rt_gc_mutex_acquire",
         "zirk_rt_gc_mutex_release",
         "zirk_rt_gc_mutex_with",
+        "zirk_rt_gc_sync_init",
+        "zirk_rt_gc_rwlock_read",
+        "zirk_rt_gc_rwlock_write",
+        "zirk_rt_gc_once_init",
+        "zirk_rt_gc_once_read",
+        "zirk_rt_gc_sync_gate",
     ] {
         assert!(
             contains(&bytes, symbol.as_bytes()),

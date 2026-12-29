@@ -908,8 +908,8 @@ The delivered Phase 5 source surface includes `concurrent` / `spawn`,
 supported native 64-bit targets. `Mutex<T>` exposes scoped access only through
 `mutex.with`; its borrowed payload view cannot escape, and the callback cannot
 suspend, block, or spawn. Completion combinators and bounded
-`Concurrent.detach` are also available. `RwLock<T>`, `Semaphore`, `Barrier`,
-and `Once<T>` remain unavailable as source APIs. There is no `async fn` or
+`Concurrent.detach` are also available, and `std.sync` provides `RwLock<T>`,
+`Semaphore`, `Barrier`, and `Once<T>`. There is no `async fn` or
 independent `worker`.
 Internal `Transfer`/`Share` properties are compiler-derived and never ordinary
 user-implemented contracts.
