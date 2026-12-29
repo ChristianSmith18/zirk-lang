@@ -437,6 +437,34 @@ pub fn run_frontend_ide_with_overlay_cancellable(
     })
 }
 
+/// The manifest that `command`, given no source file, works on: the nearest
+/// `.zkinit` from `start`, with the kind of project it declares.
+pub fn project_manifest(
+    command: &str,
+    start: &Path,
+) -> Result<(PathBuf, crate::project::ProjectKind), zirk_diagnostics::Diagnostic> {
+    let invalid = |message: String, cause: String, help: &str| {
+        zirk_diagnostics::Diagnostic::error(crate::codes::INVALID_PROJECT, message)
+            .with_cause(cause)
+            .with_help(help)
+    };
+    let Some(manifest_path) = crate::project::discover(start) else {
+        return Err(invalid(
+            format!("pathless `{command}` requires an application `.zkinit` entry"),
+            "no project manifest was found from the current directory".to_string(),
+            "run `zirk init` or provide an explicit source path",
+        ));
+    };
+    match crate::project::read_manifest(&manifest_path) {
+        Ok(manifest) => Ok((manifest_path, manifest.kind)),
+        Err(error) => Err(invalid(
+            "could not read the project manifest".to_string(),
+            error.to_string(),
+            "repair `.zkinit` or run `zirk migrate --check`",
+        )),
+    }
+}
+
 fn load_target(path: &Path, sink: &mut DiagnosticSink) -> Option<crate::modules::Crate> {
     if path.is_dir() || path.file_name().is_some_and(|name| name == ".zkinit") {
         crate::modules::load_project(path, sink)

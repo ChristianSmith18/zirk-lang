@@ -41,6 +41,13 @@ This SHALL be demonstrated by a build that succeeds when `LLVM_SYS_201_PREFIX` i
 - **WHEN** `zirk check` is executed on a valid `.zrk` file with `LLVM_SYS_201_PREFIX` unset
 - **THEN** the command runs and reports the same frontend diagnostics as `zirk build`
 
+### Requirement: Project mode without a file
+`zirk check` and `zirk-check` given no source file SHALL check the project of the current directory: an application from its `entry`, a package from its root.
+
+#### Scenario: Frontend-only checker inside a project
+- **WHEN** `zirk-check` is invoked without a file in a folder of a project, built without the backend
+- **THEN** it reports the same diagnostics as `zirk check` on that project
+
 ### Requirement: Shared diagnostic contract
 
 `zirk check` SHALL use the same diagnostic codes, location formatting, severity rules, and structured JSON output as `zirk build`, so that a consumer parsing the output cannot distinguish which command produced it.
