@@ -1,0 +1,51 @@
+// `std.sync`'s `RwLock` and `Mutex`: a closure that fails releases its access,
+// and values that hold references survive collections.
+import { stdout } from std.io;
+import { RwLock, Mutex } from std.sync;
+
+fn churn(): Void {
+    mut kept: List<String> = [];
+    for n in 1 ..= 200000 {
+        kept = ["a" + n.to_string()];
+    }
+}
+
+fn increment(mutex: Mutex<Int32>): Void {
+    mutex.with ((value: Int32): Void => { value = value + 1; });
+}
+
+fn main(): Void {
+    inmut::strict lock: RwLock<Int32> = RwLock(1);
+    lock.write((value: Int32): Void => { value = value + 1; });
+    stdout.println(lock.read((value: Int32): Int32 => value));
+    try {
+        lock.write((value: Int32): Void => { value = value + 2147483647; });
+    } catch ArithmeticOverflowError(error) {
+        stdout.println(error.code());
+    }
+    inmut failure = InvalidArgumentError("read failure");
+    try {
+        lock.read((value: Int32): Void => { throw failure; });
+    } catch InvalidArgumentError(error) {
+        stdout.println(error.message());
+    }
+    lock.write((value: Int32): Void => { value = 7; });
+    stdout.println(lock.read((value: Int32): Int32 => value));
+
+    inmut::strict names: RwLock<List<String >> = RwLock(["ada" + "!", "grace" + "!"]);
+    inmut::strict mutex: Mutex<List<Int32 >> = Mutex([1, 2, 3]);
+    concurrent {
+        spawn churn();
+    }
+    churn();
+    stdout.println(names.read((value: List<String>): UInt64 => value.length));
+    stdout.println(mutex.with ((value: List<Int32>): UInt64 => value.length));
+
+    inmut::strict counter: Mutex<Int32> = Mutex(0);
+    concurrent {
+        spawn increment(counter);
+        spawn { counter.with ((value: Int32): Void => { value = value + 1; }); };
+    }
+    stdout.println(counter.with ((value: Int32): Int32 => value));
+}
+main();

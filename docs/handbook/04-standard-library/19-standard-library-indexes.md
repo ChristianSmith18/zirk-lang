@@ -11,9 +11,8 @@ boundary](../../development/STDLIB_SOURCE_AND_HOST_BOUNDARY.md).
 
 > **Concurrency status:** entries marked **delivered** describe compiler/runtime
 > capabilities available today. `Thread.run` is delivered, while the general
-> `Thread` lifecycle API remains specified only. `Mutex<T>.with` and scalar `Atomic<T>` are
-> compiler-known source APIs; the other synchronization primitives remain
-> specified only. There is no importable `std.sync` package. See the [feature
+> `Thread` lifecycle API remains specified only. `std.sync` is delivered except
+> `ConditionVariable`. See the [feature
 > status catalog](../../init/ZIRK_FEATURE_STATUS.md) for the current matrix.
 >
 > `std.environment`, `std.net`, `std.http`, and `std.json` have bundled source
@@ -65,9 +64,9 @@ boundary](../../development/STDLIB_SOURCE_AND_HOST_BOUNDARY.md).
 | Build, format, search, or match text | [`std.text`](05a-std-text.md) | native `String`/`Char`, `std.encoding` |
 | Store and transform in-memory values | [`std.collections`](06-std-collections.md) | iteration and functional-style handbook |
 | Work with dates, time zones, clocks, or timers | [`std.time`](07-std-time.md) | temporal-types handbook, structured branches |
-| Coordinate concurrent work (**delivered:** `concurrent`, `spawn`, `Job<T>`, channels) | structured-concurrency handbook | `std.sync` has delivered `Mutex<T>.with` and `Atomic<T>`; other synchronizers remain specified only |
+| Coordinate concurrent work (**delivered:** `concurrent`, `spawn`, `Job<T>`, channels) | structured-concurrency handbook | `std.sync` delivers `Mutex`, `RwLock`, `Semaphore`, `Barrier`, `Once` and `Atomic` |
 | Run a thread body (**delivered:** `Thread.run`) | [`std.thread`](09-std-thread.md) | general `Thread` lifecycle API remains specified only |
-| Protect shared state (**partial:** `Mutex<T>.with`, scalar `Atomic<T>`) | [`std.sync`](10-std-sync.md) | read/write locks, semaphores, barriers, once and condition variables remain specified only |
+| Protect shared state (**partial:** every `std.sync` primitive but `ConditionVariable`) | [`std.sync`](10-std-sync.md) | condition variables remain specified only |
 | Parallelize CPU work (**delivered**) | [Parallel CPU operations](10a-std-parallel.md) | worker-pool operations and collections |
 | Resolve DNS or use TCP, UDP, TLS, or local sockets | [`std.net`](11-std-net.md) | permissions, structured branches |
 | Build an HTTP client/server, SSE, or WebSocket endpoint | [`std.http`](12-std-http.md) | `std.net`, `std.json`, `std.crypto` |
@@ -93,7 +92,7 @@ boundary](../../development/STDLIB_SOURCE_AND_HOST_BOUNDARY.md).
 | `std.time` | The `Date`, `Time`, `DateTime`, `Duration`, `Instant`, `Period`, `TimeShift`, `TimeZone`, and `ZonedDateTime` types, clocks, and timer resources | clock/time-zone access where scoped |
 | `std.task` | No delivered public module API; concurrent scopes, `Job<T>`, timers and channels use the current compiler/runtime surface | inherited from work |
 | `std.thread` | **Partial compiler-known surface; no importable package:** `Thread.run` is delivered; general `Thread<T>` creation, join and transfer remain specified | thread/system capability |
-| `std.sync` | **Partial compiler-known language surface; no importable package:** `Mutex<T>.with` and scalar `Atomic<T>` are delivered; read/write lock, semaphore, barrier, once, and condition variable remain specified only | shared-state coordination; see synchronization limitations |
+| `std.sync` | **Delivered for native programs, except `ConditionVariable`:** `Mutex`, `RwLock`, `Semaphore`, `Barrier`, `Once` and scalar `Atomic` | shared-state coordination; see synchronization limitations |
 | CPU parallelism (language surface; no importable `std.parallel` module) | `parallel {}`, `.parallel` collection adapter, `Parallel.each` | inherited from work |
 | `std.net` | **Native preview:** addresses, DNS, TCP/UDP, local sockets, interface snapshots, and authenticated TLS streams/listeners; consult the module chapter for target evidence and remaining gaps. | network connect/listen |
 | `std.http` | **Native preview:** bounded clients/servers, HTTP/1.1, HTTP/2 and optional HTTP/3, URLs, headers, streaming bodies, cookies, SSE, multipart, middleware, and WebSocket paths; consult the module chapter for target evidence and remaining gaps. | network connect/listen |
@@ -122,8 +121,9 @@ This index lists prominent entry types rather than every helper or enum.
 | `Instant`, `ZonedDateTime`, `TimeZone`, `Period`, `TimeShift` | [`std.time`](07-std-time.md) | `Instant` has checked Unix timestamp factories, RFC 3339 parsing/rendering, ordering, exact `Duration` arithmetic, and native `now()`. Partial `TimeZone`/`ZonedDateTime` APIs support pinned zone parsing, offset and local-time queries, zoned parsing, instant-preserving projection, and explicit DST resolution; locale formatting uses ICU4X 2.4.0 / CLDR 49. `Period` provides component construction, composition, ISO parsing, formatting, and direct `Date`/`DateTime` arithmetic. `TimeShift` preserves clock day carry, applies calendar periods before exact durations under explicit DST policies, and has native/interpreter local parity. Localized parsing is delivered, and the named temporal runtime/parity cases passed on all five hosts in [run 41114248962](https://github.com/ChristianSmith18/zirk-lang/actions/runs/41114248962). `std.time` re-exports all nine temporal types as canonical aliases. |
 | `Channel<T>`, `concurrent`, `Job<T>`, `Timer` | structured-concurrency handbook | delivered structured concurrent work |
 | `Thread<T>` | [`std.thread`](09-std-thread.md) | **Specified, not implemented:** explicit dedicated OS thread |
-| `Mutex<T>` | [`std.sync`](10-std-sync.md) | Delivered compiler-known scoped `with` API; no importable `std.sync` package |
-| `RWLock<T>`, `Semaphore`, `Barrier`, `Once<T>`, `ConditionVariable` | [`std.sync`](10-std-sync.md) | Specified, not implemented |
+| `Mutex<T>` | [`std.sync`](10-std-sync.md) | Delivered scoped `with` API, also available without the import |
+| `RwLock<T>`, `Semaphore`, `Barrier`, `Once<T>` | [`std.sync`](10-std-sync.md) | Delivered for native programs |
+| `ConditionVariable` | [`std.sync`](10-std-sync.md) | Specified, not implemented |
 | `Atomic<T>` | [Atomics](../02-handbook/18-concurrency/13-atomics.md) | Native scalar source API; target-supported Boolean and signed/unsigned integers through 64 bits, GC-inline payload; no pointer atomics |
 | `IPAddress`, `IPv4Address`, `IPv6Address`, `HostName`, `Port`, `NetworkPrefix`, `ScopedIPv6Address`, `SocketAddress`, `HostPortAddress` | [`std.net`](11-std-net.md) | immutable address values |
 | `TCPOptions`, `TCPListenerOptions`, `TLSOptions`, `UDPOptions`, `LocalOptions`, `NetworkCause`, `Net` | [`std.net`](11-std-net.md) | socket options, platform causes, and the namespace form |
@@ -206,7 +206,7 @@ project-level authorization model.
 | `concurrent` scope / `Job<T>` wait | **Delivered:** suspends the current branch or consumes its job result | scope joins or cancels owned branches on exit |
 | channel send/receive/drain | **Delivered:** send/receive suspend under backpressure; drain receives until closed or cancelled | bounded/rendezvous/growable behavior; `select` is unavailable |
 | `Thread.run` | **Delivered:** launches and joins the scoped system-thread body | general thread handles and task-aware join remain unavailable |
-| `Mutex<T>.with` | **Delivered:** scoped mutable borrow under the managed cooperative mutex | no public `RwLock`, semaphore, barrier, once, or condition-variable API |
+| `Mutex<T>.with` | **Delivered:** scoped mutable borrow under the managed cooperative mutex | `RwLock`, `Semaphore`, `Barrier` and `Once` come from `std.sync`; no condition variable yet |
 | parallel collection work | **Delivered:** managed worker pool | stops scheduling, joins started work, preserves input order where specified |
 | DNS/connect/TLS | **Delivered preview:** bounded DNS/TCP/TLS work suspends the owning task and closes task-owned resources; the 2026-10-22 evidence snapshot has focused native conformance across targets and composite full-suite results | CI evidence is composite across revisions; cancellation and transport cleanup follow `std.net` |
 | HTTP body/pool/server | **Delivered preview:** bounded HTTP/1.1 and TLS HTTP/2 requests, streamed bodies, shared clients, finite listener scopes and cancellation paths are implemented | target evidence and the Windows HTTP/3 WebSocket cleanup failure are recorded in the dated feature-status snapshot; see `std.http` for scope-specific guarantees |

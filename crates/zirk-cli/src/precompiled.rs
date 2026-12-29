@@ -553,6 +553,8 @@ fn is_native_memory_operation(kind: &InstKind) -> bool {
         | InstKind::BorrowViewFieldLoad { .. }
         | InstKind::BorrowViewFieldStore { .. }
         | InstKind::MutexWithCall { .. }
+        | InstKind::OnceInit { .. }
+        | InstKind::SyncGate { .. }
         | InstKind::MutexNew { .. }
         | InstKind::SafepointPoll
         | InstKind::ConstInt(..)

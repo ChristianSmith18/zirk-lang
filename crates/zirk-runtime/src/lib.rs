@@ -125,11 +125,11 @@ mod set;
 mod short_copy;
 mod stack_limit;
 mod string;
-#[allow(dead_code)] // Runtime-only foundation; no language or ABI surface yet.
+#[allow(dead_code)] // Some operations are only reached by runtime tests.
 mod sync_mutex;
-#[allow(dead_code)] // Runtime-only foundation; no language or ABI surface yet.
+#[allow(dead_code)] // Some operations are only reached by runtime tests.
 mod sync_primitives;
-#[allow(dead_code)] // Internal foundation until the language ABI is lowered.
+#[allow(dead_code)] // Some operations are only reached by runtime tests.
 mod sync_rwlock;
 mod table;
 // `task` and `timer` back `crate::executor`; a few of their items (cancel

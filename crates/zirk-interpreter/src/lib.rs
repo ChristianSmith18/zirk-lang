@@ -1226,7 +1226,8 @@ fn excluded_feature(kind: &InstKind) -> (String, String) {
         "DependentFrom" => "dependent references",
         name if name.starts_with("Atomic") => "managed `Atomic<T>` operations",
         "PinObject" | "UnpinObject" => "pinning",
-        "MutexAcquire" | "MutexRelease" => "synchronization locks",
+        "MutexAcquire" | "MutexRelease" | "MutexNew" | "MutexWithCall" | "OnceInit"
+        | "SyncGate" => "synchronization locks",
         name if name.starts_with("Channel") => "channels",
         name if name.starts_with("Pointer") => "`Pointer<T>` operations",
         name if name.starts_with("Weak") => "`Weak<T>`",
@@ -11719,7 +11720,9 @@ pub fn instruction_support(instruction: &InstKind) -> BrowserSupport {
         | InstKind::BorrowViewFieldLoad { .. }
         | InstKind::BorrowViewFieldStore { .. }
         | InstKind::MutexNew { .. }
-        | InstKind::MutexWithCall { .. } => BrowserSupport::Excluded,
+        | InstKind::MutexWithCall { .. }
+        | InstKind::OnceInit { .. }
+        | InstKind::SyncGate { .. } => BrowserSupport::Excluded,
         // Long-lived application services are hosted by the native executor
         // and have no browser lifecycle supervisor.
         InstKind::ServiceStart { .. } | InstKind::ServiceReady { .. } => BrowserSupport::Excluded,

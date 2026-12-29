@@ -1,0 +1,144 @@
+//! `std.sync`: what its programs print and what the checker refuses.
+
+use std::path::PathBuf;
+use std::process::{Command, Output};
+
+fn zirk(command: &str, source: &str, contents: Option<&str>) -> Output {
+    let directory = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("std_sync_{source}"));
+    let _ = std::fs::remove_dir_all(&directory);
+    std::fs::create_dir_all(&directory).unwrap();
+    let file = directory.join(format!("{source}.zrk"));
+    match contents {
+        Some(contents) => std::fs::write(&file, contents).unwrap(),
+        None => {
+            let corpus = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/corpus/valid");
+            std::fs::copy(corpus.join(format!("{source}.zrk")), &file).unwrap();
+        }
+    }
+    Command::new(env!("CARGO_BIN_EXE_zirk"))
+        .arg(command)
+        .arg(&file)
+        .current_dir(&directory)
+        .output()
+        .unwrap()
+}
+
+fn prints_its_recorded_output(name: &str, expected: &str) {
+    let output = zirk("run", name, None);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n"),
+        expected.replace("\r\n", "\n")
+    );
+}
+
+#[test]
+fn semaphore_serves_waiters_in_order_and_cancellation_takes_no_permit() {
+    prints_its_recorded_output(
+        "sync_semaphore",
+        include_str!("corpus/valid/sync_semaphore.out"),
+    );
+}
+
+#[test]
+fn barrier_has_one_leader_and_stays_broken_after_a_cancellation() {
+    prints_its_recorded_output(
+        "sync_barrier",
+        include_str!("corpus/valid/sync_barrier.out"),
+    );
+}
+
+#[test]
+fn once_publishes_one_value_and_retries_after_a_failed_initializer() {
+    prints_its_recorded_output("sync_once", include_str!("corpus/valid/sync_once.out"));
+}
+
+#[test]
+fn rwlock_releases_after_a_failed_closure() {
+    prints_its_recorded_output("sync_rwlock", include_str!("corpus/valid/sync_rwlock.out"));
+}
+
+#[track_caller]
+fn refuses(name: &str, body: &str, code: &str) {
+    let source = format!(
+        "import {{ RwLock, Semaphore, Barrier, Once }} from std.sync;\n\n\
+         fn main(): Void {{\n{body}\n}}\nmain();\n"
+    );
+    let output = zirk("check", name, Some(&source));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{name} was accepted");
+    assert!(stderr.contains(&format!("error[{code}]")), "{stderr}");
+}
+
+#[test]
+fn a_view_stays_inside_its_closure() {
+    refuses(
+        "view_escapes",
+        "inmut::strict lock: RwLock<List<Int32>> = RwLock([1]);\n\
+         mut kept: List<Int32> = [];\n\
+         lock.read((value: List<Int32>): Void => { kept = value; });",
+        "E0485",
+    );
+}
+
+#[test]
+fn a_read_view_cannot_be_written() {
+    refuses(
+        "read_view_written",
+        "inmut::strict lock: RwLock<Int32> = RwLock(1);\n\
+         lock.read((value: Int32): Void => { value = 2; });",
+        "E0404",
+    );
+}
+
+#[test]
+fn a_closure_holding_a_view_cannot_wait() {
+    refuses(
+        "write_sleeps",
+        "inmut::strict lock: RwLock<Int32> = RwLock(1);\n\
+         lock.write((value: Int32): Void => { Timer.sleep(1ms); });",
+        "E0403",
+    );
+    refuses(
+        "write_reenters",
+        "inmut::strict lock: RwLock<Int32> = RwLock(1);\n\
+         lock.write((value: Int32): Void => { lock.read((inner: Int32): Void => {}); });",
+        "E0403",
+    );
+    refuses(
+        "once_read_sleeps",
+        "inmut::strict cell: Once<Int32> = Once();\n\
+         cell.get_or_init((): Int32 => 1, (value: Int32): Void => { Timer.sleep(1ms); });",
+        "E0403",
+    );
+}
+
+#[test]
+fn a_primitive_needs_a_strict_binding_to_reach_another_task() {
+    refuses(
+        "loose_capture",
+        "inmut lock: RwLock<Int32> = RwLock(1);\n\
+         concurrent { spawn { lock.write((value: Int32): Void => {}); }; }",
+        "E0482",
+    );
+}
+
+#[test]
+fn a_primitive_stays_on_its_executor() {
+    refuses(
+        "thread_capture",
+        "inmut::strict sem = Semaphore(1);\n\
+         Thread.run((): Void => { sem.close(); });",
+        "E0482",
+    );
+    refuses(
+        "parallel_capture",
+        "inmut::strict barrier = Barrier(2);\n\
+         parallel { barrier.wait(); }",
+        "E0482",
+    );
+}

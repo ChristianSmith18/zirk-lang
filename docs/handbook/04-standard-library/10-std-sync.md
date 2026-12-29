@@ -1,41 +1,98 @@
 # `std.sync`
 
-> **Implementation status — partially delivered.** `Mutex<T>.with` and scalar
-> `Atomic<T>` are compiler-known Zirk source APIs; `RwLock`, `Semaphore`,
-> `Barrier`, `Once`, and `ConditionVariable` remain unavailable. There is no
-> importable `std.sync` package in the current toolchain. See the
+> **Implementation status — delivered for native programs**, except
+> `ConditionVariable`, which is specified only. See the
 > [feature status catalog](../../init/ZIRK_FEATURE_STATUS.md).
 
-The target `std.sync` module provides scoped synchronization for shared state: `Mutex<T>`,
-`RwLock<T>`, `Semaphore`, `Barrier`, `Once<T>`, `ConditionVariable` and supported
-atomics. It does not make standard collections implicitly thread-safe.
+`std.sync` provides scoped synchronization for shared state: `Mutex<T>`,
+`RwLock<T>`, `Semaphore`, `Barrier`, `Once<T>` and `Atomic<T>`. `Mutex` and
+`Atomic` are also available without the import. None of this makes standard
+collections implicitly thread-safe. The browser interpreter does not run
+programs that use them.
+
+A primitive reaches another task only through an `inmut::strict` binding, and
+only inside one executor: `spawn` accepts it, while `Thread.run`, `parallel`
+and parallel callbacks refuse it.
 
 ## Scoped locks
 
-Safe mutex access uses a callback so a guard cannot escape or cross `await`:
+A lock lends its value to a closure, so no guard can escape:
 
 ```zirk
-mut users = Mutex(List<User>());
+import { RwLock } from std.sync;
 
-users.with((items) => {
-    items.add(user);
+inmut::strict hits: RwLock<Int32> = RwLock(0);
+
+hits.write((value: Int32): Void => {
+    value = value + 1;
 });
 
-inmut count = users.with((items) => items.length);
+inmut count = hits.read((value: Int32): Int32 => value);
 ```
 
-Returned values must be independent of protected storage. Exceptions release
-the lock and preserve completed mutations; there is no automatic rollback or
-Rust-style poisoning. Waiting for a mutex is cancelable, but the callback itself
-cannot suspend. Extract state, perform the suspending operation, then reacquire
-to apply the result.
+`mutex.with` and `lock.write` lend a writable view; `lock.read` lends a
+read-only one. Returned values must be independent of protected storage. The
+closure cannot suspend, block or create work, so it cannot take the same lock
+again: there is no re-entry and no upgrade from read to write. An exception
+releases the lock and keeps the mutations already made; there is no rollback or
+poisoning. Waiters are served in arrival order, readers that arrive after a
+queued writer wait behind it, and a cancelled waiter leaves the queue.
 
-`RwLock` permits concurrent readers and favors queued writers to avoid
-starvation. Semaphore permits are managed resources released on every scope
-exit. Barrier is reusable through internal generations. `Once<T>` caches its
-first success or failure so all callers observe one initialization outcome.
-`ConditionVariable` exists for thread/native algorithms; task-level coordination
-should prefer channels.
+## Semaphore
+
+`Semaphore(permits)` holds a fixed number of permits. `acquire()` suspends the
+task, in arrival order, until one is free; `try_acquire()` never waits. Both
+answer `Result<SemaphorePermit, SemaphoreError>`, and the permit is a resource
+that returns its slot when `match ... with` leaves:
+
+```zirk
+import { Semaphore } from std.sync;
+
+inmut::strict slots = Semaphore(2);
+
+match slots.acquire() with permit {
+    Ok(permit) => {
+        stdout.println("working");
+    }
+    Error(_) => {
+        stdout.println("closed");
+    }
+};
+```
+
+`SemaphoreError.Unavailable` is the answer of `try_acquire()` when no permit is
+free. `close()` may be called more than once; it wakes every waiter with
+`SemaphoreError.Closed` and rejects later acquisitions. A cancelled waiter
+takes no permit.
+
+## Barrier
+
+`Barrier(participants)` releases its waiters when the last one arrives.
+`wait()` answers `BarrierWait.Leader` to that task and `BarrierWait.Follower`
+to the others, and the barrier is ready for the next generation. Cancelling a
+waiter breaks the barrier: every current and later `wait()` answers
+`BarrierWait.Broken`.
+
+## Once
+
+`once.get_or_init(initialize, read)` runs `initialize` if the cell has no value,
+then lends the published value, read-only, to `read`:
+
+```zirk
+import { Once } from std.sync;
+
+inmut::strict greeting: Once<String> = Once();
+
+inmut length = greeting.get_or_init(
+    (): String => "hello",
+    (value: String): Int32 => value.length,
+);
+```
+
+Callers that arrive while another task initializes wait for it. An initializer
+that throws or is cancelled publishes nothing: its caller gets the failure, and
+the next waiter runs its own initializer. The initializer may suspend; the
+`read` closure may not.
 
 ## Atomics and diagnostics
 
@@ -44,8 +101,7 @@ where the target provides atomic operations. Their scalar payload is inline in
 the GC-managed object. Sequential consistency is the default; weaker memory
 ordering requires `unsafe`, and a dynamically invalid ordering raises
 `InvalidArgumentError`. Pointer atomics are unsupported. Atomics protect
-individual operations, not multi-step invariants. The remaining lock diagnostics
-apply only when those synchronization primitives are implemented.
+individual operations, not multi-step invariants.
 
 ---
 

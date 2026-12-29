@@ -1,3 +1,0 @@
-fn inspect(value: RwLock<Int32>): Void { }
-
-fn main(): Void { }

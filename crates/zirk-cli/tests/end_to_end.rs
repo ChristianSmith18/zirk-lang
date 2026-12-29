@@ -1681,13 +1681,8 @@ fn removed_concurrency_constructs_name_their_replacement() {
 
 #[test]
 fn pending_concurrency_types_report_the_phase_gate() {
-    for name in [
-        "thread_pending_type",
-        "rwlock_pending_type",
-        "semaphore_pending_type",
-        "barrier_pending_type",
-        "once_pending_type",
-    ] {
+    // `std.sync` delivers the other synchronization types.
+    for name in ["thread_pending_type"] {
         let source = corpus("invalid").join(format!("{name}.zrk"));
         let output = zirk("check", &source, &format!("pending_{name}"), &[]);
 

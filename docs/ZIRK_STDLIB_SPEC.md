@@ -395,10 +395,10 @@ orders require `unsafe`. A dynamically invalid order raises
 
 **Partially available:** `Mutex<T>.with` provides scoped access to protected
 state, and scalar `Atomic<T>` is available as described above. These are
-compiler-known surfaces; there is not yet an importable `std.sync` package.
-**Planned:** managed `Thread<T>`, `RwLock<T>`, `Semaphore`, `Barrier`, and
-`Once<T>` remain gated on their compiler, runtime, ownership, and collector
-contracts. The runtime's Rust/C `AtomicCell` ABI is distinct from source
+compiler-known surfaces, also exported by `std.sync` together with `RwLock<T>`,
+`Semaphore`, `Barrier`, and `Once<T>`.
+**Planned:** managed `Thread<T>` and `ConditionVariable` remain gated on their
+compiler, runtime, ownership, and collector contracts. The runtime's Rust/C `AtomicCell` ABI is distinct from source
 `Atomic<T>`.
 Runtime combinators such as `settled` likewise do not imply a source-level
 standard-library API. `parallel.settled` is not available.

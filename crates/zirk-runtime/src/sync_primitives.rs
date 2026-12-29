@@ -73,6 +73,7 @@ pub(crate) struct CooperativeSemaphore {
 pub(crate) struct SemaphorePermit {
     inner: Arc<Inner>,
     _not_send: PhantomData<Rc<()>>,
+    kept: bool,
 }
 
 impl CooperativeSemaphore {
@@ -136,6 +137,7 @@ impl CooperativeSemaphore {
                 return Ok(SemaphorePermit {
                     inner: Arc::clone(&self.inner),
                     _not_send: PhantomData,
+                    kept: false,
                 });
             }
             suspend_current(WaitReason::Semaphore);
@@ -162,7 +164,17 @@ impl CooperativeSemaphore {
         Ok(Some(SemaphorePermit {
             inner: Arc::clone(&self.inner),
             _not_send: PhantomData,
+            kept: false,
         }))
+    }
+
+    /// Returns a slot taken with [`SemaphorePermit::keep`].
+    pub(crate) fn release_kept(&self) -> Result<(), SemaphoreError> {
+        if !self.on_executor_thread() {
+            return Err(SemaphoreError::OutsideTask);
+        }
+        Self::release(&self.inner);
+        Ok(())
     }
 
     /// Permanently closes admission and wakes queued and reserved waiters.
@@ -230,9 +242,19 @@ impl CooperativeSemaphore {
     }
 }
 
+impl SemaphorePermit {
+    /// Leaves the slot taken past this value's lifetime, for a holder that
+    /// returns it with [`CooperativeSemaphore::release_kept`].
+    pub(crate) fn keep(mut self) {
+        self.kept = true;
+    }
+}
+
 impl Drop for SemaphorePermit {
     fn drop(&mut self) {
-        CooperativeSemaphore::release(&self.inner);
+        if !self.kept {
+            CooperativeSemaphore::release(&self.inner);
+        }
     }
 }
 
@@ -392,14 +414,32 @@ impl<T: Send + Sync + 'static> CooperativeOnce<T> {
         }
     }
 
+    /// Passes the published value to `read`, if there is one.
+    pub(crate) fn read<R>(&self, read: impl FnOnce(&T) -> R) -> Option<R> {
+        self.inner.value.get().map(read)
+    }
+
     /// Initializes once and passes the published value to `read` without
     /// holding the host bookkeeping mutex. A panicking initializer leaves the
     /// cell empty and wakes the oldest waiter to retry.
+    #[cfg(test)]
     pub(crate) fn get_or_init<R>(
         &self,
         initialize: impl FnOnce() -> T,
         read: impl FnOnce(&T) -> R,
     ) -> Result<R, OnceError> {
+        self.try_get_or_init(|| Some(initialize()), read)
+            .map(|value| value.expect("an infallible initializer publishes"))
+    }
+
+    /// [`Self::get_or_init`] with an initializer that may decline to publish by
+    /// returning `None`, which the caller sees as `Ok(None)` and which lets the
+    /// oldest waiter retry.
+    pub(crate) fn try_get_or_init<R>(
+        &self,
+        initialize: impl FnOnce() -> Option<T>,
+        read: impl FnOnce(&T) -> R,
+    ) -> Result<Option<R>, OnceError> {
         if !in_task_context() || thread::current().id() != self.inner.executor_thread {
             return Err(OnceError::OutsideTask);
         }
@@ -451,7 +491,7 @@ impl<T: Send + Sync + 'static> CooperativeOnce<T> {
             match action {
                 Action::Read => {
                     let value = self.inner.value.get().expect("ready Once value");
-                    return Ok(read(value));
+                    return Ok(Some(read(value)));
                 }
                 Action::Initialize => {
                     let mut guard = OnceInitGuard {
@@ -459,7 +499,11 @@ impl<T: Send + Sync + 'static> CooperativeOnce<T> {
                         owner: me,
                         armed: true,
                     };
-                    let value = initialize.take().expect("initializer runs once")();
+                    // Declining drops the armed guard, which wakes the next
+                    // waiter.
+                    let Some(value) = initialize.take().expect("initializer runs once")() else {
+                        return Ok(None);
+                    };
                     let _ = self.inner.value.set(value);
                     let wake = {
                         let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -471,7 +515,7 @@ impl<T: Send + Sync + 'static> CooperativeOnce<T> {
                         wake_task(task);
                     }
                     let value = self.inner.value.get().expect("published Once value");
-                    return Ok(read(value));
+                    return Ok(Some(read(value)));
                 }
                 Action::Wait => suspend_current(WaitReason::Once),
                 Action::Error(error, wake) => {

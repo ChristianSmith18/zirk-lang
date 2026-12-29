@@ -144,6 +144,10 @@ pub fn standard_module(path: &str) -> Option<StandardModule> {
             package: "std.collections",
             module: "collections",
         }),
+        "std.sync" => Some(StandardModule {
+            package: "std.sync",
+            module: "sync",
+        }),
         "std.testing" => Some(StandardModule {
             package: "std.testing",
             module: "testing",

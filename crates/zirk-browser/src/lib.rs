@@ -920,6 +920,7 @@ fn bundled_standard_sources(
                     | "json"
                     | "net"
                     | "path"
+                    | "sync"
                     | "terminal"
                     | "testing"
                     | "time"
@@ -1029,6 +1030,11 @@ fn bundled_standard_sources(
             "time",
             include_str!("../../../stdlib/std/time/package.zrk"),
             Vec::new(),
+        ),
+        (
+            "sync",
+            include_str!("../../../stdlib/std/sync/package.zrk"),
+            vec![],
         ),
         (
             "testing",

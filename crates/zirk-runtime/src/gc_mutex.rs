@@ -9,6 +9,27 @@ use std::ffi::c_void;
 
 use crate::collector::HEADER_BYTES;
 use crate::sync_mutex::{CooperativeMutex, MutexError};
+use crate::sync_primitives::{
+    BarrierError, BarrierWait, CooperativeBarrier, CooperativeOnce, CooperativeSemaphore,
+    OnceError, SemaphoreError,
+};
+use crate::sync_rwlock::{CooperativeRwLock, RwLockError};
+
+/// The primitive one cell is. `std.sync`'s types share the cell's layout,
+/// payload tracing and finalization with `Mutex<T>`.
+enum SyncState {
+    Mutex(CooperativeMutex<()>),
+    RwLock(CooperativeRwLock<()>),
+    Semaphore(CooperativeSemaphore),
+    Barrier(CooperativeBarrier),
+    Once(CooperativeOnce<()>),
+}
+
+impl SyncState {
+    fn mutex() -> Self {
+        Self::Mutex(CooperativeMutex::new(()))
+    }
+}
 
 /// Unique sentinel recognized by the collector's tracing and sweep hooks.
 static GC_MUTEX_DESCRIPTOR: u8 = 0;
@@ -32,7 +53,7 @@ impl Drop for RootFrameGuard {
 
 struct GcMutexBody {
     #[allow(dead_code)] // used by the internal acquire/release runtime tests
-    lock: CooperativeMutex<()>,
+    lock: SyncState,
     reference_offsets: Vec<usize>,
     drop_payload: unsafe fn(*mut u8),
     payload_offset: usize,
@@ -153,7 +174,7 @@ pub(crate) fn allocate<T>(mut payload: T, reference_offsets: &[usize]) -> *mut c
     unsafe { crate::collector::set_descriptor(object, descriptor()) };
     unsafe {
         body(object).write(GcMutexBody {
-            lock: CooperativeMutex::new(()),
+            lock: SyncState::mutex(),
             reference_offsets: offsets,
             drop_payload: drop_payload::<T>,
             payload_offset,
@@ -273,7 +294,7 @@ unsafe fn allocate_dynamic(
     let object = unsafe { crate::memory::zirk_rt_alloc(allocation_size, payload_align) };
     unsafe {
         body(object).write(GcMutexBody {
-            lock: CooperativeMutex::new(()),
+            lock: SyncState::mutex(),
             reference_offsets: staged_offsets,
             drop_payload: drop_bytes,
             payload_offset,
@@ -420,8 +441,9 @@ pub unsafe extern "C" fn zirk_rt_gc_mutex_with(
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let body = unsafe { checked_body(handle) }?;
         let mutex = unsafe { &*body };
-        mutex.lock.acquire().map_err(GcMutexError::Lock)?;
-        let _guard = LockGuard(&mutex.lock);
+        let lock = mutex.mutex()?;
+        lock.acquire().map_err(GcMutexError::Lock)?;
+        let _guard = LockGuard(lock);
         // SAFETY: the lock is held until `_guard` drops after the callback.
         let payload = unsafe { (handle as *mut u8).add(mutex.payload_offset).cast() };
         // SAFETY: callback validity and context readability are part of this
@@ -439,6 +461,255 @@ pub unsafe extern "C" fn zirk_rt_gc_mutex_with(
     }
 }
 
+const STATUS_PENDING: u32 = 5;
+const STATUS_CLOSED: u32 = 6;
+
+const KIND_RWLOCK: u32 = 1;
+const KIND_SEMAPHORE: u32 = 2;
+const KIND_BARRIER: u32 = 3;
+const KIND_ONCE: u32 = 4;
+
+const GATE_ACQUIRE: u32 = 0;
+const GATE_TRY_ACQUIRE: u32 = 1;
+const GATE_RELEASE: u32 = 2;
+const GATE_CLOSE: u32 = 3;
+const GATE_WAIT: u32 = 4;
+
+/// The most permits a semaphore or participants a barrier may be made with.
+const MAX_GATE_COUNT: usize = 1 << 30;
+
+impl GcMutexBody {
+    fn mutex(&self) -> Result<&CooperativeMutex<()>, GcMutexError> {
+        match &self.lock {
+            SyncState::Mutex(lock) => Ok(lock),
+            _ => Err(GcMutexError::InvalidHandle),
+        }
+    }
+}
+
+/// Runs `operation` on the cell behind `handle`, turning a caught unwind into
+/// its status.
+///
+/// # Safety
+/// `handle` must be rooted by the caller for the whole call.
+unsafe fn on_cell(handle: *mut c_void, operation: impl FnOnce(*mut GcMutexBody) -> u32) -> u32 {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        match unsafe { checked_body(handle) } {
+            Ok(body) => operation(body),
+            Err(_) => STATUS_INVALID_HANDLE,
+        }
+    }))
+    .unwrap_or(STATUS_INTERNAL_PANIC)
+}
+
+/// Turns the cell just made by [`zirk_rt_gc_mutex_alloc`] into the primitive
+/// `kind`, before anything else can see it. A `Semaphore` or `Barrier` reads
+/// its count from the payload. Status 1 reports a count out of range.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zirk_rt_gc_sync_init(handle: *mut c_void, kind: u32) -> u32 {
+    unsafe {
+        on_cell(handle, |body| {
+            let count = || {
+                if (*body).payload_size != std::mem::size_of::<i64>() {
+                    return None;
+                }
+                let payload = (handle as *mut u8)
+                    .add((*body).payload_offset)
+                    .cast::<i64>();
+                usize::try_from(payload.read_unaligned())
+                    .ok()
+                    .filter(|&count| count <= MAX_GATE_COUNT)
+            };
+            let state = match kind {
+                KIND_RWLOCK => Some(SyncState::RwLock(CooperativeRwLock::new(()))),
+                KIND_SEMAPHORE => count()
+                    .and_then(|permits| CooperativeSemaphore::new(MAX_GATE_COUNT, permits).ok())
+                    .map(SyncState::Semaphore),
+                KIND_BARRIER => count()
+                    .and_then(|participants| CooperativeBarrier::new(participants).ok())
+                    .map(SyncState::Barrier),
+                KIND_ONCE => Some(SyncState::Once(CooperativeOnce::new())),
+                _ => None,
+            };
+            match state {
+                Some(state) => {
+                    (*body).lock = state;
+                    STATUS_OK
+                }
+                None => STATUS_INVALID_ARGUMENT,
+            }
+        })
+    }
+}
+
+unsafe fn with_rwlock(
+    handle: *mut c_void,
+    write: bool,
+    callback: Option<MutexCallback>,
+    context: *mut c_void,
+) -> u32 {
+    let Some(callback) = callback else {
+        return STATUS_INVALID_ARGUMENT;
+    };
+    unsafe {
+        on_cell(handle, |body| {
+            let SyncState::RwLock(lock) = &(*body).lock else {
+                return STATUS_INVALID_HANDLE;
+            };
+            let payload = (handle as *mut u8).add((*body).payload_offset).cast();
+            let run = || callback(payload, context);
+            let outcome = if write {
+                lock.with_write(|_| run())
+            } else {
+                lock.with_read(|_| run())
+            };
+            match outcome {
+                Ok(()) => STATUS_OK,
+                Err(RwLockError::Cancelled) => STATUS_CANCELLED,
+                Err(RwLockError::OutsideTask | RwLockError::Reentrant) => STATUS_INVALID_ARGUMENT,
+            }
+        })
+    }
+}
+
+/// [`zirk_rt_gc_mutex_with`] under a shared `RwLock` access.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zirk_rt_gc_rwlock_read(
+    handle: *mut c_void,
+    callback: Option<MutexCallback>,
+    context: *mut c_void,
+) -> u32 {
+    unsafe { with_rwlock(handle, false, callback, context) }
+}
+
+/// [`zirk_rt_gc_mutex_with`] under an exclusive `RwLock` access.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zirk_rt_gc_rwlock_write(
+    handle: *mut c_void,
+    callback: Option<MutexCallback>,
+    context: *mut c_void,
+) -> u32 {
+    unsafe { with_rwlock(handle, true, callback, context) }
+}
+
+/// Writes the value into the payload and answers 0, or answers 1 when the
+/// initializer failed and nothing may be published.
+type OnceCallback = unsafe extern "C-unwind" fn(*mut c_void, *mut c_void) -> u32;
+
+fn once_status(error: OnceError) -> u32 {
+    match error {
+        OnceError::Cancelled => STATUS_CANCELLED,
+        OnceError::OutsideTask | OnceError::Reentrant => STATUS_INVALID_ARGUMENT,
+    }
+}
+
+/// Publishes the value of a `Once` cell through `callback` unless it has one,
+/// waiting while another task initializes it. A failed initializer publishes
+/// nothing and lets the next caller try; the status is still 0, and the
+/// failure is the caller's pending exception.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zirk_rt_gc_once_init(
+    handle: *mut c_void,
+    callback: Option<OnceCallback>,
+    context: *mut c_void,
+) -> u32 {
+    let Some(callback) = callback else {
+        return STATUS_INVALID_ARGUMENT;
+    };
+    unsafe {
+        on_cell(handle, |body| {
+            let SyncState::Once(once) = &(*body).lock else {
+                return STATUS_INVALID_HANDLE;
+            };
+            let payload = (handle as *mut u8).add((*body).payload_offset).cast();
+            let initialize = || (callback(payload, context) == 0).then_some(());
+            match once.try_get_or_init(initialize, |_| ()) {
+                Ok(_) => STATUS_OK,
+                Err(error) => once_status(error),
+            }
+        })
+    }
+}
+
+/// [`zirk_rt_gc_mutex_with`] over the published value of a `Once`. No lock is
+/// held: the value never changes again.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zirk_rt_gc_once_read(
+    handle: *mut c_void,
+    callback: Option<MutexCallback>,
+    context: *mut c_void,
+) -> u32 {
+    let Some(callback) = callback else {
+        return STATUS_INVALID_ARGUMENT;
+    };
+    unsafe {
+        on_cell(handle, |body| {
+            let SyncState::Once(once) = &(*body).lock else {
+                return STATUS_INVALID_HANDLE;
+            };
+            let payload = (handle as *mut u8).add((*body).payload_offset).cast();
+            match once.read(|_| callback(payload, context)) {
+                Some(()) => STATUS_OK,
+                None => STATUS_INVALID_ARGUMENT,
+            }
+        })
+    }
+}
+
+/// One operation of a `Semaphore` or `Barrier`. Besides the statuses of
+/// [`zirk_rt_gc_mutex_acquire`], 5 means that no permit is free or that a
+/// barrier participant is not the leader, and 6 that the semaphore is closed
+/// or the barrier broken.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zirk_rt_gc_sync_gate(handle: *mut c_void, operation: u32) -> u32 {
+    let semaphore_status = |error| match error {
+        SemaphoreError::Cancelled => STATUS_CANCELLED,
+        SemaphoreError::Closed => STATUS_CLOSED,
+        SemaphoreError::InvalidBounds | SemaphoreError::OutsideTask => STATUS_INVALID_ARGUMENT,
+    };
+    unsafe {
+        on_cell(handle, |body| match (&(*body).lock, operation) {
+            (SyncState::Semaphore(semaphore), GATE_ACQUIRE) => match semaphore.acquire() {
+                Ok(permit) => {
+                    permit.keep();
+                    STATUS_OK
+                }
+                Err(error) => semaphore_status(error),
+            },
+            (SyncState::Semaphore(semaphore), GATE_TRY_ACQUIRE) => match semaphore.try_acquire() {
+                Ok(Some(permit)) => {
+                    permit.keep();
+                    STATUS_OK
+                }
+                Ok(None) => STATUS_PENDING,
+                Err(error) => semaphore_status(error),
+            },
+            (SyncState::Semaphore(semaphore), GATE_RELEASE) => match semaphore.release_kept() {
+                Ok(()) => STATUS_OK,
+                Err(error) => semaphore_status(error),
+            },
+            (SyncState::Semaphore(semaphore), GATE_CLOSE) => match semaphore.close() {
+                Ok(()) => STATUS_OK,
+                Err(error) => semaphore_status(error),
+            },
+            (SyncState::Barrier(barrier), GATE_WAIT) => match barrier.wait() {
+                Ok(BarrierWait::Leader) => STATUS_OK,
+                Ok(BarrierWait::Follower) => STATUS_PENDING,
+                // The participant whose cancellation broke the generation is
+                // cancelled; the others see it broken.
+                Err(BarrierError::Broken) if !crate::executor::current_task_cancel_requested() => {
+                    STATUS_CLOSED
+                }
+                Err(BarrierError::Broken | BarrierError::Cancelled) => STATUS_CANCELLED,
+                Err(BarrierError::ZeroParticipants | BarrierError::OutsideTask) => {
+                    STATUS_INVALID_ARGUMENT
+                }
+            },
+            _ => STATUS_INVALID_HANDLE,
+        })
+    }
+}
+
 /// Acquires a GC mutex and returns its inline payload address. The returned
 /// view is valid only until `release` and must not cross a scheduler, GC, or
 /// host boundary. The source operation uses the synchronous callback ABI
@@ -451,7 +722,7 @@ pub unsafe extern "C" fn zirk_rt_gc_mutex_with(
 pub(crate) unsafe fn acquire(object: *mut c_void) -> Result<*mut c_void, GcMutexError> {
     let body = unsafe { checked_body(object) }?;
     unsafe { &*body }
-        .lock
+        .mutex()?
         .acquire()
         .map_err(GcMutexError::Lock)?;
     // SAFETY: the caller holds the object's cooperative lock until `release`.
@@ -467,7 +738,10 @@ pub(crate) unsafe fn acquire(object: *mut c_void) -> Result<*mut c_void, GcMutex
 #[allow(dead_code)] // used by the internal acquire/release runtime tests
 pub(crate) unsafe fn release(object: *mut c_void) -> Result<(), GcMutexError> {
     let body = unsafe { checked_body(object) }?;
-    unsafe { &*body }.lock.release().map_err(GcMutexError::Lock)
+    unsafe { &*body }
+        .mutex()?
+        .release()
+        .map_err(GcMutexError::Lock)
 }
 
 /// Resolves a caller-supplied handle without dereferencing it until exact

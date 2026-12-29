@@ -35,6 +35,18 @@ pub mod symbols {
     pub const GLOBAL_WATCH_CLOSE: &str = "zirk_rt_global_watch_close";
     /// Runs a synchronous borrowed-payload callback and releases via RAII.
     pub const GC_MUTEX_WITH: &str = "zirk_rt_gc_mutex_with";
+    /// Turns a new cell into the `std.sync` primitive of a kind.
+    pub const GC_SYNC_INIT: &str = "zirk_rt_gc_sync_init";
+    /// The callback ABI of [`GC_MUTEX_WITH`] under a shared `RwLock` access.
+    pub const GC_RWLOCK_READ: &str = "zirk_rt_gc_rwlock_read";
+    /// The same under an exclusive `RwLock` access.
+    pub const GC_RWLOCK_WRITE: &str = "zirk_rt_gc_rwlock_write";
+    /// The same over the published value of a `Once`.
+    pub const GC_ONCE_READ: &str = "zirk_rt_gc_once_read";
+    /// Publishes a `Once` value through an initializer callback.
+    pub const GC_ONCE_INIT: &str = "zirk_rt_gc_once_init";
+    /// One `Semaphore` or `Barrier` operation.
+    pub const GC_SYNC_GATE: &str = "zirk_rt_gc_sync_gate";
     pub const ATOMIC_MANAGED_NEW: &str = "zirk_rt_atomic_managed_new";
     pub const ATOMIC_MANAGED_LOAD: &str = "zirk_rt_atomic_managed_load";
     pub const ATOMIC_MANAGED_LOAD_ORDERED: &str = "zirk_rt_atomic_managed_load_ordered";
@@ -782,6 +794,12 @@ pub struct Runtime<'ctx> {
     pub global_watch_next: FunctionValue<'ctx>,
     pub global_watch_close: FunctionValue<'ctx>,
     pub gc_mutex_with: FunctionValue<'ctx>,
+    pub gc_sync_init: FunctionValue<'ctx>,
+    pub gc_rwlock_read: FunctionValue<'ctx>,
+    pub gc_rwlock_write: FunctionValue<'ctx>,
+    pub gc_once_read: FunctionValue<'ctx>,
+    pub gc_once_init: FunctionValue<'ctx>,
+    pub gc_sync_gate: FunctionValue<'ctx>,
     pub atomic_managed_new: FunctionValue<'ctx>,
     pub atomic_managed_load: FunctionValue<'ctx>,
     pub atomic_managed_load_ordered: FunctionValue<'ctx>,
@@ -1326,6 +1344,15 @@ pub fn declare<'ctx>(context: &'ctx Context, module: &Module<'ctx>) -> Runtime<'
         i32.fn_type(&[ptr.into(), ptr.into(), ptr.into()], false),
         external,
     );
+
+    let sync_callback = i32.fn_type(&[ptr.into(), ptr.into(), ptr.into()], false);
+    let sync_operation = i32.fn_type(&[ptr.into(), i32.into()], false);
+    let gc_sync_init = module.add_function(symbols::GC_SYNC_INIT, sync_operation, external);
+    let gc_rwlock_read = module.add_function(symbols::GC_RWLOCK_READ, sync_callback, external);
+    let gc_rwlock_write = module.add_function(symbols::GC_RWLOCK_WRITE, sync_callback, external);
+    let gc_once_read = module.add_function(symbols::GC_ONCE_READ, sync_callback, external);
+    let gc_once_init = module.add_function(symbols::GC_ONCE_INIT, sync_callback, external);
+    let gc_sync_gate = module.add_function(symbols::GC_SYNC_GATE, sync_operation, external);
 
     let atomic_managed_new = module.add_function(
         symbols::ATOMIC_MANAGED_NEW,
@@ -4212,6 +4239,12 @@ pub fn declare<'ctx>(context: &'ctx Context, module: &Module<'ctx>) -> Runtime<'
         global_watch_next,
         global_watch_close,
         gc_mutex_with,
+        gc_sync_init,
+        gc_rwlock_read,
+        gc_rwlock_write,
+        gc_once_read,
+        gc_once_init,
+        gc_sync_gate,
         atomic_managed_new,
         atomic_managed_load,
         atomic_managed_load_ordered,

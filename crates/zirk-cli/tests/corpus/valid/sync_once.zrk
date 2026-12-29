@@ -1,0 +1,103 @@
+// `std.sync`'s `Once`: concurrent callers see one value, an initializer that
+// throws publishes nothing, and a cancelled waiter leaves the others alone.
+import { stdout } from std.io;
+import { Once, Atomic } from std.sync;
+
+fn value_of(cell: Once<List<String >>, calls: Atomic<Int32>, name: String): Void {
+    inmut length = cell.get_or_init(
+        (): List<String> => {
+        inmut turn = calls.fetch_add(1);
+        Timer.sleep(50ms);
+        return ["x", "y"];
+    },
+        (value: List<String>): UInt64 => value.length,
+    );
+    stdout.println(name + " sees " + length.to_string());
+}
+
+fn risky(cell: Once<Int32>, calls: Atomic<Int32>, name: String): Void {
+    try {
+        inmut got = cell.get_or_init(
+            (): Int32 => {
+            inmut turn = calls.fetch_add(1);
+            Timer.sleep(50ms);
+            if turn == 0 {
+                throw InvalidArgumentError("first try");
+            }
+            return 40 + turn;
+        },
+            (value: Int32): Int32 => value,
+        );
+        stdout.println(name + " got " + got.to_string());
+    } catch InvalidArgumentError(error) {
+        stdout.println(name + " failed");
+    }
+}
+
+fn late_risky(cell: Once<Int32>, calls: Atomic<Int32>, name: String): Void {
+    Timer.sleep(10ms);
+    risky(cell, calls, name);
+}
+
+fn cancel_soon(job: Job<Void>): Boolean {
+    Timer.sleep(20ms);
+    job.cancel();
+    return true;
+}
+
+fn name_of(cell: Once<String>, value: String, name: String): Void {
+    inmut kept = cell.get_or_init(
+        (): String => {
+        Timer.sleep(50ms);
+        return value + "!";
+    },
+        (published: String): Int32 => published.length,
+    );
+    stdout.println(name + " reads a value of length " + kept.to_string());
+}
+
+fn late_name_of(cell: Once<String>, value: String, name: String): Void {
+    Timer.sleep(10ms);
+    name_of(cell, value, name);
+}
+
+fn main(): Void {
+    inmut::strict cell: Once<List<String >> = Once();
+    inmut::strict calls: Atomic<Int32> = Atomic(0);
+    concurrent {
+        spawn value_of(cell, calls, "a");
+        spawn value_of(cell, calls, "b");
+        spawn value_of(cell, calls, "c");
+    }
+    stdout.println(calls.load());
+
+    inmut::strict retried: Once<Int32> = Once();
+    inmut::strict attempts: Atomic<Int32> = Atomic(0);
+    concurrent {
+        spawn late_risky(retried, attempts, "first");
+        inmut waiter = spawn late_risky(retried, attempts, "cancelled");
+        spawn late_risky(retried, attempts, "second");
+        spawn late_risky(retried, attempts, "third");
+        inmut stopped1: Boolean = cancel_soon(waiter);
+        _ = waiter;
+    }
+    stdout.println(attempts.load());
+
+    inmut::strict thrown: Once<Int32> = Once();
+    inmut::strict throwing: Atomic<Int32> = Atomic(0);
+    concurrent {
+        spawn risky(thrown, throwing, "x");
+        spawn risky(thrown, throwing, "y");
+        spawn risky(thrown, throwing, "z");
+    }
+    stdout.println(throwing.load());
+
+    inmut::strict abandoned: Once<String> = Once();
+    concurrent {
+        inmut owner = spawn name_of(abandoned, "abandoned", "owner");
+        spawn late_name_of(abandoned, "kept", "heir");
+        inmut stopped2: Boolean = cancel_soon(owner);
+        _ = owner;
+    }
+}
+main();
