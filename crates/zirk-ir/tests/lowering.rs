@@ -5729,12 +5729,13 @@ fn a_string_that_is_kept_or_read_after_its_buffer_is_reused_stays_in_the_heap() 
 #[test]
 fn counted_nests_are_versioned_as_one_unit() {
     // The accesses of the outer bodies are proven too, which only a unit can.
+    // Inner loops long enough also have theirs in the original.
     for (body, unchecked) in [
         (
             "for mut i: Int64 = 0; i < n; i++ { for mut j: Int64 = 0; j < n; j++ { \
              mut s: Int64 = 0; for mut k: Int64 = 0; k < n; k++ { \
              s = s + a[i * n + k] * b[j * n + k]; } a[i * n + j] = s; } }",
-            3,
+            5,
         ),
         (
             "for mut i = 0; i < 5; i++ { a[i] = 0; for mut j = i + 1; j < 5; j++ { \
@@ -5744,7 +5745,7 @@ fn counted_nests_are_versioned_as_one_unit() {
         (
             "for mut i: Int64 = 0; i < n; i++ { b[i] = 0; for mut j: Int64 = i; j <= i; j++ { \
              a[i + j * 2] = b[j]; } }",
-            3,
+            5,
         ),
         (
             "mut i: Int64 = 0; mut j: Int64 = 0; while i < n { j = 0; \
@@ -5756,7 +5757,7 @@ fn counted_nests_are_versioned_as_one_unit() {
             "for mut i: Int64 = 0; i < n; i++ { b[i] = 0; \
              for mut j: Int64 = 0; j < n; j++ { a[j] = b[i]; } \
              for mut j: Int64 = 0; j < i; j++ { a[j] = b[j]; } }",
-            5,
+            9,
         ),
     ] {
         assert_eq!(of_body(body), unchecked, "{body}");
@@ -5851,6 +5852,38 @@ fn a_unit_with_short_inner_loops_polls_once_per_block_of_outer_turns() {
             "for mut i: Int64 = 0; i < n; i++ { \
              for mut j: Int64 = 0; j < n; j++ { a[i + j] = 0; } }"
         ),
-        2
+        // One more in the version of the inner loop that the original keeps.
+        3
     );
+}
+
+#[test]
+fn the_original_of_a_unit_keeps_the_versions_of_its_long_inner_loops() {
+    let versions = |body: &str| {
+        let lowered = compile(&format!(
+            "fn f(a: Array<Int64>, n: Int64): Void {{ {body} }}\nfn main(): Void {{}}"
+        ));
+        let module = version_loops(&lowered).expect("the unit is versioned");
+        verify(&module).expect("versioned IR stays well formed");
+        module
+            .function("f")
+            .expect("f lowered")
+            .slots
+            .iter()
+            .filter(|slot| slot.name == "<block>")
+            .count()
+    };
+    let nest = |limit: &str, work: &str| {
+        format!(
+            "for mut i: Int64 = 0; i < n; i++ {{ \
+             for mut j: Int64 = 0; j < {limit}; j++ {{ {work} }} }}"
+        )
+    };
+    // The inner loop of the unit, and its own version.
+    assert_eq!(versions(&nest("n", "a[j] = 0;")), 2);
+    assert_eq!(versions(&nest("i", "a[j] = 0;")), 2);
+    // Too short to run one: the unit alone, in blocks of its outer turns.
+    assert_eq!(versions(&nest("4", "a[j] = 0;")), 1);
+    // Too large to be worth copying again.
+    assert_eq!(versions(&nest("n", &"a[j] = a[j] + 1; ".repeat(40))), 1);
 }

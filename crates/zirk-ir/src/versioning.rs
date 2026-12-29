@@ -20,7 +20,8 @@
 //! The original loops stay. Blocks before them test the range of every index
 //! and enter the copy only when all of them hold, so an error, its moment and
 //! everything written before it are those of the original. A check the proof
-//! does not cover stays in the copy.
+//! does not cover stays in the copy. In the original of a unit, its innermost
+//! loops long enough to gain from it are versioned on their own.
 //!
 //! Short inner loops let a unit poll once per block of turns of its outermost
 //! loop; otherwise each innermost loop runs in blocks with a poll after each,

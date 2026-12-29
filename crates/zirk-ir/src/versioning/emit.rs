@@ -479,6 +479,11 @@ pub(super) fn apply(function: &mut Function, plan: &Plan, next: &mut Next) {
 
     next.value = writer.next_value;
     next.block = writer.next_block;
+    // The original stands as it was, so the plans of its loops still hold. A
+    // marked block of turns that runs again there goes in through them too.
+    for inner in &plan.fallback {
+        apply(function, inner, next);
+    }
 }
 
 /// Writes what starts and ends each block of turns of the loop `of`.

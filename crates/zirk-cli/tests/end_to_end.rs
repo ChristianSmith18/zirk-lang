@@ -24199,6 +24199,28 @@ fn unsigned(a: Array<Int64>, first: UInt32, count: UInt32): Void {
     }
 }
 
+// At the first turn the inner loop is empty, but the proof of the nest cannot
+// tell, so the original runs with the version of the inner loop.
+fn lagged(a: Array<Float64>, rows: Int64): Void {
+    mut i: Int64 = 0;
+    mut j: Int64 = 0;
+    mut sum: Float64 = 0.0f;
+    try {
+        while i < rows {
+            j = 0;
+            while j < i {
+                sum = sum + a[i - 1] + a[j];
+                j++;
+            }
+            i++;
+        }
+    } catch FloatNanError(e) {
+        stdout.println("lagged {e.code()} at {i} {j} {sum}");
+        return;
+    }
+    stdout.println("lagged {sum}");
+}
+
 fn zeros(length: Int64): Array<Float64> {
     inmut a: Array<Float64> = Array(length);
     return a;
@@ -24283,6 +24305,14 @@ fn main(): Void {
         a[at] = Float64.POSITIVE_INFINITY;
         dots(a, zeros(100), 10, 100);
     }
+    for at in [0, 1, 63, 64, 65, 135] {
+        inmut a: Array<Float64> = zeros(200);
+        for mut i: Int64 = 0; i < 200; i++ { a[i] = 1.0f; }
+        lagged(a, 200);
+        a[0] = Float64.POSITIVE_INFINITY;
+        a[at] = Float64.NEGATIVE_INFINITY;
+        lagged(a, 200);
+    }
     near64(fresh(40), 9223372036854775780, 9223372036854775806, 0);
     near64(fresh(40), 9223372036854775780, 9223372036854775807, 0);
     near32(fresh(60), 2147483600, 2147483647, 0);
@@ -24315,6 +24345,7 @@ main();
         "strides(fresh(100), 50, 100);",
         "five(fresh(4), fresh(5));",
         "five(fresh(5), fresh(0));",
+        "lagged(zeros(198), 200);",
     ];
     let dir = workspace("versioned_nests");
     for (number, call) in failing.iter().enumerate() {

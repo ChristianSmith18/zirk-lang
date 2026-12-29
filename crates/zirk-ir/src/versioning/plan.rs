@@ -11,6 +11,9 @@ const DEPTH: usize = 3;
 /// The most instructions a unit of more than one loop may have, which bounds
 /// what its copy adds to the program.
 const NEST_SIZE: usize = 1500;
+/// The most instructions the innermost loops of a unit may add to its original
+/// with versions of their own.
+const FALLBACK_SIZE: usize = 750;
 
 /// One loop of a unit.
 pub(super) struct Loop {
@@ -52,6 +55,9 @@ pub(super) struct Plan {
     pub(super) proven: Vec<(BlockId, ValueId, Term)>,
     /// Accesses to lower without their check, as block and position in it.
     pub(super) unchecked: HashSet<Place>,
+    /// Versions of loops inside the unit for its original, which runs when the
+    /// proof of the unit fails.
+    pub(super) fallback: Vec<Plan>,
     pub(super) span: Span,
 }
 
@@ -185,9 +191,42 @@ impl Forest<'_> {
             .flat_map(|&child| self.best(child))
             .collect::<Vec<_>>();
         match self.unit(of) {
-            Some(plan) if inner.iter().all(|own| plan.covers(own)) => vec![plan],
+            Some(mut plan) if inner.iter().all(|own| plan.covers(own)) => {
+                plan.fallback = self.fallback(&plan);
+                vec![plan]
+            }
             _ => inner,
         }
+    }
+
+    /// The versions the innermost loops of a unit have on their own. A proof
+    /// that fails for the unit, maybe only for turns an inner loop never makes,
+    /// then costs those loops nothing.
+    fn fallback(&self, unit: &Plan) -> Vec<Plan> {
+        if unit.loops.len() == 1 {
+            return Vec::new();
+        }
+        let mut room = FALLBACK_SIZE;
+        unit.loops
+            .iter()
+            .enumerate()
+            .filter(|&(of, _)| unit.loops.iter().all(|other| other.parent != Some(of)))
+            // One known to be this short would never run a version.
+            .filter(|(_, of)| of.turns.is_none_or(|turns| turns >= SHORT))
+            .filter_map(|(_, of)| {
+                let size = of
+                    .blocks
+                    .iter()
+                    .map(|&id| self.shape.block(id).instructions.len())
+                    .sum();
+                room = room.checked_sub(size)?;
+                let own = self
+                    .loops
+                    .iter()
+                    .position(|natural| natural.header == of.header)?;
+                self.unit(own)
+            })
+            .collect()
     }
 
     /// The loop `of` and every loop inside it, each after the one it is in,
@@ -429,6 +468,7 @@ impl Forest<'_> {
             accesses,
             proven,
             unchecked,
+            fallback: Vec::new(),
             span,
         })
     }
