@@ -248,7 +248,9 @@ impl Space {
     /// first byte of a slot counts: a pointer into an object is not the object.
     #[inline]
     fn small(&self, address: usize) -> Option<(&BlockHeader, usize)> {
-        if map_entry(address)?.load(Ordering::Acquire) != self.id {
+        // Relaxed is enough: a heap's own entries are written under its lock or
+        // with the world stopped, which its readers have synchronized with.
+        if map_entry(address)?.load(Ordering::Relaxed) != self.id {
             return None;
         }
         // SAFETY: this heap has a block there, which only it releases, after
@@ -279,16 +281,33 @@ impl Space {
     #[inline]
     pub(crate) fn mark(&self, address: usize) -> bool {
         match self.slot(address) {
-            Some(Slot::Small(block, index)) => {
-                let word = &block.marked[index / 64];
-                let bit = 1u64 << (index % 64);
-                let before = word.get();
-                word.set(before | bit);
-                before & bit == 0
-            }
+            Some(Slot::Small(block, index)) => set_mark(block, index),
             Some(Slot::Large(large)) => !large.marked.replace(true),
             None => false,
         }
+    }
+
+    /// [`Self::mark`] for what a typed reference field holds: null, or the
+    /// address of an object. A small one therefore needs no search and no
+    /// check of its slot, only its bit. Large objects, and objects that are not
+    /// this heap's (literals), take the searched path.
+    #[inline(always)]
+    pub(crate) fn mark_field(&self, address: usize) -> bool {
+        if address == 0 {
+            return false;
+        }
+        if map_entry(address).is_none_or(|entry| entry.load(Ordering::Relaxed) != self.id) {
+            return self.mark(address);
+        }
+        // SAFETY: this heap has a block there, as in `small`.
+        let block = unsafe { &*((address / BLOCK_BYTES * BLOCK_BYTES) as *const BlockHeader) };
+        let offset = (address % BLOCK_BYTES).wrapping_sub(FIRST_SLOT);
+        let index = ((offset as u64 * block.reciprocal) >> 32) as usize;
+        debug_assert!(
+            self.small(address).is_some_and(|(_, found)| found == index),
+            "a reference field holds what is not an object"
+        );
+        set_mark(block, index)
     }
 
     pub(crate) fn is_marked(&self, address: usize) -> bool {
@@ -534,6 +553,16 @@ impl Space {
             unsafe { unmap_block(block) };
         }
     }
+}
+
+/// Sets a slot's mark bit. True if it was not set.
+#[inline(always)]
+fn set_mark(block: &BlockHeader, index: usize) -> bool {
+    let word = &block.marked[index / 64];
+    let bit = 1u64 << (index % 64);
+    let before = word.get();
+    word.set(before | bit);
+    before & bit == 0
 }
 
 /// The positions of the set bits of `word`.

@@ -1,0 +1,15 @@
+import { stdout } from std.io;
+
+fn show(): Void {
+    class Base { mut v: Int32; construct(v: Int32) { this.v = v; } get(): Int32 { return this.v; } }
+    class Child extends Base { construct() { super(2); } twice(): Int32 { return this.v * 2; } }
+    class Holder<T> { mut value: T; construct(value: T) { this.value = value; } read(): T { return this.value; } }
+
+    mut base: Base = Child();
+    mut child: Child = Child();
+    mut held: Holder<Int32> = Holder<Int32>(3);
+    mut text: Holder<String> = Holder<String>("s");
+    stdout.println("{base.get()} {child.twice()} {held.read()} {text.read()}");
+}
+
+show();

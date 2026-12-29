@@ -38,6 +38,11 @@ impl FlowPath {
         self.members.last().map(String::as_str)
     }
 
+    /// Whether the place is reached through a binding, not the binding itself.
+    pub(crate) fn is_projection(&self) -> bool {
+        !self.members.is_empty()
+    }
+
     fn contains(&self, other: &Self) -> bool {
         self.declaration == other.declaration && other.members.starts_with(&self.members)
     }
@@ -80,6 +85,11 @@ impl FlowState {
         if let Some(written) = self.written.get_mut(&path) {
             *written = Some(ty);
         }
+        self.refined.insert(path, ty);
+    }
+
+    /// Puts back a narrowing that still holds, without noting a write.
+    pub(crate) fn restore_fact(&mut self, path: FlowPath, ty: Type) {
         self.refined.insert(path, ty);
     }
 

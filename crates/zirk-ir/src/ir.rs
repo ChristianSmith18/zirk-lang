@@ -409,7 +409,14 @@ impl IrType {
             IrType::Channel(id) => 0xc_0000 + id,
             IrType::Atomic(kind) => 0xd_0000 + kind as u32,
             IrType::Mutex(id) => 0xe_0000 + id,
-            IrType::Nullable(inner) => 0xf_0000 | (inner.inner().dynamic_tag()? & 0xffff),
+            // A scalar's tag fits below the nullable mark. Any other payload
+            // keeps its whole tag, so its category is not lost; a nullable
+            // `Object` keeps the tag of the plain `null`.
+            IrType::Nullable(inner) => match inner.inner().dynamic_tag()? {
+                0x3_0000 => 0xf_0000,
+                tag if tag < 0x1_0000 => 0xf_0000 | tag,
+                tag => 0x100_0000 | tag,
+            },
             IrType::Dynamic => return None,
             IrType::Void
             | IrType::Never
