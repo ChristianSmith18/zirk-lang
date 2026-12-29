@@ -6842,41 +6842,101 @@ impl<'a> FunctionLowering<'a> {
             unreachable!("`type()` is a member call")
         };
         let value = self.lower_expr(&field.object);
-        let candidates = self.runtime_classes(subject);
-        if candidates.is_empty() {
+        let Some((classes, open)) = self.runtime_classes(subject) else {
             return self.build_type_identity(subject, span);
-        }
+        };
         let value_ty = self.type_of_operand(value);
-        let value_slot = self.spill(value, value_ty, span);
-        let result_ty = self.type_identity_ir();
-        let result = self.declare_slot("<type identity>", result_ty, span);
-        let done = self.new_block();
-        // Most derived first: an instance also answers to its bases.
-        for (ty, class) in candidates {
-            let object = self.emit(InstKind::Load(value_slot), value_ty, span);
-            let test = InstKind::IsInstance {
-                object,
-                target_class: class,
-            };
-            let matches = self.emit(test, IrType::Boolean, span);
-            let found = self.new_block();
-            let next = self.new_block();
-            self.terminate(Terminator::Branch {
-                condition: matches,
-                then_block: found,
-                else_block: next,
-            });
-            self.current = found;
-            let identity = self.build_type_identity(ty, span);
-            self.emit_effect(InstKind::Store(result, identity), span);
-            self.terminate(Terminator::Jump(done));
-            self.current = next;
+        let name = format!("zk.reflect.identity.{}", self.qualified_type_name(subject));
+        if !self.module.functions.iter().any(|it| it.name == name) {
+            let function = FunctionLowering::new(
+                &mut *self.module,
+                self.checked,
+                self.declarations,
+                self.instance_base,
+                self.enum_instance_base,
+            )
+            .build_identity_dispatch(name.clone(), value_ty, classes, open, span);
+            self.module.functions.push(function);
         }
-        let identity = self.build_type_identity(subject, span);
-        self.emit_effect(InstKind::Store(result, identity), span);
-        self.terminate(Terminator::Jump(done));
-        self.current = done;
-        self.emit(InstKind::Load(result), result_ty, span)
+        let call = InstKind::Call {
+            callee: name,
+            args: vec![value],
+        };
+        let result_ty = self.type_identity_ir();
+        self.emit(call, result_ty, span)
+    }
+
+    /// The function that answers `value.type()` for one static type: the
+    /// identity of the class the value was built as.
+    fn build_identity_dispatch(
+        mut self,
+        name: String,
+        value_ty: IrType,
+        classes: Vec<u32>,
+        open: bool,
+        span: Span,
+    ) -> Function {
+        let result_ty = self.type_identity_ir();
+        self.return_type = result_ty;
+        let entry = self.new_block();
+        self.current = entry;
+        self.scopes.push(HashMap::new());
+        let value = self.declare_slot("<value>", value_ty, span);
+        let object = self.emit(InstKind::Load(value), value_ty, span);
+        let int32 = IrType::Int(IntWidth::I32);
+        let index = InstKind::ClassIndex {
+            object,
+            classes: classes.clone(),
+            open,
+        };
+        let index = self.emit(index, int32, span);
+        let slot = self.spill(index, int32, span);
+        for (position, &class) in classes.iter().enumerate() {
+            // A closed set needs no test for its last class: the index
+            // instruction stops the program for any other.
+            if open || position + 1 < classes.len() {
+                let index = self.emit(InstKind::Load(slot), int32, span);
+                let wanted = self.const_int_at(position as i128, int32, span);
+                let test = InstKind::Binary {
+                    op: BinaryOp::Eq,
+                    left: index,
+                    right: wanted,
+                };
+                let matches = self.emit(test, IrType::Boolean, span);
+                let found = self.new_block();
+                let next = self.new_block();
+                self.terminate(Terminator::Branch {
+                    condition: matches,
+                    then_block: found,
+                    else_block: next,
+                });
+                self.current = found;
+                let identity = self.build_type_identity(self.class_type(class), span);
+                self.terminate(Terminator::Return(Some(identity)));
+                self.current = next;
+            } else {
+                let identity = self.build_type_identity(self.class_type(class), span);
+                self.terminate(Terminator::Return(Some(identity)));
+            }
+        }
+        // Not an instance of any class: a plain object.
+        if open {
+            let identity = self.build_type_identity(Type::OBJECT, span);
+            self.terminate(Terminator::Return(Some(identity)));
+        } else if classes.is_empty() {
+            self.terminate(Terminator::Unreachable);
+        }
+        self.scopes.pop();
+        Function {
+            name,
+            params: vec![value],
+            return_type: result_ty,
+            gc_roots: gc_roots(self.module, &self.slots),
+            slots: self.slots,
+            blocks: self.blocks,
+            entry,
+            span,
+        }
     }
 
     fn type_identity_ir(&self) -> IrType {
@@ -6888,44 +6948,54 @@ impl<'a> FunctionLowering<'a> {
         )
     }
 
-    /// The classes, other than `subject` itself, that a value of type
-    /// `subject` may be an instance of, deepest first.
-    fn runtime_classes(&self, subject: Type) -> Vec<(Type, u32)> {
+    /// The type a class layout stands for: a specialized copy is one
+    /// instance of its generic class.
+    fn class_type(&self, class: u32) -> Type {
+        match class.checked_sub(self.instance_base) {
+            Some(instance) if (instance as usize) < self.checked.generic_instances.len() => {
+                Type::of(Base::Instance(instance))
+            }
+            _ => Type::of(Base::Class(class)),
+        }
+    }
+
+    /// The classes a value of static type `subject` may have been built as,
+    /// and whether it may also be a plain object. `None` when it can only be
+    /// `subject` itself.
+    fn runtime_classes(&self, subject: Type) -> Option<(Vec<u32>, bool)> {
         let checked = self.checked;
-        let classes = &checked.classes;
-        let depth = |mut id: u32| {
-            let mut depth = 0;
-            while let Some(base) = classes[id as usize].base {
-                id = base;
-                depth += 1;
-            }
-            depth
+        let open = matches!(
+            subject.base,
+            Base::Object | Base::Shape(_) | Base::Contract(_) | Base::ContractInstance(_)
+        );
+        let contract = match subject.base {
+            Base::Contract(id) => Some(id),
+            Base::ContractInstance(id) => Some(checked.contract_instances[id as usize].contract),
+            _ => None,
         };
-        let descends = |mut id: u32, ancestor: u32| loop {
-            match classes[id as usize].base {
-                Some(base) if base == ancestor => break true,
-                Some(base) => id = base,
-                None => break false,
-            }
-        };
-        let mut found: Vec<(u32, u32)> = (0..classes.len() as u32)
+        if !open && !matches!(subject.base, Base::Class(_)) {
+            return None;
+        }
+        // A generic template and the box that holds a `Stringifiable` scalar
+        // are no class a value is asked about.
+        let found: Vec<u32> = (0..checked.classes.len() as u32)
             .filter(|&id| {
-                let class = &classes[id as usize];
-                class.kind == ast::ClassKind::Class && class.type_params.is_empty()
+                let layout = &self.module.objects[id as usize];
+                !layout.ancestors.is_empty()
+                    && checked.classes[id as usize].kind != ast::ClassKind::Abstract
+                    && match (subject.base, contract) {
+                        (Base::Class(base), _) => layout.ancestors.contains(&base),
+                        (_, Some(contract)) => {
+                            layout.contracts.iter().any(|it| it.contract == contract)
+                        }
+                        _ => true,
+                    }
             })
-            .filter(|&id| match subject.base {
-                Base::Class(base) => descends(id, base),
-                Base::Object => true,
-                Base::Contract(contract) => classes[id as usize].contracts.contains(&contract),
-                _ => false,
-            })
-            .map(|id| (depth(id), id))
             .collect();
-        found.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-        found
-            .into_iter()
-            .map(|(_, id)| (Type::of(Base::Class(id)), id))
-            .collect()
+        match subject.base {
+            Base::Class(id) if found == [id] => None,
+            _ => Some((found, open)),
+        }
     }
 
     /// `package::module::Name<Arguments>`, which is what tells types apart.
@@ -7005,7 +7075,7 @@ impl<'a> FunctionLowering<'a> {
         match ty.base {
             Base::Class(id) => class_kind(id),
             Base::Instance(id) => class_kind(checked.generic_instances[id as usize].class),
-            Base::Object => 1,
+            Base::Object | Base::Shape(_) => 1,
             Base::Contract(id) => {
                 if checked.contracts[id as usize].kind == ast::ContractKind::Trait {
                     4
@@ -7135,8 +7205,14 @@ impl<'a> FunctionLowering<'a> {
         let checked = self.checked;
         let id = match ty.base {
             Base::Class(id) => id,
-            Base::Instance(id) => checked.generic_instances[id as usize].class,
+            Base::Instance(id) => self.instance_base + id,
             _ => return (Vec::new(), Vec::new()),
+        };
+        let substitution = match ty.base {
+            Base::Instance(id) => {
+                class_instance_substitution(checked, &checked.generic_instances[id as usize])
+            }
+            _ => HashMap::new(),
         };
         let class = &checked.classes[id as usize];
         let mut ancestors = Vec::new();
@@ -7151,7 +7227,17 @@ impl<'a> FunctionLowering<'a> {
             .map(|&id| self.qualified_type_name(Type::of(Base::Contract(id))))
             .collect();
         for &id in &class.contract_instances {
-            contracts.push(self.qualified_type_name(Type::of(Base::ContractInstance(id))));
+            let instance = &checked.contract_instances[id as usize];
+            let name = self.qualified_type_name(Type::of(Base::Contract(instance.contract)));
+            let arguments: Vec<String> = instance
+                .args
+                .iter()
+                .map(|&argument| {
+                    let argument = substitute_specialized_type(checked, argument, &substitution);
+                    self.qualified_type_name(argument)
+                })
+                .collect();
+            contracts.push(format!("{name}<{}>", arguments.join(", ")));
         }
         for &id in &class.abstract_bases {
             contracts.push(self.qualified_type_name(Type::of(Base::Class(id))));

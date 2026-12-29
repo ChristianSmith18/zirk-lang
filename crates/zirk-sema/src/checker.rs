@@ -37325,7 +37325,11 @@ impl<'a> Checker<'a> {
             }
             object => {
                 let ty = self.check_expr(object);
-                if ty.nullable || matches!(ty.base, Base::Union(_) | Base::Dynamic) {
+                // A `Stringifiable` view holds a copy of the text of a
+                // value that is no object, so its type is gone.
+                let erased =
+                    matches!(ty.base, Base::Contract(id) if Some(id) == self.native_stringifiable);
+                if ty.nullable || erased || matches!(ty.base, Base::Union(_) | Base::Dynamic) {
                     let written = self.name(ty);
                     self.error(
                         codes::TYPE_MISMATCH,

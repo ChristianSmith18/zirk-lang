@@ -59,3 +59,15 @@ A name declared by a standard library module SHALL be visible to a program only 
 #### Scenario: Generic arguments
 - **WHEN** a program queries the type of a `List<Int32>`
 - **THEN** it reports the list kind with `Int32` as its only argument
+
+#### Scenario: A value seen through a wider type
+- **WHEN** a program holds a `Box<String>` as `Object`, as a contract or as a base class and calls `type()`
+- **THEN** it reports `Box<String>`, and a plain object reports `Object`
+
+#### Scenario: A value that may hold several types
+- **WHEN** a program calls `type()` on a nullable, union, `Dynamic` or `Stringifiable` value
+- **THEN** it is rejected at compile time with a diagnostic that asks to narrow the value
+
+#### Scenario: A value that is not an object
+- **WHEN** a program calls `type()` on a number, string, list or enum value
+- **THEN** it reports the static type of the value, which is the type it has

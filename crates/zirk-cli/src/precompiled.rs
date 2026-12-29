@@ -599,6 +599,7 @@ fn is_native_memory_operation(kind: &InstKind) -> bool {
         | InstKind::Undefined
         | InstKind::Keep(..)
         | InstKind::IsInstance { .. }
+        | InstKind::ClassIndex { .. }
         | InstKind::Retype(..)
         | InstKind::IntCast(..)
         | InstKind::ConstFloat(..)

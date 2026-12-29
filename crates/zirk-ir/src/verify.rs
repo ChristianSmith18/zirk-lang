@@ -2340,6 +2340,23 @@ fn verify_instruction(
             }
         },
 
+        InstKind::ClassIndex { classes, .. } => {
+            if classes
+                .iter()
+                .any(|&class| module.objects.get(class as usize).is_none())
+            {
+                report(format!(
+                    "{position}: indexes an object layout which is not in the module table"
+                ));
+            }
+            expect(
+                inst.ty,
+                IrType::Int(IntWidth::I32),
+                position,
+                "ClassIndex",
+                report,
+            );
+        }
         InstKind::IsInstance {
             object,
             target_class,

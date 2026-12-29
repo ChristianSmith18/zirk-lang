@@ -55,7 +55,7 @@ fn main(): Void {
     inmut named: Named = Cat();
     stdout.println(named.type().name);
     stdout.println(yes(Named.type().kind == TypeKind.Contract));
-    stdout.println(named.type().qualified_name);
+    stdout.println(yes(named.type().qualified_name == Cat.type().qualified_name));
 
     stdout.println(of(7).name);
     stdout.println(of("x").name);

@@ -12,12 +12,26 @@ obey the same typing, visibility, compatibility, permissions, and dead-code
 rules as handwritten code.
 
 > **Implementation status:** delivered in the native compiler and in the
-> interpreter. Three limits remain. `type()` rejects a nullable, union or
-> `Dynamic` value: narrow it first. A type written with `<...>` cannot be the
-> argument of `is`, `extends` or `implements`. A program that calls `type()`
-> cannot also declare its own `Type` or `TypeKind`. The older member `.type`,
-> without parentheses, still answers the type's name as a `String`.
-> Descriptor shapes belong to the libraries that generate them.
+> interpreter. A type written with `<...>` cannot be the argument of `is`,
+> `extends` or `implements`. A program that calls `type()` cannot also declare
+> its own `Type` or `TypeKind`. The older member `.type`, without parentheses,
+> still answers the type's name as a `String`. Descriptor shapes belong to the
+> libraries that generate them.
+
+## What `type()` answers
+
+| The value's static type | Answer |
+| --- | --- |
+| number, `Boolean`, `String`, `Char`, enum, tuple, collection | that type |
+| class | the class the value was built as |
+| `Object`, contract, object type | the class the value was built as, or `Object` for a plain object |
+| type parameter | decided by the type argument of that instantiation |
+| nullable, union, `Dynamic`, `Stringifiable` | rejected: narrow the value first |
+
+Inside a generic function, a type argument that is itself a union or nullable
+type answers that type. A precompiled package and the program that imports it
+each identify only their own classes: asking for the other's stops the program
+with an internal error instead of answering wrongly.
 
 ## Import
 

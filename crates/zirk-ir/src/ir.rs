@@ -1748,6 +1748,15 @@ pub enum InstKind {
         object: Operand,
         target_class: u32,
     },
+    /// The position in `classes` of the class `object` was built as
+    /// (`std.reflect`), as an `Int32`. A value that is no class instance is
+    /// `-1` when `open`. Any other value outside `classes` stops the program:
+    /// its identity is not known here.
+    ClassIndex {
+        object: Operand,
+        classes: Vec<u32>,
+        open: bool,
+    },
     /// Reinterprets an object or contract reference as a different, wider
     /// static type the checker already proved it fits — a subclass accepted
     /// where its base is expected, or a class accepted where a contract it
@@ -3789,6 +3798,7 @@ impl InstKind {
             | InstKind::Undefined
             | InstKind::Keep { .. }
             | InstKind::IsInstance { .. }
+            | InstKind::ClassIndex { .. }
             | InstKind::Retype { .. }
             | InstKind::IntCast { .. }
             | InstKind::WordCast { .. }
@@ -4182,6 +4192,7 @@ impl InstKind {
             InstKind::Discriminant(operand) => vec![operand],
             InstKind::CheckedCast { object, .. } => vec![object],
             InstKind::IsInstance { object, .. } => vec![object],
+            InstKind::ClassIndex { object, .. } => vec![object],
             InstKind::Undefined | InstKind::JsonNullDynamic => vec![],
             InstKind::Retype(operand) => vec![operand],
             InstKind::IntCast(operand) => vec![operand],
