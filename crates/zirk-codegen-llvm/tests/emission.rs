@@ -462,6 +462,7 @@ fn value_field_nullable_nested_union_emits_recursive_gc_descriptor() {
     module.values.push(zirk_ir::ValueLayout {
         name: "Envelope".into(),
         fields: vec![zirk_ir::ObjectField {
+            unlisted: false,
             name: "payload".into(),
             ty: zirk_ir::IrType::Nullable(zirk_ir::Nullable::Union(inner_representation)),
         }],
@@ -478,6 +479,7 @@ fn value_field_nullable_nested_union_emits_recursive_gc_descriptor() {
         .iter()
         .enumerate()
         .map(|(index, ty)| zirk_ir::ObjectField {
+            unlisted: false,
             name: format!("payload{index}"),
             ty: *ty,
         })
@@ -526,6 +528,7 @@ fn union_gc_descriptor_guards_enum_nested_unions_by_discriminant() {
     module.enums.push(zirk_ir::EnumLayout {
         name: "PayloadChoice".into(),
         fields: vec![zirk_ir::ObjectField {
+            unlisted: false,
             name: "nested".into(),
             ty: zirk_ir::IrType::Union(inner_representation),
         }],
@@ -544,6 +547,7 @@ fn union_gc_descriptor_guards_enum_nested_unions_by_discriminant() {
         .iter()
         .enumerate()
         .map(|(index, ty)| zirk_ir::ObjectField {
+            unlisted: false,
             name: format!("payload{index}"),
             ty: *ty,
         })
@@ -2915,6 +2919,7 @@ fn mutex_with_emits_runtime_adapter_result_and_rooted_nested_captures() {
             ValueLayout {
                 name: "NestedCapture".into(),
                 fields: vec![ObjectField {
+                    unlisted: false,
                     name: "text".into(),
                     ty: IrType::String,
                 }],
@@ -2922,6 +2927,7 @@ fn mutex_with_emits_runtime_adapter_result_and_rooted_nested_captures() {
             ValueLayout {
                 name: "Payload".into(),
                 fields: vec![ObjectField {
+                    unlisted: false,
                     name: "text".into(),
                     ty: IrType::String,
                 }],
@@ -3018,6 +3024,7 @@ fn mutex_new_emits_typed_allocation_and_roots_nested_payload_references() {
         values: vec![ValueLayout {
             name: "Payload".into(),
             fields: vec![ObjectField {
+                unlisted: false,
                 name: "text".into(),
                 ty: IrType::String,
             }],
@@ -3153,6 +3160,7 @@ fn borrowed_value_field_projection_emits_typed_gep_access() {
         values: vec![ValueLayout {
             name: "Payload".into(),
             fields: vec![ObjectField {
+                unlisted: false,
                 name: "count".into(),
                 ty: IrType::Int(IntWidth::I32),
             }],
