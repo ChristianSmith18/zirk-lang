@@ -1,0 +1,14 @@
+{
+  "lock_version": 3,
+  "packages": {
+    "demo.framework": {
+      "name": "demo.framework",
+      "version": "1.0.0",
+      "source": "local",
+      "locator": "path:framework",
+      "revision": null,
+      "hash": "sha256:28f8c5903576db9cb545f1890dbc290d038f09b9ac8e13d35f3cb09e98aeea71",
+      "package_root": "src/package.zrk"
+    }
+  }
+}

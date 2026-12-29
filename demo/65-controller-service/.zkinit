@@ -5,3 +5,6 @@ project {
     entry: "src/main.zrk";
 }
 requires { network.listen; }
+dependencies {
+    demo.framework: { from: "path:framework"; version: "=1.0.0"; }
+}

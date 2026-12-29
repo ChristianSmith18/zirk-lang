@@ -19258,6 +19258,103 @@ fn dependency_consent_authorizes_neither_the_application_nor_another_dependency(
     );
 }
 
+/// A dependency's wrapper reads the variable and then runs the application's
+/// function, which reads it too. `next` is called directly by one decorator and
+/// kept as a value by the other.
+fn wrapper_requester_fixture(name: &str) -> (PathBuf, PathBuf) {
+    let alpha = r#"import { Env } from std.environment;
+import { stdout } from std.io;
+fn alpha_report(who: String): Void {
+    match Env.get("SHARED_VALUE") {
+        Ok(_) => stdout.println(who + " allowed");
+        Error(_) => stdout.println(who + " denied");
+    }
+}
+share fn dec Direct() {
+    function(target) { match target.transform { Wrap(wrapper) => { match target.wrap {
+        Around(next) => { alpha_report("wrapper"); return next(...); }
+        _ => {}
+    } } _ => {} } }
+    method(target) { match target.transform { Wrap(wrapper) => { match target.wrap {
+        Around(next) => { alpha_report("wrapper"); return next(...); }
+        _ => {}
+    } } _ => {} } }
+}
+share fn dec Kept() {
+    function(target) { match target.transform { Wrap(wrapper) => { match target.wrap {
+        Around(next) => {
+            alpha_report("wrapper");
+            inmut kept: Fn(String) => Int32 = next;
+            return kept(who);
+        }
+        _ => {}
+    } } _ => {} } }
+}
+"#;
+    let app = r#"import { Direct, Kept } from acme.alpha;
+import { Env } from std.environment;
+import { stdout } from std.io;
+fn report(who: String): Int32 {
+    match Env.get("SHARED_VALUE") {
+        Ok(_) => stdout.println(who + " allowed");
+        Error(_) => stdout.println(who + " denied");
+    }
+    return 1;
+}
+@Direct fn direct(who: String): Int32 {
+    match Env.get("SHARED_VALUE") {
+        Ok(_) => stdout.println(who + " allowed");
+        Error(_) => stdout.println(who + " denied");
+    }
+    return report("called by " + who);
+}
+@Kept fn kept(who: String): Int32 {
+    match Env.get("SHARED_VALUE") {
+        Ok(_) => stdout.println(who + " allowed");
+        Error(_) => stdout.println(who + " denied");
+    }
+    return 1;
+}
+class Reader {
+    construct() {}
+    @Direct read(who: String): Int32 {
+        match Env.get("SHARED_VALUE") {
+            Ok(_) => stdout.println(who + " allowed");
+            Error(_) => stdout.println(who + " denied");
+        }
+        return 1;
+    }
+}
+mut first = direct("function");
+mut second = Reader().read("method");
+mut third = kept("kept");
+"#;
+    two_package_project(name, app, alpha, "")
+}
+
+#[test]
+fn a_wrapped_function_keeps_the_authority_of_its_own_package() {
+    let expected = |wrapper: &str, app: &str| {
+        format!(
+            "wrapper {wrapper}\nfunction {app}\ncalled by function {app}\n\
+             wrapper {wrapper}\nmethod {app}\n\
+             wrapper {wrapper}\nkept {app}\n"
+        )
+    };
+    let (project, home) = wrapper_requester_fixture("wrapper_application_consent");
+    seed_shared_value_consent(&project, &home, "local");
+    assert_eq!(
+        run_with_shared_value(&project, &home),
+        expected("denied", "allowed")
+    );
+    let (project, home) = wrapper_requester_fixture("wrapper_dependency_consent");
+    seed_shared_value_consent(&project, &home, "acme.alpha");
+    assert_eq!(
+        run_with_shared_value(&project, &home),
+        expected("allowed", "denied")
+    );
+}
+
 /// Each way of reaching a dependency's native `_exit`, which ends the process
 /// with status 7 if it ever runs.
 fn native_consent_fixture(name: &str) -> (PathBuf, PathBuf) {

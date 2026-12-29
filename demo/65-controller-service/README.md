@@ -10,10 +10,14 @@ from the application. Every value a handler receives is checked first:
 - `POST /items` reads a JSON body into the class `NewItem`, through the codec
   the compiler generates for it.
 
+The decorators come from the package in `framework/`. The compiler knows
+nothing about them: they only describe routes, parameters, and providers.
+
 Run the service, which answers three requests on `127.0.0.1:18765`. The first
 run asks for consent to that address:
 
 ```sh
+zirk install
 zirk run .
 ```
 

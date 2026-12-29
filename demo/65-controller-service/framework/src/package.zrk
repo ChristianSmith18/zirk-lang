@@ -1,3 +1,5 @@
+package demo.framework;
+
 share class ProviderDescriptor {
     construct(
         public token: String,

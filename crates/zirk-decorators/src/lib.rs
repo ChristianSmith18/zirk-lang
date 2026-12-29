@@ -8289,10 +8289,13 @@ fn declare_wrapper_layers(
                 .map(|name| TypeRef::new(name, target))
         })
     };
-    // Every declaration needs a span of its own, inside the target's file.
+    // Every declaration needs a span of its own, inside the target's file. It
+    // is not empty: the span of a function names the package that asks for its
+    // permissions, and an empty one would leave the target's own code asking
+    // as the package of the decorator that called it.
     let span = |index: usize| {
         let start = target.start + index as u32 + 1;
-        Span::in_file(target.file, start, start)
+        Span::in_file(target.file, start, target.end.max(start + 1))
     };
     if wrapper.target_kind == DecoratorTargetKind::Function {
         let Some(function) = program

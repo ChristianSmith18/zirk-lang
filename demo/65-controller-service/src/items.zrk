@@ -1,4 +1,4 @@
-import { Body, Cookie, Get, Header, Path, Post, Provide, ProvideDepends, Query, no_strings } from "./framework";
+import { Body, Cookie, Get, Header, Path, Post, Provide, ProvideDepends, Query, no_strings } from demo.framework;
 import { HTTPResponse } from std.http;
 import { JSONCodec } from std.json;
 

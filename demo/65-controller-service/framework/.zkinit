@@ -1,0 +1,6 @@
+project {
+    name: "demo.framework";
+    version: "1.0.0";
+    type: package;
+    root: "src/package.zrk";
+}
