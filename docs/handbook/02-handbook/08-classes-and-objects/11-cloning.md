@@ -61,9 +61,22 @@ instances, stay the same objects in the copy, so `map[key]` and
 `set.contains(item)` still find them. Text keys and elements are copies.
 
 A class that declares `clone()` returning its own type is copied by that method
-when its instances are elements or map values, once for each element that holds
-the instance. An instance reached through a field, a tuple or an enum payload is
-copied field by field.
+wherever the collection holds one of its instances: as an element or map value,
+or inside a tuple, enum payload, union, nullable or nested collection that is
+one. It is called once for each place that holds the instance. A field of a
+class instance is copied with its class, field by field. A type that contains
+itself and also reaches a declared `clone()` cannot be cloned in a collection.
+
+## Cloning through a base class
+
+`value.clone()` follows the class of the variable, and elements of a collection
+follow the same rule with their element type:
+
+- If that class declares `clone()`, the call is dispatched like any method, so a
+  subclass override runs.
+- Otherwise the instance is copied field by field as the class it really is. A
+  `clone()` that only a subclass declares is not used, and every subclass must be
+  `Clone`.
 
 ---
 

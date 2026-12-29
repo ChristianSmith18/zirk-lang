@@ -256,6 +256,13 @@ fn weak_cell_descriptor() -> *mut c_void {
     (&raw const zirk_rt_weak_cell_descriptor) as *mut c_void
 }
 
+/// Whether an object of this kind cannot be copied byte for byte: it releases
+/// something held outside the heap when it dies, or the collector tracks it by
+/// address.
+pub(crate) fn is_uncopyable(descriptor: *mut c_void) -> bool {
+    descriptor == weak_cell_descriptor() || native_drop(descriptor).is_some()
+}
+
 #[inline]
 pub(crate) fn string_descriptor() -> *mut c_void {
     zirk_rt_string_descriptor.as_ptr() as *mut c_void

@@ -2621,6 +2621,14 @@ impl TypeNames for Names<'_> {
     }
 }
 
+/// What the walk over the shape of a collection's contents has seen.
+#[derive(Default)]
+struct HeldWalk {
+    open: Vec<Base>,
+    recursive: bool,
+    declared: bool,
+}
+
 type KeyofMemo = RefCell<HashMap<(Type, Option<Type>, Option<u32>), Type>>;
 
 struct Checker<'a> {
@@ -21398,32 +21406,81 @@ impl<'a> Checker<'a> {
     /// it. Map keys and set elements are not asked: class instances among them
     /// stay shared, because lookup is by identity.
     fn cloneable_in_collection(&mut self, ty: Type) -> bool {
+        let mut walk = HeldWalk::default();
+        // A declared `clone()` is called from code written out for the shape
+        // of the value, so that shape cannot contain itself.
+        self.cloneable_part(ty, &mut walk) && !(walk.recursive && walk.declared)
+    }
+
+    fn cloneable_part(&mut self, ty: Type, walk: &mut HeldWalk) -> bool {
         let ty = ty.without_null();
         match ty.base {
             Base::Array(id) => {
                 let element = self.array_types[id as usize];
-                self.cloneable_in_collection(element)
+                self.cloneable_part(element, walk)
             }
             Base::List(id) => {
                 let element = self.list_types[id as usize];
-                self.cloneable_in_collection(element)
+                self.cloneable_part(element, walk)
             }
             Base::Map(id) => {
                 let value = self.map_types[id as usize].value;
-                self.cloneable_in_collection(value)
+                self.cloneable_part(value, walk)
             }
             Base::Set(_) | Base::Unknown => true,
             Base::Tuple(id) => self.tuple_types[id as usize]
                 .elements
                 .clone()
                 .into_iter()
-                .all(|element| self.cloneable_in_collection(element)),
+                .all(|element| self.cloneable_part(element, walk)),
+            Base::Enum(_) | Base::EnumInstance(_) => {
+                if walk.open.contains(&ty.base) {
+                    walk.recursive = true;
+                    return true;
+                }
+                walk.open.push(ty.base);
+                let (enum_id, substitutions) = match ty.base {
+                    Base::Enum(id) => (id, Vec::new()),
+                    Base::EnumInstance(id) => {
+                        let instance = self.enum_instances[id as usize].clone();
+                        let substitutions: Vec<(u32, Type)> = self.enums[instance.enum_id as usize]
+                            .type_params
+                            .iter()
+                            .copied()
+                            .zip(instance.args.iter().copied())
+                            .collect();
+                        (instance.enum_id, substitutions)
+                    }
+                    _ => unreachable!(),
+                };
+                let fields: Vec<Type> = self.enums[enum_id as usize]
+                    .variants
+                    .iter()
+                    .flat_map(|variant| variant.associated.iter().map(|field| field.ty))
+                    .collect();
+                let eligible = fields.into_iter().all(|field| {
+                    let field = self.substitute_type(field, &substitutions);
+                    self.cloneable_part(field, walk)
+                });
+                walk.open.pop();
+                eligible
+            }
+            Base::Union(id) => self.unions[id as usize]
+                .clone()
+                .into_iter()
+                .all(|alternative| self.cloneable_part(Type::of(alternative), walk)),
             Base::Param(id) => self.native_clone.is_some_and(|clone| {
                 self.type_params[id as usize]
                     .constraints
                     .contains(&Type::of(Base::Contract(clone)))
             }),
-            Base::Class(id) if self.declares_clone(id) => {
+            // A class that declares `clone()` is copied by calling it, which
+            // needs it to answer the class held.
+            Base::Class(id) if self.classes[id as usize].method("clone").is_some() => {
+                if !self.declares_clone(id) {
+                    return false;
+                }
+                walk.declared = true;
                 let method = self.classes[id as usize].method("clone");
                 let throws = method
                     .map(|method| method.throws.clone())
@@ -21539,12 +21596,27 @@ impl<'a> Checker<'a> {
         let is_outermost = in_progress.is_empty();
         in_progress.push(id);
         let fields = self.classes[id as usize].fields.clone();
-        let eligible = fields.iter().all(|f| self.is_clone_type(f.ty, in_progress));
+        // A value of this class may be an instance of a subclass, and the
+        // copy is made of that instance.
+        let eligible = fields.iter().all(|f| self.is_clone_type(f.ty, in_progress))
+            && self
+                .direct_subclasses(id)
+                .into_iter()
+                .all(|subclass| self.class_is_clone(subclass, in_progress));
         in_progress.pop();
         if is_outermost {
             self.clone_cache.insert(id, eligible);
         }
         eligible
+    }
+
+    fn direct_subclasses(&self, id: u32) -> Vec<u32> {
+        (0..self.classes.len() as u32)
+            .filter(|&other| {
+                let class = &self.classes[other as usize];
+                class.base == Some(id) && matches!(class.kind, ClassKind::Class)
+            })
+            .collect()
     }
 
     /// Whether enum `id` derives `Clone` (roadmap Phase 7): every variant's
@@ -21611,19 +21683,34 @@ impl<'a> Checker<'a> {
     /// message (matching the `STRICT_ALIAS_VIOLATION`-style precedent of
     /// naming the concrete offending member).
     fn find_non_clone_path(&mut self, ty: Type) -> String {
+        self.non_clone_path(ty, &mut Vec::new())
+    }
+
+    fn non_clone_path(&mut self, ty: Type, seen: &mut Vec<u32>) -> String {
         if ty.nullable {
-            return self.find_non_clone_path(ty.without_null());
+            return self.non_clone_path(ty.without_null(), seen);
         }
         match ty.base {
             Base::Class(id) => {
                 if self.class_implements_resource(id) {
                     return format!("`{}` (it implements `Resource<E>`)", self.name(ty));
                 }
+                if seen.contains(&id) {
+                    return format!("`{}`", self.name(ty));
+                }
+                seen.push(id);
+                for subclass in self.direct_subclasses(id) {
+                    if !seen.contains(&subclass) && !self.class_is_clone(subclass, &mut Vec::new())
+                    {
+                        let deeper = self.non_clone_path(Type::of(Base::Class(subclass)), seen);
+                        return format!("subclass of `{}`: {deeper}", self.name(ty));
+                    }
+                }
                 let fields = self.classes[id as usize].fields.clone();
                 for f in &fields {
                     let mut probe = Vec::new();
                     if !self.is_clone_type(f.ty, &mut probe) {
-                        let deeper = self.find_non_clone_path(f.ty);
+                        let deeper = self.non_clone_path(f.ty, seen);
                         return format!("field `{}` of `{}`, {deeper}", f.name, self.name(ty));
                     }
                 }
@@ -21635,7 +21722,7 @@ impl<'a> Checker<'a> {
                     for field in variant.associated {
                         let mut probe = Vec::new();
                         if !self.is_clone_type(field.ty, &mut probe) {
-                            let deeper = self.find_non_clone_path(field.ty);
+                            let deeper = self.non_clone_path(field.ty, seen);
                             return format!(
                                 "variant `{}` field `{}` of `{}`, {deeper}",
                                 variant.name,
@@ -21661,7 +21748,7 @@ impl<'a> Checker<'a> {
                         let field_ty = self.substitute_type(field.ty, &substitutions);
                         let mut probe = Vec::new();
                         if !self.is_clone_type(field_ty, &mut probe) {
-                            let deeper = self.find_non_clone_path(field_ty);
+                            let deeper = self.non_clone_path(field_ty, seen);
                             return format!(
                                 "variant `{}` field `{}` of `{}`, {deeper}",
                                 variant.name,
@@ -21678,7 +21765,7 @@ impl<'a> Checker<'a> {
                 for (index, element) in elements.into_iter().enumerate() {
                     let mut probe = Vec::new();
                     if !self.is_clone_type(element, &mut probe) {
-                        let deeper = self.find_non_clone_path(element);
+                        let deeper = self.non_clone_path(element, seen);
                         return format!("tuple element {index}, {deeper}");
                     }
                 }
@@ -21690,7 +21777,7 @@ impl<'a> Checker<'a> {
                     let alternative_ty = Type::of(alternative);
                     let mut probe = Vec::new();
                     if !self.is_clone_type(alternative_ty, &mut probe) {
-                        let deeper = self.find_non_clone_path(alternative_ty);
+                        let deeper = self.non_clone_path(alternative_ty, seen);
                         return format!(
                             "union alternative `{}`, {deeper}",
                             self.name(alternative_ty)

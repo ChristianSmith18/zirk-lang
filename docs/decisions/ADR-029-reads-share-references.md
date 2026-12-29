@@ -27,9 +27,12 @@ as copies.
 
 An element or map value must be `Clone`; a type parameter needs
 `T from Clone`. When an element or map value is an instance of a class that
-declares `clone()` returning that class, the collection clone calls it, once
-for each element that holds the instance. A slice makes a new collection with
-the same elements.
+declares `clone()` returning that class, the collection clone calls it, also
+through a tuple, enum payload, union or nullable that holds it, once for each
+place that holds the instance. A clone through a class variable follows that
+class: a declared `clone()` is dispatched, and otherwise the instance is copied
+as the class it is, so every subclass must be `Clone`. A slice makes a new
+collection with the same elements.
 
 The rules of `inmut::strict` do not change.
 

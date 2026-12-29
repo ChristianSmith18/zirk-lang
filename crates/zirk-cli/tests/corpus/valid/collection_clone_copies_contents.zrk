@@ -3,7 +3,8 @@ import { List, Map, Set } from std.collections;
 
 // A collection clone copies what the collection holds: one copy per source
 // object, at any depth. Map keys and set elements that are matched by identity
-// stay the same objects.
+// stay the same objects. A declared `clone()` is called wherever a value of its
+// class is held, and a class value is copied by the class it really is.
 
 class Node {
     mut name: String;
@@ -38,6 +39,126 @@ class Account {
 enum Shape {
     Empty,
     Named(node: Node),
+}
+
+enum Held {
+    Nothing,
+    One(tag: Tag),
+}
+
+class Tag {
+    mut copies: Int32;
+
+    construct() {
+        this.copies = 0;
+    }
+
+    clone(): Tag {
+        mut copy = Tag();
+        copy.copies = this.copies + 1;
+        return copy;
+    }
+}
+
+class Animal {
+    mut name: String;
+
+    construct(name: String) {
+        this.name = name;
+    }
+
+    speak(): String {
+        return this.name;
+    }
+
+    clone(): Animal {
+        return Animal(this.name);
+    }
+}
+
+class Dog extends Animal {
+    construct() {
+        super("dog");
+    }
+
+    #override speak(): String {
+        return "woof";
+    }
+
+    #override clone(): Animal {
+        return Dog();
+    }
+}
+
+class Plain {
+    mut id: Int32;
+
+    construct() {
+        this.id = 1;
+    }
+
+    label(): String {
+        return "plain";
+    }
+}
+
+class Fancy extends Plain {
+    mut extra: String;
+
+    construct() {
+        super();
+        this.extra = "fancy";
+    }
+
+    #override label(): String {
+        return this.extra;
+    }
+}
+
+fn parts(): Void {
+    mut tag = Tag();
+    mut tuples: Array<Tuple<Tag, Int32 >> = [(tag, 1)];
+    mut tuplesCopy = tuples.clone();
+    mut nested: List<Tuple<Tuple<List<Tag>, Int32>, Int32 >> = [(([tag], 1), 2)];
+    mut nestedCopy = nested.clone();
+    mut absent: Tag? = tag;
+    mut maybe: Array<Tuple<Tag?, Int32 >> = [(absent, 1)];
+    mut maybeCopy = maybe.clone();
+    stdout.println(
+        "parts: {tuplesCopy[0][0].copies} {nestedCopy[0][0][0][0].copies} {maybeCopy[0][0]?.copies}",
+    );
+
+    mut held: List<Held> = [Held.Nothing, Held.One(tag)];
+    mut heldCopy = held.clone();
+    match heldCopy[1] {
+        Held.One(copied) => {
+            stdout.println("payload: {copied.copies} {tag.copies}");
+        }
+        Held.Nothing => { }
+    }
+
+    mut mixed: List<Int32 | Tag> = [1, tag];
+    mut mixedCopy = mixed.clone();
+    mut alternative = mixedCopy[1];
+    if alternative is Tag {
+        stdout.println("alternative: {alternative.copies}");
+    }
+}
+
+fn subclasses(): Void {
+    mut dog: Animal = Dog();
+    mut animals: Array<Animal> = [dog];
+    mut animalsCopy = animals.clone();
+    stdout.println(
+        "declared: {dog.clone().speak()} {animalsCopy[0].speak()} {animalsCopy[0] is dog}",
+    );
+
+    mut fancy: Plain = Fancy();
+    mut plains: Array<Plain> = [fancy];
+    mut plainsCopy = plains.clone();
+    stdout.println(
+        "derived: {fancy.clone().label()} {plainsCopy[0].label()} {plainsCopy[0] is fancy}",
+    );
 }
 
 fn repeated(): Void {
@@ -154,6 +275,8 @@ fn main(): Void {
         nested();
         aggregates();
         keys();
+        parts();
+        subclasses();
         try {
             declared();
         } catch InvalidArgumentError(error) {

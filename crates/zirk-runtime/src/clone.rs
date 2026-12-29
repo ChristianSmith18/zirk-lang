@@ -204,6 +204,12 @@ unsafe fn shallow_clone(
         return copy;
     }
 
+    // What holds something outside the heap, or is known to the collector by
+    // its address, has no copy.
+    if crate::collector::is_uncopyable(descriptor) {
+        crate::failure::zirk_rt_clone_unsupported();
+    }
+
     // `align` is never read back from a live object (design D1 of
     // `fase-4e-colector-mark-sweep`: only `size` is in the header) and
     // `crate::collector::allocation_align` substitutes its own fixed
@@ -258,6 +264,20 @@ mod tests {
         field_count: usize,
     ) -> *mut c_void {
         unsafe { collector::synthetic_object_for_tests(descriptor, field_count * 8) }
+    }
+
+    #[test]
+    fn what_holds_something_outside_the_heap_has_no_copy() {
+        for descriptor in [
+            crate::channel::channel_descriptor(),
+            crate::deque::deque_descriptor(),
+            crate::priority_queue::priority_queue_descriptor(),
+            crate::object::object_descriptor(),
+            crate::object::dynamic_value_descriptor(),
+        ] {
+            assert!(collector::is_uncopyable(descriptor));
+        }
+        assert!(!collector::is_uncopyable(collector::string_descriptor()));
     }
 
     #[test]

@@ -38829,17 +38829,43 @@ impl<'a> FunctionLowering<'a> {
     /// Whether cloning a value of `ty` held in a collection runs a declared
     /// `clone()`.
     fn runs_declared_clone(&self, ty: IrType) -> bool {
-        match ty {
-            IrType::Object(id) => self.declared_clone(id).is_some(),
-            IrType::Nullable(inner) => self.runs_declared_clone(inner.inner()),
-            IrType::Array(id) => self.runs_declared_clone(self.module.array_types[id as usize]),
-            IrType::List(id) => self.runs_declared_clone(self.module.list_types[id as usize]),
-            IrType::Map(id) => self.runs_declared_clone(self.module.map_types[id as usize].1),
-            _ => false,
-        }
+        self.runs_declared_clone_in(ty, &mut Vec::new())
     }
 
-    /// The clone of an element or map value.
+    fn runs_declared_clone_in(&self, ty: IrType, seen: &mut Vec<IrType>) -> bool {
+        if seen.contains(&ty) {
+            return false;
+        }
+        seen.push(ty);
+        let parts: Vec<IrType> = match ty {
+            IrType::Object(id) => return self.declared_clone(id).is_some(),
+            IrType::Nullable(inner) => vec![inner.inner()],
+            IrType::Array(id) => vec![self.module.array_types[id as usize]],
+            IrType::List(id) => vec![self.module.list_types[id as usize]],
+            IrType::Map(id) => vec![self.module.map_types[id as usize].1],
+            IrType::Value(id) => self.module.values[id as usize]
+                .fields
+                .iter()
+                .map(|field| field.ty)
+                .collect(),
+            IrType::Enum(id) => self.module.enums[id as usize]
+                .fields
+                .iter()
+                .map(|field| field.ty)
+                .collect(),
+            IrType::Union(representation) => self
+                .module
+                .union_type_for_representation(representation)
+                .map(|(_, layout)| layout.alternatives.clone())
+                .unwrap_or_default(),
+            _ => return false,
+        };
+        parts
+            .into_iter()
+            .any(|part| self.runs_declared_clone_in(part, seen))
+    }
+
+    /// The clone of an element or map value, or of a part of one.
     fn lower_held_clone(&mut self, value: Operand, ty: IrType, span: Span) -> Operand {
         let declared = match ty {
             IrType::Object(id) => self.declared_clone(id),
@@ -38865,7 +38891,59 @@ impl<'a> FunctionLowering<'a> {
             IrType::Array(_) | IrType::List(_) | IrType::Map(_) => {
                 self.lower_collection_clone(value, ty, span)
             }
+            IrType::Set(_) => self.emit(InstKind::Clone(value), ty, span),
+            IrType::Value(id) => self.lower_clone_fields(value, id, ty, true, span),
+            IrType::Enum(id) => self.lower_clone_enum(value, id, ty, true, span),
+            IrType::Union(representation) => {
+                self.lower_clone_union(value, representation, ty, true, span)
+            }
             _ => self.lower_clone_value(value, ty, span),
+        }
+    }
+
+    /// Rebuilds an aggregate from the clone of each of its fields.
+    fn lower_clone_fields(
+        &mut self,
+        value: Operand,
+        id: u32,
+        ty: IrType,
+        held: bool,
+        span: Span,
+    ) -> Operand {
+        let field_tys: Vec<IrType> = self.module.values[id as usize]
+            .fields
+            .iter()
+            .map(|f| f.ty)
+            .collect();
+        let slot = self.spill(value, ty, span);
+        let mut cloned = Vec::with_capacity(field_tys.len());
+        for (index, field_ty) in field_tys.iter().copied().enumerate() {
+            let whole = self.emit(InstKind::Load(slot), ty, span);
+            let field = self.emit(
+                InstKind::LoadField {
+                    object: whole,
+                    index: index as u32,
+                },
+                field_ty,
+                span,
+            );
+            let copy = self.lower_part_clone(field, field_ty, held, span);
+            // A later field's clone may call user code or allocate.
+            cloned.push(self.spill(copy, field_ty, span));
+        }
+        let fields = cloned
+            .into_iter()
+            .zip(field_tys)
+            .map(|(slot, field_ty)| self.emit(InstKind::Load(slot), field_ty, span))
+            .collect();
+        self.emit(InstKind::BuildValue { class: id, fields }, ty, span)
+    }
+
+    fn lower_part_clone(&mut self, value: Operand, ty: IrType, held: bool, span: Span) -> Operand {
+        if held {
+            self.lower_held_clone(value, ty, span)
+        } else {
+            self.lower_clone_value(value, ty, span)
         }
     }
 
@@ -39066,31 +39144,10 @@ impl<'a> FunctionLowering<'a> {
                 ty,
                 span,
             ),
-            IrType::Value(id) => {
-                let field_tys: Vec<IrType> = self.module.values[id as usize]
-                    .fields
-                    .iter()
-                    .map(|f| f.ty)
-                    .collect();
-                let mut fields = Vec::with_capacity(field_tys.len());
-                let slot = self.spill(value, ty, span);
-                for (index, field_ty) in field_tys.iter().copied().enumerate() {
-                    let whole = self.emit(InstKind::Load(slot), ty, span);
-                    let field = self.emit(
-                        InstKind::LoadField {
-                            object: whole,
-                            index: index as u32,
-                        },
-                        field_ty,
-                        span,
-                    );
-                    fields.push(self.lower_clone_value(field, field_ty, span));
-                }
-                self.emit(InstKind::BuildValue { class: id, fields }, ty, span)
-            }
-            IrType::Enum(id) => self.lower_clone_enum(value, id, ty, span),
+            IrType::Value(id) => self.lower_clone_fields(value, id, ty, false, span),
+            IrType::Enum(id) => self.lower_clone_enum(value, id, ty, false, span),
             IrType::Union(representation) => {
-                self.lower_clone_union(value, representation, ty, span)
+                self.lower_clone_union(value, representation, ty, false, span)
             }
             _ => value,
         }
@@ -39105,6 +39162,7 @@ impl<'a> FunctionLowering<'a> {
         value: Operand,
         enum_id: u32,
         ty: IrType,
+        held: bool,
         span: Span,
     ) -> Operand {
         let source = self.spill(value, ty, span);
@@ -39163,8 +39221,14 @@ impl<'a> FunctionLowering<'a> {
                     field_tys[i],
                     span,
                 );
-                fields.push(self.lower_clone_value(field, field_tys[i], span));
+                let copy = self.lower_part_clone(field, field_tys[i], held, span);
+                fields.push(self.spill(copy, field_tys[i], span));
             }
+            let fields = fields
+                .into_iter()
+                .zip(field_tys)
+                .map(|(slot, &field_ty)| self.emit(InstKind::Load(slot), field_ty, span))
+                .collect();
             let rebuilt = self.emit(
                 InstKind::BuildEnum {
                     enum_id,
@@ -39198,6 +39262,7 @@ impl<'a> FunctionLowering<'a> {
         value: Operand,
         representation: u32,
         ty: IrType,
+        held: bool,
         span: Span,
     ) -> Operand {
         let (union_id, layout) = self
@@ -39247,7 +39312,7 @@ impl<'a> FunctionLowering<'a> {
                 alternative_ty,
                 span,
             );
-            let cloned = self.lower_clone_value(payload, alternative_ty, span);
+            let cloned = self.lower_part_clone(payload, alternative_ty, held, span);
             let rebuilt = self.emit(
                 InstKind::UnionInject {
                     union_id,

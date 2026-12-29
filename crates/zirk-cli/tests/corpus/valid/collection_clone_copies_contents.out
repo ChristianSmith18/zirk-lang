@@ -6,6 +6,11 @@ aggregates: original
 map: [1] [1, 2]
 set: 1 2 true
 text: ada Ada
+parts: 1 1 1
+payload: 1 0
+alternative: 1
+declared: woof woof false
+derived: fancy fancy false
 declared: 2 2 false
 held: 2 false
 refused bob
@@ -18,6 +23,11 @@ aggregates: original
 map: [1] [1, 2]
 set: 1 2 true
 text: ada Ada
+parts: 1 1 1
+payload: 1 0
+alternative: 1
+declared: woof woof false
+derived: fancy fancy false
 declared: 2 2 false
 held: 2 false
 refused bob
@@ -30,6 +40,11 @@ aggregates: original
 map: [1] [1, 2]
 set: 1 2 true
 text: ada Ada
+parts: 1 1 1
+payload: 1 0
+alternative: 1
+declared: woof woof false
+derived: fancy fancy false
 declared: 2 2 false
 held: 2 false
 refused bob

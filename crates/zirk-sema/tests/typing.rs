@@ -13631,3 +13631,65 @@ fn a_strict_atomic_is_captured_by_every_parallel_boundary() {
         accepted(program);
     }
 }
+
+/// A clone is made of the instance a value holds, so every subclass it may be
+/// has to be cloneable, and what a collection holds has to be copiable.
+#[test]
+fn a_clone_accounts_for_the_classes_and_shapes_a_value_may_have() {
+    let weak = "class Target {} class Base { mut n: Int32; }
+         class Sub extends Base { mut link: Weak<Target>?; }";
+    let rejected_programs = [
+        format!("{weak}\nfn main(): Void {{ mut a = Base(); mut b = a.clone(); }}"),
+        format!("{weak}\nfn main(): Void {{ mut a: Array<Base> = []; mut b = a.clone(); }}"),
+        format!(
+            "{weak}\nclass Holder {{ mut held: Base?; }}
+             fn main(): Void {{ mut a = Holder(); mut b = a.clone(); }}"
+        ),
+        // A `clone()` answering another class cannot fill the collection.
+        "class Base { clone(): Base { return Base(); } } class Sub extends Base {}
+         fn main(): Void { mut a: Array<Sub> = []; mut b = a.clone(); }"
+            .to_string(),
+        // A declared `clone()` reached through a shape that contains itself.
+        "class Tag { clone(): Tag { return Tag(); } }
+         enum Tree { Leaf(tag: Tag), Node(kids: List<Tree>) }
+         fn main(): Void { mut a: Array<Tree> = []; mut b = a.clone(); }"
+            .to_string(),
+    ];
+    for program in &rejected_programs {
+        rejected(program);
+    }
+    let accepted_programs = [
+        "class Base { mut n: Int32; } class Sub extends Base { mut m: Int32; }
+         class Holder { mut held: Base?; }
+         fn main(): Void { mut a: Array<Base> = []; mut b = a.clone(); mut c = Holder(); mut d = c.clone(); }",
+        // A declared `clone()` is what a value of the class calls.
+        "class Target {}
+         class Base { clone(): Base { return Base(); } }
+         class Sub extends Base { mut link: Weak<Target>?; }
+         fn main(): Void { mut a: Array<Base> = []; mut b = a.clone(); mut c = Base(); mut d = c.clone(); }",
+        "class Item { mut n: Int32; }
+         enum Tree { Leaf(item: Item), Node(kids: List<Tree>) }
+         fn main(): Void { mut a: Array<Tree> = []; mut b = a.clone(); }",
+    ];
+    for program in accepted_programs {
+        accepted(program);
+    }
+}
+
+/// A declared `clone()` may answer its receiver, wherever the collection holds
+/// it.
+#[test]
+fn a_declared_clone_held_in_an_aggregate_is_followed() {
+    let class = "class Item { mut n: Int32; clone(): Item { return this; } }
+         enum Held { One(item: Item) }";
+    let programs = [
+        "inmut::strict a: Array<Tuple<Item, Int32>> = []; mut b = a.clone(); mut d = b[0][0]; d.n = 1;",
+        "inmut::strict a: Array<Held> = []; mut b = a.clone();
+         match b[0] { Held.One(item) => { mut d = item; d.n = 1; } }",
+        "inmut::strict a: Array<Item | Int32> = []; mut b = a.clone();
+         mut d = b[0]; if d is Item { d.n = 1; }",
+    ];
+    for body in programs {
+        rejected(&format!("{class}\nfn main(): Void {{ {body} }}"));
+    }
+}
