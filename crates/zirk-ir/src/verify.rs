@@ -230,9 +230,14 @@ fn stack_overflow_blocks(function: &Function) -> HashSet<BlockId> {
         .collect()
 }
 
-/// Whether an instruction may cross a scheduler, host-blocking, shared-runtime,
-/// or GC/safepoint boundary while a BorrowedView is live. Direct calls to
-/// module functions are handled by `direct_call_effects` below.
+/// Whether an instruction may suspend, block, spawn or reach the host while a
+/// BorrowedView is live. Direct calls to module functions are handled by
+/// `direct_call_effects` below.
+///
+/// Building a value is not one of them, although it may collect: the collector
+/// moves nothing, the caller keeps the cell that holds the payload rooted for
+/// the whole callback, and whoever waits for the lock is parked or blocked
+/// where a collection does not wait for it.
 fn has_intrinsic_borrow_boundary(kind: &InstKind) -> bool {
     matches!(
         kind,
@@ -257,17 +262,8 @@ fn has_intrinsic_borrow_boundary(kind: &InstKind) -> bool {
             | InstKind::ProjectGlobalWatchNext { .. }
             | InstKind::ProjectGlobalWatchClose { .. }
             | InstKind::ThreadRun { .. }
-            | InstKind::SafepointPoll
-            | InstKind::Alloc(_)
-            | InstKind::ObjectNew
             | InstKind::AtomicNew { .. }
-            | InstKind::MakeClosure { .. }
             | InstKind::MakeCallable { .. }
-            | InstKind::Concat { .. }
-            | InstKind::ConcatParts(_)
-            | InstKind::Repeat { .. }
-            | InstKind::ToString(_)
-            | InstKind::Float128Format { .. }
             | InstKind::Println(_)
             | InstKind::Print(_)
             | InstKind::PrintlnStderr(_)
@@ -408,33 +404,20 @@ fn has_intrinsic_borrow_boundary(kind: &InstKind) -> bool {
             | InstKind::WeakFrom(_)
             | InstKind::WeakUpgrade(_)
             | InstKind::Clone(_)
-            | InstKind::ArrayNew { .. }
-            | InstKind::ListNew { .. }
-            | InstKind::DequeNew { .. }
-            | InstKind::DequePushFront { .. }
-            | InstKind::DequePushBack { .. }
             | InstKind::DequePopFront(_)
             | InstKind::DequePopBack(_)
             | InstKind::DequeClear(_)
-            | InstKind::MapNew { .. }
-            | InstKind::SetNew { .. }
             | InstKind::MapKeys(_)
             | InstKind::MapSortedKeys(_)
             | InstKind::MapValues(_)
             | InstKind::MapEntries(_)
-            | InstKind::ListAdd { .. }
-            | InstKind::ListInsert { .. }
             | InstKind::ListRemove { .. }
             | InstKind::ListRemoveValue { .. }
-            | InstKind::ArrayClone { .. }
-            | InstKind::ListClone { .. }
-            | InstKind::MapSet { .. }
             | InstKind::MapRemove { .. }
             | InstKind::MapClear(_)
             | InstKind::SetValues(_)
             | InstKind::SetSortedElements(_)
             | InstKind::SetRemove { .. }
-            | InstKind::SetAdd { .. }
             | InstKind::SetClear(_)
             | InstKind::SetOperation { .. }
             | InstKind::ArraySlice { .. }

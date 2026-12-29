@@ -108,6 +108,7 @@ const EXCLUDED: &[(&str, &str)] = &[
         "`unsafe` journal blocks",
     ),
     ("mutex_with_exception_unlock", "type Mutex"),
+    ("mutex_union_in_with", "type Mutex"),
     ("mutex_with_mutates_payload", "type Mutex"),
     ("parallel_adapter", "`parallel` regions"),
     ("parallel_cores_option", "`parallel` regions"),

@@ -24132,7 +24132,7 @@ impl<'a> Checker<'a> {
         // their lexical borrow ends at that read. Reference and aggregate
         // projections retain the region and continue through the escape
         // checks below.
-        let mut ty = if ty.borrowed_scope().is_some() && is_borrowed_scalar_value(ty) {
+        let mut ty = if ty.borrowed_scope().is_some() && self.is_copied_from_borrowed_view(ty) {
             without_borrowed_scope(ty)
         } else {
             ty
@@ -24157,6 +24157,9 @@ impl<'a> Checker<'a> {
                     && ty.borrowed_scope() == scope
             });
             let scalar_value_operation = (match expr {
+                // A type test reads which member the value holds and answers
+                // with a `Boolean`; nothing of the view survives it.
+                Expr::Binary(binary) if binary.op == BinaryOp::Is => true,
                 Expr::Binary(binary) => {
                     is_borrowed_scalar_value(ty)
                         && self
@@ -31436,6 +31439,17 @@ impl<'a> Checker<'a> {
         }
 
         captures
+    }
+
+    /// Whether reading `ty` through a borrowed view copies the whole value: a
+    /// scalar, or a union whose every member is one.
+    fn is_copied_from_borrowed_view(&self, ty: Type) -> bool {
+        match ty.base {
+            Base::Union(id) => self.unions[id as usize]
+                .iter()
+                .all(|&member| member == Base::Null || is_borrowed_scalar_value(Type::of(member))),
+            _ => is_borrowed_scalar_value(ty),
+        }
     }
 
     fn borrowed_view_escape(&mut self, span: Span, destination: &str) {
