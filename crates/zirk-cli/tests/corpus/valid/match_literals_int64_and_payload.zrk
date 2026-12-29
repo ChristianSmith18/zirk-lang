@@ -1,0 +1,29 @@
+import { stdout } from std.io;
+
+enum E { A(n: Int64, s: String), B }
+
+fn pick(x: Int64): String {
+    return match x {
+        5000000000 => "big",
+        -5000000000 => "neg",
+        7 => "seven",
+        _ => "other",
+    };
+}
+
+fn which(e: E): String {
+    return match e {
+        E.A(5000000000, _) => "big",
+        E.A(1, "a") => "one-a",
+        E.A(_, _) => "a",
+        E.B => "b",
+    };
+}
+
+fn main(): Void {
+    stdout.println("{pick(5000000000)} {pick(-5000000000)} {pick(7)} {pick(705032704)}");
+    stdout.println("{which(E.A(5000000000, "x"))} {which(E.A(1, "a"))}");
+    stdout.println("{which(E.A(1, "b"))} {which(E.B)}");
+}
+
+main();

@@ -20582,11 +20582,18 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 self.builder.build_return(None).expect("empty return");
             }
             ir::Terminator::Return(Some(operand)) => {
-                let value = self.operand(*operand);
+                // A `Never` function has no value to hand back, only the
+                // placeholder its propagating exit names.
+                let carries = self
+                    .builder
+                    .get_insert_block()
+                    .and_then(|block| block.get_parent())
+                    .is_some_and(|function| function.get_type().get_return_type().is_some());
+                let value = carries.then(|| self.operand(*operand));
                 self.pop_gc_frame();
                 self.report_failure(false);
                 self.builder
-                    .build_return(Some(&value as &dyn BasicValue))
+                    .build_return(value.as_ref().map(|value| value as &dyn BasicValue))
                     .expect("return with a value");
             }
             ir::Terminator::Cancel => {

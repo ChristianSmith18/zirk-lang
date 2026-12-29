@@ -1,0 +1,41 @@
+import { stdout } from std.io;
+import { List, Map, Set, Deque, Queue, Stack, PriorityQueue } from std.collections;
+
+class Box {
+    mut items: List<Int32>?;
+    mut pair: Tuple<Int32, String>?;
+    construct() { this.items = null; this.pair = null; }
+}
+
+fn list(): List<Int32>? { return null; }
+fn array(): Array<Int32>? { return null; }
+fn map(): Map<String, Int32>? { return null; }
+fn set(): Set<Int32>? { return null; }
+fn deque(): Deque<Int32>? { return null; }
+fn queue(): Queue<Int32>? { return null; }
+fn stack(): Stack<Int32>? { return null; }
+fn ordered(): PriorityQueue<Int32>? { return null; }
+fn pair(): Tuple<Int32, String>? { return null; }
+fn cell(): Atomic<Int32>? { return null; }
+
+fn show(x: List<Int32>? = null): Void {
+    if x != null { stdout.println("{x.length} {x[0]}"); } else { stdout.println("absent"); }
+}
+
+fn main(): Void {
+    stdout.println("{list() == null} {array() == null} {map() == null} {set() == null}");
+    stdout.println("{deque() == null} {queue() == null} {stack() == null} {ordered() == null}");
+    stdout.println("{pair() == null} {cell() == null}");
+    show();
+    mut some: List<Int32> = [3];
+    show(some);
+    mut box = Box();
+    stdout.println("{box.items == null} {box.pair?.length}");
+    box.items = some;
+    box.pair =(1, "a");
+    stdout.println("{box.items?.length} {box.pair == null}");
+    mut t = box.pair;
+    if t != null { stdout.println("{t[0]} {t[1]}"); }
+}
+
+main();

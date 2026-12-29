@@ -3089,3 +3089,57 @@ fn a_cloned_set_still_holds_the_elements_of_a_strict_original() {
         }
     }
 }
+
+#[test]
+fn a_subclass_runs_the_field_initializers_of_a_class_from_a_dependency() {
+    let dir = workspace("inherited-dependency-initializer");
+    let app = dir.join("application");
+    let package = dir.join("package");
+    std::fs::create_dir_all(app.join("src")).expect("create application source root");
+    std::fs::create_dir_all(package.join("src")).expect("create package source root");
+    std::fs::write(
+        app.join(".zkinit"),
+        "project { name: \"field.client\"; version: \"0.1.0\"; type: application; entry: \"src/main.zrk\"; }\n\
+         dependencies { acme.models: { from: \"path:../package\"; version: \"^1.0\"; } }\n",
+    )
+    .expect("write client manifest");
+    std::fs::write(
+        app.join("src/main.zrk"),
+        "import { stdout } from std.io;\n\
+         import { Base } from acme.models::api;\n\
+         class Child extends Base {}\n\
+         fn main(): Void { inmut child: Child = Child(); stdout.println(\"{child.value}\"); }\n\
+         main();",
+    )
+    .expect("write client");
+    std::fs::write(
+        package.join(".zkinit"),
+        "project { name: \"acme.models\"; version: \"1.0.0\"; type: package; root: \"src/package.zrk\"; }\n\
+         source \"src\";\n",
+    )
+    .expect("write package manifest");
+    std::fs::write(
+        package.join("src/package.zrk"),
+        "package acme.models;\nshare mod api from \"./api\";",
+    )
+    .expect("write package root module");
+    std::fs::write(
+        package.join("src/api.zrk"),
+        "fn helper(): Int32 { return 41; }\n\
+         share class Base { mut value: Int32 = helper() + 1; construct() {} }\n",
+    )
+    .expect("write package API");
+    lock_local_dependency(&app, "acme.models", "../package");
+
+    let output = Command::new(compiler())
+        .args(["run", "."])
+        .current_dir(&app)
+        .output()
+        .expect("run the client");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim_end(), "42");
+}
