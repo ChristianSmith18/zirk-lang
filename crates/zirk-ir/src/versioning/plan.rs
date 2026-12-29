@@ -39,6 +39,8 @@ pub(super) struct Loop {
     pub(super) strip: Option<Strip>,
     /// Set when its copy runs groups of turns side by side.
     pub(super) jam: Option<Jam>,
+    /// Set when its copy takes two turns at a time.
+    pub(super) pair: Option<Pair>,
 }
 
 /// How a loop is cut into blocks of turns.
@@ -465,6 +467,7 @@ impl Forest<'_> {
                 polls: true,
                 strip: None,
                 jam: None,
+                pair: None,
             });
         }
 
@@ -473,6 +476,7 @@ impl Forest<'_> {
         // The variable that holds the array of each of those, which an access
         // may reach through variables that only pass it along.
         let mut arrays = HashMap::new();
+        let mut indexes = HashMap::new();
         let mut proven = Vec::new();
         let wide = IrType::Int(IntWidth::I64);
         for &id in &outer.blocks {
@@ -507,6 +511,7 @@ impl Forest<'_> {
                         let array = terms.of(id, receiver);
                         let index = terms.of(id, index).filter(|t| t.moves().is_some());
                         if let (Some(Term::Variable(array)), Some(index)) = (array, index) {
+                            indexes.insert((id, at), (array, index.clone()));
                             accesses.push((array, index));
                             unchecked.insert((id, at));
                             arrays.insert((id, at), array);
@@ -544,6 +549,7 @@ impl Forest<'_> {
         if !alone {
             self.cut(&mut loops, &members, &writes, &unchecked, &proven);
             plan_jams(shape, &mut loops, &arrays);
+            plan_pairs(shape, &mut loops, &indexes, &proven);
         }
         let span = shape.block(outer.header).instructions.first()?.span;
         Some(Plan {

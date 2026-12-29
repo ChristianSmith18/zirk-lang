@@ -1,0 +1,38 @@
+import { stdout } from std.io;
+
+class Node<T> {
+    v: T;
+
+    construct(v: T) {
+        this.v = v;
+    }
+
+    get(): T {
+        return this.v;
+    }
+
+    same(other: Node<T>): Node<T> {
+        return other;
+    }
+
+    copy(): Node<T> {
+        return Node<T>(this.v);
+    }
+}
+
+fn pick<T>(value: T): T {
+    return value;
+}
+
+fn main(): Void {
+    inmut b = Node<String>("q");
+    inmut c = Node<Int32>(4);
+    stdout.println(b.same(b).get());
+    stdout.println("{c.copy().get()}");
+
+    stdout.println("{pick<Int32?>(2)}");
+    stdout.println("{pick<Int32?>(null)}");
+    stdout.println("{pick<String?>("s")}");
+}
+
+main();

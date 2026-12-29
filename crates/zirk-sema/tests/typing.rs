@@ -13966,3 +13966,130 @@ fn an_unknown_member_of_a_spawn_binding_is_reported() {
         assert!(output.contains(codes::UNKNOWN_MEMBER.as_str()), "{output}");
     }
 }
+
+#[test]
+fn a_narrowing_that_a_try_body_breaks_before_throwing_does_not_reach_its_handlers() {
+    let program = |handlers: &str, after: &str| {
+        format!(
+            "class E2 implements Throwable {{ construct() {{}} message(): String {{ return \"m\"; }} \
+             code(): String {{ return \"c\"; }} cause(): Error? {{ return null; }} \
+             stack_trace(): StackTrace {{ return StackTrace(); }} }}\n\
+             fn f(c: Boolean): Void throws E2 {{\n  mut x: String? = \"a\";\n  if x != null {{\n    \
+             try {{ if c {{ x = null; throw E2(); }} }} {handlers}\n    {after}\n  }}\n}}"
+        )
+    };
+    for (handlers, after) in [
+        ("catch E2(_) { inmut n = x.length; }", ""),
+        ("catch E2(_) {}", "inmut n = x.length;"),
+        ("finally { inmut n = x.length; }", ""),
+    ] {
+        let output = rejected(&program(handlers, after));
+        assert!(output.contains("length"), "{output}");
+    }
+    accepted(&program("catch E2(_) { return; }", "inmut n = x.length;"));
+    accepted(&program("finally {}", "inmut n = x.length;"));
+    accepted(
+        "fn f(): Void {\n  mut x: String? = \"a\";\n  if x != null {\n    \
+         try { mut y = x; } catch Throwable(_) { inmut n = x.length; }\n  }\n}",
+    );
+}
+
+#[test]
+fn a_narrowing_lost_around_try_and_loops_is_not_read_as_present() {
+    let prelude = "class E2 implements Throwable { construct() {} message(): String { return \"m\"; } \
+        code(): String { return \"c\"; } cause(): Error? { return null; } \
+        stack_trace(): StackTrace { return StackTrace(); } }\n\
+        class Box { mut text: String?; construct() { this.text = \"a\"; } \
+        wipe(): Void { this.text = null; } }\n\
+        fn clear(box: Box): Void { box.text = null; }\n";
+    let local = |body: &str| {
+        format!(
+            "{prelude}fn f(c: Boolean, maybe: String?): Void throws E2 {{\n  mut x: String? = \"a\";\n  \
+             if x != null {{\n{body}\n  }}\n}}"
+        )
+    };
+    let field = |body: &str| {
+        format!(
+            "{prelude}fn f(c: Boolean, box: Box): Void throws E2 {{\n  \
+             if box.text != null {{\n{body}\n  }}\n}}"
+        )
+    };
+    let rejected_cases = [
+        // What a `finally` writes holds after it.
+        local("try {} finally { x = null; }\n inmut n = x.length;"),
+        local("try { if c { throw E2(); } } finally { x = null; }\n inmut n = x.length;"),
+        local("while c { inmut n = x.length; try {} finally { x = null; } }"),
+        local("while c { try {} finally { x = null; } }\n inmut n = x.length;"),
+        local("try {} finally { x = maybe; }\n inmut n = x.length;"),
+        local("while c { inmut n = x.length; try {} finally { x = maybe; } }"),
+        local("while c { try {} finally { x = maybe; } }\n inmut n = x.length;"),
+        local(
+            "try { if c { x = null; throw E2(); } } finally { x = maybe; }\n inmut n = x.length;",
+        ),
+        local("try { if c { x = null; throw E2(); } } finally { x = null; }\n inmut n = x.length;"),
+        local(
+            "while c { try { if c { x = null; throw E2(); } } finally { x = maybe; }\n inmut n = x.length; }",
+        ),
+        // What a `catch` wrote before leaving reaches the `finally`.
+        local(
+            "try { throw E2(); } catch E2(_) { x = null; return; } finally { inmut n = x.length; }",
+        ),
+        local(
+            "try { throw E2(); } catch E2(e) { x = null; throw e; } finally { inmut n = x.length; }",
+        ),
+        // Anything that drops a narrowing drops it for the handlers.
+        field("try { box.wipe(); throw E2(); } catch E2(_) { inmut n = box.text.length; }"),
+        field("try { clear(box); throw E2(); } catch E2(_) { inmut n = box.text.length; }"),
+        field("try { box.wipe(); } finally { inmut n = box.text.length; }"),
+        field(
+            "try { if c { clear(box); throw E2(); } } catch E2(_) {}\n inmut n = box.text.length;",
+        ),
+        // And for the next turn of a loop.
+        field("while c { inmut n = box.text.length; box.wipe(); }"),
+        field("while c { inmut n = box.text.length; clear(box); }"),
+        field(
+            "while c { try { if c { box.text = null; throw E2(); } } catch E2(_) {}\n inmut n = box.text.length; }",
+        ),
+    ];
+    let accepted_cases = [
+        local("try {} finally {}\n inmut n = x.length;"),
+        local("try {} finally { inmut n = x.length; }\n inmut n = x.length;"),
+        local("while c { try {} finally {}\n inmut n = x.length; }"),
+        field("while c { inmut n = box.text.length; stdout.println(box.text); }"),
+    ];
+    let mut wrong = Vec::new();
+    for (index, source) in rejected_cases.iter().enumerate() {
+        if !parse_and_check(source).1.has_errors() {
+            wrong.push(format!("accepted rejection case {index}"));
+        }
+    }
+    for (index, source) in accepted_cases.iter().enumerate() {
+        let sink = parse_and_check(source).1;
+        if sink.has_errors() {
+            wrong.push(format!(
+                "rejected acceptance case {index}: {}",
+                sink.render(RenderStyle::Human)
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn an_output_function_imported_from_std_io_is_reported_at_the_import() {
+    let report = rejected(
+        "import { println } from std.io;\nfn main(): Void { println(\"a\"); println(\"b\"); }",
+    );
+    assert!(
+        report.contains("`std.io` does not declare `println`"),
+        "{report}"
+    );
+    assert!(
+        report.contains("import { println } from std.io::stdout;"),
+        "{report}"
+    );
+    assert!(
+        !report.contains("is not available in this file"),
+        "{report}"
+    );
+}

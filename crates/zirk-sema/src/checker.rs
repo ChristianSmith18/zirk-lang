@@ -2677,6 +2677,8 @@ struct Checker<'a> {
     template_memo: RefCell<HashMap<String, Type>>,
     open_template_patterns: HashMap<Span, OpenTemplatePattern>,
     current_open_template_parameter: Option<Span>,
+    /// Type parameters a call gave a nullable argument for by writing it.
+    written_nullable_params: HashSet<u32>,
     failed_open_template_calls: HashSet<Span>,
     deferred_keyof_constraints: HashMap<u32, Vec<u32>>,
     deferred_indexed_accesses: HashMap<u32, (Type, u32, Span)>,
@@ -2834,6 +2836,7 @@ struct Checker<'a> {
     /// Zero means `break` and `continue` have nothing to jump out of.
     loop_depth: u32,
     loops: Vec<loop_flow::LoopFrame>,
+    tries: Vec<loop_flow::TryFrame>,
     /// Nested reusable closure bodies being checked. A capture cannot be
     /// transferred from a closure that may be invoked more than once.
     lambda_depth: u32,
@@ -3929,6 +3932,7 @@ impl<'a> Checker<'a> {
             template_memo: RefCell::new(HashMap::new()),
             open_template_patterns: HashMap::new(),
             current_open_template_parameter: None,
+            written_nullable_params: HashSet::new(),
             failed_open_template_calls: HashSet::new(),
             deferred_keyof_constraints: HashMap::new(),
             deferred_indexed_accesses: HashMap::new(),
@@ -4014,6 +4018,7 @@ impl<'a> Checker<'a> {
             in_constructor: false,
             loop_depth: 0,
             loops: Vec::new(),
+            tries: Vec::new(),
             lambda_depth: 0,
             concurrent_depth: 0,
             in_main_scope: false,
@@ -7464,6 +7469,29 @@ impl<'a> Checker<'a> {
                     if matches!(path.as_str(), "std.io" | "std.io::stdout" | "std.io::stderr" | "std.io::stdin")
             );
             for name in &import.names {
+                // `std.io` declares its streams, and the output functions are
+                // theirs: say so here, then check the calls as if imported.
+                if matches!(&import.source, ImportSource::Package { path, .. } if path == "std.io")
+                    && matches!(name.name.name.as_str(), "print" | "println")
+                {
+                    let member = name.name.name.clone();
+                    self.error(
+                        codes::UNDECLARED_NAME,
+                        name.name.span,
+                        format!("`std.io` does not declare `{member}`"),
+                        "it is a member of `std.io::stdout` and of `std.io::stderr`",
+                        Some(format!(
+                            "write `import {{ {member} }} from std.io::stdout;`"
+                        )),
+                    );
+                    self.standard_output_imports
+                        .entry(import.span.file)
+                        .or_default()
+                        .entry(member)
+                        .or_default()
+                        .insert("stdout".to_string());
+                }
+
                 // Standard modules are recorded too. They name no declaration
                 // of the crate, so they never reach the visibility check, but
                 // `use` does ask whether the file imported the name.
@@ -10757,6 +10785,17 @@ impl<'a> Checker<'a> {
         }
 
         let ids = &class.type_params;
+        // The class itself over its own parameters, as in `Box<T>`.
+        let itself = |ty: Type| {
+            matches!(ty.base, Base::Instance(inst) if {
+                let instance = &self.generic_instances[inst as usize];
+                instance.class == id
+                    && instance.args.len() == ids.len()
+                    && instance.args.iter().zip(ids).all(|(arg, &pid)| {
+                        arg.base == Base::Param(pid) && !arg.nullable
+                    })
+            })
+        };
         let direct_or_absent = |ty: Type| {
             matches!(ty.base, Base::Param(pid) if ids.contains(&pid))
                 || !self.type_references_any_param(ty, ids)
@@ -10768,7 +10807,10 @@ impl<'a> Checker<'a> {
                 .iter()
                 .all(|params| params.iter().all(|p| direct_or_absent(p.ty)))
             && class.methods.iter().all(|m| {
-                m.params.iter().all(|p| direct_or_absent(p.ty)) && direct_or_absent(m.returns)
+                m.params
+                    .iter()
+                    .all(|p| itself(p.ty) || direct_or_absent(p.ty))
+                    && (itself(m.returns) || direct_or_absent(m.returns))
                 // A method with type parameters of its own is already gated
                 // independently: `enter_type_params` reports `NOT_LOWERED`
                 // for it the same way a generic function's would, regardless
@@ -17128,6 +17170,16 @@ impl<'a> Checker<'a> {
                 self.require_visible(declared, shared, &named, "enum");
                 Some(self.resolve_enum_reference(index as u32, reference))
             } else if let Some(index) = self.class_id(&resolved).map(|i| i as usize) {
+                // A local class is registered under its own name, which is
+                // what a later stage has to look up.
+                if self
+                    .local_class_names
+                    .iter()
+                    .any(|(_, id)| *id as usize == index)
+                {
+                    self.aliases
+                        .insert(reference.span, self.classes[index].name.clone());
+                }
                 let declared = self.classes[index].span;
                 let shared = self.classes[index].shared;
                 self.record_semantic_reference(reference.span, declared, ReferenceRole::TypeUse);
@@ -22146,7 +22198,7 @@ impl<'a> Checker<'a> {
             }
             AssignTarget::Slice(slice) => {
                 if let Some(path) = self.flow_path_for_expr(&slice.receiver) {
-                    self.flow_state.invalidate(&path);
+                    self.invalidate_facts(&path, &[]);
                 }
             }
         }
@@ -23571,11 +23623,22 @@ impl<'a> Checker<'a> {
         let jumps = self.loop_jumps();
 
         let outer_pending = std::mem::take(&mut self.pending_throws);
+        // One frame follows the body and then the handlers, for `finally`.
+        self.tries.push(loop_flow::TryFrame::new(&self.flow_state));
         let body_always_returns = self.check_block(&stmt.body);
+        let broken = self.tries.last().expect("pushed above").broken().to_vec();
         let body_flow = self.flow_state.checkpoint();
         // A `catch` can be reached from anywhere in the body.
         let mut thrown_flow = body_flow.clone();
         thrown_flow.set_dead(false);
+        // What a `catch` can start from, before or after any write.
+        let mut entry_flow = incoming_flow.clone();
+        for path in &broken {
+            for state in [&mut entry_flow, &mut thrown_flow] {
+                state.invalidate(path);
+                state.record_write(path.clone(), None);
+            }
+        }
         let body_moves = self.scopes.move_snapshot();
         let body_escapees = std::mem::replace(&mut self.pending_throws, outer_pending);
         let mut exit_moves = vec![body_moves.clone()];
@@ -23631,8 +23694,8 @@ impl<'a> Checker<'a> {
             self.scopes
                 .join_moves(&[incoming_moves.clone(), body_moves.clone()]);
             self.join_flow_states(
-                &incoming_flow,
-                &[incoming_flow.clone(), thrown_flow.clone()],
+                &entry_flow,
+                &[entry_flow.clone(), thrown_flow.clone()],
                 catch.span,
             );
             let previous_catch = self.catch_type.replace(ty);
@@ -23667,13 +23730,32 @@ impl<'a> Checker<'a> {
             }
         }
 
+        let left_early = self.tries.pop().expect("the frame pushed above");
         if let Some(finally) = &stmt.finally {
             self.reject_outcome_in_finally(finally);
-            let before = self.flow_state.take_written();
+            // A `finally` also runs while an exception leaves the body or a
+            // handler, so it starts with only what holds on those paths too.
+            let after = self.flow_state.checkpoint();
+            let mut thrown = incoming_flow.clone();
+            for path in left_early.broken() {
+                thrown.invalidate(path);
+            }
+            self.join_flow_states(&thrown, &[thrown.clone(), after.clone()], finally.span);
+            self.flow_state.set_written(Default::default());
+            self.flow_state.set_dead(after.is_dead());
+            self.tries.push(loop_flow::TryFrame::new(&after));
             self.check_block(finally);
+            let ran = self.tries.pop().expect("the frame pushed above");
+            // Past it only the paths that did not throw go on, so what held
+            // there and was not written still holds.
+            for (path, ty) in ran.narrowed() {
+                if !ran.touched(path) {
+                    self.flow_state.restore_fact(path.clone(), *ty);
+                }
+            }
             let added = self.flow_state.take_written();
             self.apply_finally_writes(jumps, &added);
-            let mut written = before;
+            let mut written = after.written().clone();
             written.extend(added);
             self.flow_state.set_written(written);
         }
@@ -23817,7 +23899,7 @@ impl<'a> Checker<'a> {
                 // the call; unrelated locals keep their refinements.
                 for argument in &e.args {
                     if let Some(path) = self.flow_path_for_expr(&argument.value) {
-                        self.flow_state.invalidate(&path);
+                        self.invalidate_facts(&path, &[]);
                     }
                 }
                 if let Expr::Path(callee) = &*e.callee
@@ -23832,14 +23914,14 @@ impl<'a> Checker<'a> {
                     if let Some(captures) = captures {
                         for capture in captures {
                             if let Some(resolved) = self.scopes.resolve(&capture.name) {
-                                self.flow_state
-                                    .invalidate(&FlowPath::local(resolved.binding.span));
+                                let path = FlowPath::local(resolved.binding.span);
+                                self.invalidate_facts(&path, &[]);
                             }
                         }
                     } else {
                         // An unknown function value may close over any local
                         // visible at this call site; forget its flow facts.
-                        self.flow_state.clear_refinements();
+                        self.forget_facts();
                     }
                 }
                 ty
@@ -31966,7 +32048,7 @@ impl<'a> Checker<'a> {
                 .filter(|property| property.readonly)
                 .map(|property| path.project(property.name))
                 .collect::<Vec<_>>();
-            self.flow_state.invalidate_preserving(&path.root(), &stable);
+            self.invalidate_facts(&path.root(), &stable);
         }
 
         if let Base::Union(id) = object.base {
@@ -39681,11 +39763,18 @@ impl<'a> Checker<'a> {
         };
 
         let fn_type = self.fn_types[id as usize].clone();
-        let arguments: Vec<Type> = expr
-            .args
-            .iter()
-            .map(|a| self.check_expr(&a.value))
-            .collect();
+        let fixed = fn_type.variadic.unwrap_or(fn_type.params.len());
+        let mut arguments = Vec::with_capacity(expr.args.len());
+        for (index, arg) in expr.args.iter().enumerate() {
+            // A collection literal takes the collection the parameter names.
+            let collection = (index < fixed && matches!(arg.value, Expr::Collection(_)))
+                .then(|| fn_type.params[index])
+                .filter(|ty| matches!(ty.base, Base::Array(_) | Base::List(_)));
+            let previous_expected = self.expected_type;
+            self.expected_type = collection.or(previous_expected);
+            arguments.push(self.check_expr(&arg.value));
+            self.expected_type = previous_expected;
+        }
 
         // A closure value has no parameter names to match against.
         for arg in &expr.args {
@@ -40239,6 +40328,9 @@ impl<'a> Checker<'a> {
             for (&type_param, type_arg) in signature.type_params.iter().zip(expr.type_args.iter()) {
                 let resolved = self.resolve_type(type_arg);
                 seed.insert(type_param, resolved);
+                if resolved.nullable {
+                    self.written_nullable_params.insert(type_param);
+                }
             }
         }
 
@@ -40410,6 +40502,9 @@ impl<'a> Checker<'a> {
                 substitution.entry(id).or_insert(actual.without_null());
             }
             Base::Param(id) => match substitution.get(&id) {
+                // A written `<T?>` takes an argument that is present.
+                Some(&solved)
+                    if self.written_nullable_params.contains(&id) && solved.accepts(actual) => {}
                 Some(&solved) if solved != actual => {
                     let a = self.name(solved);
                     let b = self.name(actual);
@@ -41405,6 +41500,13 @@ impl<'a> Checker<'a> {
                         if u.op == UnaryOp::Neg
                             && matches!(&*u.operand, Expr::Float(_) | Expr::Int(_))
                 );
+            // A collection literal takes the collection the parameter names,
+            // once no type parameter is left to infer from the literal itself.
+            let literal_hint = hint.is_some_and(|t| {
+                matches!(t.base, Base::Array(_) | Base::List(_))
+                    && matches!(&arg.value, Expr::Collection(_))
+                    && !self.type_contains_symbolic_param(t, &mut HashSet::new())
+            });
             self.expected_type = hint.filter(|t| {
                 !defer_symbolic_enum_hint && {
                     arg_is_numeric_literal
@@ -41450,6 +41552,7 @@ impl<'a> Checker<'a> {
                                 | Base::Instance(_)
                                 | Base::ContractInstance(_)
                         ) && matches!(&arg.value, Expr::Call(_) | Expr::Field(_)))
+                        || literal_hint
                 }
             });
             if parameter_index.is_some_and(|index| {

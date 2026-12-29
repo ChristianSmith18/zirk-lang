@@ -3228,3 +3228,25 @@ fn an_entry_main_that_nothing_calls_is_warned_about() {
         assert_eq!(stderr.contains("W0467"), warned, "{name}: {stderr}");
     }
 }
+
+#[test]
+fn a_strict_url_can_be_requested_and_followed() {
+    let source = r#"import { HTTP, HTTPClient, HTTPEventStream, HTTPHeaders, HTTPMethod, HTTPRedirectPolicy, URL } from std.http;
+
+fn send(client: HTTPClient, url: URL): Void {
+    inmut::strict blocked = url;
+    mut empty: Array<Byte> = [];
+    _ = client.request(HTTPMethod.Get, blocked, empty, HTTPHeaders.create());
+    _ = client.request_following(HTTPMethod.Get, blocked, empty, HTTPHeaders.create(), HTTPRedirectPolicy.Never);
+    _ = client.get_following(blocked);
+    _ = HTTP.get_following(blocked);
+    _ = HTTP.query_following(blocked, "q");
+    _ = HTTPEventStream.connect_with_reconnect(blocked);
+}
+"#;
+    let dir = workspace("strict_url_request");
+    let path = dir.join("main.zrk");
+    std::fs::write(&path, source).expect("write the program");
+    let (success, _, stderr) = zirk_check(&path, "strict_url_request_check");
+    assert!(success, "{stderr}");
+}

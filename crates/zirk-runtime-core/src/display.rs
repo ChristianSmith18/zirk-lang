@@ -16,6 +16,12 @@ pub const SECRET_PAYLOAD_FIELD: &str = "__secret_payload";
 /// lists, reads, or serializes it.
 pub const CONCEALED_FIELD_TAG: u32 = u32::MAX;
 
+/// In the table of list element types: each element is a `Dynamic` box.
+pub const LIST_ELEMENT_BOXED: u32 = u32::MAX - 1;
+
+/// In that table: the runtime cannot tell what the elements are.
+pub const LIST_ELEMENT_UNKNOWN: u32 = u32::MAX;
+
 /// Characters that would let a value leave its own line, drive the terminal,
 /// reorder the text around it, or be there without being seen: every control,
 /// format, separator, private-use, and unassigned character but the ASCII

@@ -2907,3 +2907,159 @@ main();
 "#;
     assert_parity("array_of_enums", program, "nothing\none 7\none 2\n");
 }
+
+#[test]
+fn json_stringify_writes_the_fields_of_a_class_instance() {
+    assert_parity(
+        "json_class_fields",
+        r#"import { stdout } from std.io;
+import { JSON } from std.json;
+
+class Leaf {
+    public x: Int32 = 1;
+    construct() {}
+}
+
+class Base {
+    public id: Int64;
+    public tag: String?;
+
+    construct() {
+        this.id = 7;
+        this.tag = null;
+    }
+}
+
+class Tree extends Base {
+    public child: Leaf;
+    public maybe: Leaf?;
+    public none: Leaf?;
+    public s: String?;
+    public n: Int32?;
+    public missing: Int32?;
+    public f: Float64?;
+    public flag: Boolean?;
+    public c: Char?;
+
+    construct() {
+        super();
+        this.child = Leaf();
+        this.maybe = Leaf();
+        this.none = null;
+        this.s = "s";
+        this.n = 2;
+        this.missing = null;
+        this.f = 1.5;
+        this.flag = true;
+        this.c = 'z';
+    }
+}
+
+fn main(): Void {
+    try {
+        stdout.println(JSON.stringify(Tree()));
+    } catch JsonConversionError(error) {
+        stdout.println(error.message());
+    }
+}
+main();
+"#,
+        r#"{"id":7,"tag":null,"child":{"x":1},"maybe":{"x":1},"none":null,"s":"s","n":2,"missing":null,"f":1.5,"flag":true,"c":"z"}
+"#,
+    );
+}
+
+#[test]
+fn a_multiple_assignment_writes_into_lists_arrays_fields_and_objects() {
+    assert_parity(
+        "multiple_assignment_into_elements",
+        r#"import { stdout } from std.io;
+
+class Point {
+    mut x: Int32;
+
+    construct() {
+        this.x = 0;
+    }
+}
+
+fn traced(label: String, value: Int32): Int32 {
+    stdout.println(label);
+    return value;
+}
+
+fn main(): Void {
+    mut xs: List<Int32> = [1, 2, 3];
+    mut p = Point();
+    mut a = 0;
+
+    xs[traced("first index", 0)], p.x, a = traced("first value", 7), traced("second value", 8), xs[1];
+    stdout.println("{xs[0]} {p.x} {a}");
+
+    xs[0], xs[2] = xs[2], xs[0];
+    stdout.println("{xs[0]} {xs[1]} {xs[2]}");
+
+    mut texts: Array<String> = ["a", "b"];
+    texts[0], texts[1] = texts[1], texts[0];
+    stdout.println(texts[0] + texts[1]);
+
+    mut bag: Object = { left: 1, right: 2 };
+    bag["left"], bag["right"] = bag["right"], bag["left"];
+    stdout.println("{bag["left"] as Int32} {bag["right"] as Int32}");
+}
+main();
+"#,
+        r#"first value
+second value
+first index
+7 8 2
+3 2 7
+ba
+2 1
+"#,
+    );
+}
+
+#[test]
+fn a_fractional_number_converts_to_its_text() {
+    assert_parity(
+        "string_of_fractional_numbers",
+        r#"import { stdout } from std.io;
+
+fn main(): Void {
+    mut d = 1.25;
+    mut typed: String = String(1.5);
+    stdout.println(typed);
+    typed = String(d);
+    stdout.println(typed);
+    stdout.println(String(2.25));
+    stdout.println("{String(d)} and {String(0.5)}");
+
+    inmut wide: Float64 = 1.5;
+    inmut narrow: Float32 = 0.5;
+    mut fromWide: String = String(wide);
+    stdout.println("{fromWide} {String(narrow)}");
+
+    inmut exact: Decimal = 10.5;
+    stdout.println(String(exact));
+}
+main();
+"#,
+        r#"1.5
+1.25
+2.25
+1.25 and 0.5
+1.5 0.5
+10.5
+"#,
+    );
+}
+
+#[test]
+fn json_stringify_writes_the_elements_of_a_typed_list_field() {
+    assert_parity(
+        "json_list_fields",
+        include_str!("corpus/valid/json_list_fields.zrk"),
+        include_str!("corpus/valid/json_list_fields.out"),
+    );
+}

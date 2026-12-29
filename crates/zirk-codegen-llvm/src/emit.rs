@@ -33,6 +33,7 @@ use zirk_ir as ir;
 use zirk_runtime_core::collections::CollectionHashEq;
 use zirk_runtime_core::permission_grant::APPLICATION_REQUESTER;
 
+mod leaf;
 mod levels;
 mod places;
 
@@ -728,6 +729,9 @@ fn emit_inner<'ctx>(
             strings: &strings,
             read_only_literals: Default::default(),
             optimized,
+            unchecked_leaf: optimized
+                && debug.is_none()
+                && leaf::needs_no_check(context, module, function),
             places: Default::default(),
             stack_strings: if optimized {
                 ir::stack_strings(module, function)
@@ -785,7 +789,7 @@ fn emit_inner<'ctx>(
 
     builder.unset_current_debug_location();
     if let Some(entry) = functions.get(ENTRYPOINT) {
-        emit_c_entrypoint(context, &builder, &llvm, &runtime, *entry);
+        emit_c_entrypoint(context, &builder, &llvm, &runtime, *entry, module);
     }
 
     if let Some(debug) = &debug {
@@ -2150,6 +2154,62 @@ fn declare_extern_fn<'ctx>(
     declared
 }
 
+/// Tells the runtime what each list type holds: a value that reaches it
+/// behind a tag carries the list's type id, never its element's.
+///
+/// One `[tag, size]` pair per list id, in id order.
+fn register_list_elements<'ctx>(
+    context: &'ctx Context,
+    builder: &Builder<'ctx>,
+    llvm: &LlvmModule<'ctx>,
+    runtime: &runtime::Runtime<'ctx>,
+    module: &ir::Module,
+) {
+    use zirk_runtime_core::display::{LIST_ELEMENT_BOXED, LIST_ELEMENT_UNKNOWN};
+    if module.list_types.is_empty() {
+        return;
+    }
+    let word = context.i64_type();
+    let entries: Vec<_> = module
+        .list_types
+        .iter()
+        .map(|&element| {
+            let llvm_type = llvm_type_in(
+                context,
+                element,
+                &module.closures,
+                &module.values,
+                &module.enums,
+            );
+            let tag = match element {
+                ir::IrType::Dynamic => Some(LIST_ELEMENT_BOXED),
+                ir::IrType::Union(_) => None,
+                _ => element.dynamic_tag(),
+            };
+            let (tag, size) = match (tag, llvm_type.and_then(|ty| ty.size_of())) {
+                (Some(tag), Some(size)) => (tag, size),
+                _ => (LIST_ELEMENT_UNKNOWN, word.const_zero()),
+            };
+            word.const_array(&[word.const_int(u64::from(tag), false), size])
+        })
+        .collect();
+    let table = word.array_type(2).const_array(&entries);
+    let global = llvm.add_global(table.get_type(), None, "zk.list.elements");
+    global.set_initializer(&table);
+    global.set_constant(true);
+    global.set_linkage(Linkage::Private);
+    builder
+        .build_call(
+            runtime.register_list_elements,
+            &[
+                global.as_pointer_value().into(),
+                word.const_int(entries.len() as u64, false).into(),
+            ],
+            "",
+        )
+        .expect("call to register the list element types");
+}
+
 /// Emits the C `main` the operating system invokes.
 ///
 /// It materializes the lifecycle in `ZIRK_RUNTIME_SPEC.md` section 2: the
@@ -2161,6 +2221,7 @@ fn emit_c_entrypoint<'ctx>(
     llvm: &LlvmModule<'ctx>,
     runtime: &runtime::Runtime<'ctx>,
     zirk_main: FunctionValue<'ctx>,
+    module: &ir::Module,
 ) {
     let i32_type = context.i32_type();
     let main = llvm.add_function(
@@ -2175,6 +2236,7 @@ fn emit_c_entrypoint<'ctx>(
     builder
         .build_call(runtime.init, &[], "")
         .expect("call to the runtime initializer");
+    register_list_elements(context, builder, llvm, runtime, module);
     // `zirk_main` runs as the body of the cooperative executor's root task
     // (`ADR-017`) rather than being called directly, so a `main` that spawns
     // tasks is driven to completion before this returns.
@@ -2270,6 +2332,8 @@ struct FunctionEmitter<'ctx, 'a> {
     functions: &'a HashMap<String, FunctionValue<'ctx>>,
     /// Whether the function being emitted pushed a shadow-stack frame.
     has_gc_frame: bool,
+    /// Whether the function leaves out its stack check; see [`leaf`].
+    unchecked_leaf: bool,
     /// The variants that take the stack limit, by function, with the cycle
     /// each belongs to.
     passing: &'a HashMap<&'a str, (usize, FunctionValue<'ctx>)>,
@@ -9843,8 +9907,9 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
 
             ir::InstKind::HasPendingException => Some(self.has_pending_exception().into()),
 
-            // A level's frame is part of the one already checked.
-            ir::InstKind::StackExhausted if self.is_level() => {
+            // A level's frame is part of the one already checked, and a small
+            // leaf's fits below the limit of its caller's.
+            ir::InstKind::StackExhausted if self.is_level() || self.unchecked_leaf => {
                 Some(self.context.bool_type().const_zero().into())
             }
 
