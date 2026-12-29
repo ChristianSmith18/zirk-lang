@@ -23669,6 +23669,7 @@ impl<'a> Checker<'a> {
             Expr::Binary(e) => self.check_binary(e, expected),
             Expr::Call(e) => {
                 let ty = self.check_call(e, expected);
+                self.reject_adapter_mutex_captures(e);
                 // Calls may retain or mutate values passed across the call
                 // boundary. Invalidate only paths that actually escape into
                 // the call; unrelated locals keep their refinements.
@@ -35222,6 +35223,31 @@ impl<'a> Checker<'a> {
             "use a lambda whose top-level operation is `+`, `*`, `&`, `|`, `^`, `&&`, or `||`, or use `reduce_ordered` to preserve sequential grouping",
             None,
         );
+    }
+
+    /// A `.parallel` callback runs on the worker pool, where a `Mutex` cannot
+    /// be captured, as at the other parallel boundaries.
+    fn reject_adapter_mutex_captures(&mut self, call: &CallExpr) {
+        let Expr::Field(field) = &*call.callee else {
+            return;
+        };
+        if !self.sequence_receiver_is_parallel(&field.object) {
+            return;
+        }
+        for arg in &call.args {
+            let Expr::Lambda(lambda) = &arg.value else {
+                continue;
+            };
+            let Some(info) = self.lambdas.get(&lambda.span).cloned() else {
+                continue;
+            };
+            let mutexes: Vec<Capture> = info
+                .captures
+                .into_iter()
+                .filter(|capture| matches!(capture.ty.base, Base::Mutex(_)))
+                .collect();
+            self.check_capture_boundary(lambda.span, "`.parallel` callback", &mutexes);
+        }
     }
 
     /// Whether a chained receiver originates at `collection.parallel`.

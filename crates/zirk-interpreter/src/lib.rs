@@ -9813,9 +9813,10 @@ impl<'module> Interpreter<'module> {
             // As for a union: the slot holds the first variant's tag, as
             // zeroed native memory does, until the source writes it.
             IrType::Enum(layout) => {
-                let fields = vec![Value::Undefined; self.module.enums[layout as usize].fields.len()];
-                let size = std::mem::size_of::<HeapEntry>()
-                    + fields.len() * std::mem::size_of::<Value>();
+                let fields =
+                    vec![Value::Undefined; self.module.enums[layout as usize].fields.len()];
+                let size =
+                    std::mem::size_of::<HeapEntry>() + fields.len() * std::mem::size_of::<Value>();
                 self.heap
                     .allocate(
                         HeapEntry::Enum {

@@ -13758,3 +13758,19 @@ fn a_tuple_clone_requires_clone_elements() {
          fn main(): Void {{ mut c = (1, (2, \"x\")); mut d = c.clone(); }}"
     ));
 }
+
+#[test]
+fn a_parallel_adapter_callback_does_not_capture_a_mutex() {
+    let setup =
+        "inmut::strict count: Mutex<Int32> = Mutex(0); inmut::strict all: List<Int32> = [1];";
+    for call in [
+        "all.parallel.for_each((n: Int32): Void => { count.with((v: Int32): Int32 => v); });",
+        "mut out = all.parallel.map((n: Int32): Int32 => count.with((v: Int32): Int32 => v));",
+        "mut out = all.parallel.map((n: Int32): Int32 => n).filter((n: Int32): Boolean => { count.with((v: Int32): Int32 => v); return true; });",
+    ] {
+        rejected(&format!("fn main(): Void {{ {setup} {call} }}"));
+    }
+    accepted(&format!(
+        "fn main(): Void {{ {setup} all.for_each((n: Int32): Void => {{ count.with((v: Int32): Int32 => v); }}); }}"
+    ));
+}
