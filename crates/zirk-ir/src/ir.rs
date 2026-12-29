@@ -914,13 +914,20 @@ pub struct ClosureLayout {
 }
 
 impl Module {
-    /// Whether code of this module creates a `Weak<T>`.
-    pub fn creates_weak_references(&self) -> bool {
+    /// Whether code of this module can tell how long a reference is kept: it
+    /// creates a `Weak<T>`, or takes a pointer to a field, which is an address
+    /// inside an object that does not keep the object alive by itself.
+    pub fn observes_reference_lifetime(&self) -> bool {
         self.functions
             .iter()
             .flat_map(|function| &function.blocks)
             .flat_map(|block| &block.instructions)
-            .any(|instruction| matches!(instruction.kind, InstKind::WeakFrom(_)))
+            .any(|instruction| {
+                matches!(
+                    instruction.kind,
+                    InstKind::WeakFrom(_) | InstKind::PointerFromField { .. }
+                )
+            })
     }
 
     /// Derives the target-independent tag, payload, alignment, and reference

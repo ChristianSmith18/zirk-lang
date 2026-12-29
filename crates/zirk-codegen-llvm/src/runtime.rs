@@ -495,6 +495,9 @@ pub mod symbols {
     /// `InstKind::JournalRecordSlot`/`JournalRecordField` lower to this same
     /// symbol, address and length already resolved by codegen.
     pub const JOURNAL_RECORD: &str = "zirk_rt_journal_record";
+    /// Keeps an object alive while a journal that recorded one of its fields is
+    /// open.
+    pub const JOURNAL_KEEP: &str = "zirk_rt_journal_keep";
     /// Durably commits a journal: discards the undo log without restoring
     /// (design D1) — `InstKind::JournalCommit`'s own lowering.
     pub const JOURNAL_COMMIT: &str = "zirk_rt_journal_commit";
@@ -1067,6 +1070,8 @@ pub struct Runtime<'ctx> {
     pub journal_begin: FunctionValue<'ctx>,
     /// `zirk_rt_journal_record` (design D1/D3).
     pub journal_record: FunctionValue<'ctx>,
+    /// `zirk_rt_journal_keep`.
+    pub journal_keep: FunctionValue<'ctx>,
     /// `zirk_rt_journal_commit` (design D1).
     pub journal_commit: FunctionValue<'ctx>,
     /// `zirk_rt_journal_rollback` (design D1/D2).
@@ -2902,6 +2907,11 @@ pub fn declare<'ctx>(context: &'ctx Context, module: &Module<'ctx>) -> Runtime<'
         void.fn_type(&[ptr.into(), ptr.into(), i64.into()], false),
         external,
     );
+    let journal_keep = module.add_function(
+        symbols::JOURNAL_KEEP,
+        void.fn_type(&[ptr.into(), ptr.into()], false),
+        external,
+    );
     let journal_commit = module.add_function(
         symbols::JOURNAL_COMMIT,
         void.fn_type(&[ptr.into()], false),
@@ -4443,6 +4453,7 @@ pub fn declare<'ctx>(context: &'ctx Context, module: &Module<'ctx>) -> Runtime<'
         clone_callable,
         journal_begin,
         journal_record,
+        journal_keep,
         journal_commit,
         journal_rollback,
         native_slice_validate,

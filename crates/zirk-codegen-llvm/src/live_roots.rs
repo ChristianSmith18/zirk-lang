@@ -14,12 +14,50 @@
 //! pointer, keeps its arguments in the caller's frame.
 //!
 //! A reference is rooted as long as it is going to be used, not as long as a
-//! variable holds it. Only a program with `Weak<T>` can tell the two apart, and
-//! such a program is left to [`crate::roots`].
+//! variable holds it. A program can tell the two apart with `Weak<T>`, or with
+//! `Pointer.from` on a field, whose result is an address inside the object that
+//! the collector does not take for it; such a program is left to
+//! [`crate::roots`], where a variable holds its object until its scope ends.
 //!
 //! The collector ignores a word that is not the address of an object, so rooting
 //! a pointer that turns out to be something else costs a little time and nothing
-//! more. Missing one is memory corruption, so every pointer counts.
+//! more. Missing one is memory corruption, so every pointer counts, and so does
+//! every number computed from one.
+//!
+//! # Addresses inside an object
+//!
+//! The collector finds an object only by the address it starts at. A value or a
+//! stack slot here can hold an address inside one in these cases only:
+//!
+//! - arithmetic on the address, in the same function: it roots the object the
+//!   arithmetic started from, also through a `phi` or a `select`;
+//! - a runtime call in [`INTERIOR`], which roots what it was passed;
+//! - a `Pointer` to a field, and whatever is built over it (a slice, an offset
+//!   pointer, a field or a return value holding one): a program that makes one
+//!   is not handled here;
+//! - the value a mutex lends to its callback: the mutex keeps it, and the
+//!   caller keeps the mutex until it releases it.
+//!
+//! So a pointer that is loaded, extracted from an aggregate, received as an
+//! argument or returned by a call is either an object's own address or memory
+//! the collector does not manage.
+//!
+//! The declarations in `runtime.rs` that answer an address were looked at.
+//! [`INTERIOR`] lists those that answer one inside, or owned by, an argument:
+//! the elements of arrays, lists, deques and priority queues, and
+//! `zirk_rt_map_find_word`, whose result is in the table the map frees. The rest
+//! answer the start of an object (new or stored: the clones, slices, views of
+//! map entries, keys and values, strings, regular expression results,
+//! `zirk_rt_suppressed`, `zirk_rt_resource_transfer`), static data
+//! (`zirk_rt_contract_table`, `zirk_rt_permission_requester_swap`) or null
+//! (`zirk_rt_dependent_base`, `zirk_rt_resource_close_group`).
+//!
+//! The one runtime call that holds on to an address after it returns is
+//! `zirk_rt_journal_record`, whose rollback writes there: for a field of an
+//! object, `zirk_rt_journal_keep` is passed the object as well.
+//!
+//! A runtime entry point that waits is passed the object it waits on, never a
+//! part taken out of it, so the call itself roots it.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -30,7 +68,8 @@ use inkwell::targets::TargetMachine;
 use inkwell::values::AsValueRef;
 use llvm_sys::core::*;
 use llvm_sys::debuginfo::LLVMInstructionGetDebugLoc;
-use llvm_sys::prelude::{LLVMBuilderRef, LLVMTypeRef, LLVMValueRef};
+use llvm_sys::prelude::{LLVMBasicBlockRef, LLVMBuilderRef, LLVMTypeRef, LLVMValueRef};
+use llvm_sys::target::{LLVMABISizeOfType, LLVMOffsetOfElement, LLVMTargetDataRef};
 use llvm_sys::{LLVMOpcode, LLVMTypeKind};
 
 use crate::roots::{Set, blocks_of, called_name, instructions_of, is_safepoint};
@@ -41,10 +80,18 @@ pub(crate) fn root_live_values(module: &Module<'_>, machine: &TargetMachine) -> 
         .get_functions()
         .map(|function| function.as_value_ref())
         .collect::<Vec<_>>();
-    for &function in &functions {
-        // SAFETY: values of this module, which only this thread holds.
-        unsafe { release_private_slots(function) };
-    }
+    // The functions whose frame no longer says on its own what they keep.
+    let released = functions
+        .iter()
+        .filter(|&&function| {
+            // SAFETY: values of this module, which only this thread holds.
+            unsafe { release_private_slots(function) }
+        })
+        .map(|&function| {
+            // SAFETY: as above.
+            unsafe { crate::roots::name_of(function).to_vec() }
+        })
+        .collect::<HashSet<_>>();
     module
         .run_passes(
             "function(sroa,early-cse,simplifycfg)",
@@ -53,6 +100,8 @@ pub(crate) fn root_live_values(module: &Module<'_>, machine: &TargetMachine) -> 
         )
         .map_err(|error| error.to_string())?;
 
+    let data = machine.get_target_data();
+    let layout = data.as_mut_ptr();
     let context = module.get_context();
     // SAFETY: the builder lives as long as this call, in the module's context,
     // and every reference is to a value of the module.
@@ -68,17 +117,30 @@ pub(crate) fn root_live_values(module: &Module<'_>, machine: &TargetMachine) -> 
             .copied()
             .filter(|&function| keeps_its_arguments(function))
             .collect::<HashSet<_>>();
+        let mut outcome = Ok(());
         for function in functions {
-            root_function(function, builder, &holders);
+            outcome = root_function(function, builder, &holders, layout).and_then(|rooted| {
+                if rooted || !released.contains(crate::roots::name_of(function)) {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "`{}` lost its registrations and was not rooted",
+                        String::from_utf8_lossy(crate::roots::name_of(function))
+                    ))
+                }
+            });
+            if outcome.is_err() {
+                break;
+            }
         }
         LLVMDisposeBuilder(builder);
+        outcome
     }
-    Ok(())
 }
 
-/// The call that registers the frame of `function`, if it has one frame and
-/// registers it on entry. A function with frames of parts of its body keeps them
-/// as they were emitted.
+/// The call that registers the frame of `function`, if it has one frame,
+/// registers it on entry and can only collect while it is registered. A function
+/// with frames of parts of its body keeps them as they were emitted.
 unsafe fn frame_push(function: LLVMValueRef) -> Option<LLVMValueRef> {
     unsafe {
         let blocks = blocks_of(function);
@@ -90,7 +152,51 @@ unsafe fn frame_push(function: LLVMValueRef) -> Option<LLVMValueRef> {
                 called_name(instruction) == Some(symbols::PUSH_FRAME.as_bytes())
             });
         let push = pushes.next()?;
-        (pushes.next().is_none() && LLVMGetInstructionParent(push) == entry).then_some(push)
+        (pushes.next().is_none()
+            && LLVMGetInstructionParent(push) == entry
+            && !collects_after_pop(&blocks))
+        .then_some(push)
+    }
+}
+
+/// Whether a call that can collect can follow the pop of a frame.
+unsafe fn collects_after_pop(blocks: &[LLVMBasicBlockRef]) -> bool {
+    unsafe {
+        let pops = |instruction| called_name(instruction) == Some(symbols::POP_FRAME.as_bytes());
+        let mut after = Vec::new();
+        let successors = |block| {
+            let terminator = LLVMGetBasicBlockTerminator(block);
+            (0..LLVMGetNumSuccessors(terminator))
+                .map(move |successor| LLVMGetSuccessor(terminator, successor))
+        };
+        for &block in blocks {
+            let instructions = instructions_of(block);
+            if let Some(at) = instructions
+                .iter()
+                .position(|&instruction| pops(instruction))
+            {
+                if instructions[at + 1..]
+                    .iter()
+                    .any(|&next| is_safepoint(next))
+                {
+                    return true;
+                }
+                after.extend(successors(block));
+            }
+        }
+        let mut seen = HashSet::new();
+        while let Some(block) = after.pop() {
+            if seen.insert(block) {
+                if instructions_of(block)
+                    .into_iter()
+                    .any(|next| is_safepoint(next))
+                {
+                    return true;
+                }
+                after.extend(successors(block));
+            }
+        }
+        false
     }
 }
 
@@ -112,15 +218,7 @@ unsafe fn keeps_its_arguments(function: LLVMValueRef) -> bool {
             .into_iter()
             .take_while(|&instruction| instruction != push)
             .any(|instruction| is_safepoint(instruction));
-        let late = blocks.iter().any(|&block| {
-            instructions_of(block)
-                .into_iter()
-                .skip_while(|&instruction| {
-                    called_name(instruction) != Some(symbols::POP_FRAME.as_bytes())
-                })
-                .any(|instruction| is_safepoint(instruction))
-        });
-        !early && !late
+        !early
     }
 }
 
@@ -160,16 +258,58 @@ unsafe fn slot_of(mut address: LLVMValueRef) -> Option<LLVMValueRef> {
     }
 }
 
+/// The stack slot `address` is in and how far into it, if that is fixed.
+unsafe fn place_of(
+    mut address: LLVMValueRef,
+    layout: LLVMTargetDataRef,
+) -> Option<(LLVMValueRef, u64)> {
+    unsafe {
+        let mut offset = 0;
+        while !LLVMIsAGetElementPtrInst(address).is_null() {
+            let mut indices = Vec::new();
+            for index in 1..LLVMGetNumOperands(address) as u32 {
+                let index = LLVMGetOperand(address, index);
+                if LLVMIsAConstantInt(index).is_null() {
+                    return None;
+                }
+                indices.push(LLVMConstIntGetZExtValue(index));
+            }
+            offset += offset_of(LLVMGetGEPSourceElementType(address), &indices, layout);
+            address = LLVMGetOperand(address, 0);
+        }
+        (!LLVMIsAAllocaInst(address).is_null()).then_some((address, offset))
+    }
+}
+
+/// The bytes a `getelementptr` over `ty` with these indices moves.
+unsafe fn offset_of(mut ty: LLVMTypeRef, indices: &[u64], layout: LLVMTargetDataRef) -> u64 {
+    unsafe {
+        let mut offset = indices
+            .first()
+            .map_or(0, |&first| first * LLVMABISizeOfType(layout, ty));
+        for &index in indices.iter().skip(1) {
+            if LLVMGetTypeKind(ty) == LLVMTypeKind::LLVMStructTypeKind {
+                offset += LLVMOffsetOfElement(layout, ty, index as u32);
+                ty = LLVMStructGetTypeAtIndex(ty, index as u32);
+            } else {
+                ty = LLVMGetElementType(ty);
+                offset += index * LLVMABISizeOfType(layout, ty);
+            }
+        }
+        offset
+    }
+}
+
 /// Takes out of the frame the slots that are only loaded, stored and registered,
-/// so that LLVM may turn them into values.
-unsafe fn release_private_slots(function: LLVMValueRef) {
+/// so that LLVM may turn them into values. Says whether it took any.
+unsafe fn release_private_slots(function: LLVMValueRef) -> bool {
     unsafe {
         let Some(push) = frame_push(function) else {
-            return;
+            return false;
         };
         let table = LLVMGetOperand(push, 0);
         if LLVMIsAAllocaInst(table).is_null() {
-            return;
+            return false;
         }
         let registered = registrations(function, table);
         let stores = registered
@@ -183,9 +323,11 @@ unsafe fn release_private_slots(function: LLVMValueRef) {
             })
             .map(|&(store, _)| store)
             .collect::<Vec<_>>();
+        let released = !gone.is_empty();
         for store in gone {
             LLVMInstructionEraseFromParent(store);
         }
+        released
     }
 }
 
@@ -340,20 +482,32 @@ impl Values {
                 | LLVMOpcode::LLVMSExt
                 | LLVMOpcode::LLVMFreeze => of(0),
                 LLVMOpcode::LLVMInsertValue => both(of(0), of(1)),
-                // A number made from an address with a constant, a tag or an
-                // offset, is still about the same object.
+                // A number made from an address, tagged, shifted or packed
+                // with another, is still about the same object.
                 LLVMOpcode::LLVMAdd
                 | LLVMOpcode::LLVMSub
+                | LLVMOpcode::LLVMMul
+                | LLVMOpcode::LLVMUDiv
+                | LLVMOpcode::LLVMSDiv
+                | LLVMOpcode::LLVMURem
+                | LLVMOpcode::LLVMSRem
+                | LLVMOpcode::LLVMShl
+                | LLVMOpcode::LLVMLShr
+                | LLVMOpcode::LLVMAShr
                 | LLVMOpcode::LLVMAnd
                 | LLVMOpcode::LLVMOr
-                | LLVMOpcode::LLVMXor
-                    if !LLVMIsAConstantInt(LLVMGetOperand(value, 1)).is_null() =>
-                {
-                    of(0)
-                }
+                | LLVMOpcode::LLVMXor => both(of(0), of(1)),
+                // A pointer made from an address and an offset is inside the
+                // same object. One taken out of a number that packs several
+                // things is exactly what was put there, so it stands for itself:
+                // a pointer never keeps more than one object alive.
                 LLVMOpcode::LLVMIntToPtr => {
                     let from = of(0);
-                    if from.is_empty() { vec![value] } else { from }
+                    if from.len() == 1 && is_offset_address(LLVMGetOperand(value, 0)) {
+                        from
+                    } else {
+                        vec![value]
+                    }
                 }
                 LLVMOpcode::LLVMPHI | LLVMOpcode::LLVMSelect if is_pointer(value) => vec![value],
                 LLVMOpcode::LLVMCall if returns_interior(value) => of(0),
@@ -364,16 +518,49 @@ impl Values {
     }
 }
 
-/// Whether `call` returns an address inside the object passed first, which is
-/// then what keeps that address valid.
+/// Whether `number` is an address moved by constant offsets, also through `phi`s
+/// and `select`s.
+unsafe fn is_offset_address(number: LLVMValueRef) -> bool {
+    unsafe {
+        let mut seen = HashSet::new();
+        let mut next = vec![number];
+        let mut from_pointer = false;
+        while let Some(value) = next.pop() {
+            if LLVMIsAInstruction(value).is_null() || !seen.insert(value) {
+                continue;
+            }
+            let constant = |at| !LLVMIsAConstantInt(LLVMGetOperand(value, at)).is_null();
+            match LLVMGetInstructionOpcode(value) {
+                LLVMOpcode::LLVMPtrToInt => from_pointer = true,
+                LLVMOpcode::LLVMAdd | LLVMOpcode::LLVMSub if constant(1) => {
+                    next.push(LLVMGetOperand(value, 0));
+                }
+                LLVMOpcode::LLVMAdd if constant(0) => next.push(LLVMGetOperand(value, 1)),
+                LLVMOpcode::LLVMTrunc
+                | LLVMOpcode::LLVMZExt
+                | LLVMOpcode::LLVMSExt
+                | LLVMOpcode::LLVMFreeze => next.push(LLVMGetOperand(value, 0)),
+                LLVMOpcode::LLVMPHI | LLVMOpcode::LLVMSelect => next.extend(incoming(value)),
+                _ => return false,
+            }
+        }
+        from_pointer
+    }
+}
+
+/// The calls that answer an address inside, or owned by, the object passed
+/// first.
+const INTERIOR: [&str; 6] = [
+    crate::emit::ARRAY_ELEMENT,
+    "zirk_rt_array_element",
+    "zirk_rt_list_element",
+    "zirk_rt_deque_element",
+    "zirk_rt_priority_queue_element",
+    "zirk_rt_map_find_word",
+];
+
+/// Whether what `call` returns is kept valid by the object passed first.
 unsafe fn returns_interior(call: LLVMValueRef) -> bool {
-    const INTERIOR: [&str; 5] = [
-        crate::emit::ARRAY_ELEMENT,
-        "zirk_rt_array_element",
-        "zirk_rt_list_element",
-        "zirk_rt_deque_element",
-        "zirk_rt_priority_queue_element",
-    ];
     unsafe { called_name(call).is_some_and(|name| INTERIOR.iter().any(|at| at.as_bytes() == name)) }
 }
 
@@ -392,7 +579,51 @@ unsafe fn incoming(merge: LLVMValueRef) -> Vec<LLVMValueRef> {
 
 /// Reads the pointers of every aggregate value out of it where it is defined,
 /// and gives every merge of interior pointers a merge of their objects.
-unsafe fn values_of(function: LLVMValueRef, builder: LLVMBuilderRef) -> Values {
+unsafe fn words_of(value: LLVMValueRef) -> usize {
+    unsafe {
+        if is_integer(value) {
+            LLVMGetIntTypeWidth(LLVMTypeOf(value)).div_ceil(64).max(1) as usize
+        } else {
+            1
+        }
+    }
+}
+
+/// The 64-bit words of the integer `merge`, as pointers, read where it can first
+/// be used.
+unsafe fn read_words(
+    merge: LLVMValueRef,
+    words: usize,
+    pointer: LLVMTypeRef,
+    builder: LLVMBuilderRef,
+) -> Vec<LLVMValueRef> {
+    unsafe {
+        let mut at = LLVMGetNextInstruction(merge);
+        while !LLVMIsAPHINode(at).is_null() {
+            at = LLVMGetNextInstruction(at);
+        }
+        LLVMPositionBuilderBefore(builder, at);
+        LLVMSetCurrentDebugLocation2(builder, LLVMInstructionGetDebugLoc(at));
+        (0..words as u64)
+            .map(|word| {
+                let ty = LLVMTypeOf(merge);
+                let mut value = merge;
+                if word > 0 {
+                    let shift = LLVMConstInt(ty, word * 64, 0);
+                    value = LLVMBuildLShr(builder, value, shift, c"word".as_ptr());
+                }
+                if LLVMGetIntTypeWidth(ty) > 64 {
+                    let context = LLVMGetTypeContext(ty);
+                    let narrow = LLVMInt64TypeInContext(context);
+                    value = LLVMBuildTrunc(builder, value, narrow, c"word".as_ptr());
+                }
+                LLVMBuildIntToPtr(builder, value, pointer, c"word".as_ptr())
+            })
+            .collect()
+    }
+}
+
+unsafe fn values_of(function: LLVMValueRef, builder: LLVMBuilderRef) -> Result<Values, String> {
     unsafe {
         let blocks = blocks_of(function);
         let mut fields = HashMap::new();
@@ -453,6 +684,18 @@ unsafe fn values_of(function: LLVMValueRef, builder: LLVMBuilderRef) -> Values {
             })
             .collect::<Vec<_>>();
         let pointer = LLVMPointerTypeInContext(LLVMGetTypeContext(LLVMTypeOf(function)), 0);
+        // Answered in program order, a long chain of arithmetic is not walked
+        // by recursion from its end.
+        let prime = |values: &Values| {
+            for &block in &blocks {
+                for instruction in instructions_of(block) {
+                    values.roots(instruction);
+                }
+            }
+        };
+        prime(&values);
+        // The merges whose own words are their roots, and those words.
+        let mut gathering = HashSet::new();
         loop {
             let mut changed = false;
             for &merge in &merges {
@@ -465,10 +708,34 @@ unsafe fn values_of(function: LLVMValueRef, builder: LLVMBuilderRef) -> Values {
                     }
                 }
                 let have = values.merged.get(&merge).map_or(0, Vec::len);
-                if needed <= have {
+                if needed <= have || gathering.contains(&merge) {
                     continue;
                 }
                 changed = true;
+                // A number that packs addresses holds at most one in each of its
+                // words. A loop that packs another one in at every turn would ask
+                // for ever more `phi`s, so its words are rooted instead.
+                let words = words_of(merge);
+                if needed > words {
+                    if is_integer(merge) && LLVMGetIntTypeWidth(LLVMTypeOf(merge)) < 64 {
+                        return Err(format!(
+                            "`{}` gathers addresses in a number too narrow to hold them",
+                            String::from_utf8_lossy(crate::roots::name_of(function))
+                        ));
+                    }
+                    for object in values.merged.remove(&merge).unwrap_or_default() {
+                        LLVMInstructionEraseFromParent(object);
+                    }
+                    let held = read_words(merge, words, pointer, builder);
+                    for &word in &held {
+                        values.merged.insert(word, vec![word]);
+                        gathering.insert(word);
+                    }
+                    values.merged.insert(merge, held);
+                    gathering.insert(merge);
+                    values.known.get_mut().clear();
+                    continue;
+                }
                 LLVMPositionBuilderBefore(builder, merge);
                 LLVMSetCurrentDebugLocation2(builder, LLVMInstructionGetDebugLoc(merge));
                 let added = (have..needed)
@@ -490,8 +757,12 @@ unsafe fn values_of(function: LLVMValueRef, builder: LLVMBuilderRef) -> Values {
             if !changed {
                 break;
             }
+            prime(&values);
         }
         for (&merge, objects) in &values.merged {
+            if gathering.contains(&merge) {
+                continue;
+            }
             let chosen = incoming(merge);
             for (at, &object) in objects.iter().enumerate() {
                 let of = |value| {
@@ -513,7 +784,7 @@ unsafe fn values_of(function: LLVMValueRef, builder: LLVMBuilderRef) -> Values {
                 }
             }
         }
-        values
+        Ok(values)
     }
 }
 
@@ -522,10 +793,35 @@ unsafe fn values_of(function: LLVMValueRef, builder: LLVMBuilderRef) -> Values {
 /// the collector has to see.
 unsafe fn unregistered_stores(
     function: LLVMValueRef,
+    push: LLVMValueRef,
     values: &Values,
-    registered: &HashSet<LLVMValueRef>,
-) -> Vec<(LLVMValueRef, LLVMTypeRef, Vec<u32>)> {
+    registered: &[LLVMValueRef],
+    layout: LLVMTargetDataRef,
+) -> Result<Vec<(LLVMValueRef, LLVMTypeRef, Vec<u32>)>, String> {
     unsafe {
+        let refused = |what: &str| {
+            Err(format!(
+                "`{}` {what}",
+                String::from_utf8_lossy(crate::roots::name_of(function))
+            ))
+        };
+        let mut listed = registered
+            .iter()
+            .filter_map(|&address| place_of(address, layout))
+            .collect::<HashSet<_>>();
+        let before = instructions_of(blocks_of(function)[0])
+            .into_iter()
+            .take_while(|&instruction| instruction != push)
+            .collect::<Vec<_>>();
+        let mut written = HashSet::new();
+        for &instruction in &before {
+            if !LLVMIsAStoreInst(instruction).is_null()
+                && let Some(place) = place_of(LLVMGetOperand(instruction, 1), layout)
+                && !values.roots(LLVMGetOperand(instruction, 0)).is_empty()
+            {
+                written.insert(place);
+            }
+        }
         let mut found = Vec::new();
         for block in blocks_of(function) {
             for instruction in instructions_of(block) {
@@ -534,23 +830,56 @@ unsafe fn unregistered_stores(
                 }
                 let value = LLVMGetOperand(instruction, 0);
                 let into = LLVMGetOperand(instruction, 1);
-                let Some(slot) = slot_of(into) else { continue };
-                if registered.contains(&into)
-                    || registered.contains(&slot)
-                    || values.roots(value).is_empty()
-                {
+                if slot_of(into).is_none() || values.roots(value).is_empty() {
                     continue;
                 }
-                if is_pointer(value) || is_integer(value) {
-                    found.push((into, LLVMTypeOf(value), Vec::new()));
+                let Some((slot, offset)) = place_of(into, layout) else {
+                    return refused("stores a reference at a computed place in its stack");
+                };
+                let ty = LLVMTypeOf(value);
+                let paths = if is_pointer(value) || is_integer(value) {
+                    vec![Vec::new()]
                 } else {
-                    for path in pointer_fields(LLVMTypeOf(value)) {
-                        found.push((into, LLVMTypeOf(value), path));
+                    pointer_fields(ty)
+                };
+                for path in paths {
+                    let indices = std::iter::once(0)
+                        .chain(path.iter().map(|&index| u64::from(index)))
+                        .collect::<Vec<_>>();
+                    let into_it = if path.is_empty() {
+                        0
+                    } else {
+                        offset_of(ty, &indices, layout)
+                    };
+                    let place = (slot, offset + into_it);
+                    if !listed.insert(place) {
+                        continue;
                     }
+                    if written.contains(&place) {
+                        return refused("fills a slot before its frame clears it");
+                    }
+                    if LLVMGetInstructionParent(slot) != LLVMGetInstructionParent(push)
+                        || before_in_block(push, slot)
+                    {
+                        return refused("declares a slot after its frame");
+                    }
+                    found.push((into, ty, path));
                 }
             }
         }
-        found
+        Ok(found)
+    }
+}
+
+/// Whether `first` comes before `second` in their block.
+unsafe fn before_in_block(first: LLVMValueRef, second: LLVMValueRef) -> bool {
+    unsafe {
+        std::iter::successors(Some(first), |&at| {
+            let next = LLVMGetNextInstruction(at);
+            (!next.is_null()).then_some(next)
+        })
+        .skip(1)
+        .any(|at| at == second)
     }
 }
 
@@ -566,10 +895,11 @@ unsafe fn root_function(
     function: LLVMValueRef,
     builder: LLVMBuilderRef,
     holders: &HashSet<LLVMValueRef>,
-) {
+    layout: LLVMTargetDataRef,
+) -> Result<bool, String> {
     unsafe {
         let Some(push) = frame_push(function) else {
-            return;
+            return Ok(false);
         };
         let blocks = blocks_of(function);
         let entry = blocks[0];
@@ -587,12 +917,11 @@ unsafe fn root_function(
             .any(|instruction| is_safepoint(instruction));
         if !collects {
             crate::roots::drop_frame(&blocks);
-            return;
+            return Ok(true);
         }
 
-        let values = values_of(function, builder);
-        let registered = kept.iter().copied().collect::<HashSet<_>>();
-        let hidden = unregistered_stores(function, &values, &registered);
+        let values = values_of(function, builder)?;
+        let hidden = unregistered_stores(function, push, &values, &kept, layout)?;
 
         let code = blocks
             .iter()
@@ -881,10 +1210,8 @@ unsafe fn root_function(
                     c"held".as_ptr(),
                 );
             }
-            if !kept.contains(&address) {
-                LLVMBuildStore(builder, LLVMConstNull(pointer), address);
-                kept.push(address);
-            }
+            LLVMBuildStore(builder, LLVMConstNull(pointer), address);
+            kept.push(address);
         }
         let roots = kept
             .iter()
@@ -952,6 +1279,7 @@ unsafe fn root_function(
             LLVMSetOperand(push, 0, new_table);
             LLVMSetOperand(push, 1, LLVMConstInt(word, roots.len() as u64, 0));
         }
+        Ok(true)
     }
 }
 
@@ -1179,6 +1507,78 @@ mod tests {
         let calls = held_at(&ir, "f", "callee");
         assert!(calls[0].is_empty(), "{ir}");
         assert!(calls[1].contains("%again"), "{ir}");
+    }
+
+    #[test]
+    fn an_address_packed_into_a_wider_number_keeps_its_object() {
+        let ir = rooted(
+            "define void @f(i64 %high) {\n\
+             entry:\n\
+             %frame = alloca [4 x ptr]\n\
+             call void @zirk_rt_push_frame(ptr %frame, i64 0)\n\
+             %first = call ptr @make()\n\
+             %number = ptrtoint ptr %first to i64\n\
+             %wide = zext i64 %number to i128\n\
+             %upper = zext i64 %high to i128\n\
+             %moved = shl i128 %upper, 64\n\
+             %packed = or i128 %moved, %wide\n\
+             call void @work()\n\
+             %low = trunc i128 %packed to i64\n\
+             %again = inttoptr i64 %low to ptr\n\
+             call void @take(ptr %again)\n\
+             call void @zirk_rt_pop_frame()\n\
+             ret void\n\
+             }\n",
+        );
+        assert!(holds(&held_at(&ir, "f", "work")[0], &["%first"]), "{ir}");
+    }
+
+    #[test]
+    fn a_number_gathering_addresses_around_a_loop_is_rooted_by_its_words() {
+        let ir = rooted(
+            "define void @f(i1 %again) {\n\
+             entry:\n\
+             %frame = alloca [4 x ptr]\n\
+             call void @zirk_rt_push_frame(ptr %frame, i64 0)\n\
+             br label %loop\n\
+             loop:\n\
+             %gathered = phi i64 [ 0, %entry ], [ %more, %loop ]\n\
+             %made = call ptr @make()\n\
+             %number = ptrtoint ptr %made to i64\n\
+             %more = or i64 %gathered, %number\n\
+             br i1 %again, label %loop, label %done\n\
+             done:\n\
+             %back = inttoptr i64 %more to ptr\n\
+             call void @take(ptr %back)\n\
+             call void @zirk_rt_pop_frame()\n\
+             ret void\n\
+             }\n",
+        );
+        assert!(ir.contains("inttoptr i64 %gathered to ptr"), "{ir}");
+    }
+
+    #[test]
+    fn a_function_that_collects_after_leaving_its_frame_is_left_as_it_was() {
+        let ir = rooted(
+            "define void @f() {\n\
+             entry:\n\
+             %frame = alloca [4 x ptr]\n\
+             %slot = alloca ptr\n\
+             store ptr null, ptr %slot\n\
+             store ptr %slot, ptr %frame\n\
+             call void @zirk_rt_push_frame(ptr %frame, i64 1)\n\
+             %first = call ptr @make()\n\
+             store ptr %first, ptr %slot\n\
+             call void @work()\n\
+             call void @zirk_rt_pop_frame()\n\
+             br label %later\n\
+             later:\n\
+             call void @work()\n\
+             ret void\n\
+             }\n",
+        );
+        assert!(ir.contains("store ptr %slot, ptr %frame"), "{ir}");
+        assert!(!ir.contains("%root_cell"), "{ir}");
     }
 
     #[test]

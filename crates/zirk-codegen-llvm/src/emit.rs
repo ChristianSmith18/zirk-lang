@@ -721,7 +721,7 @@ fn emit_inner<'ctx>(
     }
 
     crate::c_abi::extend_narrow_values(context, &llvm);
-    if module.observes_liveness || module.creates_weak_references() {
+    if module.observes_liveness || module.observes_reference_lifetime() {
         llvm.add_global_metadata(crate::OBSERVES_LIVENESS, &context.metadata_node(&[]))
             .expect("name the module's metadata");
     }
@@ -16282,6 +16282,15 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                         "",
                     )
                     .expect("call zirk_rt_journal_record");
+                // The rollback writes into the object, which `address` alone
+                // does not keep alive.
+                self.builder
+                    .build_call(
+                        self.runtime.journal_keep,
+                        &[journal.into(), self.operand(*object).into()],
+                        "",
+                    )
+                    .expect("call zirk_rt_journal_keep");
                 None
             }
 

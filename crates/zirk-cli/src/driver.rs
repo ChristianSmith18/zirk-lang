@@ -127,10 +127,10 @@ fn compile_internal(
     }
     // A package's code is compiled apart, but its `Weak<T>` can observe what
     // the program holds, and the other way around.
-    let observes_liveness = ir.creates_weak_references()
+    let observes_liveness = ir.observes_reference_lifetime()
         || portable_packages
             .iter()
-            .any(|package| package.module.creates_weak_references());
+            .any(|package| package.module.observes_reference_lifetime());
     ir.observes_liveness = observes_liveness;
     for package in &mut portable_packages {
         package.module.observes_liveness = observes_liveness;
