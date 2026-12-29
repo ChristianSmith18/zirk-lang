@@ -6937,7 +6937,7 @@ pub(crate) fn run_callback_with_deadline<T>(
     let timeout_nanos = i64::try_from(timeout.as_nanos()).unwrap_or(i64::MAX);
     let deadline_fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let watchdog_fired = Arc::clone(&deadline_fired);
-    let watchdog = crate::executor::spawn(move || {
+    let watchdog = crate::executor::spawn_unjoined(move || {
         crate::executor::sleep(timeout_nanos);
         if crate::executor::current_task_cancel_requested() {
             return 0;
@@ -7670,6 +7670,23 @@ mod tests {
         assert!(matches!(outcome, crate::task::TaskOutcome::Value(0)));
         assert!(deadline_observed.load(std::sync::atomic::Ordering::Acquire));
         assert!(!completed.load(std::sync::atomic::Ordering::Acquire));
+    }
+
+    #[test]
+    fn answered_requests_leave_no_task_behind() {
+        let outcome = Executor::new().run_with_root(|| {
+            let before = crate::executor::registered_tasks();
+            for _ in 0..100 {
+                let answered = run_callback_with_deadline(|| (), Duration::from_secs(60));
+                assert!(answered.is_ok());
+                crate::executor::yield_now();
+                crate::executor::yield_now();
+            }
+            let left = crate::executor::registered_tasks();
+            assert!(left <= before + 1, "{left} tasks");
+            0
+        });
+        assert!(matches!(outcome, crate::task::TaskOutcome::Value(0)));
     }
 
     #[test]

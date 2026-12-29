@@ -108,6 +108,10 @@ pub fn standard_module(path: &str) -> Option<StandardModule> {
             package: "std.io",
             module: "stderr",
         }),
+        "std.system" => Some(StandardModule {
+            package: "std.system",
+            module: "system",
+        }),
         "std.environment" => Some(StandardModule {
             package: "std.environment",
             module: "environment",
@@ -143,6 +147,10 @@ pub fn standard_module(path: &str) -> Option<StandardModule> {
         "std.collections" => Some(StandardModule {
             package: "std.collections",
             module: "collections",
+        }),
+        "std.sync" => Some(StandardModule {
+            package: "std.sync",
+            module: "sync",
         }),
         "std.testing" => Some(StandardModule {
             package: "std.testing",
@@ -823,6 +831,27 @@ pub fn compiler_binding_for_path_member(
         "same_file_async_native" => Some("std.path.Path.same_file_async"),
         _ => None,
     }
+}
+
+/// The runtime function behind a private leaf of the bundled `std.system`.
+pub fn system_leaf(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "host_os_native" => "std.system/host_os",
+        "host_arch_native" => "std.system/host_arch",
+        "host_abi_native" => "std.system/host_abi",
+        "target_os_native" => "zirk_rt_system_target_os",
+        "target_arch_native" => "zirk_rt_system_target_arch",
+        "target_abi_native" => "zirk_rt_system_target_abi",
+        "process_id_native" => "zirk_rt_system_process_id",
+        "available_parallelism_native" => "zirk_rt_system_available_parallelism",
+        "executable_native" => "zirk_rt_system_executable",
+        "argument_count_native" => "zirk_rt_system_argument_count",
+        "argument_native" => "zirk_rt_system_argument",
+        "current_directory_status_native" => "zirk_rt_system_current_directory_status",
+        "current_directory_native" => "zirk_rt_system_current_directory",
+        "exit_native" => "zirk_rt_system_exit",
+        _ => return None,
+    })
 }
 
 /// Private reusable-client implementation leaves. These names are bindable

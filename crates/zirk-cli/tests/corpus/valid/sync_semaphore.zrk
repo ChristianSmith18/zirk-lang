@@ -1,0 +1,110 @@
+// `std.sync`'s `Semaphore`: waiters are served in arrival order, a permit
+// returns on every exit, a cancelled waiter takes none, and closing wakes all.
+import { stdout } from std.io;
+import { Semaphore, SemaphoreError, SemaphorePermit } from std.sync;
+
+fn hold(sem: Semaphore, name: String): Void {
+    match sem.acquire() with permit {
+        Ok(permit) => {
+            stdout.println(name + " holds");
+            Timer.sleep(100ms);
+        }
+        Error(_) => { stdout.println(name + " found it closed"); }
+    };
+}
+
+fn fail_while_holding(sem: Semaphore): Void {
+    try {
+        match sem.acquire() with permit {
+            Ok(permit) => { throw InvalidArgumentError("inside"); }
+            Error(_) => { }
+        };
+    } catch InvalidArgumentError(error) {
+        stdout.println("threw while holding");
+    }
+}
+
+fn free(sem: Semaphore): Boolean {
+    mut taken = false;
+    match sem.try_acquire() with permit {
+        Ok(permit) => { taken = true; }
+        Error(_) => { }
+    };
+    return taken;
+}
+
+fn exhausted(sem: Semaphore): Void {
+    match sem.acquire() with permit {
+        Ok(permit) => { stdout.println(free(sem)); }
+        Error(_) => { }
+    };
+}
+
+fn delayed_hold(sem: Semaphore, name: String): Void {
+    Timer.sleep(20ms);
+    hold(sem, name);
+}
+
+fn delayed_after(sem: Semaphore, name: String): Void {
+    Timer.sleep(30ms);
+    hold(sem, name);
+}
+
+fn cancel_soon(job: Job<Void>): Boolean {
+    Timer.sleep(50ms);
+    job.cancel();
+    return true;
+}
+
+fn main(): Void {
+    inmut::strict sem = Semaphore(1);
+    concurrent {
+        spawn hold(sem, "first");
+        spawn hold(sem, "second");
+        spawn hold(sem, "third");
+    }
+    stdout.println(free(sem));
+    exhausted(sem);
+    fail_while_holding(sem);
+    stdout.println(free(sem));
+
+    concurrent {
+        spawn hold(sem, "holder");
+        inmut cancelled = spawn delayed_hold(sem, "cancelled");
+        spawn delayed_after(sem, "after");
+        inmut stopped1: Boolean = cancel_soon(cancelled);
+        _ = cancelled;
+    }
+    stdout.println(free(sem));
+
+    // A holder that is cancelled returns its permit.
+    concurrent {
+        inmut holder = spawn hold(sem, "dropped");
+        spawn hold(sem, "next");
+        inmut stopped2: Boolean = cancel_soon(holder);
+        _ = holder;
+    }
+
+    concurrent {
+        spawn hold(sem, "last holder");
+        spawn hold(sem, "waiter a");
+        spawn hold(sem, "waiter b");
+        Timer.sleep(1ms);
+        sem.close();
+        sem.close();
+    }
+    spawn_closed(sem);
+    try {
+        inmut::strict invalid = Semaphore(-1);
+    } catch InvalidArgumentError(error) {
+        stdout.println(error.message());
+    }
+}
+
+fn spawn_closed(sem: Semaphore): Void {
+    match sem.try_acquire() with permit {
+        Ok(permit) => { stdout.println("admitted"); }
+        Error(_) => { stdout.println("closed"); }
+    };
+}
+main();

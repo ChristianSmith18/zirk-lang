@@ -14,6 +14,7 @@
 
 use zirk_diagnostics::Span;
 use zirk_runtime_core::permission_grant::APPLICATION_REQUESTER;
+pub use zirk_sema::SyncKind;
 
 /// Every integer width the IR represents (roadmap Phase 3b) — its own type,
 /// not `zirk_sema::IntWidth`, for the same reason `IrType` itself stays
@@ -585,6 +586,30 @@ impl IrType {
     Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
 )]
 pub struct BlockId(pub u32);
+
+/// How a [`InstKind::MutexWithCall`] acquires its cell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub enum LockMode {
+    /// `Mutex.with`.
+    Exclusive,
+    /// `RwLock.read`.
+    Read,
+    /// `RwLock.write`.
+    Write,
+    /// The read closure of `Once.get_or_init`, after publication.
+    OnceRead,
+}
+
+/// An operation of a `Semaphore` or `Barrier` gate, numbered as the runtime
+/// reads it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub enum GateOp {
+    Acquire = 0,
+    TryAcquire = 1,
+    Release = 2,
+    Close = 3,
+    Wait = 4,
+}
 
 /// Function-local mutex identity tracked by verifier dataflow.
 #[derive(
@@ -1370,12 +1395,30 @@ pub enum InstKind {
         callback: Operand,
         layout: u32,
         result_slot: Option<SlotId>,
+        mode: LockMode,
+    },
+    /// Publishes the value of a `Once<T>` cell unless it already has one,
+    /// waiting while another task initializes it. `callback` takes no
+    /// parameters and returns the payload; nothing is published when it leaves
+    /// a pending exception. Produces the runtime status.
+    OnceInit {
+        once: Operand,
+        callback: Operand,
+        layout: u32,
+    },
+    /// One operation on a `Semaphore` or `Barrier` gate. Produces the runtime
+    /// status, which also carries the outcome of the operation.
+    SyncGate {
+        gate: Operand,
+        op: GateOp,
     },
     /// Allocates a GC-managed mutex containing an inline payload. The backend
     /// roots every managed reference in its staging value across allocation.
     MutexNew {
-        payload: Operand,
+        /// `None` for a `Once<T>`, whose payload starts zeroed.
+        payload: Option<Operand>,
         mutex_type: u32,
+        kind: SyncKind,
         object_slot: SlotId,
     },
     /// Polls the runtime safepoint on an ordinary control-flow back-edge.
@@ -3547,6 +3590,7 @@ impl InstKind {
             InstKind::MutexRelease { mutex, .. } => vec![*mutex],
             InstKind::MutexWithCall { result_slot, .. } => result_slot.iter().copied().collect(),
             InstKind::MutexNew { object_slot, .. } => vec![*object_slot],
+            InstKind::OnceInit { .. } | InstKind::SyncGate { .. } => Vec::new(),
             InstKind::AtomicNew { object, .. } => vec![*object],
             InstKind::AtomicLoad { out, .. } => vec![*out],
             InstKind::AtomicExchange { out, .. } => vec![*out],
@@ -3940,7 +3984,9 @@ impl InstKind {
             InstKind::MutexWithCall {
                 mutex, callback, ..
             } => vec![mutex, callback],
-            InstKind::MutexNew { payload, .. } => vec![payload],
+            InstKind::MutexNew { payload, .. } => payload.iter_mut().collect(),
+            InstKind::OnceInit { once, callback, .. } => vec![once, callback],
+            InstKind::SyncGate { gate, .. } => vec![gate],
             InstKind::ProjectGlobalSet { value, .. } => vec![value],
             InstKind::ProjectGlobalWatchSubscribe { channel, .. } => vec![channel],
             InstKind::ProjectGlobalWatchNext { token, .. }

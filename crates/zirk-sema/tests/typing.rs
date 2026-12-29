@@ -10980,7 +10980,7 @@ fn task_is_not_a_type() {
 }
 
 #[test]
-fn mutex_type_is_known_while_rwlock_remains_phase_gated() {
+fn mutex_is_ambient_while_rwlock_comes_from_std_sync() {
     accepted("fn inspect(value: Mutex<Int32>): Void { } fn main(): Void { }");
     let output = rejected("fn inspect(value: RwLock<Int32>): Void { } fn main(): Void { }");
     assert!(output.contains(codes::UNKNOWN_TYPE.as_str()), "{output}");

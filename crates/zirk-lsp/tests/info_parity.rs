@@ -138,6 +138,7 @@ fn main(): Void {
     inmut i = Side.Right(3);
     inmut j = Spot(4);
 }
+main();
 "#;
 
 /// Constructions, static method calls and variants, declared here or

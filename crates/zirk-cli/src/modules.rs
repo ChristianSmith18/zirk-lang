@@ -455,6 +455,8 @@ fn standard_package_roots() -> HashMap<String, PathBuf> {
         "time",
         "terminal",
         "testing",
+        "sync",
+        "system",
     ]
     .into_iter()
     .map(|package| {
@@ -523,6 +525,7 @@ fn standard_source(path: &Path) -> Option<&'static str> {
         "net/interfaces.zrk" => Some(include_str!("../../../stdlib/std/net/interfaces.zrk")),
         "path/package.zrk" => Some(include_str!("../../../stdlib/std/path/package.zrk")),
         "path/path.zrk" => Some(include_str!("../../../stdlib/std/path/path.zrk")),
+        "system/package.zrk" => Some(include_str!("../../../stdlib/std/system/package.zrk")),
         "fs/package.zrk" => Some(include_str!("../../../stdlib/std/fs/package.zrk")),
         "fs/fs.zrk" => Some(include_str!("../../../stdlib/std/fs/fs.zrk")),
         "terminal/package.zrk" => Some(include_str!("../../../stdlib/std/terminal/package.zrk")),
@@ -534,6 +537,7 @@ fn standard_source(path: &Path) -> Option<&'static str> {
             Some(include_str!("../../../stdlib/std/collections/pipeline.zrk"))
         }
         "time/package.zrk" => Some(include_str!("../../../stdlib/std/time/package.zrk")),
+        "sync/package.zrk" => Some(include_str!("../../../stdlib/std/sync/package.zrk")),
         "testing/package.zrk" => Some(include_str!("../../../stdlib/std/testing/package.zrk")),
         _ => None,
     }
@@ -1021,7 +1025,7 @@ mod tests {
             .expect("bundled std.fs source");
         assert!(path_source.contains("share class Path"));
         assert!(fs_source.contains("share class File implements Resource<FileResourceError>"));
-        assert_eq!(standard_package_roots().len(), 11);
+        assert_eq!(standard_package_roots().len(), 13);
         assert!(zirk_sema::stdlib::standard_module("std.collections").is_some());
         assert!(zirk_sema::stdlib::standard_module("std.path::path").is_some());
         assert!(zirk_sema::stdlib::standard_module("std.fs::fs").is_some());

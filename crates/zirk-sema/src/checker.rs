@@ -18,8 +18,9 @@ use crate::scope::{Binding, OpenTemplatePattern, ParamInfo, Scopes, Signature};
 use crate::types::{
     AssociatedFieldInfo, Base, ClassType, ContractMethod, ContractProperty, ContractType, EnumType,
     EnumVariantInfo, FieldInfo, FloatWidth, FnType, GenericContractInstance, GenericEnumInstance,
-    GenericInstance, IntWidth, MapType, MethodInfo, StructuralProperty, StructuralType, TupleType,
-    Type, TypeNames, TypeParamInfo, VariantMapping, describe, is_ffi_safe, pending_type,
+    GenericInstance, IntWidth, MapType, MethodInfo, StructuralProperty, StructuralType, SyncCell,
+    SyncKind, TupleType, Type, TypeNames, TypeParamInfo, VariantMapping, describe, is_ffi_safe,
+    pending_type,
 };
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -1208,7 +1209,11 @@ pub struct CheckedProgram {
     /// Interned `Channel<T>` element types, indexed by [`Base::Channel`].
     pub channel_types: Vec<Type>,
     pub atomic_types: Vec<Type>,
-    pub mutex_types: Vec<Type>,
+    pub mutex_types: Vec<SyncCell>,
+    /// Calls that construct a synchronization cell, by the call's span.
+    pub sync_constructions: HashSet<Span>,
+    /// Calls of a gate method of `std.sync`, with the gate's type id.
+    pub sync_gate_calls: HashMap<Span, u32>,
     /// The protected Mutex type and borrowed callback parameter, keyed by the
     /// direct `Mutex.with` call and lambda spans respectively. Lowering uses
     /// these checked facts to build a non-escaping borrowed callback ABI.
@@ -1341,8 +1346,8 @@ pub struct CheckedProgram {
     /// Current-value constructors given a clock, such as `Instant.now(clock)`,
     /// with the class id of `std.time`'s `Clock`.
     pub clock_reads: HashMap<Span, u32>,
-    /// Calls to the bundled `std.time` host leaves, with the runtime function
-    /// each one reads the host clock or zone through.
+    /// Calls to the bundled `std.time` and `std.system` host leaves, with the
+    /// runtime function each one goes through.
     pub host_clock_reads: HashMap<Span, &'static str>,
     /// `.parallel` adapter accesses (`collection.parallel`, design D2/D3 of
     /// `parallel-cpu-regions`), by the field expression's span. Typed
@@ -1643,6 +1648,9 @@ struct OwnershipDeriver<'a> {
     intersections: &'a [Vec<Base>],
     structural_types: &'a [StructuralType],
     markers: OwnershipMarkers,
+    sync_cells: &'a [SyncCell],
+    /// Whether the boundary stays on the executor that made the value.
+    cooperative: bool,
     memo: HashMap<(u8, u32, Vec<Type>), OwnershipProperties>,
     active: HashMap<(u8, u32), Vec<Type>>,
 }
@@ -1665,6 +1673,8 @@ impl<'a> OwnershipDeriver<'a> {
             intersections: &program.intersections,
             structural_types: &program.structural_types,
             markers: program.ownership_markers,
+            sync_cells: &program.mutex_types,
+            cooperative: false,
             memo: HashMap::new(),
             active: HashMap::new(),
         }
@@ -1690,6 +1700,8 @@ impl<'a> OwnershipDeriver<'a> {
                 resource: checker.native_resource.map(|resource| resource.resource),
                 transferable_resource: checker.native_transferable,
             },
+            sync_cells: &checker.mutex_types,
+            cooperative: false,
             memo: HashMap::new(),
             active: HashMap::new(),
         }
@@ -1866,6 +1878,20 @@ impl<'a> OwnershipDeriver<'a> {
                 })
                 .unwrap_or(no),
             Base::Atomic(_) => yes,
+            // A synchronization cell orders the accesses of the tasks of one
+            // executor, so it is shared between them and never with another
+            // thread. Its payload must be safe to move into it.
+            Base::Mutex(id) if self.cooperative => self
+                .sync_cells
+                .get(id as usize)
+                .copied()
+                .map_or(no, |cell| {
+                    let payload = self.visit(cell.payload, subst);
+                    OwnershipProperties {
+                        transfer: false,
+                        share: cell.kind.is_gate() || payload.transfer,
+                    }
+                }),
             // `FnType` erases closure identity and capture provenance, so a
             // function type alone cannot prove either capability.
             Base::Function(_) => no,
@@ -2337,7 +2363,7 @@ struct Names<'t> {
     job_types: &'t [Type],
     channel_types: &'t [Type],
     atomic_types: &'t [Type],
-    mutex_types: &'t [Type],
+    mutex_types: &'t [SyncCell],
     classes: &'t [ClassType],
     contracts: &'t [ContractType],
     type_params: &'t [TypeParamInfo],
@@ -2418,8 +2444,13 @@ impl TypeNames for Names<'_> {
     fn mutex_element(&self, id: u32) -> Type {
         self.mutex_types
             .get(id as usize)
-            .copied()
-            .unwrap_or(Type::UNKNOWN)
+            .map_or(Type::UNKNOWN, |cell| cell.payload)
+    }
+
+    fn sync_kind(&self, id: u32) -> SyncKind {
+        self.mutex_types
+            .get(id as usize)
+            .map_or(SyncKind::Mutex, |cell| cell.kind)
     }
 
     fn type_param_name(&self, id: u32) -> String {
@@ -3002,7 +3033,9 @@ struct Checker<'a> {
     pin_types: Vec<Type>,
     channel_types: Vec<Type>,
     atomic_types: Vec<Type>,
-    mutex_types: Vec<Type>,
+    mutex_types: Vec<SyncCell>,
+    sync_constructions: HashSet<Span>,
+    sync_gate_calls: HashMap<Span, u32>,
     mutex_with_calls: HashMap<Span, u32>,
     mutex_view_lambdas: HashMap<Span, u32>,
     refined_reads: HashSet<Span>,
@@ -3015,8 +3048,9 @@ struct Checker<'a> {
     /// The bindings that kept a literal type no annotation asked for. Reading
     /// one widens as reading a narrowed value does.
     inferred_literal_bindings: HashSet<Span>,
-    pending_mutex_view: Option<Type>,
-    mutex_callbacks: Vec<Span>,
+    /// The view the next checked lambda receives, and whether it is read-only.
+    pending_mutex_view: Option<(Type, bool)>,
+    mutex_callbacks: Vec<(Span, String)>,
     /// Interned `Tuple(T...)` element types, indexed by the id their
     /// [`Base::Tuple`] carries (roadmap Phase 3b).
     tuple_types: Vec<TupleType>,
@@ -4072,6 +4106,8 @@ impl<'a> Checker<'a> {
             channel_types: Vec::new(),
             atomic_types: Vec::new(),
             mutex_types: Vec::new(),
+            sync_constructions: HashSet::new(),
+            sync_gate_calls: HashMap::new(),
             mutex_with_calls: HashMap::new(),
             mutex_view_lambdas: HashMap::new(),
             refined_reads: HashSet::new(),
@@ -5172,6 +5208,8 @@ impl<'a> Checker<'a> {
             channel_types: self.channel_types,
             atomic_types: self.atomic_types,
             mutex_types: self.mutex_types,
+            sync_constructions: self.sync_constructions,
+            sync_gate_calls: self.sync_gate_calls,
             mutex_with_calls: self.mutex_with_calls,
             mutex_view_lambdas: self.mutex_view_lambdas,
             refined_reads: self.refined_reads,
@@ -8066,7 +8104,8 @@ impl<'a> Checker<'a> {
     /// native type, and `ZIRK_LANGUAGE_SPEC.md` section 4 forbids exactly that:
     /// a program cannot replace what `String` or `Int32` mean.
     fn is_native_type_name(name: &str) -> bool {
-        matches!(name, "Channel" | "Atomic" | "Mutex" | "AtomicOrder")
+        matches!(name, "Channel" | "Atomic" | "AtomicOrder")
+            || SyncKind::from_name(name).is_some()
             || Type::from_name(name).is_some()
             || pending_type(name).is_some()
     }
@@ -11142,10 +11181,9 @@ impl<'a> Checker<'a> {
                 .atomic_types
                 .get(value as usize)
                 .is_some_and(|ty| self.type_has_wrong_variance(*ty, id, 0, expected, visiting)),
-            Base::Mutex(value) => self
-                .mutex_types
-                .get(value as usize)
-                .is_some_and(|ty| self.type_has_wrong_variance(*ty, id, 0, expected, visiting)),
+            Base::Mutex(value) => self.mutex_types.get(value as usize).is_some_and(|cell| {
+                self.type_has_wrong_variance(cell.payload, id, 0, expected, visiting)
+            }),
             _ => false,
         };
         visiting.remove(&ty.base);
@@ -15996,19 +16034,27 @@ impl<'a> Checker<'a> {
         }
     }
 
-    fn resolve_mutex_type_ref(&mut self, reference: &TypeRef) -> Type {
-        if reference.arguments.len() != 1 {
+    fn resolve_sync_type_ref(&mut self, reference: &TypeRef, kind: SyncKind) -> Type {
+        let expected = usize::from(!kind.is_gate());
+        if reference.arguments.len() != expected {
             self.error(
                 codes::UNKNOWN_TYPE,
                 reference.span,
-                "`Mutex<T>` takes exactly one type argument",
+                if kind.is_gate() {
+                    format!("`{}` takes no type argument", kind.name())
+                } else {
+                    format!("`{}<T>` takes exactly one type argument", kind.name())
+                },
                 format!("found {} type argument(s)", reference.arguments.len()),
-                Some("write `Mutex<T>` naming the protected value type".into()),
+                None,
             );
             return Type::UNKNOWN;
         }
-        let payload = self.resolve_type(&reference.arguments[0]);
-        let id = self.intern_mutex_type(payload);
+        let payload = match reference.arguments.first() {
+            Some(argument) => self.resolve_type(argument),
+            None => Type::of(Base::Int(IntWidth::I64)),
+        };
+        let id = self.intern_mutex_type(kind, payload);
         let ty = Type::of(Base::Mutex(id));
         if reference.nullable {
             ty.as_nullable()
@@ -16017,11 +16063,12 @@ impl<'a> Checker<'a> {
         }
     }
 
-    fn intern_mutex_type(&mut self, payload: Type) -> u32 {
-        if let Some(index) = self.mutex_types.iter().position(|&ty| ty == payload) {
+    fn intern_mutex_type(&mut self, kind: SyncKind, payload: Type) -> u32 {
+        let cell = SyncCell { kind, payload };
+        if let Some(index) = self.mutex_types.iter().position(|&other| other == cell) {
             return index as u32;
         }
-        self.mutex_types.push(payload);
+        self.mutex_types.push(cell);
         (self.mutex_types.len() - 1) as u32
     }
 
@@ -16038,50 +16085,80 @@ impl<'a> Checker<'a> {
         (self.atomic_types.len() - 1) as u32
     }
 
-    fn check_mutex_construction(&mut self, expr: &CallExpr, expected: Option<Type>) -> Type {
-        let Some(expected) = expected.filter(|ty| matches!(ty.base, Base::Mutex(_))) else {
+    /// The synchronization kind `name` constructs: `Mutex`, or a name
+    /// `std.sync` publishes for another kind.
+    fn sync_constructor(&mut self, name: &str, at: Span) -> Option<SyncKind> {
+        if self.scopes.lookup(name).is_some() {
+            return None;
+        }
+        if let Some(kind) = SyncKind::from_name(name) {
+            return Some(kind);
+        }
+        let resolved = self.resolved_name(name, at);
+        let target = self.type_aliases.get(&resolved)?;
+        SyncKind::from_name(&target.name).filter(|_| target.name.starts_with("__Zirk"))
+    }
+
+    fn check_mutex_construction(
+        &mut self,
+        expr: &CallExpr,
+        kind: SyncKind,
+        expected: Option<Type>,
+    ) -> Type {
+        let name = kind.name();
+        // A gate is named by its constructor; the other kinds take their
+        // payload type from the expected type.
+        let target = if kind.is_gate() {
+            let id = self.intern_mutex_type(kind, Type::of(Base::Int(IntWidth::I64)));
+            Some(Type::of(Base::Mutex(id)))
+        } else {
+            expected.filter(|ty| {
+                matches!(ty.base, Base::Mutex(id) if self.mutex_types[id as usize].kind == kind)
+            })
+        };
+        let arguments = usize::from(kind != SyncKind::Once);
+        let Some(target) = target else {
             self.error(
                 codes::TYPE_MISMATCH,
                 expr.span,
-                "`Mutex(initial)` needs an expected `Mutex<T>` type",
+                format!("`{name}(...)` needs an expected `{name}<T>` type"),
                 "the protected payload type cannot be inferred from an untyped constructor",
-                Some("write `mut mutex: Mutex<T> = Mutex(initial)`".into()),
+                Some(format!(
+                    "write the type: `inmut::strict cell: {name}<T> = ...`"
+                )),
             );
             for arg in &expr.args {
                 self.check_expr(&arg.value);
             }
             return Type::UNKNOWN;
         };
-        let Base::Mutex(id) = expected.base else {
+        let Base::Mutex(id) = target.base else {
             unreachable!()
         };
-        let payload = self
-            .mutex_types
-            .get(id as usize)
-            .copied()
-            .unwrap_or(Type::UNKNOWN);
-        if expr.args.len() != 1 || expr.args[0].name.is_some() || expr.args[0].is_spread {
+        let payload = self.mutex_types[id as usize].payload;
+        self.sync_constructions.insert(expr.span);
+        if expr.args.len() != arguments
+            || expr
+                .args
+                .iter()
+                .any(|arg| arg.name.is_some() || arg.is_spread)
+        {
             self.error(
                 codes::WRONG_ARGUMENT_COUNT,
                 expr.span,
-                "`Mutex(initial)` takes one positional initial value",
+                format!("`{name}` takes {arguments} positional argument(s)"),
                 format!("received {} argument(s)", expr.args.len()),
-                Some("write `Mutex(initial)`".into()),
+                None,
             );
             for arg in &expr.args {
                 self.check_expr(&arg.value);
             }
-        } else {
+        } else if let Some(argument) = expr.args.first() {
             self.expected_type = Some(payload);
-            let actual = self.check_expr(&expr.args[0].value);
-            self.expect_assignable(
-                payload,
-                actual,
-                expr.args[0].value.span(),
-                "the mutex payload",
-            );
+            let actual = self.check_expr(&argument.value);
+            self.expect_assignable(payload, actual, argument.value.span(), "the initial value");
         }
-        expected
+        target
     }
 
     fn check_mutex_method_call(
@@ -16093,25 +16170,27 @@ impl<'a> Checker<'a> {
         let Base::Mutex(id) = object.base else {
             return None;
         };
-        if field.name.name != "with" {
-            return None;
-        }
-        // Acquiring a contended mutex can park the current task or block a
-        // registered native worker. Record both effects at the call site so
-        // this operation cannot nest under another Mutex.with guard and its
-        // effects propagate through direct callers.
-        self.mark_may_suspend();
-        self.mark_may_block();
-        let payload = self
-            .mutex_types
-            .get(id as usize)
-            .copied()
-            .unwrap_or(Type::UNKNOWN);
-        if expr.args.len() != 1 || expr.args[0].name.is_some() || expr.args[0].is_spread {
+        let SyncCell { kind, payload } = self.mutex_types[id as usize];
+        let method = field.name.name.as_str();
+        let (arguments, read_only) = match (kind, method) {
+            (SyncKind::Mutex, "with") | (SyncKind::RwLock, "write") => (1, false),
+            (SyncKind::RwLock, "read") => (1, true),
+            (SyncKind::Once, "get_or_init") => (2, true),
+            (SyncKind::Semaphore, "acquire" | "try_acquire" | "release" | "close")
+            | (SyncKind::Barrier, "wait") => (0, false),
+            _ => return None,
+        };
+        let api = format!("{}.{method}", kind.name());
+        if expr.args.len() != arguments
+            || expr
+                .args
+                .iter()
+                .any(|arg| arg.name.is_some() || arg.is_spread)
+        {
             self.error(
                 codes::WRONG_ARGUMENT_COUNT,
                 expr.span,
-                "`Mutex.with` takes one positional closure",
+                format!("`{api}` takes {arguments} positional argument(s)"),
                 format!("received {} argument(s)", expr.args.len()),
                 None,
             );
@@ -16120,12 +16199,54 @@ impl<'a> Checker<'a> {
             }
             return Some(Type::UNKNOWN);
         }
-        let Expr::Lambda(lambda) = &expr.args[0].value else {
-            self.check_expr(&expr.args[0].value);
+        if kind.is_gate() {
+            self.sync_gate_calls.insert(expr.span, id);
+            if matches!(method, "release" | "close") {
+                return Some(Type::VOID);
+            }
+            self.mark_may_suspend();
+            return Some(Type::of(Base::Int(IntWidth::I32)));
+        }
+        // Acquiring a contended lock can park the current task or block a
+        // registered native worker. Record both effects at the call site so
+        // this operation cannot nest under another guard and its effects
+        // propagate through direct callers.
+        self.mark_may_suspend();
+        self.mark_may_block();
+        // `get_or_init(init, read)`: the initializer is an ordinary function of
+        // no arguments that returns the value to publish.
+        if kind == SyncKind::Once {
+            let init = &expr.args[0].value;
+            let actual = self.check_expr(init);
+            let produces = match actual.base {
+                Base::Function(function) => self
+                    .fn_types
+                    .get(function as usize)
+                    .filter(|signature| signature.params.is_empty())
+                    .map(|signature| signature.returns),
+                _ => None,
+            };
+            match produces {
+                Some(produced) => {
+                    self.expect_assignable(payload, produced, init.span(), "the initialized value")
+                }
+                None if actual.is_unknown() => {}
+                None => self.error(
+                    codes::TYPE_MISMATCH,
+                    init.span(),
+                    format!("`{api}` requires an initializer with no parameters"),
+                    "the initializer produces the value the cell publishes",
+                    None,
+                ),
+            }
+        }
+        let callback_argument = &expr.args[arguments - 1].value;
+        let Expr::Lambda(lambda) = callback_argument else {
+            self.check_expr(callback_argument);
             self.error(
                 codes::TYPE_MISMATCH,
-                expr.args[0].value.span(),
-                "`Mutex.with` requires a closure literal",
+                callback_argument.span(),
+                format!("`{api}` requires a closure literal"),
                 "the borrow region and transitive effects must be checked at the call site",
                 None,
             );
@@ -16133,8 +16254,8 @@ impl<'a> Checker<'a> {
         };
         self.mutex_with_calls.insert(expr.span, id);
         self.mutex_view_lambdas.insert(lambda.span, id);
-        self.pending_mutex_view = Some(payload);
-        let callback = self.check_expr(&expr.args[0].value);
+        self.pending_mutex_view = Some((payload, read_only));
+        let callback = self.check_expr(callback_argument);
         let Base::Function(function) = callback.base else {
             return Some(Type::UNKNOWN);
         };
@@ -16152,7 +16273,7 @@ impl<'a> Checker<'a> {
             self.error(
                 codes::TYPE_MISMATCH,
                 lambda.span,
-                "`Mutex.with` closure must take exactly one view parameter",
+                format!("`{api}` closure must take exactly one view parameter"),
                 format!("found {} parameter(s)", signature.params.len()),
                 None,
             );
@@ -16162,7 +16283,7 @@ impl<'a> Checker<'a> {
             self.error(
                 codes::TYPE_MISMATCH,
                 lambda.span,
-                "`Mutex.with` view parameter must match the protected payload",
+                format!("`{api}` view parameter must match the protected payload"),
                 format!(
                     "expected `{}`, found `{}`",
                     self.name(payload),
@@ -16171,12 +16292,12 @@ impl<'a> Checker<'a> {
                 None,
             );
         }
-        self.mutex_callbacks.push(lambda.span);
+        self.mutex_callbacks.push((lambda.span, api));
         Some(signature.returns)
     }
 
     fn validate_mutex_callback_effects(&mut self, summaries: &HashMap<Span, EffectSummary>) {
-        for span in self.mutex_callbacks.clone() {
+        for (span, api) in self.mutex_callbacks.clone() {
             let effects = summaries.get(&span).copied().unwrap_or(EffectSummary {
                 may_suspend: true,
                 may_block: true,
@@ -16185,7 +16306,7 @@ impl<'a> Checker<'a> {
                 complete: false,
             });
             if !effects.complete || effects.may_suspend || effects.may_block || effects.may_spawn {
-                self.error(codes::TYPE_MISMATCH, span, "`Mutex.with` callback may suspend, block, spawn work, or has unknown effects", "a mutex guard cannot be held across a safe point or an unproven call", Some("remove the effectful call or use `RwLock<T>`/redesign the critical section".into()));
+                self.error(codes::TYPE_MISMATCH, span, format!("`{api}` callback may suspend, block, spawn work, or has unknown effects"), "a lock view cannot be held across a safe point or an unproven call", Some("remove the effectful call or use `RwLock<T>`/redesign the critical section".into()));
             }
         }
     }
@@ -17071,8 +17192,8 @@ impl<'a> Checker<'a> {
             Some(self.resolve_channel_type_ref(reference))
         } else if reference.name == "Atomic" {
             Some(self.resolve_atomic_type_ref(reference))
-        } else if reference.name == "Mutex" {
-            Some(self.resolve_mutex_type_ref(reference))
+        } else if let Some(kind) = SyncKind::from_name(&reference.name) {
+            Some(self.resolve_sync_type_ref(reference, kind))
         } else if reference.name == "Weak" {
             Some(self.resolve_weak_type_ref(reference))
         } else if reference.name == "NativeSlice" {
@@ -20817,7 +20938,12 @@ impl<'a> Checker<'a> {
             let Some(resolved) = self.scopes.resolve(&capture.name) else {
                 continue;
             };
-            let ownership = self.ownership_of_type(capture.ty);
+            let mut deriver = OwnershipDeriver::from_checker(self);
+            deriver.cooperative = !matches!(
+                boundary,
+                "`parallel`" | "`Thread.run`" | "`.parallel` callback" | "`Parallel.each` callback"
+            );
+            let ownership = deriver.derive(capture.ty);
             let moved = resolved.binding.moved && ownership.transfer;
             let synchronized = matches!(capture.ty.base, Base::Channel(_));
             let shared = ownership.share
@@ -31409,7 +31535,12 @@ impl<'a> Checker<'a> {
         self.current_return = returns;
         let outer_flow = self.flow_state.checkpoint();
         let enclosing_depth = self.begin_capture_scope();
-        let is_mutex_view = self.pending_mutex_view.take().is_some_and(|payload| {
+        let view = self.pending_mutex_view.take();
+        let view_mutability = match view {
+            Some((_, true)) => Mutability::Strict,
+            _ => Mutability::Mutable,
+        };
+        let is_mutex_view = view.is_some_and(|(payload, _)| {
             if params.len() == 1 {
                 let scope = self
                     .scopes
@@ -31454,7 +31585,7 @@ impl<'a> Checker<'a> {
                 name: info.name.clone(),
                 ty: binding_ty,
                 mutability: if is_mutex_view && index == 0 {
-                    Mutability::Mutable
+                    view_mutability
                 } else {
                     Mutability::Immutable
                 },
@@ -37111,10 +37242,9 @@ impl<'a> Checker<'a> {
         }
 
         if let Expr::Path(callee) = &*expr.callee
-            && callee.name == "Mutex"
-            && self.scopes.lookup("Mutex").is_none()
+            && let Some(kind) = self.sync_constructor(&callee.name, callee.span)
         {
-            return self.check_mutex_construction(expr, expected);
+            return self.check_mutex_construction(expr, kind, expected);
         }
 
         // `Pointer.from(place)` (roadmap Phase 4e, design D1/D8): a static
@@ -38115,6 +38245,13 @@ impl<'a> Checker<'a> {
                         if callee == "zirk_rt_timer_park" {
                             self.mark_may_suspend();
                         }
+                        self.host_clock_reads.insert(expr.span, callee);
+                    }
+                    if standard_identity
+                        .as_ref()
+                        .is_some_and(|identity| identity.package == "std.system")
+                        && let Some(callee) = crate::stdlib::system_leaf(&method.name)
+                    {
                         self.host_clock_reads.insert(expr.span, callee);
                     }
                     let standard_module = standard_identity
@@ -41143,8 +41280,9 @@ impl<'a> Checker<'a> {
                 Base::Atomic(self.intern_atomic_type(element))
             }
             Base::Mutex(id) => {
-                let payload = self.substitute(self.mutex_types[id as usize], substitution);
-                Base::Mutex(self.intern_mutex_type(payload))
+                let cell = self.mutex_types[id as usize];
+                let payload = self.substitute(cell.payload, substitution);
+                Base::Mutex(self.intern_mutex_type(cell.kind, payload))
             }
             Base::Pointer(id) => {
                 let pointee = self.substitute(self.pointer_types[id as usize], substitution);
