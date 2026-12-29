@@ -1,0 +1,45 @@
+import { stdout } from std.io;
+import { JSON } from std.json;
+
+class Numbers {
+    public items: Array<Int32>;
+    public price: Decimal;
+    public discount: Decimal?;
+    public missing: Decimal?;
+    public tags: Array<String>?;
+    public absent: Array<String>?;
+    public extra: Dynamic;
+
+    construct() {
+        this.items = [1, 2];
+        this.price = 1.5;
+        this.discount = -0.25;
+        this.missing = null;
+        this.tags = ["a"];
+        this.absent = null;
+        this.extra = 4;
+    }
+}
+
+class Choice {
+    public v: Int32 | String;
+
+    construct() {
+        this.v = "text";
+    }
+}
+
+fn main(): Void {
+    try {
+        stdout.println(JSON.stringify(Numbers()));
+    } catch JsonConversionError(error) {
+        stdout.println(error.message());
+    }
+    try {
+        stdout.println(JSON.stringify(Choice()));
+    } catch JsonConversionError(error) {
+        stdout.println(error.message());
+    }
+}
+
+main();

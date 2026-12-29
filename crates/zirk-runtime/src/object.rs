@@ -12,14 +12,16 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use zirk_runtime_core::display::{
-    CONCEALED_FIELD_TAG, LIST_ELEMENT_BOXED, LIST_ELEMENT_UNKNOWN, REDACTED,
+    CONCEALED_FIELD_TAG, DYNAMIC_FIELD_TAG, LIST_ELEMENT_BOXED, LIST_ELEMENT_UNKNOWN, REDACTED,
 };
 
 use crate::ordered::TemporaryRoots;
 
 const BODY_OFFSET: usize = crate::collector::HEADER_BYTES;
 const WORD: usize = std::mem::size_of::<usize>();
-const JSON_NUMBER_TAG: u32 = 0x10_0000;
+const DECIMAL_SIZE: usize = std::mem::size_of::<crate::decimal::Decimal>();
+/// The tag of a parsed number, kept as its source token. No type has it.
+const JSON_NUMBER_TAG: u32 = 0xffff_fff0;
 
 #[derive(Clone)]
 struct Property {
@@ -1442,6 +1444,42 @@ pub unsafe extern "C" fn zirk_rt_register_list_elements(elements: *const [usize;
     LIST_ELEMENT_COUNT.store(count, Ordering::Release);
 }
 
+static ARRAY_ELEMENTS: AtomicPtr<[usize; 2]> = AtomicPtr::new(std::ptr::null_mut());
+static ARRAY_ELEMENT_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+/// The `[tag, size]` of the elements of each array type.
+///
+/// # Safety
+///
+/// `elements` must point to `count` pairs that live as long as the program.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zirk_rt_register_array_elements(
+    elements: *const [usize; 2],
+    count: usize,
+) {
+    ARRAY_ELEMENTS.store(elements.cast_mut(), Ordering::Release);
+    ARRAY_ELEMENT_COUNT.store(count, Ordering::Release);
+}
+
+fn array_element(id: u32) -> Option<(u32, usize)> {
+    registered_element(&ARRAY_ELEMENTS, &ARRAY_ELEMENT_COUNT, id)
+}
+
+fn registered_element(
+    table: &AtomicPtr<[usize; 2]>,
+    count: &AtomicUsize,
+    id: u32,
+) -> Option<(u32, usize)> {
+    let elements = table.load(Ordering::Acquire);
+    if elements.is_null() || id as usize >= count.load(Ordering::Acquire) {
+        return None;
+    }
+    // SAFETY: registration gave this many pairs.
+    let [tag, size] = unsafe { *elements.add(id as usize) };
+    let tag = u32::try_from(tag).ok()?;
+    (tag != LIST_ELEMENT_UNKNOWN).then_some((tag, size))
+}
+
 /// The id of `List<Dynamic>`, plus one, once a parser has built such a list.
 static PARSED_LIST: AtomicUsize = AtomicUsize::new(0);
 
@@ -1449,14 +1487,7 @@ fn list_element(id: u32) -> Option<(u32, usize)> {
     if PARSED_LIST.load(Ordering::Acquire) == id as usize + 1 {
         return Some((LIST_ELEMENT_BOXED, WORD));
     }
-    let elements = LIST_ELEMENTS.load(Ordering::Acquire);
-    if elements.is_null() || id as usize >= LIST_ELEMENT_COUNT.load(Ordering::Acquire) {
-        return None;
-    }
-    // SAFETY: registration gave this many pairs.
-    let [tag, size] = unsafe { *elements.add(id as usize) };
-    let tag = u32::try_from(tag).ok()?;
-    (tag != LIST_ELEMENT_UNKNOWN).then_some((tag, size))
+    registered_element(&LIST_ELEMENTS, &LIST_ELEMENT_COUNT, id)
 }
 
 unsafe fn dynamic_json_value(
@@ -1488,17 +1519,23 @@ unsafe fn tagged_json_value(
     *budget -= 1;
     // A nullable is a presence flag followed by its payload, which starts at
     // the payload's own alignment: half of the whole for a scalar or a handle.
-    if matches!(tag, 0x0f_0000..=0x0f_03ff | 0x101_0000..=0x103_ffff | 0x109_0000..=0x109_ffff) {
+    if matches!(tag, 0x0f_0000..=0x0f_03ff | 0x101_0000..=0x103_ffff | 0x108_0000..=0x109_ffff) {
         if bytes.first().copied() == Some(0) {
             return Ok(serde_json::Value::Null);
         }
+        // A `Decimal` is wider than its alignment, so half is not its start.
+        let payload = if tag == 0x0f_0300 {
+            DECIMAL_SIZE
+        } else {
+            bytes.len() / 2
+        };
         tag = match tag {
             // A nullable `Object` keeps the tag of the plain `null`.
             0x0f_0000 => 0x3_0000,
             tag if tag < 0x100_0000 => tag & 0xffff,
             tag => tag & 0xff_ffff,
         };
-        bytes = &bytes[bytes.len() / 2..];
+        bytes = &bytes[bytes.len().checked_sub(payload).ok_or(())?..];
     }
     match tag {
         // `IntWidth`'s stable IR discriminants: I8..I128, U8..U128.
@@ -1550,6 +1587,19 @@ unsafe fn tagged_json_value(
             }
             Ok(serde_json::Value::Number(number))
         }
+        0x300 => {
+            if bytes.len() != DECIMAL_SIZE {
+                return Err(());
+            }
+            let text = crate::decimal::format_decimal(crate::decimal::Decimal {
+                coef: i128::from_ne_bytes(bytes[..16].try_into().map_err(|_| ())?),
+                scale: bytes[16],
+            });
+            if limits.is_some_and(|limits| text.len() > limits.max_number_bytes) {
+                return Err(());
+            }
+            serde_json::from_str(&text).map_err(|_| ())
+        }
         0x301 => {
             let Some(&value) = bytes.first() else {
                 return Err(());
@@ -1581,13 +1631,23 @@ unsafe fn tagged_json_value(
             let object = read_payload_pointer(bytes)?;
             unsafe { object_json_value(object, active, depth, budget, limits) }
         }
-        0x9_0000..=0x9_ffff => {
-            let (element, size) = list_element(tag - 0x9_0000).ok_or(())?;
+        0x8_0000..=0x9_ffff => {
+            let is_array = tag < 0x9_0000;
+            let (element, size) = if is_array {
+                array_element(tag - 0x8_0000)
+            } else {
+                list_element(tag - 0x9_0000)
+            }
+            .ok_or(())?;
             let list = read_payload_pointer(bytes)?;
             if list.is_null() || !active.insert(list as usize) {
                 return Err(());
             }
-            let length = unsafe { crate::list::zirk_rt_list_length(list) };
+            let length = if is_array {
+                unsafe { crate::array::zirk_rt_array_length(list) }
+            } else {
+                unsafe { crate::list::zirk_rt_list_length(list) }
+            };
             if length > *budget || limits.is_some_and(|limits| length > limits.max_container_items)
             {
                 active.remove(&(list as usize));
@@ -1595,7 +1655,11 @@ unsafe fn tagged_json_value(
             }
             let mut items = Vec::with_capacity(length);
             for index in 0..length {
-                let slot = unsafe { crate::list::zirk_rt_list_element(list, index as i64, size) };
+                let slot = if is_array {
+                    unsafe { crate::array::zirk_rt_array_element(list, index as i64, size) }
+                } else {
+                    unsafe { crate::list::zirk_rt_list_element(list, index as i64, size) }
+                };
                 let item = if element == LIST_ELEMENT_BOXED {
                     let child = unsafe { (slot as *const *mut c_void).read_unaligned() };
                     unsafe { dynamic_json_value(child, active, depth + 1, budget, limits) }
@@ -1796,6 +1860,15 @@ pub unsafe extern "C" fn zirk_rt_object_get(
         return -1;
     };
     if let Some(field) = descriptor_field(object, &key) {
+        if field.tag == DYNAMIC_FIELD_TAG {
+            let held = unsafe { (object as *const u8).add(field.offset) };
+            let held = unsafe { held.cast::<*mut c_void>().read_unaligned() };
+            if held.is_null() {
+                return -1;
+            }
+            unsafe { value_out.write(held) };
+            return 1;
+        }
         let dynamic = unsafe {
             zirk_rt_dynamic_value_new(
                 field.tag,
@@ -1840,6 +1913,15 @@ pub unsafe extern "C" fn zirk_rt_object_get_bytes(
         return -1;
     };
     if let Some(field) = descriptor_field(object, &key) {
+        if field.tag == DYNAMIC_FIELD_TAG {
+            let held = unsafe { (object as *const u8).add(field.offset) };
+            let held = unsafe { held.cast::<*mut c_void>().read_unaligned() };
+            if held.is_null() {
+                return -1;
+            }
+            unsafe { value_out.write(held) };
+            return 1;
+        }
         let dynamic = unsafe {
             zirk_rt_dynamic_value_new(
                 field.tag,
@@ -2503,6 +2585,13 @@ mod tests {
         assert_eq!(zirk_rt_object_set(object, a, boxed_i64(8, 9)), 0);
         assert_eq!(zirk_rt_object_remove(object, a), 2);
         crate::collector::test_support::reset_state_for_tests();
+    }
+
+    #[test]
+    fn a_union_tag_is_never_read_as_a_number_token() {
+        let written =
+            unsafe { tagged_json_value(0x10_0000, b"7", &mut HashSet::new(), 0, &mut 10, None) };
+        assert!(written.is_err());
     }
 
     #[test]
