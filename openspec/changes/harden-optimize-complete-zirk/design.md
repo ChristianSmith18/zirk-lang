@@ -53,7 +53,7 @@ This is a target, not a result: prototypes reached about 1.6 times the time of C
 
 **D11. Tests are ordinary programs.** `zirk test` generates a runner program per spec file and runs it as a child process, so crashes, timeouts, and permissions stay isolated and no test code enters release binaries.
 
-**D12. Generators reuse stackful coroutines** from the executor rather than adding a state-machine transform. Abandoned generators unwind their coroutine to run cleanup.
+**D12. Moved** to `deferred.md` with generators.
 
 **D13. Moved** to `deferred.md` with `std.crypto`.
 

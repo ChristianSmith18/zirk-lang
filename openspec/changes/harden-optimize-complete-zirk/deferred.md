@@ -1,6 +1,6 @@
 # Moved out of this change
 
-Four independent topics continue in changes of their own, after this one closes. Nothing here is delivered.
+These topics continue in changes of their own, after this one closes. Nothing here is delivered.
 
 ## `std.crypto`
 
@@ -37,3 +37,27 @@ Top-level statements already run in the browser runtime.
 ## Generational collection
 
 - [ ] Try young and old generations on a branch of its own; adopt it only if the eight comparison programs and the collector stress runs improve without a loss.
+
+## Generators
+
+- [ ] 12.2 Deliver `fn gen` and `yield` natively and in the interpreter; verify laziness, preserved locals, abandonment, exceptions, and collector stress.
+
+**D12. Generators reuse stackful coroutines** from the executor rather than adding a state-machine transform. Abandoned generators unwind their coroutine to run cleanup.
+
+### Requirement: Generators suspend and clean up deterministically
+
+Calling a `fn gen` SHALL start no work until the first value is requested. Each `yield` SHALL suspend with all locals preserved, and the generator SHALL implement `Iterator<T>` and `Iterable<T>`. Abandoning a generator before it finishes SHALL run its pending cleanup exactly once. `yield` outside `fn gen` SHALL be a compile error.
+
+#### Scenario: Infinite generator
+- **WHEN** a loop takes five values from an infinite generator and breaks
+- **THEN** exactly five values are produced and the generator's cleanup runs
+
+#### Scenario: Exception inside a generator
+- **WHEN** the body throws after two values
+- **THEN** the consumer receives two values and then the exception
+
+## Decorators on generic constructors and generic contract methods
+
+Continues with the framework decorators.
+
+- [ ] 13.2 Support decorators on generic constructors and generic contract methods; verify with the wrapper parity suite.

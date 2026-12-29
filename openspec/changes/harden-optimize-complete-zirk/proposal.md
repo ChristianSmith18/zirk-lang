@@ -29,13 +29,13 @@ Three reviews of `develop` at `904d1d5c` (security, performance, and language st
 **Missing surface**
 - Commands: `test`, `bench`, `lint`, `new`, `doc`, `add`, `remove`.
 - Library: `std.testing`, `std.sync` (`RwLock`, `Semaphore`, `Barrier`, `Once`), `std.process`, `std.system`, and the specified `std.reflect` identity.
-- Language: `fn gen`/`yield` and `|>`.
-- Partial areas: range formatting, and decorators on generic constructors and generic contract methods.
+- Language: `|>`.
+- Partial areas: range formatting.
 
 **Repository order**
 - The seven open decorator changes that repeat the same plan are archived, and their remaining work moves here.
 
-Out of scope: `std.crypto`, the rest of the browser playground, parallel sums, and generational collection, which moved to changes of their own (`deferred.md`); completing the standard libraries that already exist, which has its own change; and publishing a release, updating `main`, merging Dependabot pull requests, and independently hosted registry evidence, which need the owner or an external party.
+Out of scope: `std.crypto`, generators, decorators on generic constructors and generic contract methods, the rest of the browser playground, parallel sums, and generational collection, which moved to changes of their own (`deferred.md`); completing the standard libraries that already exist, which has its own change; and publishing a release, updating `main`, merging Dependabot pull requests, and independently hosted registry evidence, which need the owner or an external party.
 
 Public impact: this changes public documentation, syntax examples, normative semantics, feature status, limitations, and roadmap content. `../zirk-lang-site` is an impacted companion repository and must be synchronized from the final committed revision.
 
@@ -58,7 +58,7 @@ Public impact: this changes public documentation, syntax examples, normative sem
 - `zirk-pattern-matching`: tuple patterns in native compilation.
 - `concurrency-combinators`: inferred result bindings.
 - `zirk-standard-library`: `std.process`, `std.system`, `std.sync`, and `std.reflect` delivery.
-- `zirk-callables`: generator suspension and cleanup, and pipe precedence.
+- `zirk-callables`: pipe precedence.
 - `zirk-runtime-io`: output buffering policy.
 - `zirk-text-members`: cost of indexed text access.
 - `project-status-integrity`: executable demos and examples.
