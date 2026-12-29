@@ -1,0 +1,100 @@
+// Branches, tasks and worker-pool bodies written in a generic function are
+// lifted once per specialization.
+import { stdout } from std.io;
+import { List } from std.collections;
+
+fn keep<T>(value: T): T {
+    return value;
+}
+
+fn joined<T>(value: T, other: T): T {
+    mut all: List<T> = [];
+    concurrent {
+        inmut first: T = keep<T>(value);
+        inmut second: T = keep<T>(other);
+    }
+    all.add(first);
+    all.add(second);
+    return all[1];
+}
+
+fn chained<T>(value: T): T {
+    concurrent {
+        inmut base: T = keep<T>(value);
+        inmut next: T = keep<T>(base);
+    }
+    return next;
+}
+
+fn detached<T>(value: T): Void {
+    Concurrent.detach(
+        (): Void => {
+        mut held: List<T> = [];
+        held.add(value);
+        stdout.println(held.length);
+    },
+    );
+    Timer.sleep(1ms);
+}
+
+fn mapped<T>(values: List<T>): List<T> {
+    return values.parallel.map((value: T): T => value);
+}
+
+fn filtered<T>(values: List<T>, count: Int32): List<T> {
+    return values.parallel.filter((value: T): Boolean => count > 0);
+}
+
+// Bodies lifted for the worker pool and for tasks, in a generic body.
+fn boundaries<T>(tag: T): Int32 {
+    inmut::strict numbers: List<Int32> = [1, 2, 3, 4];
+    mut held: List<T> = [];
+    held.add(tag);
+    inmut each: List<Int32> = Parallel.each(numbers,(value: Int32): Int32 => value + 1);
+    inmut others: List<Int32> = Concurrent.each(numbers,(value: Int32): Int32 => value * 2, 2);
+    inmut total: Int32 = numbers.parallel.reduce(0,(a: Int32, b: Int32): Int32 => a + b);
+    inmut sum: Int32 = numbers.parallel.sum();
+    parallel {
+        for value in numbers {
+            keep<Int32>(value);
+        }
+    }
+    return each[0] + others[3] + total + sum + Int32(held.length);
+}
+
+fn sequence<T>(values: List<T>): List<T> {
+    return values.map((value: T): T => value).filter((value: T): Boolean => true);
+}
+
+class Tools {
+    public static twice<T>(value: T): Int32 {
+        mut all: List<T> = [];
+        inmut add: Fn() => Void =(): Void => { all.add(value); };
+        add();
+        add();
+        return Int32(all.length);
+    }
+}
+
+fn main(): Void {
+    inmut ints: List<Int32> = [1, 2, 3];
+    inmut words: List<String> = ["a", "b", "c"];
+    stdout.println(joined<Int32>(1, 2));
+    stdout.println(joined<String>("x", "y"));
+    stdout.println(joined<Float64>(1.5, 2.5));
+    stdout.println(chained<Int32>(3));
+    stdout.println(chained<String>("three"));
+    detached<Int32>(1);
+    detached<String>("s");
+    stdout.println(mapped<Int32>(ints)[2]);
+    stdout.println(mapped<String>(words)[2]);
+    stdout.println(filtered<Int32>(ints, 1).length);
+    stdout.println(filtered<String>(words, 1).length);
+    stdout.println(boundaries<Int32>(1));
+    stdout.println(boundaries<String>("s"));
+    stdout.println(sequence<Int32>(ints)[2]);
+    stdout.println(sequence<String>(words)[2]);
+    stdout.println(Tools.twice<Int32>(1));
+    stdout.println(Tools.twice<String>("t"));
+}
+main();
