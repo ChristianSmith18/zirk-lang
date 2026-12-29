@@ -1546,7 +1546,7 @@ fn the_executable_stays_small() {
     #[cfg(target_os = "linux")]
     const SIZE_LIMIT: u64 = 24 * 1024 * 1024;
     #[cfg(not(target_os = "linux"))]
-    const SIZE_LIMIT: u64 = 5632 * 1024;
+    const SIZE_LIMIT: u64 = 5 * 1024 * 1024;
     let source = corpus("valid").join("hello.zrk");
     let dir = workspace("binary_size");
     let copied = dir.join("hello.zrk");
@@ -25284,4 +25284,26 @@ fn an_enum_of_a_thousand_variants_builds_and_runs_in_both_profiles() {
         assert_eq!(output.status, 0, "{name}: {}", output.stderr);
         assert_eq!(normalize(&output.stdout), "false\ntrue\n1006\n", "{name}");
     }
+}
+
+#[test]
+fn a_union_held_by_a_mutex_is_read_inside_with_in_release_while_collecting() {
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/views/mutex_union_in_with.zrk");
+    let output = zirk_with_runtime_env(
+        "run",
+        &source,
+        "mutex_union_in_with_release",
+        "mutex_union_in_with.zrk",
+        &["--release"],
+        &[("ZIRK_GC_THRESHOLD", "1")],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        include_str!("views/mutex_union_in_with.out")
+    );
 }
