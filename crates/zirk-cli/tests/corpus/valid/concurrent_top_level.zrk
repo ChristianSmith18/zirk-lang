@@ -6,8 +6,8 @@ fn double(n: Int32): Int32 {
 }
 
 concurrent {
-    inmut first = spawn double(1);
-    inmut second = spawn double(2);
+    inmut first = double(1);
+    inmut second = double(2);
 }
 
-stdout.println(first.wait() + second.wait());
+stdout.println(first + second);

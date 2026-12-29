@@ -170,6 +170,12 @@ struct Flow {
     uses: HashMap<Body, Vec<(usize, Arc<str>)>>,
     /// The body that declares each variable.
     declared_by: HashMap<usize, Body>,
+    /// The body each body is written inside: the one current when it was first
+    /// entered. A body is entered again (by the next round, or by a lambda
+    /// that shares its span with the thread that runs it) and keeps that one.
+    /// Whatever is current is already recorded (the file body from the start),
+    /// so a parent was always recorded before its child and no chain loops.
+    parents: HashMap<Span, Body>,
     writes: HashMap<Body, Vec<(usize, Written)>>,
     calls: HashMap<Body, Vec<Body>>,
     /// What each root runs, what it is given, and where it starts.
@@ -613,6 +619,7 @@ impl<'a, 'p> Walk<'a, 'p> {
     /// what it captures.
     fn enter<T>(&mut self, body: Span, inside: impl FnOnce(&mut Self) -> T) -> T {
         let outer = self.body.replace(body);
+        self.flow.parents.entry(body).or_insert(outer);
         self.boundaries.push((self.scopes.len(), body));
         let answer = inside(self);
         self.boundaries.pop();
@@ -952,6 +959,22 @@ impl<'a, 'p> Walk<'a, 'p> {
         }
         self.runs(Some(at));
         self.enter(at, inside);
+    }
+
+    /// Whether `body` is `outer` or is written inside it. The file body, as a
+    /// task, stands for code nobody can name, so only its own variables are
+    /// inside it.
+    fn written_inside(&self, mut body: Body, outer: Body) -> bool {
+        if outer.is_none() {
+            return body.is_none();
+        }
+        while let Some(span) = body {
+            if body == outer {
+                return true;
+            }
+            body = self.flow.parents.get(&span).copied().flatten();
+        }
+        false
     }
 
     fn task_source(&mut self, body: Body, at: Span, outlives: bool) {
@@ -1887,10 +1910,15 @@ impl<'a, 'p> Walk<'a, 'p> {
 
     /// The class a call by name constructs: the one the checker gave the
     /// call, or else the one the name stands for here.
-    fn constructed(&self, name: &str, call: Span) -> Option<ClassRef<'p, '_>> {
-        if self.function_named(name, call).is_some() {
+    fn constructed(&self, callee: &Ident, call: Span) -> Option<ClassRef<'p, '_>> {
+        if self.function_named(&callee.name, callee.span).is_some() {
             return None;
         }
+        let name = self
+            .checker
+            .aliases
+            .get(&callee.span)
+            .map_or(callee.name.as_str(), String::as_str);
         self.checker
             .expr_types
             .get(&call)
@@ -1945,7 +1973,7 @@ impl<'a, 'p> Walk<'a, 'p> {
                         }
                         _ => function_value = Some(format!("`{}`", ident.name)),
                     }
-                } else if let Some(class) = self.constructed(&ident.name, call.span) {
+                } else if let Some(class) = self.constructed(ident, call.span) {
                     constructs = true;
                     for constructor in &class.constructors {
                         callees.push(Callee {
@@ -2195,6 +2223,7 @@ impl<'a, 'p> Walk<'a, 'p> {
             self.flow.declared_by.insert(this, Some(span));
         }
         let outer_body = self.body.replace(span);
+        self.flow.parents.entry(span).or_insert(outer_body);
         // Everything below the parameters' scope is outside this body.
         let boundaries = std::mem::replace(&mut self.boundaries, vec![(self.scopes.len(), span)]);
         self.scopes.push(HashMap::new());
@@ -2266,13 +2295,23 @@ impl<'a, 'p> Walk<'a, 'p> {
         let mut seen = HashSet::new();
         for task in tasks {
             let bodies = self.reachable(task);
-            // A task reaches every variable it reads that it does not declare
-            // itself.
-            let own: HashSet<Body> = bodies.iter().copied().collect();
-            for (node, _) in self.captures(&bodies) {
-                let declared = self.flow.declared_by.get(&node);
-                if !declared.is_some_and(|body| own.contains(body)) {
-                    self.graph.reach_from_task(node);
+            // A task reaches every variable it reads that is not its own: one
+            // it declares itself, or one of a function it calls, which each
+            // call makes anew. Code around the task is never such a function,
+            // even when the task runs it again.
+            let reached: HashSet<Body> = bodies.iter().copied().collect();
+            for &body in &bodies {
+                for (node, _) in self.captures(&[body]) {
+                    let own = self.flow.declared_by.get(&node).is_some_and(|&declared| {
+                        self.written_inside(declared, task)
+                            || (body != task
+                                && reached.contains(&declared)
+                                && declared.is_some()
+                                && !self.written_inside(task, declared))
+                    });
+                    if !own {
+                        self.graph.reach_from_task(node);
+                    }
                 }
             }
             for body in bodies {
@@ -2447,6 +2486,9 @@ impl Checker<'_> {
             walk.body = Some(program.span);
             walk.boundaries.clear();
             walk.flow = Flow::default();
+            // The file body is written inside nothing, even when one of its own
+            // declarations covers the same span.
+            walk.flow.parents.insert(program.span, None);
             walk.statements(&program.body);
             for function in &program.functions {
                 walk.body(function.span, None, false, &function.params, &function.body);

@@ -14521,3 +14521,31 @@ fn a_value_received_from_a_channel_is_not_exempt() {
         );
     }
 }
+
+/// A task that runs the function that started it again still shares that
+/// function's variables.
+#[test]
+fn a_task_that_reaches_its_launcher_keeps_its_captures() {
+    for task in [
+        "concurrent { spawn { if (depth > 0) { start(depth - 1); } box.v = 2; }; }",
+        "inmut again = (): Void => { if (depth > 0) { start(depth - 1); } box.v = 2; };
+         concurrent { spawn { again(); }; }",
+        "inmut back = start;
+         concurrent { spawn { if (depth > 0) { back(depth - 1); } box.v = 2; }; }",
+    ] {
+        let output = rejected(&format!(
+            "class Box {{ public v: Int32 = 0; }}
+             fn start(depth: Int32): Void {{
+                 inmut box = Box();
+                 {task}
+                 inmut n = Thread.run((): Int32 => box.v);
+             }}
+             fn main(): Void {{ start(1); }}"
+        ));
+        assert!(
+            output.contains(codes::STRICT_ALIAS_VIOLATION.as_str())
+                || output.contains(codes::UNSAFE_CONCURRENT_BOUNDARY.as_str()),
+            "{task}\n{output}"
+        );
+    }
+}
