@@ -39,6 +39,9 @@ const PIPELINE_MEMBERS: &[&str] = &[
     "find",
     "position",
     "zip",
+    "sort",
+    "sort_unstable",
+    "sort_by",
     "sort_with",
     "to_list",
     "to_array",
@@ -68,10 +71,23 @@ pub fn uses_collection_pipeline(source: &str) -> bool {
         return true;
     }
     source.split('.').skip(1).any(|after| {
-        let after = after.trim_start();
+        let after = skip_trivia(after);
         let end = after.find(|c| !is_word(c)).unwrap_or(after.len());
         PIPELINE_MEMBERS.contains(&&after[..end])
     })
+}
+
+/// `text` without the whitespace and comments it starts with.
+fn skip_trivia(mut text: &str) -> &str {
+    loop {
+        text = text.trim_start();
+        let (rest, close) = match (text.strip_prefix("//"), text.strip_prefix("/*")) {
+            (Some(rest), _) => (rest, "\n"),
+            (_, Some(rest)) => (rest, "*/"),
+            _ => return text,
+        };
+        text = rest.find(close).map_or("", |at| &rest[at + close.len()..]);
+    }
 }
 
 #[cfg(test)]
@@ -87,6 +103,9 @@ mod collection_pipeline_tests {
         assert!(!uses_collection_pipeline(
             "inmut take = 1; fn all(): Void {}"
         ));
+        // A comment between the dot and the name still names the member.
+        assert!(uses_collection_pipeline("list./* a */sort();"));
+        assert!(uses_collection_pipeline("list. // a\n sort();"));
     }
 }
 

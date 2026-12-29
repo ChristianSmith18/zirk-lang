@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use zirk_runtime_core::display::{
     CONCEALED_FIELD_TAG, DYNAMIC_FIELD_TAG, LIST_ELEMENT_BOXED, LIST_ELEMENT_UNKNOWN, REDACTED,
+    UNLISTED_FIELD_BIT,
 };
 
 use crate::ordered::TemporaryRoots;
@@ -167,6 +168,8 @@ struct DescriptorField {
     tag: u32,
     reference_offsets: *const usize,
     reference_count: usize,
+    /// Whether the JSON of the object writes it.
+    listed: bool,
 }
 
 /// Find a declared class field by its normalized UTF-8 source name. Class
@@ -205,6 +208,7 @@ fn descriptor_field(object: *mut c_void, key: &str) -> Option<DescriptorField> {
                     tag,
                     reference_offsets: references,
                     reference_count,
+                    listed: *words.add(entry + 4) as u64 & UNLISTED_FIELD_BIT == 0,
                 });
             }
             entry += 6 + reference_count;
@@ -263,6 +267,7 @@ fn all_descriptor_fields(object: *mut c_void) -> Vec<(Box<str>, DescriptorField)
                     tag,
                     reference_offsets: references,
                     reference_count,
+                    listed: *words.add(entry + 4) as u64 & UNLISTED_FIELD_BIT == 0,
                 },
             ));
             entry += 6 + reference_count;
@@ -1504,24 +1509,14 @@ unsafe fn dynamic_json_value(
     unsafe { tagged_json_value(body.tag, body.bytes.as_ref(), active, depth, budget, limits) }
 }
 
-/// The JSON of the value `bytes` holds, laid out as `tag` says.
-unsafe fn tagged_json_value(
-    mut tag: u32,
-    mut bytes: &[u8],
-    active: &mut HashSet<usize>,
-    depth: usize,
-    budget: &mut usize,
-    limits: Option<zirk_runtime_core::json::JsonLimits>,
-) -> Result<serde_json::Value, ()> {
-    if depth > limits.map_or(256, |limits| limits.max_nesting_depth) || *budget == 0 {
-        return Err(());
-    }
-    *budget -= 1;
+/// The tag and bytes of the value behind a nullable, `None` if it is absent,
+/// and the given ones for any other tag.
+fn present(mut tag: u32, mut bytes: &[u8]) -> Result<Option<(u32, &[u8])>, ()> {
     // A nullable is a presence flag followed by its payload, which starts at
     // the payload's own alignment: half of the whole for a scalar or a handle.
     if matches!(tag, 0x0f_0000..=0x0f_03ff | 0x101_0000..=0x103_ffff | 0x108_0000..=0x109_ffff) {
         if bytes.first().copied() == Some(0) {
-            return Ok(serde_json::Value::Null);
+            return Ok(None);
         }
         // A `Decimal` is wider than its alignment, so half is not its start.
         let payload = if tag == 0x0f_0300 {
@@ -1536,6 +1531,26 @@ unsafe fn tagged_json_value(
             tag => tag & 0xff_ffff,
         };
         bytes = &bytes[bytes.len().checked_sub(payload).ok_or(())?..];
+    }
+    Ok(Some((tag, bytes)))
+}
+
+/// The JSON of the value `bytes` holds, laid out as `tag` says.
+unsafe fn tagged_json_value(
+    mut tag: u32,
+    mut bytes: &[u8],
+    active: &mut HashSet<usize>,
+    depth: usize,
+    budget: &mut usize,
+    limits: Option<zirk_runtime_core::json::JsonLimits>,
+) -> Result<serde_json::Value, ()> {
+    if depth > limits.map_or(256, |limits| limits.max_nesting_depth) || *budget == 0 {
+        return Err(());
+    }
+    *budget -= 1;
+    match present(tag, bytes)? {
+        Some(held) => (tag, bytes) = held,
+        None => return Ok(serde_json::Value::Null),
     }
     match tag {
         // `IntWidth`'s stable IR discriminants: I8..I128, U8..U128.
@@ -1688,6 +1703,192 @@ unsafe fn tagged_json_value(
     }
 }
 
+/// How deep, and how many values, the text of a dynamic value goes.
+const TEXT_DEPTH: usize = 64;
+const TEXT_VALUES: usize = 10_000;
+
+/// The text of an `Object`: its properties in insertion order. An instance of
+/// a class is not listed.
+struct Text {
+    out: String,
+    open: Vec<usize>,
+    values: usize,
+}
+
+impl Text {
+    unsafe fn dynamic(&mut self, value: *mut c_void) {
+        if value.is_null() || !crate::collector::is_managed_allocation(value) {
+            self.out.push_str("<unsupported>");
+            return;
+        }
+        let body = unsafe { &*dynamic_body(value) };
+        unsafe { self.tagged(body.tag, body.bytes.as_ref()) }
+    }
+
+    unsafe fn tagged(&mut self, tag: u32, bytes: &[u8]) {
+        self.values += 1;
+        if self.values > TEXT_VALUES || self.open.len() > TEXT_DEPTH {
+            self.out.push_str("...");
+            return;
+        }
+        let (tag, bytes) = match present(tag, bytes) {
+            Ok(Some(held)) => held,
+            Ok(None) => return self.out.push_str("<Null>"),
+            Err(()) => return self.out.push_str("<unsupported>"),
+        };
+        match tag {
+            0x1_0000..=0x3_ffff => match read_payload_pointer(bytes) {
+                Ok(object) => unsafe { self.object(object) },
+                Err(()) => self.out.push_str("<unsupported>"),
+            },
+            0x8_0000..=0x9_ffff => unsafe { self.collection(tag, bytes) },
+            // Numbers, Booleans and strings read as they do in JSON.
+            0x100..=0x109 | 0x200..=0x202 | 0x300..=0x303 | JSON_NUMBER_TAG => {
+                let mut budget = 1;
+                let value = unsafe {
+                    tagged_json_value(tag, bytes, &mut HashSet::new(), 0, &mut budget, None)
+                };
+                match (tag, value) {
+                    // Written by the conversion printing a float uses.
+                    (0x200..=0x202, _) => self.float(tag, bytes),
+                    (_, Ok(serde_json::Value::String(text))) => self.out.push_str(&text),
+                    (_, Ok(value)) => self.out.push_str(&value.to_string()),
+                    (_, Err(())) => self.out.push_str("<unsupported>"),
+                }
+            }
+            _ => self.out.push_str("<unsupported>"),
+        }
+    }
+
+    fn float(&mut self, tag: u32, bytes: &[u8]) {
+        let text = match (tag, bytes.len()) {
+            (0x200, 2) => f16_to_f32(u16::from_ne_bytes([bytes[0], bytes[1]])).to_string(),
+            (0x201, 4) => f32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]).to_string(),
+            (0x202, 8) => match bytes.try_into() {
+                Ok(raw) => f64::from_ne_bytes(raw).to_string(),
+                Err(_) => "<unsupported>".to_string(),
+            },
+            _ => "<unsupported>".to_string(),
+        };
+        self.out.push_str(&text);
+    }
+
+    unsafe fn object(&mut self, object: *mut c_void) {
+        if object.is_null() {
+            return self.out.push_str("<Null>");
+        }
+        if managed_descriptor(object) != Some(object_descriptor()) {
+            let shown = if holds_secret(object) {
+                REDACTED
+            } else {
+                "<object>"
+            };
+            return self.out.push_str(shown);
+        }
+        if self.open.contains(&(object as usize)) {
+            return self.out.push_str("<cycle>");
+        }
+        let properties: Vec<(String, usize)> = with_body(object, false, |body| {
+            body.properties
+                .iter()
+                .map(|property| (property.key.to_string(), property.value))
+                .collect()
+        })
+        .unwrap_or_default();
+        self.open.push(object as usize);
+        self.out.push('{');
+        for (index, (key, value)) in properties.into_iter().enumerate() {
+            if index > 0 {
+                self.out.push_str(", ");
+            }
+            self.out.push_str(&key);
+            self.out.push_str(": ");
+            unsafe { self.dynamic(value as *mut c_void) };
+        }
+        self.out.push('}');
+        self.open.pop();
+    }
+
+    unsafe fn collection(&mut self, tag: u32, bytes: &[u8]) {
+        let is_array = tag < 0x9_0000;
+        let element = if is_array {
+            array_element(tag - 0x8_0000)
+        } else {
+            list_element(tag - 0x9_0000)
+        };
+        let (Some((element, size)), Ok(list)) = (element, read_payload_pointer(bytes)) else {
+            return self.out.push_str("<unsupported>");
+        };
+        if list.is_null() {
+            return self.out.push_str("<unsupported>");
+        }
+        if self.open.contains(&(list as usize)) {
+            return self.out.push_str("<cycle>");
+        }
+        let length = if is_array {
+            unsafe { crate::array::zirk_rt_array_length(list) }
+        } else {
+            unsafe { crate::list::zirk_rt_list_length(list) }
+        };
+        self.open.push(list as usize);
+        self.out.push('[');
+        for index in 0..length {
+            if index > 0 {
+                self.out.push_str(", ");
+            }
+            if self.values > TEXT_VALUES {
+                self.out.push_str("...");
+                break;
+            }
+            let slot = if is_array {
+                unsafe { crate::array::zirk_rt_array_element(list, index as i64, size) }
+            } else {
+                unsafe { crate::list::zirk_rt_list_element(list, index as i64, size) }
+            };
+            if element == LIST_ELEMENT_BOXED {
+                let child = unsafe { (slot as *const *mut c_void).read_unaligned() };
+                unsafe { self.dynamic(child) };
+            } else {
+                let held = unsafe { std::slice::from_raw_parts(slot.cast::<u8>(), size) }.to_vec();
+                unsafe { self.tagged(element, &held) };
+            }
+        }
+        self.out.push(']');
+        self.open.pop();
+    }
+}
+
+fn text_of(write: impl FnOnce(&mut Text)) -> *mut c_void {
+    let mut text = Text {
+        out: String::new(),
+        open: Vec::new(),
+        values: 0,
+    };
+    write(&mut text);
+    // Nothing is allocated on the managed heap until the walk is over.
+    crate::string::alloc_owned(&text.out)
+}
+
+/// The text `println` writes for an `Object`.
+///
+/// # Safety
+///
+/// `object` must be null or a live object handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zirk_rt_object_to_string(object: *mut c_void) -> *mut c_void {
+    text_of(|text| unsafe { text.object(object) })
+}
+
+/// The text `println` writes for a `Dynamic` value.
+///
+/// # Safety
+///
+/// `value` must be null or a live dynamic-value handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zirk_rt_dynamic_to_string(value: *mut c_void) -> *mut c_void {
+    text_of(|text| unsafe { text.dynamic(value) })
+}
+
 unsafe fn object_json_value(
     object: *mut c_void,
     active: &mut HashSet<usize>,
@@ -1722,6 +1923,9 @@ unsafe fn object_json_value(
             return Err(());
         }
         let key_text = key_text.to_owned();
+        if descriptor_field(object, &key_text).is_some_and(|field| !field.listed) {
+            continue;
+        }
         let mut child = std::ptr::null_mut();
         if unsafe { zirk_rt_object_get(object, key, &mut child) } != 1 {
             active.remove(&(object as usize));

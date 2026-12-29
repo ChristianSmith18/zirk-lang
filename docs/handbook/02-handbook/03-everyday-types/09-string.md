@@ -111,10 +111,20 @@ value when present and `<Null>` when absent.
 Collections render recursively (`[a, b]`, `{key: value}`, `{element}`), ranges
 mirror their literal (`1..=10:2`), regexes render as `re'pattern'`, opaque
 handles use `<TypeName>`, and a callable uses `<Function name>` or
-`<Function>`. Structural object values, classes and payload enum variants
-render their visible fields; local-class compiler suffixes and synthetic
-inner-class `outer` fields never appear. The former `record` declaration form
-was removed.
+`<Function>`. Structural object values and payload enum variants render their
+fields. A class renders only its `public` fields, inherited ones included:
+`private` and `protected` fields are left out, so a class with none to show
+renders as `A()`. A declared `to_string()` can show whatever it chooses.
+Local-class compiler suffixes and synthetic inner-class `outer` fields never
+appear. The former `record` declaration form was removed.
+
+A class value that is already being printed around the current one renders as
+`<cycle>`. The same object twice side by side is printed twice.
+
+An `Object` renders its properties in the order they were added, as
+`{key: value, key: value}`, and a `Dynamic` value renders as the value it
+holds. Today a class instance held in either one renders as `<object>`, without
+calling its `to_string()`.
 
 ## Repetition
 

@@ -17,6 +17,7 @@ fn module_with(blocks: Vec<Block>, return_type: IrType, slots: Vec<Slot>) -> Mod
     Module {
         observes_liveness: false,
         equality_functions: Default::default(),
+        render_functions: Default::default(),
         native_raisers: Default::default(),
         functions: vec![Function {
             name: "f".into(),
@@ -79,6 +80,7 @@ fn verifier_rejects_union_injection_with_mismatched_payload_type() {
         .iter()
         .enumerate()
         .map(|(index, ty)| ObjectField {
+            unlisted: false,
             name: format!("member{index}"),
             ty: *ty,
         })
@@ -135,6 +137,7 @@ fn verifier_rejects_union_bridge_with_wrong_payload_width() {
     module.enums.push(EnumLayout {
         name: "$Union0".into(),
         fields: vec![ObjectField {
+            unlisted: false,
             name: "payload".into(),
             ty: IrType::Boolean,
         }],
@@ -172,6 +175,7 @@ fn verifier_rejects_union_projection_from_a_different_union_type() {
             .iter()
             .enumerate()
             .map(|(index, ty)| ObjectField {
+                unlisted: false,
                 name: format!("payload{index}"),
                 ty: *ty,
             })
@@ -228,6 +232,7 @@ fn verifier_rejects_union_dispatch_with_missing_alternative_target() {
         .iter()
         .enumerate()
         .map(|(index, ty)| ObjectField {
+            unlisted: false,
             name: format!("payload{index}"),
             ty: *ty,
         })
@@ -280,6 +285,7 @@ fn verifier_accepts_nested_union_alternatives_with_consistent_bridge_layouts() {
         .iter()
         .enumerate()
         .map(|(index, ty)| ObjectField {
+            unlisted: false,
             name: format!("payload{index}"),
             ty: *ty,
         })
@@ -289,6 +295,7 @@ fn verifier_accepts_nested_union_alternatives_with_consistent_bridge_layouts() {
         .iter()
         .enumerate()
         .map(|(index, ty)| ObjectField {
+            unlisted: false,
             name: format!("payload{index}"),
             ty: *ty,
         })
@@ -328,6 +335,7 @@ fn verifier_rejects_union_bridge_with_forged_physical_layout_metadata() {
             .iter()
             .enumerate()
             .map(|(index, ty)| ObjectField {
+                unlisted: false,
                 name: format!("payload{index}"),
                 ty: *ty,
             })
@@ -372,6 +380,7 @@ fn verifier_accepts_a_null_capable_nullable_union_alternative() {
         .iter()
         .enumerate()
         .map(|(index, ty)| ObjectField {
+            unlisted: false,
             name: format!("payload{index}"),
             ty: *ty,
         })
@@ -408,6 +417,7 @@ fn verifier_accepts_nullable_nested_union_alternatives() {
             .iter()
             .enumerate()
             .map(|(index, ty)| ObjectField {
+                unlisted: false,
                 name: format!("payload{index}"),
                 ty: *ty,
             })
@@ -903,6 +913,7 @@ fn borrowed_value_field_paths_are_typed_and_enum_paths_are_rejected() {
     module.values.push(zirk_ir::ValueLayout {
         name: "Payload".into(),
         fields: vec![zirk_ir::ObjectField {
+            unlisted: false,
             name: "count".into(),
             ty: IrType::Int(IntWidth::I32),
         }],
@@ -912,6 +923,7 @@ fn borrowed_value_field_paths_are_typed_and_enum_paths_are_rejected() {
     module.enums.push(zirk_ir::EnumLayout {
         name: "Choice".into(),
         fields: vec![zirk_ir::ObjectField {
+            unlisted: false,
             name: "value".into(),
             ty: IrType::Int(IntWidth::I32),
         }],
@@ -1516,6 +1528,7 @@ fn borrowed_view_cannot_escape_through_slots_returns_or_instructions() {
     layout.values.push(ValueLayout {
         name: "Escaping".into(),
         fields: vec![ObjectField {
+            unlisted: false,
             name: "view".into(),
             ty: IrType::BorrowedView {
                 region: 7,
@@ -2533,6 +2546,7 @@ fn job_outcome_wait_take_rejects_unmanaged_and_aggregate_outputs() {
     module.values.push(ValueLayout {
         name: "ContainsString".into(),
         fields: vec![ObjectField {
+            unlisted: false,
             name: "text".into(),
             ty: IrType::String,
         }],
@@ -2675,6 +2689,7 @@ fn an_enum_with_an_invalid_flattened_reference_path_is_rejected() {
     module.enums.push(EnumLayout {
         name: "Broken".into(),
         fields: vec![ObjectField {
+            unlisted: false,
             name: "payload".into(),
             ty: IrType::String,
         }],
@@ -2704,6 +2719,7 @@ fn an_infinitely_recursive_inline_layout_is_rejected_before_codegen() {
     module.values.push(ValueLayout {
         name: "Recursive".into(),
         fields: vec![ObjectField {
+            unlisted: false,
             name: "self_value".into(),
             ty: IrType::Value(0),
         }],
@@ -2908,6 +2924,7 @@ fn a_binary_operation_between_different_types_is_rejected() {
     let module = Module {
         observes_liveness: false,
         equality_functions: Default::default(),
+        render_functions: Default::default(),
         native_raisers: Default::default(),
         functions: vec![Function {
             name: "f".into(),

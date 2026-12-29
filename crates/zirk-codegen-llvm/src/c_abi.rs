@@ -143,6 +143,7 @@ const RUNTIME: &[(&str, &str)] = &[
     ("zirk_rt_period_parse_ok", "z."),
     ("zirk_rt_period_scale_ok", "z.."),
     ("zirk_rt_pool_submit", ".z.."),
+    ("zirk_rt_render_path_contains", "z.."),
     ("zirk_rt_scope_exit", "z."),
     ("zirk_rt_scope_exit_collect_all", "z."),
     ("zirk_rt_set_new_with_layout", "....z"),

@@ -1,0 +1,48 @@
+import { stdout } from std.io;
+import { JSON } from std.json;
+
+class Base {
+    public shown: Int32 = 1;
+    private hidden: Int32 = 2;
+    protected kept: Int32 = 3;
+
+    construct() { }
+}
+
+class Account extends Base {
+    public name: String = "a";
+    private token: String = "t";
+
+    construct() {
+        super();
+    }
+}
+
+class Closed {
+    private secret: Int32 = 4;
+
+    construct() { }
+}
+
+class Told {
+    private value: Int32 = 5;
+
+    construct() { }
+
+    #override to_string(): String {
+        return "Told({this.value})";
+    }
+}
+
+fn main(): Void {
+    stdout.println(Account());
+    stdout.println("{Closed()} {Told()}");
+    try {
+        stdout.println(JSON.stringify(Account()));
+        stdout.println(JSON.stringify(Closed()));
+    } catch JsonConversionError(error) {
+        stdout.println(error.message());
+    }
+}
+
+main();

@@ -1,0 +1,64 @@
+import { stdout } from std.io;
+import { JSON } from std.json;
+
+class Tag {
+    mut n: Int32;
+
+    construct(n: Int32) {
+        this.n = n;
+    }
+
+    clone(): Tag {
+        return Tag(this.n + 100);
+    }
+}
+
+class Plain {
+    mut n: Int32;
+
+    construct(n: Int32) {
+        this.n = n;
+    }
+}
+
+enum Holder {
+    Empty,
+    One(tag: Tag),
+    Both(tag: Tag, plain: Plain),
+}
+
+fn show(holder: Holder): Void {
+    match holder {
+        Holder.Empty => stdout.println("empty"),
+        Holder.One(tag) => stdout.println("one {tag.n}"),
+        Holder.Both(tag, plain) => stdout.println("both {tag.n} {plain.n}"),
+    }
+}
+
+fn copy<T from Clone>(value: T): T {
+    return value.clone();
+}
+
+fn main(): Void {
+    inmut plain = Plain(2);
+    inmut pair =(Tag(1), plain);
+    inmut pairCopy = pair.clone();
+    plain.n = 9;
+    stdout.println("{pairCopy[0].n} {pairCopy[1].n}");
+
+    inmut nested =((Tag(3), 4), Holder.One(Tag(5))).clone();
+    stdout.println("{nested[0][0].n}");
+    show(nested[1]);
+
+    show(Holder.Empty.clone());
+    show(Holder.Both(Tag(6), Plain(7)).clone());
+    show(copy(Holder.One(Tag(8))));
+
+    mut either: Tag | Int32 = Tag(10);
+    inmut eitherCopy = either.clone();
+    if eitherCopy is Tag {
+        stdout.println("tag {eitherCopy.n}");
+    }
+}
+
+main();

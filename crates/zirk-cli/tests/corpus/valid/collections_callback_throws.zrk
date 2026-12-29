@@ -1,0 +1,37 @@
+// A collection operation accepts a callback that may raise, and what it
+// raises reaches the caller.
+import { stdout } from std.io;
+import { List } from std.collections;
+
+fn checked(left: Int32, right: Int32): Int32 throws DivisionByZeroError {
+    if left == 0 { return 1 %(right - right); }
+    return left - right;
+}
+
+fn main(): Void {
+    mut numbers: List<Int32> = [3, 1, 2];
+    numbers.sort_with(checked);
+    for number in numbers {
+        stdout.println(number);
+    }
+
+    numbers.add(0);
+    try {
+        numbers.sort_with(checked);
+    } catch DivisionByZeroError(error) {
+        stdout.println("sort_with raised");
+    }
+    try {
+        stdout.println(numbers.any((value: Int32): Boolean => checked(value, 100) > 0));
+    } catch DivisionByZeroError(error) {
+        stdout.println("any raised");
+    }
+    try {
+        stdout.println(numbers.iterator()
+            .map((value: Int32): Int32 => checked(value, -1))
+            .count());
+    } catch DivisionByZeroError(error) {
+        stdout.println("map raised");
+    }
+}
+main();

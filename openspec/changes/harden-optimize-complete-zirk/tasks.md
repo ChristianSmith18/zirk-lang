@@ -89,7 +89,7 @@ Every implementation task includes a regression test that fails without the chan
 - [ ] 8.27 Give tuple and string literals the type their context expects when it is a union or a literal union; verify collection methods, arguments, returns, and rejection of values outside the union.
 - [ ] 8.28 Run every top-level statement of the entry file in the interpreter in source order, with or without a function named `main`; verify against native output.
 - [x] 8.29 Convert floating-point values with `String(...)`, also into a typed local and interpolated; verify natively and interpreted. List slices and sorting of strings arrive with `complete-standard-libraries`.
-- [ ] 8.30 Raise a catchable `IndexOutOfBoundsError` for direct indexing of strings, arrays, and lists, as the collections specification requires, instead of ending the program; verify the uncaught report too.
+- [x] 8.30 Raise a catchable `IndexOutOfBoundsError` for direct indexing of strings, arrays, and lists, as the collections specification requires, instead of ending the program; verify the uncaught report too.
 - [ ] 8.31 Describe tuple element access in the grammar summary as the language accepts it; verify with a compiled example.
 - [x] 8.32 Print the result of a generic function through an imported `println` as through `stdout.println`; verify with inferred and explicit type arguments, and with the result stored first in a typed variable.
 - [ ] 8.33 Compile a list literal of function values in a typed context and a generic call through a `share mod` alias; verify both natively and interpreted.
@@ -122,9 +122,9 @@ Every implementation task includes a regression test that fails without the chan
 - [ ] 8.60 Infer the parameter types of a lambda from the callable type its context expects, as the specification allows.
 - [ ] 8.61 Accept `Array`, `List`, `Range`, and `Iterator` values where `Iterable<T>` is expected.
 - [ ] 8.62 Reject an array of one fixed length where another fixed length is declared.
-- [ ] 8.63 Report out-of-range bounds of a string slice as the collections specification requires, together with 8.30.
+- [x] 8.63 Report out-of-range bounds of a string slice as the collections specification requires, together with 8.30.
 - [ ] 8.64 Put a space between a binary operator and a parenthesis in `zirk format`, and reformat the corpus and the documentation once the other branches are merged.
-- [ ] 8.65 Print a class that refers to itself without exhausting the compiler's stack; end the text at a value already being printed.
+- [x] 8.65 Print a class that refers to itself without exhausting the compiler's stack; end the text at a value already being printed.
 - [ ] 8.66 Accept a `Set<T>` or `Map<K, V>` field in a generic class, with the requirement checked where the class is used.
 - [x] 8.67 Trace the member a union holds wherever a value is stored, including channels, and copy it in a deep clone; verify while every allocation collects.
 - [x] 8.68 Report printing a list or tuple that holds a record typed by a contract, as printing the record directly already does, instead of failing during code generation.
