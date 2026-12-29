@@ -39135,7 +39135,11 @@ impl<'a> FunctionLowering<'a> {
         };
         let ty = self.type_of(&field.object, field.object.span());
         let value = self.lower_expr(&field.object);
-        self.lower_clone_value(value, ty, span)
+        if !matches!(ty, IrType::Object(_)) && self.runs_declared_clone(ty) {
+            self.lower_held_clone(value, ty, span)
+        } else {
+            self.lower_clone_value(value, ty, span)
+        }
     }
 
     /// A clone of a value that may be absent; `held` says it is an element or
@@ -39199,8 +39203,8 @@ impl<'a> FunctionLowering<'a> {
         Some((class_body_symbol(self.checked, id, method), virtual_index))
     }
 
-    /// Whether cloning a value of `ty` held in a collection runs a declared
-    /// `clone()`.
+    /// Whether copying a `ty` held in a collection, tuple, enum or union runs
+    /// a declared `clone()`.
     fn runs_declared_clone(&self, ty: IrType) -> bool {
         self.runs_declared_clone_in(ty, &mut Vec::new())
     }

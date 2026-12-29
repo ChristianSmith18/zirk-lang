@@ -3113,3 +3113,12 @@ fn only_public_fields_reach_the_text_and_json_of_an_object() {
         include_str!("corpus/valid/private_fields_output.out"),
     );
 }
+
+#[test]
+fn a_tuple_enum_or_union_clone_runs_each_declared_clone() {
+    assert_parity(
+        "declared_clone_in_aggregates",
+        include_str!("corpus/valid/declared_clone_in_aggregates.zrk"),
+        include_str!("corpus/valid/declared_clone_in_aggregates.out"),
+    );
+}

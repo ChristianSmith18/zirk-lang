@@ -14211,3 +14211,26 @@ fn an_implementation_throws_only_what_its_declaration_allows() {
         "class A implements Loads { load(): Void throws RuntimeError {} }",
     ));
 }
+
+#[test]
+fn a_tuple_enum_or_union_clone_needs_each_declared_clone_to_answer_its_class() {
+    let classes = "class Other {}
+         class Odd { clone(): Other { return Other(); } }
+         enum Holder { One(odd: Odd), }
+         fn copy<T from Clone>(value: T): T { return value.clone(); }";
+    for body in [
+        "_ = (Odd(), 1).clone();",
+        "_ = Holder.One(Odd()).clone();",
+        "mut either: Odd | Int32 = Odd(); _ = either.clone();",
+    ] {
+        let report = rejected(&format!("{classes} fn main(): Void {{ {body} }}"));
+        assert!(
+            report.contains(codes::NOT_CLONE.as_str()),
+            "{body}: {report}"
+        );
+    }
+    let report = rejected(&format!(
+        "{classes} fn main(): Void {{ _ = copy((Odd(), 1)); }}"
+    ));
+    assert!(report.contains("does not satisfy"), "{report}");
+}

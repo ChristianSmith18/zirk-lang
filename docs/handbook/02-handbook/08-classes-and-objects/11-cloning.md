@@ -67,6 +67,9 @@ one. It is called once for each place that holds the instance. A field of a
 class instance is copied with its class, field by field. A type that contains
 itself and also reaches a declared `clone()` cannot be cloned in a collection.
 
+The `clone()` of a tuple, enum or union does the same for each instance it
+holds, however deeply.
+
 ## Cloning through a base class
 
 `value.clone()` follows the class of the variable, and elements of a collection
