@@ -834,3 +834,83 @@ main();
     );
     assert!(String::from_utf8_lossy(&output.stderr).contains("[zirk-gc] collection"));
 }
+
+/// Optimized programs take objects and capture blocks from the thread's runs
+/// without calling the runtime. Every one must be as new, counted and traced as
+/// one the runtime hands out, whether the runs are long or, under the lowest
+/// threshold, hold one slot.
+#[test]
+fn inline_allocations_of_many_sizes_survive_collections_in_optimized_programs() {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("gc_inline_allocation");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create isolated test workspace");
+    std::fs::write(
+        dir.join("main.zrk"),
+        r#"import { stdout } from std.io;
+
+class Leaf {
+    value: Int64;
+    construct(value: Int64) { this.value = value; }
+}
+
+class Wide {
+    a: Int64; b: Int64; c: Int64; d: Int64; e: Int64; f: Int64; g: Int64; h: Int64;
+    leaf: Leaf;
+    construct(leaf: Leaf) { this.leaf = leaf; }
+}
+
+fn adder(leaf: Leaf, step: Int64): Fn(Int64) => Int64 {
+    return (value: Int64): Int64 => value + leaf.value + step;
+}
+
+fn main(): Void {
+    mut kept: List<Wide> = [];
+    mut total: Int64 = 0;
+    mut i: Int64 = 0;
+    while i < 3000 {
+        mut wide = Wide(Leaf(i));
+        total = total + wide.a + wide.h;
+        wide.h = i;
+        inmut add = adder(wide.leaf, 1);
+        total = total + add(0);
+        if i % 300 == 0 {
+            kept.add(wide);
+        }
+        i = i + 1;
+    }
+    for wide in kept {
+        total = total + wide.leaf.value + wide.h;
+    }
+    stdout.println(total);
+}
+main();
+"#,
+    )
+    .expect("write generated-code fixture");
+
+    orphans::end_programs_if_interrupted();
+
+    for threshold in [None, Some("1"), Some("4096")] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_zirk"));
+        command
+            .args(["run", "main.zrk", "--release"])
+            .current_dir(&dir);
+        if let Some(threshold) = threshold {
+            command.env("ZIRK_GC_THRESHOLD", threshold);
+        }
+        let output = command.output().expect("compile and run Zirk fixture");
+        assert!(
+            output.status.success(),
+            "threshold {threshold:?}: status {:?}\nstderr:\n{}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        // Every field starts at zero; the sum is that of 0..3000, plus one
+        // for each, plus twice the values kept.
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n"),
+            "4528500\n",
+            "threshold {threshold:?}"
+        );
+    }
+}
