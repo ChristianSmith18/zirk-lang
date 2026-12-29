@@ -179,10 +179,10 @@ fn main(): Void {
     }
     stdout.println(job_text);
     mut marker: Marker = Marker(1);
-    mut w: Weak<Marker> = Weak.from (marker);
+    mut w: Weak<Marker> = Weak.from(marker);
     stdout.println(w);
     inmut x2: Int32 = 42;
-    mut ptr: Pointer<Int32> = unsafe { Pointer.from (x2) };
+    mut ptr: Pointer<Int32> = unsafe { Pointer.from(x2) };
     stdout.println(ptr);
     inmut pinned: Pin<Marker> = Pin (marker);
     stdout.println(pinned);

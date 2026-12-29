@@ -162,8 +162,8 @@ Constructed generic types preserve their arguments:
 List<String>.type() != List<Int>.type();
 
 inmut list_type = List<String>.type();
-list_type.is_generic;                  // true
-list_type.generic_arguments[0];        // String.type()
+list_type.is_generic; // true
+list_type.generic_arguments[0]; // String.type()
 ```
 
 `generic_arguments` is an immutable list of `Type` values in declaration order.

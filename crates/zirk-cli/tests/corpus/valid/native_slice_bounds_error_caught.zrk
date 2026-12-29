@@ -7,7 +7,7 @@ import { stdout } from std.io;
 fn main(): Void {
     mut x: Int32 = 41;
     unsafe {
-        mut p: Pointer<Int32> = Pointer.from (x);
+        mut p: Pointer<Int32> = Pointer.from(x);
         match p.as_slice(1) {
             Ok(view) => {
                 try {
