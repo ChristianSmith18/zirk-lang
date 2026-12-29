@@ -25,41 +25,19 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
+pub(crate) use zirk_runtime_core::heap_abi::{
+    CLASS_COUNT, CLASS_SIZES, OBJECT_SIZE_WORD as SIZE_AT, RUN_CURSOR, RUN_LIMIT, RUN_STRIDE,
+};
+use zirk_runtime_core::heap_abi::{CLASS_GRANULE, CLASS_OF, LARGEST_SLOT};
 
 pub(crate) const BLOCK_BYTES: usize = 1 << 16;
 /// Offset of the first slot, past the header.
 const FIRST_SLOT: usize = 1024;
 
-/// Number of size classes of small objects.
-pub(crate) const CLASS_COUNT: usize = 31;
-/// The slot size of each class: steps of 16 bytes up to 128, then four per
-/// doubling.
-pub(crate) const CLASS_SIZES: [usize; CLASS_COUNT] = [
-    32, 48, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 448, 512, 640, 768, 896, 1024,
-    1280, 1536, 1792, 2048, 2560, 3072, 3584, 4096, 5120, 6144, 7168, 8192,
-];
-/// Anything larger is allocated on its own.
-const LARGEST_SLOT: usize = CLASS_SIZES[CLASS_COUNT - 1];
-
-/// The class of each size, indexed by `size.div_ceil(16)`.
-const CLASS_OF: [u8; LARGEST_SLOT / 16 + 1] = {
-    let mut table = [0u8; LARGEST_SLOT / 16 + 1];
-    let mut units = 0;
-    let mut class = 0;
-    while units < table.len() {
-        if units * 16 > CLASS_SIZES[class] {
-            class += 1;
-        }
-        table[units] = class as u8;
-        units += 1;
-    }
-    table
-};
-
 /// The class that serves `size` bytes, or `None` for a large object.
 #[inline]
 pub(crate) fn class_of(size: usize) -> Option<usize> {
-    (size <= LARGEST_SLOT).then(|| usize::from(CLASS_OF[size.div_ceil(16)]))
+    (size <= LARGEST_SLOT).then(|| usize::from(CLASS_OF[size.div_ceil(CLASS_GRANULE)]))
 }
 
 const MAX_SLOTS: usize = (BLOCK_BYTES - FIRST_SLOT) / CLASS_SIZES[0];
@@ -629,17 +607,15 @@ pub(crate) struct ThreadHeap {
     heap: u64,
 }
 
-/// Fixed offsets that generated code relies on.
-pub(crate) const RUN_STRIDE: usize = 16;
-pub(crate) const RUN_CURSOR: usize = 0;
-pub(crate) const RUN_LIMIT: usize = 8;
-pub(crate) const OBJECT_SIZE_WORD: usize = 16;
+/// Offset in an object of the word that holds its size.
+pub(crate) const OBJECT_SIZE_WORD: usize = SIZE_AT as usize;
 
+// Generated code takes these offsets from `heap_abi`.
 const _: () = {
     assert!(std::mem::offset_of!(ThreadHeap, runs) == 0);
-    assert!(size_of::<Run>() == RUN_STRIDE);
-    assert!(std::mem::offset_of!(Run, cursor) == RUN_CURSOR);
-    assert!(std::mem::offset_of!(Run, limit) == RUN_LIMIT);
+    assert!(size_of::<Run>() == RUN_STRIDE as usize);
+    assert!(std::mem::offset_of!(Run, cursor) == RUN_CURSOR as usize);
+    assert!(std::mem::offset_of!(Run, limit) == RUN_LIMIT as usize);
     assert!(OBJECT_SIZE_WORD == 2 * size_of::<usize>());
 };
 

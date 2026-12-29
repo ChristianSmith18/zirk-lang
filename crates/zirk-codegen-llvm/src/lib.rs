@@ -15,6 +15,7 @@
 //! Phase 0 provides the target and emission infrastructure, verified end to
 //! end, but not the translation from `zirk-ir` — that IR is still empty.
 
+mod alloc;
 mod c_abi;
 mod emit;
 mod recursion;
@@ -299,6 +300,10 @@ pub fn emit_object_for_triple_with_optimization(
 
     if optimization.pipeline().is_some() {
         roots::write_roots_at_safepoints(module);
+        // The layout is that of the native 64-bit runtime.
+        if pointer_bytes == 8 && !triple.starts_with("wasm") {
+            alloc::inline_allocation(module);
+        }
     }
     verify(module, &machine)?;
     if let Some(pipeline) = optimization.pipeline() {

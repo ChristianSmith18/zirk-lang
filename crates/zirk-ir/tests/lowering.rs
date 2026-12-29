@@ -5483,3 +5483,56 @@ fn versioning_a_loop_with_doubling_values_takes_no_time() {
     body.push_str("a[i] = b[i]; a[v40] = 0; }");
     assert_eq!(of_body(&body), 2);
 }
+
+/// Whether the copy of `f`'s loop tests its checks once per block of turns.
+fn tests_by_the_block(body: &str) -> bool {
+    let lowered = compile(&format!(
+        "fn f(a: Array<Float64>, b: Array<Int64>, n: Int64): Void {{ {body} }}\n\
+         fn main(): Void {{}}"
+    ));
+    let module = version_loops(&lowered).expect("the loop is versioned");
+    verify(&module).expect("versioned IR stays well formed");
+    module
+        .function("f")
+        .expect("f lowered")
+        .slots
+        .iter()
+        .any(|slot| slot.name == "<marked>")
+}
+
+#[test]
+fn only_a_loop_that_writes_no_array_tests_its_checks_by_the_block() {
+    for body in [
+        "mut s: Float64 = 0.0f; for mut i: Int64 = 0; i < n; i++ { s = s + a[i] * a[i]; }",
+        "mut s: Float64 = 1.0f; for mut i: Int64 = 0; i < n; i++ { s = s * a[i]; }",
+        "mut s: Int64 = 0; for mut i: Int64 = 0; i < n; i++ { s = s + b[i] * 3; }",
+        // A range leaves the loop it was copied from behind.
+        "mut s: Float64 = 0.0f; inmut z: Int64 = 0; for i in {z}..{n} { s = s + a[i]; }",
+        // Values passed between blocks are not carried on to another turn.
+        "mut s: Float64 = 0.0f; inmut z: Int64 = 0; \
+         for i in {z}..{n} { s = s + a[i] * a[i]; }",
+    ] {
+        assert!(tests_by_the_block(body), "{body}");
+    }
+    for body in [
+        "for mut i: Int64 = 0; i < n; i++ { a[i] = a[i] * 2.0f; }",
+        // The access with a check of its own could fail on a wrapped index.
+        "mut s: Int64 = 0; for mut i: Int64 = 0; i < n; i++ { s = s + b[b[i]]; }",
+        // A variable the collector follows cannot be restored.
+        "mut last: Array<Int64> = b; mut s: Int64 = 0; \
+         for mut i: Int64 = 0; i < n; i++ { s = s + b[i] + last.length as Int64; last = b; }",
+    ] {
+        assert!(!tests_by_the_block(body), "{body}");
+    }
+}
+
+#[test]
+fn a_range_loop_gets_a_copy_for_an_upwards_walk_by_one() {
+    for body in [
+        "mut s: Int64 = 0; inmut z: Int64 = 0; for i in {z}..{n} { s = s + b[i]; }",
+        "mut s: Int64 = 0; inmut z: Int64 = 0; for i in {n}..={z} { s = s + b[i]; }",
+        "inmut z: Int64 = 0; for i in {z}..{n}:{n} { a[i] = a[i] * 2; }",
+    ] {
+        assert!(of_body(body) > 0, "{body}");
+    }
+}

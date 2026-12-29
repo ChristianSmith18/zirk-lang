@@ -1,0 +1,45 @@
+//! The layout of the collector's allocation runs.
+//!
+//! The native runtime owns these and compiled code allocates from them inline,
+//! so both take them from here.
+
+/// Bytes of the header every collector object starts with: the descriptor, an
+/// unused word and the size. No object is smaller.
+pub const HEADER_BYTES: u64 = 24;
+/// Offset of the word of the header that holds the size.
+pub const OBJECT_SIZE_WORD: u64 = 16;
+
+/// Number of size classes of small objects.
+pub const CLASS_COUNT: usize = 31;
+/// The slot size of each class: steps of 16 bytes up to 128, then four per
+/// doubling.
+pub const CLASS_SIZES: [usize; CLASS_COUNT] = [
+    32, 48, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 448, 512, 640, 768, 896, 1024,
+    1280, 1536, 1792, 2048, 2560, 3072, 3584, 4096, 5120, 6144, 7168, 8192,
+];
+/// The largest slot. Anything larger is allocated on its own.
+pub const LARGEST_SLOT: usize = CLASS_SIZES[CLASS_COUNT - 1];
+/// Sizes are rounded up to this to look their class up in [`CLASS_OF`].
+pub const CLASS_GRANULE: usize = 16;
+/// The class of each size, indexed by `size.div_ceil(CLASS_GRANULE)`.
+pub const CLASS_OF: [u8; LARGEST_SLOT / CLASS_GRANULE + 1] = {
+    let mut table = [0u8; LARGEST_SLOT / CLASS_GRANULE + 1];
+    let mut units = 0;
+    let mut class = 0;
+    while units < table.len() {
+        if units * CLASS_GRANULE > CLASS_SIZES[class] {
+            class += 1;
+        }
+        table[units] = class as u8;
+        units += 1;
+    }
+    table
+};
+
+/// A thread's runs start at offset zero of what `zirk_rt_thread_heap` returns,
+/// one per class, this far apart.
+pub const RUN_STRIDE: u64 = 16;
+/// Offset in a run of the address of its next free slot.
+pub const RUN_CURSOR: u64 = 0;
+/// Offset in a run of the address the cursor stops at.
+pub const RUN_LIMIT: u64 = 8;
