@@ -55,7 +55,7 @@ This is a target, not a result: prototypes reached about 1.6 times the time of C
 
 **D12. Generators reuse stackful coroutines** from the executor rather than adding a state-machine transform. Abandoned generators unwind their coroutine to run cleanup.
 
-**D13. Cryptography wraps the libraries already in the tree** (`ring`, RustCrypto) and exposes only specified constructions. Algorithms without a maintained implementation stay documented as unavailable instead of being hand-written.
+**D13. Moved** to `deferred.md` with `std.crypto`.
 
 **D14. Toolchain pins move only with an ADR.** The LLVM task first establishes which release carries the needed fix and whether all three platforms provide it, then either moves the pin or records why not.
 
