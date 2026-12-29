@@ -1,0 +1,51 @@
+import { stdin, stdout } from std.io;
+fn energy(x: Array<Float64>, y: Array<Float64>, z: Array<Float64>, vx: Array<Float64>, vy: Array<Float64>, vz: Array<Float64>, m: Array<Float64>): Float64 {
+    mut e: Float64 = 0.0f;
+    for mut i = 0; i < 5; i++ {
+        e = e + 0.5f * m[i] * (vx[i] * vx[i] + vy[i] * vy[i] + vz[i] * vz[i]);
+        for mut j = i + 1; j < 5; j++ {
+            inmut dx = x[i] - x[j];
+            inmut dy = y[i] - y[j];
+            inmut dz = z[i] - z[j];
+            e = e - m[i] * m[j] / (dx * dx + dy * dy + dz * dz).sqrt();
+        }
+    }
+    return e;
+}
+fn advance(x: Array<Float64>, y: Array<Float64>, z: Array<Float64>, vx: Array<Float64>, vy: Array<Float64>, vz: Array<Float64>, m: Array<Float64>): Void {
+    for mut i = 0; i < 5; i++ {
+        for mut j = i + 1; j < 5; j++ {
+            inmut dx = x[i] - x[j];
+            inmut dy = y[i] - y[j];
+            inmut dz = z[i] - z[j];
+            inmut d2 = dx * dx + dy * dy + dz * dz;
+            inmut mag = 0.01f / (d2 * d2.sqrt());
+            vx[i] = vx[i] - dx * m[j] * mag;
+            vy[i] = vy[i] - dy * m[j] * mag;
+            vz[i] = vz[i] - dz * m[j] * mag;
+            vx[j] = vx[j] + dx * m[i] * mag;
+            vy[j] = vy[j] + dy * m[i] * mag;
+            vz[j] = vz[j] + dz * m[i] * mag;
+        }
+    }
+    for mut i = 0; i < 5; i++ {
+        x[i] = x[i] + 0.01f * vx[i];
+        y[i] = y[i] + 0.01f * vy[i];
+        z[i] = z[i] + 0.01f * vz[i];
+    }
+}
+fn main(): Void {
+    inmut n: Int64 = Int64.parse(stdin.read_line() ?? "0") ?? 0;
+    inmut x: Array<Float64> = [0.0f, 4.84143144246472090f, 8.34336671824457987f, 12.8943695621391310f, 15.3796971148509165f];
+    inmut y: Array<Float64> = [0.0f, -1.16032004402742839f, 4.12479856412430479f, -15.1111514016986312f, -25.9193146099879641f];
+    inmut z: Array<Float64> = [0.0f, -0.103622044471123109f, -0.403523417114321381f, -0.223307578892655734f, 0.179258772950371181f];
+    inmut vx: Array<Float64> = [0.0f, 0.606326392995832f, -1.01077434617879236f, 1.08279100644153536f, 0.979090732243897976f];
+    inmut vy: Array<Float64> = [0.0f, 2.81198684491626016f, 1.82566237123041186f, 0.868713018169608219f, 0.594698998647676060f];
+    inmut vz: Array<Float64> = [0.0f, -0.0252183616598876288f, 0.00841576137658415351f, -0.0108326374013636358f, -0.0347559555040781037f];
+    inmut m: Array<Float64> = [39.47841760435743f, 0.03769367487038949f, 0.011286326131968767f, 0.0017237240570597112f, 0.0020336868699246304f];
+    for mut s: Int64 = 0; s < n; s++ {
+        advance(x, y, z, vx, vy, vz, m);
+    }
+    stdout.println(Int64((energy(x, y, z, vx, vy, vz, m) * 1000000000000.0f).truncate()));
+}
+main();
