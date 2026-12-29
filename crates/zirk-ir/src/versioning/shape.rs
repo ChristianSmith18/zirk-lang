@@ -32,6 +32,19 @@ impl<'a> Shape<'a> {
         &self.function.blocks[self.at[&id]]
     }
 
+    /// How much of `block` counts against the limits on the code written again.
+    /// An index check costs one comparison, so what lowering writes to make
+    /// one does not count: its own instruction, the two it reads, and the
+    /// spill and reload that carry the index past it.
+    pub(super) fn size(&self, id: BlockId) -> usize {
+        let instructions = &self.block(id).instructions;
+        let checks = instructions
+            .iter()
+            .filter(|i| matches!(i.kind, InstKind::IndexOutside { .. }))
+            .count();
+        instructions.len().saturating_sub(5 * checks)
+    }
+
     pub(super) fn successors(&self, id: BlockId) -> Vec<BlockId> {
         self.block(id)
             .terminator
@@ -64,9 +77,9 @@ impl<'a> Shape<'a> {
         })
     }
 
-    /// Whether `block` ends by testing for an overflow, for a `NaN` or for the
-    /// square root of a negative value, and leaves by its first edge to raise
-    /// the error. The test for a `NaN` that
+    /// Whether `block` ends by testing for an overflow, for an index outside
+    /// its array, for a `NaN` or for the square root of a negative value, and
+    /// leaves by its first edge to raise the error. The test for a `NaN` that
     /// the lowering adds compares one value with itself; `x == x` in a program
     /// reads `x` twice.
     pub(super) fn is_check(&self, block: BlockId) -> bool {
@@ -93,7 +106,7 @@ impl<'a> Shape<'a> {
                             if stored == *left && self.takes_root_of(*else_block, spill))
                     })
             }
-            Some(InstKind::CheckedArithmetic { .. }) => true,
+            Some(InstKind::CheckedArithmetic { .. } | InstKind::IndexOutside { .. }) => true,
             Some(InstKind::Unary {
                 op: UnaryOp::Not,
                 operand,
@@ -169,6 +182,7 @@ pub(super) fn is_plain(kind: &InstKind) -> bool {
             | InstKind::FloatCast(_)
             | InstKind::WordCast(_)
             | InstKind::ArrayLength(_)
+            | InstKind::IndexOutside { .. }
             | InstKind::ArrayListLoad { .. }
             | InstKind::ArrayListStore { .. }
             | InstKind::SafepointPoll

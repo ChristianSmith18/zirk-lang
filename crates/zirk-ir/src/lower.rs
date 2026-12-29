@@ -887,6 +887,21 @@ pub fn lower(program: &ast::Program, checked: &CheckedProgram) -> Module {
         // `s[start:end:step]` (roadmap Phase 7, `String` slicing):
         // `i64::MIN` marks a part the source left out.
         ExternFn {
+            name: "zirk_rt_index_error_raised".to_string(),
+            params: Vec::new(),
+            return_type: IrType::Void,
+        },
+        ExternFn {
+            name: "zirk_str_slice_outside".to_string(),
+            params: vec![
+                IrType::String,
+                IrType::Int(IntWidth::I64),
+                IrType::Int(IntWidth::I64),
+                IrType::Int(IntWidth::I64),
+            ],
+            return_type: IrType::Boolean,
+        },
+        ExternFn {
             name: "zirk_str_slice".to_string(),
             params: vec![
                 IrType::String,
@@ -9541,6 +9556,7 @@ impl<'a> FunctionLowering<'a> {
                     let index_ty = IrType::Int(IntWidth::I64);
                     let index = self.lower_expr_as(&index_expr.index, index_ty);
                     let index_slot = self.spill(index, index_ty, span);
+                    self.guard_index(receiver_slot, receiver_ty, index_slot, span);
                     let receiver = self.emit(InstKind::Load(receiver_slot), receiver_ty, span);
                     let index = self.emit(InstKind::Load(index_slot), index_ty, span);
                     let value = self.emit(InstKind::Load(value_slot), value_ty, span);
@@ -9859,6 +9875,9 @@ impl<'a> FunctionLowering<'a> {
                         self.spill(index_operand, IrType::Int(IntWidth::I64), stmt.span);
                     let element_ty = self.array_list_element_type(receiver_ty);
                     let value = self.lower_expr_as(&stmt.value, element_ty);
+                    let value_slot = self.spill(value, element_ty, stmt.span);
+                    self.guard_index(receiver_slot, receiver_ty, index_slot, stmt.span);
+                    let value = self.emit(InstKind::Load(value_slot), element_ty, stmt.span);
                     let receiver = self.emit(InstKind::Load(receiver_slot), receiver_ty, stmt.span);
                     let index = self.emit(
                         InstKind::Load(index_slot),
@@ -23304,6 +23323,19 @@ impl<'a> FunctionLowering<'a> {
         self.scopes.push(HashMap::new());
         let exception = self.build_native_failure(class_id, message, span);
         self.emit_effect(InstKind::Throw(exception), span);
+        if self
+            .checked
+            .native_exceptions
+            .is_some_and(|native| native.index_out_of_bounds == class_id)
+        {
+            self.emit_effect(
+                InstKind::Call {
+                    callee: "zirk_rt_index_error_raised".to_string(),
+                    args: Vec::new(),
+                },
+                span,
+            );
+        }
         self.terminate(Terminator::Return(None));
         self.scopes.pop();
         Function {
@@ -38536,16 +38568,55 @@ impl<'a> FunctionLowering<'a> {
         span: Span,
     ) -> Operand {
         let element_ty = self.array_list_element_type(receiver_ty);
-        let index = self.lower_expr_as(index_expr, IrType::Int(IntWidth::I64));
-        // Index expressions may open checked-arithmetic or conditional blocks.
-        // Reload the receiver from its spill only after that control flow so
-        // its SSA definition dominates the ArrayListLoad instruction.
+        let index_ty = IrType::Int(IntWidth::I64);
+        let index = self.lower_expr_as(index_expr, index_ty);
+        let index_slot = self.spill(index, index_ty, span);
+        self.guard_index(receiver_slot, receiver_ty, index_slot, span);
+        // Index expressions and the check open blocks of their own: both
+        // operands are read again in the block that makes the access.
         let receiver = self.emit(InstKind::Load(receiver_slot), receiver_ty, span);
+        let index = self.emit(InstKind::Load(index_slot), index_ty, span);
         self.emit(
             InstKind::ArrayListLoad { receiver, index },
             element_ty,
             span,
         )
+    }
+
+    /// Raises `IndexOutOfBoundsError` unless the index held in `index` names an
+    /// element of the `Array` or `List` held in `receiver`. What is lowered
+    /// next runs only when it does.
+    fn guard_index(&mut self, receiver: SlotId, receiver_ty: IrType, index: SlotId, span: Span) {
+        let array = self.emit(InstKind::Load(receiver), receiver_ty, span);
+        let at = self.emit(InstKind::Load(index), IrType::Int(IntWidth::I64), span);
+        let outside = self.emit(
+            InstKind::IndexOutside {
+                receiver: array,
+                index: at,
+            },
+            IrType::Boolean,
+            span,
+        );
+        self.raise_index_error_if(outside, "index out of bounds", span);
+    }
+
+    fn raise_index_error_if(&mut self, condition: Operand, message: &str, span: Span) {
+        let fail = self.new_block();
+        let cont = self.new_block();
+        self.terminate(Terminator::Branch {
+            condition,
+            then_block: fail,
+            else_block: cont,
+        });
+
+        self.current = fail;
+        let native = self
+            .checked
+            .native_exceptions
+            .expect("a program that indexes registered the exception hierarchy");
+        self.throw_native_failure(native.index_out_of_bounds, message, span);
+
+        self.current = cont;
     }
 
     /// `s[start:end:step]` for `String` (roadmap Phase 7): every part is an
@@ -38617,14 +38688,27 @@ impl<'a> FunctionLowering<'a> {
             );
         }
 
-        let string = self.emit(InstKind::Load(receiver_slot), IrType::String, span);
-        let start = self.emit(InstKind::Load(start), i64_ty, span);
-        let end = self.emit(InstKind::Load(end), i64_ty, span);
-        let step = self.emit(InstKind::Load(step), i64_ty, span);
+        let parts = [start, end, step];
+        let arguments = |this: &mut Self| {
+            let mut args = vec![this.emit(InstKind::Load(receiver_slot), IrType::String, span)];
+            args.extend(parts.map(|part| this.emit(InstKind::Load(part), i64_ty, span)));
+            args
+        };
+        let args = arguments(self);
+        let outside = self.emit(
+            InstKind::Call {
+                callee: "zirk_str_slice_outside".to_string(),
+                args,
+            },
+            IrType::Boolean,
+            span,
+        );
+        self.raise_index_error_if(outside, "slice bounds out of range", span);
+        let args = arguments(self);
         self.emit(
             InstKind::Call {
                 callee: "zirk_str_slice".to_string(),
-                args: vec![string, start, end, step],
+                args,
             },
             IrType::String,
             span,

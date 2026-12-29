@@ -51,6 +51,8 @@ pub(super) fn with_forward_ranges(function: &Function) -> Option<Function> {
 /// range builds it.
 pub(super) fn range_at(function: &Function, header: BlockId) -> Option<Range> {
     let shape = Shape::new(function);
+    // Making an earlier copy drops the blocks nothing reaches any more.
+    shape.at.get(&header)?;
     let named = |slot: SlotId, name: &str| function.slots[slot.0 as usize].name == name;
     let loaded = |block, value| match shape.producer(block, value)?.kind {
         InstKind::Load(slot) => Some(slot),

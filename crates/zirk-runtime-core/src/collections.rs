@@ -62,6 +62,21 @@ pub fn insertion_index(length: usize, index: i64) -> Option<usize> {
     (0..=length).contains(&index).then_some(index as usize)
 }
 
+/// Whether every bound written in `[start:end:step]` lies within a sequence of
+/// `length` elements. A bound left out is `i64::MIN`, and a written bound is
+/// never clamped. A backward walk starts and stops at a position, so the length
+/// itself is out of range there.
+pub fn slice_bounds_inside(length: i64, start: i64, end: i64, step: i64) -> bool {
+    const MISSING: i64 = i64::MIN;
+    let limit = if step > 0 || step == MISSING {
+        length
+    } else {
+        length - 1
+    };
+    let written = |bound: i64| bound == MISSING || (bound >= -length && bound <= limit);
+    written(start) && written(end)
+}
+
 /// Returns the selected indexes using Zirk's Python-compatible slice rules.
 /// `i64::MIN` denotes an omitted bound or step.
 pub fn slice_indices(
@@ -76,11 +91,7 @@ pub fn slice_indices(
     if step == 0 {
         return Err("a range's step cannot be zero");
     }
-    // A written bound is never clamped. A backward walk starts and stops at a
-    // position, so the length itself is out of range there.
-    let limit = if step > 0 { length } else { length - 1 };
-    let written = |bound: i64| bound == MISSING || (bound >= -length && bound <= limit);
-    if !written(start) || !written(end) {
+    if !slice_bounds_inside(length, start, end, step) {
         return Err("slice bounds out of range");
     }
     if length == 0 {

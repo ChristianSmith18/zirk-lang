@@ -1,0 +1,101 @@
+// A direct index outside a String, an Array or a List raises
+// IndexOutOfBoundsError, and so does a bound outside a String slice.
+import { stdout } from std.io;
+import { List } from std.collections;
+
+fn read(values: Array<Int32>, at: Int64): Int32 {
+    return values[at];
+}
+
+fn total(values: Array<Int64>, turns: Int64): Int64 {
+    mut sum: Int64 = 0;
+    mut i: Int64 = 0;
+    while i < turns {
+        sum = sum + values[i];
+        i = i + 1;
+    }
+    return sum;
+}
+
+fn main(): Void {
+    mut array: Array<Int32> = [1, 2, 3];
+    mut list: List<String> = ["a", "b"];
+    inmut text: String = "hola";
+
+    stdout.println(read(array, -3));
+    try {
+        stdout.println(read(array, 3));
+    } catch IndexOutOfBoundsError(e) {
+        stdout.println(e.message());
+    }
+    try {
+        array[-4] = 9;
+    } catch IndexOutOfBoundsError(e) {
+        stdout.println("array write");
+    }
+    try {
+        stdout.println(list[2]);
+    } catch IndexOutOfBoundsError(e) {
+        stdout.println("list read");
+    }
+    try {
+        list[5] = "z";
+    } catch IndexOutOfBoundsError(e) {
+        stdout.println("list write");
+    }
+    try {
+        stdout.println(text[4].to_string());
+    } catch IndexOutOfBoundsError(e) {
+        stdout.println("string read");
+    }
+    stdout.println(text[-4:4]);
+    stdout.println(text[::-1]);
+    try {
+        stdout.println(text[1:5]);
+    } catch IndexOutOfBoundsError(e) {
+        stdout.println(e.message());
+    }
+    try {
+        stdout.println(text[-5:]);
+    } catch IndexOutOfBoundsError(e) {
+        stdout.println("slice start");
+    }
+
+    // Every turn before the failing one has run when a loop raises.
+    mut values: Array<Int64> = Array(2000);
+    for k in 0..2000 {
+        values[k] = 1;
+    }
+    stdout.println(total(values, 2000));
+    try {
+        stdout.println(total(values, 2001));
+    } catch IndexOutOfBoundsError(e) {
+        stdout.println("loop");
+    }
+    mut at: Int64 = 0;
+    try {
+        while at <= 2000 {
+            values[at] = 2;
+            at = at + 1;
+        }
+    } catch IndexOutOfBoundsError(e) {
+        stdout.println(at);
+    }
+    stdout.println(values[1999]);
+    stdout.println(list.length);
+
+    // `remove_at` and `splice` raise too, and leave the list as it was.
+    try {
+        list.remove_at(2);
+    } catch IndexOutOfBoundsError(e) {
+        stdout.println("remove_at");
+    }
+    try {
+        list.splice(1, 5, ["x"]);
+    } catch IndexOutOfBoundsError(e) {
+        stdout.println("splice");
+    }
+    stdout.println(list.length);
+}
+
+main();

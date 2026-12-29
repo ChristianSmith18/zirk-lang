@@ -1497,16 +1497,9 @@ fn an_array_access_and_a_loop_poll_call_nothing_while_all_is_well() {
     for symbol in ["@zirk_rt_array_element", "@zirk_rt_array_length"] {
         assert!(!body.contains(symbol), "`{symbol}` is not called:\n{body}");
     }
-    // The check is the module's own, inlined by an optimized build.
-    assert!(body.contains("call ptr @zirk.array.element"), "{body}");
-    let definition = ir
-        .find("define internal ptr @zirk.array.element(")
-        .expect("the check is defined");
-    let check = ir[definition..].split("\n}").next().expect("a whole body");
-    assert!(
-        check.contains("call void @zirk_rt_index_out_of_bounds"),
-        "{check}"
-    );
+    // The check is written in the function and raises ahead of the access.
+    assert!(body.contains("br i1 %index_outside"), "{body}");
+    assert!(body.contains("$raise$"), "{body}");
 }
 
 // --- Exact base-ten `Decimal` ---------------------------------------------

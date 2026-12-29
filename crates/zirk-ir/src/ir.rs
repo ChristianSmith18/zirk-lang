@@ -3348,6 +3348,13 @@ pub enum InstKind {
         index: Operand,
         value: Operand,
     },
+    /// Whether `receiver[index]` names no element of an `Array` or `List`, a
+    /// negative index counting from the end. The branch on it raises
+    /// `IndexOutOfBoundsError` ahead of the access.
+    IndexOutside {
+        receiver: Operand,
+        index: Operand,
+    },
     /// [`InstKind::ArrayListLoad`] of an array, at an index already known to
     /// be inside it and not negative. Only [`crate::version_loops`] writes it.
     ArrayLoadInBounds {
@@ -3881,6 +3888,7 @@ impl InstKind {
             | InstKind::MapNew { .. }
             | InstKind::SetNew { .. }
             | InstKind::ArrayListLoad { .. }
+            | InstKind::IndexOutside { .. }
             | InstKind::ArrayListStore { .. }
             | InstKind::ArrayLoadInBounds { .. }
             | InstKind::ArrayStoreInBounds { .. }
@@ -4692,7 +4700,8 @@ impl InstKind {
             | InstKind::MapNew { .. }
             | InstKind::SetNew { .. } => Vec::new(),
             InstKind::ArrayListLoad { receiver, index }
-            | InstKind::ArrayLoadInBounds { receiver, index } => vec![receiver, index],
+            | InstKind::ArrayLoadInBounds { receiver, index }
+            | InstKind::IndexOutside { receiver, index } => vec![receiver, index],
             InstKind::DequeLength(receiver)
             | InstKind::DequeIsEmpty(receiver)
             | InstKind::DequeVersion(receiver)

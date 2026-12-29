@@ -8116,6 +8116,25 @@ fn verify_instruction(
                 ));
             }
         }
+        InstKind::IndexOutside { receiver, index } => {
+            expect(inst.ty, IrType::Boolean, position, "IndexOutside", report);
+            if !matches!(
+                type_of(receiver),
+                None | Some(IrType::Array(_) | IrType::List(_))
+            ) {
+                report(format!(
+                    "{position}: IndexOutside receiver is not an Array or List"
+                ));
+            }
+            if let Some(ty) = type_of(index)
+                && ty != IrType::Int(IntWidth::I64)
+            {
+                report(format!(
+                    "{position}: IndexOutside index is {}, expected Int64",
+                    ty.as_str()
+                ));
+            }
+        }
         InstKind::ArrayListStore {
             receiver,
             index,
