@@ -42412,6 +42412,54 @@ impl<'a> FunctionLowering<'a> {
                 span,
             );
         }
+        // A union held in a field, tested with `is`: a local is already
+        // projected by its own read.
+        if matches!(expr, ast::Expr::Field(_))
+            && matches!(ty, IrType::Union(_))
+            && ty != narrowed
+            && self.checked.refined_reads.contains(&span)
+            && let Some(union_id) = self.union_id_for_ir_type(ty)
+            && let Some(&semantic) = self.checked.expr_types.get(&span)
+        {
+            let key = union_member_canonical_key(semantic.base, self.checked);
+            let layout = &self.module.union_types[union_id as usize];
+            if let Some(alternative) = layout
+                .canonical_alternatives
+                .iter()
+                .position(|candidate| *candidate == key)
+                && layout.alternatives[alternative] == narrowed
+            {
+                let holder = self.spill(value, ty, span);
+                let held = self.emit(InstKind::Load(holder), ty, span);
+                let tag = self.emit(InstKind::UnionTag(held), IrType::Int(IntWidth::U32), span);
+                let expected =
+                    self.const_int_at(alternative as i128, IrType::Int(IntWidth::U32), span);
+                let equal = self.emit(
+                    InstKind::Binary {
+                        op: BinaryOp::Eq,
+                        left: tag,
+                        right: expected,
+                    },
+                    IrType::Boolean,
+                    span,
+                );
+                self.require_still(
+                    equal,
+                    "a union no longer holds the member it was tested for",
+                    span,
+                );
+                value = self.emit(InstKind::Load(holder), ty, span);
+                return self.emit(
+                    InstKind::UnionProject {
+                        value,
+                        union_id,
+                        alternative: alternative as u32,
+                    },
+                    narrowed,
+                    span,
+                );
+            }
+        }
         if read_only
             || !self.checked.refined_reads.contains(&span)
             || ty == narrowed
