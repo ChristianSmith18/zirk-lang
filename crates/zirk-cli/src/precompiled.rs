@@ -539,6 +539,7 @@ fn is_native_memory_operation(kind: &InstKind) -> bool {
         | InstKind::NativeSliceStore { .. }
         // Unchecked: only the compiler's own proof may write them.
         | InstKind::ArrayLoadInBounds { .. }
+        | InstKind::ScanBlock { .. }
         | InstKind::ArrayStoreInBounds { .. } => true,
         InstKind::NetworkOperation { .. }
         | InstKind::HttpServerApplyLimits { .. }

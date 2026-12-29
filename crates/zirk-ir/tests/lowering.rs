@@ -5995,3 +5995,76 @@ fn a_loop_around_a_conditional_one_is_proved_by_itself() {
         4
     );
 }
+
+/// How many block scans the versioned `f` of `body` has.
+fn block_scans(body: &str) -> usize {
+    let source = format!(
+        "fn g(): Void {{}}\n\
+         fn f(a: Array<Int32>, b: Array<Int32>, x: Int32, n: Int64, s: Int64): Int64 {{\n\
+         mut i: Int64 = s; mut j: Int64 = 0;\n\
+         {body}\n\
+         return i; }}\n\
+         fn main(): Void {{}}"
+    );
+    let lowered = compile(&source);
+    let module = version_loops(&lowered).unwrap_or(lowered);
+    verify(&module).expect("the scan stays well formed");
+    module
+        .function("f")
+        .expect("f lowered")
+        .blocks
+        .iter()
+        .flat_map(|block| &block.instructions)
+        .filter(|instruction| matches!(instruction.kind, InstKind::ScanBlock { .. }))
+        .count()
+}
+
+#[test]
+fn loops_that_search_an_array_go_through_blocks_of_it() {
+    for body in [
+        "while i < n && a[i] != x { i++; }",
+        "while i <= n && a[i] >= x { i++; }",
+        "while i >= 0 && a[i] > x { i = i - 1; }",
+        "while i < n && x != a[i] { i = i + 1; }",
+        "while i < n && a[i] == 0 { i += 1; }",
+        "while i < n && i < Int64(a.length) && a[i] != x { i++; }",
+        "while i < n { if a[i] == x { break; } i++; }",
+        "while i < n { if a[i] == x { return i; } i++; }",
+        "while i < n && a[i] <= x { i++; } while i >= 0 && a[i] >= x { i = i - 1; }",
+    ] {
+        let found = block_scans(body);
+        let loops = body.matches("while").count();
+        assert_eq!(found, loops, "{body}");
+    }
+}
+
+#[test]
+fn loops_that_do_more_than_search_are_left_alone() {
+    for body in [
+        // No bound on the index: where such a loop ends early and predictably,
+        // a block costs more than the turns it replaces.
+        "while a[i] < x { i = i + 1; }",
+        "while a[i] > x { i = i - 1; }",
+        // Another variable changes with the index.
+        "while a[i] < x { i++; j++; } i = i + j;",
+        "mut last: Int32 = 0; while a[i] < x { last = a[i]; i++; } i = i + Int64(last);",
+        // A step of more than one.
+        "while a[i] < x { i += 2; }",
+        // What is compared with changes, or is not one value.
+        "while a[i] < b[i] { i++; }",
+        "while a[i] < a[0] { i++; }",
+        "while a[i] < x && a[i] > 0 { i++; }",
+        "while a[i] < x || a[i] > 10 { i++; }",
+        // Another element than the one at the index.
+        "while a[i + 1] < x { i++; }",
+        "while i < n && a[j] < x { i++; }",
+        // A call, or a write to an array.
+        "while a[i] < x { g(); i++; }",
+        "while a[i] < x { b[0] = 1; i++; }",
+        // A bound the index moves away from.
+        "while i > n && a[i] < x { i++; }",
+        "while i != n && a[i] < x { i++; }",
+    ] {
+        assert_eq!(block_scans(body), 0, "{body}");
+    }
+}
