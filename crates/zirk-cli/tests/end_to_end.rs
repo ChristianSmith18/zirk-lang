@@ -25354,20 +25354,29 @@ fn an_enum_of_a_thousand_variants_builds_and_runs_in_both_profiles() {
     }
 }
 
+// The program is not in the corpus: a union read through a view is rooted slot
+// by slot in a release build, and the list of such corpus programs may only
+// shrink. The interpreter has no `Mutex`.
 #[test]
-fn a_union_held_by_a_mutex_is_read_inside_with_in_release_while_collecting() {
+fn a_union_held_by_a_mutex_is_read_inside_with_while_collecting() {
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/views/mutex_union_in_with.zrk");
-    let output = zirk_with_runtime_env(
-        "run",
-        &source,
-        "mutex_union_in_with_release",
-        "mutex_union_in_with.zrk",
-        &["--release"],
-        &[("ZIRK_GC_THRESHOLD", "1")],
-    );
-    assert_eq!(output.status, 0, "stderr:\n{}", output.stderr);
-    assert_eq!(
-        normalize(&output.stdout),
-        include_str!("views/mutex_union_in_with.out")
-    );
+    for (name, extra) in [
+        ("mutex_union_in_with", &[][..]),
+        ("mutex_union_in_with_release", &["--release"][..]),
+    ] {
+        let output = zirk_with_runtime_env(
+            "run",
+            &source,
+            name,
+            "mutex_union_in_with.zrk",
+            extra,
+            &COLLECT_ALWAYS,
+        );
+        assert_eq!(output.status, 0, "{name}\nstderr:\n{}", output.stderr);
+        assert_eq!(
+            normalize(&output.stdout),
+            include_str!("views/mutex_union_in_with.out"),
+            "{name}"
+        );
+    }
 }

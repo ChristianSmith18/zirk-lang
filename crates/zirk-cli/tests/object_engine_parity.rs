@@ -3218,15 +3218,3 @@ main();
         "9\n18\n",
     );
 }
-
-// The program is not in the corpus: a union read through a view is rooted slot
-// by slot in a release build, and the list of such corpus programs may only
-// shrink. `end_to_end` runs it in release.
-#[test]
-fn a_union_held_by_a_mutex_is_read_inside_with_alike() {
-    assert_parity(
-        "mutex_union_in_with",
-        include_str!("views/mutex_union_in_with.zrk"),
-        include_str!("views/mutex_union_in_with.out"),
-    );
-}
