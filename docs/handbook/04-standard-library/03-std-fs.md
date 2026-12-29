@@ -201,7 +201,8 @@ change where the next operation on the handle starts: a read or a write after
 `read_line()` continues after the last line returned.
 Lines also see every change that the program itself makes to the file. If
 another program rewrites the file while it is being read, lines may come from
-the block read before the change.
+the block read before the change. Taking a `FileLock` discards what was read
+ahead, so programs that share a file under locks see each other's changes.
 
 ```zirk
 match File.open(Path.of("events.log"), OpenOptions.read_only()) with file {

@@ -2785,6 +2785,8 @@ fn acquire_file_lock_resource(
             }
         }
         acquired.native_locked = true;
+        // Another program may have written to the file before it let go of it.
+        lines::read_again(acquired.file.as_ref().expect("still owned"))?;
         Ok(acquired)
     }
 }

@@ -101,6 +101,20 @@ fn a_change_made_by_the_program_is_seen_by_the_next_line() {
     std::fs::remove_file(path).unwrap();
 }
 
+#[test]
+fn a_lock_shows_what_another_program_wrote() {
+    let path = scratch("locked");
+    std::fs::write(&path, "one\ntwo\n").unwrap();
+    let mut file = open(&path);
+    let mut ahead = ReadAhead::default();
+    assert_eq!(ahead.read_line(&mut file).unwrap().unwrap(), "one");
+    // This write is not counted, as those of other programs are not.
+    std::fs::write(&path, "one\nTWO\n").unwrap();
+    read_again(&file.try_clone().unwrap()).unwrap();
+    assert_eq!(ahead.read_line(&mut file).unwrap().unwrap(), "TWO");
+    std::fs::remove_file(path).unwrap();
+}
+
 #[cfg(unix)]
 #[test]
 fn a_pipe_keeps_what_no_line_has_taken() {

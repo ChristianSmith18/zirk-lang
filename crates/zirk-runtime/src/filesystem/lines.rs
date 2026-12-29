@@ -54,6 +54,11 @@ impl Drop for Writing {
     }
 }
 
+/// Forgets every block of `file` that was read so far.
+pub(super) fn read_again(file: &cap_std::fs::File) -> Result<(), FsError> {
+    Writing::to(file).map(drop)
+}
+
 /// What was read from a file and not taken yet: `block[at..]`.
 #[derive(Default)]
 pub(super) struct ReadAhead {
