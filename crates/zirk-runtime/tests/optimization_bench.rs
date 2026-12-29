@@ -98,6 +98,11 @@ mod table;
 mod task;
 #[path = "../src/temporal.rs"]
 mod temporal;
+mod process {
+    // The measured paths start no program.
+    pub(crate) fn task_ended(_: crate::task::TaskId) {}
+    pub(crate) fn kill_all_at_exit() {}
+}
 mod terminal {
     // The measured paths never change the terminal.
     pub(crate) fn restore_terminal() {}

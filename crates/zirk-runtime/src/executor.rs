@@ -473,6 +473,8 @@ pub struct Executor {
     background_shutdown_grace: Duration,
     background_shutdown_deadline: Option<Instant>,
     host_shutdown_signal: Option<i32>,
+    /// Tasks parked until a shutdown signal arrives.
+    signal_waiters: Vec<TaskId>,
     services: ServiceSupervisor,
     service_callbacks: HashMap<ServiceId, ServiceCallback>,
     service_tasks: HashMap<TaskId, ServiceId>,
@@ -598,6 +600,7 @@ impl Executor {
             background_shutdown_grace,
             background_shutdown_deadline: None,
             host_shutdown_signal: None,
+            signal_waiters: Vec::new(),
             services: ServiceSupervisor::new(),
             service_callbacks: HashMap::new(),
             service_tasks: HashMap::new(),
@@ -700,10 +703,15 @@ impl Executor {
     /// resuming it early would expose incomplete result slots and could let
     /// the caller tear down state still used by those workers.
     pub fn request_cancel(&mut self, task: TaskId) {
+        let shutting_down = self.host_shutdown_signal.is_some();
         let (wake, waiting_any, waiting_parallel, waiting_timer, waiting_pool, waiting_network) =
             match self.registry.get_mut(task) {
                 Some(tcb) if !tcb.state.is_terminal() => {
                     if tcb.cancel_requested {
+                        return;
+                    }
+                    if shutting_down && tcb.observes_shutdown {
+                        tcb.cancel_deferred = true;
                         return;
                     }
                     tcb.cancel_requested = true;
@@ -744,6 +752,18 @@ impl Executor {
                 self.remove_any_waiter(task);
             }
             self.make_ready(task);
+        }
+    }
+
+    /// Ends the hold `task` has on a shutdown, and delivers the cancellation
+    /// that waited for it.
+    fn release_shutdown_observer(&mut self, task: TaskId) {
+        let Some(tcb) = self.registry.get_mut(task) else {
+            return;
+        };
+        tcb.observes_shutdown = false;
+        if std::mem::take(&mut tcb.cancel_deferred) {
+            self.request_cancel(task);
         }
     }
 
@@ -1071,6 +1091,8 @@ impl Executor {
             self.timers.release_reservation();
         }
         if was_nonterminal {
+            // A program the task started does not outlive it.
+            crate::process::task_ended(task);
             self.active_tasks = self
                 .active_tasks
                 .checked_sub(1)
@@ -1572,6 +1594,9 @@ impl Executor {
         for task in tasks {
             self.request_cancel(task);
         }
+        for waiter in std::mem::take(&mut self.signal_waiters) {
+            self.make_ready(waiter);
+        }
     }
 
     /// How long to wait for an event of another thread: until the first timer
@@ -1747,6 +1772,19 @@ fn drive(terminate_on_deadline: bool) {
                         TaskState::Cancelled,
                     );
                 }
+                // The grace is over for the observers of the shutdown too.
+                let observers = exec
+                    .registry
+                    .live_ids()
+                    .filter(|task| {
+                        exec.registry
+                            .get(*task)
+                            .is_some_and(|tcb| tcb.observes_shutdown)
+                    })
+                    .collect::<Vec<_>>();
+                for task in observers {
+                    exec.release_shutdown_observer(task);
+                }
                 let jobs = if exec.host_shutdown_signal.is_some() {
                     exec.registry
                         .live_ids()
@@ -1786,6 +1824,8 @@ fn drive(terminate_on_deadline: bool) {
                 None if regions_outstanding => NextStep::WaitPool(exec.idle_limit()),
                 None if exec.has_external_pool_waiters() => NextStep::WaitPool(exec.idle_limit()),
                 None if exec.has_network_waiters() => NextStep::WaitNetwork(exec.idle_limit()),
+                // A signal wakes this wait; it is not a deadlock.
+                None if !exec.signal_waiters.is_empty() => NextStep::WaitPool(exec.idle_limit()),
                 None => {
                     let timer = exec.timers.peek_deadline();
                     let grace = exec.background_shutdown_deadline;
@@ -2305,6 +2345,16 @@ where
         );
         exec.ready.push_back(id);
         exec.active_tasks += 1;
+        // What an observer of the shutdown starts does not observe it, so it
+        // is cancelled like every other task.
+        let observer_started_it = exec.host_shutdown_signal.is_some()
+            && CURRENT_TASK
+                .get()
+                .and_then(|parent| exec.registry.get(parent))
+                .is_some_and(|tcb| tcb.observes_shutdown);
+        if observer_started_it {
+            exec.request_cancel(id);
+        }
         Ok(id)
     })
 }
@@ -2535,6 +2585,40 @@ pub fn try_sleep(delay_nanos: i64) -> Result<(), crate::timer::TimerError> {
     })?;
     suspend_current(WaitReason::Timer(timer.to_bits()));
     Ok(())
+}
+
+/// Waits for the shutdown signal, holding off the cancellation it brings until
+/// the task calls [`release_shutdown_signal`]. `None` when the task is already
+/// being cancelled, or is outside the executor.
+pub(crate) fn wait_shutdown_signal() -> Option<i32> {
+    let me = CURRENT_TASK.get()?;
+    loop {
+        if current_task_cancel_requested() {
+            release_shutdown_signal();
+            return None;
+        }
+        let signal = with_exec(|exec| {
+            exec.registry
+                .get_mut(me)
+                .expect("the current task")
+                .observes_shutdown = true;
+            if exec.host_shutdown_signal.is_none() {
+                exec.signal_waiters.push(me);
+            }
+            exec.host_shutdown_signal
+        });
+        if signal.is_some() {
+            return signal;
+        }
+        suspend_current(WaitReason::Signal);
+        with_exec(|exec| exec.signal_waiters.retain(|waiter| *waiter != me));
+    }
+}
+
+/// The task left its loop over the shutdown events, or asked for the next one.
+pub(crate) fn release_shutdown_signal() {
+    let Some(me) = CURRENT_TASK.get() else { return };
+    with_exec(|exec| exec.release_shutdown_observer(me));
 }
 
 /// Compatibility safe point. Cancellation is observed as state by generated

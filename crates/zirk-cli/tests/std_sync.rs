@@ -75,6 +75,33 @@ fn refuses(name: &str, body: &str, code: &str) {
 }
 
 #[test]
+fn the_names_behind_the_package_are_its_own() {
+    for (name, body) in [
+        (
+            "gate_constructor",
+            "    inmut gate = __ZirkSemaphore(1);\n    gate.release();",
+        ),
+        ("barrier_constructor", "    inmut gate = __ZirkBarrier(1);"),
+        (
+            "lock_constructor",
+            "    inmut lock: RwLock<Int32> = __ZirkRwLock(1);",
+        ),
+        ("once_type", "    mut value: __ZirkOnce<Int32>? = null;"),
+        ("lock_type", "    mut value: __ZirkRwLock<Int32>? = null;"),
+        ("gate_type", "    mut value: __ZirkSemaphore? = null;"),
+        ("barrier_type", "    mut value: __ZirkBarrier? = null;"),
+    ] {
+        let source = format!(
+            "import {{ RwLock }} from std.sync;\n\nfn main(): Void {{\n{body}\n}}\nmain();\n"
+        );
+        let output = zirk("check", name, Some(&source));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{name} was accepted");
+        assert!(stderr.contains("__Zirk"), "{name}: {stderr}");
+    }
+}
+
+#[test]
 fn a_view_stays_inside_its_closure() {
     refuses(
         "view_escapes",

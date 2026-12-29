@@ -35,7 +35,19 @@ class Numbers implements JSONCodec<Numbers> {
     f64: Float64;
     exact: Decimal;
 
-    construct(i8: Int8, i16: Int16, i32: Int32, i64: Int64, u8: UInt8, u16: UInt16, u32: UInt32, u64: UInt64, f32: Float32, f64: Float64, exact: Decimal) {
+    construct(
+        i8: Int8,
+        i16: Int16,
+        i32: Int32,
+        i64: Int64,
+        u8: UInt8,
+        u16: UInt16,
+        u32: UInt32,
+        u64: UInt64,
+        f32: Float32,
+        f64: Float64,
+        exact: Decimal,
+    ) {
         this.i8 = i8;
         this.i16 = i16;
         this.i32 = i32;
@@ -64,7 +76,20 @@ class Fields implements JSONCodec<Fields> {
     color: Color;
     shape: Shape;
 
-    construct(text: String, letter: Char, flag: Boolean, maybe: Int32?, items: List<Int32>, nested: List<List<Int32>?>, names: Set<String>, table: Map<String, Int32>, point: Point, points: Array<Point>, color: Color, shape: Shape) {
+    construct(
+        text: String,
+        letter: Char,
+        flag: Boolean,
+        maybe: Int32?,
+        items: List<Int32>,
+        nested: List<List<Int32>?>,
+        names: Set<String>,
+        table: Map<String, Int32>,
+        point: Point,
+        points: Array<Point>,
+        color: Color,
+        shape: Shape,
+    ) {
         this.text = text;
         this.letter = letter;
         this.flag = flag;
@@ -641,7 +666,20 @@ fn check_fields(): Void {
     inmut names: Set<String> = Set();
     inmut table: Map<String, Int32> = Map();
     inmut points: Array<Point> = Array(0);
-    inmut codec: Fields = Fields("", 'a', false, null, [], [], names, table, Point(0, 0), points, Color.Red, Shape.Empty);
+    inmut codec: Fields = Fields(
+        "",
+        'a',
+        false,
+        null,
+        [],
+        [],
+        names,
+        table,
+        Point(0, 0),
+        points,
+        Color.Red,
+        Shape.Empty,
+    );
     for document in field_documents() {
         mut whole: String = "";
         try {

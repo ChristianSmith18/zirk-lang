@@ -624,7 +624,8 @@ fn is_canonical_resource(capability: &str, resource: &str) -> bool {
                 })
                 && paths::spelled(&path).as_deref() == Ok(resource)
         }
-        "process.execute" | "process.shell" => false,
+        "process.execute" => crate::process::is_canonical_resource(resource),
+        "process.shell" => false,
         "native.call" => resource == NATIVE_RESOURCE,
         _ => false,
     }
@@ -1308,6 +1309,33 @@ fn load_verified_grant() -> Option<VerifiedPermissionGrant> {
     let manifest_digest = std::env::var("ZIRK_RUNTIME_MANIFEST_DIGEST").ok()?;
     (verified.project_id() == project_id && verified.manifest_digest() == manifest_digest)
         .then_some(verified)
+}
+
+/// Whether any requester holds this environment variable as a secret under
+/// `secrets.read`.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn declared_secret(name: &str) -> bool {
+    current_scopes()
+        .requesters
+        .values()
+        .any(|scopes| scope_contains(scopes, "secrets.read", name))
+}
+
+/// The keyed digest of `data` under the key of the approval store, creating the
+/// key as saving a first approval would. `None` when no store is reachable,
+/// which is also when no approval can be saved.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn consent_digest(data: &[u8]) -> Option<String> {
+    let key = approval_key_path()
+        .and_then(|path| read_approval_key(&path).ok())
+        .or_else(|| {
+            let security = PathBuf::from(std::env::var_os("ZIRK_RUNTIME_SECURITY_DIR")?);
+            private_storage::create_dir_all(&security).ok()?;
+            secure_directory(&security).ok()?;
+            let _lock = private_storage::lock(&security).ok()?;
+            load_or_create_key(&security.join("permissions.key")).ok()
+        })?;
+    zirk_runtime_core::permission_grant::keyed_digest(&key, data)
 }
 
 fn approval_key_path() -> Option<PathBuf> {

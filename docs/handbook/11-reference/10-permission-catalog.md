@@ -8,7 +8,8 @@ The manifest exposes one finite capability vocabulary:
 - `network.local.connect`, `network.local.listen`
 - `network.inspect_interfaces`
 - `environment.read`, `environment.list_names`, `secrets.read`
-- `process.execute`, `process.shell` - `native.call`
+- `process.execute`, `process.shell`
+- `native.call`
 
 Applications and packages declare capabilities in the same `requires` block.
 A requirement is not consent and cannot authorize a concrete resource. At the
@@ -22,8 +23,9 @@ delivered filesystem APIs, including exact canonical file paths and
 metadata-only inspection scopes, HTTP destinations, proxies, DNS answers,
 redirects, TCP/UDP listeners, UDP
 destinations, encrypted DNS resolver servers, multicast groups, local
-endpoints, and interface inspection. Process identifiers
-remain reserved until compiler-owned process APIs ship. `unsafe` grants nothing.
+endpoints, and interface inspection. `process.execute` covers the
+executable a `std.process` program name resolves to with its exact arguments;
+`process.shell` remains reserved until a shell API ships. `unsafe` grants nothing.
 Secret values never belong in manifests, lockfiles, diagnostics, or history.
 
 ```text

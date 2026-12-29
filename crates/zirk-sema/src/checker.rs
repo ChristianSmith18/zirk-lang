@@ -1547,6 +1547,9 @@ pub struct CheckedProgram {
     /// `for ... in` loops whose source is itself an `Iterator<T>`: the loop
     /// advances it directly instead of asking it for an iterator.
     pub for_in_iterators: std::collections::HashSet<Span>,
+    /// Loops over `std.system`'s shutdown events, which release their task when
+    /// they are left.
+    pub for_in_shutdown_events: std::collections::HashSet<Span>,
     /// Which `Base::EnumInstance` a generic enum's variant construction
     /// resolved to (`Iteration.Item(value: v)`), keyed by the call's span —
     /// an id into `enum_instances`. The `implements`/construction
@@ -1680,6 +1683,15 @@ impl CheckedProgram {
             share: true,
         }
     }
+}
+
+/// Where the code on the far side of a capture boundary runs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Boundary {
+    /// A task of the executor that owns the captured values.
+    SameExecutor,
+    /// Another operating system thread.
+    OtherThread,
 }
 
 struct OwnershipDeriver<'a> {
@@ -3040,6 +3052,10 @@ struct Checker<'a> {
     /// See [`CheckedProgram::for_in_iteration`].
     for_in_iteration: HashMap<Span, u32>,
     for_in_iterators: HashSet<Span>,
+    for_in_shutdown_events: HashSet<Span>,
+    /// Classes of the bundled packages that are built from a runtime handle
+    /// by constructors that are all private: only the package builds them.
+    sealed_constructors: HashSet<u32>,
     /// See [`CheckedProgram::variant_constructions`].
     variant_constructions: HashMap<Span, u32>,
     /// See [`CheckedProgram::native_result`].
@@ -4151,6 +4167,8 @@ impl<'a> Checker<'a> {
             native_resource_failure: None,
             for_in_iteration: HashMap::new(),
             for_in_iterators: HashSet::new(),
+            for_in_shutdown_events: HashSet::new(),
+            sealed_constructors: HashSet::new(),
             variant_constructions: HashMap::new(),
             pointer_types: Vec::new(),
             weak_types: Vec::new(),
@@ -4613,6 +4631,7 @@ impl<'a> Checker<'a> {
             | "std.fs.Directory.walk_async"
             | "std.fs.DirectoryWalker.next_entry_async"
             | "std.fs.FileWatcher.next_async"
+            | "std.system.ShutdownEvents.next"
             | "std.path.Path.absolute_async"
             | "std.path.Path.canonicalize_async"
             | "std.path.Path.same_file_async"
@@ -5335,6 +5354,7 @@ impl<'a> Checker<'a> {
             resolved_constructor_indices: self.resolved_constructor_indices,
             for_in_iteration: self.for_in_iteration,
             for_in_iterators: self.for_in_iterators,
+            for_in_shutdown_events: self.for_in_shutdown_events,
             variant_constructions: self.variant_constructions,
             native_result: self.native_result,
             native_channels: self.native_channels,
@@ -12371,6 +12391,24 @@ impl<'a> Checker<'a> {
 
         self.classes[id as usize].fields = fields;
         self.classes[id as usize].constructors = constructors;
+        if !decl.constructors.is_empty()
+            && decl
+                .constructors
+                .iter()
+                .all(|it| it.visibility == zirk_ast::Visibility::Private)
+            && decl.constructors.iter().any(|it| {
+                it.params.iter().any(|param| {
+                    param.name.name.ends_with("handle") || param.name.name.ends_with("handles")
+                })
+            })
+            && self
+                .sources
+                .file(decl.name.span.file)
+                .identity()
+                .is_some_and(|identity| identity.package.starts_with("std."))
+        {
+            self.sealed_constructors.insert(id);
+        }
         self.classes[id as usize].constructor_throws = constructor_throws;
         self.classes[id as usize].methods = methods;
 
@@ -13688,6 +13726,7 @@ impl<'a> Checker<'a> {
             return;
         };
         let class_type = Type::of(Base::Class(id as u32));
+        self.require_extensible(decl, id as u32);
         self.enter_type_params(&decl.type_params);
 
         // Field default initializers are evaluated with no instance available,
@@ -16259,6 +16298,17 @@ impl<'a> Checker<'a> {
         (self.atomic_types.len() - 1) as u32
     }
 
+    /// The `__Zirk` names stand for what only `std.sync` publishes, so nowhere
+    /// else declares them.
+    fn may_write_sync_name(&self, name: &str, at: Span) -> bool {
+        !name.starts_with("__Zirk")
+            || self
+                .sources
+                .file(at.file)
+                .identity()
+                .is_some_and(|identity| identity.package == "std.sync")
+    }
+
     /// The synchronization kind `name` constructs: `Mutex`, or a name
     /// `std.sync` publishes for another kind.
     fn sync_constructor(&mut self, name: &str, at: Span) -> Option<SyncKind> {
@@ -16266,7 +16316,7 @@ impl<'a> Checker<'a> {
             return None;
         }
         if let Some(kind) = SyncKind::from_name(name) {
-            return Some(kind);
+            return self.may_write_sync_name(name, at).then_some(kind);
         }
         let resolved = self.resolved_name(name, at);
         let target = self.type_aliases.get(&resolved)?;
@@ -17366,7 +17416,9 @@ impl<'a> Checker<'a> {
             Some(self.resolve_channel_type_ref(reference))
         } else if reference.name == "Atomic" {
             Some(self.resolve_atomic_type_ref(reference))
-        } else if let Some(kind) = SyncKind::from_name(&reference.name) {
+        } else if let Some(kind) = SyncKind::from_name(&reference.name)
+            && self.may_write_sync_name(&reference.name, reference.span)
+        {
             Some(self.resolve_sync_type_ref(reference, kind))
         } else if reference.name == "Weak" {
             Some(self.resolve_weak_type_ref(reference))
@@ -21104,10 +21156,16 @@ impl<'a> Checker<'a> {
     /// Whatever crosses is immutable inside the region, for every type that
     /// holds a reference: `Checker::validate_strict_flow` enforces that.
     fn check_parallel_boundary(&mut self, span: Span, captures: &[Capture]) {
-        self.check_capture_boundary(span, "`parallel`", captures);
+        self.check_capture_boundary(span, "`parallel`", Boundary::OtherThread, captures);
     }
 
-    fn check_capture_boundary(&mut self, span: Span, boundary: &str, captures: &[Capture]) {
+    fn check_capture_boundary(
+        &mut self,
+        span: Span,
+        boundary: &str,
+        runs_on: Boundary,
+        captures: &[Capture],
+    ) {
         if self.unsafe_depth > 0 {
             return;
         }
@@ -21116,10 +21174,7 @@ impl<'a> Checker<'a> {
                 continue;
             };
             let mut deriver = OwnershipDeriver::from_checker(self);
-            deriver.cooperative = !matches!(
-                boundary,
-                "`parallel`" | "`Thread.run`" | "`.parallel` callback" | "`Parallel.each` callback"
-            );
+            deriver.cooperative = runs_on == Boundary::SameExecutor;
             let ownership = deriver.derive(capture.ty);
             let moved = resolved.binding.moved && ownership.transfer;
             let synchronized = matches!(capture.ty.base, Base::Channel(_));
@@ -23655,6 +23710,19 @@ impl<'a> Checker<'a> {
         self.scopes.pop();
     }
 
+    fn is_shutdown_events(&self, ty: Type) -> bool {
+        let Base::Class(id) = ty.base else {
+            return false;
+        };
+        let class = &self.classes[id as usize];
+        class.name.ends_with("ShutdownEvents")
+            && self
+                .sources
+                .file(class.span.file)
+                .identity()
+                .is_some_and(|identity| identity.package == "std.system")
+    }
+
     /// What `for ... in` binds for each element.
     ///
     /// `for ... in` requires `Iterable<T>` (D8, task 6.9): the closed set
@@ -23675,6 +23743,9 @@ impl<'a> Checker<'a> {
             found = self.iterator_element(iterable);
             if found.is_some() {
                 self.for_in_iterators.insert(span);
+                if self.is_shutdown_events(iterable) {
+                    self.for_in_shutdown_events.insert(span);
+                }
             }
         }
         let Some(element) = found else {
@@ -24619,7 +24690,7 @@ impl<'a> Checker<'a> {
                 .or_default()
                 .insert(expr.span);
         }
-        self.check_capture_boundary(expr.span, "`spawn`", &captures);
+        self.check_capture_boundary(expr.span, "`spawn`", Boundary::SameExecutor, &captures);
         let closure_captures_checked = matches!(
             &expr.body,
             SpawnBody::Expr(body) if matches!(&**body, Expr::Lambda(_))
@@ -32068,6 +32139,64 @@ impl<'a> Checker<'a> {
         result
     }
 
+    /// Refuses building a bundled package's handle-holding class from outside
+    /// that package.
+    fn require_constructible(&mut self, class: u32, at: Span) {
+        if !self.sealed_constructors.contains(&class) {
+            return;
+        }
+        let owner = self.classes[class as usize].span.file;
+        let package = |file| {
+            self.sources
+                .file(file)
+                .identity()
+                .map(|identity| identity.package.clone())
+        };
+        if package(owner) == package(at.file) {
+            return;
+        }
+        let name = self.classes[class as usize].name.clone();
+        self.error(
+            codes::NOT_CALLABLE,
+            at,
+            format!("`{name}` cannot be constructed here"),
+            "its constructor is private to its package",
+            Some("use the package's functions that return one".into()),
+        );
+    }
+
+    /// A class cannot extend, directly or further up, one that it could not
+    /// construct: a subclass builds its base, with or without a constructor.
+    fn require_extensible(&mut self, decl: &ClassDecl, class: u32) {
+        let Some(extends) = &decl.extends else {
+            return;
+        };
+        let package = |file| {
+            self.sources
+                .file(file)
+                .identity()
+                .map(|identity| identity.package.clone())
+        };
+        let own = package(decl.name.span.file);
+        let mut seen = HashSet::from([class]);
+        let mut next = self.classes[class as usize].base;
+        while let Some(base) = next.filter(|base| seen.insert(*base)) {
+            let info = &self.classes[base as usize];
+            if self.sealed_constructors.contains(&base) && package(info.span.file) != own {
+                let name = info.name.clone();
+                self.error(
+                    codes::FINAL_VIOLATION,
+                    extends.span,
+                    format!("`{name}` cannot be extended here"),
+                    "its constructor is private to its package",
+                    Some("hold one as a field instead".into()),
+                );
+                return;
+            }
+            next = info.base;
+        }
+    }
+
     /// `super(...)`, which runs the base's constructor on this instance.
     fn check_super_construction(&mut self, expr: &CallExpr) -> Type {
         let Some(base) = self.enclosing_base(expr.span, "super(...)") else {
@@ -32091,6 +32220,7 @@ impl<'a> Checker<'a> {
             return Type::VOID;
         }
 
+        self.require_constructible(base, expr.span);
         let class = &self.classes[base as usize];
         let name = class.name.clone();
         let span = class.span;
@@ -33189,6 +33319,7 @@ impl<'a> Checker<'a> {
 
         self.require_visible(span, shared, callee, kind.as_str());
         self.record_semantic_reference(callee.span, span, ReferenceRole::Call);
+        self.require_constructible(id, expr.span);
 
         if kind == ClassKind::Abstract {
             self.error(
@@ -34438,6 +34569,7 @@ impl<'a> Checker<'a> {
             self.check_capture_boundary(
                 lambda.span,
                 &format!("`Timer.{}` callback", field.name.name),
+                Boundary::SameExecutor,
                 &info.captures,
             );
         }
@@ -34556,6 +34688,7 @@ impl<'a> Checker<'a> {
             self.check_capture_boundary(
                 expr.args[1].value.span(),
                 "`Parallel.each` callback",
+                Boundary::OtherThread,
                 &info.captures,
             );
         }
@@ -34709,7 +34842,12 @@ impl<'a> Checker<'a> {
             );
         }
         if let Some(info) = self.lambdas.get(&lambda.span).cloned() {
-            self.check_capture_boundary(lambda.span, &format!("`{api}` callback"), &info.captures);
+            self.check_capture_boundary(
+                lambda.span,
+                &format!("`{api}` callback"),
+                Boundary::SameExecutor,
+                &info.captures,
+            );
         }
         self.check_concurrent_result(
             lambda.span,
@@ -34834,7 +34972,12 @@ impl<'a> Checker<'a> {
             if let Expr::Lambda(lambda) = &arg.value
                 && let Some(info) = self.lambdas.get(&lambda.span).cloned()
             {
-                self.check_capture_boundary(lambda.span, "`Concurrent.of` branch", &info.captures);
+                self.check_capture_boundary(
+                    lambda.span,
+                    "`Concurrent.of` branch",
+                    Boundary::SameExecutor,
+                    &info.captures,
+                );
             }
             self.check_concurrent_result(
                 arg.value.span(),
@@ -35839,7 +35982,12 @@ impl<'a> Checker<'a> {
                 .into_iter()
                 .filter(|capture| matches!(capture.ty.base, Base::Mutex(_)))
                 .collect();
-            self.check_capture_boundary(lambda.span, "`.parallel` callback", &mutexes);
+            self.check_capture_boundary(
+                lambda.span,
+                "`.parallel` callback",
+                Boundary::OtherThread,
+                &mutexes,
+            );
         }
     }
 
@@ -36789,7 +36937,12 @@ impl<'a> Checker<'a> {
                     .get(&lambda.span)
                     .map(|l| l.captures.clone())
                     .unwrap_or_default();
-                self.check_capture_boundary(expr.span, "`application.spawn_service`", &captures);
+                self.check_capture_boundary(
+                    expr.span,
+                    "`application.spawn_service`",
+                    Boundary::SameExecutor,
+                    &captures,
+                );
                 (span, captures)
             }
             Expr::Path(path) => {
@@ -37538,7 +37691,12 @@ impl<'a> Checker<'a> {
             if let Expr::Lambda(lambda) = &arg.value
                 && let Some(info) = self.lambdas.get(&lambda.span).cloned()
             {
-                self.check_capture_boundary(arg.value.span(), "`Thread.run`", &info.captures);
+                self.check_capture_boundary(
+                    arg.value.span(),
+                    "`Thread.run`",
+                    Boundary::OtherThread,
+                    &info.captures,
+                );
             }
             let span = arg.value.span();
             if let Base::Function(function) = actual.base
@@ -37706,6 +37864,7 @@ impl<'a> Checker<'a> {
                 self.check_capture_boundary(
                     arg.value.span(),
                     "`Concurrent.detach`",
+                    Boundary::SameExecutor,
                     &info.captures,
                 );
             }
@@ -38389,6 +38548,17 @@ impl<'a> Checker<'a> {
                         .is_some_and(|identity| identity.package == "std.system")
                         && let Some(callee) = crate::stdlib::system_leaf(&method.name)
                     {
+                        self.host_clock_reads.insert(expr.span, callee);
+                    }
+                    if standard_identity
+                        .as_ref()
+                        .is_some_and(|identity| identity.package == "std.process")
+                        && let Some(callee) = crate::stdlib::process_leaf(&method.name)
+                    {
+                        // Starting can ask for consent.
+                        if method.name == "start_native" {
+                            self.mark_may_block();
+                        }
                         self.host_clock_reads.insert(expr.span, callee);
                     }
                     let standard_module = standard_identity

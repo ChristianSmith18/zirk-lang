@@ -197,6 +197,15 @@ default. It offers:
 - exit code, signal and captured bytes/text;
 - timeout and cooperative cancellation.
 
+`Process.run`, `Process.command(...)` (arguments, `env`, `clear_environment`,
+`current_directory`, `null_input`, bounded `capture`, `timeout`, `run`, `spawn`)
+and `ChildProcess` (`wait`, `terminate`, `kill`, `close`) are delivered for
+native programs on macOS and Linux. Consent names the resolved executable and
+each argument, plus the directory it runs in and the variables set for it. `spawn` also names a
+method here and after `.`, though it is a keyword elsewhere. Stream pipes, file
+redirection, `inherit_environment()`, `detach`, pipelines and the shell API are
+not implemented.
+
 Shell execution is a different and visibly dangerous API. It requires the
 process permission; extra environment requires its corresponding capability.
 Nonzero exit is a successfully observed process result, not an API failure.
@@ -647,8 +656,12 @@ task-aware `Signal.Interrupt`/`Signal.Terminate` events without executing Zirk
 inside native signal handlers. The root supervisor always owns shutdown; a
 second signal or exhausted deadline forces controlled exit.
 
-`System`, `Platform` and `exit` are delivered for native programs; `Signal` and
-`Signals` are not implemented yet.
+The task in a loop over the events is not cancelled by the shutdown until it
+asks for the next event, leaves the loop or the shutdown bound runs out. Each
+loop receives the first signal once, so the flow holds at most one event.
+
+`System`, `Platform`, `exit`, `Signal` and `Signals` are delivered for native
+programs. The Windows console handler is not verified.
 
 ## 16. Common contracts
 
