@@ -14,6 +14,7 @@ class RouteErrorDescriptor { construct(public error_type: String, public status:
 fn no_strings(): Array<String> { return []; }
 fn dec Get(path: String) { function(target) { match target.transform { Augment(builder) => { builder.emit_metadata("route", RouteDescriptor("GET", path, target.name, target.type_name, "text/plain")); } _ => {} } } }
 fn dec GetMethod(path: String) { method(target) { match target.transform { Augment(builder) => { builder.emit_metadata("route", RouteDescriptor("GET", path, target.name, target.type_name, "text/plain")); } _ => {} } } }
+fn dec Fails(message: String) { function(target) { match target.transform { Augment(builder) => { builder.emit_metadata("route_error", RouteErrorDescriptor("Failure", 409, message)); } _ => {} } } }
 fn dec Bind(source: String, key: String, validators: Array<String>) { parameter(target) { match target.transform { Augment(builder) => { builder.emit_metadata("route_parameter", RouteParameterDescriptor(target.name, target.position, target.name, target.type_name, source, key, validators)); } _ => {} } } }
 share class Failure implements Throwable {
     construct() {}
@@ -166,4 +167,21 @@ fn routes_stay_metadata_when_the_program_does_not_serve_them() {
         "\nfn main(): Void {}\nmain();\n",
     )
     .expect("a program without a server may declare routes only as metadata");
+}
+
+#[test]
+fn metadata_text_cannot_add_code_to_the_generated_table() {
+    let generated = compile(
+        r#"@Get("/a\"b") @Fails("busy \{stolen()\} \"now\"") share fn quoted(): HTTPResponse throws Failure { throw Failure(); }"#,
+        SERVE,
+    )
+    .expect("quotes and braces are ordinary text");
+    assert!(
+        generated.contains(r#"create("GET", "/a\"b", -1"#),
+        "{generated}"
+    );
+    assert!(
+        generated.contains(r#"from_text(409, "busy \{stolen()\} \"now\"")"#),
+        "{generated}"
+    );
 }

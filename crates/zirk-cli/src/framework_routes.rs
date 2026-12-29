@@ -12,6 +12,7 @@ use zirk_decorators::{
 };
 use zirk_diagnostics::{Code, Diagnostic, SourceMap, Span};
 
+use crate::component_templates::zirk_string_literal;
 use crate::frontend::{
     FRAMEWORK_ROUTE_FACTORY, is_framework_route_placeholder, portable_component_field,
     portable_framework_string, provider_declaration_file, relative_import_path,
@@ -462,7 +463,7 @@ fn resolve_argument(
         RouteParameterBinding::Dependency => return resolve_dependency(context, binding),
         RouteParameterBinding::Path => {
             let bad_request = "HTTPResponse.from_text(400, \"Invalid route parameter\")";
-            let key = format!("{:?}", binding.key.as_deref().unwrap_or(&binding.label));
+            let key = zirk_string_literal(binding.key.as_deref().unwrap_or(&binding.label));
             match binding.type_name.as_str() {
                 "String" => prelude.push(format!(
                     "mut {parameter}: String = parameters.get({key}) ?? \"\";"
@@ -637,8 +638,10 @@ fn registration(context: &RouteContext<'_>, route: &ResolvedRoute<'_>) -> String
         body.push_str(&format!("try {{ response = {call}; }}"));
         for mapping in &route.errors {
             body.push_str(&format!(
-                " catch {}(_) {{ response = HTTPResponse.from_text({}, {:?}); }}",
-                mapping.type_name, mapping.status, mapping.public_message
+                " catch {}(_) {{ response = HTTPResponse.from_text({}, {}); }}",
+                mapping.type_name,
+                mapping.status,
+                zirk_string_literal(&mapping.public_message)
             ));
         }
         // The error itself stays out of the response: its message may carry
@@ -660,18 +663,20 @@ fn registration(context: &RouteContext<'_>, route: &ResolvedRoute<'_>) -> String
     let callback = format!(
         "(request: HTTPRequest, parameters: HTTPRouteParameters): HTTPResponse => {{ {body} }}"
     );
-    let method = route.method;
-    let path = dispatch_path(route.path);
+    // Metadata can come from a package, so it only enters the generated
+    // source as encoded text.
+    let method = zirk_string_literal(route.method);
+    let path = zirk_string_literal(&dispatch_path(route.path));
     if context
         .application
         .as_ref()
         .is_some_and(|scope| scope.holds_resources)
     {
         format!(
-            "routes.add(HTTPRouteHandler.create_with_lifecycle(\"{method}\", \"{path}\", -1, {callback}, (): Void => {{ application.close(); }}));"
+            "routes.add(HTTPRouteHandler.create_with_lifecycle({method}, {path}, -1, {callback}, (): Void => {{ application.close(); }}));"
         )
     } else {
-        format!("routes.add(HTTPRouteHandler.create(\"{method}\", \"{path}\", -1, {callback}));")
+        format!("routes.add(HTTPRouteHandler.create({method}, {path}, -1, {callback}));")
     }
 }
 
