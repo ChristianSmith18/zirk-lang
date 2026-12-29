@@ -3063,3 +3063,17 @@ fn json_stringify_writes_the_elements_of_a_typed_list_field() {
         include_str!("corpus/valid/json_list_fields.out"),
     );
 }
+
+#[test]
+fn json_writes_collection_decimal_and_dynamic_fields_alike() {
+    assert_parity(
+        "json_field_types",
+        include_str!("corpus/valid/json_field_types.zrk"),
+        include_str!("corpus/valid/json_field_types.out"),
+    );
+    assert_parity(
+        "json_field_collections",
+        include_str!("corpus/valid/json_field_collections.zrk"),
+        include_str!("corpus/valid/json_field_collections.out"),
+    );
+}

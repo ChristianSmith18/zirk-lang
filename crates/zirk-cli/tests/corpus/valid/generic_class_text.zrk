@@ -1,0 +1,23 @@
+import { stdout } from std.io;
+
+class Box<T> {
+    v: T;
+
+    construct(v: T) {
+        this.v = v;
+    }
+}
+
+class Plain {
+    construct() { }
+}
+
+fn main(): Void {
+    stdout.println(Box(1));
+    stdout.println("{Box("a")} {Box(Box(true))}");
+    inmut number = Box<Int32?>(2);
+    stdout.println(number);
+    stdout.println(Plain());
+}
+
+main();
