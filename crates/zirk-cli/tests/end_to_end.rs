@@ -23448,6 +23448,59 @@ fn down(n: Int64): Int64 { return down(n + 1) + 1; }
 fn ping(n: Int64): Int64 { return pong(n + 1) + 1; }
 fn pong(n: Int64): Int64 { return ping(n + 1) + 1; }
 
+// Small enough to run without a stack check of its own.
+fn leaf(n: Int64): Int64 {
+    inmut v0: Int64 = n;
+    inmut v1: Int64 = v0 + 1;
+    inmut v2: Int64 = v1 + 2;
+    inmut v3: Int64 = v2 + 3;
+    inmut v4: Int64 = v3 + 4;
+    inmut v5: Int64 = v4 + 5;
+    inmut v6: Int64 = v5 + 6;
+    inmut v7: Int64 = v6 + 7;
+    inmut v8: Int64 = v7 + 8;
+    inmut v9: Int64 = v8 + 9;
+    inmut v10: Int64 = v9 + 10;
+    inmut v11: Int64 = v10 + 11;
+    inmut v12: Int64 = v11 + 12;
+    inmut v13: Int64 = v12 + 13;
+    inmut v14: Int64 = v13 + 14;
+    inmut v15: Int64 = v14 + 15;
+    inmut v16: Int64 = v15 + 16;
+    inmut v17: Int64 = v16 + 17;
+    inmut v18: Int64 = v17 + 18;
+    inmut v19: Int64 = v18 + 19;
+    inmut v20: Int64 = v19 + 20;
+    inmut v21: Int64 = v20 + 21;
+    inmut v22: Int64 = v21 + 22;
+    inmut v23: Int64 = v22 + 23;
+    inmut v24: Int64 = v23 + 24;
+    inmut v25: Int64 = v24 + 25;
+    inmut v26: Int64 = v25 + 26;
+    inmut v27: Int64 = v26 + 27;
+    inmut v28: Int64 = v27 + 28;
+    inmut v29: Int64 = v28 + 29;
+    inmut v30: Int64 = v29 + 30;
+    inmut v31: Int64 = v30 + 31;
+    inmut v32: Int64 = v31 + 32;
+    inmut v33: Int64 = v32 + 33;
+    inmut v34: Int64 = v33 + 34;
+    inmut v35: Int64 = v34 + 35;
+    inmut v36: Int64 = v35 + 36;
+    inmut v37: Int64 = v36 + 37;
+    inmut v38: Int64 = v37 + 38;
+    inmut v39: Int64 = v38 + 39;
+    return v39 - n - 779;
+}
+// Every activation calls the leaf, the deepest one too.
+fn dig(n: Int64): Int64 { inmut x: Int64 = leaf(n); return dig(n + 1) + x; }
+fn narrow(n: Int64): Int64 { return narrow(n + 1) + leaf(n); }
+
+fn on_thread(): Int64 {
+    both("thread");
+    return 0;
+}
+
 fn both(label: String): Void {
     try {
         stdout.println(down(0));
@@ -23459,12 +23512,23 @@ fn both(label: String): Void {
     } catch StackOverflowError(e) {
         stdout.println("{label} mutual");
     }
+    try {
+        stdout.println(dig(0));
+    } catch StackOverflowError(e) {
+        stdout.println("{label} leaf");
+    }
+    try {
+        stdout.println(narrow(0));
+    } catch StackOverflowError(e) {
+        stdout.println("{label} leaf after");
+    }
 }
 
 both("root");
 concurrent {
     spawn both("task");
 }
+_ = Thread.run((): Int64 => on_thread());
 both("after");
 "#;
     let dir = workspace("optimized_stack_exhaustion");
@@ -23476,7 +23540,13 @@ both("after");
         .expect("run the compiler");
     assert_eq!(
         normalize(&String::from_utf8_lossy(&output.stdout)),
-        "root self\nroot mutual\ntask self\ntask mutual\nafter self\nafter mutual\n",
+        ["root", "task", "thread", "after"]
+            .map(|stack| {
+                ["self", "mutual", "leaf", "leaf after"]
+                    .map(|kind| format!("{stack} {kind}\n"))
+                    .concat()
+            })
+            .concat(),
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
