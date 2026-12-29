@@ -1,8 +1,9 @@
 //! Two turns of an innermost loop that writes arrays, taken together: both
 //! read, compute and check before either writes.
 //!
-//! The arrays are written afterwards in the order of the program, so nothing
-//! can tell the two from one turn after the other, as long as no read of a
+//! The arrays are written afterwards in the order of the program, but for
+//! writes to elements that are certainly different, so nothing can tell the two
+//! from one turn after the other, as long as no read of a
 //! turn should have seen one of those writes. A read that certainly reaches a
 //! write still held takes its value from it, and one that may or may not reach
 //! it keeps the loop as it is. A check that fails leaves for the original with
@@ -26,6 +27,8 @@ pub(super) struct Pair {
     forwarded: HashMap<(usize, Place), usize>,
     /// The variable with the array of each write.
     written: HashMap<Place, SlotId>,
+    /// The order the writes held are made in.
+    order: Vec<usize>,
 }
 
 /// An integer as a constant and a multiple of each of a few unknown terms.
@@ -248,7 +251,32 @@ fn pair_of(
             }
         }
     }
+    // A write of the second turn is made next to the same one of the first,
+    // where the processor can make both at once, when its element is none of
+    // those written in between, whatever arrays they are in.
+    let mut order = (0..writes.len()).collect::<Vec<_>>();
+    let turn = writes.len() / 2;
+    for second in turn..writes.len() {
+        let at = |number: usize| {
+            order
+                .iter()
+                .position(|&n| n == number)
+                .expect("every write is in the order")
+        };
+        let (after, from) = (at(second - turn) + 1, at(second));
+        let (_, index, taken) = writes[second];
+        let commutes = order[after..from].iter().all(|&other| {
+            let (_, at, written) = writes[other];
+            let start = k.start.as_ref();
+            meet((index, taken), (at, written), of, start, stride) == Meet::Never
+        });
+        if commutes {
+            order.remove(from);
+            order.insert(after, second);
+        }
+    }
     (!writes.is_empty()).then(|| Pair {
+        order,
         written: written_to,
         body,
         saved: saved.into_iter().collect(),
@@ -294,6 +322,8 @@ struct Flow {
     compared: HashMap<ValueId, (BinaryOp, ValueId, ValueId)>,
     negated: HashMap<ValueId, ValueId>,
     zeros: HashSet<ValueId>,
+    /// The type of each value.
+    types: HashMap<ValueId, IrType>,
     /// The square root taken of each value.
     roots: HashMap<ValueId, ValueId>,
     /// The flag of each check, with the value that holds a `NaN` when it
@@ -319,6 +349,8 @@ impl Flow {
 
     fn follow(&mut self, instruction: &Instruction) {
         let result = instruction.result;
+        self.types
+            .extend(result.map(|result| (result, instruction.ty)));
         let float = matches!(instruction.ty, IrType::Float(_));
         match &instruction.kind {
             InstKind::Load(slot) => self.pass(*slot, result.expect("a read has a value")),
@@ -368,8 +400,9 @@ impl Flow {
         self.checks.push((flag, nan));
     }
 
-    /// Writes whether any check of the pair fails.
-    fn failed(&self, writer: &mut Writer) -> Operand {
+    /// The checks of the pair that need a test: the flags of those that are
+    /// not about a `NaN`, and the values the others look for one in.
+    fn needed(&self) -> (Vec<ValueId>, Vec<ValueId>) {
         // What each check needs to find a `NaN` in, the guards of square roots
         // included.
         let tests = self
@@ -389,24 +422,115 @@ impl Flow {
             .iter()
             .filter_map(|&(_, nan, _)| nan)
             .collect::<HashSet<_>>();
-        let mut failed = writer.value(InstKind::ConstBool(false), IrType::Boolean);
+        let (mut flags, mut values) = (Vec::new(), Vec::new());
         for &(flag, nan, value) in &tests {
             // A guard is covered by the test of its root, too.
             let covered = value.is_some_and(|value| {
                 (nan.is_none() && tested.contains(&value)) || self.reaches(value, &tested)
             });
-            if !covered {
-                failed = writer.value(
-                    InstKind::Binary {
-                        op: BinaryOp::Or,
-                        left: failed,
-                        right: Operand(flag),
-                    },
-                    IrType::Boolean,
-                );
+            if covered {
+                continue;
+            }
+            match nan {
+                Some(value) if matches!(self.types.get(&value), Some(IrType::Float(_))) => {
+                    values.push(value);
+                }
+                _ => flags.push(flag),
             }
         }
-        failed
+        (flags, values)
+    }
+
+    /// Writes the test of the pair, which goes to `undo` when a check fails
+    /// and to `write` otherwise.
+    ///
+    /// The values that must not be a `NaN` are added up and the sum is tested
+    /// once. A sum is also a `NaN` when infinities of both signs meet, so one
+    /// that is does not decide: each value is then tested by itself, and a
+    /// program that holds infinities and never fails stays in the pair.
+    fn branch(&self, writer: &mut Writer, undo: BlockId, write: BlockId) {
+        let (flags, values) = self.needed();
+        let mut failed = writer.value(InstKind::ConstBool(false), IrType::Boolean);
+        for flag in flags {
+            failed = writer.either(failed, Operand(flag));
+        }
+        if values.len() < 2 {
+            for value in values {
+                let nan = writer.is_nan(Operand(value));
+                failed = writer.either(failed, nan);
+            }
+            writer.finish(
+                Terminator::Branch {
+                    condition: failed,
+                    then_block: undo,
+                    else_block: write,
+                },
+                undo,
+            );
+            return;
+        }
+        let other = writer.slot("<other>", IrType::Boolean);
+        writer.effect(InstKind::Store(other, failed));
+        let kept = values
+            .iter()
+            .map(|&value| {
+                let slot = writer.slot("<tested>", self.types[&value]);
+                writer.effect(InstKind::Store(slot, Operand(value)));
+                slot
+            })
+            .collect::<Vec<_>>();
+        let mut suspicious = failed;
+        for ty in [FloatWidth::F32, FloatWidth::F64] {
+            let mut terms = values
+                .iter()
+                .filter(|value| self.types[value] == IrType::Float(ty))
+                .map(|&value| Operand(value))
+                .collect::<Vec<_>>();
+            // Added by pairs, so that no sum waits for all the others.
+            while terms.len() > 1 {
+                terms = terms
+                    .chunks(2)
+                    .map(|two| match *two {
+                        [left, right] => writer.value(
+                            InstKind::Binary {
+                                op: BinaryOp::Add,
+                                left,
+                                right,
+                            },
+                            IrType::Float(ty),
+                        ),
+                        _ => two[0],
+                    })
+                    .collect();
+            }
+            if let Some(&sum) = terms.first() {
+                let nan = writer.is_nan(sum);
+                suspicious = writer.either(suspicious, nan);
+            }
+        }
+        let confirm = writer.block_id();
+        writer.finish(
+            Terminator::Branch {
+                condition: suspicious,
+                then_block: confirm,
+                else_block: write,
+            },
+            confirm,
+        );
+        let mut failed = writer.load(other);
+        for slot in kept {
+            let value = writer.load(slot);
+            let nan = writer.is_nan(value);
+            failed = writer.either(failed, nan);
+        }
+        writer.finish(
+            Terminator::Branch {
+                condition: failed,
+                then_block: undo,
+                else_block: write,
+            },
+            undo,
+        );
     }
 
     /// Whether arithmetic takes `value` to one of `tested`.
@@ -576,22 +700,14 @@ pub(super) fn write_pair(
             }
         }
     }
-    let failed = flow.failed(writer);
     let [undo, write] = [(); 2].map(|()| writer.block_id());
-    writer.finish(
-        Terminator::Branch {
-            condition: failed,
-            then_block: undo,
-            else_block: write,
-        },
-        undo,
-    );
+    flow.branch(writer, undo, write);
     for &(slot, copy) in &saved {
         let value = writer.load(copy);
         writer.effect(InstKind::Store(slot, value));
     }
     writer.finish(Terminator::Jump(k.header), write);
-    for write in &held {
+    for write in pair.order.iter().map(|&number| &held[number]) {
         let receiver = writer.load(write.array);
         let index = writer.load(write.index);
         let value = writer.load(write.value);
