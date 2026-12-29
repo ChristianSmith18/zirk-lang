@@ -1,8 +1,9 @@
 //! Two turns of an innermost loop that writes arrays, taken together: both
 //! read, compute and check before either writes.
 //!
-//! The arrays are written afterwards in the order of the program, so nothing
-//! can tell the two from one turn after the other, as long as no read of a
+//! The arrays are written afterwards in the order of the program, but for
+//! writes to elements that are certainly different, so nothing can tell the two
+//! from one turn after the other, as long as no read of a
 //! turn should have seen one of those writes. A read that certainly reaches a
 //! write still held takes its value from it, and one that may or may not reach
 //! it keeps the loop as it is. A check that fails leaves for the original with
@@ -26,6 +27,8 @@ pub(super) struct Pair {
     forwarded: HashMap<(usize, Place), usize>,
     /// The variable with the array of each write.
     written: HashMap<Place, SlotId>,
+    /// The order the writes held are made in.
+    order: Vec<usize>,
 }
 
 /// An integer as a constant and a multiple of each of a few unknown terms.
@@ -248,7 +251,32 @@ fn pair_of(
             }
         }
     }
+    // A write of the second turn is made next to the same one of the first,
+    // where the processor can make both at once, when its element is none of
+    // those written in between, whatever arrays they are in.
+    let mut order = (0..writes.len()).collect::<Vec<_>>();
+    let turn = writes.len() / 2;
+    for second in turn..writes.len() {
+        let at = |number: usize| {
+            order
+                .iter()
+                .position(|&n| n == number)
+                .expect("every write is in the order")
+        };
+        let (after, from) = (at(second - turn) + 1, at(second));
+        let (_, index, taken) = writes[second];
+        let commutes = order[after..from].iter().all(|&other| {
+            let (_, at, written) = writes[other];
+            let start = k.start.as_ref();
+            meet((index, taken), (at, written), of, start, stride) == Meet::Never
+        });
+        if commutes {
+            order.remove(from);
+            order.insert(after, second);
+        }
+    }
     (!writes.is_empty()).then(|| Pair {
+        order,
         written: written_to,
         body,
         saved: saved.into_iter().collect(),
@@ -679,7 +707,7 @@ pub(super) fn write_pair(
         writer.effect(InstKind::Store(slot, value));
     }
     writer.finish(Terminator::Jump(k.header), write);
-    for write in &held {
+    for write in pair.order.iter().map(|&number| &held[number]) {
         let receiver = writer.load(write.array);
         let index = writer.load(write.index);
         let value = writer.load(write.value);
