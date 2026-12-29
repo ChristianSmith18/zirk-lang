@@ -2764,7 +2764,7 @@ mod tests {
     #[test]
     fn browser_frontend_reports_the_same_fail_closed_target_backend_diagnostic() {
         let source = "fn dec Mark() { function(target) { builder.add_member(\"generated\"); } }\n\
-                     @Mark fn main(): Void {}";
+                     @Mark fn marked(): Void {}";
         let path =
             std::env::temp_dir().join(format!("zirk-decorator-parity-{}.zrk", std::process::id()));
         std::fs::write(&path, source).expect("write native frontend parity fixture");

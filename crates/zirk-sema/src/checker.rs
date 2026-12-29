@@ -12250,7 +12250,7 @@ impl<'a> Checker<'a> {
             let replacement = if actual.nullable {
                 replacement.as_nullable()
             } else {
-                replacement.without_null()
+                replacement
             };
             base = replacement.base;
             nullable = replacement.nullable;
@@ -13239,7 +13239,7 @@ impl<'a> Checker<'a> {
             let mut replacement = if ty.nullable {
                 replacement.as_nullable()
             } else {
-                replacement.without_null()
+                *replacement
             };
             replacement.borrowed_scope = ty.borrowed_scope();
             return Some(replacement);
@@ -18972,7 +18972,7 @@ impl<'a> Checker<'a> {
             return if ty.nullable {
                 replacement.as_nullable()
             } else {
-                replacement.without_null()
+                replacement
             };
         }
         if let Base::Param(id) = ty.base
@@ -40441,6 +40441,8 @@ impl<'a> Checker<'a> {
         expected: Option<Type>,
     ) -> (Type, HashMap<u32, Type>) {
         let name = signature.name.clone();
+        // What `<T?>` allows belongs to this call alone.
+        let outer_written = std::mem::take(&mut self.written_nullable_params);
         if !expr.type_args.is_empty() {
             if signature.type_params.is_empty() {
                 self.error(
@@ -40608,6 +40610,7 @@ impl<'a> Checker<'a> {
             }
         }
 
+        self.written_nullable_params = outer_written;
         (
             self.substitute(signature.returns, &substitution),
             substitution,

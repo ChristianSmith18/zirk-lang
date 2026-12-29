@@ -5506,7 +5506,16 @@ fn http_method_property_value(variant: &str, property: &str) -> bool {
 /// that suffix is a compiler detail that must never surface in rendered
 /// output (`universal-to-string-and-multiline-strings`).
 fn surface_name(interned: &str) -> &str {
-    ast::declared_name(interned.split("$local$").next().unwrap_or(interned))
+    let mut name = interned.split("$local$").next().unwrap_or(interned);
+    // A specialized copy of a generic class is numbered: `Box$0`. No written
+    // name starts with a digit.
+    while let Some((head, number)) = name.rsplit_once('$')
+        && !number.is_empty()
+        && number.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        name = head;
+    }
+    ast::declared_name(name)
 }
 
 /// Converts a frontend type into an IR type.

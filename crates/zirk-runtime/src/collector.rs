@@ -702,11 +702,17 @@ fn cached_blocks(threshold: usize, live: usize) -> usize {
 
 const MIN_CACHED_BLOCKS: usize = 16;
 
+/// The most a threshold exceeds twice the survivors by.
+const MAX_EXTRA_HEADROOM: usize = 64 << 20;
+
 /// The threshold that follows a collection which left `live` bytes: twice the
 /// survivors, so the work spent marking them is amortized over at least as many
-/// newly allocated bytes, and never below the configured minimum.
+/// newly allocated bytes, and never below the configured minimum. A small heap,
+/// which collects often for little memory, gets up to as much again, but never
+/// more than [`MAX_EXTRA_HEADROOM`].
 fn next_threshold(minimum: usize, live: usize) -> usize {
-    minimum.max(live.saturating_mul(2))
+    let doubled = live.saturating_mul(2);
+    minimum.max(doubled.saturating_add(doubled.min(MAX_EXTRA_HEADROOM)))
 }
 
 #[inline]
@@ -3313,7 +3319,12 @@ mod tests {
 
         collect();
         let live = live_bytes_total();
-        assert_eq!(with_heap(|heap| heap.threshold), 2 * live);
+        // A small heap gets as much again on top of twice its survivors.
+        assert_eq!(with_heap(|heap| heap.threshold), 4 * live);
+        // A large one gets no more than the cap, whatever its size.
+        let large = 1 << 30;
+        assert_eq!(next_threshold(16, large), 2 * large + MAX_EXTRA_HEADROOM);
+        assert_eq!(next_threshold(16, usize::MAX), usize::MAX);
 
         // Once nothing survives, the threshold returns to the minimum.
         zirk_rt_pop_frame();

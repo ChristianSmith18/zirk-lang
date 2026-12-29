@@ -5740,7 +5740,8 @@ fn counted_nests_are_versioned_as_one_unit() {
         (
             "for mut i = 0; i < 5; i++ { a[i] = 0; for mut j = i + 1; j < 5; j++ { \
              a[i] = a[i] - b[j]; a[j] = a[j] + b[i]; } }",
-            7,
+            // Its inner loop also takes two turns at a time.
+            18,
         ),
         (
             "for mut i: Int64 = 0; i < n; i++ { b[i] = 0; for mut j: Int64 = i; j <= i; j++ { \
@@ -5866,6 +5867,47 @@ fn turns_around_a_reducing_loop_run_side_by_side_when_nothing_orders_them() {
     ] {
         assert!(!jammed(&body), "{body}");
     }
+}
+
+/// Whether the inner loop of `body` takes two turns at a time, which writes
+/// its accesses again, once for each turn.
+fn paired(body: &str) -> bool {
+    let of = |body: &str| {
+        unchecked_accesses(&format!(
+            "fn f(a: Array<Float64>, b: Array<Float64>, n: Int64): Void {{ {body} }}\n\
+             fn main(): Void {{}}"
+        ))
+    };
+    of(body) > of(&body.replace("j++", "j += n"))
+}
+
+#[test]
+fn an_inner_loop_takes_two_turns_when_no_read_needs_a_write_still_held() {
+    let around = |inner: &str| {
+        format!(
+            "for mut i: Int64 = 0; i < n; i++ {{ for mut j: Int64 = i + 1; j < n; j++ {{ {inner} }} }}"
+        )
+    };
+    for inner in [
+        "a[i] = a[i] - b[j]; a[j] = a[j] + b[i];",
+        "a[j] = a[j - 1] + a[j];",
+        "b[j] = a[j] * 2.0f;",
+    ] {
+        assert!(paired(&around(inner)), "{inner}");
+    }
+    for inner in [
+        // Which element the second turn reads depends on a variable.
+        "a[j] = a[n - 1] + 1.0f;",
+        // No check is left to test once.
+        "a[j] = b[j];",
+    ] {
+        assert!(!paired(&around(inner)), "{inner}");
+    }
+    // The inner loop may start at the element the outer one adds into.
+    assert!(!paired(
+        "for mut i: Int64 = 0; i < n; i++ { for mut j: Int64 = i; j < n; j++ { \
+         a[i] = a[i] + b[j]; a[j] = a[j] + 1.0f; } }"
+    ));
 }
 
 /// How many polls `f` has once its loops are versioned, less those it had.

@@ -36,7 +36,7 @@ pub(super) struct Jam {
 
 /// The blocks from `from` up to `until`, when control has no choice on the way
 /// but to raise an error.
-fn straight(shape: &Shape, from: BlockId, until: BlockId) -> Option<Vec<BlockId>> {
+pub(super) fn straight(shape: &Shape, from: BlockId, until: BlockId) -> Option<Vec<BlockId>> {
     let mut found = Vec::new();
     let mut block = from;
     while block != until {
@@ -54,7 +54,7 @@ fn straight(shape: &Shape, from: BlockId, until: BlockId) -> Option<Vec<BlockId>
 }
 
 /// The two ways out of a header.
-fn ways(shape: &Shape, header: BlockId) -> Option<(BlockId, BlockId)> {
+pub(super) fn ways(shape: &Shape, header: BlockId) -> Option<(BlockId, BlockId)> {
     match shape.block(header).terminator {
         Some(Terminator::Branch {
             then_block,

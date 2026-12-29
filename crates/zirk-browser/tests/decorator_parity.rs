@@ -293,9 +293,12 @@ fn browser_and_native_catalog_rejections_keep_stable_diagnostics() {
             native_program.is_none(),
             "native unexpectedly accepted {relative_path}"
         );
+        // The browser calls `main` itself, so only the native compiler says that
+        // nothing does.
         let diagnostic_fingerprint = |sink: &zirk_diagnostics::DiagnosticSink| {
             sink.diagnostics()
                 .iter()
+                .filter(|diagnostic| diagnostic.code.as_str() != "W0467")
                 .map(|diagnostic| {
                     (
                         diagnostic.code.as_str().to_owned(),

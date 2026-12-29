@@ -14093,3 +14093,62 @@ fn an_output_function_imported_from_std_io_is_reported_at_the_import() {
         "{report}"
     );
 }
+
+#[test]
+fn a_written_nullable_type_argument_belongs_to_its_own_call() {
+    let program = |body: &str| {
+        format!(
+            "fn pair<T>(a: T, b: T): T {{ return a; }}
+             fn main(): Void {{ mut m: Int32? = 1; {body} }}"
+        )
+    };
+    accepted(&program("mut x = pair<Int32?>(m, 2);"));
+    accepted(&program("mut x = pair<Int32?>(pair<Int32?>(1, null), 2);"));
+    for body in [
+        "mut y = pair(m, 2);",
+        "mut x = pair<Int32?>(m, 2); mut y = pair(m, 2);",
+        "mut y = pair(m, 2); mut x = pair<Int32?>(m, 2);",
+        "mut x = pair<Int32?>(pair(m, 2), 2);",
+    ] {
+        let report = rejected(&program(body));
+        assert!(report.contains("cannot infer `T`"), "{body}: {report}");
+    }
+}
+
+#[test]
+fn a_member_of_a_generic_class_keeps_the_nullability_of_its_argument() {
+    let program = |body: &str| {
+        format!(
+            "class Box<T> {{ mut v: T; construct(v: T) {{ this.v = v; }} get(): T {{ return this.v; }} }}
+             fn main(): Void {{ inmut m: Int32? = null; inmut a = Box(m); {body} }}"
+        )
+    };
+    accepted(&program(
+        "inmut x: Int32? = a.get(); inmut y: Int32? = a.v;",
+    ));
+    accepted(&program(
+        "inmut b = Box<Int32?>(1); inmut x: Int32? = b.get();",
+    ));
+    for body in [
+        "inmut x: Int32 = a.get();",
+        "inmut x: Int32 = a.v;",
+        "inmut b = Box<Int32?>(1); inmut x: Int32 = b.get();",
+    ] {
+        let report = rejected(&program(body));
+        assert!(
+            report.contains(codes::TYPE_MISMATCH.as_str()),
+            "{body}: {report}"
+        );
+    }
+}
+
+#[test]
+fn a_value_without_text_form_is_reported_inside_a_collection_too() {
+    for value in ["named", "[named]", "(named, 1)"] {
+        let report = rejected(&format!(
+            "contract Named {{ name: String; }}
+             fn main(): Void {{ inmut named: Named = {{ name: \"n\" }}; inmut text = \"{{{value}}}\"; }}"
+        ));
+        assert!(report.contains("cannot be printed"), "{value}: {report}");
+    }
+}

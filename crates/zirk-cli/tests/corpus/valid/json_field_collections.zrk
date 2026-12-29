@@ -1,0 +1,33 @@
+import { stdout } from std.io;
+import { JSON } from std.json;
+
+class Item {
+    public name: String;
+    construct(name: String) { this.name = name; }
+}
+
+class B {
+    public nested: Array<Array<String >>;
+    public items: Array<Item>;
+    public prices: List<Decimal?>;
+    public maybe: Array<Int32?>;
+    public text: Dynamic;
+
+    construct() {
+        this.nested = [["a"], []];
+        this.items = [Item("x")];
+        this.prices = [2.25, null];
+        this.maybe = [1, null];
+        this.text = "t";
+    }
+}
+
+fn main(): Void {
+    try {
+        stdout.println(JSON.stringify(B()));
+    } catch JsonConversionError(error) {
+        stdout.println(error.message());
+    }
+}
+
+main();

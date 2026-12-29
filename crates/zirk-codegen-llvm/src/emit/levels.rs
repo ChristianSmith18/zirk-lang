@@ -96,7 +96,7 @@ fn calls(kind: &ir::InstKind, name: &str) -> bool {
 }
 
 /// An upper bound on the machine words a value of `ty` takes.
-fn words_of(ty: BasicTypeEnum<'_>) -> usize {
+pub(super) fn words_of(ty: BasicTypeEnum<'_>) -> usize {
     match ty {
         BasicTypeEnum::StructType(ty) => ty.get_field_types().into_iter().map(words_of).sum(),
         BasicTypeEnum::ArrayType(ty) => {
