@@ -16,6 +16,10 @@ pub const SECRET_PAYLOAD_FIELD: &str = "__secret_payload";
 /// lists, reads, or serializes it.
 pub const CONCEALED_FIELD_TAG: u32 = u32::MAX;
 
+/// The type tag a class descriptor gives a `Dynamic` field: the field holds a
+/// `Dynamic` box.
+pub const DYNAMIC_FIELD_TAG: u32 = u32::MAX - 2;
+
 /// In the table of list element types: each element is a `Dynamic` box.
 pub const LIST_ELEMENT_BOXED: u32 = u32::MAX - 1;
 

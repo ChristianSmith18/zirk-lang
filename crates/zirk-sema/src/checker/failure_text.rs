@@ -42,14 +42,16 @@ impl Checker<'_> {
             .any(|variant| !variant.associated.is_empty())
     }
 
-    /// Whether the default text of a value would have to print a record, which
-    /// has no text form.
+    /// Whether the default text of a value would have to print a record, or a
+    /// value reached through a contract without `to_string()`: neither has a
+    /// text form.
     pub(super) fn holds_record(&self, ty: Type, seen: &mut HashSet<Base>) -> bool {
         if !seen.insert(ty.base) {
             return false;
         }
         let members: Vec<Type> = match ty.base {
             Base::Shape(_) => return true,
+            Base::Contract(_) | Base::ContractInstance(_) => return !self.has_text_form(ty),
             Base::Class(id) => {
                 let class = &self.classes[id as usize];
                 if class.method("to_string").is_some() {

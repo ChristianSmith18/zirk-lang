@@ -67,6 +67,7 @@ pub mod symbols {
     /// Initializes the runtime before `main`.
     pub const INIT: &str = "zirk_rt_init";
     pub const REGISTER_LIST_ELEMENTS: &str = "zirk_rt_register_list_elements";
+    pub const REGISTER_ARRAY_ELEMENTS: &str = "zirk_rt_register_array_elements";
     /// Runs the Zirk entrypoint as the cooperative executor's root task.
     pub const RUN_MAIN: &str = "zirk_rt_run_main";
     /// CLI host entrypoint; exits with status 124 at background-drain expiry.
@@ -796,6 +797,7 @@ pub struct Runtime<'ctx> {
     pub atomic_managed_fetch_sub_ordered: FunctionValue<'ctx>,
     pub init: FunctionValue<'ctx>,
     pub register_list_elements: FunctionValue<'ctx>,
+    pub register_array_elements: FunctionValue<'ctx>,
     pub run_main: FunctionValue<'ctx>,
     pub run_main_cli: FunctionValue<'ctx>,
     pub app_set_shutdown_grace: FunctionValue<'ctx>,
@@ -1409,6 +1411,11 @@ pub fn declare<'ctx>(context: &'ctx Context, module: &Module<'ctx>) -> Runtime<'
             ],
             false,
         ),
+        external,
+    );
+    let register_array_elements = module.add_function(
+        symbols::REGISTER_ARRAY_ELEMENTS,
+        register_list_elements.get_type(),
         external,
     );
     let run_main = module.add_function(
@@ -4226,6 +4233,7 @@ pub fn declare<'ctx>(context: &'ctx Context, module: &Module<'ctx>) -> Runtime<'
         atomic_managed_fetch_sub_ordered,
         init,
         register_list_elements,
+        register_array_elements,
         run_main,
         run_main_cli,
         app_set_shutdown_grace,
