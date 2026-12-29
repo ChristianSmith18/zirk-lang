@@ -31,6 +31,8 @@ pub(crate) use zirk_runtime_core::heap_abi::{
 use zirk_runtime_core::heap_abi::{CLASS_GRANULE, CLASS_OF, LARGEST_SLOT};
 
 pub(crate) const BLOCK_BYTES: usize = 1 << 16;
+/// What a dead object is overwritten with under `ZIRK_GC_POISON`.
+const POISON: u8 = 0xDB;
 /// Offset of the first slot, past the header.
 const FIRST_SLOT: usize = 1024;
 
@@ -420,9 +422,12 @@ impl Space {
     /// Frees every object that is not marked, calling `teardown` first for
     /// those that owe one, and clears the marks. Returns the bytes that stay
     /// allocated. A dead object that owes no teardown is not read; in debug
-    /// builds `inspect` sees each of them.
+    /// builds `inspect` sees each of them. With `poison`, every dead object is
+    /// overwritten with [`POISON`], so that a reference the collector missed
+    /// reads as garbage from then on.
     pub(crate) fn sweep(
         &mut self,
+        poison: bool,
         mut teardown: impl FnMut(*mut c_void),
         inspect: impl Fn(*mut c_void),
     ) -> usize {
@@ -449,6 +454,13 @@ impl Space {
                 for bit in bits(owed & !marked) {
                     teardown((base + bit * header.slot_size) as *mut c_void);
                 }
+                if poison {
+                    for bit in bits(allocated & !marked) {
+                        let slot = (base + bit * header.slot_size) as *mut u8;
+                        // SAFETY: a dead slot, not reused before it is zeroed.
+                        unsafe { slot.write_bytes(POISON, header.slot_size) };
+                    }
+                }
                 header.allocated[word] = allocated & marked;
                 header.teardown[word].set(owed & marked);
                 live += (allocated & marked).count_ones() as usize;
@@ -471,6 +483,10 @@ impl Space {
                 teardown(object);
             } else if cfg!(debug_assertions) {
                 inspect(object);
+            }
+            if poison {
+                // SAFETY: the object is dead and its memory still allocated.
+                unsafe { (address as *mut u8).write_bytes(POISON, large.size) };
             }
             // SAFETY: the layout `allocate_large` used.
             unsafe { dealloc(address as *mut u8, large_layout(large.size)) };

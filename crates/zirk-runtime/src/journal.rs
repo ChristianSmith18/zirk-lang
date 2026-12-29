@@ -8,7 +8,10 @@
 //! comment on `InstKind::JournalBegin`): codegen never spills its handle to a
 //! GC root. What a journal saves may be the only reference left to an object
 //! that a rollback brings back, so the collector traces the saved words of
-//! every open journal ([`mark_saved`]).
+//! every open journal ([`mark_saved`]). A rollback also writes back into the
+//! objects the block wrote to, which therefore stay alive as long as the
+//! journal is open ([`zirk_rt_journal_keep`]): the address it recorded is inside
+//! the object and does not keep it by itself.
 //!
 //! `zirk_rt_journal_record` snapshots `len` bytes at `address` into the log
 //! *before* the write it guards executes. `zirk_rt_journal_commit` discards
@@ -119,6 +122,23 @@ pub unsafe extern "C" fn zirk_rt_journal_record(
     journal.records.push(Record { address, before });
 }
 
+/// Keeps `object` alive while `journal` is open, for a journal that recorded an
+/// address inside it.
+///
+/// # Safety
+///
+/// `journal` must be null or live, as for [`zirk_rt_journal_record`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zirk_rt_journal_keep(journal: *mut c_void, object: *mut c_void) {
+    if !journal.is_null() {
+        saved()
+            .get_or_insert_with(HashMap::new)
+            .entry(journal as usize)
+            .or_default()
+            .push(object as usize);
+    }
+}
+
 /// Snapshots a stable String handle's backing-reference field before indexed
 /// mutation. Restoring this one pointer makes every alias observe the text
 /// that existed at the enclosing `unsafe` block's entry.
@@ -136,7 +156,10 @@ pub unsafe extern "C" fn zirk_rt_journal_record_string_backing(
             .cast::<u8>()
             .add(crate::string::ZirkString::BACKING_OFFSET)
     };
-    unsafe { zirk_rt_journal_record(journal, address, std::mem::size_of::<*mut c_void>()) };
+    unsafe {
+        zirk_rt_journal_record(journal, address, std::mem::size_of::<*mut c_void>());
+        zirk_rt_journal_keep(journal, string);
+    }
 }
 
 /// Durably commits `journal`: discards the undo log without restoring, and
@@ -213,6 +236,27 @@ mod tests {
                 Some("before")
             );
             crate::collector::zirk_rt_pop_frame();
+        }
+    }
+
+    #[test]
+    fn an_object_a_journal_wrote_to_survives_until_the_journal_closes() {
+        let _guard = crate::collector::test_support::test_guard();
+        crate::collector::reset_state_for_tests();
+        unsafe {
+            let text = crate::string::alloc_owned("kept");
+            let journal = zirk_rt_journal_begin();
+            // Nothing else holds the string from here on.
+            zirk_rt_journal_keep(journal, text);
+            crate::collector::set_threshold_for_tests(1);
+            for _ in 0..4 {
+                crate::string::alloc_owned("garbage");
+            }
+            assert_eq!(
+                crate::string::borrow(text).map(|text| text.as_str()),
+                Some("kept")
+            );
+            zirk_rt_journal_rollback(journal);
         }
     }
 
