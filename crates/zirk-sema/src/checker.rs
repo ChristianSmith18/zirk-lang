@@ -15974,10 +15974,8 @@ impl<'a> Checker<'a> {
         let mut budget = crate::type_budget::TypeComputationBudget::default();
         let mut nullable = false;
         let mut bases = Vec::new();
+        let mut charged = 0;
         for ty in types {
-            if !self.charge_normalization_member(&mut budget, span) {
-                return Type::UNKNOWN;
-            }
             nullable |= ty.nullable;
             match ty.base {
                 Base::Null => nullable = true,
@@ -15995,6 +15993,14 @@ impl<'a> Checker<'a> {
                 }
                 base if !bases.contains(&base) => bases.push(base),
                 _ => {}
+            }
+            // The bound is on the members of the union, not on how many
+            // branches produced them.
+            while charged < bases.len() {
+                if !self.charge_normalization_member(&mut budget, span) {
+                    return Type::UNKNOWN;
+                }
+                charged += 1;
             }
         }
         let boolean_values: Vec<bool> = bases
@@ -24290,7 +24296,7 @@ impl<'a> Checker<'a> {
                 // the call; unrelated locals keep their refinements.
                 for argument in &e.args {
                     if let Some(path) = self.flow_path_for_expr(&argument.value) {
-                        self.invalidate_facts(&path, &[]);
+                        self.invalidate_passed_to_call(&path, &[]);
                     }
                 }
                 if let Expr::Path(callee) = &*e.callee
@@ -24420,7 +24426,7 @@ impl<'a> Checker<'a> {
         // their lexical borrow ends at that read. Reference and aggregate
         // projections retain the region and continue through the escape
         // checks below.
-        let mut ty = if ty.borrowed_scope().is_some() && is_borrowed_scalar_value(ty) {
+        let mut ty = if ty.borrowed_scope().is_some() && self.is_copied_from_borrowed_view(ty) {
             without_borrowed_scope(ty)
         } else {
             ty
@@ -24445,6 +24451,9 @@ impl<'a> Checker<'a> {
                     && ty.borrowed_scope() == scope
             });
             let scalar_value_operation = (match expr {
+                // A type test reads which member the value holds and answers
+                // with a `Boolean`; nothing of the view survives it.
+                Expr::Binary(binary) if binary.op == BinaryOp::Is => true,
                 Expr::Binary(binary) => {
                     is_borrowed_scalar_value(ty)
                         && self
@@ -31726,6 +31735,17 @@ impl<'a> Checker<'a> {
         captures
     }
 
+    /// Whether reading `ty` through a borrowed view copies the whole value: a
+    /// scalar, or a union whose every member is one.
+    fn is_copied_from_borrowed_view(&self, ty: Type) -> bool {
+        match ty.base {
+            Base::Union(id) => self.unions[id as usize]
+                .iter()
+                .all(|&member| member == Base::Null || is_borrowed_scalar_value(Type::of(member))),
+            _ => is_borrowed_scalar_value(ty),
+        }
+    }
+
     fn borrowed_view_escape(&mut self, span: Span, destination: &str) {
         self.error(
             BORROWED_VIEW_ESCAPE_CODE,
@@ -32502,7 +32522,7 @@ impl<'a> Checker<'a> {
                 .filter(|property| property.readonly)
                 .map(|property| path.project(property.name))
                 .collect::<Vec<_>>();
-            self.invalidate_facts(&path.root(), &stable);
+            self.invalidate_passed_to_call(&path.root(), &stable);
         }
 
         if let Base::Union(id) = object.base {

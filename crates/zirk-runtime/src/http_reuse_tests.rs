@@ -288,12 +288,12 @@ fn a_slow_download_is_not_cut_by_the_header_limit() {
 
 #[test]
 fn a_response_left_untaken_ends_the_connection() {
-    let (received, _, _) = serve(BOUND, Duration::from_millis(500), 12 << 20, |mut stream| {
+    let (mut stream, _, _) = serve(BOUND, Duration::from_millis(500), 12 << 20, |mut stream| {
         stream.write_all(GET.as_bytes()).unwrap();
-        std::thread::sleep(Duration::from_secs(3));
-        read_one(&mut stream)
+        // Kept open and unread until the server has returned.
+        stream
     });
-    assert_eq!(received, None);
+    assert_eq!(read_one(&mut stream), None);
 }
 
 /// Whether a connection with a transfer limit of 300 ms is still kept after a

@@ -3261,3 +3261,114 @@ fn send(client: HTTPClient, url: URL): Void {
     let (success, _, stderr) = zirk_check(&path, "strict_url_request_check");
     assert!(success, "{stderr}");
 }
+
+/// An application project whose entry is `src/start.zrk`, and its `src`.
+fn application_project(name: &str) -> (PathBuf, PathBuf) {
+    let dir = workspace(name);
+    let source = dir.join("src");
+    std::fs::create_dir_all(&source).unwrap();
+    std::fs::write(
+        dir.join(".zkinit"),
+        "project { name: \"demo.entry\"; version: \"0.1.0\"; type: application; entry: \"src/start.zrk\"; }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        source.join("start.zrk"),
+        "import { stdout } from std.io;\nstdout.println(\"from-entry\");\n",
+    )
+    .unwrap();
+    (dir, source)
+}
+
+fn pathless(executable: impl AsRef<std::ffi::OsStr>, args: &[&str], dir: &Path) -> (bool, String) {
+    let output = Command::new(executable)
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .expect("run the compiler");
+    (
+        output.status.success(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+#[test]
+fn pathless_check_validates_the_manifest_entry_from_any_folder_of_the_project() {
+    let (root, source) = application_project("pathless_check_entry");
+    for (executable, args) in [
+        (compiler(), &["check"][..]),
+        (env!("CARGO_BIN_EXE_zirk-check").into(), &[][..]),
+    ] {
+        for dir in [&root, &source] {
+            let (success, stderr) = pathless(&executable, args, dir);
+            assert!(success, "{dir:?}: {stderr}");
+        }
+    }
+    std::fs::write(source.join("start.zrk"), "inmut x: Int32 = \"text\";\n").unwrap();
+    let (success, stderr) = pathless(compiler(), &["check"], &source);
+    assert!(!success && stderr.contains("start.zrk"), "{stderr}");
+}
+
+#[test]
+fn pathless_build_compiles_the_manifest_entry_from_any_folder_of_the_project() {
+    let (root, source) = application_project("pathless_build_entry");
+    for dir in [&root, &source] {
+        let (success, stderr) = pathless(compiler(), &["build"], dir);
+        assert!(success, "{dir:?}: {stderr}");
+    }
+}
+
+#[test]
+fn pathless_check_and_build_report_a_missing_manifest_or_entry_as_run_does() {
+    let empty = workspace("pathless_missing_manifest");
+    for command in ["check", "build"] {
+        let (success, stderr) = pathless(compiler(), &[command], &empty);
+        assert!(
+            !success && stderr.contains("no project manifest was found"),
+            "{command}: {stderr}"
+        );
+    }
+    let (root, source) = application_project("pathless_missing_entry");
+    std::fs::remove_file(source.join("start.zrk")).unwrap();
+    let (_, run) = pathless(compiler(), &["run"], &root);
+    for command in ["check", "build"] {
+        let (success, stderr) = pathless(compiler(), &[command], &root);
+        assert!(!success && stderr.contains("start.zrk"), "{command}: {stderr}");
+        assert_eq!(stderr, run, "{command}");
+    }
+}
+
+#[test]
+fn pathless_check_validates_a_package_from_its_root_and_build_refuses_it() {
+    let dir = workspace("pathless_check_package");
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(
+        dir.join(".zkinit"),
+        "project { name: \"demo.package\"; version: \"1.0.0\"; type: package; }",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("src/package.zrk"),
+        "package demo.package;\nshare mod text from \"./text\";\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("src/text.zrk"),
+        "share fn twice(value: String): String { return value + value; }\n",
+    )
+    .unwrap();
+    let (success, stderr) = pathless(compiler(), &["check"], &dir.join("src"));
+    assert!(success, "{stderr}");
+    std::fs::write(
+        dir.join("src/text.zrk"),
+        "share fn twice(value: String): Int32 { return value; }\n",
+    )
+    .unwrap();
+    let (success, stderr) = pathless(compiler(), &["check"], &dir);
+    assert!(!success && stderr.contains("text.zrk"), "{stderr}");
+    let (success, stderr) = pathless(compiler(), &["build"], &dir);
+    assert!(
+        !success && stderr.contains("cannot build a package project"),
+        "{stderr}"
+    );
+}

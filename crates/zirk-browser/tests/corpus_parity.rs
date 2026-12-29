@@ -108,6 +108,7 @@ const EXCLUDED: &[(&str, &str)] = &[
         "`unsafe` journal blocks",
     ),
     ("mutex_with_exception_unlock", "type Mutex"),
+    ("mutex_union_in_with", "type Mutex"),
     ("mutex_with_mutates_payload", "type Mutex"),
     ("parallel_adapter", "`parallel` regions"),
     ("parallel_cores_option", "`parallel` regions"),
@@ -140,13 +141,8 @@ const EXCLUDED: &[(&str, &str)] = &[
     ("transfer_resource", "resource transfer"),
     ("typed_channel_basic", "type Channel"),
     ("universal_to_string", "type Channel"),
-    ("no_entrypoint", "file-body entrypoints"),
-    ("collection_literal_arguments", "file-body entrypoints"),
-    ("local_class_in_written_types", "file-body entrypoints"),
-    ("multiple_assignment_into_elements", "file-body entrypoints"),
     ("recursion_levels", "managed native threads"),
     ("recursion_levels_cancel", "timers"),
-    ("string_of_fractional_numbers", "file-body entrypoints"),
     ("typed_thread_run_result", "managed native threads"),
     (
         "unsafe_field_pointer_keeps_its_object",
@@ -205,8 +201,8 @@ const EXCLUDED: &[(&str, &str)] = &[
     ("handbook_path", "native filesystem access"),
     ("handbook_time_duration", "timers"),
     ("handbook_time_zones", "zirk_rt_date_today"),
-    ("task_stack_large_frames", "file-body entrypoints"),
-    ("union_storage_under_collection", "file-body entrypoints"),
+    ("task_stack_large_frames", "managed completion outcomes"),
+    ("union_storage_under_collection", "type Channel"),
 ];
 
 fn corpus_dir() -> PathBuf {
