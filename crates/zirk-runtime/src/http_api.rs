@@ -1041,6 +1041,9 @@ pub unsafe extern "C-unwind" fn zirk_http_server_serve_listener(
         }
         let limits = crate::http_serve::Limits {
             max_accepted,
+            // The finite methods take a number of connections. The long-lived
+            // ones have a control, no bound, or both.
+            reuse: control_handle != 0 || max_accepted == u64::MAX,
             max_connections: max_connections as usize,
             max_handlers: max_handlers as usize,
             header_timeout: std::time::Duration::from_millis(header_timeout_ms),

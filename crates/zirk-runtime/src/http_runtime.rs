@@ -117,7 +117,9 @@ pub(crate) const DEFAULT_HTTP_SERVER_HANDLER_TIMEOUT: Duration = Duration::from_
 /// Total time a server gives a peer to send a request body, and total time it
 /// gives the peer to take a response. Idle deadlines alone would let a peer
 /// that trickles bytes keep its slot. A streaming response has no total: each
-/// of its chunks has to be taken within this time instead.
+/// of its chunks has to be taken within this time instead. On a connection that
+/// carries several requests, it is how far the peer may fall behind the slowest
+/// rate that [`crate::http_reuse`] accepts.
 pub(crate) const HTTP_SERVER_TRANSFER_TIMEOUT: Duration = Duration::from_secs(60);
 /// Upper bound for protocol-level draining after the final admitted request.
 /// The connection future owns all remaining Hyper streams; dropping it at the
@@ -3857,6 +3859,18 @@ struct FramingGuardIo {
     pending: Vec<u8>,
     offset: usize,
     validated: bool,
+    /// Present when the connection may carry several requests.
+    kept: Option<KeptFraming>,
+}
+
+/// Where each request of a kept connection ends. Bytes past that point are held
+/// back until they form a header block that passes the same checks as the
+/// first one, so what is left of one request is never read as another.
+struct KeptFraming {
+    connection: Arc<crate::http_reuse::KeptConnection>,
+    unframed: Arc<std::sync::atomic::AtomicBool>,
+    /// Bytes of the current request, header block included, not yet released.
+    left: u64,
 }
 
 impl FramingGuardIo {
@@ -3882,6 +3896,7 @@ impl FramingGuardIo {
             pending: Vec::new(),
             offset: 0,
             validated: false,
+            kept: None,
         }
     }
 }
@@ -3891,6 +3906,50 @@ impl FramingGuardIo {
         self.oversized = oversized;
         self
     }
+
+    fn keeping(mut self, connection: Option<Arc<crate::http_reuse::KeptConnection>>) -> Self {
+        self.kept = connection.map(|connection| KeptFraming {
+            unframed: connection.unframed(),
+            connection,
+            left: 0,
+        });
+        self
+    }
+
+    /// How many bytes may be released now. Once the current request has been
+    /// released in full, what was read past it becomes the start of the next.
+    fn releasable(&mut self) -> usize {
+        let Some(kept) = &self.kept else {
+            return usize::MAX;
+        };
+        if !self.validated || kept.unframed.load(std::sync::atomic::Ordering::Acquire) {
+            return usize::MAX;
+        }
+        if kept.left == 0 {
+            self.probe = self.pending.split_off(self.offset);
+            self.pending.clear();
+            self.offset = 0;
+            self.validated = false;
+        }
+        usize::try_from(kept.left).unwrap_or(usize::MAX)
+    }
+
+    fn released(&mut self, count: usize) {
+        if let Some(kept) = &mut self.kept {
+            kept.left = kept.left.saturating_sub(count as u64);
+        }
+    }
+
+    /// Releases what fits of the bytes already read.
+    fn release_pending(&mut self, output: &mut ReadBuf<'_>, most: usize) {
+        let count = output
+            .remaining()
+            .min(self.pending.len() - self.offset)
+            .min(most);
+        output.put_slice(&self.pending[self.offset..self.offset + count]);
+        self.offset += count;
+        self.released(count);
+    }
 }
 
 impl AsyncRead for FramingGuardIo {
@@ -3899,29 +3958,66 @@ impl AsyncRead for FramingGuardIo {
         cx: &mut Context<'_>,
         output: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        let most = self.releasable();
         if self.offset < self.pending.len() {
-            let count = output
-                .remaining()
-                .min(self.pending.len().saturating_sub(self.offset));
-            output.put_slice(&self.pending[self.offset..self.offset + count]);
-            self.offset += count;
+            self.release_pending(output, most);
             return Poll::Ready(Ok(()));
         }
         if self.validated {
-            return Pin::new(&mut self.inner).poll_read(cx, output);
+            if most >= output.remaining() {
+                let before = output.filled().len();
+                let read = Pin::new(&mut self.inner).poll_read(cx, output);
+                self.released(output.filled().len() - before);
+                return read;
+            }
+            let mut limited = output.take(most);
+            let read = Pin::new(&mut self.inner).poll_read(cx, &mut limited);
+            let count = limited.filled().len();
+            // The bytes were written through `limited`, which borrows the same
+            // memory.
+            unsafe { output.assume_init(count) };
+            output.advance(count);
+            self.released(count);
+            return read;
         }
 
+        // The next request is looked at once the current one is answered, so
+        // nothing in it affects that answer. One read still goes ahead, to
+        // notice a peer that leaves.
+        let kept = self.kept.as_ref().map(|kept| Arc::clone(&kept.connection));
+        if kept.is_some_and(|kept| kept.holds_next(cx.waker())) {
+            if self.probe.is_empty() {
+                let mut raw = [0_u8; 8192];
+                let mut ahead = ReadBuf::new(&mut raw);
+                std::task::ready!(Pin::new(&mut self.inner).poll_read(cx, &mut ahead))?;
+                if ahead.filled().is_empty() {
+                    return Poll::Ready(Ok(()));
+                }
+                self.probe.extend_from_slice(ahead.filled());
+            }
+            return Poll::Pending;
+        }
+
+        // Bytes read past the previous request may already hold the next one.
+        let mut read_ahead = !self.probe.is_empty();
         loop {
             let mut raw = [0_u8; 8192];
             let mut read_buffer = ReadBuf::new(&mut raw);
-            match Pin::new(&mut self.inner).poll_read(cx, &mut read_buffer) {
+            let read = if std::mem::take(&mut read_ahead) {
+                Poll::Ready(Ok(()))
+            } else {
+                match Pin::new(&mut self.inner).poll_read(cx, &mut read_buffer) {
+                    Poll::Ready(Ok(())) if read_buffer.filled().is_empty() => {
+                        return Poll::Ready(Ok(()));
+                    }
+                    read => read,
+                }
+            };
+            match read {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
                 Poll::Ready(Ok(())) => {
                     let received = read_buffer.filled();
-                    if received.is_empty() {
-                        return Poll::Ready(Ok(()));
-                    }
                     self.probe.extend_from_slice(received);
                     // The parser skips empty lines before the request line, so
                     // the block that is checked must start after them too.
@@ -3934,11 +4030,14 @@ impl AsyncRead for FramingGuardIo {
                         // follows is read as another request.
                         self.oversized
                             .store(true, std::sync::atomic::Ordering::Release);
+                        if let Some(kept) = &self.kept {
+                            kept.unframed
+                                .store(true, std::sync::atomic::Ordering::Release);
+                        }
                         self.pending = std::mem::take(&mut self.probe);
                         self.validated = true;
-                        let count = output.remaining().min(self.pending.len());
-                        output.put_slice(&self.pending[..count]);
-                        self.offset = count;
+                        self.offset = 0;
+                        self.release_pending(output, usize::MAX);
                         return Poll::Ready(Ok(()));
                     }
                     // The transport returned data, so it may not have registered
@@ -3955,12 +4054,23 @@ impl AsyncRead for FramingGuardIo {
                         raw_has_websocket_upgrade(&self.probe[..end + 2]),
                         std::sync::atomic::Ordering::Release,
                     );
+                    let mut most = usize::MAX;
+                    let body = request_body_length(&self.probe[..end + 4]);
+                    if let Some(kept) = &mut self.kept {
+                        match body {
+                            Some(body) => {
+                                kept.left = body.saturating_add(end as u64 + 4);
+                                most = usize::try_from(kept.left).unwrap_or(usize::MAX);
+                            }
+                            None => kept
+                                .unframed
+                                .store(true, std::sync::atomic::Ordering::Release),
+                        }
+                    }
                     self.pending = std::mem::take(&mut self.probe);
                     self.validated = true;
                     self.offset = 0;
-                    let count = output.remaining().min(self.pending.len());
-                    output.put_slice(&self.pending[..count]);
-                    self.offset = count;
+                    self.release_pending(output, most);
                     return Poll::Ready(Ok(()));
                 }
             }
@@ -3974,11 +4084,24 @@ impl AsyncWrite for FramingGuardIo {
         cx: &mut Context<'_>,
         bytes: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.get_mut().inner).poll_write(cx, bytes)
+        let this = self.get_mut();
+        if let Some(kept) = &this.kept {
+            kept.connection.writing();
+        }
+        let written = Pin::new(&mut this.inner).poll_write(cx, bytes);
+        if let (Some(kept), Poll::Ready(Ok(count))) = (&this.kept, &written) {
+            kept.connection.wrote(*count);
+        }
+        written
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+        let this = self.get_mut();
+        let flushed = Pin::new(&mut this.inner).poll_flush(cx);
+        if let (Some(kept), Poll::Ready(Ok(()))) = (&this.kept, &flushed) {
+            kept.connection.flushed();
+        }
+        flushed
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -3996,6 +4119,41 @@ fn leading_blank_lines(bytes: &[u8]) -> usize {
             _ => return start,
         }
     }
+}
+
+/// The length of the body that follows a header block which already passed
+/// [`validate_raw_framing`]. `None` when this check and the parser might not
+/// agree on where the request ends: the connection then closes after it.
+fn request_body_length(block: &[u8]) -> Option<u64> {
+    let mut lines = block
+        .strip_suffix(b"\r\n\r\n")?
+        .split(|byte| *byte == b'\n');
+    if lines.next()?.starts_with(b"CONNECT ") {
+        return None;
+    }
+    let mut length = 0;
+    // Every line but the last ends in CRLF, which the strip above removed from
+    // the last one.
+    let mut lines = lines.peekable();
+    while let Some(line) = lines.next() {
+        let line = match lines.peek() {
+            Some(_) => line.strip_suffix(b"\r")?,
+            None => line,
+        };
+        let colon = line.iter().position(|byte| *byte == b':')?;
+        let (name, value) = (&line[..colon], &line[colon + 1..]);
+        if name.is_empty() || !name.iter().all(|byte| byte.is_ascii_graphic()) {
+            return None;
+        }
+        if name.eq_ignore_ascii_case(b"transfer-encoding") || name.eq_ignore_ascii_case(b"upgrade")
+        {
+            return None;
+        }
+        if name.eq_ignore_ascii_case(b"content-length") {
+            length = std::str::from_utf8(value).ok()?.trim().parse().ok()?;
+        }
+    }
+    Some(length)
 }
 
 fn validate_raw_framing(headers: &[u8]) -> io::Result<()> {
@@ -5675,6 +5833,58 @@ pub(crate) fn serve_connection(
     )
 }
 
+/// Serves the requests of an accepted connection one after another, for as long
+/// as `reuse` and the framing of what arrives allow. A connection that
+/// negotiated HTTP/2 serves one request.
+pub(crate) fn serve_kept_connection(
+    stream: HttpServerIo,
+    secure: bool,
+    header_timeout: Duration,
+    limits: ServerLimits,
+    reuse: crate::http_reuse::Reuse,
+    handler: impl Fn(HttpRequestValues) -> HttpResponseValues + Clone + Send + 'static,
+) -> Result<(), HttpRuntimeError> {
+    if stream.negotiated_http2() {
+        return serve_connection(stream, secure, header_timeout, limits, handler);
+    }
+    serve_kept_http1(
+        stream,
+        secure,
+        header_timeout,
+        HTTP_SERVER_TRANSFER_TIMEOUT,
+        limits,
+        reuse,
+        handler,
+    )
+}
+
+fn serve_kept_http1(
+    stream: HttpServerIo,
+    secure: bool,
+    header_timeout: Duration,
+    transfer_timeout: Duration,
+    limits: ServerLimits,
+    reuse: crate::http_reuse::Reuse,
+    handler: impl Fn(HttpRequestValues) -> HttpResponseValues + Clone + Send + 'static,
+) -> Result<(), HttpRuntimeError> {
+    serve_http1_requests(
+        stream,
+        secure,
+        HttpTimeouts {
+            response_headers: header_timeout,
+            ..DEFAULT_HTTP_SERVER_TIMEOUTS
+        },
+        transfer_timeout,
+        limits,
+        Some(crate::http_reuse::KeptConnection::new(
+            reuse,
+            header_timeout,
+            transfer_timeout,
+        )),
+        move || handler.clone(),
+    )
+}
+
 /// Accepts one HTTP/1.1 WebSocket upgrade at an exact path and dispatches
 /// bounded messages on the caller's Zirk task. Hyper owns the HTTP handshake;
 /// the WebSocket stream is exposed only after its upgrade future resolves.
@@ -6792,6 +7002,38 @@ fn serve_http1_request(
     limits: ServerLimits,
     handler: impl FnOnce(HttpRequestValues) -> HttpResponseValues + Send + 'static,
 ) -> Result<(), HttpRuntimeError> {
+    let mut handler = Some(handler);
+    serve_http1_requests(
+        stream,
+        secure,
+        timeouts,
+        transfer_timeout,
+        limits,
+        None,
+        move || {
+            handler
+                .take()
+                .expect("a connection that is not kept has one request")
+        },
+    )
+}
+
+/// Serves one request, or several when the connection is `kept`. `next_handler`
+/// is called once for each.
+fn serve_http1_requests<H>(
+    stream: HttpServerIo,
+    secure: bool,
+    timeouts: HttpTimeouts,
+    transfer_timeout: Duration,
+    limits: ServerLimits,
+    kept: Option<Arc<crate::http_reuse::KeptConnection>>,
+    mut next_handler: impl FnMut() -> H,
+) -> Result<(), HttpRuntimeError>
+where
+    H: FnOnce(HttpRequestValues) -> HttpResponseValues + Send + 'static,
+{
+    let _claim = kept.as_ref().map(|kept| kept.claim());
+    let kept_for_service = kept.clone();
     let owner_executor = crate::executor::current_executor_id();
     let (request_tx, mut request_rx) = tokio::sync::mpsc::channel(1);
     let oversized = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -6799,6 +7041,8 @@ fn serve_http1_request(
     let service = hyper::service::service_fn(move |request: Request<hyper::body::Incoming>| {
         let request_tx = request_tx.clone();
         let oversized = Arc::clone(&oversized_for_service);
+        let kept = kept_for_service.clone();
+        let in_flight = kept.as_ref().map(|kept| kept.arrive());
         async move {
             let parsed = if oversized.load(std::sync::atomic::Ordering::Acquire) {
                 Err(HttpRuntimeError::HeadersTooLarge)
@@ -6848,28 +7092,88 @@ fn serve_http1_request(
                 &expired,
                 limits.handler_timeout,
             )
-            .await
-            .unwrap_or_else(|| simple_response(500, b"request handler cancelled"));
-            Ok(to_hyper_response(response))
+            .await;
+            let Some(response) = response else {
+                return Ok(to_hyper_response(simple_response(
+                    500,
+                    b"request handler cancelled",
+                )));
+            };
+            let keep = !expired.load(std::sync::atomic::Ordering::Acquire)
+                && kept.is_some_and(|kept| kept.admit_another());
+            Ok(to_hyper_response_keeping(response, keep)
+                .map(|body| crate::http_reuse::KeptBody::new(body, in_flight).boxed_unsync()))
         }
     });
     let rejected = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut builder = hyper::server::conn::http1::Builder::new();
     builder
         .timer(hyper_util::rt::TokioTimer::new())
-        .header_read_timeout(Some(timeouts.response_headers))
-        .keep_alive(false)
+        // A kept connection has its own clock, which does not cut the end of a
+        // response that the peer is still taking.
+        .header_read_timeout(kept.is_none().then_some(timeouts.response_headers))
+        .keep_alive(kept.is_some())
         .max_headers(256)
         .max_buf_size(HTTP1_SERVER_BUFFER_BYTES);
     let connection = builder.serve_connection(
         TokioIo::new(
-            FramingGuardIo::new(stream, Arc::clone(&rejected)).reporting_oversized(oversized),
+            FramingGuardIo::new(stream, Arc::clone(&rejected))
+                .reporting_oversized(oversized)
+                .keeping(kept.clone()),
         ),
         service,
     );
+    let clock = kept.clone();
     let connection_task = crate::network_future::spawn_on_reactor(async move {
-        connection.await.map_err(|_| HttpRuntimeError::Protocol)
+        let mut connection = std::pin::pin!(connection);
+        let Some(clock) = clock else {
+            return connection.await.map_err(|_| HttpRuntimeError::Protocol);
+        };
+        let ended = tokio::select! {
+            ended = connection.as_mut() => Some(ended),
+            () = clock.overdue() => return Err(HttpRuntimeError::Timeout),
+            () = clock.unwanted() => None,
+        };
+        let ended = match ended {
+            Some(ended) => ended,
+            None => {
+                // Closes the connection now if it is idle, and after the
+                // current response otherwise.
+                connection.as_mut().graceful_shutdown();
+                tokio::select! {
+                    ended = connection => ended,
+                    () = clock.overdue() => return Err(HttpRuntimeError::Timeout),
+                }
+            }
+        };
+        ended.map_err(|_| HttpRuntimeError::Protocol)
     });
+    if let Some(kept) = kept {
+        // The connection ends by itself: its clock, the body limits and the
+        // handler limit bound every wait.
+        while let Some((request, accepted, response_tx, cancellation, expired)) =
+            crate::network_future::block_on_current(request_rx.recv())
+                .map_err(map_network_future)?
+        {
+            let handled = RequestDispatch {
+                limits,
+                cancellation,
+                expired,
+                response_tx,
+                accepted: Some(accepted),
+                transfer_timeout,
+            }
+            .run_in_task(request, next_handler());
+            if !matches!(handled, Ok(()) | Err(HttpRuntimeError::Timeout)) {
+                return handled;
+            }
+        }
+        let ended = crate::network_future::block_on_current(connection_task)
+            .map_err(map_network_future)?
+            .map_err(|_| HttpRuntimeError::Transport)?;
+        // However a peer leaves after its first request, it was served.
+        return if kept.has_served() { Ok(()) } else { ended };
+    }
     // The longest a connection may take to hand over a request or to refuse
     // one: its headers, its body, and the refusal.
     let deadline = timeouts.response_headers + transfer_timeout + transfer_timeout;
@@ -6892,7 +7196,7 @@ fn serve_http1_request(
         accepted: Some(accepted),
         transfer_timeout,
     }
-    .run_in_task(request, handler);
+    .run_in_task(request, next_handler());
     // An expired handler was answered, and that answer still has to be written.
     if !matches!(handled, Ok(()) | Err(HttpRuntimeError::Timeout)) {
         return handled;
@@ -7266,6 +7570,14 @@ fn decode_json<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<T, HttpRun
 fn to_hyper_response(
     response: HttpResponseValues,
 ) -> Response<UnsyncBoxBody<Bytes, Box<dyn std::error::Error + Send + Sync>>> {
+    to_hyper_response_keeping(response, false)
+}
+
+/// Builds the wire response. Unless `keep`, the connection closes after it.
+fn to_hyper_response_keeping(
+    response: HttpResponseValues,
+    keep: bool,
+) -> Response<UnsyncBoxBody<Bytes, Box<dyn std::error::Error + Send + Sync>>> {
     let response = if response.body_stream.is_none()
         && response.body_producer.is_none()
         && response.body.len() > MAX_HTTP_BUFFERED_BODY_BYTES
@@ -7314,8 +7626,10 @@ fn to_hyper_response(
             .map_err(|never| -> Box<dyn std::error::Error + Send + Sync> { match never {} })
             .boxed_unsync(),
     };
+    if !keep {
+        builder = builder.header(hyper::header::CONNECTION, "close");
+    }
     builder
-        .header(hyper::header::CONNECTION, "close")
         .body(body)
         .expect("validated HTTP response values produce valid Hyper response")
 }
@@ -7491,6 +7805,9 @@ impl Drop for AbortOnDrop {
 #[path = "http2_hostile_tests.rs"]
 mod hostile_peer_tests;
 
+#[cfg(test)]
+#[path = "http_reuse_tests.rs"]
+mod http_reuse_tests;
 #[cfg(test)]
 #[path = "http_limits_tests.rs"]
 mod limits_tests;

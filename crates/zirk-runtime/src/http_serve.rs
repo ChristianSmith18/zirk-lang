@@ -7,6 +7,7 @@
 //! keeps the handler captures rooted on the owner's stack for as long as any
 //! connection can reach them.
 
+use crate::http_reuse::{Budget, Phase, Reuse};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -39,8 +40,11 @@ pub(crate) enum Pending {
 
 /// Bounds of one serving call.
 pub(crate) struct Limits {
-    /// Connections admitted over the whole call.
+    /// Requests admitted over the whole call. A connection takes one, and one
+    /// more for each further request it carries.
     pub max_accepted: u64,
+    /// Whether a connection may carry several requests.
+    pub reuse: bool,
     /// Connections open at the same time.
     pub max_connections: usize,
     /// Handlers running at the same time.
@@ -138,8 +142,8 @@ impl Drop for HandlerSlot {
 
 /// Admits and serves connections until the admission bound, a shutdown request
 /// or a listener that can no longer accept, then waits for the admitted ones.
-/// Returns how many connections were served; a connection that fails still
-/// counts.
+/// Returns how many requests were admitted; a connection that fails still
+/// counts as one.
 pub(crate) fn serve_listener<H>(
     listener: &impl Acceptor,
     limits: &Limits,
@@ -151,19 +155,40 @@ where
 {
     let running = Arc::new(AtomicUsize::new(0));
     let mut tasks = Vec::new();
-    let mut accepted = 0_u64;
+    let budget = Budget::new(limits.max_accepted);
+    let (phase, phase_updates) = tokio::sync::watch::channel(Phase::Open);
+    let reuse = limits.reuse.then(|| Reuse {
+        budget: Arc::clone(&budget),
+        phase: phase_updates,
+    });
+    let enter = |next| {
+        phase.send_if_modified(|current| std::mem::replace(current, next) != next);
+    };
     let mut failure = None;
     let mut cancelled = false;
-    while accepted < limits.max_accepted && !*shutdown.borrow() {
+    while !*shutdown.borrow() {
         reap(&mut tasks);
-        if tasks.len() >= limits.max_connections {
+        // A kept connection returns the request it was promised, if it never
+        // sends it, before its task ends.
+        let refundable = limits.reuse && !tasks.is_empty();
+        let full = tasks.len() >= limits.max_connections;
+        if full || !budget.take() {
+            if !full && !refundable {
+                break;
+            }
+            enter(Phase::Crowded);
             if !pause(POLL) {
                 cancelled = true;
                 break;
             }
             continue;
         }
-        let pending = match listener.accept(shutdown.clone()) {
+        enter(Phase::Open);
+        let accepted = listener.accept(shutdown.clone());
+        if !matches!(accepted, Ok(Some(_))) {
+            budget.refund();
+        }
+        let pending = match accepted {
             Ok(Some(pending)) => pending,
             Ok(None) => break,
             Err(AcceptError::Cancelled) => {
@@ -191,27 +216,31 @@ where
                 break;
             }
         };
-        accepted += 1;
         let handler = handler.clone();
         let running = Arc::clone(&running);
         let max_handlers = limits.max_handlers;
         let header_timeout = limits.header_timeout;
         let server = limits.server;
+        let reuse = reuse.clone();
         // At executor task capacity the connection is dropped, which closes it.
         if let Ok(task) = crate::executor::try_spawn(move || {
-            let gated = move |request| match HandlerSlot::acquire(&running, max_handlers) {
+            let gated = move |request: HttpRequestValues| match HandlerSlot::acquire(
+                &running,
+                max_handlers,
+            ) {
                 Some(_slot) => handler(request),
                 None => handler_expired(),
             };
             // A failure belongs to this connection: its peer has already been
             // answered or disconnected.
-            let _ = serve_pending(pending, header_timeout, server, gated);
+            let _ = serve_pending(pending, header_timeout, server, reuse, gated);
             0
         }) {
             tasks.push(task);
         }
     }
 
+    enter(Phase::Closing);
     // Only a shutdown request bounds the drain; a finished admission bound or a
     // failed accept lets every admitted connection complete under its own
     // deadlines.
@@ -231,14 +260,15 @@ where
     if cancelled {
         return Err(HttpRuntimeError::Cancelled);
     }
-    failure.map_or(Ok(accepted), Err)
+    failure.map_or(Ok(budget.used()), Err)
 }
 
 fn serve_pending(
     pending: Pending,
     header_timeout: Duration,
     limits: ServerLimits,
-    handler: impl FnOnce(HttpRequestValues) -> HttpResponseValues + Send + 'static,
+    reuse: Option<Reuse>,
+    handler: impl Fn(HttpRequestValues) -> HttpResponseValues + Clone + Send + 'static,
 ) -> Result<(), HttpRuntimeError> {
     let (stream, secure) =
         match pending {
@@ -254,7 +284,19 @@ fn serve_pending(
                 true,
             ),
         };
-    crate::http_runtime::serve_connection(stream, secure, header_timeout, limits, handler)
+    match reuse {
+        Some(reuse) => crate::http_runtime::serve_kept_connection(
+            stream,
+            secure,
+            header_timeout,
+            limits,
+            reuse,
+            handler,
+        ),
+        None => {
+            crate::http_runtime::serve_connection(stream, secure, header_timeout, limits, handler)
+        }
+    }
 }
 
 /// Runs a test scenario on its own thread, so that a hang fails the test
@@ -353,6 +395,7 @@ mod tests {
                     };
                     let limits = Limits {
                         max_accepted: 100,
+                        reuse: false,
                         max_connections: 4,
                         max_handlers: 4,
                         header_timeout: Duration::from_secs(5),
