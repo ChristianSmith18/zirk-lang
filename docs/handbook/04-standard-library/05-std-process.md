@@ -99,9 +99,9 @@ file, each argument and the directory it runs in, and that file is what starts:
 ```
 
 Variables set with `env` and `clear_environment()` are part of the consent too.
-Values are shown, except where the name says the value is a secret, an approval
-holds it under `secrets.read`, or it is a URL with a user or password: then the
-question says it is hidden. Another value asks again either way. Without consent the result is `PermissionDenied` and nothing is started.
+Values are shown, except where the name says the value is a secret or an
+approval holds it under `secrets.read`: then the question says it is hidden. The
+user and password of a URL are masked. Another value asks again either way. Without consent the result is `PermissionDenied` and nothing is started.
 A program reached through a symbolic link runs under the name of the file the
 link points to. A script needs a `#!` line. On macOS, and for scripts on any
 system, approval covers the file at that path.

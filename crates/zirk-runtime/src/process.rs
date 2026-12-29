@@ -97,24 +97,30 @@ fn looks_secret(name: &str) -> bool {
 }
 
 /// `value` with the user and password part of every URL in it replaced, or
-/// `None` when no URL has one.
+/// `None` when no URL has one. Only what RFC 3986 allows there and no shell
+/// reads as anything is replaced; the rest stays as written.
 fn without_url_credentials(value: &str) -> Option<String> {
+    let scheme_byte = |c: char| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.');
+    let userinfo_byte = |c: char| {
+        c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_' | '~' | '%' | '+' | '=' | ':')
+    };
     let mut shown = String::new();
     let mut rest = value;
     let mut found = false;
     while let Some(at) = rest.find("://") {
-        let (scheme, after) = rest.split_at(at + 3);
-        shown.push_str(scheme);
-        let end = after
-            .find(|c: char| matches!(c, '/' | '?' | '#') || c.is_whitespace())
-            .unwrap_or(after.len());
-        rest = match after[..end].rfind('@') {
-            Some(user) => {
-                shown.push_str("***");
-                found = true;
-                &after[user..]
-            }
-            None => after,
+        let (before, after) = rest.split_at(at);
+        let after = &after[3..];
+        shown.push_str(before);
+        shown.push_str("://");
+        let start = before.trim_end_matches(scheme_byte).len();
+        let scheme = before[start..].starts_with(|c: char| c.is_ascii_alphabetic());
+        let end = after.find(|c| !userinfo_byte(c)).unwrap_or(after.len());
+        rest = if scheme && end > 0 && after[end..].starts_with('@') {
+            shown.push_str("***");
+            found = true;
+            &after[end..]
+        } else {
+            after
         };
     }
     shown.push_str(rest);
@@ -160,10 +166,30 @@ fn changes_what_runs(name: &str) -> bool {
         "GIT_SSH_COMMAND",
         "GIT_ASKPASS",
         "GIT_EXTERNAL_DIFF",
-        "GIT_CONFIG_GLOBAL",
+        "GIT_EDITOR",
+        "GIT_SEQUENCE_EDITOR",
+        "GIT_PAGER",
+        "GIT_PROXY_COMMAND",
+        "GIT_TEMPLATE_DIR",
         "SSH_ASKPASS",
+        "LESSOPEN",
+        "LESSCLOSE",
+        "PROMPT_COMMAND",
+        "RUSTC",
+        "RUSTC_WRAPPER",
+        "RUSTFLAGS",
+        "CC",
+        "CXX",
+        "LD",
+        "MAKEFLAGS",
+        "BROWSER",
+        "MANPAGER",
+        "ZDOTDIR",
     ];
-    NAMES.contains(&name) || name.starts_with("LD_") || name.starts_with("DYLD_")
+    NAMES.contains(&name)
+        || ["LD_", "DYLD_", "GIT_CONFIG"]
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
 }
 
 /// Whether `resource` is how a `process.execute` consent is spelled.
@@ -192,8 +218,10 @@ mod host {
     /// How long a child that was asked to end has before it is killed.
     const GRACE: Duration = Duration::from_secs(2);
     /// How long output is still read after the child ended, while something
-    /// else holds its pipes open.
+    /// else holds its pipes open and writes nothing.
     const DRAIN: Duration = Duration::from_millis(200);
+    /// The same while something keeps writing.
+    const LINGER: Duration = Duration::from_secs(2);
     const ENVIRONMENT: &[&str] = &[
         "PATH",
         "HOME",
@@ -258,7 +286,8 @@ mod host {
         streams: [Stream; 2],
         limit: usize,
         deadline: Option<Instant>,
-        ended_at: Option<Instant>,
+        /// The first poll that found the child ended.
+        seen_ended: Option<Instant>,
         /// Set once the child is asked to end for passing its deadline.
         kill_at: Option<Instant>,
         failure: Option<i64>,
@@ -282,7 +311,6 @@ mod host {
                     Err(_) => {}
                 }
                 self.child = None;
-                self.ended_at = Some(Instant::now());
             }
             true
         }
@@ -291,7 +319,6 @@ mod host {
             if let Some(mut child) = self.child.take() {
                 let _ = child.kill();
                 self.status = child.wait().ok();
-                self.ended_at = Some(Instant::now());
             }
         }
 
@@ -316,9 +343,17 @@ mod host {
             // Bytes that are ready are all taken, however late this poll is;
             // the capture limit bounds whatever else keeps writing.
             let drained = self.streams.iter().all(|stream| stream.pipe.is_none());
-            let quiet = !busy && self.ended_at.is_some_and(|at| at.elapsed() >= DRAIN);
-            if ended && (drained || quiet) {
-                return 0;
+            // Counted from here, so that a late first poll still collects what
+            // was waiting, past the command's timeout too.
+            if ended {
+                let first = *self.seen_ended.get_or_insert_with(Instant::now);
+                let last = self.deadline.map_or(first + LINGER, |deadline| {
+                    (first + LINGER).min(deadline.max(first + DRAIN))
+                });
+                let quiet = !busy && first.elapsed() >= DRAIN;
+                if drained || quiet || Instant::now() >= last {
+                    return 0;
+                }
             }
             let passed = |at: Option<Instant>| at.is_some_and(|at| Instant::now() >= at);
             if !ended {
@@ -585,12 +620,11 @@ mod host {
         }
         for (name, value) in &request.environment {
             let redacted = without_url_credentials(value);
-            // What is known to change what runs stays readable by its name.
-            let hidden = !changes_what_runs(name)
-                && (redacted.is_some()
-                    || looks_secret(name)
-                    || crate::permissions::declared_secret(name));
-            if !hidden && redacted.is_none() {
+            // What is known to change what runs stays readable, whatever its
+            // name says.
+            let secret = !changes_what_runs(name)
+                && (looks_secret(name) || crate::permissions::declared_secret(name));
+            if !secret && redacted.is_none() {
                 environment.push(format!("{name}={value}"));
                 continue;
             }
@@ -601,7 +635,7 @@ mod host {
                 return PERMISSION_DENIED;
             };
             let shown = match redacted {
-                Some(redacted) if !hidden => format!("{name}={redacted}"),
+                Some(redacted) if !secret => format!("{name}={redacted}"),
                 _ => name.clone(),
             };
             environment.push(format!("{shown} (value hidden, hmac-sha256:{digest})"));
@@ -689,7 +723,7 @@ mod host {
                 deadline: request
                     .timeout_nanos
                     .and_then(|nanos| now.checked_add(Duration::from_nanos(nanos))),
-                ended_at: None,
+                seen_ended: None,
                 kill_at: None,
                 failure: None,
                 owner: crate::executor::try_current_task(),
@@ -810,25 +844,45 @@ mod host {
             }
         }
 
-        #[test]
-        fn a_late_poll_still_takes_everything_ready() {
-            let stream = |pipe: Option<Box<dyn Read + Send>>| Stream {
+        /// A reaped child with one stream still to read.
+        fn ended(pipe: impl Read + Send + 'static) -> Running {
+            let stream = |pipe| Stream {
                 pipe,
                 bytes: Vec::new(),
             };
-            let mut running = Running {
+            Running {
                 child: None,
                 status: None,
-                streams: [stream(Some(Box::new(Pieces(3)))), stream(None)],
-                limit: 100,
+                streams: [stream(Some(Box::new(pipe))), stream(None)],
+                limit: usize::MAX,
                 deadline: None,
-                ended_at: Instant::now().checked_sub(DRAIN * 2),
+                seen_ended: None,
                 kill_at: None,
                 failure: None,
                 owner: None,
-            };
+            }
+        }
+
+        #[test]
+        fn a_late_poll_still_takes_everything_ready() {
+            let mut running = ended(Pieces(3));
+            running.deadline = Instant::now().checked_sub(LINGER);
             while running.poll() != 0 {}
             assert_eq!(running.streams[0].bytes, b"xxx");
+        }
+
+        #[test]
+        fn a_writer_that_stays_does_not_keep_the_wait_open() {
+            let mut running = ended(Pieces(usize::MAX));
+            assert_eq!(running.poll(), BUSY);
+            running.seen_ended = Instant::now().checked_sub(LINGER);
+            assert_eq!(running.poll(), 0);
+
+            let mut running = ended(Pieces(usize::MAX));
+            running.deadline = Some(Instant::now());
+            assert_eq!(running.poll(), BUSY);
+            running.seen_ended = Instant::now().checked_sub(DRAIN);
+            assert_eq!(running.poll(), 0);
         }
     }
 }
@@ -1064,13 +1118,25 @@ mod tests {
             ("postgres://ana:pw@db/x", "postgres://***@db/x"),
             ("https://key@host?q=a@b", "https://***@host?q=a@b"),
             (
-                "-r http://a:p@@one --to=ftp://b:q@two",
-                "-r http://***@one --to=ftp://***@two",
+                "-r http://a:p%40@one --to=git+ssh://b:q@two",
+                "-r http://***@one --to=git+ssh://***@two",
             ),
         ] {
             assert_eq!(without_url_credentials(value).as_deref(), Some(shown));
         }
-        for value in ["https://host/a@b", "ana@example.com", "a://", "plain"] {
+        for value in [
+            "https://host/a@b",
+            "ana@example.com",
+            "a://",
+            "://u:p@host",
+            "1://u:p@host",
+            "a://@host",
+            "a://$(touch x)@host",
+            "a://`x`@host",
+            "a://x;y@host",
+            "a://x y@host",
+            "plain",
+        ] {
             assert_eq!(without_url_credentials(value), None, "{value}");
         }
     }

@@ -507,7 +507,7 @@ report("another's", Process.command("/usr/bin/true").env("DATABASE_SETTING", "hu
         "{stderr}"
     );
     for shown in [
-        "UPSTREAM (value hidden, hmac-sha256:",
+        "UPSTREAM=postgres://***@db.example/x (value hidden, hmac-sha256:",
         "GIT_SSH_COMMAND=ssh https://***@git.example/x (value hidden, hmac-sha256:",
         "DATABASE_SETTING (value hidden, hmac-sha256:",
     ] {
