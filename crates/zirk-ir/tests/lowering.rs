@@ -6022,17 +6022,15 @@ fn block_scans(body: &str) -> usize {
 #[test]
 fn loops_that_search_an_array_go_through_blocks_of_it() {
     for body in [
-        "while a[i] < x { i = i + 1; }",
-        "while a[i] > x { i = i - 1; }",
-        "while x != a[i] { i++; }",
-        "while a[i] == 0 { i += 1; }",
         "while i < n && a[i] != x { i++; }",
         "while i <= n && a[i] >= x { i++; }",
         "while i >= 0 && a[i] > x { i = i - 1; }",
+        "while i < n && x != a[i] { i = i + 1; }",
+        "while i < n && a[i] == 0 { i += 1; }",
         "while i < n && i < Int64(a.length) && a[i] != x { i++; }",
         "while i < n { if a[i] == x { break; } i++; }",
         "while i < n { if a[i] == x { return i; } i++; }",
-        "while a[i] <= x { i++; } while a[i] >= x { i = i - 1; }",
+        "while i < n && a[i] <= x { i++; } while i >= 0 && a[i] >= x { i = i - 1; }",
     ] {
         let found = block_scans(body);
         let loops = body.matches("while").count();
@@ -6043,6 +6041,10 @@ fn loops_that_search_an_array_go_through_blocks_of_it() {
 #[test]
 fn loops_that_do_more_than_search_are_left_alone() {
     for body in [
+        // No bound on the index: where such a loop ends early and predictably,
+        // a block costs more than the turns it replaces.
+        "while a[i] < x { i = i + 1; }",
+        "while a[i] > x { i = i - 1; }",
         // Another variable changes with the index.
         "while a[i] < x { i++; j++; } i = i + j;",
         "mut last: Int32 = 0; while a[i] < x { last = a[i]; i++; } i = i + Int64(last);",

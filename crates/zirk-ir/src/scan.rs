@@ -7,9 +7,11 @@
 //! a bound and one test of the element, move the index by one and poll. Every
 //! other way out of the turn, raising included, is left to the loop itself.
 //!
-//! The loop stays, and runs its first turns as written. After them, blocks
-//! look at a block of elements when all of it is inside the array and inside every bound, move the index past the leading
-//! ones that pass the test, and poll. At the first that does not, or near an
+//! Only a loop with a bound on the index is taken. It stays, and its first
+//! turns are copied ahead of it, leaving by its own exits. After them, blocks
+//! look at a block of elements when all of it is inside the array and inside
+//! every bound, move the index past the leading ones that pass the test, and
+//! poll. At the first that does not, or near an
 //! edge, the loop runs as written from there, so what it does, raises and reads
 //! afterwards is unchanged. An element is only ever skipped after it was read
 //! and passed, and another thread may write it at any time as before.
@@ -26,10 +28,9 @@ use crate::ir::*;
 const PATHS: usize = 16;
 const LENGTH: usize = 32;
 
-/// The turns the loop runs as written before the first block of elements. A
-/// scan that ends within them pays one comparison a turn and nothing else: a
-/// block costs more than the turns it would save.
-const SCALAR_TURNS: i128 = 4;
+/// The turns copied ahead of the first block of elements. A scan that ends
+/// within them does exactly what the loop does, and costs nothing more.
+const COPIED_TURNS: i128 = 4;
 
 /// What a value of the loop's body stands for in the turn being followed.
 #[derive(Clone, PartialEq)]
@@ -371,6 +372,12 @@ impl Reader<'_> {
             }
         }
         let (array, op, value) = element?;
+        // A scan with no bound is left as it is: its turns cost so little that
+        // where it ends early, and predictably, a block costs several times
+        // what it replaces.
+        if bounds.is_empty() {
+            return None;
+        }
         let mut indexes = indexes.into_iter();
         let (index, None) = (indexes.next()?, indexes.next()) else {
             return None;
@@ -407,6 +414,38 @@ impl Reader<'_> {
                     if slot != index && self.written.contains(&slot))
             });
         if read_outside {
+            return None;
+        }
+        // The turns are copied, so nothing outside them may use their values.
+        let produced = self
+            .function
+            .blocks
+            .iter()
+            .filter(|block| self.body.contains(&block.id))
+            .flat_map(|block| &block.instructions)
+            .filter_map(|instruction| instruction.result)
+            .collect::<HashSet<_>>();
+        let used_outside = self
+            .function
+            .blocks
+            .iter()
+            .filter(|block| !self.body.contains(&block.id))
+            .any(|block| {
+                let condition = matches!(
+                    &block.terminator,
+                    Some(Terminator::Branch { condition, .. }) if produced.contains(&condition.0)
+                );
+                condition
+                    || block.instructions.iter().any(|instruction| {
+                        instruction
+                            .kind
+                            .clone()
+                            .operands_mut()
+                            .iter()
+                            .any(|operand| produced.contains(&operand.0))
+                    })
+            });
+        if used_outside {
             return None;
         }
         let array_ty = self.function.slot(array)?.ty;
@@ -711,36 +750,64 @@ impl Writer<'_> {
         id
     }
 
-    /// The blocks that let `turns` turns of the loop go by before the first
-    /// block of elements: where the loop is entered, and where a turn ends.
-    fn warm(&mut self, scan: &Scan, start: BlockId, turns: i128) -> (BlockId, BlockId) {
-        const I64: IrType = IrType::Int(IntWidth::I64);
-        let from = self.slot("<scan_from>", I64);
-        let entry = self.block();
-        let index = self.emit(InstKind::Load(scan.index), I64);
-        let turns = self.integer(turns);
-        let toward = if scan.down {
-            BinaryOp::Sub
-        } else {
-            BinaryOp::Add
-        };
-        let at = self.binary(toward, index, turns, I64);
-        self.effect(InstKind::Store(from, at));
-        self.end(entry, Terminator::Jump(scan.header));
-
-        let latch = self.block();
-        let index = self.emit(InstKind::Load(scan.index), I64);
-        let at = self.emit(InstKind::Load(from), I64);
-        let reached = self.binary(BinaryOp::Eq, index, at, IrType::Boolean);
-        self.end(
-            latch,
-            Terminator::Branch {
-                condition: reached,
-                then_block: start,
-                else_block: scan.header,
-            },
-        );
-        (entry, latch)
+    /// `turns` copies of the loop, each going on to the next where the loop
+    /// would start a turn over and the last to the blocks of elements. They
+    /// leave by the loop's own exits. Returns where the first one starts.
+    fn peel(&mut self, scan: &Scan, start: BlockId, turns: i128) -> BlockId {
+        let body = self
+            .function
+            .blocks
+            .iter()
+            .filter(|block| scan.body.contains(&block.id))
+            .cloned()
+            .collect::<Vec<_>>();
+        let mut next = start;
+        for _ in 0..turns {
+            let blocks = body
+                .iter()
+                .map(|block| (block.id, self.block()))
+                .collect::<HashMap<_, _>>();
+            let mut values = HashMap::new();
+            for value in body
+                .iter()
+                .flat_map(|block| &block.instructions)
+                .filter_map(|instruction| instruction.result)
+            {
+                values.insert(value, ValueId(self.next_value));
+                self.next_value += 1;
+            }
+            for block in &body {
+                let mut copy = block.clone();
+                copy.id = blocks[&block.id];
+                for instruction in &mut copy.instructions {
+                    instruction.result = instruction.result.map(|value| values[&value]);
+                    for operand in instruction.kind.operands_mut() {
+                        if let Some(&value) = values.get(&operand.0) {
+                            *operand = Operand(value);
+                        }
+                    }
+                }
+                if let Some(Terminator::Branch { condition, .. }) = &mut copy.terminator
+                    && let Some(&value) = values.get(&condition.0)
+                {
+                    *condition = Operand(value);
+                }
+                for target in copy
+                    .terminator
+                    .iter_mut()
+                    .flat_map(Terminator::successors_mut)
+                {
+                    if *target == scan.header {
+                        *target = next;
+                    } else if let Some(&copied) = blocks.get(target) {
+                        *target = copied;
+                    }
+                }
+                self.function.blocks.push(copy);
+            }
+            next = blocks[&scan.header];
+        }
+        next
     }
 }
 
@@ -776,20 +843,19 @@ pub(crate) fn with_block_scans(function: &Function, array_types: &[IrType]) -> O
     for scan in &scans {
         let first_new = writer.function.blocks.len();
         let start = writer.write(scan);
-        let (entry, latch) = writer.warm(scan, start, SCALAR_TURNS);
+        let entry = writer.peel(scan, start, COPIED_TURNS);
+        // Every way into the loop from outside it goes through the copies.
         for block in &mut writer.function.blocks[..first_new] {
-            let back = if scan.body.contains(&block.id) {
-                latch
-            } else {
-                entry
-            };
+            if scan.body.contains(&block.id) {
+                continue;
+            }
             for target in block
                 .terminator
                 .iter_mut()
                 .flat_map(Terminator::successors_mut)
             {
                 if *target == scan.header {
-                    *target = back;
+                    *target = entry;
                 }
             }
         }

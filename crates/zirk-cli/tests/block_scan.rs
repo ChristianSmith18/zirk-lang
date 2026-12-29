@@ -1,6 +1,11 @@
-//! Loops that search an array by one comparison a turn go through blocks of
-//! elements in an optimized build. Each shape is compared with a loop that
-//! does the same and is left alone, over arrays of every length up to 40.
+//! Loops that search an array by one comparison a turn, up to a bound, go
+//! through blocks of elements in an optimized build. Each shape, with a bound
+//! or without one, is compared with a loop that does the same and is left
+//! alone, over arrays of every length from 0 to 40.
+//!
+//! Arithmetic raises rather than hand out a `NaN`, but JSON5 parses one, so
+//! the arrays of `Float` elements hold a few and are searched for one too: a
+//! block ends at it, and the loop says what follows.
 
 use std::fmt::Write;
 use std::path::PathBuf;
@@ -16,10 +21,14 @@ const OPS: [(&str, &str); 6] = [
     ("ge", ">="),
 ];
 const PIVOT: u32 = 5;
+/// The element value written as a `NaN`.
+const NAN: u32 = 0;
 const LENGTHS: usize = 41;
 
 fn literal(ty: &str, value: u32) -> String {
-    if ty == "Float32" {
+    if value == NAN {
+        format!("nan{ty}()")
+    } else if ty == "Float32" {
         format!("{value}.0f as Float32")
     } else if ty == "Float64" {
         format!("{value}.0f")
@@ -61,7 +70,15 @@ fn search(name: &str, ty: &str, shape: usize, op: &str, extra: &str, after: &str
 }
 
 fn program() -> String {
-    let mut out = String::from("import { stdout } from std.io;\n");
+    let mut out = String::from(
+        "import { stdout } from std.io;\n\
+         import { JSON } from std.json;\n\
+         fn nanFloat64(): Float64 {\n\
+         try { return JSON.parse5(\"NaN\") as Float64; }\n\
+         catch JsonConversionError(e) { stdout.println(\"no NaN\"); return 0.0f; }\n\
+         }\n\
+         fn nanFloat32(): Float32 { return nanFloat64() as Float32; }\n",
+    );
     // A fixed sequence, so that a failure repeats.
     let mut seed = 0x2545_f491_4f6c_dd1du64;
     let mut random = move |below: u64| {
@@ -74,12 +91,14 @@ fn program() -> String {
     for (t, ty) in TYPES.iter().enumerate() {
         // Arrays that mostly hold one of three values, so that every operator
         // has long runs to pass.
-        for length in 1..LENGTHS {
+        for length in 0..LENGTHS {
             let common = [2, PIVOT, 8][(length + t) % 3];
             let odd = 2 + random(3) * 8;
             let values: Vec<String> = (0..length)
                 .map(|_| {
-                    let value = if random(odd) == 0 {
+                    let value = if ty.starts_with("Float") && random(24) == 0 {
+                        NAN
+                    } else if random(odd) == 0 {
                         [2, PIVOT, 8][random(3) as usize]
                     } else {
                         common
@@ -105,12 +124,10 @@ fn program() -> String {
         }
         writeln!(
             out,
-            "fn run_{ty}(a: Array<{ty}>, length: Int64): Int64 {{\n\
+            "fn run_{ty}(a: Array<{ty}>, length: Int64, x: {ty}): Int64 {{\n\
              mut wrong: Int64 = 0;\n\
-             inmut x: {ty} = {};\n\
              mut s: Int64 = -length - 1;\n\
              while s <= length {{",
-            literal(ty, PIVOT)
         )
         .unwrap();
         for (op_name, _) in OPS {
@@ -135,10 +152,18 @@ fn program() -> String {
             }
         }
         out += "s = s + 1;\n}\nreturn wrong;\n}\n";
-        for length in 1..LENGTHS {
+        for length in 0..LENGTHS {
             writeln!(
                 calls,
-                "wrong = wrong + run_{ty}(make_{ty}_{length}(), {length});"
+                "wrong = wrong + run_{ty}(make_{ty}_{length}(), {length}, {});",
+                literal(ty, PIVOT)
+            )
+            .unwrap();
+        }
+        if ty.starts_with("Float") {
+            writeln!(
+                calls,
+                "wrong = wrong + run_{ty}(make_{ty}_40(), 40, nan{ty}());"
             )
             .unwrap();
         }
