@@ -1,9 +1,10 @@
 //! The host side of `std.process`.
 //!
-//! A program is resolved to one file, consent is asked for that file and its
-//! arguments, and exactly that is started: no shell, an environment built from
-//! a short list, and no descriptor beyond the three standard ones. Nothing here
-//! waits for a child: the package polls, so waiting stays cancellable.
+//! A program is resolved to one file and a directory, consent is asked for
+//! them and the arguments, and exactly that is started: no shell, an
+//! environment built from a short list, and no descriptor beyond the three
+//! standard ones. Nothing here waits for a child: the package polls, so waiting
+//! stays cancellable.
 
 use std::collections::BTreeMap;
 use std::ffi::c_void;
@@ -35,55 +36,87 @@ struct Request {
     timeout_nanos: Option<u64>,
     null_input: bool,
     invalid: bool,
+    /// Who described the program, and so who may start it.
+    requester: String,
 }
 
-/// What consent is given for. A program started with its defaults is named by
-/// the list of its path and arguments; a chosen directory or variables change
-/// what it does, so they are part of the name.
+/// What consent is given for: the file and its arguments, the directory it
+/// runs in and the variables set for it.
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Adjusted {
+struct Consent {
     argv: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    directory: Option<String>,
+    directory: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     environment: Vec<String>,
 }
 
-fn resource_text(argv: Vec<String>, directory: Option<String>, environment: Vec<String>) -> String {
-    if directory.is_none() && environment.is_empty() {
-        serde_json::to_string(&argv)
-    } else {
-        serde_json::to_string(&Adjusted {
-            argv,
-            directory,
-            environment,
-        })
+impl Consent {
+    fn text(&self) -> String {
+        serde_json::to_string(self).expect("strings serialize")
     }
-    .expect("a list of strings serializes")
 }
 
-/// Whether `resource` is how [`resource_text`] spells a `process.execute`
-/// resource.
+/// Variables that can change what code a program runs. Their values are part of
+/// the consent as written; any other value is only told apart by its digest.
+fn changes_what_runs(name: &str) -> bool {
+    const NAMES: &[&str] = &[
+        "PATH",
+        "HOME",
+        "SHELL",
+        "IFS",
+        "CDPATH",
+        "ENV",
+        "BASH_ENV",
+        "BASHOPTS",
+        "SHELLOPTS",
+        "PYTHONPATH",
+        "PYTHONHOME",
+        "PYTHONSTARTUP",
+        "PERL5LIB",
+        "PERL5OPT",
+        "RUBYLIB",
+        "RUBYOPT",
+        "NODE_PATH",
+        "NODE_OPTIONS",
+        "CLASSPATH",
+        "JAVA_TOOL_OPTIONS",
+        "_JAVA_OPTIONS",
+        "GCONV_PATH",
+        "GLIBC_TUNABLES",
+        "LOCPATH",
+        "NLSPATH",
+        "HOSTALIASES",
+        "EDITOR",
+        "VISUAL",
+        "PAGER",
+        "GIT_DIR",
+        "GIT_EXEC_PATH",
+        "GIT_SSH",
+        "GIT_SSH_COMMAND",
+        "GIT_ASKPASS",
+        "GIT_EXTERNAL_DIFF",
+        "GIT_CONFIG_GLOBAL",
+        "SSH_ASKPASS",
+    ];
+    NAMES.contains(&name) || name.starts_with("LD_") || name.starts_with("DYLD_")
+}
+
+/// Whether `resource` is how a `process.execute` consent is spelled.
 pub(crate) fn is_canonical_resource(resource: &str) -> bool {
-    let parsed = if resource.starts_with('[') {
-        serde_json::from_str(resource).map(|argv| (argv, None, Vec::new()))
-    } else {
-        serde_json::from_str(resource).map(|it: Adjusted| (it.argv, it.directory, it.environment))
-    };
-    let Ok((argv, directory, environment)) = parsed else {
-        return false;
-    };
-    argv.first()
-        .is_some_and(|program| std::path::Path::new(program).is_absolute())
-        && resource_text(argv, directory, environment) == resource
+    serde_json::from_str::<Consent>(resource).is_ok_and(|consent| {
+        let absolute = |path: &String| std::path::Path::new(path).is_absolute();
+        consent.argv.first().is_some_and(absolute)
+            && absolute(&consent.directory)
+            && consent.text() == resource
+    })
 }
 
 #[cfg(unix)]
 mod host {
     use std::io::Read;
     use std::os::fd::AsRawFd;
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::os::unix::process::{CommandExt, ExitStatusExt};
     use std::path::{Path, PathBuf};
     use std::process::{Child, Command, ExitStatus, Stdio};
@@ -253,13 +286,11 @@ mod host {
 
     #[derive(Default)]
     struct Table {
-        last: i64,
         requests: BTreeMap<i64, Request>,
         running: BTreeMap<i64, Running>,
     }
 
     static TABLE: Mutex<Table> = Mutex::new(Table {
-        last: 0,
         requests: BTreeMap::new(),
         running: BTreeMap::new(),
     });
@@ -268,16 +299,31 @@ mod host {
         TABLE.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// A handle nobody can guess and that is not given twice. 0, which names
+    /// nothing, when the host has no random bytes.
     pub(super) fn new_request(request: Request) -> i64 {
         let mut table = table();
-        table.last += 1;
-        let handle = table.last;
-        table.requests.insert(handle, request);
-        handle
+        loop {
+            let mut bytes = [0; 8];
+            if getrandom::getrandom(&mut bytes).is_err() {
+                return 0;
+            }
+            let handle = i64::from_ne_bytes(bytes) & i64::MAX;
+            if handle != 0
+                && !table.requests.contains_key(&handle)
+                && !table.running.contains_key(&handle)
+            {
+                table.requests.insert(handle, request);
+                return handle;
+            }
+        }
     }
 
     pub(super) fn with_request(handle: i64, change: impl FnOnce(&mut Request)) {
-        if let Some(request) = table().requests.get_mut(&handle) {
+        let requester = crate::permissions::active_requester();
+        if let Some(request) = table().requests.get_mut(&handle)
+            && request.requester == requester
+        {
             change(request);
         }
     }
@@ -286,17 +332,38 @@ mod host {
         table().running.get_mut(&handle).map(read)
     }
 
+    /// Whether the file is one the host runs itself. Anything else the C
+    /// library would hand to a shell.
+    fn is_program(path: &Path) -> bool {
+        const MAGIC: &[&[u8]] = &[
+            b"#!",
+            b"\x7fELF",
+            &[0xfe, 0xed, 0xfa, 0xce],
+            &[0xfe, 0xed, 0xfa, 0xcf],
+            &[0xce, 0xfa, 0xed, 0xfe],
+            &[0xcf, 0xfa, 0xed, 0xfe],
+            &[0xca, 0xfe, 0xba, 0xbe],
+            &[0xca, 0xfe, 0xba, 0xbf],
+        ];
+        let mut start = Vec::with_capacity(4);
+        std::fs::File::open(path).is_ok_and(|file| file.take(4).read_to_end(&mut start).is_ok())
+            && MAGIC.iter().any(|magic| start.starts_with(magic))
+    }
+
+    /// What tells one file from another that took its path.
+    fn identity(path: &Path) -> Option<(u64, u64, i64, i64, u64)> {
+        let it = path.metadata().ok()?;
+        Some((it.dev(), it.ino(), it.mtime(), it.mtime_nsec(), it.len()))
+    }
+
     /// The file a program name stands for, as the host would find it.
-    fn resolve(program: &str, directory: Option<&Path>) -> Option<PathBuf> {
+    fn resolve(program: &str, directory: &Path) -> Option<PathBuf> {
         let executable = |path: &Path| {
             path.metadata()
                 .is_ok_and(|it| it.is_file() && it.permissions().mode() & 0o111 != 0)
         };
         let found = if program.contains('/') {
-            Some(match directory {
-                Some(directory) => directory.join(program),
-                None => PathBuf::from(program),
-            })
+            Some(directory.join(program))
         } else {
             std::env::var_os("PATH").and_then(|path| {
                 std::env::split_paths(&path)
@@ -341,7 +408,15 @@ mod host {
     }
 
     pub(super) fn start(handle: i64) -> i64 {
-        let Some(request) = table().requests.remove(&handle) else {
+        let requester = crate::permissions::active_requester();
+        let request = {
+            let mut table = table();
+            match table.requests.get(&handle) {
+                Some(request) if request.requester == requester => table.requests.remove(&handle),
+                _ => None,
+            }
+        };
+        let Some(request) = request else {
             return CLOSED;
         };
         let text = std::iter::once(&request.program)
@@ -359,40 +434,61 @@ mod host {
             return INVALID_ARGUMENT;
         }
 
-        let directory = match &request.directory {
-            None => None,
-            Some(directory) => match Path::new(directory).canonicalize() {
-                Ok(path) if path.is_dir() => Some(path),
-                _ => return NOT_FOUND,
-            },
-        };
-        let Some(program) = resolve(&request.program, directory.as_deref()) else {
+        let chosen = request.directory.as_deref().unwrap_or(".");
+        let Ok(directory) = Path::new(chosen).canonicalize() else {
             return NOT_FOUND;
         };
-        let (Some(program_text), Ok(directory_text)) = (
-            program.to_str(),
-            directory
-                .as_ref()
-                .map(|path| path.to_str().ok_or(()))
-                .transpose(),
-        ) else {
+        // Held from before the question, so the child starts in this directory
+        // whatever happens to its path meanwhile.
+        let Ok(held) = std::fs::File::open(&directory) else {
+            return NOT_FOUND;
+        };
+        if !held.metadata().is_ok_and(|it| it.is_dir()) {
+            return NOT_FOUND;
+        }
+        let Some(program) = resolve(&request.program, &directory) else {
+            return NOT_FOUND;
+        };
+        let (Some(program_text), Some(directory_text)) = (program.to_str(), directory.to_str())
+        else {
             return INVALID_ARGUMENT;
         };
+        let approved = identity(&program);
 
-        let mut argv = vec![program_text.to_owned()];
-        argv.extend(request.arguments.iter().cloned());
-        let mut assignments = request
-            .environment
-            .iter()
-            .map(|(name, value)| format!("{name}={value}"))
-            .collect::<Vec<_>>();
+        let mut environment = Vec::new();
         if request.clear_environment {
             // No name is empty, so this cannot be taken for an assignment.
-            assignments.insert(0, "=cleared".to_owned());
+            environment.push("=cleared".to_owned());
         }
-        let resource = resource_text(argv, directory_text.map(str::to_owned), assignments);
-        if !crate::permissions::request_resource("process.execute", &resource) {
+        for (name, value) in &request.environment {
+            if changes_what_runs(name) {
+                environment.push(format!("{name}={value}"));
+                continue;
+            }
+            // A name holds no `=`, which sets this form apart from the one above.
+            let Some(digest) =
+                crate::permissions::consent_digest(format!("{name}\0{value}").as_bytes())
+            else {
+                return PERMISSION_DENIED;
+            };
+            environment.push(format!("{name}#hmac-sha256:{digest}"));
+        }
+        let mut argv = vec![program_text.to_owned()];
+        argv.extend(request.arguments.iter().cloned());
+        let consent = Consent {
+            argv,
+            directory: directory_text.to_owned(),
+            environment,
+        };
+        if !crate::permissions::request_resource("process.execute", &consent.text()) {
             return PERMISSION_DENIED;
+        }
+        // The file the answer was about is the one that starts.
+        if program.canonicalize().ok().as_ref() != Some(&program)
+            || identity(&program) != approved
+            || !is_program(&program)
+        {
+            return START_FAILED;
         }
 
         let mut command = Command::new(&program);
@@ -402,18 +498,20 @@ mod host {
                 .envs(std::env::vars_os().filter(|(name, _)| name.to_str().is_some_and(allowed)));
         }
         command.envs(&request.environment);
-        if let Some(directory) = &directory {
-            command.current_dir(directory);
-        }
         if request.null_input {
             command.stdin(Stdio::null());
         }
         if request.capture_limit.is_some() {
             command.stdout(Stdio::piped()).stderr(Stdio::piped());
         }
-        // SAFETY: the closure only makes async-signal-safe calls.
+        let held_descriptor = held.as_raw_fd();
+        // SAFETY: the closure only makes async-signal-safe calls, on a
+        // descriptor that stays open until the child has started.
         unsafe {
-            command.pre_exec(|| {
+            command.pre_exec(move || {
+                if libc::fchdir(held_descriptor) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
                 close_descriptors_on_exec();
                 Ok(())
             });
@@ -605,6 +703,7 @@ pub unsafe extern "C" fn zirk_rt_process_command(program: *const c_void) -> i64 
     let program = unsafe { text(program) }.unwrap_or_default();
     host::new_request(Request {
         program,
+        requester: crate::permissions::active_requester(),
         ..Request::default()
     })
 }
@@ -732,17 +831,21 @@ mod tests {
 
     #[test]
     fn a_resource_has_one_spelling() {
-        let plain = resource_text(vec!["/bin/echo".into(), "a b".into()], None, Vec::new());
-        assert_eq!(plain, r#"["/bin/echo","a b"]"#);
-        assert!(is_canonical_resource(&plain));
-        let adjusted = resource_text(vec!["/bin/echo".into()], Some("/tmp".into()), Vec::new());
-        assert!(is_canonical_resource(&adjusted));
+        let consent = Consent {
+            argv: vec!["/bin/echo".into(), "a b".into()],
+            directory: "/tmp".into(),
+            environment: Vec::new(),
+        };
+        let text = consent.text();
+        assert_eq!(text, r#"{"argv":["/bin/echo","a b"],"directory":"/tmp"}"#);
+        assert!(is_canonical_resource(&text));
         for other in [
-            r#"[ "/bin/echo"]"#,
-            r#"["echo"]"#,
-            "[]",
-            "/bin/echo",
+            r#"{ "argv":["/bin/echo"],"directory":"/tmp"}"#,
+            r#"{"argv":["echo"],"directory":"/tmp"}"#,
+            r#"{"argv":["/bin/echo"],"directory":"tmp"}"#,
             r#"{"argv":["/bin/echo"]}"#,
+            r#"["/bin/echo"]"#,
+            "/bin/echo",
         ] {
             assert!(!is_canonical_resource(other), "{other}");
         }

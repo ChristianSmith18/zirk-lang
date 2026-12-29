@@ -94,7 +94,7 @@ share class ProcessResult {
     private inmut stdout_is_text: Boolean;
     private inmut stderr_is_text: Boolean;
 
-    construct(handle: Int64) {
+    private construct(handle: Int64) {
         inmut code: Int64 = ProcessLeaves.exit_code_native(handle);
         inmut number: Int64 = ProcessLeaves.signal_native(handle);
         mut status: Int64? = null;
@@ -144,7 +144,7 @@ share class ChildProcess implements Resource<Error> {
     private inmut handle: Int64;
     private mut closed: Boolean;
 
-    construct(handle: Int64) {
+    private construct(handle: Int64) {
         this.handle = handle;
         this.closed = false;
     }

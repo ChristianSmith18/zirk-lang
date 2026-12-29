@@ -118,11 +118,32 @@ fn real(program: &str) -> String {
         .to_owned()
 }
 
-/// The resource a program started with its defaults is approved as.
-fn plain(program: &str, arguments: &[&str]) -> String {
+/// The resource consent is given for when a program runs in `directory`.
+fn resource(directory: &Path, program: &str, arguments: &[&str], environment: &[String]) -> String {
     let mut argv = vec![real(program)];
     argv.extend(arguments.iter().map(|it| (*it).to_owned()));
-    serde_json::to_string(&argv).unwrap()
+    let directory = directory.to_str().unwrap();
+    if environment.is_empty() {
+        serde_json::json!({"argv": argv, "directory": directory}).to_string()
+    } else {
+        serde_json::json!({"argv": argv, "directory": directory, "environment": environment})
+            .to_string()
+    }
+}
+
+impl Fixture {
+    /// A program started with its defaults, in the project.
+    fn plain(&self, program: &str, arguments: &[&str]) -> String {
+        resource(&self.project, program, arguments, &[])
+    }
+}
+
+/// How a variable's value is named under the key `approve` saves.
+fn hidden(name: &str, value: &str) -> String {
+    let message = format!("{name}\0{value}");
+    let digest =
+        zirk_runtime_core::permission_grant::keyed_digest(&[0x5a; 32], message.as_bytes()).unwrap();
+    format!("{name}#hmac-sha256:{digest}")
 }
 
 fn assert_gone(pid_file: &Path) {
@@ -156,15 +177,19 @@ report("reserved", Process.command("echo").env("ZIRK_RUNTIME_SECURITY_DIR", "/tm
     );
     let fixture = Fixture::new("basics", &body);
     fixture.approve(&[
-        plain("/bin/sh", &["-c", "exit 3"]),
-        plain("/bin/echo", &["from child"]),
-        plain("/bin/echo", &["; rm -rf x", "$HOME *"]),
-        plain("/bin/sh", &["-c", "kill -TERM $$"]),
-        plain("/usr/bin/env", &[]),
-        serde_json::json!({"argv": [real("/usr/bin/env")], "environment": ["=cleared", "A=1"]})
-            .to_string(),
-        serde_json::json!({"argv": [real("/bin/pwd")], "directory": "/"}).to_string(),
-        plain("/bin/sh", &["-c", leak]),
+        fixture.plain("/bin/sh", &["-c", "exit 3"]),
+        fixture.plain("/bin/echo", &["from child"]),
+        fixture.plain("/bin/echo", &["; rm -rf x", "$HOME *"]),
+        fixture.plain("/bin/sh", &["-c", "kill -TERM $$"]),
+        fixture.plain("/usr/bin/env", &[]),
+        resource(
+            &fixture.project,
+            "/usr/bin/env",
+            &[],
+            &["=cleared".to_owned(), hidden("A", "1")],
+        ),
+        resource(Path::new("/"), "/bin/pwd", &[], &[]),
+        fixture.plain("/bin/sh", &["-c", leak]),
     ]);
     // Descriptor 9 reaches the program without the close-on-exec flag.
     let mut command = Command::new("/bin/sh");
@@ -211,7 +236,7 @@ report("added variable", Process.command("/usr/bin/touch").arg("approved").env("
 report("approved", Process.run("/usr/bin/touch", ["approved"]));
 "#;
     let fixture = Fixture::new("denial", body);
-    fixture.approve(&[plain("/usr/bin/touch", &["approved"])]);
+    fixture.approve(&[fixture.plain("/usr/bin/touch", &["approved"])]);
     let (stdout, stderr) = fixture.run();
     assert_eq!(
         stdout,
@@ -268,7 +293,7 @@ stdout.println("end");
     let fixture = Fixture::new("limits", &body);
     fixture.approve(
         &[cancelled, dropped, limited, slow, stubborn]
-            .map(|script| plain("/bin/sh", &["-c", script])),
+            .map(|script| fixture.plain("/bin/sh", &["-c", script])),
     );
     let started = std::time::Instant::now();
     let (stdout, stderr) = fixture.run();
@@ -283,5 +308,161 @@ stdout.println("end");
     );
     for name in ["limited", "slow", "stubborn", "cancelled", "dropped"] {
         assert_gone(&fixture.project.join(format!("{name}.pid")));
+    }
+}
+
+#[test]
+fn a_variable_is_shown_by_its_digest_and_another_value_asks_again() {
+    let body = r#"
+report("approved", Process.command("/usr/bin/true").env("TOKEN", "first-secret").run());
+report("other value", Process.command("/usr/bin/true").env("TOKEN", "second-secret").run());
+report("loader", Process.command("/usr/bin/true").env("LD_LIBRARY_PATH", "/opt/lib").run());
+"#;
+    let fixture = Fixture::new("values", body);
+    fixture.approve(&[resource(
+        &fixture.project,
+        "/usr/bin/true",
+        &[],
+        &[hidden("TOKEN", "first-secret")],
+    )]);
+    let (stdout, stderr) = fixture.run();
+    assert_eq!(
+        stdout, "approved: exit 0 true\nother value: denied\nloader: denied\n",
+        "{stderr}"
+    );
+    assert!(stderr.contains("TOKEN#hmac-sha256:"), "{stderr}");
+    assert!(stderr.contains("LD_LIBRARY_PATH=/opt/lib"), "{stderr}");
+    assert!(!stderr.contains("second-secret"), "{stderr}");
+}
+
+#[test]
+fn consent_covers_one_directory_and_only_programs_the_host_runs() {
+    let body = r#"
+report("there", Process.command("./tool").current_directory("one").run());
+report("elsewhere", Process.command("./tool").current_directory("two").run());
+report("no interpreter", Process.command("./plain").run());
+"#;
+    let fixture = Fixture::new("directories", body);
+    let script = |path: &str, text: &str| {
+        use std::os::unix::fs::PermissionsExt;
+        let path = fixture.project.join(path);
+        std::fs::write(&path, text).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    std::fs::create_dir(fixture.project.join("one")).unwrap();
+    std::fs::create_dir(fixture.project.join("two")).unwrap();
+    script("one/tool", "#!/bin/sh\necho ran in one\n");
+    script("plain", "echo through a shell\n");
+    std::os::unix::fs::symlink("../one/tool", fixture.project.join("two/tool")).unwrap();
+    let tool = fixture.project.join("one/tool");
+    let plain = fixture.project.join("plain");
+    fixture.approve(&[
+        resource(
+            &fixture.project.join("one"),
+            tool.to_str().unwrap(),
+            &[],
+            &[],
+        ),
+        fixture.plain(plain.to_str().unwrap(), &[]),
+    ]);
+    let (stdout, stderr) = fixture.run();
+    assert_eq!(
+        stdout, "ran in one\nthere: exit 0 true\nelsewhere: denied\nno interpreter: other error\n",
+        "{stderr}"
+    );
+}
+
+/// An application with a path dependency `acme.helper`, locked.
+fn with_dependency(name: &str, package: &str, body: &str) -> Fixture {
+    let fixture = Fixture::new(name, body);
+    let vendor = fixture.project.join("vendor/helper");
+    std::fs::create_dir_all(vendor.join("src")).unwrap();
+    std::fs::write(
+        fixture.project.join(".zkinit"),
+        format!(
+            "project {{ name: \"{name}.fixture\"; version: \"0.1.0\"; type: application; entry: \"src/main.zrk\"; }}\ndependencies {{ acme.helper: {{ from: \"path:vendor/helper\"; version: \"^1.0\"; }} }}\nrequires {{ process.execute; }}\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        vendor.join(".zkinit"),
+        "project { name: \"acme.helper\"; version: \"1.0.0\"; type: package; root: \"src/package.zrk\"; }\nrequires { process.execute; }\n",
+    )
+    .unwrap();
+    std::fs::write(vendor.join("src/package.zrk"), package).unwrap();
+    let installed = Command::new(env!("CARGO_BIN_EXE_zirk"))
+        .arg("install")
+        .current_dir(&fixture.project)
+        .env("HOME", &fixture.home)
+        .output()
+        .unwrap();
+    assert!(
+        installed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&installed.stderr)
+    );
+    fixture
+}
+
+#[test]
+fn a_dependency_uses_a_child_it_is_handed() {
+    let package = "package acme.helper;
+import { ChildProcess } from std.process;
+share fn finish(child: ChildProcess): Boolean {
+    match child.wait() {
+        Ok(ended) => { return ended.success; }
+        Error(_) => { return false; }
+    };
+    return false;
+}
+";
+    let body = r#"
+import { finish } from acme.helper;
+match Process.spawn("/usr/bin/true", []) with child {
+    Ok(child) => stdout.println(finish(child));
+    Error(error) => stdout.println(name_of(error));
+};
+"#;
+    let fixture = with_dependency("handed", package, body);
+    fixture.approve(&[fixture.plain("/usr/bin/true", &[])]);
+    let (stdout, stderr) = fixture.run();
+    assert_eq!(stdout, "true\n", "{stderr}");
+}
+
+#[test]
+fn only_the_package_builds_its_objects() {
+    let package = "package acme.helper;
+import { ChildProcess } from std.process;
+share fn guess(): Void {
+    inmut child = ChildProcess(5);
+}
+";
+    let fixture = with_dependency(
+        "forged",
+        package,
+        "import { guess } from acme.helper;\nguess();\n",
+    );
+    let refused = |fixture: &Fixture| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_zirk"));
+        command.args(["run", "."]);
+        let (stdout, stderr, output) = fixture.run_from(command);
+        assert!(!output.status.success(), "{stdout}{stderr}");
+        assert!(stderr.contains("cannot be constructed here"), "{stderr}");
+    };
+    refused(&fixture);
+    for (name, body) in [
+        ("result", "inmut forged = ProcessResult(5);\n"),
+        ("child", "inmut forged = ChildProcess(5);\n"),
+        (
+            "derived",
+            "class Mine extends ChildProcess { construct() { super(5); } }\ninmut forged = Mine();\n",
+        ),
+        (
+            "file",
+            "import { File } from std.fs;\ninmut forged = File(5);\n",
+        ),
+    ] {
+        let fixture = Fixture::new(&format!("forged_{name}"), body);
+        refused(&fixture);
     }
 }

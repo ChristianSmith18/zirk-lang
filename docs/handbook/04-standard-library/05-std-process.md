@@ -61,7 +61,8 @@ text, and their `_lossy` forms.
 
 ## Managed children
 
-`spawn()` returns a `ChildProcess`, a resource, with `wait()`,
+Only this package builds `ChildProcess` and `ProcessResult`. `spawn()` returns
+a `ChildProcess`, a resource, with `wait()`,
 `terminate()` (asks it to end), `kill()` and `close()`:
 
 ```zirk
@@ -90,16 +91,18 @@ not ended.
 Starting a program needs `process.execute` in `requires` and the user's consent
 for exactly what runs. The program name is resolved once, through `PATH` or
 relative to the working directory, to the file it stands for; consent names that
-file and each argument, and that file is what starts:
+file, each argument and the directory it runs in, and that file is what starts:
 
 ```text
-["/usr/bin/git","status","--short"]
+{"argv":["/usr/bin/git","status","--short"],"directory":"/home/ana/project"}
 ```
 
-A working directory, variables set with `env` and `clear_environment()` change
-what a program does, so they are part of the consent too. Without consent the
-result is `PermissionDenied` and nothing is started. A program reached through a
-symbolic link runs under the name of the file the link points to.
+Variables set with `env` and `clear_environment()` are part of the consent too.
+The value of a variable that changes what code runs, such as `PATH`, `LD_*` or
+`DYLD_*`, is shown; any other is named by a keyed digest, so another value asks
+again. Without consent the result is `PermissionDenied` and nothing is started.
+A program reached through a symbolic link runs under the name of the file the
+link points to. A script needs a `#!` line.
 
 ## Environment and descriptors
 

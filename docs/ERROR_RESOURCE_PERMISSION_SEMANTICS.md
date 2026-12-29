@@ -251,8 +251,8 @@ address.
 The manifest accepts the finite filesystem and process identifiers. The
 compiler-owned `std.fs`/`std.path` subset enforces exact path consent.
 `std.process` asks `process.execute` consent for the executable the program name
-resolves to and each argument, and for a chosen directory and variables, before
-anything starts. The shell API under `process.shell` is not available.
+resolves to, each argument, the directory it runs in and the variables set for
+it, before anything starts. The shell API under `process.shell` is not available.
 
 `native.call` covers `extern "C"` code. A package that declares or calls a
 native function without requiring it does not compile. The application's own

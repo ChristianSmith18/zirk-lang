@@ -438,6 +438,14 @@ fn validate_identity(
     Ok(())
 }
 
+/// A digest of `data` under the approval key, for a value that consent has to
+/// tell apart without showing it.
+pub fn keyed_digest(key: &[u8], data: &[u8]) -> Option<String> {
+    let mut message = b"zirk-consent-value-v1\0".to_vec();
+    message.extend_from_slice(data);
+    compute_mac(key, &message).ok().map(|mac| hex(&mac))
+}
+
 fn hex(bytes: &[u8]) -> String {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
     let mut output = String::with_capacity(bytes.len() * 2);
