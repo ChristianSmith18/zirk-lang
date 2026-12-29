@@ -1,8 +1,8 @@
 # `std.system`
 
-> **Availability:** delivered for native programs, except shutdown signals
-> (`Signal`, `Signals`), which are specified only. The browser interpreter does
-> not run programs that use this package.
+> **Availability:** delivered for native programs. The browser interpreter does
+> not run programs that use this package. Shutdown signals are verified on
+> macOS; the Windows console handler is not verified.
 
 `std.system` exposes the small, portable part of the current process and target
 platform that applications commonly need. It deliberately avoids exposing
@@ -14,7 +14,7 @@ to [`std.process`](05-std-process.md), and filesystem paths to
 ## Imports
 
 ```zirk
-import { System, Platform } from std.system;
+import { System, Platform, Signals, Signal } from std.system;
 ```
 
 `System` contains current-process operations. `Platform` describes host and
@@ -134,36 +134,47 @@ returns a value still needs a `return` after the call.
 
 ## Shutdown signals
 
-> Specified, not implemented.
-
 Native signal handlers cannot safely execute arbitrary Zirk callbacks. The
 runtime translates supported termination signals into a task-aware event flow:
 
-```text
-for signal in Signals.shutdown_events() {
-    match signal {
-        Signal.Interrupt => stdout.println("interrupt requested");
-        Signal.Terminate => stdout.println("termination requested");
-        _ => { }
+```zirk
+import { stdout } from std.io;
+import { Signals, Signal } from std.system;
+
+fn watch_shutdown(): Void {
+    for signal in Signals.shutdown_events() {
+        match signal {
+            Signal.Interrupt => stdout.println("interrupt requested");
+            Signal.Terminate => stdout.println("termination requested");
+        }
+        // Clean-up goes here: this task is not cancelled yet.
     }
 }
 ```
 
 `Signal.Interrupt` maps to `SIGINT` or the platform equivalent;
-`Signal.Terminate` maps to `SIGTERM` or its equivalent. Other portable cases may
-be exposed when the runtime can guarantee their semantics. Platform-only signal
+`Signal.Terminate` maps to `SIGTERM` or its equivalent. Platform-only signal
 numbers do not become portable enum cases.
 
 The first shutdown signal marks the root supervisor as shutting down, cancels
 root scopes, wakes cancellable waits, closes resources, joins managed threads,
 flushes standard output within a bound, and exits. A second shutdown signal or
-an exhausted shutdown deadline forces a controlled exit. Ordinary application
-configuration cannot disable that escape path and leave a hung process.
+an exhausted shutdown deadline forces a controlled exit with status 124.
+Signals less than 250 ms apart count as one.
 
-`shutdown_events()` is a bounded broadcast-style flow: observing it does not
-take ownership away from the root supervisor, and a slow observer cannot block
-shutdown. Installing native handlers or handling arbitrary OS signals belongs
-to an explicit low-level, platform-specific API with appropriate permissions.
+The root supervisor keeps ownership of the shutdown. A task that is waiting in,
+or running the body of, a loop over `shutdown_events()` receives the event and
+is not cancelled until it asks for the next event (the flow then ends), until it
+leaves the loop, or until the shutdown deadline runs out. Then it is cancelled
+like every other task, so code after the loop should expect it. An observer
+that never ends its body, or fails, does not change what happens to other tasks
+and does not make the process wait longer than the deadline. Tasks started from
+inside the body are not shielded.
+
+Each loop receives the first signal once. A program without observers is
+cancelled by the first signal. Installing native handlers or handling arbitrary
+OS signals belongs to an explicit low-level, platform-specific API with
+appropriate permissions.
 
 ## Errors and portability
 

@@ -1497,6 +1497,9 @@ pub struct CheckedProgram {
     /// `for ... in` loops whose source is itself an `Iterator<T>`: the loop
     /// advances it directly instead of asking it for an iterator.
     pub for_in_iterators: std::collections::HashSet<Span>,
+    /// Loops over `std.system`'s shutdown events, which release their task when
+    /// they are left.
+    pub for_in_shutdown_events: std::collections::HashSet<Span>,
     /// Which `Base::EnumInstance` a generic enum's variant construction
     /// resolved to (`Iteration.Item(value: v)`), keyed by the call's span —
     /// an id into `enum_instances`. The `implements`/construction
@@ -2997,6 +3000,7 @@ struct Checker<'a> {
     /// See [`CheckedProgram::for_in_iteration`].
     for_in_iteration: HashMap<Span, u32>,
     for_in_iterators: HashSet<Span>,
+    for_in_shutdown_events: HashSet<Span>,
     /// See [`CheckedProgram::variant_constructions`].
     variant_constructions: HashMap<Span, u32>,
     /// See [`CheckedProgram::native_result`].
@@ -4105,6 +4109,7 @@ impl<'a> Checker<'a> {
             native_resource_failure: None,
             for_in_iteration: HashMap::new(),
             for_in_iterators: HashSet::new(),
+            for_in_shutdown_events: HashSet::new(),
             variant_constructions: HashMap::new(),
             pointer_types: Vec::new(),
             weak_types: Vec::new(),
@@ -4566,6 +4571,7 @@ impl<'a> Checker<'a> {
             | "std.fs.Directory.walk_async"
             | "std.fs.DirectoryWalker.next_entry_async"
             | "std.fs.FileWatcher.next_async"
+            | "std.system.ShutdownEvents.next"
             | "std.path.Path.absolute_async"
             | "std.path.Path.canonicalize_async"
             | "std.path.Path.same_file_async"
@@ -5287,6 +5293,7 @@ impl<'a> Checker<'a> {
             resolved_constructor_indices: self.resolved_constructor_indices,
             for_in_iteration: self.for_in_iteration,
             for_in_iterators: self.for_in_iterators,
+            for_in_shutdown_events: self.for_in_shutdown_events,
             variant_constructions: self.variant_constructions,
             native_result: self.native_result,
             native_channels: self.native_channels,
@@ -23486,6 +23493,19 @@ impl<'a> Checker<'a> {
         self.scopes.pop();
     }
 
+    fn is_shutdown_events(&self, ty: Type) -> bool {
+        let Base::Class(id) = ty.base else {
+            return false;
+        };
+        let class = &self.classes[id as usize];
+        class.name.ends_with("ShutdownEvents")
+            && self
+                .sources
+                .file(class.span.file)
+                .identity()
+                .is_some_and(|identity| identity.package == "std.system")
+    }
+
     /// What `for ... in` binds for each element.
     ///
     /// `for ... in` requires `Iterable<T>` (D8, task 6.9): the closed set
@@ -23506,6 +23526,9 @@ impl<'a> Checker<'a> {
             found = self.iterator_element(iterable);
             if found.is_some() {
                 self.for_in_iterators.insert(span);
+                if self.is_shutdown_events(iterable) {
+                    self.for_in_shutdown_events.insert(span);
+                }
             }
         }
         let Some(element) = found else {

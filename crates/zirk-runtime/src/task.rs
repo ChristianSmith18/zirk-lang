@@ -252,6 +252,8 @@ pub enum WaitReason {
     Barrier,
     /// Blocked while another task initializes a cooperative once cell.
     Once,
+    /// Waiting for the shutdown signal in a loop over `shutdown_events`.
+    Signal,
 }
 
 /// What a finished task produced.
@@ -342,6 +344,11 @@ pub struct TaskControlBlock {
     pub cancel_reason: Option<CancelReason>,
     /// `cancellation shield` nesting; delivery deferred while `> 0`.
     pub shield_depth: u32,
+    /// The task is waiting in, or inside the body of, a loop over
+    /// `shutdown_events`, so the cancellation a shutdown brings waits for it.
+    pub observes_shutdown: bool,
+    /// A cancellation arrived while `observes_shutdown` held it off.
+    pub cancel_deferred: bool,
     /// This task's garbage-collection shadow-stack chain (design D2). Group 7
     /// makes `zirk_rt_push_frame` / `zirk_rt_pop_frame` and `collect()` use it.
     pub(crate) roots: FrameChain,
@@ -370,6 +377,8 @@ impl TaskControlBlock {
             cancel_cleanup_failure: None,
             cancel_reason: None,
             shield_depth: 0,
+            observes_shutdown: false,
+            cancel_deferred: false,
             roots: FrameChain::new(),
             capture_root,
             cleanup_state: CleanupState::Done,

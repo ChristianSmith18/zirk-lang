@@ -6164,6 +6164,9 @@ struct TryFrame {
     finally: Option<ast::Block>,
     /// Active lexical watch scopes at the start of the try body.
     watch_scope_depth: usize,
+    /// The frame is a loop over the shutdown events: leaving it releases the
+    /// task's hold on the shutdown.
+    releases_shutdown: bool,
     /// Push order relative to `unsafe_stack` frames (`FunctionLowering::next_scope_seq`,
     /// `fase-4e-unsafe-journal` design D2) — see
     /// `FunctionLowering::lower_pending_exception_dispatch`.
@@ -11633,6 +11636,22 @@ impl<'a> FunctionLowering<'a> {
             else_block: continue_block,
         });
 
+        // Below the loop's own depth: `break` and the end both reach
+        // `continue_block`, and a `return` or a throw runs the frame.
+        let observes_shutdown = self
+            .checked
+            .for_in_shutdown_events
+            .contains(&stmt.iterable.span());
+        if observes_shutdown {
+            let pushed_at = self.new_scope_seq();
+            self.try_stack.push(TryFrame {
+                catches: Vec::new(),
+                finally: None,
+                watch_scope_depth: self.watch_scopes.len(),
+                releases_shutdown: true,
+                pushed_at,
+            });
+        }
         self.loops.push(LoopTargets {
             break_to: continue_block,
             continue_to: header,
@@ -11658,6 +11677,10 @@ impl<'a> FunctionLowering<'a> {
         self.loops.pop();
 
         self.current = continue_block;
+        if observes_shutdown {
+            self.try_stack.pop();
+            self.release_shutdown(stmt.span);
+        }
         self.scopes.pop();
     }
 
@@ -11666,6 +11689,16 @@ impl<'a> FunctionLowering<'a> {
     /// (`Self::is_native_contract_name` on the checker side), so each is
     /// registered exactly once, unconditionally, before any program
     /// declaration is checked (task 6.9).
+    fn release_shutdown(&mut self, span: Span) {
+        self.emit_effect(
+            InstKind::Call {
+                callee: "zirk_rt_system_signal_release".to_string(),
+                args: Vec::new(),
+            },
+            span,
+        );
+    }
+
     fn native_contract_id(&self, name: &str) -> u32 {
         self.checked
             .contracts
@@ -11788,6 +11821,9 @@ impl<'a> FunctionLowering<'a> {
 
             match &scopes[index] {
                 Scope::Try(frame) => {
+                    if frame.releases_shutdown {
+                        self.release_shutdown(span);
+                    }
                     self.lower_finally_block(&frame.finally);
                 }
                 Scope::Unsafe(frame) => {
@@ -21562,6 +21598,7 @@ impl<'a> FunctionLowering<'a> {
                     catches: Vec::new(),
                     finally: Some(finally.clone()),
                     watch_scope_depth: self.watch_scopes.len(),
+                    releases_shutdown: false,
                     pushed_at,
                 });
             }
@@ -22426,6 +22463,7 @@ impl<'a> FunctionLowering<'a> {
             catches: Vec::new(),
             finally: finally.clone(),
             watch_scope_depth: self.watch_scopes.len(),
+            releases_shutdown: false,
             pushed_at,
         });
 
@@ -24798,6 +24836,9 @@ impl<'a> FunctionLowering<'a> {
                     // further out, exactly as it would on any other exit
                     // from this `try`.
                     self.close_watch_scopes_from(frame.watch_scope_depth, span);
+                    if frame.releases_shutdown {
+                        self.release_shutdown(span);
+                    }
                     self.lower_finally_block(&frame.finally);
                 }
                 Scope::Unsafe(frame) => {
@@ -25910,6 +25951,7 @@ impl<'a> FunctionLowering<'a> {
             catches: catches.clone(),
             finally: stmt.finally.clone(),
             watch_scope_depth: self.watch_scopes.len(),
+            releases_shutdown: false,
             pushed_at,
         });
         self.lower_block(&stmt.body);

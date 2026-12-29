@@ -100,7 +100,7 @@ boundary](../../development/STDLIB_SOURCE_AND_HOST_BOUNDARY.md).
 | `std.crypto` | **Specified, not implemented:** CSPRNG, hashes, passwords/KDF, MAC, AEAD, signatures and KEM | providers/storage/network only |
 | `std.testing` | **Implemented:** assertions, suites, hooks, fixtures, cases, snapshots and benchmarks (Unix hosts) | only effects used by test |
 | `std.reflect` | **Specified, not implemented:** safe `Type` identity and `TypeKind` | none |
-| `std.system` | **Delivered for native programs:** `System`, `Platform` and immediate exit; shutdown signals specified only | none for what is delivered |
+| `std.system` | **Delivered for native programs:** `System`, `Platform`, immediate exit and shutdown signals | Windows console signals not verified |
 | `std.environment` | `Environment` / preferred `Env`; typed reads, redacted secrets, and permission-filtered names in lexicographic order | environment and secrets |
 
 ## Type index
@@ -143,7 +143,7 @@ This index lists prominent entry types rather than every helper or enum.
 | `SecretBytes`, key types and `SealedMessage<A>` | [`std.crypto`](14-std-crypto.md) | secret-safe cryptographic material |
 | `Type`, `TypeKind` | [`std.reflect`](16-std-reflect.md) | representation-independent runtime identity |
 | `System`, `Platform` | [`std.system`](17-std-system.md) | portable system boundary |
-| `Signal` | [`std.system`](17-std-system.md) | Specified, not implemented |
+| `Signal` | [`std.system`](17-std-system.md) | Delivered, native |
 | `Environment`, `Env`, `EnvironmentParsable<T>`, `SecretString` | [`std.environment`](18-std-environment.md) | permission-checked configuration, compile-time typed parsing, and redacted secrets |
 
 Native language types and their complete member sets are indexed separately in

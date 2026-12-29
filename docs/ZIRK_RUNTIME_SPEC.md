@@ -394,7 +394,18 @@ into shutdown events. The root supervisor:
 6. flushes `stdout`/`stderr` within a bound;
 7. terminates with an exit code.
 
-A second signal or an exhausted bound may force a controlled exit. `fatalError`
+A second signal or an exhausted bound forces a controlled exit. A signal that
+arrives within 250 ms of the first is the same request, because a terminal
+signals the whole process group and a launcher may also forward what it
+receives.
+
+A task that is waiting in, or running the body of, a loop over
+`Signals.shutdown_events()` observes the shutdown. It receives the event and is
+not cancelled until it asks for the next one, which ends the flow, until it
+leaves the loop, or until the shutdown bound runs out, whichever comes first;
+then it is cancelled like the rest. Observing does not extend the bound, delay a
+forced exit or change anything for other tasks, and tasks an observer starts are
+not shielded. Each loop receives the first signal once. `fatalError`
 attempts to emit a diagnostic and perform only the cleanup that is safe; it does
 not promise to continue normal execution.
 

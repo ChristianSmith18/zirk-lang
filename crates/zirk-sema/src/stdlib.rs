@@ -850,6 +850,7 @@ pub fn system_leaf(name: &str) -> Option<&'static str> {
         "current_directory_status_native" => "zirk_rt_system_current_directory_status",
         "current_directory_native" => "zirk_rt_system_current_directory",
         "exit_native" => "zirk_rt_system_exit",
+        "shutdown_signal_native" => "zirk_rt_system_shutdown_signal",
         _ => return None,
     })
 }

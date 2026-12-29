@@ -16,6 +16,8 @@ pub(super) fn externs() -> impl Iterator<Item = ExternFn> {
         ("zirk_rt_system_argument", vec![int], string),
         ("zirk_rt_system_current_directory_status", vec![], int),
         ("zirk_rt_system_current_directory", vec![], string),
+        ("zirk_rt_system_shutdown_signal", vec![IrType::Boolean], int),
+        ("zirk_rt_system_signal_release", vec![], IrType::Void),
         (
             "zirk_rt_system_exit",
             vec![IrType::Int(IntWidth::I32)],

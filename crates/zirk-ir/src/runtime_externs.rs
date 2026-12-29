@@ -292,6 +292,8 @@ const RUNTIME_EXTERNS: &[&str] = &[
     "zirk_rt_system_executable",
     "zirk_rt_system_exit",
     "zirk_rt_system_process_id",
+    "zirk_rt_system_shutdown_signal",
+    "zirk_rt_system_signal_release",
     "zirk_rt_system_target_abi",
     "zirk_rt_system_target_arch",
     "zirk_rt_system_target_os",

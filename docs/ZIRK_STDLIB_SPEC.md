@@ -647,8 +647,12 @@ task-aware `Signal.Interrupt`/`Signal.Terminate` events without executing Zirk
 inside native signal handlers. The root supervisor always owns shutdown; a
 second signal or exhausted deadline forces controlled exit.
 
-`System`, `Platform` and `exit` are delivered for native programs; `Signal` and
-`Signals` are not implemented yet.
+The task in a loop over the events is not cancelled by the shutdown until it
+asks for the next event, leaves the loop or the shutdown bound runs out. Each
+loop receives the first signal once, so the flow holds at most one event.
+
+`System`, `Platform`, `exit`, `Signal` and `Signals` are delivered for native
+programs. The Windows console handler is not verified.
 
 ## 16. Common contracts
 
