@@ -3019,3 +3019,38 @@ ba
 "#,
     );
 }
+
+#[test]
+fn a_fractional_number_converts_to_its_text() {
+    assert_parity(
+        "string_of_fractional_numbers",
+        r#"import { stdout } from std.io;
+
+fn main(): Void {
+    mut d = 1.25;
+    mut typed: String = String(1.5);
+    stdout.println(typed);
+    typed = String(d);
+    stdout.println(typed);
+    stdout.println(String(2.25));
+    stdout.println("{String(d)} and {String(0.5)}");
+
+    inmut wide: Float64 = 1.5;
+    inmut narrow: Float32 = 0.5;
+    mut fromWide: String = String(wide);
+    stdout.println("{fromWide} {String(narrow)}");
+
+    inmut exact: Decimal = 10.5;
+    stdout.println(String(exact));
+}
+main();
+"#,
+        r#"1.5
+1.25
+2.25
+1.25 and 0.5
+1.5 0.5
+10.5
+"#,
+    );
+}

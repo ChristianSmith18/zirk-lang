@@ -34452,10 +34452,10 @@ impl<'a> FunctionLowering<'a> {
             (IrType::Float(_), IrType::Int(_)) => {
                 self.emit(InstKind::FloatToInt(operand), target, span)
             }
+            (_, IrType::String) => self.lower_to_string_expr(expr, operand, span),
             (_, IrType::Decimal) | (IrType::Decimal, _) => {
                 self.convert_numeric(operand, actual, target, span)
             }
-            (_, IrType::String) => self.lower_to_string_expr(expr, operand, span),
             _ => unreachable!("the checker validated this conversion"),
         }
     }
