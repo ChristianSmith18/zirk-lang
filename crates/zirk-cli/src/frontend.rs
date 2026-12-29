@@ -442,11 +442,13 @@ pub fn run_frontend_ide_with_overlay_cancellable(
 pub fn project_manifest(
     command: &str,
     start: &Path,
-) -> Result<(PathBuf, crate::project::ProjectKind), zirk_diagnostics::Diagnostic> {
+) -> Result<(PathBuf, crate::project::ProjectKind), Box<zirk_diagnostics::Diagnostic>> {
     let invalid = |message: String, cause: String, help: &str| {
-        zirk_diagnostics::Diagnostic::error(crate::codes::INVALID_PROJECT, message)
-            .with_cause(cause)
-            .with_help(help)
+        Box::new(
+            zirk_diagnostics::Diagnostic::error(crate::codes::INVALID_PROJECT, message)
+                .with_cause(cause)
+                .with_help(help),
+        )
     };
     let Some(manifest_path) = crate::project::discover(start) else {
         return Err(invalid(
