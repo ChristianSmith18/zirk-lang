@@ -2742,7 +2742,6 @@ struct Checker<'a> {
     decorated_class_ids: HashSet<u32>,
     contracts: Vec<ContractType>,
     invalid_json_codec_implementations: HashSet<Span>,
-    generated_source_owners: HashMap<zirk_diagnostics::FileId, zirk_diagnostics::FileId>,
     fn_types: Vec<FnType>,
     /// Interned result types for `Job<T>`.
     job_types: Vec<Type>,
@@ -3994,7 +3993,6 @@ impl<'a> Checker<'a> {
             decorated_class_ids: HashSet::new(),
             contracts: Vec::new(),
             invalid_json_codec_implementations: HashSet::new(),
-            generated_source_owners: HashMap::new(),
             fn_types: Vec::new(),
             job_types: Vec::new(),
             lambdas: HashMap::new(),
@@ -6399,10 +6397,10 @@ impl<'a> Checker<'a> {
                 if let Some(identity) = checker.sources.file(class.span.file).identity() {
                     generated_file.set_identity(identity.clone());
                 }
+                // Recorded in the file, because the expanded program is
+                // checked again after decorators and providers add code.
+                generated_file.set_generated_for(class.span.file);
                 let generated_file_id = checker.sources.add(generated_file);
-                checker
-                    .generated_source_owners
-                    .insert(generated_file_id, class.span.file);
                 let generated_file = checker.sources.file(generated_file_id).clone();
                 let mut generated_sink = DiagnosticSink::new();
                 let tokens = zirk_lexer::tokenize(&generated_file, &mut generated_sink);
@@ -8000,7 +7998,7 @@ impl<'a> Checker<'a> {
     /// unless marked `share`. The three levels of
     /// `ZIRK_LANGUAGE_SPEC.md` section 7 depend on classes and are Phase 3.
     fn require_visible(&mut self, owner: Span, shared: bool, used: &Ident, what: &str) {
-        let generated_owner = self.generated_source_owners.get(&used.span.file).copied();
+        let generated_owner = self.sources.file(used.span.file).generated_for();
         let used_file = generated_owner.unwrap_or(used.span.file);
         if owner.file == used_file {
             return;

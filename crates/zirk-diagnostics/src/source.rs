@@ -99,6 +99,7 @@ pub struct SourceFile {
     /// Byte offset where each line starts. Always begins with 0.
     line_starts: Vec<u32>,
     identity: Option<SourceIdentity>,
+    generated_for: Option<FileId>,
 }
 
 /// Loader-assigned ownership metadata for a source file. The diagnostics crate
@@ -128,6 +129,7 @@ impl SourceFile {
             text,
             line_starts,
             identity: None,
+            generated_for: None,
         }
     }
 
@@ -146,6 +148,16 @@ impl SourceFile {
 
     pub fn text(&self) -> &str {
         &self.text
+    }
+
+    /// Marks this file as code the compiler wrote for a declaration of
+    /// `owner`, whose names it can use.
+    pub fn set_generated_for(&mut self, owner: FileId) {
+        self.generated_for = Some(owner);
+    }
+
+    pub fn generated_for(&self) -> Option<FileId> {
+        self.generated_for
     }
 
     pub fn set_identity(&mut self, identity: SourceIdentity) {
