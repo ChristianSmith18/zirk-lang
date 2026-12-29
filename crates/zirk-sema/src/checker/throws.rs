@@ -144,8 +144,8 @@ impl Checker<'_> {
             .collect()
     }
 
-    /// Arithmetic, cast and other failures any expression may raise, which no
-    /// declaration lists.
+    /// Arithmetic, index, cast, allocation, stack and cancellation failures,
+    /// which ordinary code may raise and no declaration needs to list.
     fn anything_may_raise(&self, error: Type) -> bool {
         let Some(native) = self.native_exceptions else {
             return false;
@@ -154,13 +154,18 @@ impl Checker<'_> {
             return false;
         };
         [
-            native.runtime_error,
             native.division_by_zero,
             native.invalid_shift,
             native.invalid_repeat,
             native.float_nan,
             native.arithmetic_overflow,
             native.invalid_cast,
+            native.overflow_error,
+            native.index_out_of_bounds,
+            native.allocation_error,
+            native.stack_overflow,
+            native.cancelled_error,
+            native.timeout_error,
         ]
         .contains(&id)
     }

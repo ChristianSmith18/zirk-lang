@@ -14208,7 +14208,10 @@ fn an_implementation_throws_only_what_its_declaration_allows() {
     ));
     accepted(&program(
         "contract Loads { load(): Void; }",
-        "class A implements Loads { load(): Void throws RuntimeError {} }",
+        "class A implements Loads {
+             load(): Void throws ArithmeticOverflowError | IndexOutOfBoundsError
+                 | StackOverflowError | CancelledError {}
+         }",
     ));
 }
 

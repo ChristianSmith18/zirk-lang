@@ -111,7 +111,7 @@ This pass (`native-runtime-errors-catcheable`) makes the implicit-`RuntimeError`
 - **THEN** the process aborts unconditionally — neither is a catchable exception yet
 
 ### Requirement: An implementation throws only what its declaration allows
-The checked errors of a method that implements a contract, overrides a method of a base class or fills an abstract one SHALL be among those declared there, or subclasses of them. `Clone` declares none. Failures any expression can raise do not count. The diagnostic SHALL name the error, the declaring type and both remedies.
+The checked errors of a method that implements a contract, overrides a method of a base class or fills an abstract one SHALL be among those declared there, or subclasses of them. `Clone` declares none. Arithmetic, index, cast, allocation, stack and cancellation failures do not count. The diagnostic SHALL name the error, the declaring type and both remedies.
 
 #### Scenario: Undeclared error in an implementation
 - **WHEN** a class implements `load(): Void;` with a method that `throws StorageError`

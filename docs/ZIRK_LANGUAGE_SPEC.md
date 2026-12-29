@@ -712,7 +712,7 @@ A method that implements a contract, overrides a method of a base class or
 fills an abstract one declares only the errors declared there, or subclasses of
 them; `Clone` declares none, so a `clone()` that can throw does not satisfy
 `Clone` or `T from Clone`. Arithmetic, shift, cast and the other failures any
-expression can raise do not count.
+not count.
 
 ```text
 try {
