@@ -3143,3 +3143,63 @@ fn a_subclass_runs_the_field_initializers_of_a_class_from_a_dependency() {
     );
     assert_eq!(String::from_utf8_lossy(&output.stdout).trim_end(), "42");
 }
+
+#[test]
+fn an_import_alias_names_the_type_wherever_a_type_is_written() {
+    let dir = workspace("import-alias-as-type");
+    std::fs::create_dir_all(dir.join("src")).expect("create source root");
+    std::fs::write(
+        dir.join(".zkinit"),
+        "project { name: \"alias.types\"; version: \"0.1.0\"; type: application; entry: \"src/main.zrk\"; }\n",
+    )
+    .expect("write manifest");
+    std::fs::write(dir.join("src/users.zrk"), r#"share class User { public id: Int32 = 1; construct() {} static make(): User { return User(); } }
+share enum Kind { A, B }
+share contract Named { name(): String; }
+share class Box<T> { public value: T; construct(value: T) { this.value = value; } }
+share class Oops implements Throwable { construct() {} message(): String { return "o"; } code(): String { return "O"; } cause(): Error? { return null; } stack_trace(): StackTrace { return StackTrace(); } }
+"#).expect("write module");
+    std::fs::write(
+        dir.join("src/main.zrk"),
+        r#"import { stdout } from std.io;
+import { User -> DomainUser, Box -> Crate, Kind -> K, Oops -> Trouble, Named -> N } from "./users";
+
+type Pair = Tuple<DomainUser, Crate<DomainUser>>;
+
+class Holder { mut u: DomainUser?; mut all: Array<DomainUser> = []; construct() { this.u = null; } }
+class X implements N { construct() {} name(): String { return "x"; } }
+
+fn missing(users: Array<DomainUser>? = null): Boolean { return users == null; }
+fn boom(): Void throws Trouble { throw Trouble(); }
+
+fn main(): Void {
+    mut b: Crate<DomainUser> = Crate<DomainUser>(DomainUser());
+    mut o: Object = DomainUser();
+    mut x: Object = X();
+    stdout.println("{b.value.id} {o is DomainUser} {Holder().u == null}");
+    stdout.println("{missing()}");
+    match K.B { K.A => stdout.println("a"), K.B => stdout.println("b"), }
+    try { boom(); } catch Trouble(e) { stdout.println(e.message()); }
+    if o is DomainUser { stdout.println("{o.id}"); }
+}
+
+main();
+"#,
+    )
+    .expect("write entry");
+
+    let output = Command::new(compiler())
+        .args(["run", "."])
+        .current_dir(&dir)
+        .output()
+        .expect("run the program");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "1 true true\ntrue\nb\no\n1\n"
+    );
+}

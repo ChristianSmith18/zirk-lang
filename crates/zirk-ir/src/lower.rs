@@ -25728,8 +25728,12 @@ impl<'a> FunctionLowering<'a> {
             .catches
             .iter()
             .map(|catch| {
+                let mut name = self.declaration_of(&catch.ty.name, catch.ty.span);
+                while let Some(target) = self.checked.type_aliases.get(&name) {
+                    name = target.name.clone();
+                }
                 let class = self
-                    .class_id(&catch.ty.name)
+                    .class_id(&name)
                     .expect("the checker resolved this catch type to a class");
                 let handler = self.new_block();
                 let slot = self.declare_slot(

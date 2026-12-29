@@ -25247,8 +25247,10 @@ impl<'a> Checker<'a> {
         let type_test_target = if expr.op == BinaryOp::Is
             && let Expr::Path(type_name) = &*expr.right
             && self.scopes.lookup(&type_name.name).is_none()
-            && self.is_resolvable_type_name(&type_name.name)
-        {
+            && {
+                let declared = self.resolved_name(&type_name.name, type_name.span);
+                self.is_resolvable_type_name(&declared)
+            } {
             let reference = TypeRef::new(type_name.name.clone(), type_name.span);
             Some(self.resolve_type(&reference))
         } else {
