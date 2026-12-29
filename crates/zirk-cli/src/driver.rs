@@ -1056,7 +1056,7 @@ fn wire_portable_package_dependencies(packages: &mut [PortablePackageLink]) -> R
 
 fn linker_help() -> &'static str {
     if cfg!(target_os = "macos") {
-        "install Xcode or the Command Line Tools to provide Apple clang and the macOS SDK; see docs/TOOLCHAIN.md"
+        "run `xcode-select --install` to install the Command Line Tools, which provide the Apple clang and macOS SDK that native builds need"
     } else {
         "check the native linker toolchain; see docs/TOOLCHAIN.md"
     }
@@ -1082,7 +1082,7 @@ fn write_native_debug_symbols(executable: &Path) -> Result<(), Box<Diagnostic>> 
                 "could not generate native debug symbols",
             )
             .with_cause(format!("could not invoke `xcrun dsymutil`: {error}"))
-            .with_help("install Xcode or the Command Line Tools to provide `dsymutil`")
+            .with_help("run `xcode-select --install` to install the Command Line Tools, which provide `dsymutil`")
             .boxed()
         })?;
     if !output.status.success() {
