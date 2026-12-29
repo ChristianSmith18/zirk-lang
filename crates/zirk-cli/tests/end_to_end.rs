@@ -25255,3 +25255,33 @@ fn json_reads_each_list_element_as_its_own_type_through_collections() {
         .expect("expected output");
     assert_eq!(normalize(&output.stdout), normalize(&expected));
 }
+
+#[test]
+fn an_enum_of_a_thousand_variants_builds_and_runs_in_both_profiles() {
+    let variants = (0..1000).map(|i| format!("V{i}")).collect::<Vec<_>>();
+    let arms = variants
+        .iter()
+        .enumerate()
+        .map(|(i, variant)| format!("        E.{variant} => {i};\n"))
+        .collect::<String>();
+    let program = format!(
+        "import {{ stdout }} from std.io;\n\
+         enum E {{ {} }}\n\
+         fn index(e: E): Int32 {{\n    return match e {{\n{arms}    }};\n}}\n\
+         fn main(): Void {{\n    inmut a = E.V7;\n    inmut b = E.V999;\n    \
+         stdout.println(a == b);\n    stdout.println(a == E.V7);\n    \
+         stdout.println(index(a) + index(b));\n}}\n",
+        variants.join(", ")
+    );
+    let dir = workspace("thousand_variants_source");
+    let source = dir.join("variants.zrk");
+    std::fs::write(&source, program).expect("write the program");
+    for (name, extra) in [
+        ("thousand_variants_debug", &[][..]),
+        ("thousand_variants_release", &["--release"][..]),
+    ] {
+        let output = zirk("run", &source, name, extra);
+        assert_eq!(output.status, 0, "{name}: {}", output.stderr);
+        assert_eq!(normalize(&output.stdout), "false\ntrue\n1006\n", "{name}");
+    }
+}

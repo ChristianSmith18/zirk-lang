@@ -15718,10 +15718,8 @@ impl<'a> Checker<'a> {
         let mut budget = crate::type_budget::TypeComputationBudget::default();
         let mut nullable = false;
         let mut bases = Vec::new();
+        let mut charged = 0;
         for ty in types {
-            if !self.charge_normalization_member(&mut budget, span) {
-                return Type::UNKNOWN;
-            }
             nullable |= ty.nullable;
             match ty.base {
                 Base::Null => nullable = true,
@@ -15739,6 +15737,14 @@ impl<'a> Checker<'a> {
                 }
                 base if !bases.contains(&base) => bases.push(base),
                 _ => {}
+            }
+            // The bound is on the members of the union, not on how many
+            // branches produced them.
+            while charged < bases.len() {
+                if !self.charge_normalization_member(&mut budget, span) {
+                    return Type::UNKNOWN;
+                }
+                charged += 1;
             }
         }
         let boolean_values: Vec<bool> = bases
