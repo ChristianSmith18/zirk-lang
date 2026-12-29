@@ -32897,6 +32897,8 @@ impl<'a> Checker<'a> {
         let class_name = readable_view_names(class.name.clone());
         let Some(method) = class.method(&field.name.name).cloned() else {
             if self.decorator_expansion_mode && self.decorated_class_ids.contains(&id) {
+                self.decorator_provisional_member_accesses
+                    .insert(field.span);
                 for arg in &expr.args {
                     self.check_expr(&arg.value);
                 }
