@@ -60,6 +60,7 @@ pub fn colliding_library_names(sources: &SourceMap, programs: &[&Program]) -> Is
         let types = (program.classes.iter().map(|class| &class.name))
             .chain(program.enums.iter().map(|decl| &decl.name))
             .chain(program.contracts.iter().map(|decl| &decl.name))
+            .chain(program.decorator_declarations.iter().map(|decl| &decl.name))
             // `type Date = Date;` only gives a built-in type an import name.
             .chain(
                 program
