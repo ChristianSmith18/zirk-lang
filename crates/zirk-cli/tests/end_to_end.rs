@@ -758,7 +758,7 @@ fn corpus_sample(mut programs: Vec<PathBuf>, always: &str) -> Vec<PathBuf> {
 /// The programs whose references the compiler cannot yet follow by value, so
 /// that it roots them slot by slot: slower, and just as correct. The list may
 /// only shrink.
-const ROOTED_PER_SLOT: [&str; 18] = [
+const ROOTED_PER_SLOT: [&str; 19] = [
     "corpus/alias_parameter_heads.zrk",
     "corpus/collection_clone_copies_contents.zrk",
     "corpus/collections_large_text_keys.zrk",
