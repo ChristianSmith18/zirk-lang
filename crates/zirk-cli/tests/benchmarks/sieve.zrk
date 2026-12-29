@@ -1,0 +1,20 @@
+import { stdin, stdout } from std.io;
+fn sieve(n: Int64): Int64 {
+    inmut composite: Array<UInt8> = Array(n + 1);
+    inmut one: UInt8 = 1;
+    mut count: Int64 = 0;
+    for mut i: Int64 = 2; i <= n; i++ {
+        if composite[i] == 0 {
+            count = count + 1;
+            for mut j: Int64 = i * i; j <= n; j = j + i {
+                composite[j] = one;
+            }
+        }
+    }
+    return count;
+}
+fn main(): Void {
+    inmut n: Int64 = Int64.parse(stdin.read_line() ?? "0") ?? 0;
+    stdout.println(sieve(n));
+}
+main();

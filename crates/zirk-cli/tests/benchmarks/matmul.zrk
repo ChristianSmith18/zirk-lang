@@ -1,0 +1,37 @@
+import { stdin, stdout } from std.io;
+fn multiply(a: Array<Float64>, t: Array<Float64>, c: Array<Float64>, n: Int64): Void {
+    for mut i: Int64 = 0; i < n; i++ {
+        for mut j: Int64 = 0; j < n; j++ {
+            mut sum: Float64 = 0.0f;
+            for mut k: Int64 = 0; k < n; k++ {
+                sum = sum + a[i * n + k] * t[j * n + k];
+            }
+            c[i * n + j] = sum;
+        }
+    }
+}
+fn main(): Void {
+    inmut n: Int64 = Int64.parse(stdin.read_line() ?? "0") ?? 0;
+    inmut a: Array<Float64> = Array(n * n);
+    inmut b: Array<Float64> = Array(n * n);
+    inmut t: Array<Float64> = Array(n * n);
+    inmut c: Array<Float64> = Array(n * n);
+    for mut i: Int64 = 0; i < n; i++ {
+        for mut j: Int64 = 0; j < n; j++ {
+            a[i * n + j] = Float64((i * 31 + j * 17) % 100) / 10.0f;
+            b[i * n + j] = Float64((i * 13 + j * 7) % 100) / 10.0f;
+        }
+    }
+    for mut i: Int64 = 0; i < n; i++ {
+        for mut j: Int64 = 0; j < n; j++ {
+            t[j * n + i] = b[i * n + j];
+        }
+    }
+    multiply(a, t, c, n);
+    mut trace: Float64 = 0.0f;
+    for mut i: Int64 = 0; i < n; i++ {
+        trace = trace + c[i * n + (i * 7) % n];
+    }
+    stdout.println(Int64((trace * 1000.0f).truncate()));
+}
+main();
