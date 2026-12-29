@@ -765,7 +765,7 @@ pub unsafe extern "C" fn zirk_str_concat_many(
         *slot = unsafe { parts.add(index) }.cast();
     }
     let _rooted = unsafe { Rooted::new(slots) };
-    let mut few = [Part::EMPTY; 4];
+    let mut few = [Part::EMPTY; 8];
     let mut many = Vec::new();
     let snapshots: &mut [Part] = if count <= few.len() {
         &mut few[..count]
