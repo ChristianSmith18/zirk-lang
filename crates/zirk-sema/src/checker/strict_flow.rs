@@ -156,8 +156,9 @@ enum Root {
     /// `parallel`, `.parallel`, `Parallel.each` and `Thread.run`: immutable
     /// inside, and the caller waits.
     Region(&'static str),
-    /// A branch that the scheduler interleaves with the others.
-    Task,
+    /// Code the scheduler interleaves with the rest. One that `outlives` may
+    /// still run after the code that started it goes on.
+    Task { outlives: bool },
 }
 
 /// Values and the names the source gives them.
@@ -167,8 +168,8 @@ type Captured = Vec<(usize, Arc<str>)>;
 struct Flow {
     /// Names each body reads from outside itself.
     uses: HashMap<Body, Vec<(usize, Arc<str>)>>,
-    /// Lambdas, regions and tasks: bodies written inside another one.
-    nested: HashSet<Body>,
+    /// The body that declares each variable.
+    declared_by: HashMap<usize, Body>,
     writes: HashMap<Body, Vec<(usize, Written)>>,
     calls: HashMap<Body, Vec<Body>>,
     /// What each root runs, what it is given, and where it starts.
@@ -422,8 +423,8 @@ struct Walk<'a, 'p> {
     unsafe_depth: usize,
     /// What this round of the walk saw, for the rule on captures.
     flow: Flow,
-    /// Values that are a lock's guarded view, or came out of a channel:
-    /// writing through them is the synchronized way to write.
+    /// Values that are a lock's guarded view: writing through them is the
+    /// synchronized way to write.
     guarded: HashSet<usize>,
     /// A thread starts inside a function value that a task may run, so what
     /// a call to an unknown function receives may be read by a thread.
@@ -468,6 +469,13 @@ impl<'a, 'p> Walk<'a, 'p> {
         let escaped = self.graph.node(Key::Escaped);
         self.graph.unify(answered, escaped);
         self.flow.calls.entry(None).or_default().push(Some(body));
+    }
+
+    /// The function `name` stands for where it is written, through an import
+    /// alias too.
+    fn function_named(&self, name: &str, at: Span) -> Option<&'p FnDecl> {
+        let declared = self.checker.aliases.get(&at).map_or(name, String::as_str);
+        self.index.functions.get(declared).copied()
     }
 
     /// The class declared under `name` where the walk stands.
@@ -606,7 +614,6 @@ impl<'a, 'p> Walk<'a, 'p> {
     fn enter<T>(&mut self, body: Span, inside: impl FnOnce(&mut Self) -> T) -> T {
         let outer = self.body.replace(body);
         self.boundaries.push((self.scopes.len(), body));
-        self.flow.nested.insert(Some(body));
         let answer = inside(self);
         self.boundaries.pop();
         self.body = outer;
@@ -615,6 +622,7 @@ impl<'a, 'p> Walk<'a, 'p> {
 
     fn declare(&mut self, name: &Ident) -> usize {
         let node = self.graph.node(Key::Binding(name.span));
+        self.flow.declared_by.insert(node, self.body);
         if let Some(scope) = self.scopes.last_mut() {
             scope.insert(
                 name.name.clone(),
@@ -827,11 +835,9 @@ impl<'a, 'p> Walk<'a, 'p> {
                 }
             }
             Stmt::Assign(s) => {
-                if let AssignTarget::Field(field) = &s.target
-                    && matches!(&*field.object, Expr::Path(path) if path.name == "App")
-                    && field.name.name == "on_background_error"
-                {
-                    self.task_source(None, s.value.span());
+                if let Some(&outlives) = self.checker.task_starts.get(&s.value.span()) {
+                    let body = self.body_of(&s.value);
+                    self.task_source(body, s.value.span(), outlives);
                 }
                 let value = self.value(&s.value);
                 self.place(&s.target, value);
@@ -948,12 +954,13 @@ impl<'a, 'p> Walk<'a, 'p> {
         self.enter(at, inside);
     }
 
-    fn task_source(&mut self, body: Body, at: Span) {
-        self.flow.roots.push((Root::Task, body, Vec::new(), at));
+    fn task_source(&mut self, body: Body, at: Span, outlives: bool) {
+        let root = Root::Task { outlives };
+        self.flow.roots.push((root, body, Vec::new(), at));
     }
 
     fn task(&mut self, at: Span, inside: impl FnOnce(&mut Self)) {
-        self.task_source(Some(at), at);
+        self.task_source(Some(at), at, false);
         self.runs(Some(at));
         self.enter(at, inside);
     }
@@ -1026,7 +1033,7 @@ impl<'a, 'p> Walk<'a, 'p> {
                     local.node
                 }
                 _ => {
-                    if let Some(function) = self.index.functions.get(ident.name.as_str()) {
+                    if let Some(function) = self.function_named(&ident.name, ident.span) {
                         self.escape(function.span);
                         return None;
                     }
@@ -1750,9 +1757,7 @@ impl<'a, 'p> Walk<'a, 'p> {
             Expr::Path(path) => match self.lookup(&path.name) {
                 Some(local) => local.lambda,
                 None => self
-                    .index
-                    .functions
-                    .get(path.name.as_str())
+                    .function_named(&path.name, path.span)
                     .map(|function| function.span),
             },
             _ => None,
@@ -1760,13 +1765,7 @@ impl<'a, 'p> Walk<'a, 'p> {
     }
 
     /// Records the callbacks of this call that run beside other code.
-    fn roots_of(
-        &mut self,
-        call: &CallExpr,
-        receiver: Option<usize>,
-        first: Option<usize>,
-        builtin_namespace: bool,
-    ) {
+    fn roots_of(&mut self, call: &CallExpr, receiver: Option<usize>, first: Option<usize>) {
         let (root, inputs) = if self.checker.thread_run_calls.contains(&call.span) {
             (Root::Region("`Thread.run`"), Vec::new())
         } else if self.checker.parallel_each_calls.contains(&call.span) {
@@ -1777,8 +1776,8 @@ impl<'a, 'p> Walk<'a, 'p> {
                 .into_iter()
                 .collect();
             (Root::Region("`Parallel.each`"), inputs)
-        } else if builtin_namespace {
-            (Root::Task, Vec::new())
+        } else if let Some(&outlives) = self.checker.task_starts.get(&call.span) {
+            (Root::Task { outlives }, Vec::new())
         } else if let Expr::Field(field) = &*call.callee {
             if self.checker.sequence_receiver_is_parallel(&field.object) {
                 let name: Arc<str> = Arc::from(source_name(&field.object));
@@ -1849,9 +1848,7 @@ impl<'a, 'p> Walk<'a, 'p> {
                     .lambda
                     .and_then(|at| Some((at, self.lambdas.get(&at)?.clone()))),
                 None => self
-                    .index
-                    .functions
-                    .get(path.name.as_str())
+                    .function_named(&path.name, path.span)
                     .map(|function| (function.span, function.params.clone())),
             },
             _ => None,
@@ -1891,7 +1888,7 @@ impl<'a, 'p> Walk<'a, 'p> {
     /// The class a call by name constructs: the one the checker gave the
     /// call, or else the one the name stands for here.
     fn constructed(&self, name: &str, call: Span) -> Option<ClassRef<'p, '_>> {
-        if self.index.functions.contains_key(name) {
+        if self.function_named(name, call).is_some() {
             return None;
         }
         self.checker
@@ -1903,8 +1900,24 @@ impl<'a, 'p> Walk<'a, 'p> {
             .or_else(|| self.class_named(name))
     }
 
+    /// Whether the checker resolved this call to the compiler's own way of
+    /// running a function, whatever the program declares under that name.
+    fn runs_code(&self, call: Span) -> bool {
+        self.checker.task_starts.contains_key(&call)
+            || self.checker.thread_run_calls.contains(&call)
+            || self.checker.parallel_each_calls.contains(&call)
+    }
+
     fn call(&mut self, call: &CallExpr) -> Option<usize> {
         let result = self.temp(call.span);
+        if self
+            .checker
+            .standard_http_calls
+            .get(&call.span)
+            .is_some_and(|binding| task_sources::NATIVE_SOURCES.contains(&binding.as_str()))
+        {
+            self.task_source(None, call.span, true);
+        }
         let mut receiver_expr = None;
         let mut receiver = None;
         let mut callees = Vec::new();
@@ -1959,7 +1972,7 @@ impl<'a, 'p> Walk<'a, 'p> {
                             );
                         }
                     }
-                } else if let Some(function) = self.index.functions.get(ident.name.as_str()) {
+                } else if let Some(function) = self.function_named(&ident.name, ident.span) {
                     callees.push(callee_of(function));
                 } else {
                     stores = true;
@@ -2009,9 +2022,6 @@ impl<'a, 'p> Walk<'a, 'p> {
                         function_value = Some(format!("`super.{name}`"));
                     }
                 } else if let Some(namespace) = namespace {
-                    if task_sources::NATIVE_SOURCES.contains(&name) {
-                        self.task_source(None, call.span);
-                    }
                     let class = self
                         .class_named(namespace)
                         .and_then(|class| self.index.ids.get(&class.name.span).copied());
@@ -2022,7 +2032,9 @@ impl<'a, 'p> Walk<'a, 'p> {
                         }
                     } else if self.index.enums.contains(namespace.as_str()) {
                         stores = true;
-                    } else if let Some(function) = self.index.functions.get(name) {
+                    } else if let Some(function) = self.index.functions.get(name)
+                        && !self.runs_code(call.span)
+                    {
                         callees.push(callee_of(function));
                     } else {
                         stores = true;
@@ -2073,7 +2085,7 @@ impl<'a, 'p> Walk<'a, 'p> {
         }
 
         let first = arguments.first().copied().flatten();
-        self.roots_of(call, receiver, first, builtin_namespace);
+        self.roots_of(call, receiver, first);
         if constructs && matches!(&*call.callee, Expr::Path(_)) {
             receiver = Some(result);
         }
@@ -2133,7 +2145,7 @@ impl<'a, 'p> Walk<'a, 'p> {
                     receiver,
                     result,
                     FROM_CALLBACK.contains(&name),
-                    is_synchronizer(ty.base),
+                    matches!(ty.base, Base::Mutex(_)),
                 );
             }
             if !string {
@@ -2161,9 +2173,7 @@ impl<'a, 'p> Walk<'a, 'p> {
                 let element = self.graph.inner(receiver);
                 self.graph.unify(result, element);
             }
-            let received =
-                matches!(ty.base, Base::Channel(_)) && matches!(name, "receive" | "try_receive");
-            if received || self.guarded.contains(&receiver) {
+            if self.guarded.contains(&receiver) {
                 self.guarded.insert(result);
             }
         }
@@ -2181,6 +2191,9 @@ impl<'a, 'p> Walk<'a, 'p> {
         self.result = span;
         self.class = class;
         self.this = receiver.then(|| self.graph.node(Key::This(span)));
+        if let Some(this) = self.this {
+            self.flow.declared_by.insert(this, Some(span));
+        }
         let outer_body = self.body.replace(span);
         // Everything below the parameters' scope is outside this body.
         let boundaries = std::mem::replace(&mut self.boundaries, vec![(self.scopes.len(), span)]);
@@ -2230,42 +2243,67 @@ impl<'a, 'p> Walk<'a, 'p> {
     /// Marks what tasks reach and write, and what threads read. Calls carry
     /// the marks to the caller's values in the next round.
     fn mark_sharing(&mut self) {
-        let mut tasks: Vec<Body> = self
-            .flow
-            .roots
-            .iter()
-            .filter(|root| matches!(root.0, Root::Task))
-            .map(|root| root.1)
-            .collect();
+        let mut tasks = Vec::new();
+        let mut outliving = Vec::new();
+        for root in &self.flow.roots {
+            if let Root::Task { outlives } = root.0 {
+                tasks.push(root.1);
+                if outlives {
+                    outliving.push(root.1);
+                }
+            }
+        }
         // With a task around, any function value may be one it runs.
         if !tasks.is_empty() {
+            let escaped = self.flow.calls.get(&None).cloned().unwrap_or_default();
+            tasks.extend(escaped);
             tasks.push(None);
         }
-        let started: HashSet<Body> = tasks
-            .iter()
-            .copied()
-            .chain(self.flow.calls.get(&None).into_iter().flatten().copied())
-            .collect();
+        if !outliving.is_empty() {
+            outliving.push(None);
+        }
         let mut in_tasks = Vec::new();
         let mut seen = HashSet::new();
         for task in tasks {
-            for body in self.reachable(task) {
+            let bodies = self.reachable(task);
+            // A task reaches every variable it reads that it does not declare
+            // itself.
+            let own: HashSet<Body> = bodies.iter().copied().collect();
+            for (node, _) in self.captures(&bodies) {
+                let declared = self.flow.declared_by.get(&node);
+                if !declared.is_some_and(|body| own.contains(body)) {
+                    self.graph.reach_from_task(node);
+                }
+            }
+            for body in bodies {
                 if seen.insert(body) {
                     in_tasks.push(body);
                 }
             }
         }
-        // A task reaches what it takes from outside. What a body nested in
-        // it takes from the task itself stays the task's own.
-        let taking: Vec<Body> = in_tasks
-            .iter()
-            .copied()
-            .filter(|body| started.contains(body) || !self.flow.nested.contains(body))
+        // A thread inside a task that outlives its launcher runs beside the
+        // launcher and everything after it: every write counts.
+        let beside: HashSet<Body> = outliving
+            .into_iter()
+            .flat_map(|task| self.reachable(task))
             .collect();
-        for (node, _) in self.captures(&taking) {
-            self.graph.reach_from_task(node);
+        let beside_launcher = !beside.is_empty()
+            && self.flow.roots.iter().any(|root| {
+                matches!(root.0, Root::Region(_)) && (root.1.is_none() || beside.contains(&root.1))
+            });
+        let mut writing = in_tasks;
+        if beside_launcher {
+            let mut rest: Vec<Body> = self
+                .flow
+                .writes
+                .keys()
+                .copied()
+                .filter(|body| !seen.contains(body))
+                .collect();
+            rest.sort_by_key(|body| body.map(|span| (span.file.0, span.start)));
+            writing.extend(rest);
         }
-        for body in &in_tasks {
+        for body in &writing {
             for (node, written) in self.flow.writes.get(body).cloned().unwrap_or_default() {
                 self.graph.write_from_task(node, &written);
             }

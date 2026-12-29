@@ -60,7 +60,9 @@ Values SHALL copy into a `parallel` region and references SHALL be shared,
 whether the enclosing binding is `mut` or `inmut`: everything captured is
 immutable inside without any declaration. A write to a captured value inside the
 region SHALL be rejected. A write by a task that can reach the value SHALL be
-rejected, naming both the write and the read. Writes before or after the region
+rejected, naming both the write and the read. When a task that may outlive its
+launcher starts the region or thread, writes by the launcher SHALL be rejected
+too. Writes before or after the region
 that no task can make while it runs SHALL be accepted. `Thread.run` SHALL follow
 the same rules. A type that cannot be shared between
 threads SHALL be rejected. A parallel reduction SHALL require an associative combiner; a

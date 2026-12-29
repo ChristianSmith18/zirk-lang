@@ -5,31 +5,31 @@
 //! region may read. A source it cannot rule out counts as present:
 //!
 //! * `spawn` and every branch of `concurrent { }`;
-//! * a function given to any built-in namespace (`Concurrent`, `Timer`,
-//!   `application`), other than `Thread.run` and `Parallel.each`;
-//! * a handler assigned to `App.on_background_error`;
-//! * the standard library leaves in [`NATIVE_SOURCES`].
+//! * the calls the checker records as starting a task (`Concurrent`, `Timer`,
+//!   `application.spawn_service`, `App.on_background_error`);
+//! * the standard library leaves whose binding is in [`NATIVE_SOURCES`].
 //!
-//! `tests/task_sources.rs` compares these tables with the instructions lowering
-//! emits and with the leaves the standard library declares, so a new way of
-//! starting user code fails there until it is listed.
+//! Calls are recognized by what the checker resolved, not by how they are
+//! spelled. `tests/task_sources.rs` compares these tables with the
+//! instructions lowering emits, with the leaves the standard library declares
+//! and with what the checker records.
 
-/// Standard library leaves that keep a function and run it on the executor.
+/// Bindings of standard library leaves that keep a function and run it on the
+/// executor.
 pub const NATIVE_SOURCES: &[&str] = &[
-    "register_server_producer_native",
-    "request_stream_native",
-    "request_stream_result_native",
-    "request_stream_named_result_native",
-    "serve_once_native",
-    "serve_http3_native",
-    "serve_listener_native",
-    "serve_tls_listener_native",
-    "server_control_serve_http3_native",
-    "serve_http3_websocket_once_native",
-    "serve_websocket_once_native",
-    "serve_tls_websocket_once_native",
-    "serve_tls_once_native",
-    "serve_tls_requests_native",
+    "std.http.server_response_stream_register",
+    "std.http.request_stream",
+    "std.http.request_stream_result",
+    "std.http.request_stream_named_result",
+    "std.http.server.serve_once",
+    "std.http.server.serve_http3",
+    "std.http.server.serve_listener",
+    "std.http.server.serve_tls_listener",
+    "std.http.server.websocket_serve_http3_once",
+    "std.http.server.websocket_serve_once",
+    "std.http.server.websocket_serve_tls_once",
+    "std.http.server.serve_tls_once",
+    "std.http.server.serve_tls_requests",
 ];
 
 /// Who runs the function an instruction is given.

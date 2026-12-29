@@ -14412,3 +14412,112 @@ fn writes_before_and_after_a_thread_are_accepted() {
          }",
     );
 }
+
+const SHARED_STORE: &str = "class Store { public static items: List<Int32> = [1]; }
+    fn look(): Void { inmut n = Thread.run((): Int32 => Store.items.length as Int32); }
+    fn serve(context: ServiceContext): Void { look(); }";
+
+/// A task that may outlive its launcher reads on a thread while the launcher
+/// goes on.
+#[test]
+fn a_launcher_may_not_write_what_an_outliving_task_reads_on_a_thread() {
+    for start in [
+        "Concurrent.detach(look);",
+        "Concurrent.detach((): Void => { look(); });",
+        "inmut t = Timer.after(1ms, (): Void => { look(); });",
+        "application.spawn_service(serve);",
+    ] {
+        let program = format!("{SHARED_STORE}\nfn main(): Void {{ {start} Store.items.add(2); }}");
+        let output = rejected(&program);
+        assert!(
+            output.contains("which `Thread.run` reads on another thread"),
+            "{start}\n{output}"
+        );
+    }
+    // The launcher waits for a structured task.
+    accepted(&format!(
+        "{SHARED_STORE}\nfn main(): Void {{ concurrent {{ spawn {{ look(); }}; }} Store.items.add(2); }}"
+    ));
+}
+
+/// What a lambda takes from the code that declares it is reached by the task
+/// that calls the lambda.
+#[test]
+fn a_named_lambda_called_from_a_task_keeps_its_captures() {
+    for start in [
+        "inmut t = Timer.after(1ms, (): Void => { act(); });",
+        "concurrent { spawn { act(); }; spawn { again(); }; }",
+        "concurrent { act(); again(); }",
+        "Concurrent.detach((): Void => { again(); });",
+        "Concurrent.detach(act);",
+    ] {
+        let program = format!(
+            "class Box {{ public v: Int32 = 0; }}
+             fn main(): Void {{
+                 mut box = Box();
+                 inmut act = (): Void => {{ box.v = 2; }};
+                 inmut again = (): Void => {{ act(); }};
+                 {start}
+                 inmut n = Thread.run((): Int32 => box.v);
+             }}"
+        );
+        let output = rejected(&program);
+        assert!(
+            output.contains(codes::STRICT_ALIAS_VIOLATION.as_str()),
+            "{start}\n{output}"
+        );
+    }
+}
+
+/// A function of the program that has the name of a task starter does not hide
+/// the built-in one.
+#[test]
+fn a_function_named_like_a_task_starter_does_not_hide_it() {
+    let prelude = "class Store { public static items: List<Int32> = [1]; }
+        fn bump(): Void { Store.items.add(2); }
+        fn serve(context: ServiceContext): Void { bump(); }
+        fn detach(): Void { } fn each(): Void { } fn of(): Void { } fn after(): Void { }
+        fn every(): Void { } fn spawn_service(): Void { } fn run(): Void { }";
+    for start in [
+        "Concurrent.detach((): Void => { bump(); });",
+        "inmut::strict k: List<Int32> = [1];
+         inmut r = Concurrent.each(k, (x: Int32): Int32 => { bump(); return x; });",
+        "inmut t = Timer.after(1ms, (): Void => { bump(); });",
+        "inmut t = Timer.every(1ms, (): Void => { bump(); });",
+        "application.spawn_service(serve);",
+    ] {
+        let program = format!(
+            "{prelude}\nfn main(): Void {{ {start} inmut n = Thread.run((): Int32 => Store.items.length as Int32); }}"
+        );
+        let output = rejected(&program);
+        assert!(
+            output.contains(codes::STRICT_ALIAS_VIOLATION.as_str()),
+            "{start}\n{output}"
+        );
+    }
+}
+
+/// Only a lock's view is written through; a value received from a channel is
+/// checked like any other.
+#[test]
+fn a_value_received_from_a_channel_is_not_exempt() {
+    for body in [
+        "parallel { list.add(2); }",
+        "list.add(2);",
+        "concurrent { spawn { list.add(2); }; spawn { inmut n = Thread.run((): Int32 => list.length as Int32); }; }",
+    ] {
+        let program = format!(
+            "inmut::strict sent: List<Int32> = [1];
+             inmut channel: Channel<List<Int32>> = Channel(1);
+             channel.send(sent);
+             mut spare: List<Int32> = [0];
+             mut list: List<Int32> = channel.receive() ?? spare;
+             {body}"
+        );
+        let output = rejected_body(&program);
+        assert!(
+            output.contains(codes::STRICT_ALIAS_VIOLATION.as_str()),
+            "{body}\n{output}"
+        );
+    }
+}

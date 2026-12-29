@@ -95,9 +95,10 @@ fn every_standard_library_leaf_that_takes_a_function_is_listed() {
 
     assert!(!leaves.is_empty());
     for leaf in &leaves {
+        let binding = zirk_sema::stdlib::compiler_binding_for_http_member(leaf);
         assert!(
-            NATIVE_SOURCES.contains(&leaf.as_str()),
-            "`{leaf}` takes a function: list it in `NATIVE_SOURCES`"
+            binding.is_some_and(|binding| NATIVE_SOURCES.contains(&binding)),
+            "`{leaf}` takes a function: list its binding in `NATIVE_SOURCES`"
         );
     }
 }

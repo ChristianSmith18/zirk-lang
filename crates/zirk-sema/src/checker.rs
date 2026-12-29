@@ -2800,6 +2800,10 @@ struct Checker<'a> {
     protected_cleanup_calls: Vec<(Span, Option<Span>)>,
     thread_run_callables: Vec<(Span, Option<Span>)>,
     thread_run_calls: HashSet<Span>,
+    /// Calls, and the value of a handler assignment, that hand a function to
+    /// the executor, as resolved here; `true` when the task may outlive the
+    /// code that starts it. `validate_strict_flow` decides by this.
+    task_starts: HashMap<Span, bool>,
     enums: Vec<EnumType>,
     classes: Vec<ClassType>,
     /// In the decorator-resolution pass, an application on a class may add
@@ -4061,6 +4065,7 @@ impl<'a> Checker<'a> {
             protected_cleanup_calls: Vec::new(),
             thread_run_callables: Vec::new(),
             thread_run_calls: HashSet::new(),
+            task_starts: HashMap::new(),
             enums: Vec::new(),
             classes: Vec::new(),
             decorator_expansion_mode: false,
@@ -22469,6 +22474,7 @@ impl<'a> Checker<'a> {
             && field.name.name == "on_background_error"
             && self.is_builtin_namespace_unshadowed("App")
         {
+            self.task_starts.insert(stmt.value.span(), true);
             let actual = self.check_expr(&stmt.value);
             if actual.borrowed_scope().is_some() {
                 self.borrowed_view_escape(
@@ -34529,6 +34535,9 @@ impl<'a> Checker<'a> {
             self.mark_may_spawn();
         }
         self.reject_in_parallel_region(expr.span, &format!("`Timer.{}`", field.name.name));
+        if field.name.name != "sleep" {
+            self.task_starts.insert(expr.span, true);
+        }
 
         let expected_count = if field.name.name == "sleep" { 1 } else { 2 };
         if expr.args.len() != expected_count || expr.args.iter().any(|arg| arg.name.is_some()) {
@@ -34939,6 +34948,7 @@ impl<'a> Checker<'a> {
         expr: &CallExpr,
         in_settled: bool,
     ) -> (Type, Vec<Span>, bool) {
+        self.task_starts.insert(expr.span, false);
         let mut valid = true;
         if !(2..=8).contains(&expr.args.len())
             || expr
@@ -36927,6 +36937,7 @@ impl<'a> Checker<'a> {
     }
 
     fn check_application_spawn_service(&mut self, expr: &CallExpr) -> Type {
+        self.task_starts.insert(expr.span, true);
         if expr.args.len() != 1 || expr.args[0].name.is_some() || expr.args[0].is_spread {
             self.error(
                 codes::WRONG_ARGUMENT_COUNT,
@@ -37683,6 +37694,7 @@ impl<'a> Checker<'a> {
             && matches!(&*field.object, Expr::Path(base)
                 if base.name == "Concurrent" && self.is_builtin_namespace_unshadowed(&base.name))
         {
+            self.task_starts.insert(expr.span, false);
             return self.check_concurrent_each_call(expr, field.name.name == "each_settled");
         }
 
@@ -37853,6 +37865,7 @@ impl<'a> Checker<'a> {
             && self.is_builtin_namespace_unshadowed(&base.name)
             && field.name.name == "detach"
         {
+            self.task_starts.insert(expr.span, true);
             if expr.args.len() != 1 || expr.args[0].name.is_some() || expr.args[0].is_spread {
                 self.error(
                     codes::WRONG_ARGUMENT_COUNT,

@@ -46,7 +46,10 @@ it and again after it. Only tasks can run meanwhile: `spawn` and `concurrent`
 branches, `Concurrent` and `Timer` callbacks, services and request handlers. A
 value that a region or a thread reads may not be written by a task that can
 reach it, and the error names the write and the read. Take a `clone()` before
-the region or the thread to give it its own copy.
+the region or the thread to give it its own copy. When a task that may outlive
+its launcher (`Concurrent.detach`, a timer, a service, a request handler)
+starts the region or thread, the launcher runs beside it, so its writes count
+as well.
 
 `parallel { }` may also be used where an expression is expected, and then
 types as its final expression:
