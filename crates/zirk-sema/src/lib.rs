@@ -125,6 +125,8 @@ pub mod codes {
     pub const PROMOTED_FIELD_LEGIBILITY: Code = Code::new("W0465");
     /// An implicit subclass constructor calls its zero-argument base constructor.
     pub const IMPLICIT_SUPER: Code = Code::new("W0466");
+    /// The entry file declares `main` and nothing calls it.
+    pub const UNCALLED_MAIN: Code = Code::new("W0467");
     /// A synthesized constructor cannot satisfy its base constructor.
     pub const UNSATISFIABLE_IMPLICIT_CONSTRUCTION: Code = Code::new("E0481");
     /// An `if` used as a value without an `else`.

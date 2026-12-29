@@ -5055,6 +5055,7 @@ impl<'a> Checker<'a> {
         self.validate_thread_run_effects(&suspend_summaries);
         self.validate_mutex_callback_effects(&suspend_summaries);
         self.validate_strict_flow(program);
+        self.warn_uncalled_main(program);
         let pure_builtin_error_constructors =
             self.native_exceptions.map_or_else(HashSet::new, |native| {
                 [
@@ -6750,6 +6751,48 @@ impl<'a> Checker<'a> {
         entries.extend(expression_entries);
 
         entries
+    }
+
+    /// `main` has no special meaning: top-level statements run, so an entry
+    /// file that declares it and never names it does not run it.
+    fn warn_uncalled_main(&mut self, program: &Program) {
+        // Without the generated entry point the top-level statements are not
+        // part of what was checked, and a program with errors may hold calls
+        // that were never looked at.
+        let has_entry = program
+            .functions
+            .iter()
+            .any(|function| function.name.name == zirk_ast::GENERATED_ENTRYPOINT);
+        if !has_entry || self.sink.has_errors() {
+            return;
+        }
+        let Some(main) = program.functions.iter().find(|function| {
+            function.name.name == "main" && function.name.span.file == FileId::ENTRY
+        }) else {
+            return;
+        };
+        let Some(declared) = self.functions.get("main").map(|signature| signature.span) else {
+            return;
+        };
+        let inside = |span: Span| {
+            span.file == main.span.file
+                && span.start >= main.span.start
+                && span.end <= main.span.end
+        };
+        if self
+            .resolved_semantic_references
+            .iter()
+            .any(|reference| reference.target_span == declared && !inside(reference.span))
+        {
+            return;
+        }
+        self.warning(
+            codes::UNCALLED_MAIN,
+            main.name.span,
+            "`main` is declared and never called",
+            "only top-level statements run; a function named `main` is an ordinary function",
+            Some("call it with `main();` at the top level".into()),
+        );
     }
 
     fn record_semantic_reference(&mut self, span: Span, target_span: Span, role: ReferenceRole) {

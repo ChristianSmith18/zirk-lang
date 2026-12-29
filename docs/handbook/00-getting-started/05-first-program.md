@@ -51,7 +51,7 @@ import { stdout } from std.io;
 stdout.println("Hello from Zirk");
 ```
 
-The import is explicit: `stdout` is not automatically global. The selected file executes its top-level statements in order; no source-level `fn main` is required. A function named `main` is ordinary code and runs only when called.
+The import is explicit: `stdout` is not automatically global. The selected file executes its top-level statements in order; no source-level `fn main` is required. A function named `main` is ordinary code and runs only when called. The compiler warns (`W0467`) when the entry file declares `main` and nothing calls it.
 
 ## Check, run, and build
 

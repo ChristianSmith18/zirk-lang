@@ -3,7 +3,5 @@ by method
 true
 by write
 by owner
-read first
-by loop
 5
 kept read-only

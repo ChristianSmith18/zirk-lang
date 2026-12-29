@@ -528,7 +528,7 @@ fn admitted_collection_capability_rows_pass_semantic_check() {
             "  mut value_map_{index}: Map<String, {ty}> = Map();\n"
         ));
     }
-    source.push_str("}\n");
+    source.push_str("}\nmain();\n");
 
     let dir = workspace("admitted_collection_capability_matrix");
     let source_path = dir.join("main.zrk");
@@ -3202,4 +3202,29 @@ main();
         String::from_utf8_lossy(&output.stdout),
         "1 true true\ntrue\nb\no\n1\n"
     );
+}
+
+#[test]
+fn an_entry_main_that_nothing_calls_is_warned_about() {
+    for (name, source, warned) in [
+        ("uncalled", "fn main(): Void {}\n", true),
+        (
+            "only_itself",
+            "fn main(): Void { if false { main(); } }\n",
+            true,
+        ),
+        ("called", "fn main(): Void {}\nmain();\n", false),
+        (
+            "named",
+            "fn main(): Void {}\nfn start(): Void { main(); }\n",
+            false,
+        ),
+    ] {
+        let dir = workspace(&format!("uncalled_main_{name}"));
+        let path = dir.join("main.zrk");
+        std::fs::write(&path, source).expect("write the program");
+        let (success, _, stderr) = zirk_check(&path, &format!("uncalled_main_{name}_check"));
+        assert!(success, "{stderr}");
+        assert_eq!(stderr.contains("W0467"), warned, "{name}: {stderr}");
+    }
 }
