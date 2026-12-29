@@ -702,6 +702,10 @@ fn check_valid_corpus(extra: &[&str], prefix: &str, workers: usize) {
         "the corpus shrank unexpectedly: {} programs",
         programs.len()
     );
+    let programs = match std::env::var("ZIRK_CORPUS_SAMPLE") {
+        Ok(always) => corpus_sample(programs, &always),
+        Err(_) => programs,
+    };
 
     let next = std::sync::atomic::AtomicUsize::new(0);
     std::thread::scope(|scope| {
@@ -715,6 +719,21 @@ fn check_valid_corpus(extra: &[&str], prefix: &str, workers: usize) {
             });
         }
     });
+}
+
+/// The programs `scripts/check-quick.py` runs: one of every six of each
+/// feature, which is the first word of the name, and those named in `always`.
+fn corpus_sample(mut programs: Vec<PathBuf>, always: &str) -> Vec<PathBuf> {
+    programs.sort();
+    let mut seen = std::collections::HashMap::new();
+    programs.retain(|path| {
+        let name = path.file_stem().expect("stem").to_string_lossy();
+        let feature = name.split('_').next().unwrap_or(&name).to_owned();
+        let position = seen.entry(feature).or_insert(0);
+        *position += 1;
+        (*position - 1) % 6 == 0 || always.split(',').any(|other| other == name)
+    });
+    programs
 }
 
 fn check_valid_program(path: &Path, extra: &[&str], prefix: &str) {
