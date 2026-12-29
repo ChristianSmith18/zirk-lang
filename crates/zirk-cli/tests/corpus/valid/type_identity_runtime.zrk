@@ -42,15 +42,15 @@ fn label(found: Type): String {
 }
 
 fn describe(value: Object): String {
-    return label(value.type());
+    return label(value.type ());
 }
 
 fn sized(value: Sized): String {
-    return label(value.type());
+    return label(value.type ());
 }
 
 fn shaped(value: Shape): String {
-    return label(value.type());
+    return label(value.type ());
 }
 
 fn yes(value: Boolean): String {
@@ -60,28 +60,32 @@ fn yes(value: Boolean): String {
     return "no";
 }
 
-stdout.println(describe(Box<Int32>(1)));
-stdout.println(describe(Box<String>("a")));
-stdout.println(describe(Crate()));
-stdout.println(sized(Box<Int32>(1)));
-stdout.println(sized(Box<String>("a")));
-stdout.println(sized(Crate()));
-stdout.println(shaped(Box<Int32>(1)));
-stdout.println(shaped(Box<String>("a")));
-inmut shape: Shape = Square();
-stdout.println(shape.type().name);
-stdout.println(yes(shape.type() == Square.type()));
-stdout.println(yes(shape.type().implements(Shape)));
-inmut boxed: Object = Box<String>("a");
-stdout.println(yes(boxed.type() == Box<String>.type()));
-stdout.println(yes(boxed.type() == Box<Int32>.type()));
-stdout.println(boxed.type().generic_arguments[0].name);
-stdout.println(yes(boxed.type().implements(Sized)));
-inmut plain: Object = { name: "x" };
-stdout.println(describe(plain));
-inmut number = 7;
-inmut text = "x";
-inmut numbers: List<Int32> = List();
-stdout.println(number.type().qualified_name);
-stdout.println(text.type().qualified_name);
-stdout.println(numbers.type().qualified_name);
+fn main(): Void {
+    stdout.println(describe(Box<Int32>(1)));
+    stdout.println(describe(Box<String>("a")));
+    stdout.println(describe(Crate()));
+    stdout.println(sized(Box<Int32>(1)));
+    stdout.println(sized(Box<String>("a")));
+    stdout.println(sized(Crate()));
+    stdout.println(shaped(Box<Int32>(1)));
+    stdout.println(shaped(Box<String>("a")));
+    inmut shape: Shape = Square();
+    stdout.println(shape.type ().name);
+    stdout.println(yes(shape.type () == Square.type ()));
+    stdout.println(yes(shape.type ().implements (Shape)));
+    inmut boxed: Object = Box<String>("a");
+    stdout.println(yes(boxed.type () == Box<String>.type ()));
+    stdout.println(yes(boxed.type () == Box<Int32>.type ()));
+    stdout.println(boxed.type ().generic_arguments[0].name);
+    stdout.println(yes(boxed.type ().implements (Sized)));
+    inmut plain: Object = { name: "x" };
+    stdout.println(describe(plain));
+    inmut number = 7;
+    inmut text = "x";
+    inmut numbers: List<Int32> = List();
+    stdout.println(number.type ().qualified_name);
+    stdout.println(text.type ().qualified_name);
+    stdout.println(numbers.type ().qualified_name);
+}
+
+main();

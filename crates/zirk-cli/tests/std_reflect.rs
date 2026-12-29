@@ -71,7 +71,7 @@ fn assert_both_engines(case: &str) {
     let payload: String = text(&interpreted.stdout)
         .lines()
         .skip(1)
-        .filter(|line| !line.starts_with("[completion: "))
+        .filter(|line| !line.starts_with("[completion: ") && !line.starts_with("[diag "))
         .map(|line| format!("{line}\n"))
         .collect();
     assert_eq!(payload, text(expected.as_bytes()));
@@ -178,4 +178,32 @@ fn a_qualified_name_carries_the_package_and_the_module() {
     let output = zirk(&root, &["run", "."]);
     assert!(output.status.success(), "{}", text(&output.stderr));
     assert_eq!(text(&output.stdout), "shop.api::domain.user::User\n");
+}
+
+/// A `Stringifiable` view of a number holds no type to answer with.
+#[test]
+fn a_boxed_scalar_is_never_misnamed() {
+    let dir = workspace("std_reflect_boxed_scalar");
+    std::fs::write(
+        dir.join("main.zrk"),
+        "import { stdout, Stringifiable } from std.io;\nimport { Type } from std.reflect;\nfn f(value: Stringifiable): Void {\n    inmut held: Object = value;\n    stdout.println(held.type().name);\n}\nfn main(): Void {\n    f(1);\n}\nmain();\n",
+    )
+    .unwrap();
+    let native = zirk(&dir, &["run", "main.zrk"]);
+    assert!(!native.status.success());
+    assert_eq!(text(&native.stdout), "");
+    assert!(
+        text(&native.stderr).contains("no identity for the class"),
+        "{}",
+        text(&native.stderr)
+    );
+    let interpreted = Command::new(interpreter())
+        .arg(dir.join("main.zrk"))
+        .output()
+        .expect("run interpreter harness");
+    assert!(
+        text(&interpreted.stdout).contains("no identity for the class"),
+        "{}",
+        text(&interpreted.stdout)
+    );
 }

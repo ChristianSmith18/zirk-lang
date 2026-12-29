@@ -3295,3 +3295,39 @@ fn verifier_rejects_a_call_argument_of_another_type() {
         "{errors:?}"
     );
 }
+
+#[test]
+fn verifier_rejects_a_class_index_of_a_value_that_is_no_object() {
+    let int64 = IrType::Int(IntWidth::I64);
+    let module = module_with(
+        vec![Block {
+            id: BlockId(0),
+            instructions: vec![
+                value(0, InstKind::ConstInt(8), int64),
+                value(
+                    1,
+                    InstKind::ClassIndex {
+                        object: Operand(ValueId(0)),
+                        classes: vec![7],
+                        open: true,
+                    },
+                    int64,
+                ),
+            ],
+            terminator: Some(Terminator::Return(None)),
+        }],
+        IrType::Void,
+        Vec::new(),
+    );
+    let errors = errors_of(&module);
+    for expected in [
+        "neither an object nor a contract",
+        "not in the module table",
+        "ClassIndex",
+    ] {
+        assert!(
+            errors.iter().any(|error| error.contains(expected)),
+            "{expected}: {errors:?}"
+        );
+    }
+}

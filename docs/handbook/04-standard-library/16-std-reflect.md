@@ -31,7 +31,9 @@ rules as handwritten code.
 Inside a generic function, a type argument that is itself a union or nullable
 type answers that type. A precompiled package and the program that imports it
 each identify only their own classes: asking for the other's stops the program
-with an internal error instead of answering wrongly.
+with an internal error instead of answering wrongly. So does asking a number or
+other scalar that reached `Object` through a `Stringifiable` view, which keeps
+only its text.
 
 ## Import
 
