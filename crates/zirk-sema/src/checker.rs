@@ -2677,6 +2677,8 @@ struct Checker<'a> {
     template_memo: RefCell<HashMap<String, Type>>,
     open_template_patterns: HashMap<Span, OpenTemplatePattern>,
     current_open_template_parameter: Option<Span>,
+    /// Type parameters a call gave a nullable argument for by writing it.
+    written_nullable_params: HashSet<u32>,
     failed_open_template_calls: HashSet<Span>,
     deferred_keyof_constraints: HashMap<u32, Vec<u32>>,
     deferred_indexed_accesses: HashMap<u32, (Type, u32, Span)>,
@@ -3930,6 +3932,7 @@ impl<'a> Checker<'a> {
             template_memo: RefCell::new(HashMap::new()),
             open_template_patterns: HashMap::new(),
             current_open_template_parameter: None,
+            written_nullable_params: HashSet::new(),
             failed_open_template_calls: HashSet::new(),
             deferred_keyof_constraints: HashMap::new(),
             deferred_indexed_accesses: HashMap::new(),
@@ -10782,8 +10785,20 @@ impl<'a> Checker<'a> {
         }
 
         let ids = &class.type_params;
+        // The class itself over its own parameters, as in `Box<T>`.
+        let itself = |ty: Type| {
+            matches!(ty.base, Base::Instance(inst) if {
+                let instance = &self.generic_instances[inst as usize];
+                instance.class == id
+                    && instance.args.len() == ids.len()
+                    && instance.args.iter().zip(ids).all(|(arg, &pid)| {
+                        arg.base == Base::Param(pid) && !arg.nullable
+                    })
+            })
+        };
         let direct_or_absent = |ty: Type| {
             matches!(ty.base, Base::Param(pid) if ids.contains(&pid))
+                || itself(ty)
                 || !self.type_references_any_param(ty, ids)
         };
 
@@ -40311,6 +40326,9 @@ impl<'a> Checker<'a> {
             for (&type_param, type_arg) in signature.type_params.iter().zip(expr.type_args.iter()) {
                 let resolved = self.resolve_type(type_arg);
                 seed.insert(type_param, resolved);
+                if resolved.nullable {
+                    self.written_nullable_params.insert(type_param);
+                }
             }
         }
 
@@ -40482,6 +40500,9 @@ impl<'a> Checker<'a> {
                 substitution.entry(id).or_insert(actual.without_null());
             }
             Base::Param(id) => match substitution.get(&id) {
+                // A written `<T?>` takes an argument that is present.
+                Some(&solved)
+                    if self.written_nullable_params.contains(&id) && solved.accepts(actual) => {}
                 Some(&solved) if solved != actual => {
                     let a = self.name(solved);
                     let b = self.name(actual);
