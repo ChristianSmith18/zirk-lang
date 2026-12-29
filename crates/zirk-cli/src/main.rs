@@ -1625,7 +1625,9 @@ fn help() {
     println!("  uninstall          remove the managed per-user Zirk installation");
     #[cfg(feature = "backend")]
     {
-        println!("  build [file]       compile to a native executable (the project without a file)");
+        println!(
+            "  build [file]       compile to a native executable (the project without a file)"
+        );
         println!("      --debug-info   include source-level DWARF for native debugging");
         println!("      --target NAME  select one supported build target");
         println!("      --release      optimize the generated code");
