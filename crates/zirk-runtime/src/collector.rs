@@ -1479,6 +1479,16 @@ pub(crate) fn allocate(size: usize) -> *mut c_void {
     object
 }
 
+/// [`allocate`] when it takes no collection: a slot of this thread's run, or
+/// nothing when the run is used up or `size` has no class. This is not a
+/// safepoint, so what the caller read before it still holds after.
+pub(crate) fn allocate_from_run(size: usize) -> Option<*mut c_void> {
+    let object = blocks::bump(blocks::class_of(size)?)? as *mut c_void;
+    // SAFETY: the object is at least a header long.
+    unsafe { *header_word(object, blocks::OBJECT_SIZE_WORD / size_of::<usize>()) = size };
+    Some(object)
+}
+
 /// Takes a new run of `class` for this thread, collecting first if its first
 /// slot would cross the threshold. The run never charges more than what is left
 /// under the threshold, beyond that one slot.
