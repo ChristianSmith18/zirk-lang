@@ -1,0 +1,22 @@
+import { stdout } from std.io;
+
+fn answer(): Result<Int32, InvalidArgumentError> { return Ok(1); }
+
+trait Shows {
+    show(): Void {
+        inmut r: Result<Int32, InvalidArgumentError> = Ok(2);
+        match r { Ok(v) => stdout.println("{v}"), Error(e) => stdout.println("error"), }
+    }
+}
+
+class C implements Shows {
+    mut v: Int32 = match answer() { Ok(v) => v, Error(e) => 0, };
+    construct() { }
+}
+
+fn main(): Void {
+    C().show();
+    stdout.println("{C().v}");
+}
+
+main();

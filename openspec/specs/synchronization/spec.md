@@ -206,7 +206,7 @@ The compiler SHALL enforce the `Transfer` and `Share` boundary rules at branch
 captures, `concurrent` results, channel send and receive, the `parallel` region
 boundary, and the `Thread.run` boundary. A concurrent unsynchronized access where
 at least one access mutates shared state SHALL be a compile-time error naming
-transfer, strict immutable sharing, cloning, a channel, or a synchronizer.
+transfer, strict immutable sharing, cloning, or a channel.
 
 #### Scenario: parallel region mutates a shared alias
 - **WHEN** a parallel region mutates an alias that remains mutable outside the region

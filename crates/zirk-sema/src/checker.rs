@@ -15094,6 +15094,40 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// A literal too wide for `Int32` takes the integer type it is matched
+    /// against.
+    fn resolve_int_pattern(&mut self, lit: &IntLit, scrutinee: Type) -> Type {
+        if i32::try_from(lit.value).is_err()
+            && let Some(width) = self.integer_width_of(scrutinee)
+        {
+            // Out of range was already reported against the scrutinee.
+            return match ConstValue::integer(width, lit.value) {
+                Ok(value) => {
+                    let type_identity = self.name(Type::of(Base::Int(width)));
+                    self.intern_singleton_value(CanonicalConst {
+                        type_identity,
+                        value,
+                    })
+                }
+                Err(_) => Type::UNKNOWN,
+            };
+        }
+        self.resolve_pattern_singleton_literal(&TypeValue::Int(lit.clone()), lit.span)
+    }
+
+    /// The integer width of a matched value, which an arm may already have
+    /// narrowed to one of its values.
+    fn integer_width_of(&self, ty: Type) -> Option<IntWidth> {
+        match ty.without_null().base {
+            Base::Int(width) => Some(width),
+            Base::Singleton(id) => match self.singleton_values.get(id as usize)?.value {
+                ConstValue::Integer { width, .. } => Some(width),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     fn resolve_pattern_singleton_literal(&mut self, value: &TypeValue, span: Span) -> Type {
         if matches!(value, TypeValue::Temporal { .. }) {
             return self.resolve_singleton_literal(value, span);
@@ -16910,71 +16944,80 @@ impl<'a> Checker<'a> {
         (self.tuple_types.len() - 1) as u32
     }
 
+    /// A reference to one of the built-in generic types, without its `?`.
+    fn resolve_builtin_type_ref(&mut self, reference: &TypeRef) -> Option<Type> {
+        if reference.name == "Pointer" {
+            Some(self.resolve_pointer_type_ref(reference))
+        } else if reference.name == "Job" {
+            Some(self.resolve_job_type_ref(reference))
+        } else if reference.name == "Channel" {
+            Some(self.resolve_channel_type_ref(reference))
+        } else if reference.name == "Atomic" {
+            Some(self.resolve_atomic_type_ref(reference))
+        } else if reference.name == "Mutex" {
+            Some(self.resolve_mutex_type_ref(reference))
+        } else if reference.name == "Weak" {
+            Some(self.resolve_weak_type_ref(reference))
+        } else if reference.name == "NativeSlice" {
+            Some(self.resolve_native_slice_type_ref(reference, false))
+        } else if reference.name == "NativeSliceMut" {
+            Some(self.resolve_native_slice_type_ref(reference, true))
+        } else if reference.name == "Dependent" {
+            Some(self.resolve_dependent_type_ref(reference))
+        } else if reference.name == "Pin" {
+            Some(self.resolve_pin_type_ref(reference))
+        } else if reference.name == "Array" {
+            Some(self.resolve_array_type_ref(reference))
+        } else if reference.name == "List" {
+            Some(self.resolve_list_type_ref(reference))
+        } else if reference.name == "Deque" {
+            Some(self.resolve_deque_type_ref(reference))
+        } else if reference.name == "Queue" {
+            Some(self.resolve_queue_type_ref(reference))
+        } else if reference.name == "Stack" {
+            Some(self.resolve_stack_type_ref(reference))
+        } else if reference.name == "PriorityQueue" {
+            Some(self.resolve_sequence_type_ref(reference, "PriorityQueue"))
+        } else if reference.name == "Range" {
+            Some(self.resolve_range_type_ref(reference))
+        } else if reference.name == "Map" {
+            Some(self.resolve_map_type_ref(reference))
+        } else if reference.name == "Set" {
+            Some(self.resolve_set_type_ref(reference))
+        } else if reference.name == "Tuple" {
+            Some(self.resolve_tuple_type_ref(reference))
+        } else {
+            None
+        }
+    }
+
     /// One alternative of a type reference on its own — never a union; see
     /// [`Self::resolve_type`] for that.
     fn resolve_type_atom(&mut self, reference: &TypeRef) -> Type {
         if let Some(function) = &reference.function {
             return self.resolve_fn_type_ref(function, reference.nullable);
         }
-        if reference.name == "Pointer" {
-            return self.resolve_pointer_type_ref(reference);
-        }
-        if reference.name == "Job" {
-            return self.resolve_job_type_ref(reference);
-        }
-        if reference.name == "Channel" {
-            return self.resolve_channel_type_ref(reference);
-        }
-        if reference.name == "Atomic" {
-            return self.resolve_atomic_type_ref(reference);
-        }
-        if reference.name == "Mutex" {
-            return self.resolve_mutex_type_ref(reference);
-        }
-        if reference.name == "Weak" {
-            return self.resolve_weak_type_ref(reference);
-        }
-        if reference.name == "NativeSlice" {
-            return self.resolve_native_slice_type_ref(reference, false);
-        }
-        if reference.name == "NativeSliceMut" {
-            return self.resolve_native_slice_type_ref(reference, true);
-        }
-        if reference.name == "Dependent" {
-            return self.resolve_dependent_type_ref(reference);
-        }
-        if reference.name == "Pin" {
-            return self.resolve_pin_type_ref(reference);
-        }
-        if reference.name == "Array" {
-            return self.resolve_array_type_ref(reference);
-        }
-        if reference.name == "List" {
-            return self.resolve_list_type_ref(reference);
-        }
-        if reference.name == "Deque" {
-            return self.resolve_deque_type_ref(reference);
-        }
-        if reference.name == "Queue" {
-            return self.resolve_queue_type_ref(reference);
-        }
-        if reference.name == "Stack" {
-            return self.resolve_stack_type_ref(reference);
-        }
-        if reference.name == "PriorityQueue" {
-            return self.resolve_sequence_type_ref(reference, "PriorityQueue");
-        }
-        if reference.name == "Range" {
-            return self.resolve_range_type_ref(reference);
-        }
-        if reference.name == "Map" {
-            return self.resolve_map_type_ref(reference);
-        }
-        if reference.name == "Set" {
-            return self.resolve_set_type_ref(reference);
-        }
-        if reference.name == "Tuple" {
-            return self.resolve_tuple_type_ref(reference);
+        if let Some(ty) = self.resolve_builtin_type_ref(reference) {
+            // The handles (`Channel`, `Job`, `Mutex`, ...) have no absent
+            // representation yet, so their `?` is still not recorded.
+            let can_be_absent = matches!(
+                ty.base,
+                Base::Array(_)
+                    | Base::List(_)
+                    | Base::Deque(_)
+                    | Base::Queue(_)
+                    | Base::Stack(_)
+                    | Base::PriorityQueue(_)
+                    | Base::Map(_)
+                    | Base::Set(_)
+                    | Base::Tuple(_)
+                    | Base::Atomic(_)
+            );
+            return if reference.nullable && can_be_absent {
+                ty.as_nullable()
+            } else {
+                ty
+            };
         }
 
         if reference.arguments.is_empty()
@@ -27865,10 +27908,7 @@ impl<'a> Checker<'a> {
                 }
             }
             Pattern::Int(literal) => {
-                let ty = self.resolve_pattern_singleton_literal(
-                    &TypeValue::Int(literal.clone()),
-                    literal.span,
-                );
+                let ty = self.resolve_int_pattern(literal, remaining);
                 if matches!(remaining.base, Base::Union(_)) {
                     return self.match_union_members(remaining, ty, literal.span);
                 }
@@ -28188,9 +28228,11 @@ impl<'a> Checker<'a> {
                 });
             }
             Pattern::Int(lit) => {
-                self.check_int_literal(lit, Some(scrutinee));
-                let singleton =
-                    self.resolve_pattern_singleton_literal(&TypeValue::Int(lit.clone()), lit.span);
+                let expected = self
+                    .integer_width_of(scrutinee)
+                    .map_or(scrutinee, |width| Type::of(Base::Int(width)));
+                self.check_int_literal(lit, Some(expected));
+                let singleton = self.resolve_int_pattern(lit, scrutinee);
                 self.record_pattern_singleton(lit.span, singleton);
                 self.expect_pattern_type(scrutinee, singleton, lit.span);
                 self.cover_singleton(singleton, covered);
@@ -28307,6 +28349,18 @@ impl<'a> Checker<'a> {
                         ),
                         None,
                     );
+                    // Declare its names and count the arm, so this is the
+                    // only report.
+                    for sub in &t.elements {
+                        self.check_pattern(
+                            sub,
+                            Type::UNKNOWN,
+                            &mut Vec::new(),
+                            &mut false,
+                            bindings,
+                        );
+                    }
+                    *has_wildcard = true;
                     return;
                 }
                 // A tuple pattern never matches `null`, so it leaves that
@@ -28579,10 +28633,33 @@ impl<'a> Checker<'a> {
                 // which this pass does not build yet.
                 // A tuple payload is the exception: it is tested element by
                 // element.
-                if !matches!(
+                // A literal on a payload that is itself a scalar is tested
+                // the same way.
+                let scalar_literal = matches!(
                     sub_pattern,
-                    Pattern::Binding(_) | Pattern::Wildcard(_) | Pattern::Tuple(_)
-                ) {
+                    Pattern::Int(_)
+                        | Pattern::Float(_)
+                        | Pattern::Bool(_)
+                        | Pattern::Str(_)
+                        | Pattern::Char(_)
+                        | Pattern::Duration(_)
+                ) && !field.ty.nullable
+                    && matches!(
+                        field.ty.base,
+                        Base::Int(_)
+                            | Base::Float(_)
+                            | Base::Boolean
+                            | Base::Char
+                            | Base::String
+                            | Base::Duration
+                            | Base::Unknown
+                    );
+                if !scalar_literal
+                    && !matches!(
+                        sub_pattern,
+                        Pattern::Binding(_) | Pattern::Wildcard(_) | Pattern::Tuple(_)
+                    )
+                {
                     self.not_lowered(
                         sub_pattern.span(),
                         "a literal or nested pattern destructuring a variant's field",
@@ -29424,7 +29501,7 @@ impl<'a> Checker<'a> {
             return Type::BOOLEAN;
         }
 
-        if matches!(object.base, Base::Channel(_)) {
+        if matches!(object.base, Base::Channel(_)) && !object.nullable {
             match member.name.as_str() {
                 "is_closed" => return Type::BOOLEAN,
                 "length" | "capacity" => return Type::INT32,
@@ -29464,17 +29541,19 @@ impl<'a> Checker<'a> {
             }
         }
 
-        if matches!(
-            object.base,
-            Base::Array(_)
-                | Base::List(_)
-                | Base::Deque(_)
-                | Base::Queue(_)
-                | Base::Stack(_)
-                | Base::PriorityQueue(_)
-                | Base::Map(_)
-                | Base::Set(_)
-        ) {
+        if !object.nullable
+            && matches!(
+                object.base,
+                Base::Array(_)
+                    | Base::List(_)
+                    | Base::Deque(_)
+                    | Base::Queue(_)
+                    | Base::Stack(_)
+                    | Base::PriorityQueue(_)
+                    | Base::Map(_)
+                    | Base::Set(_)
+            )
+        {
             match member.name.as_str() {
                 "length" => return Type::of(Base::Int(IntWidth::U64)),
                 "is_empty" => return Type::BOOLEAN,
@@ -31948,24 +32027,26 @@ impl<'a> Checker<'a> {
             return Type::UNKNOWN;
         }
 
-        // An enum's only method is the derived `.clone()` handled at the
-        // top (roadmap Phase 7) — anything else is an ordinary unknown
-        // member, reported rather than unreachable.
-        if matches!(object.base, Base::Enum(_) | Base::EnumInstance(_)) {
-            let name = self.name(object);
-            self.error(
-                codes::UNKNOWN_MEMBER,
-                field.name.span,
-                format!("`{name}` has no method `{}`", field.name.name),
-                "an enum's only method is the derived `.clone()`",
-                None,
-            );
-            for arg in &expr.args {
-                self.check_expr(&arg.value);
-            }
-            return Type::UNKNOWN;
+        // Anything left has no such method: an enum offers only the derived
+        // `.clone()` handled at the top (roadmap Phase 7), and a `Job` has
+        // none of its own.
+        let name = self.name(object);
+        let cause = if matches!(object.base, Base::Enum(_) | Base::EnumInstance(_)) {
+            "an enum's only method is the derived `.clone()`"
+        } else {
+            "the type declares no method with that name"
+        };
+        self.error(
+            codes::UNKNOWN_MEMBER,
+            field.name.span,
+            format!("`{name}` has no method `{}`", field.name.name),
+            cause,
+            None,
+        );
+        for arg in &expr.args {
+            self.check_expr(&arg.value);
         }
-        unreachable!("caller already matched object.base against these three")
+        Type::UNKNOWN
     }
 
     /// Checks a method call available on every alternative of a union. Each
@@ -32628,7 +32709,9 @@ impl<'a> Checker<'a> {
                             expr.span,
                             format!("implicit constructor of `{class_name}` calls `super()`"),
                             "the subclass declares no constructor",
-                            Some("write an explicit constructor and `super()` for clarity".into()),
+                            (!base_info.constructors.is_empty()).then(|| {
+                                "write an explicit constructor and `super()` for clarity".into()
+                            }),
                         );
                     }
                 }
