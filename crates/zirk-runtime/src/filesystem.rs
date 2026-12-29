@@ -21,6 +21,7 @@ use cap_std::fs::{Dir, OpenOptions, ReadDir};
 use notify::Watcher as _;
 use zirk_runtime_core::permission_grant::FilesystemScopeExtent;
 
+mod lines;
 #[cfg(any(windows, test))]
 mod notify_records;
 mod ops;
@@ -37,6 +38,7 @@ mod windows_tests;
 #[path = "filesystem/native_path_tests.rs"]
 mod native_path_tests;
 
+use lines::{ReadAhead, Writing};
 use paths::{host_path, spelled};
 
 pub const MAX_WHOLE_FILE_BYTES: u64 = 64 * 1024 * 1024;
@@ -288,7 +290,7 @@ struct OpenFile {
     read: bool,
     write: bool,
     append: bool,
-    io_lock: Arc<Mutex<()>>,
+    read_ahead: Arc<Mutex<ReadAhead>>,
 }
 
 enum AsyncFileValue {
@@ -4004,6 +4006,7 @@ fn open_file_resource(path: &str, flags: u32) -> Result<OpenFile, FsError> {
     let file = open_resolved(&resolved, read, write, append, create_new)?;
     if flags & FLAG_TRUNCATE != 0 {
         authorize("filesystem.write", &scope)?;
+        let _writing = Writing::to(&file)?;
         file.set_len(0).map_err(map_io)?;
     }
     Ok(OpenFile {
@@ -4012,7 +4015,7 @@ fn open_file_resource(path: &str, flags: u32) -> Result<OpenFile, FsError> {
         read,
         write,
         append,
-        io_lock: Arc::new(Mutex::new(())),
+        read_ahead: Arc::default(),
     })
 }
 
@@ -4022,7 +4025,7 @@ struct OpenFileSnapshot {
     read: bool,
     write: bool,
     append: bool,
-    io_lock: Arc<Mutex<()>>,
+    read_ahead: Arc<Mutex<ReadAhead>>,
 }
 
 fn snapshot_open_file(handle: u64) -> Result<OpenFileSnapshot, FsError> {
@@ -4036,7 +4039,7 @@ fn snapshot_open_file(handle: u64) -> Result<OpenFileSnapshot, FsError> {
         read: open.read,
         write: open.write,
         append: open.append,
-        io_lock: Arc::clone(&open.io_lock),
+        read_ahead: Arc::clone(&open.read_ahead),
     })
 }
 
@@ -4048,15 +4051,16 @@ fn async_read_open_file(handle: u64, max_bytes: u64) -> Result<Vec<u8>, FsError>
         mut file,
         path,
         read,
-        io_lock,
+        read_ahead,
         ..
     } = snapshot_open_file(handle)?;
     if !read {
         return Err(FsError::InvalidOptions);
     }
-    let _io = io_lock.lock().unwrap_or_else(|error| error.into_inner());
+    let mut ahead = read_ahead.lock().unwrap_or_else(|error| error.into_inner());
     authorize("filesystem.read", &path)?;
     let mut bytes = vec![0; usize::try_from(max_bytes).map_err(|_| FsError::Limit)?];
+    ahead.give_back(&mut file)?;
     let read = file.read(&mut bytes).map_err(map_io)?;
     bytes.truncate(read);
     Ok(bytes)
@@ -4070,15 +4074,16 @@ fn async_read_exact_open_file(handle: u64, count: u64) -> Result<Vec<u8>, FsErro
         mut file,
         path,
         read,
-        io_lock,
+        read_ahead,
         ..
     } = snapshot_open_file(handle)?;
     if !read {
         return Err(FsError::InvalidOptions);
     }
-    let _io = io_lock.lock().unwrap_or_else(|error| error.into_inner());
+    let mut ahead = read_ahead.lock().unwrap_or_else(|error| error.into_inner());
     authorize("filesystem.read", &path)?;
     let mut bytes = vec![0; usize::try_from(count).map_err(|_| FsError::Limit)?];
+    ahead.give_back(&mut file)?;
     file.read_exact(&mut bytes).map_err(|error| {
         if error.kind() == io::ErrorKind::UnexpectedEof {
             FsError::EndOfStream
@@ -4094,14 +4099,15 @@ fn async_write_open_file(handle: u64, bytes: &[u8]) -> Result<u64, FsError> {
         mut file,
         path,
         write,
-        io_lock,
+        read_ahead,
         ..
     } = snapshot_open_file(handle)?;
     if !write {
         return Err(FsError::InvalidOptions);
     }
-    let _io = io_lock.lock().unwrap_or_else(|error| error.into_inner());
+    let mut ahead = read_ahead.lock().unwrap_or_else(|error| error.into_inner());
     authorize("filesystem.write", &path)?;
+    let _writing = ahead.writing(&mut file)?;
     file.write_all(bytes).map_err(map_io)?;
     u64::try_from(bytes.len()).map_err(|_| FsError::Limit)
 }
@@ -4112,14 +4118,15 @@ fn async_append_open_file(handle: u64, bytes: &[u8]) -> Result<(), FsError> {
         path,
         write,
         append,
-        io_lock,
+        read_ahead,
         ..
     } = snapshot_open_file(handle)?;
     if !write || !append {
         return Err(FsError::InvalidOptions);
     }
-    let _io = io_lock.lock().unwrap_or_else(|error| error.into_inner());
+    let mut ahead = read_ahead.lock().unwrap_or_else(|error| error.into_inner());
     authorize("filesystem.write", &path)?;
+    let _writing = ahead.writing(&mut file)?;
     file.write_all(bytes).map_err(map_io)
 }
 
@@ -4128,6 +4135,7 @@ fn direct_write(path: &str, bytes: &[u8]) -> Result<(), FsError> {
     let scope = path_scope(&resolved.canonical)?;
     let mut file = open_resolved(&resolved, false, true, false, false)?;
     authorize("filesystem.write", &scope)?;
+    let _writing = Writing::to(&file)?;
     file.set_len(0).map_err(map_io)?;
     authorize("filesystem.write", &scope)?;
     file.write_all(bytes).map_err(map_io)
@@ -4137,6 +4145,7 @@ fn append_to_path(path: &str, bytes: &[u8]) -> Result<(), FsError> {
     let (resolved, mut file) = open_write_path(path, true)?;
     let scope = path_scope(&resolved.canonical)?;
     authorize("filesystem.write", &scope)?;
+    let _writing = Writing::to(&file)?;
     file.write_all(bytes).map_err(map_io)
 }
 
@@ -4295,41 +4304,17 @@ fn set_readonly(path: &str, readonly: bool) -> Result<(), FsError> {
         .map_err(map_io)
 }
 
-/// Reads one line, without its terminator; `None` at the end of the file.
-fn read_line(file: &mut cap_std::fs::File) -> Result<Option<String>, FsError> {
-    let mut bytes = Vec::new();
-    loop {
-        let mut byte = [0u8; 1];
-        match file.read(&mut byte) {
-            Ok(0) if bytes.is_empty() => return Ok(None),
-            Ok(0) => break,
-            Ok(_) if byte[0] == b'\n' => break,
-            Ok(_) => {
-                bytes.push(byte[0]);
-                if bytes.len() > MAX_LINE_BYTES {
-                    return Err(FsError::Limit);
-                }
-            }
-            Err(error) => return Err(map_io(error)),
-        }
-    }
-    if bytes.last() == Some(&b'\r') {
-        bytes.pop();
-    }
-    Ok(Some(decode_text(&bytes, 0)?))
-}
-
 fn read_line_of_handle(handle: u64) -> Result<Option<String>, FsError> {
     let mut open = snapshot_open_file(handle)?;
     if !open.read {
         return Err(FsError::InvalidOptions);
     }
-    let _io = open
-        .io_lock
+    let mut ahead = open
+        .read_ahead
         .lock()
         .unwrap_or_else(|error| error.into_inner());
     authorize("filesystem.read", &open.path)?;
-    read_line(&mut open.file)
+    ahead.read_line(&mut open.file)
 }
 
 unsafe fn execute(operation: i32, args: &[i64]) -> Result<FilesystemOut, FsError> {
@@ -4617,6 +4602,7 @@ unsafe fn execute(operation: i32, args: &[i64]) -> Result<FilesystemOut, FsError
             }
             let file = open_resolved(&resolved, read, write, append, create_new)?;
             if flags & FLAG_TRUNCATE != 0 {
+                let _writing = Writing::to(&file)?;
                 file.set_len(0).map_err(map_io)?;
             }
             let mut open_files = files()
@@ -4636,7 +4622,7 @@ unsafe fn execute(operation: i32, args: &[i64]) -> Result<FilesystemOut, FsError
                     read,
                     write,
                     append,
-                    io_lock: Arc::new(Mutex::new(())),
+                    read_ahead: Arc::default(),
                 },
             );
             drop(open_files);
@@ -4675,8 +4661,9 @@ unsafe fn execute(operation: i32, args: &[i64]) -> Result<FilesystemOut, FsError
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let open = files.get_mut(&handle).ok_or(FsError::Closed)?;
-            let io_lock = Arc::clone(&open.io_lock);
-            let _io = io_lock.lock().unwrap_or_else(|error| error.into_inner());
+            let read_ahead = Arc::clone(&open.read_ahead);
+            let mut ahead = read_ahead.lock().unwrap_or_else(|error| error.into_inner());
+            ahead.give_back(&mut open.file)?;
             let bytes = read_open_file(open, max_bytes, authorize)?;
             Ok(output_bytes(&bytes))
         }
@@ -4693,10 +4680,11 @@ unsafe fn execute(operation: i32, args: &[i64]) -> Result<FilesystemOut, FsError
             if !open.read {
                 return Err(FsError::InvalidOptions);
             }
-            let io_lock = Arc::clone(&open.io_lock);
-            let _io = io_lock.lock().unwrap_or_else(|error| error.into_inner());
+            let read_ahead = Arc::clone(&open.read_ahead);
+            let mut ahead = read_ahead.lock().unwrap_or_else(|error| error.into_inner());
             authorize("filesystem.read", &open.path)?;
             let mut bytes = vec![0; usize::try_from(count).map_err(|_| FsError::Limit)?];
+            ahead.give_back(&mut open.file)?;
             match open.file.read_exact(&mut bytes) {
                 Ok(()) => Ok(output_bytes(&bytes)),
                 Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
@@ -4714,10 +4702,12 @@ unsafe fn execute(operation: i32, args: &[i64]) -> Result<FilesystemOut, FsError
             if !open.read {
                 return Err(FsError::InvalidOptions);
             }
-            let io_lock = Arc::clone(&open.io_lock);
-            let _io = io_lock.lock().unwrap_or_else(|error| error.into_inner());
+            let read_ahead = Arc::clone(&open.read_ahead);
+            let mut ahead = read_ahead.lock().unwrap_or_else(|error| error.into_inner());
             authorize("filesystem.read", &open.path)?;
-            Ok(ops::emit(ops::Value::Line(read_line(&mut open.file)?)))
+            Ok(ops::emit(ops::Value::Line(
+                ahead.read_line(&mut open.file)?,
+            )))
         }
         FILE_APPEND_BYTES | FILE_APPEND_TEXT => {
             let path = unsafe { argument_string(args, 0)? };
@@ -4740,9 +4730,10 @@ unsafe fn execute(operation: i32, args: &[i64]) -> Result<FilesystemOut, FsError
             if !open.write || !open.append {
                 return Err(FsError::InvalidOptions);
             }
-            let io_lock = Arc::clone(&open.io_lock);
-            let _io = io_lock.lock().unwrap_or_else(|error| error.into_inner());
+            let read_ahead = Arc::clone(&open.read_ahead);
+            let mut ahead = read_ahead.lock().unwrap_or_else(|error| error.into_inner());
             authorize("filesystem.write", &open.path)?;
+            let _writing = ahead.writing(&mut open.file)?;
             open.file.write_all(&bytes).map_err(map_io)?;
             Ok(FilesystemOut::value())
         }
@@ -5377,7 +5368,7 @@ mod tests {
             read: true,
             write: false,
             append: false,
-            io_lock: Arc::new(Mutex::new(())),
+            read_ahead: Arc::default(),
         };
         let mut requested = String::new();
 

@@ -18,6 +18,7 @@ zirk-runtime-core.workspace = true
 zirk-diagnostics.workspace = true
 sha2.workspace = true
 libc = "0.2"
+memchr = "2"
 tokio = { version = "1", default-features = false, features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
 async-compression = { version = "0.4.51", default-features = false, features = ["tokio", "brotli", "gzip", "zlib"] }
 tokio-rustls.workspace = true

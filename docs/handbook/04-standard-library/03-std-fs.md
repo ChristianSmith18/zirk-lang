@@ -196,6 +196,13 @@ emitted once before iteration stops. A line is limited to 1 MiB. `chunks(size)`
 emits byte arrays lazily and accepts chunk sizes up to 4 MiB. The iterators use
 their parent handle and must remain within the lifetime of that managed file.
 
+Reading by lines takes up to 64 KiB from a regular file at a time. This does not
+change where the next operation on the handle starts: a read or a write after
+`read_line()` continues after the last line returned.
+Lines also see every change that the program itself makes to the file. If
+another program rewrites the file while it is being read, lines may come from
+the block read before the change.
+
 ```zirk
 match File.open(Path.of("events.log"), OpenOptions.read_only()) with file {
     Ok(file) => {
