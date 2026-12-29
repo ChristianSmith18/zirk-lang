@@ -788,6 +788,55 @@ unsafe fn values_of(function: LLVMValueRef, builder: LLVMBuilderRef) -> Result<V
     }
 }
 
+/// How many bytes into a reference the lowest byte of `piece` is, when `piece`
+/// is a narrower part cut out of one.
+unsafe fn shift_of(piece: LLVMValueRef) -> Option<u64> {
+    unsafe {
+        let mut seen = HashSet::new();
+        let mut next = vec![(piece, 0)];
+        let mut found = None;
+        while let Some((value, shift)) = next.pop() {
+            if !seen.insert((value, shift)) {
+                continue;
+            }
+            let opcode =
+                (!LLVMIsAInstruction(value).is_null()).then(|| LLVMGetInstructionOpcode(value));
+            let whole = is_integer(value) && LLVMGetIntTypeWidth(LLVMTypeOf(value)) == 64;
+            match opcode {
+                Some(LLVMOpcode::LLVMTrunc | LLVMOpcode::LLVMZExt | LLVMOpcode::LLVMFreeze) => {
+                    next.push((LLVMGetOperand(value, 0), shift));
+                }
+                Some(LLVMOpcode::LLVMLShr) => {
+                    let by = LLVMGetOperand(value, 1);
+                    if LLVMIsAConstantInt(by).is_null() {
+                        return None;
+                    }
+                    let bits = LLVMConstIntGetZExtValue(by);
+                    if !bits.is_multiple_of(8) || shift + bits / 8 >= 8 {
+                        return None;
+                    }
+                    next.push((LLVMGetOperand(value, 0), shift + bits / 8));
+                }
+                Some(LLVMOpcode::LLVMPHI | LLVMOpcode::LLVMSelect) => {
+                    next.extend(incoming(value).into_iter().map(|from| (from, shift)));
+                }
+                // The reference itself, as a number.
+                Some(
+                    LLVMOpcode::LLVMPtrToInt | LLVMOpcode::LLVMLoad | LLVMOpcode::LLVMExtractValue,
+                ) if whole => {
+                    if found.replace(shift).is_some_and(|other| other != shift) {
+                        return None;
+                    }
+                }
+                // A constant is no part of a reference.
+                None if LLVMIsAArgument(value).is_null() => {}
+                _ => return None,
+            }
+        }
+        found
+    }
+}
+
 /// The words of stack memory, as a slot and an offset in it, that still hold
 /// references after LLVM's passes and are not in the frame: what was stored
 /// there is read from memory the collector has to see.
@@ -875,10 +924,21 @@ unsafe fn unregistered_stores(
                         .collect()
                 };
                 for (at, size) in pieces {
-                    // The collector reads whole words, so those are registered.
-                    let first = (offset + at) / 8;
-                    let last = (offset + at + size - 1) / 8;
-                    for word in first..=last {
+                    let start = offset + at;
+                    // The collector reads whole words, so a reference, and each
+                    // word of a wider number, has to start one, and a piece of a
+                    // reference has to lie where its bytes go in it.
+                    let narrow = is_integer(value) && LLVMGetIntTypeWidth(ty) < 64;
+                    let fits = if narrow {
+                        start % 8 + size <= 8
+                            && shift_of(value).is_some_and(|shift| shift == start % 8)
+                    } else {
+                        start.is_multiple_of(8)
+                    };
+                    if !fits {
+                        return refused("stores a reference across words of its stack");
+                    }
+                    for word in (start / 8..).take(size.div_ceil(8) as usize) {
                         let place = (slot, word * 8);
                         if !listed.insert(place) {
                             continue;
@@ -1340,6 +1400,10 @@ mod tests {
     /// `functions` after rooting. Each may use `%frame`, a table of four
     /// entries, pushed by the line the test writes.
     fn rooted(functions: &str) -> String {
+        rooting(functions).expect("root")
+    }
+
+    fn rooting(functions: &str) -> Result<String, String> {
         let ir = format!(
             "declare void @zirk_rt_push_frame(ptr, i64)\n\
              declare void @zirk_rt_pop_frame()\n\
@@ -1356,9 +1420,9 @@ mod tests {
         let machine = machine();
         module.set_data_layout(&machine.get_target_data().get_data_layout());
         module.verify().expect("valid before");
-        super::root_live_values(&module, &machine).expect("root");
+        super::root_live_values(&module, &machine)?;
         module.verify().expect("still valid");
-        module.print_to_string().to_string()
+        Ok(module.print_to_string().to_string())
     }
 
     /// The values the cells hold at each call of `callee`, reading `function`
@@ -1566,6 +1630,55 @@ mod tests {
              }\n",
         );
         assert!(ir.contains("inttoptr i64 %gathered to ptr"), "{ir}");
+    }
+
+    /// What rooting says of a function that writes `%stored`, made by `value`
+    /// from the address of a new object, `at` bytes into stack memory the
+    /// collector does not see otherwise.
+    fn written_at(value: &str, ty: &str, at: u32) -> Result<String, String> {
+        rooting(&format!(
+            "define void @f() {{\n\
+             entry:\n\
+             %scratch = alloca [32 x i8], align 16\n\
+             %frame = alloca [4 x ptr]\n\
+             call void @zirk_rt_push_frame(ptr %frame, i64 0)\n\
+             %made = call ptr @make()\n\
+             %number = ptrtoint ptr %made to i64\n\
+             {value}\n\
+             %into = getelementptr i8, ptr %scratch, i64 {at}\n\
+             store {ty} %stored, ptr %into\n\
+             %other = call ptr @make()\n\
+             call void @take(ptr %scratch)\n\
+             call void @zirk_rt_pop_frame()\n\
+             ret void\n\
+             }}\n"
+        ))
+    }
+
+    fn assert_across_words(value: &str, ty: &str, at: u32) {
+        let error = written_at(value, ty, at).expect_err("refused");
+        assert!(error.contains("across words"), "{error}");
+    }
+
+    #[test]
+    fn a_whole_reference_has_to_start_a_word_of_the_stack() {
+        let pointer = "%stored = select i1 true, ptr %made, ptr null";
+        written_at(pointer, "ptr", 8).expect("a word");
+        assert_across_words(pointer, "ptr", 4);
+        let wide = "%stored = zext i64 %number to i128";
+        written_at(wide, "i128", 8).expect("two words");
+        assert_across_words(wide, "i128", 4);
+    }
+
+    #[test]
+    fn a_piece_of_a_reference_has_to_lie_where_it_goes_in_its_word() {
+        let low = "%stored = trunc i64 %number to i32";
+        written_at(low, "i32", 0).expect("the low half");
+        assert_across_words(low, "i32", 2);
+        assert_across_words(low, "i32", 4);
+        let high = "%high = lshr i64 %number, 32\n%stored = trunc i64 %high to i32";
+        written_at(high, "i32", 4).expect("the high half");
+        assert_across_words(high, "i32", 2);
     }
 
     #[test]
