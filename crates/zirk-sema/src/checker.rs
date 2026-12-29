@@ -39723,11 +39723,18 @@ impl<'a> Checker<'a> {
         };
 
         let fn_type = self.fn_types[id as usize].clone();
-        let arguments: Vec<Type> = expr
-            .args
-            .iter()
-            .map(|a| self.check_expr(&a.value))
-            .collect();
+        let fixed = fn_type.variadic.unwrap_or(fn_type.params.len());
+        let mut arguments = Vec::with_capacity(expr.args.len());
+        for (index, arg) in expr.args.iter().enumerate() {
+            // A collection literal takes the collection the parameter names.
+            let collection = (index < fixed && matches!(arg.value, Expr::Collection(_)))
+                .then(|| fn_type.params[index])
+                .filter(|ty| matches!(ty.base, Base::Array(_) | Base::List(_)));
+            let previous_expected = self.expected_type;
+            self.expected_type = collection.or(previous_expected);
+            arguments.push(self.check_expr(&arg.value));
+            self.expected_type = previous_expected;
+        }
 
         // A closure value has no parameter names to match against.
         for arg in &expr.args {
@@ -41447,6 +41454,13 @@ impl<'a> Checker<'a> {
                         if u.op == UnaryOp::Neg
                             && matches!(&*u.operand, Expr::Float(_) | Expr::Int(_))
                 );
+            // A collection literal takes the collection the parameter names,
+            // once no type parameter is left to infer from the literal itself.
+            let literal_hint = hint.is_some_and(|t| {
+                matches!(t.base, Base::Array(_) | Base::List(_))
+                    && matches!(&arg.value, Expr::Collection(_))
+                    && !self.type_contains_symbolic_param(t, &mut HashSet::new())
+            });
             self.expected_type = hint.filter(|t| {
                 !defer_symbolic_enum_hint && {
                     arg_is_numeric_literal
@@ -41492,6 +41506,7 @@ impl<'a> Checker<'a> {
                                 | Base::Instance(_)
                                 | Base::ContractInstance(_)
                         ) && matches!(&arg.value, Expr::Call(_) | Expr::Field(_)))
+                        || literal_hint
                 }
             });
             if parameter_index.is_some_and(|index| {

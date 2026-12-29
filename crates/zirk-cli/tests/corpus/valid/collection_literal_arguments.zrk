@@ -1,0 +1,29 @@
+import { stdout } from std.io;
+
+fn count(xs: List<Int32>): Void {
+    stdout.println("{xs.length}");
+}
+
+class Names {
+    construct(xs: List<String>) {
+        stdout.println("{xs.length}");
+    }
+
+    also(xs: List<Int32> = [3]): Void {
+        stdout.println("{xs.length}");
+    }
+}
+
+fn pair(xs: List<Int64>?, ys: Array<Int64>): Void {
+    stdout.println("{ys[0]}");
+}
+
+count([1, 2]);
+count([]);
+count(xs: [1]);
+Names(["a"]).also([1, 2]);
+Names([]).also();
+pair([1], [7]);
+
+inmut call: Fn(List<Int32>) => Void =(xs: List<Int32>): Void => stdout.println("{xs.length}");
+call([4, 5]);
