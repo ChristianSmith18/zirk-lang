@@ -307,8 +307,11 @@ pub fn emit_object_for_triple_with_optimization(
     let mut module = module;
     if optimization.pipeline().is_some() {
         // A program that can see how long a reference is held keeps each one in
-        // the frame as long as its variable does.
-        if module.get_global_metadata_size(OBSERVES_LIVENESS) > 0 {
+        // the frame as long as its variable does. `ZIRK_ROOT_PER_SLOT` asks
+        // that of any program, to test the rooting that the others fall back to.
+        if module.get_global_metadata_size(OBSERVES_LIVENESS) > 0
+            || std::env::var_os("ZIRK_ROOT_PER_SLOT").is_some()
+        {
             roots::write_roots_at_safepoints(module);
         } else {
             verify(module, &machine)?;

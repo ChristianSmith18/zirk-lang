@@ -91,6 +91,7 @@ echo
 
 blue "== tests =="
 cargo test --workspace -- --test-threads=1
+cargo test -p zirk-cli --test end_to_end only_the_known_demos -- --ignored
 echo
 
 green "== all green on $(uname -sm) =="

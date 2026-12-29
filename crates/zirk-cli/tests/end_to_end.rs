@@ -758,7 +758,7 @@ fn corpus_sample(mut programs: Vec<PathBuf>, always: &str) -> Vec<PathBuf> {
 /// The programs whose references the compiler cannot yet follow by value, so
 /// that it roots them slot by slot: slower, and just as correct. The list may
 /// only shrink.
-const ROOTED_PER_SLOT: [&str; 17] = [
+const ROOTED_PER_SLOT: [&str; 18] = [
     "corpus/alias_parameter_heads.zrk",
     "corpus/collection_clone_copies_contents.zrk",
     "corpus/collections_large_text_keys.zrk",
@@ -774,15 +774,20 @@ const ROOTED_PER_SLOT: [&str; 17] = [
     "corpus/union_composite_members.zrk",
     "corpus/union_equality.zrk",
     "corpus/union_nullable.zrk",
+    "corpus/union_storage_under_collection.zrk",
     "corpus/union_widening.zrk",
     "demo/36-uniones-y-narrowing.zrk",
 ];
 
-/// No benchmark, and no other program of the corpus or the demos than the known
-/// ones, is rooted slot by slot. A program that is meant not to compile says
-/// nothing here.
+/// What the compiler says, when asked, of a program it roots slot by slot.
+const ROOTED_PER_SLOT_REPORT: &str = "roots kept per slot";
+
+/// No benchmark, and no other demo than the known ones, is rooted slot by slot.
+/// A program that is meant not to compile says nothing here. The corpus is
+/// checked by its release run. `scripts/check-local.sh` runs this.
 #[test]
-fn only_the_known_programs_are_rooted_per_slot() {
+#[ignore = "builds every demo in release; run by scripts/check-local.sh"]
+fn only_the_known_demos_are_rooted_per_slot() {
     // Builds write next to their sources, so they run on copies.
     fn copy(from: &Path, to: &Path, found: &mut Vec<PathBuf>) {
         std::fs::create_dir_all(to).expect("create a directory");
@@ -802,15 +807,8 @@ fn only_the_known_programs_are_rooted_per_slot() {
         }
     }
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let out = workspace("rooted_per_slot");
+    let out = workspace("demos_rooted_per_slot");
     let mut programs = Vec::new();
-    copy(&corpus("valid"), &out.join("corpus"), &mut programs);
-    for path in &programs {
-        let source = std::fs::read_to_string(path).expect("read a source");
-        if !source.lines().any(|line| line.starts_with("main();")) {
-            std::fs::write(path, format!("{source}\nmain();\n")).expect("write a source");
-        }
-    }
     for dir in ["demo", "examples"] {
         copy(&root.join(dir), &out.join(dir), &mut programs);
     }
@@ -846,7 +844,7 @@ fn only_the_known_programs_are_rooted_per_slot() {
                     if path.starts_with(&benchmarks) {
                         assert!(output.status.success(), "{path:?}: {stderr}");
                     }
-                    if stderr.contains("roots kept per slot") {
+                    if stderr.contains(ROOTED_PER_SLOT_REPORT) {
                         let name = path.strip_prefix(&out).expect("a copy");
                         found
                             .lock()
@@ -859,7 +857,11 @@ fn only_the_known_programs_are_rooted_per_slot() {
     });
     let mut found = found.into_inner().expect("results");
     found.sort();
-    assert_eq!(found, ROOTED_PER_SLOT);
+    let known = ROOTED_PER_SLOT
+        .iter()
+        .filter(|name| name.starts_with("demo/"))
+        .collect::<Vec<_>>();
+    assert_eq!(found.iter().collect::<Vec<_>>(), known);
 }
 
 fn check_valid_program(path: &Path, extra: &[&str], prefix: &str) {
@@ -875,7 +877,23 @@ fn check_valid_program(path: &Path, extra: &[&str], prefix: &str) {
         .map(|value| value.trim().parse::<i32>().expect("valid exit status"))
         .unwrap_or(0);
 
-    let output = zirk("run", path, &format!("{prefix}_{name}"), extra);
+    let file_name = path.file_name().expect("file name").to_string_lossy();
+    let output = zirk_with_runtime_env(
+        "run",
+        path,
+        &format!("{prefix}_{name}"),
+        &file_name,
+        extra,
+        &[("ZIRK_ROOT_REPORT", "1")],
+    );
+    if extra.contains(&"--release") && std::env::var_os("ZIRK_ROOT_PER_SLOT").is_none() {
+        assert_eq!(
+            output.stderr.contains(ROOTED_PER_SLOT_REPORT),
+            ROOTED_PER_SLOT.contains(&format!("corpus/{file_name}").as_str()),
+            "`{name}`: the programs rooted slot by slot changed\n{}",
+            output.stderr
+        );
+    }
 
     assert_eq!(
         output.status, expected_status,

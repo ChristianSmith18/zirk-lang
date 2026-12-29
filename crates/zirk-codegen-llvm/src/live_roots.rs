@@ -1157,7 +1157,7 @@ unsafe fn carries_no_number(value: LLVMValueRef, values: &Values) -> bool {
             match LLVMGetInstructionOpcode(value) {
                 LLVMOpcode::LLVMInsertValue => {
                     let inserted = LLVMGetOperand(value, 1);
-                    if is_integer(inserted) && !values.roots(inserted).is_empty() {
+                    if is_number(LLVMTypeOf(inserted)) && !values.roots(inserted).is_empty() {
                         return false;
                     }
                     next.push(LLVMGetOperand(value, 0));
@@ -2590,6 +2590,19 @@ mod tests {
             "%seen = load volatile double, ptr %first\n\
              store volatile double %seen, ptr %second",
         )));
+    }
+
+    #[test]
+    fn an_aggregate_holding_a_reference_as_a_float_is_refused() {
+        assert_refused(
+            &read_back(
+                "%number = ptrtoint ptr %made to i64\n\
+                 %float = bitcast i64 %number to double\n\
+                 %both = insertvalue [2 x double] zeroinitializer, double %float, 1\n\
+                 store volatile [2 x double] %both, ptr %second",
+            ),
+            "stores an aggregate",
+        );
     }
 
     #[test]
