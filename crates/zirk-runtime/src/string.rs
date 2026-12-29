@@ -658,17 +658,11 @@ unsafe fn append_in_place(parts: &[Part], total: usize) -> Option<*mut c_void> {
 ///
 /// # Safety
 ///
-/// As [`Part::of`] for every handle, which the caller keeps rooted.
-unsafe fn concat_all(handles: &[*mut c_void]) -> *mut c_void {
-    let mut few = [Part::EMPTY; 8];
-    let mut many = Vec::new();
-    let parts: &mut [Part] = if handles.len() <= few.len() {
-        &mut few[..handles.len()]
-    } else {
-        many.resize(handles.len(), Part::EMPTY);
-        &mut many
-    };
-
+/// As [`Part::of`] for every handle, which the caller keeps rooted. `parts`
+/// is scratch room for one snapshot per handle, so that the usual two operands
+/// do not pay for preparing more.
+unsafe fn concat_all(handles: &[*mut c_void], parts: &mut [Part]) -> *mut c_void {
+    debug_assert_eq!(handles.len(), parts.len());
     let first = handles.first().copied().unwrap_or(std::ptr::null_mut());
     loop {
         let start = unsafe { Part::of(first) };
@@ -745,7 +739,7 @@ pub unsafe extern "C" fn zirk_str_concat(left: *const c_void, right: *const c_vo
         .each_mut()
         .map(|handle| std::ptr::from_mut(handle).cast::<c_void>());
     let _rooted = unsafe { Rooted::new(&mut slots) };
-    unsafe { concat_all(&handles) }
+    unsafe { concat_all(&handles, &mut [Part::EMPTY; 2]) }
 }
 
 /// Concatenates `count` strings, copying each once into one of the final size:
@@ -771,7 +765,15 @@ pub unsafe extern "C" fn zirk_str_concat_many(
         *slot = unsafe { parts.add(index) }.cast();
     }
     let _rooted = unsafe { Rooted::new(slots) };
-    unsafe { concat_all(std::slice::from_raw_parts(parts, count)) }
+    let mut few = [Part::EMPTY; 4];
+    let mut many = Vec::new();
+    let snapshots: &mut [Part] = if count <= few.len() {
+        &mut few[..count]
+    } else {
+        many.resize(count, Part::EMPTY);
+        &mut many
+    };
+    unsafe { concat_all(std::slice::from_raw_parts(parts, count), snapshots) }
 }
 
 /// Repeats a string a non-negative number of times.
