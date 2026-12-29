@@ -263,6 +263,10 @@ This table describes the delivered builder API, not the entire future design
 surface. Operation names, target restrictions, generated forms, and diagnostics
 are compiler-enforced; a rejected operation leaves the target unchanged.
 
+One case is not supported yet: a parameter default that calls a generated
+method, as in `fn greet(name: String = User().describe())`, stops the compiler
+with an internal error. Call the method in the body instead.
+
 ## 5. Wrapper phases
 
 Within `Wrap`, behavior is selected through the normal match syntax:
