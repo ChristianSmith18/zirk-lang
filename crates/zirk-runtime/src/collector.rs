@@ -288,6 +288,7 @@ unsafe fn set_weak_target(object: *mut c_void, value: *mut c_void) {
 /// executor registers one for the duration of a run (design D4).
 pub(crate) type TaskRootWalker = fn(&mut dyn FnMut(*mut c_void));
 
+#[repr(C)]
 pub(crate) struct Frame {
     /// Address of an array of root addresses (design D2): element `i` is
     /// the address of a reference-typed slot (or one of its own
@@ -301,6 +302,67 @@ pub(crate) struct Frame {
     /// generated stack frame just like `roots` above.
     pub(crate) union_roots: *mut UnionRoot,
     pub(crate) union_count: usize,
+}
+
+/// A [`Frame`] in the stack of the generated function that links it, instead of
+/// pushing it through a call.
+#[repr(C)]
+pub(crate) struct LinkedFrame {
+    prev: *const LinkedFrame,
+    frame: Frame,
+}
+
+// Generated code takes this layout from `heap_abi`.
+const _: () = {
+    use zirk_runtime_core::heap_abi as abi;
+    const WORD: usize = size_of::<usize>();
+    const AT: usize = std::mem::offset_of!(LinkedFrame, frame);
+    assert!(std::mem::offset_of!(LinkedFrame, prev) == abi::LINKED_PREV as usize * WORD);
+    assert!(AT + std::mem::offset_of!(Frame, roots) == abi::LINKED_ROOTS as usize * WORD);
+    assert!(AT + std::mem::offset_of!(Frame, count) == abi::LINKED_COUNT as usize * WORD);
+    assert!(
+        AT + std::mem::offset_of!(Frame, union_roots) == abi::LINKED_UNION_ROOTS as usize * WORD
+    );
+    assert!(
+        AT + std::mem::offset_of!(Frame, union_count) == abi::LINKED_UNION_COUNT as usize * WORD
+    );
+    assert!(size_of::<LinkedFrame>() == abi::LINKED_WORDS as usize * WORD);
+};
+
+/// The frames of one stack: those the runtime pushes, and the list generated
+/// code links itself. Each is a stack of its own; a collection reads both.
+pub(crate) struct FrameChain {
+    pushed: Vec<Frame>,
+    linked: *const LinkedFrame,
+}
+
+impl FrameChain {
+    pub(crate) const fn new() -> Self {
+        FrameChain {
+            pushed: Vec::new(),
+            linked: std::ptr::null(),
+        }
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &Frame> {
+        // SAFETY: a linked frame stays in its function's stack until that
+        // function unlinks it, and its stack is not read while it runs.
+        let linked = std::iter::successors(unsafe { self.linked.as_ref() }, |frame| unsafe {
+            frame.prev.as_ref()
+        });
+        self.pushed.iter().chain(linked.map(|linked| &linked.frame))
+    }
+
+    /// Forgets every frame, when the stack they live in is gone.
+    pub(crate) fn clear(&mut self) {
+        self.pushed.clear();
+        self.linked = std::ptr::null();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.iter().next().is_none()
+    }
 }
 
 /// One stack-resident tagged union and its static, compiler-emitted
@@ -364,15 +426,15 @@ thread_local! {
     /// executor is driving a task, [`ACTIVE_FRAMES`] points at *that task's*
     /// chain instead (`fase-5-executor-core` design D4).
     ///
-    /// A plain `Vec` rather than an intrusive list: `push_frame`/`pop_frame`
-    /// already happen in perfect call/return (LIFO) order.
-    static BOOTSTRAP_FRAMES: RefCell<Vec<Frame>> = const { RefCell::new(Vec::new()) };
+    /// The runtime's own frames are a `Vec`; generated code links its frames
+    /// into the list beside it (see [`FrameChain`]).
+    static BOOTSTRAP_FRAMES: RefCell<FrameChain> = const { RefCell::new(FrameChain::new()) };
 
     /// The running task's frame chain, or null to fall back to
     /// [`BOOTSTRAP_FRAMES`]. Set by the executor around every
-    /// `TaskContext::resume` to a `*mut Vec<Frame>` living inside that task's
+    /// `TaskContext::resume` to a `*mut FrameChain` living inside that task's
     /// (boxed, address-stable) control block.
-    static ACTIVE_FRAMES: Cell<*mut Vec<Frame>> = const { Cell::new(std::ptr::null_mut()) };
+    static ACTIVE_FRAMES: Cell<*mut FrameChain> = const { Cell::new(std::ptr::null_mut()) };
 
     /// When the executor is running, a function that visits the roots of
     /// *every live task's* frame chain (design D4). `mark` calls it in addition
@@ -777,7 +839,7 @@ pub(crate) unsafe fn object_union_roots<'a>(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zirk_rt_push_frame(roots: *mut *mut c_void, count: i64) {
     with_active_frames(|frames| {
-        frames.push(Frame {
+        frames.pushed.push(Frame {
             roots,
             count: count as usize,
             union_roots: std::ptr::null_mut(),
@@ -797,7 +859,7 @@ pub unsafe extern "C" fn zirk_rt_push_union_roots(roots: *mut UnionRoot, count: 
         return;
     }
     with_active_frames(|frames| {
-        let Some(frame) = frames.last_mut() else {
+        let Some(frame) = frames.pushed.last_mut() else {
             crate::failure::fatal("internal error: union roots were pushed without a GC frame")
         };
         frame.union_roots = roots;
@@ -811,28 +873,41 @@ pub unsafe extern "C" fn zirk_rt_push_union_roots(roots: *mut UnionRoot, count: 
 #[unsafe(no_mangle)]
 pub extern "C" fn zirk_rt_pop_frame() {
     with_active_frames(|frames| {
-        frames.pop();
+        frames.pushed.pop();
     });
 }
 
 /// Runs `f` on whichever frame chain is active on this thread: the running
 /// task's ([`ACTIVE_FRAMES`]), or [`BOOTSTRAP_FRAMES`] when no task is.
-fn with_active_frames<R>(f: impl FnOnce(&mut Vec<Frame>) -> R) -> R {
+fn with_active_frames<R>(f: impl FnOnce(&mut FrameChain) -> R) -> R {
     let active = ACTIVE_FRAMES.get();
     if active.is_null() {
         BOOTSTRAP_FRAMES.with(|frames| f(&mut frames.borrow_mut()))
     } else {
-        // SAFETY: the executor points `ACTIVE_FRAMES` at a `Vec<Frame>` inside a
+        // SAFETY: the executor points `ACTIVE_FRAMES` at a `FrameChain` inside a
         // boxed, address-stable `TaskControlBlock`, and clears it before that
         // box can be dropped. Single-threaded, so there is no concurrent access.
         f(unsafe { &mut *active })
     }
 }
 
-/// The executor calls this around each `TaskContext::resume`: a `*mut Vec<Frame>`
+/// The executor calls this around each `TaskContext::resume`: a `*mut FrameChain`
 /// into the running task's control block while it runs, null afterwards.
-pub(crate) fn set_active_frames(frames: *mut Vec<Frame>) {
+pub(crate) fn set_active_frames(frames: *mut FrameChain) {
     ACTIVE_FRAMES.set(frames);
+    // SAFETY: only this thread writes its own.
+    unsafe { (*blocks::thread_heap()).frame_head = linked_head() };
+}
+
+/// Where generated code on this thread links its frames.
+pub(crate) fn linked_head() -> *mut *const LinkedFrame {
+    let mut chain = ACTIVE_FRAMES.get();
+    if chain.is_null() {
+        chain = BOOTSTRAP_FRAMES.with(RefCell::as_ptr);
+    }
+    // SAFETY: both chains outlive what runs on them, and only the address of
+    // the field is taken.
+    unsafe { &raw mut (*chain).linked }
 }
 
 /// The executor registers a walker over every live task's frame chain for the
@@ -849,7 +924,7 @@ pub(crate) fn set_task_root_walker(walker: Option<TaskRootWalker>) {
 /// waits for each mutator to park or enter `InNative`, then scans every root
 /// chain before reopening the gate. Bootstrap heaps still collect inline.
 mod stw {
-    use super::Frame;
+    use super::FrameChain;
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Condvar, Mutex};
@@ -867,7 +942,7 @@ mod stw {
     }
 
     struct Participant {
-        roots: *mut Vec<Frame>,
+        roots: *mut FrameChain,
         state: ParticipantState,
     }
     // Only the coordinator reads a root pointer, after all participants have
@@ -908,7 +983,7 @@ mod stw {
             .unwrap_or_else(|| panic!("GC mutator {id} is not registered"))
     }
 
-    pub(super) fn register(roots: *mut Vec<Frame>) -> u64 {
+    pub(super) fn register(roots: *mut FrameChain) -> u64 {
         let mut gate = GATE.lock().unwrap();
         while REQUESTED.load(Ordering::SeqCst) {
             gate = PARK_CV.wait(gate).unwrap();
@@ -1012,7 +1087,7 @@ mod stw {
         GATE.lock().unwrap().participants.len()
     }
 
-    pub(super) fn participant_roots() -> Vec<*mut Vec<Frame>> {
+    pub(super) fn participant_roots() -> Vec<*mut FrameChain> {
         let gate = GATE.lock().unwrap();
         debug_assert!(REQUESTED.load(Ordering::SeqCst));
         debug_assert!(

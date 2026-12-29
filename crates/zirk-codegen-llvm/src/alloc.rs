@@ -69,7 +69,7 @@ fn add_attribute<'ctx>(context: &ContextRef<'ctx>, function: FunctionValue<'ctx>
 /// `zirk_rt_thread_heap`. A function activation stays on its OS thread: a task
 /// is only resumed by the executor of the thread that started it. So the
 /// address is the same all through one, and LLVM may ask for it once.
-fn thread_heap<'ctx>(module: &Module<'ctx>) -> FunctionValue<'ctx> {
+pub(crate) fn thread_heap<'ctx>(module: &Module<'ctx>) -> FunctionValue<'ctx> {
     const NAME: &str = "zirk_rt_thread_heap";
     if let Some(function) = module.get_function(NAME) {
         return function;

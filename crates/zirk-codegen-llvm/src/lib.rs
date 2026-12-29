@@ -18,6 +18,7 @@
 mod alloc;
 mod c_abi;
 mod emit;
+mod frames;
 mod live_roots;
 mod recursion;
 mod roots;
@@ -330,6 +331,7 @@ pub fn emit_object_for_triple_with_optimization(
         // The layout is that of the native 64-bit runtime.
         if pointer_bytes == 8 && !triple.starts_with("wasm") {
             alloc::inline_allocation(module);
+            frames::inline_frames(module);
         }
     }
     verify(module, &machine)?;
