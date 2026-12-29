@@ -40304,6 +40304,8 @@ impl<'a> Checker<'a> {
         expected: Option<Type>,
     ) -> (Type, HashMap<u32, Type>) {
         let name = signature.name.clone();
+        // What `<T?>` allows belongs to this call alone.
+        let outer_written = std::mem::take(&mut self.written_nullable_params);
         if !expr.type_args.is_empty() {
             if signature.type_params.is_empty() {
                 self.error(
@@ -40471,6 +40473,7 @@ impl<'a> Checker<'a> {
             }
         }
 
+        self.written_nullable_params = outer_written;
         (
             self.substitute(signature.returns, &substitution),
             substitution,

@@ -14093,3 +14093,24 @@ fn an_output_function_imported_from_std_io_is_reported_at_the_import() {
         "{report}"
     );
 }
+
+#[test]
+fn a_written_nullable_type_argument_belongs_to_its_own_call() {
+    let program = |body: &str| {
+        format!(
+            "fn pair<T>(a: T, b: T): T {{ return a; }}
+             fn main(): Void {{ mut m: Int32? = 1; {body} }}"
+        )
+    };
+    accepted(&program("mut x = pair<Int32?>(m, 2);"));
+    accepted(&program("mut x = pair<Int32?>(pair<Int32?>(1, null), 2);"));
+    for body in [
+        "mut y = pair(m, 2);",
+        "mut x = pair<Int32?>(m, 2); mut y = pair(m, 2);",
+        "mut y = pair(m, 2); mut x = pair<Int32?>(m, 2);",
+        "mut x = pair<Int32?>(pair(m, 2), 2);",
+    ] {
+        let report = rejected(&program(body));
+        assert!(report.contains("cannot infer `T`"), "{body}: {report}");
+    }
+}
