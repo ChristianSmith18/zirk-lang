@@ -125,6 +125,16 @@ fn compile_internal(
         );
         return Compilation::failed(sink);
     }
+    // A package's code is compiled apart, but its `Weak<T>` can observe what
+    // the program holds, and the other way around.
+    let observes_liveness = ir.creates_weak_references()
+        || portable_packages
+            .iter()
+            .any(|package| package.module.creates_weak_references());
+    ir.observes_liveness = observes_liveness;
+    for package in &mut portable_packages {
+        package.module.observes_liveness = observes_liveness;
+    }
     let package_refs = portable_packages.iter().collect::<Vec<_>>();
     if let Err(error) = wire_portable_package_imports(&mut ir, &package_refs) {
         sink.emit(

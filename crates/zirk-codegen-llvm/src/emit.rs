@@ -721,6 +721,10 @@ fn emit_inner<'ctx>(
     }
 
     crate::c_abi::extend_narrow_values(context, &llvm);
+    if module.observes_liveness || module.creates_weak_references() {
+        llvm.add_global_metadata(crate::OBSERVES_LIVENESS, &context.metadata_node(&[]))
+            .expect("name the module's metadata");
+    }
     llvm
 }
 

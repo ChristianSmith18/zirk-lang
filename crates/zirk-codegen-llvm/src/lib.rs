@@ -18,6 +18,7 @@
 mod alloc;
 mod c_abi;
 mod emit;
+mod live_roots;
 mod recursion;
 mod roots;
 mod runtime;
@@ -237,6 +238,10 @@ fn target_machine(
         })
 }
 
+/// Named metadata of a module of a program that can see how long a reference
+/// is held.
+pub(crate) const OBSERVES_LIVENESS: &str = "zirk.observes_liveness";
+
 /// Emits an object file for the given triple.
 pub fn emit_object_for_triple(
     module: &Module<'_>,
@@ -299,7 +304,15 @@ pub fn emit_object_for_triple_with_optimization(
     }
 
     if optimization.pipeline().is_some() {
-        roots::write_roots_at_safepoints(module);
+        // A program that can see how long a reference is held keeps each one in
+        // the frame as long as its variable does.
+        if module.get_global_metadata_size(OBSERVES_LIVENESS) > 0 {
+            roots::write_roots_at_safepoints(module);
+        } else {
+            verify(module, &machine)?;
+            live_roots::root_live_values(module, &machine)
+                .map_err(|cause| compiler_bug("could not root the references", cause))?;
+        }
         // The layout is that of the native 64-bit runtime.
         if pointer_bytes == 8 && !triple.starts_with("wasm") {
             alloc::inline_allocation(module);
