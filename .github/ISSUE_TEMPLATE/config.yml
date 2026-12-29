@@ -1,8 +1,11 @@
 blank_issues_enabled: true
 contact_links:
-  - name: Roadmap de construcción
-    url: https://github.com/ChristianSmith18/zirk-lang/blob/main/docs/init/ZIRK_ROADMAP.md
-    about: Las 13 fases del proyecto. Revisá acá antes de pedir una feature.
-  - name: Decisiones de arquitectura (ADRs)
-    url: https://github.com/ChristianSmith18/zirk-lang/blob/main/docs/decisions/README.md
-    about: Por qué el proyecto está hecho así.
+  - name: Handbook
+    url: https://zirk-lang.org/docs/
+    about: Learn Zirk or look something up.
+  - name: What works today
+    url: https://github.com/ChristianSmith18/zirk-lang/blob/develop/docs/init/ZIRK_FEATURE_STATUS.md
+    about: Check here before you report something as missing.
+  - name: How to contribute
+    url: https://github.com/ChristianSmith18/zirk-lang/blob/main/CONTRIBUTING.md
+    about: How to build Zirk, test a change and open a pull request.

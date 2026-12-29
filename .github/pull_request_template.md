@@ -1,37 +1,16 @@
-<!--
-  Base: develop (salvo release/* o hotfix/*, que van a main).
-  Ver CONTRIBUTING.md
--->
+<!-- Send it to `develop`, and keep it to one thing. The guide is in CONTRIBUTING.md. -->
 
-## Qué cambia
+## What changes
 
-<!-- Descripción breve. Qué problema resuelve, no cómo. -->
+<!-- What problem does this solve? Link the issue if there is one. -->
 
-## Fase del roadmap
+## How you checked it
 
-<!-- Ej: Fase 0 — cimientos. Confirmá que no adelanta features de fases posteriores. -->
+<!-- The commands you ran and what they printed. -->
 
-- Fase:
-- Change de OpenSpec (si aplica):
+## Before you send it
 
-## Checklist
-
-- [ ] `cargo fmt --all --check` pasa
-- [ ] `cargo clippy --workspace --all-targets -- -D warnings` pasa
-- [ ] `cargo test --workspace` pasa
-- [ ] No adelanta features de fases posteriores del roadmap
-- [ ] Si toca reglas del lenguaje: hay al menos un caso válido y uno inválido en tests
-- [ ] Si agrega diagnósticos: tienen código estable, causa y ayuda accionable
-- [ ] Si toma una decisión de arquitectura: hay un ADR en `docs/decisions/`
-
-## Ambigüedades encontradas
-
-<!--
-  Regla del spec: toda ambigüedad debe producir una pregunta o quedar
-  documentada, nunca resolverse en silencio. Si el spec no cubría algo,
-  decilo acá. Si no hubo ninguna, escribí "ninguna".
--->
-
-## Verificación
-
-<!-- Cómo comprobaste que funciona. Salida de tests, comandos, capturas. -->
+- [ ] `./scripts/check-local.sh` passes
+- [ ] A bug fix comes with a test that fails without it
+- [ ] A language change comes with a valid program, an invalid one and updated documents
+- [ ] Anything the specification doesn't say is asked here, not guessed
