@@ -17001,23 +17001,8 @@ impl<'a> Checker<'a> {
             return self.resolve_fn_type_ref(function, reference.nullable);
         }
         if let Some(ty) = self.resolve_builtin_type_ref(reference) {
-            // The handles (`Channel`, `Job`, `Mutex`, ...) have no absent
-            // representation yet, so their `?` is still not recorded.
-            let can_be_absent = matches!(
-                ty.base,
-                Base::Array(_)
-                    | Base::List(_)
-                    | Base::Deque(_)
-                    | Base::Queue(_)
-                    | Base::Stack(_)
-                    | Base::PriorityQueue(_)
-                    | Base::Map(_)
-                    | Base::Set(_)
-                    | Base::Tuple(_)
-                    | Base::Atomic(_)
-            );
-            return if reference.nullable && can_be_absent {
-                ty.as_nullable()
+            return if reference.nullable {
+                self.written_nullable(ty, reference.span)
             } else {
                 ty
             };
@@ -17101,7 +17086,7 @@ impl<'a> Checker<'a> {
             }
 
             return if reference.nullable {
-                ty.as_nullable()
+                self.written_nullable(ty, reference.span)
             } else {
                 ty
             };
@@ -18361,7 +18346,7 @@ impl<'a> Checker<'a> {
             }
         }
         if reference.nullable {
-            ty = ty.as_nullable();
+            ty = self.written_nullable(ty, reference.span);
         }
         ty
     }
@@ -28981,6 +28966,33 @@ impl<'a> Checker<'a> {
                 covered.push(key);
             }
         }
+    }
+
+    /// `T?` for a `T` that was written with a `?`, or a report where an absent
+    /// value of `T` cannot be represented.
+    fn written_nullable(&mut self, ty: Type, span: Span) -> Type {
+        if !matches!(
+            ty.base,
+            Base::Channel(_)
+                | Base::Job(_)
+                | Base::Mutex(_)
+                | Base::Weak(_)
+                | Base::Range(_)
+                | Base::Pointer(_)
+                | Base::NativeSlice(_)
+                | Base::NativeSliceMut(_)
+                | Base::Dependent(_)
+                | Base::Pin(_)
+        ) {
+            return ty.as_nullable();
+        }
+        let name = self.name(ty.without_null());
+        self.not_lowered(
+            span,
+            &format!("a nullable `{name}`"),
+            "declare it without `?`",
+        );
+        Type::UNKNOWN
     }
 
     /// Reports a construct this phase parses and checks but cannot yet compile.
