@@ -7,14 +7,19 @@ use inkwell::context::Context;
 use inkwell::values::InstructionValue;
 use zirk_ir as ir;
 
+/// How much more often the other side is taken. Enough to lay it out as the
+/// straight path; a far larger ratio also makes the register allocator favour
+/// that path so strongly that a floating-point loop loses.
+const LIKELY: u64 = 16;
+
 /// Tells the optimizer that `branch` almost never takes its first target.
 pub(super) fn seldom_first(context: &Context, branch: InstructionValue) {
-    weigh(context, branch, 1, 2000);
+    weigh(context, branch, 1, LIKELY);
 }
 
 /// Tells the optimizer that `branch` almost never takes its second target.
 pub(super) fn seldom_second(context: &Context, branch: InstructionValue) {
-    weigh(context, branch, 2000, 1);
+    weigh(context, branch, LIKELY, 1);
 }
 
 fn weigh(context: &Context, branch: InstructionValue, first: u64, second: u64) {
