@@ -9991,6 +9991,37 @@ mod tests {
     }
 
     #[test]
+    fn a_client_that_asks_for_no_coding_gets_the_body_as_it_is() {
+        let outcome = Executor::new().run_with_root(|| {
+            for (accept, coding) in [
+                (None, None),
+                (Some("identity"), None),
+                (Some("br"), Some("br")),
+            ] {
+                let mut request = Headers::new();
+                if let Some(accept) = accept {
+                    request
+                        .insert("accept-encoding", accept.as_bytes())
+                        .unwrap();
+                }
+                let accepted = AcceptEncoding::parse(&request).unwrap();
+                let response = simple_response(200, &[b'a'; 4096]);
+                let response =
+                    block_on_current(async { prepare_server_response(response, &accepted).await })
+                        .unwrap()
+                        .unwrap();
+                let sent = response.headers.get("content-encoding");
+                assert_eq!(sent.map(|value| value.to_str().unwrap()), coding);
+                assert_eq!(response.body == [b'a'; 4096], coding.is_none());
+                // What a cache keeps still depends on what the client accepts.
+                assert!(response.headers.get("vary").is_some());
+            }
+            0
+        });
+        assert!(matches!(outcome, crate::task::TaskOutcome::Value(0)));
+    }
+
+    #[test]
     fn server_rejects_identity_only_stream_when_identity_is_forbidden() {
         let outcome = Executor::new().run_with_root(|| {
             let mut request_headers = Headers::new();

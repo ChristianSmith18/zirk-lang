@@ -108,7 +108,12 @@ impl AcceptEncoding {
     /// Returns the negotiated supported coding with the greatest quality.
     /// Ties follow the server's `available` order. `None` means no offered
     /// coding is acceptable; identity is considered only if listed or implied.
+    /// A client that sent no field accepts anything, but it did not say that it
+    /// can decode, so it is offered no coding.
     pub fn negotiate(&self, available: &[ContentCoding]) -> Option<ContentCoding> {
+        if !self.field_present {
+            return None;
+        }
         let mut best: Option<(ContentCoding, u16)> = None;
         for coding in available.iter().copied() {
             let quality = self.quality(coding);
@@ -296,10 +301,7 @@ mod tests {
     fn absent_empty_and_explicit_identity_have_distinct_defaults() {
         let absent = AcceptEncoding::parse(&Headers::new()).unwrap();
         assert_eq!(absent.quality(ContentCoding::Brotli), 1000);
-        assert_eq!(
-            absent.negotiate(&[ContentCoding::Brotli]),
-            Some(ContentCoding::Brotli)
-        );
+        assert_eq!(absent.negotiate(&[ContentCoding::Brotli]), None);
 
         let empty = parse("");
         assert_eq!(empty.quality(ContentCoding::Brotli), 0);

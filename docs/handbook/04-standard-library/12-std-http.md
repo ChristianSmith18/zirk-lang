@@ -1193,7 +1193,9 @@ the original `ETag` and `Content-Length` before Hyper writes the encoded
 representation. It also compresses streaming channel and producer responses
 incrementally, with one input fragment and two output fragments queued at a
 time. Generated producers continue to run on their owning Zirk task; the codec
-runs on Tokio workers. The codec applies a cumulative two-second CPU budget per
+runs on Tokio workers. A request without `Accept-Encoding` gets the response
+uncompressed, and so does a buffered response under 512 bytes unless the client
+forbids identity. The codec applies a cumulative two-second CPU budget per
 body, excluding async waits. It returns an empty 406 response when identity
 is forbidden and no supported coding is acceptable. The server incrementally
 decodes stacked `Content-Encoding` layers on incoming requests before
