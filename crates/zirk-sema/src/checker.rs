@@ -3066,6 +3066,12 @@ struct Checker<'a> {
     /// Expression spans that must remain Results while their enclosing
     /// construct inspects variants or resolves members on the Result type.
     preserve_result_exprs: HashSet<Span>,
+    /// `throws` names seen before classes knew what they implement, and
+    /// whether that is known yet.
+    unchecked_throws: Vec<(Type, Span)>,
+    conformance_checked: bool,
+    /// The initializer of a binding that takes its type from it.
+    inferred_initializer: Option<Span>,
     /// The compiler-known `RegexMatch` record class id, minted at startup.
     regex_match_class: u32,
     /// `ClassDecl` → class id, for classes whose registered name is not the
@@ -4084,6 +4090,9 @@ impl<'a> Checker<'a> {
             expr_types: HashMap::new(),
             result_projections: HashMap::new(),
             preserve_result_exprs: HashSet::new(),
+            unchecked_throws: Vec::new(),
+            conformance_checked: false,
+            inferred_initializer: None,
             regex_match_class: 0,
             class_decl_ids: HashMap::new(),
             local_class_names: Vec::new(),
@@ -4956,6 +4965,10 @@ impl<'a> Checker<'a> {
         // A signature comparison needing a still-uninferred return type is
         // deferred to `verify_pending_signatures`.
         self.check_conformance(program);
+        self.conformance_checked = true;
+        for (ty, span) in std::mem::take(&mut self.unchecked_throws) {
+            self.require_throwable(ty, span);
+        }
         self.require_pending_overrides(program);
         // Whether each method mutates its receiver is inferred — `mut` is no
         // longer written — before any body is checked, since `inmut::strict`
@@ -12428,6 +12441,21 @@ impl<'a> Checker<'a> {
         }
     }
 
+    fn require_throwable(&mut self, ty: Type, span: Span) -> bool {
+        if self.is_throwable_type(ty) {
+            return true;
+        }
+        let name = self.name(ty);
+        self.error(
+            codes::TYPE_MISMATCH,
+            span,
+            format!("`{name}` cannot be thrown"),
+            "`throws` names a class that implements `Throwable`",
+            Some("implement `Throwable`, or throw a type that already does".into()),
+        );
+        false
+    }
+
     /// Resolves a `throws Type (| Type)*` clause into its individual
     /// alternatives (roadmap Phase 4b), reporting each one that does not
     /// name a `Throwable`.
@@ -12450,15 +12478,9 @@ impl<'a> Checker<'a> {
             if ty.is_unknown() {
                 continue;
             }
-            if !self.is_throwable_type(ty) {
-                let name = self.name(ty);
-                self.error(
-                    codes::TYPE_MISMATCH,
-                    atom.span,
-                    format!("`{name}` cannot be thrown"),
-                    "`throws` names a class that implements `Throwable`",
-                    Some("implement `Throwable`, or throw a type that already does".into()),
-                );
+            if !self.conformance_checked {
+                self.unchecked_throws.push((ty, atom.span));
+            } else if !self.require_throwable(ty, atom.span) {
                 continue;
             }
             resolved.push(ty);
