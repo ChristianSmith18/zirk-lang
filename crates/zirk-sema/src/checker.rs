@@ -32,6 +32,7 @@ mod native_memory;
 mod strict_flow;
 mod testing;
 mod testing_declarations;
+mod throws;
 mod tuple_match;
 use std::fmt::{self, Write};
 use std::path::{Component, Path, PathBuf};
@@ -3060,6 +3061,9 @@ struct Checker<'a> {
     /// Every place that was answered "this is `Clone`", asked again once all
     /// classes are known: see [`Self::revisit_clone_answers`].
     clone_answers: Vec<CloneAnswer>,
+    /// What implementations throw, against what they are allowed to, asked
+    /// once every class is linked.
+    throws_checks: Vec<throws::ThrowsCheck>,
     /// The inferred type of every expression, keyed by span. Lowering reads
     /// this to emit literals and operations at the width the context chose.
     expr_types: HashMap<Span, Type>,
@@ -4092,6 +4096,7 @@ impl<'a> Checker<'a> {
             native_clone: None,
             clone_cache: HashMap::new(),
             clone_answers: Vec::new(),
+            throws_checks: Vec::new(),
             expr_types: HashMap::new(),
             result_projections: HashMap::new(),
             preserve_result_exprs: HashSet::new(),
@@ -5052,6 +5057,7 @@ impl<'a> Checker<'a> {
         }
         self.validate_recursive_generic_specializations();
         self.revisit_clone_answers();
+        self.verify_implementation_throws();
 
         let suspend_summaries = self.build_suspend_summaries(program);
         let callable_capability_effects = self.build_capability_summaries(program);
@@ -9998,6 +10004,14 @@ impl<'a> Checker<'a> {
                 continue;
             }
 
+            self.require_throws_within(
+                &supplied.throws,
+                &method.throws,
+                supplied.span,
+                &method.name,
+                abstract_name.clone(),
+            );
+
             // An abstract class's requirement is signature-only: nothing is
             // replaced, so `#override` is unnecessary there — a warning, not
             // an obligation.
@@ -10206,6 +10220,9 @@ impl<'a> Checker<'a> {
         if self.invalid_json_codec_implementations.contains(&at) {
             return;
         }
+        if self.native_clone == Some(contract) {
+            self.require_clone_throws_nothing(Type::of(Base::Class(class)), at);
+        }
         let properties = self.contracts[contract as usize].properties.clone();
         let required = self.contracts[contract as usize].methods.clone();
         let contract_name = self.contracts[contract as usize].name.clone();
@@ -10391,6 +10408,14 @@ impl<'a> Checker<'a> {
         contract: &str,
         at: Span,
     ) {
+        self.require_throws_within(
+            &supplied.throws,
+            &required.throws,
+            supplied.span,
+            &supplied.name,
+            contract.to_string(),
+        );
+
         // Generic method parameter IDs are allocated independently for the
         // class and contract declarations. Compare signatures after mapping
         // each required method parameter onto its supplied counterpart.
@@ -13440,6 +13465,8 @@ impl<'a> Checker<'a> {
     /// expects something different, which is the one thing the base's type is
     /// supposed to promise.
     fn require_same_signature(&mut self, base: &MethodInfo, override_: &MethodInfo, at: Span) {
+        let owner = self.classes[base.owner as usize].name.clone();
+        self.require_throws_within(&override_.throws, &base.throws, at, &override_.name, owner);
         let same_params = base.params.len() == override_.params.len()
             && base
                 .params
@@ -18685,6 +18712,7 @@ impl<'a> Checker<'a> {
             let holds = self.is_clone_type(arg, &mut in_progress);
             if holds {
                 self.claim_clone(arg, at);
+                self.require_clone_throws_nothing(arg, at);
             }
             return holds;
         }

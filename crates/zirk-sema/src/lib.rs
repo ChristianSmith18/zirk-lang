@@ -144,6 +144,9 @@ pub mod codes {
     /// A method that replaces an inherited one without saying so, or that says
     /// so without replacing anything.
     pub const MISSING_OVERRIDE: Code = Code::new("E0428");
+    /// An implementation that can throw what the declaration it fills does
+    /// not.
+    pub const UNDECLARED_IMPLEMENTATION_THROW: Code = Code::new("E0497");
     /// A construct of the language that this phase does not implement.
     ///
     /// Distinct from [`NOT_LOWERED`]: that one is checked and merely not
