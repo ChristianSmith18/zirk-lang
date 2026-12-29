@@ -535,6 +535,7 @@ fn mutex_with_call_verifies_typed_callback_and_result_slot() {
                         value(
                             2,
                             InstKind::MutexWithCall {
+                                mode: LockMode::Exclusive,
                                 mutex: Operand(ValueId(0)),
                                 callback: Operand(ValueId(1)),
                                 layout: 0,
@@ -618,6 +619,7 @@ fn mutex_with_call_rejects_mismatched_payload_and_ordinary_callback_call() {
                         value(
                             2,
                             InstKind::MutexWithCall {
+                                mode: LockMode::Exclusive,
                                 mutex: Operand(ValueId(0)),
                                 callback: Operand(ValueId(1)),
                                 layout: 0,
@@ -675,6 +677,7 @@ fn mutex_with_call_rejects_mismatched_payload_and_ordinary_callback_call() {
             .any(|e| e.detail.contains("only be invoked by MutexWithCall"))
     );
     module.functions[0].blocks[0].instructions[2].kind = InstKind::MutexWithCall {
+        mode: LockMode::Exclusive,
         mutex: Operand(ValueId(0)),
         callback: Operand(ValueId(1)),
         layout: 0,
@@ -817,7 +820,8 @@ fn mutex_new_requires_exact_payload_type_and_rooted_destination() {
                 value(
                     1,
                     InstKind::MutexNew {
-                        payload: Operand(ValueId(0)),
+                        kind: SyncKind::Mutex,
+                        payload: Some(Operand(ValueId(0))),
                         mutex_type: 0,
                         object_slot: SlotId(0),
                     },
@@ -847,7 +851,8 @@ fn mutex_new_requires_exact_payload_type_and_rooted_destination() {
     );
     module.functions[0].gc_roots.push(SlotId(0));
     module.functions[0].blocks[0].instructions[1].kind = InstKind::MutexNew {
-        payload: Operand(ValueId(0)),
+        kind: SyncKind::Mutex,
+        payload: Some(Operand(ValueId(0))),
         mutex_type: 0,
         object_slot: SlotId(99),
     };
@@ -858,7 +863,8 @@ fn mutex_new_requires_exact_payload_type_and_rooted_destination() {
             .any(|e| e.detail.contains("destination slot does not exist"))
     );
     module.functions[0].blocks[0].instructions[1].kind = InstKind::MutexNew {
-        payload: Operand(ValueId(0)),
+        kind: SyncKind::Mutex,
+        payload: Some(Operand(ValueId(0))),
         mutex_type: 99,
         object_slot: SlotId(0),
     };

@@ -1112,6 +1112,9 @@ fn browser_extern_capability_message(name: &str) -> String {
     if name.starts_with("zirk_network_") {
         return "native network host access is unavailable in the browser".into();
     }
+    if name.starts_with("zirk_rt_system_") {
+        return "process information is unavailable in the browser".into();
+    }
     format!("extern `{name}` is unavailable in the browser")
 }
 
@@ -1167,7 +1170,10 @@ fn is_browser_intrinsic(name: &str) -> bool {
     }
     matches!(
         name,
-        "zirk_rt_array_from_list" | "zirk_rt_map_sorted_keys" | "zirk_rt_set_sorted_elements"
+        "zirk_rt_array_from_list"
+            | "zirk_rt_index_error_raised"
+            | "zirk_rt_map_sorted_keys"
+            | "zirk_rt_set_sorted_elements"
     )
 }
 
@@ -1226,7 +1232,8 @@ fn excluded_feature(kind: &InstKind) -> (String, String) {
         "DependentFrom" => "dependent references",
         name if name.starts_with("Atomic") => "managed `Atomic<T>` operations",
         "PinObject" | "UnpinObject" => "pinning",
-        "MutexAcquire" | "MutexRelease" => "synchronization locks",
+        "MutexAcquire" | "MutexRelease" | "MutexNew" | "MutexWithCall" | "OnceInit"
+        | "SyncGate" => "synchronization locks",
         name if name.starts_with("Channel") => "channels",
         name if name.starts_with("Pointer") => "`Pointer<T>` operations",
         name if name.starts_with("Weak") => "`Weak<T>`",
@@ -2111,6 +2118,15 @@ impl<'module> Interpreter<'module> {
                 self.frames[frame_index].instruction += 1;
                 // The preflight sees only the calls reachable from `main`
                 // directly; a `Clock` value reads the host through methods.
+                if let InstKind::Call { callee, .. } = &instruction.kind
+                    && callee.starts_with("zirk_rt_system_")
+                {
+                    return ExecutionResult::CapabilityFailure(CapabilityFailure {
+                        code: "ZB002".into(),
+                        message: "process information is unavailable in the browser".into(),
+                        span: Some(instruction.span),
+                    });
+                }
                 if let InstKind::Call { callee, .. } = &instruction.kind
                     && is_host_clock_extern(callee)
                 {
@@ -4125,6 +4141,21 @@ impl<'module> Interpreter<'module> {
                 };
                 self.collection_length_value(length, instruction.ty)
                     .map(Some)
+            }
+            InstKind::IndexOutside { receiver, index } => {
+                let id = self.heap_operand(frame_index, *receiver)?;
+                let index = self.integer_operand(frame_index, *index)?;
+                let length = match self.heap.get(id) {
+                    Some(HeapEntry::Array(values)) | Some(HeapEntry::List(values)) => values.len(),
+                    _ => {
+                        return Err(ExecutionFault::Internal(
+                            "index check receiver is not an array or list".into(),
+                        ));
+                    }
+                };
+                let outside =
+                    zirk_runtime_core::collections::element_index(length, index).is_none();
+                Ok(Some(Value::Boolean(outside)))
             }
             InstKind::ArrayListLoad { receiver, index }
             | InstKind::ArrayLoadInBounds { receiver, index } => {
@@ -6917,6 +6948,10 @@ impl<'module> Interpreter<'module> {
         if name.starts_with("zirk_float_") {
             return self.execute_float_intrinsic(name, arguments, ty);
         }
+        // The report of an uncaught exception names its class already.
+        if name == "zirk_rt_index_error_raised" {
+            return Ok(Value::Void);
+        }
         // No timer wait parks here, so there is nothing to count or wake.
         if is_timer_signal_extern(name) {
             return self.int_result(0, ty, name);
@@ -9383,6 +9418,14 @@ impl<'module> Interpreter<'module> {
                 }
                 Ok(Value::Void)
             }
+            "zirk_str_slice_outside" => {
+                let start = self.integer_from_value(arguments.get(1))?;
+                let end = self.integer_from_value(arguments.get(2))?;
+                let step = self.integer_from_value(arguments.get(3))?;
+                Ok(Value::Boolean(zirk_runtime_core::text::slice_outside(
+                    &text, start, end, step,
+                )))
+            }
             "zirk_str_slice" => {
                 let start = self.integer_from_value(arguments.get(1))?;
                 let end = self.integer_from_value(arguments.get(2))?;
@@ -11667,6 +11710,7 @@ pub fn instruction_support(instruction: &InstKind) -> BrowserSupport {
         | InstKind::JsonStreamWriterCancel { .. }
         | InstKind::SetNew { .. }
         | InstKind::ArrayListLoad { .. }
+        | InstKind::IndexOutside { .. }
         | InstKind::ArrayListStore { .. }
         | InstKind::ArrayLoadInBounds { .. }
         | InstKind::ArrayStoreInBounds { .. }
@@ -11719,7 +11763,9 @@ pub fn instruction_support(instruction: &InstKind) -> BrowserSupport {
         | InstKind::BorrowViewFieldLoad { .. }
         | InstKind::BorrowViewFieldStore { .. }
         | InstKind::MutexNew { .. }
-        | InstKind::MutexWithCall { .. } => BrowserSupport::Excluded,
+        | InstKind::MutexWithCall { .. }
+        | InstKind::OnceInit { .. }
+        | InstKind::SyncGate { .. } => BrowserSupport::Excluded,
         // Long-lived application services are hosted by the native executor
         // and have no browser lifecycle supervisor.
         InstKind::ServiceStart { .. } | InstKind::ServiceReady { .. } => BrowserSupport::Excluded,

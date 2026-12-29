@@ -3912,6 +3912,7 @@ dependencies = [
  "chrono",
  "chrono-tz",
  "regex",
+ "serde",
  "serde_json",
  "unicode-security",
  "unicode-segmentation",

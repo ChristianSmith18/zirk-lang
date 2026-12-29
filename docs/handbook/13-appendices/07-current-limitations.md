@@ -214,8 +214,8 @@ Current high-impact delivery limits include:
   cooperative at runtime safe points and interruptible waits; it does not
   preempt arbitrary loops or blocking native calls. The runtime's `Transfer`
   / `Share` and effect checks do not yet establish general end-to-end race
-  freedom. `RwLock`, `Semaphore`, `Barrier`, `Once`, and `ConditionVariable` are
-  not available as source APIs. Native `Thread.run(fn)` is available on supported 64-bit targets
+  freedom. `std.sync`'s primitives work inside one executor only, and
+  `ConditionVariable` is not available. Native `Thread.run(fn)` is available on supported 64-bit targets
   with a 64-worker/1,024-queued-callback bound;
   blocking FFI calls without a proven collector transition remain rejected.
   Source `Atomic<T>` supports Boolean
@@ -229,9 +229,8 @@ Current high-impact delivery limits include:
   Cross-compilation does not establish complete concurrency support on every
   target. Background and service APIs are public and tested. Shutdown drains
   and reports unfinished work according to the owning runtime component; it
-  does not forcibly terminate arbitrary running native work. `Thread<T>`,
-  `RwLock<T>`, `Semaphore`, `Barrier`, `Once<T>`, and `ConditionVariable` remain
-  unavailable as source APIs. Windows execution evidence covers x86_64 CI only; other
+  does not forcibly terminate arbitrary running native work. `Thread<T>` and
+  `ConditionVariable` remain unavailable as source APIs. Windows execution evidence covers x86_64 CI only; other
   non-host target builds remain compile-only unless separately recorded.
 - Other standard-library, packaging, developer-tooling, decorator, and public
   documentation surfaces are specified ahead of full compiler/runtime

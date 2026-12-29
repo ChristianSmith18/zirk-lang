@@ -1497,16 +1497,9 @@ fn an_array_access_and_a_loop_poll_call_nothing_while_all_is_well() {
     for symbol in ["@zirk_rt_array_element", "@zirk_rt_array_length"] {
         assert!(!body.contains(symbol), "`{symbol}` is not called:\n{body}");
     }
-    // The check is the module's own, inlined by an optimized build.
-    assert!(body.contains("call ptr @zirk.array.element"), "{body}");
-    let definition = ir
-        .find("define internal ptr @zirk.array.element(")
-        .expect("the check is defined");
-    let check = ir[definition..].split("\n}").next().expect("a whole body");
-    assert!(
-        check.contains("call void @zirk_rt_index_out_of_bounds"),
-        "{check}"
-    );
+    // The check is written in the function and raises ahead of the access.
+    assert!(body.contains("br i1 %index_outside"), "{body}");
+    assert!(body.contains("$raise$"), "{body}");
 }
 
 // --- Exact base-ten `Decimal` ---------------------------------------------
@@ -2799,8 +2792,8 @@ fn borrowed_view_raw_llvm_emission_fails_closed_until_payload_lowering_exists() 
 #[test]
 fn mutex_with_emits_runtime_adapter_result_and_rooted_nested_captures() {
     use zirk_ir::{
-        Block, BlockId, ClosureLayout, Function, InstKind, Instruction, IntWidth, IrType, Module,
-        ObjectField, Slot, SlotId, ValueId, ValueLayout,
+        Block, BlockId, ClosureLayout, Function, InstKind, Instruction, IntWidth, IrType, LockMode,
+        Module, ObjectField, Slot, SlotId, ValueId, ValueLayout,
     };
     let span = zirk_diagnostics::Span::empty(0);
     let payload = IrType::Value(1);
@@ -2846,6 +2839,7 @@ fn mutex_with_emits_runtime_adapter_result_and_rooted_nested_captures() {
                         Instruction {
                             result: Some(ValueId(3)),
                             kind: InstKind::MutexWithCall {
+                                mode: LockMode::Exclusive,
                                 mutex: zirk_ir::Operand(ValueId(0)),
                                 callback: zirk_ir::Operand(ValueId(2)),
                                 layout: 0,
@@ -2973,7 +2967,7 @@ fn mutex_with_emits_runtime_adapter_result_and_rooted_nested_captures() {
 fn mutex_new_emits_typed_allocation_and_roots_nested_payload_references() {
     use zirk_ir::{
         Block, BlockId, Function, InstKind, Instruction, IntWidth, IrType, Module, ObjectField,
-        Slot, SlotId, ValueId, ValueLayout,
+        Slot, SlotId, SyncKind, ValueId, ValueLayout,
     };
     let span = zirk_diagnostics::Span::empty(0);
     let payload = IrType::Value(0);
@@ -2999,7 +2993,8 @@ fn mutex_new_emits_typed_allocation_and_roots_nested_payload_references() {
                     Instruction {
                         result: Some(ValueId(1)),
                         kind: InstKind::MutexNew {
-                            payload: zirk_ir::Operand(ValueId(0)),
+                            kind: SyncKind::Mutex,
+                            payload: Some(zirk_ir::Operand(ValueId(0))),
                             mutex_type: 0,
                             object_slot: SlotId(0),
                         },
@@ -3047,8 +3042,8 @@ fn mutex_new_emits_typed_allocation_and_roots_nested_payload_references() {
 #[test]
 fn borrowed_value_field_projection_emits_typed_gep_access() {
     use zirk_ir::{
-        Block, BlockId, ClosureLayout, Function, InstKind, Instruction, IntWidth, IrType, Module,
-        ObjectField, Slot, SlotId, ValueId, ValueLayout,
+        Block, BlockId, ClosureLayout, Function, InstKind, Instruction, IntWidth, IrType, LockMode,
+        Module, ObjectField, Slot, SlotId, ValueId, ValueLayout,
     };
     let span = zirk_diagnostics::Span::empty(0);
     let payload = IrType::Value(0);
@@ -3084,6 +3079,7 @@ fn borrowed_value_field_projection_emits_typed_gep_access() {
                         Instruction {
                             result: Some(ValueId(2)),
                             kind: InstKind::MutexWithCall {
+                                mode: LockMode::Exclusive,
                                 mutex: zirk_ir::Operand(ValueId(0)),
                                 callback: zirk_ir::Operand(ValueId(1)),
                                 layout: 0,

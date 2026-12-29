@@ -1,0 +1,104 @@
+package std.sync;
+
+// Stable import names for the compiler-owned synchronization types. A lock
+// hands out its protected value only through a closure, so the compiler checks
+// each of those calls itself.
+share type Mutex<T> = Mutex<T>;
+share type Atomic<T> = Atomic<T>;
+share type RwLock<T> = __ZirkRwLock<T>;
+share type Once<T> = __ZirkOnce<T>;
+
+share enum SemaphoreError {
+    Closed,
+    // `try_acquire` found no free permit.
+    Unavailable,
+}
+
+share enum BarrierWait {
+    Leader,
+    Follower,
+    Broken,
+}
+
+// The permit one acquisition holds. Closing it returns exactly one slot, so
+// `match semaphore.acquire() with permit { ... }` releases it on every exit.
+share class SemaphorePermit implements Resource<Error> {
+    private inmut gate: __ZirkSemaphore;
+    private mut released: Boolean;
+
+    construct(gate: __ZirkSemaphore) {
+        this.gate = gate;
+        this.released = false;
+    }
+
+    close(): Result<Void, Error> {
+        if ! this.released {
+            this.released = true;
+            this.gate.release();
+        }
+        return Ok(this.nothing());
+    }
+
+    is_closed(): Boolean {
+        return this.released;
+    }
+
+    private nothing(): Void {
+        return;
+    }
+}
+
+// A bounded set of permits, given to waiters in arrival order.
+share class Semaphore {
+    private inmut gate: __ZirkSemaphore;
+
+    construct(permits: Int64) {
+        this.gate = __ZirkSemaphore(permits);
+    }
+
+    // Waits for a permit.
+    acquire(): Result<SemaphorePermit, SemaphoreError> {
+        if this.gate.acquire() == 0 {
+            return Ok(SemaphorePermit(this.gate));
+        }
+        return Error(SemaphoreError.Closed);
+    }
+
+    // Takes a free permit without waiting, or answers `Unavailable`.
+    try_acquire(): Result<SemaphorePermit, SemaphoreError> {
+        inmut status: Int32 = this.gate.try_acquire();
+        if status == 0 {
+            return Ok(SemaphorePermit(this.gate));
+        }
+        if status == 5 {
+            return Error(SemaphoreError.Unavailable);
+        }
+        return Error(SemaphoreError.Closed);
+    }
+
+    // Rejects every later acquisition and wakes the waiters.
+    close(): Void {
+        this.gate.close();
+    }
+}
+
+// A meeting point for a fixed number of tasks, reusable generation after
+// generation until one of its waiters is cancelled.
+share class Barrier {
+    private inmut gate: __ZirkBarrier;
+
+    construct(participants: Int64) {
+        this.gate = __ZirkBarrier(participants);
+    }
+
+    wait(): BarrierWait {
+        inmut status: Int32 = this.gate.wait();
+        if status == 0 {
+            return BarrierWait.Leader;
+        }
+        if status == 5 {
+            return BarrierWait.Follower;
+        }
+        return BarrierWait.Broken;
+    }
+}

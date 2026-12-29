@@ -176,6 +176,7 @@ const RUNTIME: &[(&str, &str)] = &[
     ("zirk_str_from_u8", ".z"),
     ("zirk_str_is_ascii", "z."),
     ("zirk_str_is_empty", "z."),
+    ("zirk_str_slice_outside", "z...."),
     ("zirk_str_starts_with", "z.."),
 ];
 

@@ -101,11 +101,7 @@ fn jam_of(
     if before.len() + body.len() + after.len() + 2 != of.blocks.len() {
         return None;
     }
-    let size = of
-        .blocks
-        .iter()
-        .map(|&id| shape.block(id).instructions.len())
-        .sum::<usize>();
+    let size = of.blocks.iter().map(|&id| shape.size(id)).sum::<usize>();
     if size > JAM_SIZE {
         return None;
     }

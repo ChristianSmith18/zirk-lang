@@ -139,6 +139,7 @@ fn stays_in_frame(kind: &InstKind) -> bool {
             | InstKind::Unary { .. }
             | InstKind::Binary { .. }
             | InstKind::CheckedArithmetic { .. }
+            | InstKind::IndexOutside { .. }
             | InstKind::IntCast(_)
             | InstKind::Retype(_)
             | InstKind::Keep(_)

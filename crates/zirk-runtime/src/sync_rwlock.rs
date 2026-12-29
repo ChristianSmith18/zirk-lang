@@ -163,7 +163,8 @@ impl<T> CooperativeRwLock<T> {
             let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
             match kind {
                 WaitKind::Read => {
-                    debug_assert!(state.readers.remove(&owner));
+                    let removed = state.readers.remove(&owner);
+                    debug_assert!(removed);
                 }
                 WaitKind::Write => {
                     debug_assert_eq!(state.writer, Some(owner));
@@ -278,6 +279,17 @@ mod tests {
             lock.with_write(|value| *value),
             Err(RwLockError::OutsideTask)
         );
+    }
+
+    #[test]
+    fn a_writer_follows_readers_that_left() {
+        let lock = CooperativeRwLock::new(1);
+        run(move || {
+            assert_eq!(lock.with_read(|value| *value), Ok(1));
+            assert_eq!(lock.with_read(|value| *value), Ok(1));
+            assert_eq!(lock.with_write(|value| *value), Ok(1));
+            0
+        });
     }
 
     #[test]

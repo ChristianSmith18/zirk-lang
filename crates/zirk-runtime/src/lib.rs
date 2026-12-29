@@ -125,12 +125,13 @@ mod set;
 mod short_copy;
 mod stack_limit;
 mod string;
-#[allow(dead_code)] // Runtime-only foundation; no language or ABI surface yet.
+#[allow(dead_code)] // Some operations are only reached by runtime tests.
 mod sync_mutex;
-#[allow(dead_code)] // Runtime-only foundation; no language or ABI surface yet.
+#[allow(dead_code)] // Some operations are only reached by runtime tests.
 mod sync_primitives;
-#[allow(dead_code)] // Internal foundation until the language ABI is lowered.
+#[allow(dead_code)] // Some operations are only reached by runtime tests.
 mod sync_rwlock;
+mod system;
 mod table;
 // `task` and `timer` back `crate::executor`; a few of their items (cancel
 // flags, `TimedOut`, `WaitReason::Timer` inspection) are only read once the
@@ -213,7 +214,7 @@ pub use string::{
     zirk_str_from_i8, zirk_str_from_i16, zirk_str_from_i32, zirk_str_from_i64, zirk_str_from_i128,
     zirk_str_from_u8, zirk_str_from_u16, zirk_str_from_u32, zirk_str_from_u64, zirk_str_from_u128,
     zirk_str_from_utf8, zirk_str_grapheme_len_at, zirk_str_grapheme_slice, zirk_str_hash,
-    zirk_str_is_ascii, zirk_str_repeat, zirk_str_set, zirk_str_slice,
+    zirk_str_is_ascii, zirk_str_repeat, zirk_str_set, zirk_str_slice, zirk_str_slice_outside,
 };
 
 /// Initializes the runtime before running `main`.

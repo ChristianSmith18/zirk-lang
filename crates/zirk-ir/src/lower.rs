@@ -21,6 +21,7 @@ use std::collections::{HashMap, HashSet, VecDeque, hash_map::DefaultHasher};
 use std::hash::{Hash, Hasher};
 use zirk_ast as ast;
 use zirk_diagnostics::Span;
+mod system;
 mod testing;
 
 use zirk_sema::{
@@ -629,7 +630,7 @@ pub fn lower(program: &ast::Program, checked: &CheckedProgram) -> Module {
     module.mutex_types = checked
         .mutex_types
         .iter()
-        .map(|&payload| ir_type(payload, instance_base, enum_instance_base, checked))
+        .map(|cell| ir_type(cell.payload, instance_base, enum_instance_base, checked))
         .collect();
 
     // `checked.weak_types` is pushed first, in the same order, for the same
@@ -790,6 +791,7 @@ pub fn lower(program: &ast::Program, checked: &CheckedProgram) -> Module {
     }
 
     module.externs.extend(temporal_library::externs());
+    module.externs.extend(system::externs());
 
     module.externs.extend([
         ExternFn {
@@ -886,6 +888,21 @@ pub fn lower(program: &ast::Program, checked: &CheckedProgram) -> Module {
         },
         // `s[start:end:step]` (roadmap Phase 7, `String` slicing):
         // `i64::MIN` marks a part the source left out.
+        ExternFn {
+            name: "zirk_rt_index_error_raised".to_string(),
+            params: Vec::new(),
+            return_type: IrType::Void,
+        },
+        ExternFn {
+            name: "zirk_str_slice_outside".to_string(),
+            params: vec![
+                IrType::String,
+                IrType::Int(IntWidth::I64),
+                IrType::Int(IntWidth::I64),
+                IrType::Int(IntWidth::I64),
+            ],
+            return_type: IrType::Boolean,
+        },
         ExternFn {
             name: "zirk_str_slice".to_string(),
             params: vec![
@@ -4198,7 +4215,6 @@ enum UnaryTypeTable {
     Job,
     Channel,
     Atomic,
-    Mutex,
     Pointer,
     Weak,
     NativeSlice,
@@ -4221,7 +4237,6 @@ fn materialize_unary_type(
         UnaryTypeTable::Job => checked.job_types.get(id as usize),
         UnaryTypeTable::Channel => checked.channel_types.get(id as usize),
         UnaryTypeTable::Atomic => checked.atomic_types.get(id as usize),
-        UnaryTypeTable::Mutex => checked.mutex_types.get(id as usize),
         UnaryTypeTable::Pointer => checked.pointer_types.get(id as usize),
         UnaryTypeTable::Weak => checked.weak_types.get(id as usize),
         UnaryTypeTable::NativeSlice => checked.native_slice_types.get(id as usize),
@@ -4239,7 +4254,6 @@ fn materialize_unary_type(
         UnaryTypeTable::Job => &mut checked.job_types,
         UnaryTypeTable::Channel => &mut checked.channel_types,
         UnaryTypeTable::Atomic => &mut checked.atomic_types,
-        UnaryTypeTable::Mutex => &mut checked.mutex_types,
         UnaryTypeTable::Pointer => &mut checked.pointer_types,
         UnaryTypeTable::Weak => &mut checked.weak_types,
         UnaryTypeTable::NativeSlice => &mut checked.native_slice_types,
@@ -4261,6 +4275,25 @@ fn materialize_unary_type(
                 id as usize
             }) as u32,
     )
+}
+
+/// [`materialize_unary_type`] for a synchronization type, whose kind is part
+/// of its identity.
+fn materialize_sync_type(
+    checked: &mut CheckedProgram,
+    id: u32,
+    substitution: &HashMap<u32, Type>,
+) -> Option<u32> {
+    let cell = checked.mutex_types.get(id as usize).copied()?;
+    let cell = zirk_sema::SyncCell {
+        payload: materialize_specialized_type(checked, cell.payload, substitution),
+        ..cell
+    };
+    let found = checked.mutex_types.iter().position(|other| *other == cell);
+    Some(found.unwrap_or_else(|| {
+        checked.mutex_types.push(cell);
+        checked.mutex_types.len() - 1
+    }) as u32)
 }
 
 fn materialize_specialized_type(
@@ -4509,8 +4542,7 @@ fn materialize_specialized_type(
             Base::Atomic(id)
         }
         Base::Mutex(id) => {
-            let Some(id) = materialize_unary_type(checked, UnaryTypeTable::Mutex, id, substitution)
-            else {
+            let Some(id) = materialize_sync_type(checked, id, substitution) else {
                 return ty;
             };
             Base::Mutex(id)
@@ -4802,12 +4834,13 @@ fn substitute_specialized_type(
             )
             .map(|id| Type::of(Base::Atomic(id)))
         }),
-        Base::Mutex(id) => checked.mutex_types.get(id as usize).and_then(|inner| {
-            find_type(
-                &checked.mutex_types,
-                substitute_specialized_type(checked, *inner, substitution),
-            )
-            .map(|id| Type::of(Base::Mutex(id)))
+        Base::Mutex(id) => checked.mutex_types.get(id as usize).and_then(|cell| {
+            let payload = substitute_specialized_type(checked, cell.payload, substitution);
+            checked
+                .mutex_types
+                .iter()
+                .position(|other| other.kind == cell.kind && other.payload == payload)
+                .map(|id| Type::of(Base::Mutex(id as u32)))
         }),
         Base::Pointer(id) => checked.pointer_types.get(id as usize).and_then(|inner| {
             find_type(
@@ -4982,7 +5015,7 @@ fn type_contains_param(checked: &CheckedProgram, ty: Type, seen: &mut HashSet<(u
         Base::Job(id) => contains(checked.job_types[id as usize], seen),
         Base::Channel(id) => contains(checked.channel_types[id as usize], seen),
         Base::Atomic(id) => contains(checked.atomic_types[id as usize], seen),
-        Base::Mutex(id) => contains(checked.mutex_types[id as usize], seen),
+        Base::Mutex(id) => contains(checked.mutex_types[id as usize].payload, seen),
         Base::Pointer(id) => contains(checked.pointer_types[id as usize], seen),
         Base::Weak(id) => contains(checked.weak_types[id as usize], seen),
         Base::NativeSlice(id) => contains(checked.native_slice_types[id as usize], seen),
@@ -6245,7 +6278,10 @@ impl<'a> TypeNames for TypeNamesResolver<'a> {
         self.0.atomic_types[id as usize]
     }
     fn mutex_element(&self, id: u32) -> Type {
-        self.0.mutex_types[id as usize]
+        self.0.mutex_types[id as usize].payload
+    }
+    fn sync_kind(&self, id: u32) -> zirk_sema::SyncKind {
+        self.0.mutex_types[id as usize].kind
     }
     fn class_name(&self, id: u32) -> String {
         self.0.classes[id as usize].name.clone()
@@ -7197,14 +7233,18 @@ impl<'a> FunctionLowering<'a> {
                 return Type::of(Base::Atomic(id));
             }
 
-            if reference.name == "Mutex" {
-                let payload = self.resolve_written_type_with_nullability(&reference.arguments[0]);
+            if let Some(kind) = zirk_sema::SyncKind::from_name(&reference.name) {
+                let payload = match reference.arguments.first() {
+                    Some(argument) => self.resolve_written_type_with_nullability(argument),
+                    None => Type::of(Base::Int(zirk_sema::IntWidth::I64)),
+                };
+                let cell = zirk_sema::SyncCell { kind, payload };
                 let id = self
                     .checked
                     .mutex_types
                     .iter()
-                    .position(|&ty| ty == payload)
-                    .expect("the checker interned every Mutex<T> it type-checked")
+                    .position(|&other| other == cell)
+                    .expect("the checker interned every synchronization type it checked")
                     as u32;
                 return Type::of(Base::Mutex(id));
             }
@@ -9541,6 +9581,7 @@ impl<'a> FunctionLowering<'a> {
                     let index_ty = IrType::Int(IntWidth::I64);
                     let index = self.lower_expr_as(&index_expr.index, index_ty);
                     let index_slot = self.spill(index, index_ty, span);
+                    self.guard_index(receiver_slot, receiver_ty, index_slot, span);
                     let receiver = self.emit(InstKind::Load(receiver_slot), receiver_ty, span);
                     let index = self.emit(InstKind::Load(index_slot), index_ty, span);
                     let value = self.emit(InstKind::Load(value_slot), value_ty, span);
@@ -9859,6 +9900,9 @@ impl<'a> FunctionLowering<'a> {
                         self.spill(index_operand, IrType::Int(IntWidth::I64), stmt.span);
                     let element_ty = self.array_list_element_type(receiver_ty);
                     let value = self.lower_expr_as(&stmt.value, element_ty);
+                    let value_slot = self.spill(value, element_ty, stmt.span);
+                    self.guard_index(receiver_slot, receiver_ty, index_slot, stmt.span);
+                    let value = self.emit(InstKind::Load(value_slot), element_ty, stmt.span);
                     let receiver = self.emit(InstKind::Load(receiver_slot), receiver_ty, stmt.span);
                     let index = self.emit(
                         InstKind::Load(index_slot),
@@ -12458,10 +12502,15 @@ impl<'a> FunctionLowering<'a> {
                 self.lower_mutex_with_call(e, span)
             }
 
+            ast::Expr::Call(e) if self.checked.sync_gate_calls.contains_key(&e.span) => {
+                self.lower_sync_gate(e, span)
+            }
+
             ast::Expr::Call(e)
                 if !self.is_parallel_each_call(e)
                     && !self.is_atomic_call(e)
                     && !self.checked.mutex_with_calls.contains_key(&e.span)
+                    && !self.checked.sync_gate_calls.contains_key(&e.span)
                     && !self.is_concurrent_detach_call(e)
                     && !matches!(
                         &*e.callee,
@@ -12621,7 +12670,7 @@ impl<'a> FunctionLowering<'a> {
                     return self.emit(InstKind::Undefined, IrType::Void, span);
                 }
 
-                if self.is_mutex_constructor_call(e) {
+                if self.checked.sync_constructions.contains(&e.span) {
                     return self.lower_mutex_construction(e, span);
                 }
                 if self.is_atomic_call(e) {
@@ -12752,6 +12801,32 @@ impl<'a> FunctionLowering<'a> {
                     };
                 }
                 if let Some(&callee) = self.checked.host_clock_reads.get(&e.span) {
+                    // The compiler runs on the host, so it answers for it here.
+                    let host = match callee {
+                        "std.system/host_os" => Some(zirk_runtime_core::platform::os_code()),
+                        "std.system/host_arch" => Some(zirk_runtime_core::platform::arch_code()),
+                        "std.system/host_abi" => Some(zirk_runtime_core::platform::abi_code()),
+                        _ => None,
+                    };
+                    if let Some(code) = host {
+                        return self.const_int_at(
+                            i128::from(code),
+                            IrType::Int(IntWidth::I64),
+                            span,
+                        );
+                    }
+                    if let Some(function) = system::externs().find(|f| f.name == callee) {
+                        let args = self.lower_typed_args(&e.args, &function.params);
+                        let kind = InstKind::Call {
+                            callee: function.name,
+                            args,
+                        };
+                        if function.return_type != IrType::Void {
+                            return self.emit(kind, function.return_type, span);
+                        }
+                        self.emit_effect(kind, span);
+                        return self.emit(InstKind::Undefined, IrType::Void, span);
+                    }
                     // A `Duration` argument is its nanoseconds.
                     let args = vec![IrType::Int(IntWidth::I64); e.args.len()];
                     let args = self.lower_typed_args(&e.args, &args);
@@ -16764,17 +16839,6 @@ impl<'a> FunctionLowering<'a> {
         }
     }
 
-    fn is_mutex_constructor_call(&self, call: &ast::CallExpr) -> bool {
-        matches!(&*call.callee, ast::Expr::Path(name) if name.name == "Mutex")
-            && !self.checked.functions.contains_key("Mutex")
-            && !self.scopes.iter().any(|scope| scope.contains_key("Mutex"))
-            && self
-                .checked
-                .expr_types
-                .get(&call.span)
-                .is_some_and(|ty| matches!(ty.base, zirk_sema::Base::Mutex(_)))
-    }
-
     fn atomic_receiver_type(&self, receiver: &ast::Expr) -> Option<IrType> {
         if let Some(ty) = self.checked.expr_types.get(&receiver.span()) {
             let ir = self.ir_type(*ty);
@@ -16800,14 +16864,18 @@ impl<'a> FunctionLowering<'a> {
             unreachable!("sema records Mutex<T> for its constructor")
         };
         let payload_ty = self.module.mutex_types[mutex_type as usize];
-        let payload = self.lower_expr_as(&call.args[0].value, payload_ty);
-        let payload_slot = self.spill(payload, payload_ty, call.args[0].value.span());
-        let payload = self.emit(InstKind::Load(payload_slot), payload_ty, span);
+        let kind = self.checked.mutex_types[mutex_type as usize].kind;
+        let payload = call.args.first().map(|argument| {
+            let payload = self.lower_expr_as(&argument.value, payload_ty);
+            let slot = self.spill(payload, payload_ty, argument.value.span());
+            self.emit(InstKind::Load(slot), payload_ty, span)
+        });
         let object_slot = self.declare_slot("<mutex>", IrType::Mutex(mutex_type), span);
         let status = self.emit(
             InstKind::MutexNew {
                 payload,
                 mutex_type,
+                kind,
                 object_slot,
             },
             IrType::Int(IntWidth::I32),
@@ -16835,7 +16903,12 @@ impl<'a> FunctionLowering<'a> {
             .checked
             .native_exceptions
             .expect("native errors are registered");
-        self.throw_native_failure(native.invalid_argument, "mutex allocation failed", span);
+        let message = match kind {
+            zirk_sema::SyncKind::Semaphore => "a Semaphore needs a permit count of zero or more",
+            zirk_sema::SyncKind::Barrier => "a Barrier needs at least one participant",
+            _ => "synchronization cell allocation failed",
+        };
+        self.throw_native_failure(native.invalid_argument, message, span);
         self.current = success;
         self.emit(InstKind::Load(object_slot), IrType::Mutex(mutex_type), span)
     }
@@ -17398,18 +17471,59 @@ impl<'a> FunctionLowering<'a> {
 
     fn lower_mutex_with_call(&mut self, call: &ast::CallExpr, span: Span) -> Operand {
         let ast::Expr::Field(field) = &*call.callee else {
-            unreachable!("sema records only direct Mutex.with calls")
+            unreachable!("sema records only direct lock calls")
         };
         let mutex_type = self.checked.mutex_with_calls[&call.span];
+        let kind = self.checked.mutex_types[mutex_type as usize].kind;
+        let mode = match (kind, field.name.name.as_str()) {
+            (zirk_sema::SyncKind::RwLock, "read") => LockMode::Read,
+            (zirk_sema::SyncKind::RwLock, "write") => LockMode::Write,
+            (zirk_sema::SyncKind::Once, _) => LockMode::OnceRead,
+            _ => LockMode::Exclusive,
+        };
         let handle_ty = IrType::Mutex(mutex_type);
         let handle_value = self.lower_expr_as(&field.object, handle_ty);
         let handle_slot = self.spill(handle_value, handle_ty, field.object.span());
-        let callback = self.lower_expr(&call.args[0].value);
+        // `Once.get_or_init` passes the initializer first.
+        let initializer = (mode == LockMode::OnceRead).then(|| {
+            let callback = self.lower_expr(&call.args[0].value);
+            let IrType::Callable(layout) = self.type_of_operand(callback) else {
+                unreachable!("sema validates the Once initializer")
+            };
+            let ty = IrType::Callable(layout);
+            let slot = self.spill(callback, ty, call.args[0].value.span());
+            (slot, layout)
+        });
+        let view = &call.args[usize::from(initializer.is_some())].value;
+        let callback = self.lower_expr(view);
         let IrType::Callable(layout) = self.type_of_operand(callback) else {
-            unreachable!("sema validates the Mutex.with callback")
+            unreachable!("sema validates the lock callback")
         };
         let callback_ty = IrType::Callable(layout);
-        let callback_slot = self.spill(callback, callback_ty, call.args[0].value.span());
+        let callback_slot = self.spill(callback, callback_ty, view.span());
+
+        if let Some((init_slot, init_layout)) = initializer {
+            let once = self.emit(InstKind::Load(handle_slot), handle_ty, span);
+            let callback = self.emit(
+                InstKind::Load(init_slot),
+                IrType::Callable(init_layout),
+                span,
+            );
+            let status = self.emit(
+                InstKind::OnceInit {
+                    once,
+                    callback,
+                    layout: init_layout,
+                },
+                IrType::Int(IntWidth::I32),
+                span,
+            );
+            self.lower_sync_status(status, kind, span);
+            // The initializer's own failure arrives as a pending exception.
+            let unit = self.emit(InstKind::Undefined, IrType::Void, span);
+            self.lower_throws_check(unit, IrType::Void, span);
+        }
+
         let returns = self.module.closures[layout as usize].returns;
         let result_slot = (returns != IrType::Void)
             .then(|| self.declare_slot("<mutex_with_result>", returns, span));
@@ -17421,101 +17535,15 @@ impl<'a> FunctionLowering<'a> {
                 callback,
                 layout,
                 result_slot,
+                mode,
             },
             IrType::Int(IntWidth::I32),
             span,
         );
-        let status_slot = self.spill(status, IrType::Int(IntWidth::I32), span);
-        let status = self.emit(
-            InstKind::Load(status_slot),
-            IrType::Int(IntWidth::I32),
-            span,
-        );
-
-        let cancelled_value = self.const_int_at(3, IrType::Int(IntWidth::I32), span);
-        let cancelled = self.emit(
-            InstKind::Binary {
-                op: BinaryOp::Eq,
-                left: status,
-                right: cancelled_value,
-            },
-            IrType::Boolean,
-            span,
-        );
-        let cancel_block = self.new_block();
-        let check_status_block = self.new_block();
-        self.terminate(Terminator::Branch {
-            condition: cancelled,
-            then_block: cancel_block,
-            else_block: check_status_block,
-        });
-        self.current = cancel_block;
-        let native = self
-            .checked
-            .native_exceptions
-            .expect("built-in error classes are registered");
-        self.throw_native_failure(native.cancelled_error, "mutex wait was cancelled", span);
-
-        self.current = check_status_block;
-        let status = self.emit(
-            InstKind::Load(status_slot),
-            IrType::Int(IntWidth::I32),
-            span,
-        );
-        let internal_panic_value = self.const_int_at(4, IrType::Int(IntWidth::I32), span);
-        let internal_panic = self.emit(
-            InstKind::Binary {
-                op: BinaryOp::Eq,
-                left: status,
-                right: internal_panic_value,
-            },
-            IrType::Boolean,
-            span,
-        );
-        let panic_block = self.new_block();
-        let validate_status_block = self.new_block();
-        self.terminate(Terminator::Branch {
-            condition: internal_panic,
-            then_block: panic_block,
-            else_block: validate_status_block,
-        });
-        self.current = panic_block;
-        self.emit_first_fatal("internal panic escaped a Mutex.with callback", span);
-
-        self.current = validate_status_block;
-        let status = self.emit(
-            InstKind::Load(status_slot),
-            IrType::Int(IntWidth::I32),
-            span,
-        );
-        let zero = self.const_int_at(0, IrType::Int(IntWidth::I32), span);
-        let ok = self.emit(
-            InstKind::Binary {
-                op: BinaryOp::Eq,
-                left: status,
-                right: zero,
-            },
-            IrType::Boolean,
-            span,
-        );
-        let failure_block = self.new_block();
-        let success_block = self.new_block();
-        self.terminate(Terminator::Branch {
-            condition: ok,
-            then_block: success_block,
-            else_block: failure_block,
-        });
-        self.current = failure_block;
-        self.throw_native_failure(
-            native.invalid_argument,
-            "mutex callback could not run",
-            span,
-        );
-
-        self.current = success_block;
+        self.lower_sync_status(status, kind, span);
         // A Zirk throw is delivered through the pending-exception channel and
         // returns normally through the callback thunk. Check it after the
-        // runtime has released the mutex, before reading a possibly
+        // runtime has released the lock, before reading a possibly
         // uninitialized non-Void callback result slot.
         let unit = self.emit(InstKind::Undefined, IrType::Void, span);
         self.lower_throws_check(unit, IrType::Void, span);
@@ -17523,6 +17551,96 @@ impl<'a> FunctionLowering<'a> {
             Some(slot) => self.emit(InstKind::Load(slot), returns, span),
             None => self.emit(InstKind::Undefined, IrType::Void, span),
         }
+    }
+
+    /// A `Semaphore` or `Barrier` gate operation. The blocking ones answer
+    /// their status, which tells `std.sync` what happened.
+    fn lower_sync_gate(&mut self, call: &ast::CallExpr, span: Span) -> Operand {
+        let ast::Expr::Field(field) = &*call.callee else {
+            unreachable!("sema records only direct gate calls")
+        };
+        let gate_type = self.checked.sync_gate_calls[&call.span];
+        let kind = self.checked.mutex_types[gate_type as usize].kind;
+        let op = match field.name.name.as_str() {
+            "acquire" => GateOp::Acquire,
+            "try_acquire" => GateOp::TryAcquire,
+            "release" => GateOp::Release,
+            "close" => GateOp::Close,
+            _ => GateOp::Wait,
+        };
+        let gate_ty = IrType::Mutex(gate_type);
+        let gate = self.lower_expr_as(&field.object, gate_ty);
+        let slot = self.spill(gate, gate_ty, field.object.span());
+        let gate = self.emit(InstKind::Load(slot), gate_ty, span);
+        let status = self.emit(
+            InstKind::SyncGate { gate, op },
+            IrType::Int(IntWidth::I32),
+            span,
+        );
+        let status_slot = self.lower_sync_status(status, kind, span);
+        if matches!(op, GateOp::Release | GateOp::Close) {
+            self.emit(InstKind::Undefined, IrType::Void, span)
+        } else {
+            self.emit(
+                InstKind::Load(status_slot),
+                IrType::Int(IntWidth::I32),
+                span,
+            )
+        }
+    }
+
+    /// Raises what a synchronization runtime status reports: 1 and 2 are a
+    /// misuse, 3 a cancelled wait and 4 a runtime defect. Any other value is an
+    /// outcome, left in the returned slot.
+    fn lower_sync_status(
+        &mut self,
+        status: Operand,
+        kind: zirk_sema::SyncKind,
+        span: Span,
+    ) -> SlotId {
+        let int = IrType::Int(IntWidth::I32);
+        let status_slot = self.spill(status, int, span);
+        let native = self
+            .checked
+            .native_exceptions
+            .expect("built-in error classes are registered");
+        let name = kind.name();
+        for code in [3, 4, 1, 2] {
+            let status = self.emit(InstKind::Load(status_slot), int, span);
+            let expected = self.const_int_at(code, int, span);
+            let matched = self.emit(
+                InstKind::Binary {
+                    op: BinaryOp::Eq,
+                    left: status,
+                    right: expected,
+                },
+                IrType::Boolean,
+                span,
+            );
+            let failure = self.new_block();
+            let next = self.new_block();
+            self.terminate(Terminator::Branch {
+                condition: matched,
+                then_block: failure,
+                else_block: next,
+            });
+            self.current = failure;
+            match code {
+                3 => self.throw_native_failure(
+                    native.cancelled_error,
+                    &format!("{name} wait was cancelled"),
+                    span,
+                ),
+                4 => self.emit_first_fatal(&format!("internal panic inside a {name}"), span),
+                _ => self.throw_native_failure(
+                    native.invalid_argument,
+                    &format!("{name} operation is not allowed here"),
+                    span,
+                ),
+            }
+            self.current = next;
+        }
+        status_slot
     }
 
     fn lower_atomic_call(&mut self, call: &ast::CallExpr, span: Span) -> Operand {
@@ -23304,6 +23422,19 @@ impl<'a> FunctionLowering<'a> {
         self.scopes.push(HashMap::new());
         let exception = self.build_native_failure(class_id, message, span);
         self.emit_effect(InstKind::Throw(exception), span);
+        if self
+            .checked
+            .native_exceptions
+            .is_some_and(|native| native.index_out_of_bounds == class_id)
+        {
+            self.emit_effect(
+                InstKind::Call {
+                    callee: "zirk_rt_index_error_raised".to_string(),
+                    args: Vec::new(),
+                },
+                span,
+            );
+        }
         self.terminate(Terminator::Return(None));
         self.scopes.pop();
         Function {
@@ -38250,16 +38381,55 @@ impl<'a> FunctionLowering<'a> {
         span: Span,
     ) -> Operand {
         let element_ty = self.array_list_element_type(receiver_ty);
-        let index = self.lower_expr_as(index_expr, IrType::Int(IntWidth::I64));
-        // Index expressions may open checked-arithmetic or conditional blocks.
-        // Reload the receiver from its spill only after that control flow so
-        // its SSA definition dominates the ArrayListLoad instruction.
+        let index_ty = IrType::Int(IntWidth::I64);
+        let index = self.lower_expr_as(index_expr, index_ty);
+        let index_slot = self.spill(index, index_ty, span);
+        self.guard_index(receiver_slot, receiver_ty, index_slot, span);
+        // Index expressions and the check open blocks of their own: both
+        // operands are read again in the block that makes the access.
         let receiver = self.emit(InstKind::Load(receiver_slot), receiver_ty, span);
+        let index = self.emit(InstKind::Load(index_slot), index_ty, span);
         self.emit(
             InstKind::ArrayListLoad { receiver, index },
             element_ty,
             span,
         )
+    }
+
+    /// Raises `IndexOutOfBoundsError` unless the index held in `index` names an
+    /// element of the `Array` or `List` held in `receiver`. What is lowered
+    /// next runs only when it does.
+    fn guard_index(&mut self, receiver: SlotId, receiver_ty: IrType, index: SlotId, span: Span) {
+        let array = self.emit(InstKind::Load(receiver), receiver_ty, span);
+        let at = self.emit(InstKind::Load(index), IrType::Int(IntWidth::I64), span);
+        let outside = self.emit(
+            InstKind::IndexOutside {
+                receiver: array,
+                index: at,
+            },
+            IrType::Boolean,
+            span,
+        );
+        self.raise_index_error_if(outside, "index out of bounds", span);
+    }
+
+    fn raise_index_error_if(&mut self, condition: Operand, message: &str, span: Span) {
+        let fail = self.new_block();
+        let cont = self.new_block();
+        self.terminate(Terminator::Branch {
+            condition,
+            then_block: fail,
+            else_block: cont,
+        });
+
+        self.current = fail;
+        let native = self
+            .checked
+            .native_exceptions
+            .expect("a program that indexes registered the exception hierarchy");
+        self.throw_native_failure(native.index_out_of_bounds, message, span);
+
+        self.current = cont;
     }
 
     /// `s[start:end:step]` for `String` (roadmap Phase 7): every part is an
@@ -38331,14 +38501,27 @@ impl<'a> FunctionLowering<'a> {
             );
         }
 
-        let string = self.emit(InstKind::Load(receiver_slot), IrType::String, span);
-        let start = self.emit(InstKind::Load(start), i64_ty, span);
-        let end = self.emit(InstKind::Load(end), i64_ty, span);
-        let step = self.emit(InstKind::Load(step), i64_ty, span);
+        let parts = [start, end, step];
+        let arguments = |this: &mut Self| {
+            let mut args = vec![this.emit(InstKind::Load(receiver_slot), IrType::String, span)];
+            args.extend(parts.map(|part| this.emit(InstKind::Load(part), i64_ty, span)));
+            args
+        };
+        let args = arguments(self);
+        let outside = self.emit(
+            InstKind::Call {
+                callee: "zirk_str_slice_outside".to_string(),
+                args,
+            },
+            IrType::Boolean,
+            span,
+        );
+        self.raise_index_error_if(outside, "slice bounds out of range", span);
+        let args = arguments(self);
         self.emit(
             InstKind::Call {
                 callee: "zirk_str_slice".to_string(),
-                args: vec![string, start, end, step],
+                args,
             },
             IrType::String,
             span,
@@ -39602,11 +39785,14 @@ impl<'a> FunctionLowering<'a> {
             {
                 self.lower_project_global_subscription_call(e, expr.span());
             }
-            ast::Expr::Call(e) if self.is_mutex_constructor_call(e) => {
+            ast::Expr::Call(e) if self.checked.sync_constructions.contains(&e.span) => {
                 let _ = self.lower_mutex_construction(e, expr.span());
             }
             ast::Expr::Call(e) if self.checked.mutex_with_calls.contains_key(&e.span) => {
                 let _ = self.lower_mutex_with_call(e, expr.span());
+            }
+            ast::Expr::Call(e) if self.checked.sync_gate_calls.contains_key(&e.span) => {
+                let _ = self.lower_sync_gate(e, expr.span());
             }
             ast::Expr::Call(e) if self.checked.concurrent_each_plans.contains_key(&e.span) => {
                 let _ = self.lower_concurrent_each(e, expr.span());
@@ -42013,7 +42199,8 @@ impl<'a> FunctionLowering<'a> {
                 .project_global_subscription_calls
                 .contains_key(&call.span)
             || self.checked.mutex_with_calls.contains_key(&call.span)
-            || self.is_mutex_constructor_call(call)
+            || self.checked.sync_constructions.contains(&call.span)
+            || self.checked.sync_gate_calls.contains_key(&call.span)
         {
             return false;
         }
@@ -42599,7 +42786,7 @@ impl<'a> FunctionLowering<'a> {
         }
         if let ast::Expr::Call(call) = expr
             && (self.checked.mutex_with_calls.contains_key(&call.span)
-                || self.is_mutex_constructor_call(call)
+                || self.checked.sync_constructions.contains(&call.span)
                 || self.is_thread_run_call(call))
         {
             return self
