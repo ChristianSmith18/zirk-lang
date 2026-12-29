@@ -3849,9 +3849,9 @@ share class HTTPServer {
     }
 
     // Serves TCP connections concurrently until the shared control requests
-    // shutdown or max_requests connections (one request each) have been
-    // admitted, drains them and closes the listener. At most max_connections
-    // are open and max_handler_tasks handlers run at once.
+    // shutdown or max_requests requests have been admitted, drains them and
+    // closes the listener. At most max_connections are open and
+    // max_handler_tasks handlers run at once.
     static serve_until_shutdown(
         listener: TCPListener,
         control: HTTPServerControl,

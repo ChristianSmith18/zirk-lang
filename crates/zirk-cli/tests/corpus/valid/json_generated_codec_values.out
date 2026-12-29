@@ -1,0 +1,508 @@
+{"i8":0,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":1.0,"exact":1}
+{"i8":0,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":1.0,"exact":1}
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":1.0,"exact":1}
+{"i8":-1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":1.0,"exact":1}
+{"i8":127,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":1.0,"exact":1}
+field `i8` has an invalid numeric value
+{"i8":-128,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":1.0,"exact":1}
+field `i8` has an invalid numeric value
+field `i8` has an invalid numeric value
+field `i8` has an invalid numeric value
+field `i8` has an invalid numeric value
+field `i8` has an invalid numeric value
+field `i8` has an invalid numeric value
+field `i8` has an invalid numeric value
+field `i8` has an invalid numeric value
+field `i8` has an invalid numeric value
+field `i8` has an invalid numeric value
+field `i8` has an invalid numeric value
+field `i8` has an invalid numeric value
+field `i8` has an invalid numeric value
+field `i8` has an invalid numeric value
+field `i8` has an invalid numeric value
+field `i8` has an invalid numeric value
+field `i8` has an invalid numeric value
+field `i8` has an invalid numeric value
+field `i8` has an invalid numeric value
+field `i8` has an invalid numeric value
+JSON value does not match the declared `Numbers` fields
+field `i8` has an invalid numeric value
+field `i8` has an invalid numeric value
+field `i8` has an invalid numeric value
+field `i8` has an invalid numeric value
+JSON value does not match the declared `Numbers` fields
+JSON value does not match the declared `Numbers` fields
+JSON value does not match the declared `Numbers` fields
+JSON value does not match the declared `Numbers` fields
+JSON value does not match the declared `Numbers` fields
+{"i8":1,"i16":0,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":1.0,"exact":1}
+{"i8":1,"i16":0,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":1.0,"exact":1}
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":1.0,"exact":1}
+{"i8":1,"i16":-1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":1.0,"exact":1}
+{"i8":1,"i16":127,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":1.0,"exact":1}
+{"i8":1,"i16":128,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":1.0,"exact":1}
+{"i8":1,"i16":-128,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":1.0,"exact":1}
+{"i8":1,"i16":-129,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":1.0,"exact":1}
+{"i8":1,"i16":255,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":1.0,"exact":1}
+{"i8":1,"i16":256,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":1.0,"exact":1}
+{"i8":1,"i16":32767,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":1.0,"exact":1}
+field `i16` has an invalid numeric value
+field `i16` has an invalid numeric value
+field `i16` has an invalid numeric value
+field `i16` has an invalid numeric value
+field `i16` has an invalid numeric value
+field `i16` has an invalid numeric value
+field `i16` has an invalid numeric value
+field `i16` has an invalid numeric value
+field `i16` has an invalid numeric value
+field `i16` has an invalid numeric value
+field `i16` has an invalid numeric value
+field `i16` has an invalid numeric value
+field `i16` has an invalid numeric value
+field `i16` has an invalid numeric value
+field `i16` has an invalid numeric value
+field `i16` has an invalid numeric value
+JSON value does not match the declared `Numbers` fields
+field `i16` has an invalid numeric value
+field `i16` has an invalid numeric value
+field `i16` has an invalid numeric value
+field `i16` has an invalid numeric value
+JSON value does not match the declared `Numbers` fields
+JSON value does not match the declared `Numbers` fields
+JSON value does not match the declared `Numbers` fields
+JSON value does not match the declared `Numbers` fields
+JSON value does not match the declared `Numbers` fields
+{"i8":1,"i16":1,"i32":0,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":1.0,"exact":1}
+{"i8":1,"i16":1,"i32":0,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":1.0,"exact":1}
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":1.0,"exact":1}
+{"i8":1,"i16":1,"i32":-1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":1.0,"exact":1}
+{"i8":1,"i16":1,"i32":127,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":1.0,"exact":1}
+{"i8":1,"i16":1,"i32":128,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":1.0,"exact":1}
+{"i8":1,"i16":1,"i32":-128,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":1.0,"exact":1}
+{"i8":1,"i16":1,"i32":-129,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":1.0,"exact":1}
+{"i8":1,"i16":1,"i32":255,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":1.0,"exact":1}
+{"i8":1,"i16":1,"i32":256,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":1.0,"exact":1}
+{"i8":1,"i16":1,"i32":32767,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":1.0,"exact":1}
+{"i8":1,"i16":1,"i32":32768,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":1.0,"exact":1}
+{"i8":1,"i16":1,"i32":-32769,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":1.0,"exact":1}
+{"i8":1,"i16":1,"i32":65535,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":1.0,"exact":1}
+{"i8":1,"i16":1,"i32":65536,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":1.0,"exact":1}
+{"i8":1,"i16":1,"i32":2147483647,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":1.0,"exact":1}
+field `i32` has an invalid numeric value
+field `i32` has an invalid numeric value
+field `i32` has an invalid numeric value
+field `i32` has an invalid numeric value
+field `i32` has an invalid numeric value
+field `i32` has an invalid numeric value
+field `i32` has an invalid numeric value
+field `i32` has an invalid numeric value
+field `i32` has an invalid numeric value
+field `i32` has an invalid numeric value
+field `i32` has an invalid numeric value
+JSON value does not match the declared `Numbers` fields
+field `i32` has an invalid numeric value
+field `i32` has an invalid numeric value
+field `i32` has an invalid numeric value
+field `i32` has an invalid numeric value
+JSON value does not match the declared `Numbers` fields
+JSON value does not match the declared `Numbers` fields
+JSON value does not match the declared `Numbers` fields
+JSON value does not match the declared `Numbers` fields
+JSON value does not match the declared `Numbers` fields
+{"i8":1,"i16":1,"i32":1,"i64":0,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":1.0,"exact":1}
+{"i8":1,"i16":1,"i32":1,"i64":0,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":1.0,"exact":1}
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":1.0,"exact":1}
+{"i8":1,"i16":1,"i32":1,"i64":-1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":1.0,"exact":1}
+{"i8":1,"i16":1,"i32":1,"i64":127,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":1.0,"exact":1}
+{"i8":1,"i16":1,"i32":1,"i64":128,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":1.0,"exact":1}
+{"i8":1,"i16":1,"i32":1,"i64":-128,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":1.0,"exact":1}
+{"i8":1,"i16":1,"i32":1,"i64":-129,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":1.0,"exact":1}
+{"i8":1,"i16":1,"i32":1,"i64":255,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":1.0,"exact":1}
+{"i8":1,"i16":1,"i32":1,"i64":256,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":1.0,"exact":1}
+{"i8":1,"i16":1,"i32":1,"i64":32767,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":1.0,"exact":1}
+{"i8":1,"i16":1,"i32":1,"i64":32768,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":1.0,"exact":1}
+{"i8":1,"i16":1,"i32":1,"i64":-32769,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":1.0,"exact":1}
+{"i8":1,"i16":1,"i32":1,"i64":65535,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":1.0,"exact":1}
+{"i8":1,"i16":1,"i32":1,"i64":65536,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":1.0,"exact":1}
+{"i8":1,"i16":1,"i32":1,"i64":2147483647,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":1.0,"exact":1}
+{"i8":1,"i16":1,"i32":1,"i64":2147483648,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":1.0,"exact":1}
+{"i8":1,"i16":1,"i32":1,"i64":-2147483649,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":1.0,"exact":1}
+{"i8":1,"i16":1,"i32":1,"i64":4294967295,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":1.0,"exact":1}
+{"i8":1,"i16":1,"i32":1,"i64":4294967296,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":1.0,"exact":1}
+{"i8":1,"i16":1,"i32":1,"i64":9223372036854775807,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":1.0,"exact":1}
+field `i64` has an invalid numeric value
+{"i8":1,"i16":1,"i32":1,"i64":-9223372036854775808,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":1.0,"exact":1}
+field `i64` has an invalid numeric value
+field `i64` has an invalid numeric value
+field `i64` has an invalid numeric value
+field `i64` has an invalid numeric value
+JSON value does not match the declared `Numbers` fields
+field `i64` has an invalid numeric value
+field `i64` has an invalid numeric value
+field `i64` has an invalid numeric value
+field `i64` has an invalid numeric value
+JSON value does not match the declared `Numbers` fields
+JSON value does not match the declared `Numbers` fields
+JSON value does not match the declared `Numbers` fields
+JSON value does not match the declared `Numbers` fields
+JSON value does not match the declared `Numbers` fields
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":0,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":1.0,"exact":1}
+field `u8` has an invalid numeric value
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":1.0,"exact":1}
+field `u8` has an invalid numeric value
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":127,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":1.0,"exact":1}
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":128,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":1.0,"exact":1}
+field `u8` has an invalid numeric value
+field `u8` has an invalid numeric value
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":255,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":1.0,"exact":1}
+field `u8` has an invalid numeric value
+field `u8` has an invalid numeric value
+field `u8` has an invalid numeric value
+field `u8` has an invalid numeric value
+field `u8` has an invalid numeric value
+field `u8` has an invalid numeric value
+field `u8` has an invalid numeric value
+field `u8` has an invalid numeric value
+field `u8` has an invalid numeric value
+field `u8` has an invalid numeric value
+field `u8` has an invalid numeric value
+field `u8` has an invalid numeric value
+field `u8` has an invalid numeric value
+field `u8` has an invalid numeric value
+field `u8` has an invalid numeric value
+field `u8` has an invalid numeric value
+field `u8` has an invalid numeric value
+field `u8` has an invalid numeric value
+JSON value does not match the declared `Numbers` fields
+field `u8` has an invalid numeric value
+field `u8` has an invalid numeric value
+field `u8` has an invalid numeric value
+field `u8` has an invalid numeric value
+JSON value does not match the declared `Numbers` fields
+JSON value does not match the declared `Numbers` fields
+JSON value does not match the declared `Numbers` fields
+JSON value does not match the declared `Numbers` fields
+JSON value does not match the declared `Numbers` fields
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":0,"u32":1,"u64":1,"f32":1.0,"f64":1.0,"exact":1}
+field `u16` has an invalid numeric value
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":1.0,"exact":1}
+field `u16` has an invalid numeric value
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":127,"u32":1,"u64":1,"f32":1.0,"f64":1.0,"exact":1}
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":128,"u32":1,"u64":1,"f32":1.0,"f64":1.0,"exact":1}
+field `u16` has an invalid numeric value
+field `u16` has an invalid numeric value
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":255,"u32":1,"u64":1,"f32":1.0,"f64":1.0,"exact":1}
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":256,"u32":1,"u64":1,"f32":1.0,"f64":1.0,"exact":1}
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":32767,"u32":1,"u64":1,"f32":1.0,"f64":1.0,"exact":1}
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":32768,"u32":1,"u64":1,"f32":1.0,"f64":1.0,"exact":1}
+field `u16` has an invalid numeric value
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":65535,"u32":1,"u64":1,"f32":1.0,"f64":1.0,"exact":1}
+field `u16` has an invalid numeric value
+field `u16` has an invalid numeric value
+field `u16` has an invalid numeric value
+field `u16` has an invalid numeric value
+field `u16` has an invalid numeric value
+field `u16` has an invalid numeric value
+field `u16` has an invalid numeric value
+field `u16` has an invalid numeric value
+field `u16` has an invalid numeric value
+field `u16` has an invalid numeric value
+field `u16` has an invalid numeric value
+field `u16` has an invalid numeric value
+field `u16` has an invalid numeric value
+JSON value does not match the declared `Numbers` fields
+field `u16` has an invalid numeric value
+field `u16` has an invalid numeric value
+field `u16` has an invalid numeric value
+field `u16` has an invalid numeric value
+JSON value does not match the declared `Numbers` fields
+JSON value does not match the declared `Numbers` fields
+JSON value does not match the declared `Numbers` fields
+JSON value does not match the declared `Numbers` fields
+JSON value does not match the declared `Numbers` fields
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":0,"u64":1,"f32":1.0,"f64":1.0,"exact":1}
+field `u32` has an invalid numeric value
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":1.0,"exact":1}
+field `u32` has an invalid numeric value
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":127,"u64":1,"f32":1.0,"f64":1.0,"exact":1}
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":128,"u64":1,"f32":1.0,"f64":1.0,"exact":1}
+field `u32` has an invalid numeric value
+field `u32` has an invalid numeric value
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":255,"u64":1,"f32":1.0,"f64":1.0,"exact":1}
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":256,"u64":1,"f32":1.0,"f64":1.0,"exact":1}
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":32767,"u64":1,"f32":1.0,"f64":1.0,"exact":1}
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":32768,"u64":1,"f32":1.0,"f64":1.0,"exact":1}
+field `u32` has an invalid numeric value
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":65535,"u64":1,"f32":1.0,"f64":1.0,"exact":1}
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":65536,"u64":1,"f32":1.0,"f64":1.0,"exact":1}
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":2147483647,"u64":1,"f32":1.0,"f64":1.0,"exact":1}
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":2147483648,"u64":1,"f32":1.0,"f64":1.0,"exact":1}
+field `u32` has an invalid numeric value
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":4294967295,"u64":1,"f32":1.0,"f64":1.0,"exact":1}
+field `u32` has an invalid numeric value
+field `u32` has an invalid numeric value
+field `u32` has an invalid numeric value
+field `u32` has an invalid numeric value
+field `u32` has an invalid numeric value
+field `u32` has an invalid numeric value
+field `u32` has an invalid numeric value
+field `u32` has an invalid numeric value
+JSON value does not match the declared `Numbers` fields
+field `u32` has an invalid numeric value
+field `u32` has an invalid numeric value
+field `u32` has an invalid numeric value
+field `u32` has an invalid numeric value
+JSON value does not match the declared `Numbers` fields
+JSON value does not match the declared `Numbers` fields
+JSON value does not match the declared `Numbers` fields
+JSON value does not match the declared `Numbers` fields
+JSON value does not match the declared `Numbers` fields
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":0,"f32":1.0,"f64":1.0,"exact":1}
+field `u64` has an invalid numeric value
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":1.0,"exact":1}
+field `u64` has an invalid numeric value
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":127,"f32":1.0,"f64":1.0,"exact":1}
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":128,"f32":1.0,"f64":1.0,"exact":1}
+field `u64` has an invalid numeric value
+field `u64` has an invalid numeric value
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":255,"f32":1.0,"f64":1.0,"exact":1}
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":256,"f32":1.0,"f64":1.0,"exact":1}
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":32767,"f32":1.0,"f64":1.0,"exact":1}
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":32768,"f32":1.0,"f64":1.0,"exact":1}
+field `u64` has an invalid numeric value
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":65535,"f32":1.0,"f64":1.0,"exact":1}
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":65536,"f32":1.0,"f64":1.0,"exact":1}
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":2147483647,"f32":1.0,"f64":1.0,"exact":1}
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":2147483648,"f32":1.0,"f64":1.0,"exact":1}
+field `u64` has an invalid numeric value
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":4294967295,"f32":1.0,"f64":1.0,"exact":1}
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":4294967296,"f32":1.0,"f64":1.0,"exact":1}
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":9223372036854775807,"f32":1.0,"f64":1.0,"exact":1}
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":9223372036854775808,"f32":1.0,"f64":1.0,"exact":1}
+field `u64` has an invalid numeric value
+field `u64` has an invalid numeric value
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":18446744073709551615,"f32":1.0,"f64":1.0,"exact":1}
+field `u64` has an invalid numeric value
+field `u64` has an invalid numeric value
+JSON value does not match the declared `Numbers` fields
+field `u64` has an invalid numeric value
+field `u64` has an invalid numeric value
+field `u64` has an invalid numeric value
+field `u64` has an invalid numeric value
+JSON value does not match the declared `Numbers` fields
+JSON value does not match the declared `Numbers` fields
+JSON value does not match the declared `Numbers` fields
+JSON value does not match the declared `Numbers` fields
+JSON value does not match the declared `Numbers` fields
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":0.0,"f64":1.0,"exact":1}
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":-0.0,"f64":1.0,"exact":1}
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":1.0,"exact":1}
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":-1.0,"f64":1.0,"exact":1}
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":127.0,"f64":1.0,"exact":1}
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":128.0,"f64":1.0,"exact":1}
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":-128.0,"f64":1.0,"exact":1}
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":-129.0,"f64":1.0,"exact":1}
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":255.0,"f64":1.0,"exact":1}
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":256.0,"f64":1.0,"exact":1}
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":32767.0,"f64":1.0,"exact":1}
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":32768.0,"f64":1.0,"exact":1}
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":-32769.0,"f64":1.0,"exact":1}
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":65535.0,"f64":1.0,"exact":1}
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":65536.0,"f64":1.0,"exact":1}
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":2147483648.0,"f64":1.0,"exact":1}
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":2147483648.0,"f64":1.0,"exact":1}
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":-2147483648.0,"f64":1.0,"exact":1}
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":4294967296.0,"f64":1.0,"exact":1}
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":4294967296.0,"f64":1.0,"exact":1}
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":9.223372036854776e+18,"f64":1.0,"exact":1}
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":9.223372036854776e+18,"f64":1.0,"exact":1}
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":-9.223372036854776e+18,"f64":1.0,"exact":1}
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":-9.223372036854776e+18,"f64":1.0,"exact":1}
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.8446744073709552e+19,"f64":1.0,"exact":1}
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.8446744073709552e+19,"f64":1.0,"exact":1}
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":1.0,"exact":1}
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.5,"f64":1.0,"exact":1}
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":100.0,"f64":1.0,"exact":1}
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":1.0,"exact":1}
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":100.0,"f64":1.0,"exact":1}
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.2345678918272927e+29,"f64":1.0,"exact":1}
+JSON value does not match the declared `Numbers` fields
+JSON value does not match the declared `Numbers` fields
+JSON value does not match the declared `Numbers` fields
+JSON value does not match the declared `Numbers` fields
+JSON value does not match the declared `Numbers` fields
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":0.0,"exact":1}
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":-0.0,"exact":1}
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":1.0,"exact":1}
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":-1.0,"exact":1}
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":127.0,"exact":1}
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":128.0,"exact":1}
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":-128.0,"exact":1}
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":-129.0,"exact":1}
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":255.0,"exact":1}
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":256.0,"exact":1}
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":32767.0,"exact":1}
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":32768.0,"exact":1}
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":-32769.0,"exact":1}
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":65535.0,"exact":1}
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":65536.0,"exact":1}
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":2147483647.0,"exact":1}
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":2147483648.0,"exact":1}
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":-2147483649.0,"exact":1}
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":4294967295.0,"exact":1}
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":4294967296.0,"exact":1}
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":9.223372036854776e+18,"exact":1}
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":9.223372036854776e+18,"exact":1}
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":-9.223372036854776e+18,"exact":1}
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":-9.223372036854776e+18,"exact":1}
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":1.8446744073709552e+19,"exact":1}
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":1.8446744073709552e+19,"exact":1}
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":1.0,"exact":1}
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":1.5,"exact":1}
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":100.0,"exact":1}
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":1.0,"exact":1}
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":100.0,"exact":1}
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":1.2345678901234568e+29,"exact":1}
+JSON value does not match the declared `Numbers` fields
+JSON value does not match the declared `Numbers` fields
+JSON value does not match the declared `Numbers` fields
+JSON value does not match the declared `Numbers` fields
+JSON value does not match the declared `Numbers` fields
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":1.0,"exact":0}
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":1.0,"exact":0}
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":1.0,"exact":1}
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":1.0,"exact":-1}
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":1.0,"exact":127}
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":1.0,"exact":128}
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":1.0,"exact":-128}
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":1.0,"exact":-129}
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":1.0,"exact":255}
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":1.0,"exact":256}
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":1.0,"exact":32767}
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":1.0,"exact":32768}
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":1.0,"exact":-32769}
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":1.0,"exact":65535}
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":1.0,"exact":65536}
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":1.0,"exact":2147483647}
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":1.0,"exact":2147483648}
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":1.0,"exact":-2147483649}
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":1.0,"exact":4294967295}
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":1.0,"exact":4294967296}
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":1.0,"exact":9223372036854775807}
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":1.0,"exact":9223372036854775808}
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":1.0,"exact":-9223372036854775808}
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":1.0,"exact":-9223372036854775809}
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":1.0,"exact":18446744073709551615}
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":1.0,"exact":18446744073709551616}
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":1.0,"exact":1}
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":1.0,"exact":1.5}
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":1.0,"exact":100}
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":1.0,"exact":1}
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":1.0,"exact":100}
+{"i8":1,"i16":1,"i32":1,"i64":1,"u8":1,"u16":1,"u32":1,"u64":1,"f32":1.0,"f64":1.0,"exact":123456789012345678901234567890}
+JSON value does not match the declared `Numbers` fields
+JSON value does not match the declared `Numbers` fields
+JSON value does not match the declared `Numbers` fields
+JSON value does not match the declared `Numbers` fields
+JSON value does not match the declared `Numbers` fields
+{"text":"a","letter":"é","flag":true,"maybe":null,"items":[1,2],"nested":[[1],null,[]],"names":["x","y"],"table":[["a",1],["b",2]],"point":{"x":1,"y":2},"points":[{"x":3,"y":4}],"color":"Red","shape":{"$variant":"Empty"}}
+{"text":"a","letter":"é","flag":true,"maybe":null,"items":[1,2],"nested":[[1],null,[]],"names":["x","y"],"table":[["a",1],["b",2]],"point":{"x":1,"y":2},"points":[{"x":3,"y":4}],"color":"Red","shape":{"$variant":"Empty"}}
+{"text":"","letter":"é","flag":true,"maybe":null,"items":[1,2],"nested":[[1],null,[]],"names":["x","y"],"table":[["a",1],["b",2]],"point":{"x":1,"y":2},"points":[{"x":3,"y":4}],"color":"Red","shape":{"$variant":"Empty"}}
+{"text":"é\n\"😀","letter":"é","flag":true,"maybe":null,"items":[1,2],"nested":[[1],null,[]],"names":["x","y"],"table":[["a",1],["b",2]],"point":{"x":1,"y":2},"points":[{"x":3,"y":4}],"color":"Red","shape":{"$variant":"Empty"}}
+JSON value does not match the declared `Fields` fields
+JSON value does not match the declared `Fields` fields
+{"text":"é","letter":"é","flag":true,"maybe":null,"items":[1,2],"nested":[[1],null,[]],"names":["x","y"],"table":[["a",1],["b",2]],"point":{"x":1,"y":2},"points":[{"x":3,"y":4}],"color":"Red","shape":{"$variant":"Empty"}}
+JSON value does not match the declared `Fields` fields
+{"text":"a","letter":"z","flag":true,"maybe":null,"items":[1,2],"nested":[[1],null,[]],"names":["x","y"],"table":[["a",1],["b",2]],"point":{"x":1,"y":2},"points":[{"x":3,"y":4}],"color":"Red","shape":{"$variant":"Empty"}}
+{"text":"a","letter":"A","flag":true,"maybe":null,"items":[1,2],"nested":[[1],null,[]],"names":["x","y"],"table":[["a",1],["b",2]],"point":{"x":1,"y":2},"points":[{"x":3,"y":4}],"color":"Red","shape":{"$variant":"Empty"}}
+JSON value does not match the declared `Fields` fields
+JSON value does not match the declared `Fields` fields
+{"text":"a","letter":"é","flag":false,"maybe":null,"items":[1,2],"nested":[[1],null,[]],"names":["x","y"],"table":[["a",1],["b",2]],"point":{"x":1,"y":2},"points":[{"x":3,"y":4}],"color":"Red","shape":{"$variant":"Empty"}}
+JSON value does not match the declared `Fields` fields
+JSON value does not match the declared `Fields` fields
+JSON value does not match the declared `Fields` fields
+JSON value does not match the declared `Fields` fields
+{"text":"a","letter":"é","flag":true,"maybe":5,"items":[1,2],"nested":[[1],null,[]],"names":["x","y"],"table":[["a",1],["b",2]],"point":{"x":1,"y":2},"points":[{"x":3,"y":4}],"color":"Red","shape":{"$variant":"Empty"}}
+JSON value does not match the declared `Fields` fields
+field `maybe` has an invalid numeric value
+field `maybe` has an invalid numeric value
+JSON value does not match the declared `Fields` fields
+JSON value does not match the declared `Fields` fields
+{"text":"a","letter":"é","flag":true,"maybe":null,"items":[],"nested":[[1],null,[]],"names":["x","y"],"table":[["a",1],["b",2]],"point":{"x":1,"y":2},"points":[{"x":3,"y":4}],"color":"Red","shape":{"$variant":"Empty"}}
+JSON value does not match the declared `Fields` fields
+field `items` has an invalid numeric value
+JSON value does not match the declared `Fields` fields
+JSON value does not match the declared `Fields` fields
+field `items` has an invalid numeric value
+JSON value does not match the declared `Fields` fields
+JSON value does not match the declared `Fields` fields
+{"text":"a","letter":"é","flag":true,"maybe":null,"items":[1,2],"nested":[],"names":["x","y"],"table":[["a",1],["b",2]],"point":{"x":1,"y":2},"points":[{"x":3,"y":4}],"color":"Red","shape":{"$variant":"Empty"}}
+{"text":"a","letter":"é","flag":true,"maybe":null,"items":[1,2],"nested":[[1,2],[3]],"names":["x","y"],"table":[["a",1],["b",2]],"point":{"x":1,"y":2},"points":[{"x":3,"y":4}],"color":"Red","shape":{"$variant":"Empty"}}
+JSON value does not match the declared `Fields` fields
+JSON value does not match the declared `Fields` fields
+JSON value does not match the declared `Fields` fields
+{"text":"a","letter":"é","flag":true,"maybe":null,"items":[1,2],"nested":[[1],null,[]],"names":[],"table":[["a",1],["b",2]],"point":{"x":1,"y":2},"points":[{"x":3,"y":4}],"color":"Red","shape":{"$variant":"Empty"}}
+JSON value does not match the declared `Fields` fields
+JSON value does not match the declared `Fields` fields
+{"text":"a","letter":"é","flag":true,"maybe":null,"items":[1,2],"nested":[[1],null,[]],"names":["x","y"],"table":[],"point":{"x":1,"y":2},"points":[{"x":3,"y":4}],"color":"Red","shape":{"$variant":"Empty"}}
+JSON value does not match the declared `Fields` fields
+JSON value does not match the declared `Fields` fields
+JSON value does not match the declared `Fields` fields
+{"text":"a","letter":"é","flag":true,"maybe":null,"items":[1,2],"nested":[[1],null,[]],"names":["x","y"],"table":[["a",3]],"point":{"x":1,"y":2},"points":[{"x":3,"y":4}],"color":"Red","shape":{"$variant":"Empty"}}
+JSON value does not match the declared `Fields` fields
+field `table` has an invalid numeric value
+JSON value does not match the declared `Fields` fields
+{"text":"a","letter":"é","flag":true,"maybe":null,"items":[1,2],"nested":[[1],null,[]],"names":["x","y"],"table":[["a",1],["b",2]],"point":{"x":1,"y":2},"points":[{"x":3,"y":4}],"color":"Red","shape":{"$variant":"Empty"}}
+JSON value does not match the declared `Point` fields
+JSON value does not match the declared `Point` fields
+JSON value does not match the declared `Fields` fields
+JSON value does not match the declared `Fields` fields
+field `y` has an invalid numeric value
+JSON value does not match the declared `Point` fields
+JSON value does not match the declared `Fields` fields
+{"text":"a","letter":"é","flag":true,"maybe":null,"items":[1,2],"nested":[[1],null,[]],"names":["x","y"],"table":[["a",1],["b",2]],"point":{"x":1,"y":2},"points":[],"color":"Red","shape":{"$variant":"Empty"}}
+JSON value does not match the declared `Point` fields
+JSON value does not match the declared `Fields` fields
+{"text":"a","letter":"é","flag":true,"maybe":null,"items":[1,2],"nested":[[1],null,[]],"names":["x","y"],"table":[["a",1],["b",2]],"point":{"x":1,"y":2},"points":[{"x":1,"y":2},{"x":5,"y":6}],"color":"Red","shape":{"$variant":"Empty"}}
+JSON value does not match the declared `Fields` fields
+{"text":"a","letter":"é","flag":true,"maybe":null,"items":[1,2],"nested":[[1],null,[]],"names":["x","y"],"table":[["a",1],["b",2]],"point":{"x":1,"y":2},"points":[{"x":3,"y":4}],"color":"Green","shape":{"$variant":"Empty"}}
+{"text":"a","letter":"é","flag":true,"maybe":null,"items":[1,2],"nested":[[1],null,[]],"names":["x","y"],"table":[["a",1],["b",2]],"point":{"x":1,"y":2},"points":[{"x":3,"y":4}],"color":"Blue","shape":{"$variant":"Empty"}}
+JSON value does not match the declared `Fields` fields
+JSON value does not match the declared `Fields` fields
+JSON value does not match the declared `Fields` fields
+JSON value does not match the declared `Fields` fields
+{"text":"a","letter":"é","flag":true,"maybe":null,"items":[1,2],"nested":[[1],null,[]],"names":["x","y"],"table":[["a",1],["b",2]],"point":{"x":1,"y":2},"points":[{"x":3,"y":4}],"color":"Red","shape":{"$variant":"Circle","$payload":{"radius":2}}}
+{"text":"a","letter":"é","flag":true,"maybe":null,"items":[1,2],"nested":[[1],null,[]],"names":["x","y"],"table":[["a",1],["b",2]],"point":{"x":1,"y":2},"points":[{"x":3,"y":4}],"color":"Red","shape":{"$variant":"Circle","$payload":{"radius":2}}}
+{"text":"a","letter":"é","flag":true,"maybe":null,"items":[1,2],"nested":[[1],null,[]],"names":["x","y"],"table":[["a",1],["b",2]],"point":{"x":1,"y":2},"points":[{"x":3,"y":4}],"color":"Red","shape":{"$variant":"Box","$payload":{"width":1,"height":2}}}
+JSON value does not match the declared `Fields` fields
+JSON value does not match the declared `Fields` fields
+JSON value does not match the declared `Fields` fields
+JSON value does not match the declared `Fields` fields
+JSON value does not match the declared `Fields` fields
+JSON value does not match the declared `Fields` fields
+JSON value does not match the declared `Fields` fields
+JSON value does not match the declared `Fields` fields
+field `shape` has an invalid numeric value
+JSON value does not match the declared `Fields` fields
+JSON value does not match the declared `Fields` fields
+{"text":"a","letter":"é","flag":true,"maybe":null,"items":[1,2],"nested":[[1],null,[]],"names":["x","y"],"table":[["a",1],["b",2]],"point":{"x":1,"y":2},"points":[{"x":3,"y":4}],"color":"Red","shape":{"$variant":"Empty"}}
+JSON document is invalid or exceeds conversion limits
+JSON document is invalid or exceeds conversion limits
+JSON document is invalid or exceeds conversion limits
+JSON value does not match the declared `Fields` fields
+JSON value does not match the declared `Fields` fields
+JSON document is invalid or exceeds conversion limits
+JSON document is invalid or exceeds conversion limits
+{"text":"a","letter":"é","flag":true,"maybe":null,"items":[1,2],"nested":[[1],null,[]],"names":["x","y"],"table":[["a",1],["b",2]],"point":{"x":1,"y":2},"points":[{"x":3,"y":4}],"color":"Red","shape":{"$variant":"Empty"}}
+field `items` has an invalid numeric value
+field `maybe` has an invalid numeric value
+{"id":1,"label":"none","size":4,"tags":["default"],"count":7}
+{"id":1,"label":"x","size":4,"tags":["default"],"count":7}
+{"id":1,"label":"none","size":9,"tags":["default"],"count":7}
+{"id":1,"label":"x","size":9,"tags":["a"],"count":7}
+JSON value does not match the declared `Defaults` fields
+JSON value does not match the declared `Defaults` fields
+field `size` has an invalid numeric value
+JSON value does not match the declared `Defaults` fields
+JSON value does not match the declared `Defaults` fields
+field `count` has an invalid numeric value

@@ -1495,6 +1495,27 @@ fn list_element(id: u32) -> Option<(u32, usize)> {
     registered_element(&LIST_ELEMENTS, &LIST_ELEMENT_COUNT, id)
 }
 
+/// The tag and bytes of a Dynamic.
+///
+/// # Safety
+/// `value` must be null or a live Zirk Dynamic, and stay live for `'a`.
+pub(crate) unsafe fn dynamic_payload<'a>(value: *mut c_void) -> Option<(u32, &'a [u8])> {
+    if value.is_null() {
+        return None;
+    }
+    let body = unsafe { &*dynamic_body(value) };
+    Some((body.tag, body.bytes.as_ref()))
+}
+
+/// The JSON tree of a Dynamic, under the default limits.
+///
+/// # Safety
+/// `value` must be null or a live Zirk Dynamic.
+pub(crate) unsafe fn dynamic_to_json(value: *mut c_void) -> Option<serde_json::Value> {
+    let limits = zirk_runtime_core::json::JsonLimits::default();
+    unsafe { dynamic_json_value(value, &mut HashSet::new(), 0, &mut 100_000, Some(limits)) }.ok()
+}
+
 unsafe fn dynamic_json_value(
     value: *mut c_void,
     active: &mut HashSet<usize>,

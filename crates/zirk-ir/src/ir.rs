@@ -35,6 +35,57 @@ pub enum IntWidth {
     U128,
 }
 
+/// An operation on an indexed JSON document, which a `Dynamic` holds. A node is
+/// a `UInt64`: zero is the root, and also means "no such node" in a result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub enum JsonTapeOp {
+    /// `(String)`: indexes a document, or gives absence when it is not valid.
+    Read,
+    /// `(Dynamic)`: indexes a value, or gives absence when it is not JSON.
+    Index,
+    /// `(document, node, String)`: whether the node has the given shape.
+    Matches,
+    /// `(document, node, String)`: the member with the given key.
+    Field,
+    /// `(document, node)`: the first item of an array.
+    Child,
+    /// `(document, node)`: the item after this one.
+    Next,
+    /// `(document, node)`: how many items an array has.
+    Length,
+    /// `(document, node)`: the number of the node's JSON type.
+    Kind,
+    /// `(document, node)`: the text of a string or number.
+    Text,
+    /// `(document, node)`: whether a number is an integer of this width.
+    Fits(IntWidth),
+    /// `(document, node)`: that integer.
+    Integer(IntWidth),
+}
+
+impl JsonTapeOp {
+    pub const fn result(self) -> IrType {
+        match self {
+            Self::Read | Self::Index => IrType::Nullable(Nullable::Dynamic),
+            Self::Matches | Self::Fits(_) => IrType::Boolean,
+            Self::Field | Self::Child | Self::Next | Self::Length => IrType::Int(IntWidth::U64),
+            Self::Kind => IrType::Int(IntWidth::I32),
+            Self::Text => IrType::String,
+            Self::Integer(width) => IrType::Int(width),
+        }
+    }
+
+    pub const fn parameters(self) -> &'static [IrType] {
+        const NODE: IrType = IrType::Int(IntWidth::U64);
+        match self {
+            Self::Read => &[IrType::String],
+            Self::Index => &[IrType::Dynamic],
+            Self::Matches | Self::Field => &[IrType::Dynamic, NODE, IrType::String],
+            _ => &[IrType::Dynamic, NODE],
+        }
+    }
+}
+
 impl IntWidth {
     pub const fn bits(self) -> u32 {
         use IntWidth::*;
@@ -1956,6 +2007,12 @@ pub enum InstKind {
         value: Operand,
         query: Operand,
     },
+    /// Makes or reads the indexed document that generated JSON codecs decode
+    /// from. See [`JsonTapeOp`] for the operands of each operation.
+    JsonTape {
+        op: JsonTapeOp,
+        operands: Vec<Operand>,
+    },
     /// Validates a Dynamic JSON value against a bounded Draft 2020-12 schema
     /// and returns validation issues in a nullable `List<Dynamic>`.
     JsonSchemaValidateDynamic {
@@ -3586,7 +3643,7 @@ pub enum InstKind {
 impl InstKind {
     /// Every variable this instruction names, whether it reads or writes it.
     /// There is no catch-all arm: a new instruction has to say.
-    pub(crate) fn slots(&self) -> Vec<SlotId> {
+    pub fn slots(&self) -> Vec<SlotId> {
         match self {
             InstKind::ProjectGlobalInit { value_slot, .. } => vec![*value_slot],
             InstKind::ProjectGlobalGet { out, .. } => vec![*out],
@@ -3740,6 +3797,7 @@ impl InstKind {
             | InstKind::JsonPointerErrorKind { .. }
             | InstKind::JsonPathDynamic { .. }
             | InstKind::JsonPathErrorKind { .. }
+            | InstKind::JsonTape { .. }
             | InstKind::JsonSchemaValidateDynamic { .. }
             | InstKind::Unary { .. }
             | InstKind::Binary { .. }
@@ -4213,6 +4271,7 @@ impl InstKind {
             InstKind::JsonPointerErrorKind { value, pointer } => vec![value, pointer],
             InstKind::JsonPathDynamic { value, query, .. } => vec![value, query],
             InstKind::JsonPathErrorKind { value, query } => vec![value, query],
+            InstKind::JsonTape { operands, .. } => operands.iter_mut().collect(),
             InstKind::JsonSchemaValidateDynamic {
                 value,
                 schema,

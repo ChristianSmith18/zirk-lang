@@ -66,10 +66,12 @@ pub mod http_api;
 #[cfg(test)]
 mod http_identity_tests;
 mod http_limits;
+mod http_reuse;
 pub mod http_runtime;
 mod http_serve;
 mod http_value_api;
 mod http_waits;
+mod json_codec;
 pub mod local_transport;
 mod priority_queue;
 mod private_storage;
