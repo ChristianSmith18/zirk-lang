@@ -63,7 +63,7 @@ fn main(): Void {
 
     // Every turn before the failing one has run when a loop raises.
     mut values: Array<Int64> = Array(2000);
-    for k in 0..2000 {
+    for k in 0 .. 2000 {
         values[k] = 1;
     }
     stdout.println(total(values, 2000));
