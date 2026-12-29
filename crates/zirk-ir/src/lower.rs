@@ -35225,17 +35225,18 @@ impl<'a> FunctionLowering<'a> {
         if channel_object && matches!(expr.name.name.as_str(), "length" | "capacity" | "is_closed")
         {
             let channel = self.lower_expr(&expr.object);
+            // The runtime answers a machine word; the property is an `Int32`.
+            let count = IrType::Int(IntWidth::U64);
+            let property = IrType::Int(IntWidth::I32);
             return match expr.name.name.as_str() {
-                "length" => self.emit(
-                    InstKind::ChannelLength(channel),
-                    IrType::Int(IntWidth::I32),
-                    span,
-                ),
-                "capacity" => self.emit(
-                    InstKind::ChannelCapacity(channel),
-                    IrType::Int(IntWidth::I32),
-                    span,
-                ),
+                "length" => {
+                    let value = self.emit(InstKind::ChannelLength(channel), count, span);
+                    self.emit(InstKind::IntCast(value), property, span)
+                }
+                "capacity" => {
+                    let value = self.emit(InstKind::ChannelCapacity(channel), count, span);
+                    self.emit(InstKind::IntCast(value), property, span)
+                }
                 "is_closed" => self.emit(InstKind::ChannelIsClosed(channel), IrType::Boolean, span),
                 _ => unreachable!(),
             };
