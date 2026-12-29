@@ -3412,6 +3412,18 @@ pub enum InstKind {
         receiver: Operand,
         index: Operand,
     },
+    /// How many of the `lanes` elements of an `Array` from `receiver[index]`
+    /// on, going down when `down`, pass `element op value` before the first
+    /// that does not. A `NaN` on either side does not pass. All of them are
+    /// known to be inside the array. Only [`crate::version_loops`] writes it.
+    ScanBlock {
+        receiver: Operand,
+        index: Operand,
+        value: Operand,
+        op: BinaryOp,
+        down: bool,
+        lanes: u32,
+    },
     /// [`InstKind::ArrayListLoad`] of an array, at an index already known to
     /// be inside it and not negative. Only [`crate::version_loops`] writes it.
     ArrayLoadInBounds {
@@ -3949,6 +3961,7 @@ impl InstKind {
             | InstKind::IndexOutside { .. }
             | InstKind::ArrayListStore { .. }
             | InstKind::ArrayLoadInBounds { .. }
+            | InstKind::ScanBlock { .. }
             | InstKind::ArrayStoreInBounds { .. }
             | InstKind::ListAdd { .. }
             | InstKind::ListInsert { .. }
@@ -4762,6 +4775,12 @@ impl InstKind {
             InstKind::ArrayListLoad { receiver, index }
             | InstKind::ArrayLoadInBounds { receiver, index }
             | InstKind::IndexOutside { receiver, index } => vec![receiver, index],
+            InstKind::ScanBlock {
+                receiver,
+                index,
+                value,
+                ..
+            } => vec![receiver, index, value],
             InstKind::DequeLength(receiver)
             | InstKind::DequeIsEmpty(receiver)
             | InstKind::DequeVersion(receiver)

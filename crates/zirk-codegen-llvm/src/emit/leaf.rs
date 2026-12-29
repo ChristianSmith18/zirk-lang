@@ -64,6 +64,7 @@ pub(super) fn needs_no_check(
             | I::ArrayListLoad { .. }
             | I::ArrayListStore { .. }
             | I::ArrayLoadInBounds { .. }
+            | I::ScanBlock { .. }
             | I::ArrayStoreInBounds { .. } => true,
             _ => false,
         };

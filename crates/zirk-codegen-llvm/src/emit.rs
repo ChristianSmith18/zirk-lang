@@ -21,7 +21,7 @@ use inkwell::module::{FlagBehavior, Linkage, Module as LlvmModule};
 use inkwell::types::{BasicMetadataTypeEnum, BasicType, BasicTypeEnum, FloatType, IntType};
 use inkwell::values::{
     AsValueRef, BasicMetadataValueEnum, BasicValue, BasicValueEnum, CallSiteValue, FloatValue,
-    FunctionValue, GlobalValue, InstructionOpcode, IntValue, PointerValue,
+    FunctionValue, GlobalValue, InstructionOpcode, IntValue, PointerValue, VectorValue,
 };
 use inkwell::{AddressSpace, AtomicOrdering, FloatPredicate, IntPredicate};
 use llvm_sys::core::LLVMSetIsNewDbgInfoFormat;
@@ -15813,6 +15813,14 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     .expect("array/list store");
                 None
             }
+            ir::InstKind::ScanBlock {
+                receiver,
+                index,
+                value,
+                op,
+                down,
+                lanes,
+            } => Some(self.scan_block(*receiver, *index, *value, *op, *down, *lanes)),
             ir::InstKind::ArrayLoadInBounds { receiver, index } => {
                 let element = instruction.ty;
                 let ptr = self.element_in_bounds(
@@ -20749,6 +20757,180 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
 
     /// The address of an element of an array, for an index already known to be
     /// inside it.
+    /// The number of leading elements that pass, of the `lanes` from
+    /// `receiver[index]` on, or down from it, all inside the array.
+    fn scan_block(
+        &self,
+        receiver: ir::Operand,
+        index: ir::Operand,
+        value: ir::Operand,
+        op: ir::BinaryOp,
+        down: bool,
+        lanes: u32,
+    ) -> BasicValueEnum<'ctx> {
+        use ir::BinaryOp as Op;
+        let word = self.context.i64_type();
+        let element_ty = self.value_types[&value.0];
+        let size = self.byte_size_of(element_ty);
+        let mut first = self.operand(index).into_int_value();
+        if down {
+            let below = word.const_int(u64::from(lanes) - 1, false);
+            first = self
+                .builder
+                .build_int_sub(first, below, "scan.first")
+                .expect("the lowest element of the block");
+        }
+        let array = self.operand(receiver).into_pointer_value();
+        let address = self.element_in_bounds(array, first, size);
+        let value = self.operand(value);
+        let block_ty = match value {
+            BasicValueEnum::IntValue(value) => value.get_type().vec_type(lanes),
+            BasicValueEnum::FloatValue(value) => value.get_type().vec_type(lanes),
+            other => panic!("a scan compares numbers, got {other:?}"),
+        };
+        let block = self
+            .builder
+            .build_load(block_ty, address, "scan.block")
+            .expect("load the block")
+            .into_vector_value();
+        // The array only aligns its elements to their own size.
+        let bytes = match value {
+            BasicValueEnum::IntValue(value) => value.get_type().get_bit_width() / 8,
+            BasicValueEnum::FloatValue(value) if value.get_type() == self.context.f32_type() => 4,
+            _ => 8,
+        };
+        block
+            .as_instruction()
+            .expect("a load is an instruction")
+            .set_alignment(bytes)
+            .expect("align the block");
+        let lane = word.const_zero();
+        let undefined = block_ty.get_undef();
+        let single = match value {
+            BasicValueEnum::IntValue(value) => {
+                self.builder
+                    .build_insert_element(undefined, value, lane, "scan.value")
+            }
+            BasicValueEnum::FloatValue(value) => {
+                self.builder
+                    .build_insert_element(undefined, value, lane, "scan.value")
+            }
+            _ => unreachable!("matched above"),
+        }
+        .expect("place the value");
+        let first_lane = self.context.i32_type().vec_type(lanes).const_zero();
+        let against = self
+            .builder
+            .build_shuffle_vector(single, undefined, first_lane, "scan.against")
+            .expect("repeat the value");
+        let passed = if value.is_int_value() {
+            let signed = matches!(element_ty, ir::IrType::Int(width) if width.signed());
+            let predicate = match (op, signed) {
+                (Op::Eq, _) => IntPredicate::EQ,
+                (Op::NotEq, _) => IntPredicate::NE,
+                (Op::Lt, true) => IntPredicate::SLT,
+                (Op::Lt, false) => IntPredicate::ULT,
+                (Op::LtEq, true) => IntPredicate::SLE,
+                (Op::LtEq, false) => IntPredicate::ULE,
+                (Op::Gt, true) => IntPredicate::SGT,
+                (Op::Gt, false) => IntPredicate::UGT,
+                (Op::GtEq, true) => IntPredicate::SGE,
+                (Op::GtEq, false) => IntPredicate::UGE,
+                _ => panic!("a scan compares, got {op:?}"),
+            };
+            self.builder
+                .build_int_compare(predicate, block, against, "scan.passed")
+        } else {
+            // Ordered: a `NaN` stops the block, and the loop raises for it.
+            let predicate = match op {
+                Op::Eq => FloatPredicate::OEQ,
+                Op::NotEq => FloatPredicate::ONE,
+                Op::Lt => FloatPredicate::OLT,
+                Op::LtEq => FloatPredicate::OLE,
+                Op::Gt => FloatPredicate::OGT,
+                Op::GtEq => FloatPredicate::OGE,
+                _ => panic!("a scan compares, got {op:?}"),
+            };
+            return self.count_passed(
+                self.builder
+                    .build_float_compare(predicate, block, against, "scan.passed")
+                    .expect("compare the block"),
+                down,
+                lanes,
+            );
+        }
+        .expect("compare the block");
+        self.count_passed(passed, down, lanes)
+    }
+
+    /// How many lanes of `passed` are set before the first that is not, from
+    /// the lowest or, `down`, from the highest. Little-endian targets only, as
+    /// every one Zirk builds for is.
+    fn count_passed(
+        &self,
+        passed: VectorValue<'ctx>,
+        down: bool,
+        lanes: u32,
+    ) -> BasicValueEnum<'ctx> {
+        // A lane widened so that the whole mask is one integer: 64 bits, or
+        // 128 for 16 lanes.
+        let width = (64 / lanes).max(8);
+        let lane_ty = self
+            .context
+            .custom_width_int_type(std::num::NonZeroU32::new(width).expect("a lane has bits"))
+            .expect("a lane of the mask");
+        let wide = self
+            .builder
+            .build_int_s_extend(passed, lane_ty.vec_type(lanes), "scan.lanes")
+            .expect("widen the mask");
+        let whole = self
+            .context
+            .custom_width_int_type(
+                std::num::NonZeroU32::new(width * lanes).expect("a mask has bits"),
+            )
+            .expect("the mask as one integer");
+        let mask = self
+            .builder
+            .build_bit_cast(wide, whole, "scan.mask")
+            .expect("the mask as one integer")
+            .into_int_value();
+        let failed = self
+            .builder
+            .build_not(mask, "scan.failed")
+            .expect("the lanes that did not pass");
+        let intrinsic =
+            inkwell::intrinsics::Intrinsic::find(if down { "llvm.ctlz" } else { "llvm.cttz" })
+                .expect("a bit count intrinsic");
+        let count = intrinsic
+            .get_declaration(self.llvm, &[whole.into()])
+            .expect("declare the bit count");
+        let bits = self
+            .builder
+            .build_call(
+                count,
+                &[failed.into(), self.bool_const(false).into()],
+                "scan.bits",
+            )
+            .expect("count the lanes that passed")
+            .try_as_basic_value()
+            .basic()
+            .expect("a count")
+            .into_int_value();
+        let count = self
+            .builder
+            .build_right_shift(
+                bits,
+                whole.const_int(u64::from(width.trailing_zeros()), false),
+                false,
+                "scan.count",
+            )
+            .expect("bits to lanes");
+        self.builder
+            .build_int_truncate_or_bit_cast(count, self.context.i64_type(), "scan.passing")
+            .expect("the count as Int64")
+            .into()
+    }
+
     fn element_in_bounds(
         &self,
         array: PointerValue<'ctx>,

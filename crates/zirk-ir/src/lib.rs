@@ -31,6 +31,7 @@ mod ir;
 mod layout;
 mod lower;
 pub mod runtime_externs;
+mod scan;
 mod stack_strings;
 mod unions;
 mod verify;

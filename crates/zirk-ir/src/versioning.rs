@@ -49,6 +49,9 @@
 //! gets a second copy for the common case, upwards one at a time, which is an
 //! ordinary counted loop and is versioned as one.
 //!
+//! Loops that search an array by one comparison a turn are handled apart, by
+//! [`crate::scan`].
+//!
 //! Only an optimized native build runs this: the interpreter and debug builds
 //! keep the program as lowered.
 
@@ -59,6 +62,7 @@ use zirk_diagnostics::Span;
 use crate::dominators::Dominators;
 use crate::excluded::without_excluded_checks;
 use crate::ir::*;
+use crate::scan::with_block_scans;
 
 mod counted;
 mod deferred;
@@ -103,14 +107,13 @@ pub fn version_loops(module: &Module) -> Option<Module> {
             (changed, plans)
         })
         .collect::<Vec<_>>();
-    if found
-        .iter()
-        .all(|(changed, plans)| changed.is_none() && plans.is_empty())
-    {
-        return None;
-    }
-    let mut module = module.clone();
-    for (function, (forward, plans)) in module.functions.iter_mut().zip(found) {
+    let mut versioned = None;
+    for (at, (forward, plans)) in found.into_iter().enumerate() {
+        if forward.is_none() && plans.is_empty() {
+            continue;
+        }
+        let module = versioned.get_or_insert_with(|| module.clone());
+        let function = &mut module.functions[at];
         if let Some(forward) = forward {
             *function = forward;
         }
@@ -119,7 +122,15 @@ pub fn version_loops(module: &Module) -> Option<Module> {
             apply(function, &plan, &mut next);
         }
     }
-    Some(module)
+    // Last, on what the loops have become: an access proved inside its array
+    // is read the same way.
+    for at in 0..module.functions.len() {
+        let current = versioned.as_ref().unwrap_or(module);
+        if let Some(scanned) = with_block_scans(&current.functions[at], &current.array_types) {
+            versioned.get_or_insert_with(|| module.clone()).functions[at] = scanned;
+        }
+    }
+    versioned
 }
 
 /// The first value and block identifiers a function does not use yet.
