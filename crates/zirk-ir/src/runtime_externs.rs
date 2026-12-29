@@ -286,9 +286,6 @@ const RUNTIME_EXTERNS: &[&str] = &[
     "zirk_rt_period_scale_ok",
     "zirk_rt_period_scale_value",
     "zirk_rt_period_to_string",
-    "zirk_rt_render_path_contains",
-    "zirk_rt_render_path_extend",
-    "zirk_rt_set_sorted_elements",
     "zirk_rt_process_argument",
     "zirk_rt_process_command",
     "zirk_rt_process_directory",
@@ -304,6 +301,9 @@ const RUNTIME_EXTERNS: &[&str] = &[
     "zirk_rt_process_signal",
     "zirk_rt_process_start",
     "zirk_rt_process_variable",
+    "zirk_rt_render_path_contains",
+    "zirk_rt_render_path_extend",
+    "zirk_rt_set_sorted_elements",
     "zirk_rt_system_argument",
     "zirk_rt_system_argument_count",
     "zirk_rt_system_available_parallelism",
@@ -427,6 +427,11 @@ mod tests {
     use super::*;
     use std::collections::BTreeSet;
     use std::path::{Path, PathBuf};
+
+    #[test]
+    fn the_list_is_sorted_as_its_lookup_needs() {
+        assert!(RUNTIME_EXTERNS.is_sorted_by(|a, b| a < b));
+    }
 
     /// Runtime functions whose names a `format!` in lowering also spells, but
     /// that are not externs: code generation calls them itself. The native-call
