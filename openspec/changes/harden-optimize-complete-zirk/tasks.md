@@ -78,7 +78,7 @@ Every implementation task includes a regression test that fails without the chan
 - [x] 8.16 Recognize the library contracts `JSONCodec`, `EnvironmentParsable`, and `Stringifiable` by package identity instead of by name, and isolate clashing names in precompiled packages; verify a program that declares its own contract with each name.
 - [x] 8.17 Compile `==` and `!=` on enums that have variants with data, structural records, and tuples, comparing contents as derived equality does, and report types without the equality capability in the checker, also through a type parameter; verify native and interpreted runs, including the programs that today end with a segmentation fault. Collection equality arrives with `complete-standard-libraries`.
 - [ ] 8.18 Report `import { println } from std.io;` at the import, naming the module that declares it (`std.io::stdout`), instead of a call-site E0401 whose help repeats the failing call; verify the suggested import compiles.
-- [ ] 8.19 Invalidate narrowing around a loop back-edge in the checker, compile `is` on a nullable value that was not checked against null, and compile a union field narrowed by `is`; verify each natively and interpreted.
+- [x] 8.19 Invalidate narrowing around a loop back-edge in the checker, compile `is` on a nullable value that was not checked against null, and compile a union field narrowed by `is`; verify each natively and interpreted.
 - [ ] 8.20 Accept `?.` with every method of a runtime type, and emit static methods of generic classes that depend on the type parameter; verify both.
 - [ ] 8.21 Give every accepted `println`, interpolation, and `to_string` argument a text form, covering `Object` and unions natively and interpreted, or reject it in the checker consistently; show generic classes by their source name instead of an internal one such as `Box$0`.
 - [ ] 8.22 Make `JSON.stringify` of a class instance write its fields in the interpreter as it does natively; verify nested, nullable, and inherited fields.
@@ -102,20 +102,20 @@ Every implementation task includes a regression test that fails without the chan
 - [ ] 8.40 Dispatch `==` through an overridden `_equals` by the runtime class of the left operand, also inside records, tuples, enums and collections; verify natively and interpreted.
 - [ ] 8.41 Carry the bound of a type parameter into the generic calls made with it, so that `build<T>()` accepts a `T` with the same constraint; decide from the specification whether a constructor may assign its own `inmut::strict` field, and make code and text agree.
 - [x] 8.42 Compile a `Never` value returned where another type is declared, and a literal union returned as its base type, instead of producing invalid IR; verify natively and interpreted.
-- [ ] 8.43 Resolve an import alias as a type, and accept `null` as the default of a nullable collection parameter; verify natively and interpreted.
-- [ ] 8.44 Accept `#override to_string()` in a program that does not import `std.io`.
+- [x] 8.43 Resolve an import alias as a type, and accept `null` as the default of a nullable collection parameter; verify natively and interpreted.
+- [x] 8.44 Accept `#override to_string()` in a program that does not import `std.io`.
 - [x] 8.45 Interpolate an enum whose data is a record, a tuple or a collection without a compiler panic: print it or report a diagnostic, the same in both engines.
 - [x] 8.46 Compare the elements of a collection of unions natively in `contains` and `remove`, with the result of the interpreter.
 - [x] 8.47 Keep the literal type of an unannotated `inmut` binding initialized from a value of a literal type or union, as the language server and IDE tests expect.
-- [ ] 8.48 Accept a method that declares `throws` with a user exception and throws it, as a free function does.
-- [ ] 8.49 Report the missing methods of a class that implements `Throwable`, or inherit defaults if the specification gives them, without a compiler panic.
-- [ ] 8.50 Warn when the entry program declares `main` and never calls it.
+- [x] 8.48 Accept a method that declares `throws` with a user exception and throws it, as a free function does.
+- [x] 8.49 Report the missing methods of a class that implements `Throwable`, or inherit defaults if the specification gives them, without a compiler panic.
+- [x] 8.50 Warn when the entry program declares `main` and never calls it.
 - [x] 8.51 Widen a union, or a nullable value, into a union that contains its members; verify natively and interpreted.
 - [x] 8.52 Compile unions whose members are tuples, intersections or generic enums, and collections of them.
 - [x] 8.53 Build a `Set<T>` or `Map<K, V>` inside a generic function, checking that the element hashes where the function is used.
 - [ ] 8.54 Compile an enum of 1,000 variants, its equality and a `match` over it in seconds, in debug and release builds.
 - [x] 8.55 Print and interpolate a union by its current member, with a diagnostic when a member has no text.
-- [ ] 8.56 Infer a binding's type from a call that returns `Result<Void, E>`, without projecting it to a nullable value.
+- [x] 8.56 Infer a binding's type from a call that returns `Result<Void, E>`, without projecting it to a nullable value.
 - [ ] 8.57 Make the diagnostics for a `Job` read inside and after its `concurrent` block agree: following the help of E0469 must not lead to E0471.
 - [x] 8.58 Keep closing parentheses, type arguments, and comments when `zirk format` breaks a long call, and refuse to write a result whose tokens differ from the source.
 - [x] 8.59 Accept `null` from a function that declares a nullable collection such as `List<Int32>?`.
@@ -130,7 +130,7 @@ Every implementation task includes a regression test that fails without the chan
 - [ ] 8.68 Report printing a list or tuple that holds a record typed by a contract, as printing the record directly already does, instead of failing during code generation.
 - [ ] 8.69 Accept `as` to a contract the value implements, so the advice given for an ambiguous union member works; until then the diagnostic must suggest a typed variable.
 - [x] 8.70 Read and write a union field after `is` narrows it, as a narrowed local already allows.
-- [ ] 8.71 Report an unknown member on a `spawn` binding instead of failing inside the checker.
+- [x] 8.71 Report an unknown member on a `spawn` binding instead of failing inside the checker.
 - [ ] 8.72 Read a union held by a `Mutex` inside `with`: return it, test it with `is`, and call functions that allocate.
 - [x] 8.73 Fix a generic method called through a contract. The call passes fewer arguments than the implementation takes: a default build prints wrong values without an error, and `--release` is refused by the LLVM verifier (demo 42). Run the LLVM verifier in every build, not only in optimized ones, and run every corpus program and demo with `--release` as part of the tests.
 - [ ] 8.74 Make an artifact built against a path dependency usable: its manifest keeps a relative path that a consumer cannot resolve, and the consumer cannot declare that package from another source. Say so when the artifact is created, or carry what the consumer needs.
