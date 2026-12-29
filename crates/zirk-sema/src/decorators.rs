@@ -239,6 +239,29 @@ pub struct ResolvedDecoratorApplication {
     pub target_span: Span,
     pub application_span: Span,
     pub arguments: Vec<TypedDecoratorArgument>,
+    /// For a class, the decorators of its members, when this one reads them.
+    pub member_decorators: Vec<MemberDecorator>,
+}
+
+/// A decorator applied to a member, as the decorator of its class sees it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemberDecorator {
+    pub member: Span,
+    /// The declared name, whatever name the import gave it.
+    pub name: String,
+    pub package: String,
+    pub arguments: Vec<MemberDecoratorArgument>,
+}
+
+/// The evaluated argument of one parameter: `values` for a list, and `value`
+/// for anything else.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemberDecoratorArgument {
+    pub name: String,
+    pub type_name: String,
+    pub value: String,
+    pub values: Vec<String>,
+    pub is_null: bool,
 }
 
 /// Contiguous applications of one decorator on one target. Each record keeps

@@ -5525,6 +5525,7 @@ impl<'a> Checker<'a> {
                         target_span: occurrence.span,
                         application_span: application.span,
                         arguments,
+                        member_decorators: Vec::new(),
                     });
                 resolved_indices.push(self.decorator_applications.len() - 1);
             }

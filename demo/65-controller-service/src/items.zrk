@@ -1,4 +1,4 @@
-import { Body, Cookie, Get, Header, Path, Post, Provide, ProvideDepends, Query, no_strings } from demo.framework;
+import { Body, Controller, Cookie, Get, Header, Path, Post, Provide, ProvideDepends, Query, no_strings } from demo.framework;
 import { HTTPResponse } from std.http;
 import { JSONCodec } from std.json;
 
@@ -23,12 +23,13 @@ share class ItemStore {
     count(): UInt64 { return this.names.length; }
 }
 
+@Controller("/items")
 share class ItemsController {
     private store: ItemStore;
 
     construct(store: ItemStore) { this.store = store; }
 
-    @Get("/items")
+    @Get
     list(
         @Query("search", ["min_length:2"]) search: String?,
         @Header("x-client", no_strings()) client: String?,
@@ -42,12 +43,12 @@ share class ItemsController {
         );
     }
 
-    @Get("/items/\{id\}")
+    @Get("/\{id\}")
     show(@Path("id", ["min:1"]) id: Int64): HTTPResponse {
         return HTTPResponse.from_text(200, "item " + id.to_string());
     }
 
-    @Post("/items")
+    @Post
     create(@Body item: NewItem): HTTPResponse {
         inmut position = this.store.add(item.name);
         return HTTPResponse.from_text(

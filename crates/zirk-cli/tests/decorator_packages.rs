@@ -21,9 +21,11 @@ share fn prefix(name: String): String { return "trace." + name; }
 share fn dec Trace(tag: String) {
     function(target) {
         inmut title: String = prefix(target.name);
-        match target.transform { Wrap(wrapper) => { match target.wrap {
+        match target.transform { Inspect(context) => {
+            if title != "trace." + target.name { target.error("wrong title " + title); }
+        } Wrap(wrapper) => { match target.wrap {
             Around(next) => {
-                stdout.println(label(tag) + " " + title);
+                stdout.println(label(tag) + " " + target.name);
                 return next(...);
             }
             _ => {}
@@ -79,14 +81,18 @@ impl Workspace {
         Self(root)
     }
 
-    fn zirk(&self, directory: &Path, arguments: &[&str]) -> (bool, String) {
-        let output = Command::new(env!("CARGO_BIN_EXE_zirk"))
+    fn command(&self, directory: &Path, arguments: &[&str]) -> std::process::Output {
+        Command::new(env!("CARGO_BIN_EXE_zirk"))
             .args(arguments)
             .current_dir(directory)
             .env("HOME", self.0.join("home"))
             .env("LOCALAPPDATA", self.0.join("home"))
             .output()
-            .expect("run the compiler");
+            .expect("run the compiler")
+    }
+
+    fn zirk(&self, directory: &Path, arguments: &[&str]) -> (bool, String) {
+        let output = self.command(directory, arguments);
         let text = match output.status.success() {
             true => output.stdout,
             false => output.stderr,
@@ -108,6 +114,15 @@ impl Workspace {
 
     /// Runs `source` in an application that takes the package from `from`.
     fn run(&self, from: &str, source: &str) -> (bool, String) {
+        let project = self.project(from, source);
+        let (installed, text) = self.zirk(&project, &["install"]);
+        if !installed {
+            return (false, text);
+        }
+        self.zirk(&project, &["run", "."])
+    }
+
+    fn project(&self, from: &str, source: &str) -> PathBuf {
         let project = self.0.join(format!(
             "app{}",
             NEXT_WORKSPACE.fetch_add(1, Ordering::Relaxed)
@@ -121,11 +136,7 @@ impl Workspace {
         )
         .unwrap();
         std::fs::write(project.join("src/main.zrk"), source).unwrap();
-        let (installed, text) = self.zirk(&project, &["install"]);
-        if !installed {
-            return (false, text);
-        }
-        self.zirk(&project, &["run", "."])
+        project
     }
 
     /// Rewrites the decorators of the artifact and keeps its digests valid.
@@ -162,7 +173,7 @@ impl Drop for Workspace {
 fn a_decorator_works_the_same_from_source_and_from_an_artifact() {
     let workspace = Workspace::new(LIBRARY);
     let artifact = workspace.pack();
-    let expected = (true, "[*in] trace.add\n7\ntrace.run\n".to_owned());
+    let expected = (true, "[*in] add\n7\ntrace.run\n".to_owned());
     assert_eq!(workspace.run("trace", APPLICATION), expected);
     std::fs::remove_dir_all(workspace.0.join("trace")).unwrap();
     assert_eq!(workspace.run("trace.zpkg", APPLICATION), expected);
@@ -244,4 +255,100 @@ fn a_host_effect_in_a_packaged_decorator_is_rejected_by_the_consumer() {
         text.contains("acme.trace") && text.contains("1.2.0"),
         "{text}"
     );
+}
+
+const REGISTRY: &str = r#"package acme.trace;
+share fn dec Get(path: String, tags: List<String> = ["none"], limit: Int32 = 5) { method(target) {} }
+share fn dec Column(name: String) { attribute(target) {} }
+
+share fn dec Listed() {
+    class(target) { match target.transform { Inspect(context) => {
+        for member in target.members {
+            for applied in member.decorators {
+                mut text: String = applied.package_name + " " + applied.name + " on " + member.name;
+                for argument in applied.arguments {
+                    text = text + " " + argument.name + "=" + argument.value;
+                    for value in argument.values { text = text + "," + value; }
+                }
+                target.note(text);
+            }
+        }
+    } _ => {} } }
+}
+"#;
+
+const LISTED: &str = r#"import { Column, Get -> Fetch, Listed } from acme.trace;
+const fn path(id: String): String { return "/items/" + id; }
+
+@Listed
+class Items {
+    @Column("item_name") public name: String = "lamp";
+    @Fetch(path("one"), ["a", "b"], limit: -3) show(): Int32 { return 1; }
+    @Fetch("/all") list(): Int32 { return 2; }
+    plain(): Int32 { return 3; }
+}
+
+@Listed
+class Other { @Fetch("/other") show(): Int32 { return 4; } }
+
+fn main(): Void { inmut items = Items(); }
+main();
+"#;
+
+#[test]
+fn a_class_decorator_reads_the_decorators_of_its_own_members() {
+    let workspace = Workspace::new(REGISTRY);
+    workspace.pack();
+    for from in ["trace", "trace.zpkg"] {
+        let project = workspace.project(from, LISTED);
+        let (installed, text) = workspace.zirk(&project, &["install"]);
+        assert!(installed, "{text}");
+        let output = workspace.command(&project, &["check", "."]);
+        let text = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{text}");
+        let found = text
+            .lines()
+            .filter(|line| line.starts_with("note[N0498]"))
+            .filter_map(|line| line.rsplit_once(": ").map(|(_, message)| message))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            found,
+            [
+                "acme.trace Column on name name=item_name",
+                "acme.trace Get on show path=/items/one tags=,a,b limit=-3",
+                "acme.trace Get on list path=/all tags=,none limit=5",
+                "acme.trace Get on show path=/other tags=,none limit=5",
+            ],
+            "{from}: {text}"
+        );
+    }
+}
+
+#[test]
+fn a_member_argument_without_a_constant_value_is_reported_where_it_is_written() {
+    let workspace = Workspace::new(REGISTRY);
+    let source = LISTED.replace("const fn path", "fn path");
+    let (ran, text) = workspace.run("trace", &source);
+    assert!(!ran, "{text}");
+    assert!(
+        text.contains("`@Listed` cannot read the arguments of `@Get` on `show`")
+            && text.contains("main.zrk:7"),
+        "{text}"
+    );
+}
+
+#[test]
+fn decorators_of_two_packages_can_share_a_name() {
+    let workspace = Workspace::new(LIBRARY);
+    workspace.pack();
+    // The application has its own `Hidden`, and the package a private one.
+    let source = APPLICATION.replace(
+        "@Trace",
+        "fn dec Hidden() { function(target) { match target.transform { Wrap(wrapper) => { match target.wrap { Before() => { stdout.println(\"own\"); } _ => {} } } _ => {} } } }\n@Hidden @Trace",
+    );
+    for from in ["trace", "trace.zpkg"] {
+        let (ran, text) = workspace.run(from, &source);
+        assert!(ran, "{from}: {text}");
+        assert_eq!(text, "own\n[*in] add\n7\ntrace.run\n", "{from}");
+    }
 }

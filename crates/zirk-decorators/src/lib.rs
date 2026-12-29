@@ -8,6 +8,7 @@
 
 mod cache;
 mod framework_metadata;
+mod member_decorators;
 mod wrapper_body;
 mod wrapper_spans;
 pub use cache::DecoratorCacheStats;
@@ -2428,6 +2429,8 @@ fn decorator_target_metadata_classes(name: &str, span: Span) -> Vec<ClassDecl> {
     let member_name = format!("{name}.member");
     let parameter_name = format!("{name}.parameter");
     let type_parameter_name = format!("{name}.type_parameter");
+    let decorator_name = format!("{name}.decorator");
+    let argument_name = format!("{name}.argument");
     let string_field = |name: &str| FieldDecl {
         name: Ident::new(name, span),
         decorators: Vec::new(),
@@ -2505,8 +2508,27 @@ fn decorator_target_metadata_classes(name: &str, span: Span) -> Vec<ClassDecl> {
             .into_iter()
             .map(string_field)
             .chain(["is_static", "has_body"].into_iter().map(boolean_field))
+            .chain(std::iter::once(list_field("decorators", &decorator_name)))
             .collect(),
         ),
+    );
+    let decorator = record_class(
+        &decorator_name,
+        strict_fields(vec![
+            string_field("name"),
+            string_field("package_name"),
+            list_field("arguments", &argument_name),
+        ]),
+    );
+    let argument = record_class(
+        &argument_name,
+        strict_fields(vec![
+            string_field("name"),
+            string_field("type_name"),
+            string_field("value"),
+            boolean_field("is_null"),
+            list_field("values", "String"),
+        ]),
     );
     let parameter = record_class(
         &parameter_name,
@@ -2580,7 +2602,14 @@ fn decorator_target_metadata_classes(name: &str, span: Span) -> Vec<ClassDecl> {
             .collect(),
         ),
     );
-    vec![member, parameter, type_parameter, target]
+    vec![
+        argument,
+        decorator,
+        member,
+        parameter,
+        type_parameter,
+        target,
+    ]
 }
 
 fn decorator_application_group_classes(
@@ -2746,7 +2775,7 @@ fn decorator_target_metadata_input(
         CompileTimeInput::Sequence(
             data.members
                 .into_iter()
-                .map(TargetMemberMetadata::into_input)
+                .map(|member| member.into_input(&application.member_decorators))
                 .collect(),
         ),
         CompileTimeInput::Sequence(
@@ -2943,10 +2972,15 @@ struct TargetMemberMetadata {
     mutability: String,
     is_static: bool,
     has_body: bool,
+    span: Span,
 }
 
 impl TargetMemberMetadata {
-    fn into_input(self) -> CompileTimeInput {
+    fn into_input(self, decorators: &[zirk_sema::MemberDecorator]) -> CompileTimeInput {
+        let own = decorators
+            .iter()
+            .filter(|decorator| decorator.member == self.span)
+            .collect::<Vec<_>>();
         CompileTimeInput::Record(vec![
             CompileTimeInput::String(self.name),
             CompileTimeInput::String(self.kind),
@@ -2956,6 +2990,7 @@ impl TargetMemberMetadata {
             CompileTimeInput::String(self.mutability),
             CompileTimeInput::Value(Value::Boolean(self.is_static)),
             CompileTimeInput::Value(Value::Boolean(self.has_body)),
+            member_decorators::input(&own),
         ])
     }
 }
@@ -3140,6 +3175,7 @@ fn find_decorator_target_data(
             mutability: mutability_name(field.mutability).into(),
             is_static: field.is_static,
             has_body: false,
+            span: field.span,
         }
     }
 
@@ -3162,6 +3198,7 @@ fn find_decorator_target_data(
             mutability: String::new(),
             is_static: method.is_static,
             has_body: method.body.is_some(),
+            span: method.span,
         }
     }
 
@@ -3183,6 +3220,7 @@ fn find_decorator_target_data(
             mutability: String::new(),
             is_static: false,
             has_body: true,
+            span: constructor.span,
         }
     }
 
@@ -4485,6 +4523,9 @@ fn expand_inner_round(
         sink.emit(diagnostic);
         return None;
     }
+    if !member_decorators::attach(sources, program, &mut resolved, sink) {
+        return None;
+    }
     let mut staged_reports = Vec::new();
     let mut staged_generated_members = Vec::new();
     let mut staged_generated_methods = Vec::new();
@@ -5158,6 +5199,14 @@ fn expand_inner_round(
         return None;
     }
 
+    if !member_decorators::assign_routes_to_methods(
+        sources,
+        program,
+        &mut staged_framework_metadata,
+        sink,
+    ) {
+        return None;
+    }
     let mut erased = program.clone();
     clear_program_decorator_applications(&mut erased);
     if !aggregate_registry_entries(

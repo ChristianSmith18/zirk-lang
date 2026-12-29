@@ -12,6 +12,8 @@ from the application. Every value a handler receives is checked first:
 
 The decorators come from the package in `framework/`. The compiler knows
 nothing about them: they only describe routes, parameters, and providers.
+`@Controller` reads the `@Get` and `@Post` of its methods and adds its prefix
+to their paths.
 
 Run the service, which answers three requests on `127.0.0.1:18765`. The first
 run asks for consent to that address:

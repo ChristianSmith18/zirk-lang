@@ -61,28 +61,34 @@ share fn dec ProvideDepends(token: String, scope: String, dependencies: Array<St
     }
 }
 
-share fn dec Get(path: String) {
-    method(target) {
-        match target.transform {
-            Augment(builder) => {
-                builder.emit_metadata(
-                    "route",
-                    RouteDescriptor("GET", path, target.name, "String", "text/plain"),
-                );
-            }
-            _ => {}
-        }
-    }
-}
+// `Controller` reads these two and declares the routes.
+share fn dec Get(path: String = "") { method(target) {} }
+share fn dec Post(path: String = "") { method(target) {} }
 
-share fn dec Post(path: String) {
-    method(target) {
+share fn dec Controller(prefix: String) {
+    class(target) {
         match target.transform {
             Augment(builder) => {
-                builder.emit_metadata(
-                    "route",
-                    RouteDescriptor("POST", path, target.name, "String", "text/plain"),
-                );
+                for member in target.members {
+                    for applied in member.decorators {
+                        if applied.package_name == "demo.framework" && (applied.name == "Get" || applied.name == "Post") {
+                            mut method: String = "GET";
+                            if applied.name == "Post" { method = "POST"; }
+                            mut path: String = prefix;
+                            for argument in applied.arguments { path = path + argument.value; }
+                            builder.emit_metadata(
+                                "route",
+                                RouteDescriptor(
+                                    method,
+                                    path,
+                                    member.name,
+                                    "String",
+                                    "text/plain",
+                                ),
+                            );
+                        }
+                    }
+                }
             }
             _ => {}
         }
