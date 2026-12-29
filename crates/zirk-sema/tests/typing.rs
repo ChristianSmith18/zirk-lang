@@ -14262,3 +14262,31 @@ fn a_tuple_enum_or_union_clone_needs_each_declared_clone_to_answer_its_class() {
     ));
     assert!(report.contains("does not satisfy"), "{report}");
 }
+#[test]
+fn a_write_to_or_through_a_static_field_is_rejected() {
+    let classes = "class Box { mut n: Int32 = 0; bump(): Void { this.n += 1; } }
+         class Store {
+             public static mut total: Int32 = 0;
+             public static items: List<Int32> = [];
+             public static box: Box = Box();
+         }";
+    for body in [
+        "Store.total = 3;",
+        "Store.total += 2;",
+        "Store.total++;",
+        "Store.items.add(1);",
+        "Store.items[0] = 1;",
+        "Store.box.n = 2;",
+        "Store.box.bump();",
+    ] {
+        let report = rejected(&format!("{classes}\nfn main(): Void {{ {body} }}"));
+        assert!(
+            report.contains("a static field is evaluated at each read and holds no state"),
+            "{body}: {report}"
+        );
+        assert!(!report.contains("not declared"), "{body}: {report}");
+    }
+    accepted(&format!(
+        "{classes}\nfn main(): Void {{ _ = Store.total + Store.box.n; _ = Store.items.contains(1); }}"
+    ));
+}

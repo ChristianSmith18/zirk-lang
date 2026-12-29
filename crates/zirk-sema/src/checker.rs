@@ -22700,6 +22700,9 @@ impl<'a> Checker<'a> {
                 // writable (today, `NativeSliceMut<T>`; `NativeSlice<T>` is
                 // read-only, spec scenario exercised by task 5.5).
                 AssignTarget::Index(index) => {
+                    if let Some((name, _)) = self.static_field_in(&index.receiver) {
+                        self.reject_static_write(index.span, "write to", &name);
+                    }
                     let (receiver_ty, element, writable) = self.check_index(index);
                     if element.is_unknown() {
                         return;
@@ -22785,6 +22788,9 @@ impl<'a> Checker<'a> {
                     element
                 }
                 AssignTarget::Slice(slice) => {
+                    if let Some((name, _)) = self.static_field_in(&slice.receiver) {
+                        self.reject_static_write(slice.span, "write to", &name);
+                    }
                     let receiver = target_type.unwrap_or_else(|| self.check_slice(slice));
                     self.check_slice_replacement(slice, receiver, value, value_span);
                     return;
@@ -22920,7 +22926,46 @@ impl<'a> Checker<'a> {
     /// `fase-4e-inmut-strict-proyeccion`: whether the *reference* permits
     /// mutation is the `mut`/`inmut`/`inmut::strict` matrix, checked here via
     /// `Self::root_binding_mutability`).
+    /// The static field that `place` is, or is reached through.
+    fn static_field_in(&mut self, place: &Expr) -> Option<(String, Type)> {
+        match place {
+            Expr::Field(field) => {
+                if let Expr::Path(base) = &*field.object
+                    && self.scopes.lookup(&base.name).is_none()
+                    && let Some(class) = self.static_class_id(&base.name, base.span)
+                    && let Some(member) = self.classes[class as usize].field(&field.name.name)
+                    && member.is_static
+                {
+                    return Some((format!("{}.{}", base.name, field.name.name), member.ty));
+                }
+                self.static_field_in(&field.object)
+            }
+            Expr::Index(index) => self.static_field_in(&index.receiver),
+            Expr::Slice(slice) => self.static_field_in(&slice.receiver),
+            _ => None,
+        }
+    }
+
+    /// Reports a write that would be lost: a static field has no storage.
+    fn reject_static_write(&mut self, span: Span, write: &str, static_field: &str) {
+        self.error(
+            codes::ASSIGN_TO_IMMUTABLE,
+            span,
+            format!("cannot {write} static field `{static_field}`"),
+            "a static field is evaluated at each read and holds no state",
+            Some("keep the changing value in an object that is passed where it is needed".into()),
+        );
+    }
+
     fn check_writable_field(&mut self, field: &FieldExpr) -> Type {
+        if let Some((name, ty)) = self.static_field_in(&Expr::Field(field.clone())) {
+            self.reject_static_write(field.name.span, "write to", &name);
+            // A write further down the path still has the type of its own
+            // last field, which the ordinary rules below work out.
+            if matches!(&*field.object, Expr::Path(_)) {
+                return ty;
+            }
+        }
         let object = self.check_expr(&field.object);
         if let Base::Union(id) = object.base {
             let alternatives = self.unions.get(id as usize).cloned().unwrap_or_default();
@@ -33323,6 +33368,12 @@ impl<'a> Checker<'a> {
             return Type::UNKNOWN;
         }
 
+        if method.mutates_receiver
+            && let Some((name, _)) = self.static_field_in(&field.object)
+        {
+            self.reject_static_write(field.name.span, "call a mutating method on", &name);
+        }
+
         // A receiver-mutating method on an `inmut::strict` reference would
         // mutate the reachable graph the strict reference promises to
         // freeze. Mutation is inferred from the method's body — see
@@ -38912,6 +38963,25 @@ impl<'a> Checker<'a> {
 
             // `Array<T>` and `List<T>` built-in methods. These are recognized
             // by receiver type and lowered to runtime calls.
+            let mutates = match object.base {
+                Base::Array(_) | Base::List(_) => matches!(
+                    field.name.name.as_str(),
+                    "add" | "insert" | "remove" | "pop" | "reverse" | "copy_from"
+                ),
+                Base::Map(_) | Base::Set(_) => matches!(
+                    field.name.name.as_str(),
+                    "set" | "add" | "remove" | "clear"
+                ),
+                Base::Contract(id) => self
+                    .contract_method_mutates
+                    .get(&(id, field.name.name.clone()))
+                    .copied()
+                    .unwrap_or(false),
+                _ => false,
+            };
+            if mutates && let Some((name, _)) = self.static_field_in(&field.object) {
+                self.reject_static_write(field.name.span, "call a mutating method on", &name);
+            }
             if matches!(object.base, Base::Array(_) | Base::List(_))
                 && !field.safe
                 && !object.nullable
