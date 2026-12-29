@@ -9506,6 +9506,18 @@ impl<'module> Interpreter<'module> {
                     .collect();
                 self.allocate_value_list(values)
             }
+            "zirk_str_byte_array" => {
+                let values: Vec<_> = text
+                    .bytes()
+                    .map(|byte| Value::Int(IntegerValue::from_bits(u128::from(byte), IntWidth::U8)))
+                    .collect();
+                let bytes = std::mem::size_of::<HeapEntry>()
+                    .saturating_add(values.len().saturating_mul(std::mem::size_of::<Value>()));
+                self.heap
+                    .allocate(HeapEntry::Array(values), bytes, self.limits)
+                    .map(Value::Heap)
+                    .map_err(ExecutionFault::Limit)
+            }
             "zirk_str_codepoints" => {
                 let values = text
                     .chars()

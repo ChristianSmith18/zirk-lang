@@ -649,6 +649,7 @@ pub fn compiler_binding_for_http_member(name: &str) -> Option<&'static str> {
         "websocket_close_native" => Some("std.http.websocket.close"),
         "websocket_close_with_native" => Some("std.http.websocket.close_with"),
         "decode_text_native" => Some("std.http.response_text"),
+        "utf8_bytes_native" => Some("std.text.byte_array"),
         _ => None,
     }
 }
@@ -671,6 +672,7 @@ pub fn compiler_binding_for_json_member(name: &str) -> Option<&'static str> {
         "schema_validate_with_resolver_dynamic_native" => {
             Some("std.json.schema_validate_with_resolver_dynamic")
         }
+        "utf8_bytes_native" => Some("std.text.byte_array"),
         "__codec_read" => Some("std.json.tape.read"),
         "__codec_index" => Some("std.json.tape.index"),
         "__codec_matches" => Some("std.json.tape.matches"),

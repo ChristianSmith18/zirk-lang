@@ -1732,6 +1732,22 @@ pub unsafe extern "C" fn zirk_str_bytes(handle: *const c_void) -> *mut c_void {
     unsafe { crate::list::from_bytes(text.as_bytes()) }
 }
 
+/// The UTF-8 bytes of a string as an `Array<Byte>`, which the standard library
+/// uses for message bodies.
+///
+/// # Safety
+///
+/// `handle` must come from this runtime.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zirk_str_byte_array(handle: *const c_void) -> *mut c_void {
+    // Making the array can trigger a collection, which must not take the text.
+    let _source = crate::ordered::TemporaryRoots::keeping(handle.cast_mut());
+    let text = unsafe { borrow(handle) }
+        .map(|string| unsafe { string.as_str() })
+        .unwrap_or("");
+    crate::array::alloc_byte_array(text.as_bytes())
+}
+
 /// `s.codepoints()` — a `List<UInt32>` of the string's code points.
 ///
 /// # Safety
