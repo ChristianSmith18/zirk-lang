@@ -558,7 +558,7 @@ fn aggregate_framework_metadata_graph(
     Some((package_records, provider_plan, route_parameter_bindings))
 }
 
-fn provider_declaration_file<'a>(
+pub(crate) fn provider_declaration_file<'a>(
     program: &zirk_ast::Program,
     sources: &'a SourceMap,
     reference: &zirk_decorators::DeclarationReference,
@@ -590,7 +590,7 @@ fn provider_declaration_file<'a>(
     Some(file.name())
 }
 
-fn relative_import_path(from_file: &str, to_file: &str) -> Option<String> {
+pub(crate) fn relative_import_path(from_file: &str, to_file: &str) -> Option<String> {
     let from_directory = Path::new(from_file).parent()?;
     let target = Path::new(to_file).with_extension("");
     let from_parts = from_directory.components().collect::<Vec<_>>();
@@ -1805,7 +1805,7 @@ fn callable_parameter_count(signature: &str) -> Option<usize> {
     None
 }
 
-fn portable_component_field<'a>(
+pub(crate) fn portable_component_field<'a>(
     value: &'a crate::zpkg::PortableFrameworkValue,
     name: &str,
 ) -> Option<&'a crate::zpkg::PortableFrameworkValue> {
@@ -1817,7 +1817,9 @@ fn portable_component_field<'a>(
         .find_map(|(field, value)| (field == name).then_some(value))
 }
 
-fn portable_framework_string(value: &crate::zpkg::PortableFrameworkValue) -> Option<&str> {
+pub(crate) fn portable_framework_string(
+    value: &crate::zpkg::PortableFrameworkValue,
+) -> Option<&str> {
     match value {
         crate::zpkg::PortableFrameworkValue::String(value) => Some(value),
         _ => None,
@@ -1865,7 +1867,11 @@ fn check_generated_provider_factories(
     cancellation: Option<Arc<AtomicBool>>,
     sink: &mut DiagnosticSink,
 ) -> Option<zirk_sema::CheckedProgram> {
-    if plan.construction_order.is_empty() {
+    // A program that asks for the route table gets one even when none of its
+    // routes needs a provider.
+    if plan.construction_order.is_empty()
+        && !program_serves_routes(program, sources, metadata_graph)
+    {
         return Some(existing);
     }
 
@@ -2045,7 +2051,7 @@ fn check_generated_provider_factories(
                 source = format!("{}{}", imports.join("\n"), source);
             }
         }
-        Err(error) => {
+        Err(crate::framework_routes::GenerationFailure::Container(error)) => {
             sink.emit(
                 zirk_diagnostics::Diagnostic::error(
                     zirk_diagnostics::Code::new("E0497"),
@@ -2053,6 +2059,12 @@ fn check_generated_provider_factories(
                 )
                 .with_cause(error),
             );
+            return None;
+        }
+        Err(crate::framework_routes::GenerationFailure::Routes(failures)) => {
+            for failure in failures {
+                sink.emit(failure.into_diagnostic(sources));
+            }
             return None;
         }
     }
@@ -2142,7 +2154,7 @@ fn append_provider_scope_containers(
     metadata_graph: &[crate::zpkg::PortableFrameworkRecord],
     route_parameter_bindings: &[crate::zpkg::PortableRouteParameterBinding],
     local_package: &str,
-) -> Result<Vec<String>, String> {
+) -> Result<Vec<String>, crate::framework_routes::GenerationFailure> {
     use zirk_decorators::ProviderScope;
 
     let has_application = plan
@@ -2153,7 +2165,8 @@ fn append_provider_scope_containers(
         .construction_order
         .iter()
         .any(|step| step.scope == ProviderScope::Request);
-    if !has_application && !has_request {
+    let serves_routes = program_serves_routes(program, sources, metadata_graph);
+    if !has_application && !has_request && !serves_routes {
         return Ok(Vec::new());
     }
 
@@ -2645,555 +2658,53 @@ fn append_provider_scope_containers(
             effect_suffix(step)
         ));
     }
-    append_generated_dependency_routes(
+    let has_application_resources = has_application
+        && steps.iter().any(|step| {
+            step.scope == ProviderScope::Application
+                && value_types
+                    .get(step.implementation.stable_id())
+                    .is_some_and(|ty| type_implements_resource(checked, ty))
+        });
+    let has_request_resources = has_request
+        && steps.iter().any(|step| {
+            step.scope == ProviderScope::Request
+                && value_types
+                    .get(step.implementation.stable_id())
+                    .is_some_and(|ty| type_implements_resource(checked, ty))
+        });
+    crate::framework_routes::append_route_factory(
         source,
-        program,
-        sources,
-        generated_file_name,
-        checked,
-        metadata_graph,
-        factory_effects,
-        route_parameter_bindings,
-        steps,
-        &indices,
-        &value_types,
-        has_application,
-        has_application
-            && steps.iter().any(|step| {
-                step.scope == ProviderScope::Application
-                    && value_types
-                        .get(step.implementation.stable_id())
-                        .is_some_and(|ty| type_implements_resource(checked, ty))
+        &crate::framework_routes::RouteContext {
+            program,
+            sources,
+            generated_file_name,
+            checked,
+            metadata_graph,
+            factory_effects,
+            route_parameter_bindings,
+            steps,
+            indices: &indices,
+            value_types: &value_types,
+            application: application_create_name.as_deref().map(|create_name| {
+                crate::framework_routes::ScopeContainer {
+                    type_name: &application_type,
+                    create_name,
+                    holds_resources: has_application_resources,
+                }
             }),
-        has_request,
-        &application_type,
-        &request_type,
-        application_create_name.as_deref(),
-        request_create_name.as_deref(),
-        local_package,
+            request: request_create_name.as_deref().map(|create_name| {
+                crate::framework_routes::ScopeContainer {
+                    type_name: &request_type,
+                    create_name,
+                    holds_resources: has_request_resources,
+                }
+            }),
+            local_package,
+            requires_every_route: serves_routes,
+        },
         &mut type_imports,
     )?;
     Ok(type_imports.into_iter().collect())
-}
-
-#[allow(clippy::too_many_arguments)]
-fn append_generated_dependency_routes(
-    source: &mut String,
-    program: &zirk_ast::Program,
-    sources: &SourceMap,
-    generated_file_name: &str,
-    checked: &zirk_sema::CheckedProgram,
-    metadata_graph: &[crate::zpkg::PortableFrameworkRecord],
-    factory_effects: &std::collections::HashMap<String, Vec<String>>,
-    route_parameter_bindings: &[crate::zpkg::PortableRouteParameterBinding],
-    steps: &[zirk_decorators::ProviderConstructionStep],
-    indices: &std::collections::HashMap<String, usize>,
-    value_types: &std::collections::HashMap<String, String>,
-    has_application: bool,
-    has_application_resources: bool,
-    has_request: bool,
-    application_type: &str,
-    request_type: &str,
-    application_create_name: Option<&str>,
-    request_create_name: Option<&str>,
-    local_package: &str,
-    imports: &mut std::collections::BTreeSet<String>,
-) -> Result<(), String> {
-    let routes = metadata_graph
-        .iter()
-        .filter(|record| record.schema == "route" && record.target_kind == "function")
-        .collect::<Vec<_>>();
-    if routes.is_empty() {
-        return Ok(());
-    }
-
-    let mut generated_routes = Vec::new();
-    let mut route_imports = std::collections::BTreeSet::new();
-    for (route_index, route) in routes.into_iter().enumerate() {
-        let Some(signature) = checked.functions.get(&route.target.declaration) else {
-            continue;
-        };
-        let response_type = checked.describe_type(signature.returns);
-        let Some(descriptor_method) = portable_component_field(&route.descriptor, "method")
-            .and_then(portable_framework_string)
-        else {
-            continue;
-        };
-        let Some(path) =
-            portable_component_field(&route.descriptor, "path").and_then(portable_framework_string)
-        else {
-            continue;
-        };
-        let Some(_declared_response) = portable_component_field(&route.descriptor, "response_type")
-            .and_then(portable_framework_string)
-        else {
-            continue;
-        };
-        // `HTTPResponse` is the transport adapter returned by a generated
-        // handler. The route descriptor separately declares the typed body
-        // schema consumed by OpenAPI.
-        if !response_type.ends_with("HTTPResponse") {
-            continue;
-        }
-
-        let route_errors = metadata_graph
-            .iter()
-            .filter(|record| record.schema == "route_error" && record.target.id == route.target.id)
-            .collect::<Vec<_>>();
-        let mut error_mappings = Vec::new();
-        let mut error_types = std::collections::BTreeSet::new();
-        let mut error_mapping_supported = true;
-        for error in &route_errors {
-            let error_type = portable_component_field(&error.descriptor, "error_type")
-                .and_then(portable_framework_string);
-            let status = match portable_component_field(&error.descriptor, "status") {
-                Some(crate::zpkg::PortableFrameworkValue::Integer { value, .. }) => {
-                    value.parse::<u16>().ok()
-                }
-                _ => None,
-            };
-            let public_message = portable_component_field(&error.descriptor, "public_message")
-                .and_then(portable_framework_string);
-            let (Some(error_type), Some(status), Some(public_message)) =
-                (error_type, status, public_message)
-            else {
-                error_mapping_supported = false;
-                break;
-            };
-            if !signature
-                .throws
-                .iter()
-                .any(|thrown| checked.describe_type(*thrown) == error_type)
-                || !error_types.insert(error_type.to_owned())
-            {
-                error_mapping_supported = false;
-                break;
-            }
-            error_mappings.push((error_type.to_owned(), status, public_message.to_owned()));
-        }
-        if !error_mapping_supported
-            || signature
-                .throws
-                .iter()
-                .any(|thrown| !error_types.contains(&checked.describe_type(*thrown)))
-        {
-            continue;
-        }
-
-        let bindings = route_parameter_bindings
-            .iter()
-            .filter(|binding| binding.route.id == route.target.id)
-            .collect::<Vec<_>>();
-        if signature.params.len() != bindings.len()
-            || bindings.iter().any(|binding| {
-                !matches!(
-                    binding.binding,
-                    zirk_decorators::RouteParameterBinding::Dependency
-                        | zirk_decorators::RouteParameterBinding::Path
-                        | zirk_decorators::RouteParameterBinding::JsonBody
-                ) || binding.is_optional
-                    || binding.is_variadic
-                    || binding.has_default
-            })
-        {
-            continue;
-        }
-
-        let mut bindings = bindings;
-        bindings.sort_by_key(|binding| binding.position);
-        if bindings
-            .iter()
-            .enumerate()
-            .any(|(position, binding)| binding.position as usize != position)
-        {
-            continue;
-        }
-
-        let route_alias = format!("_zirk_framework_route_{route_index}");
-        let route_reference = zirk_decorators::DeclarationReference::compiler_generated(
-            route.target.package.clone(),
-            route.target.module.clone(),
-            route.target.declaration.clone(),
-            route.target.source_anchor.clone(),
-            route.target.visibility.clone(),
-            route.target.contract_fingerprint.clone(),
-        );
-        let import_source = if route.target.package == local_package {
-            let Some(target_file) =
-                provider_declaration_file(program, sources, &route_reference, local_package)
-            else {
-                continue;
-            };
-            let Some(path) = relative_import_path(generated_file_name, target_file) else {
-                continue;
-            };
-            format!("\"{path}\"")
-        } else {
-            let module = route
-                .target
-                .module
-                .strip_prefix("src.")
-                .unwrap_or(&route.target.module);
-            if module == "package" {
-                route.target.package.clone()
-            } else {
-                format!("{}::{module}", route.target.package)
-            }
-        };
-        route_imports.insert(format!(
-            "import {{ {} -> {route_alias} }} from {import_source};",
-            route.target.declaration
-        ));
-        for (error_type, _, _) in &error_mappings {
-            let Some(class) = checked
-                .classes
-                .iter()
-                .find(|class| class.name == *error_type)
-            else {
-                error_mapping_supported = false;
-                break;
-            };
-            let error_source = sources.file(class.span.file);
-            let Some(error_import_path) =
-                relative_import_path(generated_file_name, error_source.name())
-            else {
-                error_mapping_supported = false;
-                break;
-            };
-            route_imports.insert(format!(
-                "import {{ {error_type} }} from \"{error_import_path}\";"
-            ));
-        }
-        if !error_mapping_supported {
-            route_imports.remove(&format!(
-                "import {{ {} -> {route_alias} }} from {import_source};",
-                route.target.declaration
-            ));
-            continue;
-        }
-
-        let mut arguments = Vec::with_capacity(bindings.len());
-        let mut binding_prelude = Vec::new();
-        let mut supported = true;
-        for binding in &bindings {
-            if binding.binding == zirk_decorators::RouteParameterBinding::Path {
-                let key = binding.key.as_deref().unwrap_or(&binding.label);
-                let parameter = format!("_zirk_route_{route_index}_arg_{}", binding.position);
-                let raw_parameter = format!("{parameter}_raw");
-                let raw_key = format!("{:?}", key);
-                let bad_request = "HTTPResponse.from_text(400, \"Invalid route parameter\")";
-                match binding.type_name.as_str() {
-                    "String" => binding_prelude.push(format!(
-                        "mut {parameter}: String = parameters.get({raw_key}) ?? \"\";"
-                    )),
-                    "Int32" => {
-                        binding_prelude.push(format!(
-                            "mut {raw_parameter}: String = parameters.get({raw_key}) ?? \"\"; mut {parameter}: Int32 = 0; match Int32.parse({raw_parameter}) {{ Ok(value) => {{ {parameter} = value; }} Error(_) => {{ return {bad_request}; }} }}"
-                        ));
-                    }
-                    _ => {
-                        supported = false;
-                        break;
-                    }
-                }
-                for validator in &binding.validators {
-                    let check = match validator {
-                        zirk_decorators::RouteValidator::MinValue(value) => {
-                            Some(format!("{parameter} < {value}"))
-                        }
-                        zirk_decorators::RouteValidator::MaxValue(value) => {
-                            Some(format!("{parameter} > {value}"))
-                        }
-                        zirk_decorators::RouteValidator::Required => None,
-                        _ => {
-                            supported = false;
-                            break;
-                        }
-                    };
-                    if let Some(check) = check {
-                        binding_prelude.push(format!("if {check} {{ return {bad_request}; }}"));
-                    }
-                }
-                if !supported {
-                    break;
-                }
-                arguments.push(parameter);
-                continue;
-            }
-
-            if binding.binding == zirk_decorators::RouteParameterBinding::JsonBody {
-                if binding.type_name != "Int32" {
-                    supported = false;
-                    break;
-                }
-                route_imports.insert("import { JSON } from std.json;".to_owned());
-                let parameter = format!("_zirk_route_{route_index}_arg_{}", binding.position);
-                let body_text = format!("{parameter}_text");
-                let body_json = format!("{parameter}_json");
-                let body_serialized = format!("{parameter}_serialized");
-                let content_types = format!("{parameter}_content_types");
-                let bad_text = "HTTPResponse.from_text(400, \"Invalid UTF-8 request body\")";
-                let bad_json = "HTTPResponse.from_text(400, \"Malformed JSON request body\")";
-                let bad_scalar = "HTTPResponse.from_text(400, \"Invalid JSON scalar\")";
-                let bad_media = "HTTPResponse.from_text(415, \"Unsupported media type\")";
-                binding_prelude.push(format!(
-                    "mut {content_types}: List<String> = List(); match request.header_values(\"content-type\") {{ Ok(values) => {{ {content_types} = values; }} Error(_) => {{ return {bad_media}; }} }} if {content_types}.length != 1 || !{content_types}[0].starts_with(\"application/json\") {{ return {bad_media}; }}"
-                ));
-                binding_prelude.push(format!(
-                    "mut {body_text}: String = \"\"; match request.text_body() {{ Ok(value) => {{ {body_text} = value; }} Error(_) => {{ return {bad_text}; }} }}"
-                ));
-                binding_prelude.push(format!(
-                    "mut {body_json}: Dynamic = JSON.null_value(); try {{ {body_json} = JSON.parse({body_text}); }} catch JsonConversionError(_) {{ return {bad_json}; }}"
-                ));
-                binding_prelude.push(format!(
-                    "mut {body_serialized}: String = \"\"; try {{ {body_serialized} = JSON.stringify({body_json}); }} catch JsonConversionError(_) {{ return {bad_json}; }}"
-                ));
-                binding_prelude.push(format!(
-                    "mut {parameter}: Int32 = 0; match Int32.parse({body_serialized}) {{ Ok(value) => {{ {parameter} = value; }} Error(_) => {{ return {bad_scalar}; }} }}"
-                ));
-                for validator in &binding.validators {
-                    let check = match validator {
-                        zirk_decorators::RouteValidator::MinValue(value) => {
-                            Some(format!("{parameter} < {value}"))
-                        }
-                        zirk_decorators::RouteValidator::MaxValue(value) => {
-                            Some(format!("{parameter} > {value}"))
-                        }
-                        zirk_decorators::RouteValidator::Required => None,
-                        _ => {
-                            supported = false;
-                            break;
-                        }
-                    };
-                    if let Some(check) = check {
-                        binding_prelude.push(format!(
-                            "if {check} {{ return HTTPResponse.from_text(400, \"JSON body validation failed\"); }}"
-                        ));
-                    }
-                }
-                if !supported {
-                    break;
-                }
-                arguments.push(parameter);
-                continue;
-            }
-
-            let provider = metadata_graph.iter().find(|candidate| {
-                if candidate.schema != "provider"
-                    || portable_component_field(&candidate.descriptor, "token")
-                        .and_then(portable_framework_string)
-                        != Some(binding.type_name.as_str())
-                {
-                    return false;
-                }
-                let implementation =
-                    portable_component_field(&candidate.descriptor, "implementation")
-                        .and_then(portable_framework_string)
-                        .unwrap_or(&candidate.target_name);
-                steps.iter().any(|step| {
-                    step.implementation.declaration() == implementation
-                        || step.implementation.stable_id() == candidate.target.id
-                })
-            });
-            let Some(provider) = provider else {
-                supported = false;
-                break;
-            };
-            let implementation = portable_component_field(&provider.descriptor, "implementation")
-                .and_then(portable_framework_string)
-                .unwrap_or(&provider.target_name);
-            let Some(step) = steps
-                .iter()
-                .find(|step| step.implementation.declaration() == implementation)
-            else {
-                supported = false;
-                break;
-            };
-            let Some(index) = indices.get(step.implementation.stable_id()) else {
-                supported = false;
-                break;
-            };
-            if value_types
-                .get(step.implementation.stable_id())
-                .map(String::as_str)
-                != Some(binding.type_name.as_str())
-            {
-                supported = false;
-                break;
-            }
-            let expression = match step.scope {
-                zirk_decorators::ProviderScope::Application if has_application && has_request => {
-                    format!("request_scope.application_provider_{index}()")
-                }
-                zirk_decorators::ProviderScope::Application if has_application => {
-                    format!("application.provider_{index}()")
-                }
-                zirk_decorators::ProviderScope::Request if has_request => {
-                    format!("request_scope.provider_{index}()")
-                }
-                zirk_decorators::ProviderScope::Transient => format!(
-                    "_zirk_resolve_provider_{index}({})",
-                    if has_application { "application" } else { "" }
-                ),
-                _ => {
-                    supported = false;
-                    break;
-                }
-            };
-            arguments.push(expression);
-        }
-        if !supported {
-            route_imports.remove(&format!(
-                "import {{ {} -> {route_alias} }} from {import_source};",
-                route.target.declaration
-            ));
-            continue;
-        }
-
-        let mut callback = String::from(
-            "(request: HTTPRequest, parameters: HTTPRouteParameters): HTTPResponse => { ",
-        );
-        if has_request {
-            let Some(create_name) = request_create_name else {
-                return Err("request provider container has no generated constructor".into());
-            };
-            let args = if has_application {
-                "application".to_owned()
-            } else {
-                String::new()
-            };
-            callback.push_str(&format!(
-                "mut request_scope: {request_type} = {create_name}({args}); "
-            ));
-        }
-        let has_request_resources = has_request
-            && steps.iter().any(|step| {
-                step.scope == zirk_decorators::ProviderScope::Request
-                    && type_implements_resource(
-                        checked,
-                        value_types
-                            .get(step.implementation.stable_id())
-                            .map(String::as_str)
-                            .unwrap_or_default(),
-                    )
-            });
-        if has_request_resources {
-            callback.push_str("mut response: HTTPResponse = HTTPResponse.from_text(500, \"handler cancelled\"); try { ");
-        }
-        callback.push_str(&binding_prelude.join(" "));
-        if !signature.throws.is_empty() {
-            if !has_request_resources {
-                callback.push_str("mut response: HTTPResponse = HTTPResponse.from_text(500, \"Internal Server Error\"); ");
-            }
-            callback.push_str(&format!(
-                "try {{ response = {route_alias}({}); }}",
-                arguments.join(", ")
-            ));
-            for (error_type, status, message) in &error_mappings {
-                callback.push_str(&format!(" catch {error_type}(_) {{ response = HTTPResponse.from_text({status}, {message:?}); }}"));
-            }
-        } else if has_request_resources {
-            callback.push_str(&format!(
-                "response = {route_alias}({});",
-                arguments.join(", ")
-            ));
-        } else {
-            callback.push_str(&format!(
-                "return {route_alias}({}); }}",
-                arguments.join(", ")
-            ));
-        }
-        if has_request_resources {
-            callback.push_str(" } finally { request_scope.close(); } return response; }");
-        } else if !signature.throws.is_empty() {
-            callback.push_str(" return response; }");
-        }
-        let dispatch_path = framework_http_dispatch_path(path);
-        if has_application_resources {
-            generated_routes.push(format!(
-                "routes.add(HTTPRouteHandler.create_with_lifecycle(\"{descriptor_method}\", \"{dispatch_path}\", -1, {callback}, (): Void => {{ application.close(); }}));"
-            ));
-        } else {
-            generated_routes.push(format!(
-                "routes.add(HTTPRouteHandler.create(\"{descriptor_method}\", \"{dispatch_path}\", -1, {callback}));"
-            ));
-        }
-    }
-
-    if generated_routes.is_empty() {
-        return Ok(());
-    }
-    imports.insert(
-        "import { HTTPRequest, HTTPResponse, HTTPRouteHandler, HTTPRouteParameters } from std.http;"
-            .to_owned(),
-    );
-    imports.extend(route_imports);
-    let mut function_name = FRAMEWORK_ROUTE_FACTORY.to_owned();
-    let has_placeholder = program
-        .functions
-        .iter()
-        .any(|function| is_framework_route_placeholder(function, sources));
-    while !has_placeholder
-        && program
-            .functions
-            .iter()
-            .any(|function| function.name.name == function_name)
-    {
-        function_name.push('_');
-    }
-    let mut generated = String::new();
-    let startup_effects = steps
-        .iter()
-        .filter(|step| step.scope == zirk_decorators::ProviderScope::Application)
-        .flat_map(|step| {
-            factory_effects
-                .get(step.implementation.stable_id())
-                .into_iter()
-                .flatten()
-                .cloned()
-        })
-        .collect::<std::collections::BTreeSet<_>>();
-    let startup_throws = if startup_effects.is_empty() {
-        String::new()
-    } else {
-        format!(
-            " throws {}",
-            startup_effects.into_iter().collect::<Vec<_>>().join(" | ")
-        )
-    };
-    if has_application {
-        let Some(create_name) = application_create_name else {
-            return Err("application provider container has no generated constructor".into());
-        };
-        generated.push_str(&format!(
-            "share fn {function_name}(): List<HTTPRouteHandler>{startup_throws} {{ mut application: {application_type} = {create_name}(); "
-        ));
-    } else {
-        generated.push_str(&format!(
-            "share fn {function_name}(): List<HTTPRouteHandler>{startup_throws} {{ "
-        ));
-    }
-    generated.push_str("mut routes: List<HTTPRouteHandler> = List(); ");
-    generated.push_str(&generated_routes.join(" "));
-    generated.push_str(" return routes; }\n");
-    source.push_str(&generated);
-    Ok(())
-}
-
-fn framework_http_dispatch_path(path: &str) -> String {
-    let mut result = String::with_capacity(path.len());
-    let mut in_parameter = false;
-    for character in path.chars() {
-        match character {
-            '{' if !in_parameter => {
-                result.push(':');
-                in_parameter = true;
-            }
-            '}' if in_parameter => in_parameter = false,
-            _ => result.push(character),
-        }
-    }
-    result
 }
 
 fn type_mentions_name(ty: &str, name: &str) -> bool {
@@ -3205,7 +2716,10 @@ fn type_mentions_name(ty: &str, name: &str) -> bool {
     })
 }
 
-fn type_implements_resource(checked: &zirk_sema::CheckedProgram, type_name: &str) -> bool {
+pub(crate) fn type_implements_resource(
+    checked: &zirk_sema::CheckedProgram,
+    type_name: &str,
+) -> bool {
     let short_name = type_name.rsplit("::").next().unwrap_or(type_name);
     let Some(class) = checked
         .classes
@@ -3295,7 +2809,20 @@ fn project_global_specs(
         .collect()
 }
 
-const FRAMEWORK_ROUTE_FACTORY: &str = "_zirk_framework_routes_create";
+/// Whether the program asks for the generated route table and declares routes.
+fn program_serves_routes(
+    program: &zirk_ast::Program,
+    sources: &SourceMap,
+    metadata_graph: &[crate::zpkg::PortableFrameworkRecord],
+) -> bool {
+    metadata_graph.iter().any(|record| record.schema == "route")
+        && program
+            .functions
+            .iter()
+            .any(|function| is_framework_route_placeholder(function, sources))
+}
+
+pub(crate) const FRAMEWORK_ROUTE_FACTORY: &str = "_zirk_framework_routes_create";
 const FRAMEWORK_ROUTE_PLACEHOLDER_FILE: &str = ".zirk-framework-routes.placeholder.zrk";
 
 fn install_framework_route_factory_placeholder(
@@ -3354,7 +2881,10 @@ fn install_framework_route_factory_placeholder(
     true
 }
 
-fn is_framework_route_placeholder(function: &zirk_ast::FnDecl, sources: &SourceMap) -> bool {
+pub(crate) fn is_framework_route_placeholder(
+    function: &zirk_ast::FnDecl,
+    sources: &SourceMap,
+) -> bool {
     function.name.name == FRAMEWORK_ROUTE_FACTORY
         // The placeholder's declaration span is remapped to the entry module
         // so same-module call sites resolve before generated functions exist.

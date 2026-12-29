@@ -4024,7 +4024,6 @@ fn is_sha256(value: &str) -> bool {
 
 /// The path of `source` below `root`. The two may be spelled differently for
 /// the same place, such as with and without the verbatim prefix of Windows.
-#[cfg(feature = "backend")]
 fn path_below(source: &str, root: &str) -> Option<String> {
     let (source, root) = (Path::new(source), Path::new(root));
     let relative = match source.strip_prefix(root) {
@@ -4047,24 +4046,8 @@ fn remap_local_range(
 ) -> PortableSourceRange {
     let mut start_line = 0;
     let mut start_column = 0;
-    for (file_id, source) in sources.files() {
-        let Some(identity) = source.identity() else {
-            continue;
-        };
-        if identity.package != package
-            && !(identity.package == "local" && range.file.starts_with("local/"))
-        {
-            continue;
-        }
-        let Some(relative) = path_below(source.name(), &identity.package_root) else {
-            continue;
-        };
-        let expected = format!("{package}/{relative}");
-        let local_relative = range.file.strip_prefix("local/");
-        if range.file == expected || local_relative == Some(relative.as_str()) {
-            (start_line, start_column) = sources.file(file_id).line_column(range.start);
-            break;
-        }
+    if let Some(file) = find_portable_source(sources, package, &range.file) {
+        (start_line, start_column) = sources.file(file).line_column(range.start);
     }
     let mut range = PortableSourceRange {
         file: range.file,
@@ -4077,6 +4060,28 @@ fn remap_local_range(
         range.file = format!("{package}/{path}");
     }
     range
+}
+
+/// The loaded file a portable source range names, where `package` is the one
+/// the file belongs to.
+pub(crate) fn find_portable_source(
+    sources: &zirk_diagnostics::SourceMap,
+    package: &str,
+    file: &str,
+) -> Option<zirk_diagnostics::FileId> {
+    sources.files().find_map(|(file_id, source)| {
+        let identity = source.identity()?;
+        if identity.package != package && identity.package != "local" {
+            return None;
+        }
+        let relative = path_below(source.name(), &identity.package_root)?;
+        let is_named = file
+            .strip_prefix(package)
+            .and_then(|rest| rest.strip_prefix('/'))
+            == Some(relative.as_str())
+            || file.strip_prefix("local/") == Some(relative.as_str());
+        is_named.then_some(file_id)
+    })
 }
 
 fn normalize_relative_path(path: &Path) -> Result<PathBuf, ProjectError> {

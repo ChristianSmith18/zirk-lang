@@ -14,6 +14,7 @@ pub mod dependencies;
 pub mod doc;
 pub mod format;
 pub mod framework_openapi;
+mod framework_routes;
 pub mod frontend;
 #[cfg(feature = "backend")]
 pub mod generator;
