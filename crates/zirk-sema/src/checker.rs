@@ -9982,7 +9982,8 @@ impl<'a> Checker<'a> {
 
         let pending = std::mem::take(&mut self.override_pending);
         for (class, name, span) in pending {
-            let mut claimed = self.native_stringifiable.is_some() && name == "to_string";
+            // Every value renders through `to_string()`, imported or not.
+            let mut claimed = name == "to_string";
             // A trait default has a body, so replacing it is a genuine
             // override; a contract requirement or a bodyless trait method
             // is signature-only, and the marker is unnecessary there.
@@ -12036,8 +12037,7 @@ impl<'a> Checker<'a> {
                     // every class has registered its own methods
                     // (`Self::require_abstract_conformance`) — this pass runs
                     // too early to know, in either declaration order.
-                    let overrides_standard_to_string =
-                        self.native_stringifiable.is_some() && method.name.name == "to_string";
+                    let overrides_standard_to_string = method.name.name == "to_string";
                     if method.is_override
                         && decl.implements.is_empty()
                         && !overrides_standard_to_string
