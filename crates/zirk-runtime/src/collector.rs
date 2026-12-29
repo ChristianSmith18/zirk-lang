@@ -1803,7 +1803,9 @@ fn mark(walk_mutator_chains: bool, allocations: &AllocationSet) -> Vec<*mut c_vo
             for &offset in offsets {
                 let field_addr = (object as usize + offset) as *mut *mut c_void;
                 let child = unsafe { *field_addr };
-                enqueue(child);
+                if allocations.mark_field(child as usize) {
+                    push_pending(&pending, child);
+                }
             }
             for root in unsafe { object_union_roots(object, descriptor as *const c_void) } {
                 mark_union_root(&root, &mut enqueue);
@@ -1932,9 +1934,14 @@ fn enqueue_candidate(
     allocations: &AllocationSet,
     object: *mut c_void,
 ) {
-    if !allocations.mark(object as usize) {
-        return;
+    if allocations.mark(object as usize) {
+        push_pending(pending, object);
     }
+}
+
+/// Queues a marked object to have what it refers to marked.
+#[inline]
+fn push_pending(pending: &std::cell::RefCell<Vec<*mut c_void>>, object: *mut c_void) {
     let mut pending = pending.borrow_mut();
     if pending.try_reserve(1).is_err() {
         crate::failure::zirk_rt_allocation_failed();
@@ -3469,6 +3476,34 @@ mod tests {
         }
         let literal = [0usize; 4];
         assert!(!is_managed_allocation(literal.as_ptr().cast_mut().cast()));
+        reset_state_for_tests();
+    }
+
+    /// What a class field refers to is marked without searching for it, so
+    /// every kind of thing such a field can hold has to be told apart.
+    #[test]
+    fn a_field_keeps_objects_of_every_kind_and_tolerates_literals() {
+        let _guard = reset_state();
+        set_threshold_bytes(usize::MAX / 2);
+        let descriptor =
+            descriptor_with_fields(&[HEADER_BYTES, HEADER_BYTES + 8, HEADER_BYTES + 16]);
+        let holder = unsafe { synthetic_object(descriptor.as_ptr().cast(), 32) };
+        let small = allocate(64);
+        let large = allocate(100_000);
+        let literal = [0usize; 4];
+        let fields = unsafe { holder.byte_add(HEADER_BYTES) }.cast::<*const c_void>();
+        unsafe {
+            fields.write(small);
+            fields.add(1).write(large);
+            fields.add(2).write(literal.as_ptr().cast());
+        }
+        let mut root = holder;
+        let mut roots = [(&raw mut root).cast::<c_void>()];
+        unsafe { zirk_rt_push_frame(roots.as_mut_ptr().cast(), 1) };
+        collect();
+        assert!(is_managed_allocation(small));
+        assert!(is_managed_allocation(large));
+        zirk_rt_pop_frame();
         reset_state_for_tests();
     }
 
