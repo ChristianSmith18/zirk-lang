@@ -14141,3 +14141,14 @@ fn a_member_of_a_generic_class_keeps_the_nullability_of_its_argument() {
         );
     }
 }
+
+#[test]
+fn a_value_without_text_form_is_reported_inside_a_collection_too() {
+    for value in ["named", "[named]", "(named, 1)"] {
+        let report = rejected(&format!(
+            "contract Named {{ name: String; }}
+             fn main(): Void {{ inmut named: Named = {{ name: \"n\" }}; inmut text = \"{{{value}}}\"; }}"
+        ));
+        assert!(report.contains("cannot be printed"), "{value}: {report}");
+    }
+}
