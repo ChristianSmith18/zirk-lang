@@ -347,7 +347,7 @@ fn round_to_places(value: Decimal, places: i32, mode: RoundingMode) -> Decimal {
 // ---------------------------------------------------------------------------
 
 /// Renders a `Decimal` as an exact decimal string.
-fn format_decimal(value: Decimal) -> String {
+pub(crate) fn format_decimal(value: Decimal) -> String {
     core_decimal::format(core_decimal::Decimal {
         coef: value.coef,
         scale: value.scale,
