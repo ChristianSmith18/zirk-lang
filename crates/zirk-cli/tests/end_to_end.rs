@@ -24098,6 +24098,160 @@ main();
 }
 
 #[test]
+fn turns_run_side_by_side_fail_where_turns_in_order_fail() {
+    let source = r#"
+import { stdout } from std.io;
+
+fn filled(length: Int64): Array<Float64> {
+    inmut a: Array<Float64> = Array(length);
+    for mut i: Int64 = 0; i < length; i++ { a[i] = Float64((i * 7) % 11) / 4.0f; }
+    return a;
+}
+
+fn digest(a: Array<Float64>): Float64 {
+    mut d: Float64 = 0.0f;
+    for mut i: Int64 = 0; i < a.length; i++ { d = d * 0.5f + a[i]; }
+    return d;
+}
+
+fn multiply(a: Array<Float64>, t: Array<Float64>, c: Array<Float64>, rows: Int64, n: Int64, m: Int64): Void {
+    mut i: Int64 = 0;
+    mut j: Int64 = 0;
+    mut k: Int64 = 0;
+    mut sum: Float64 = 0.0f;
+    try {
+        while i < rows {
+            j = 0;
+            while j < n {
+                sum = 0.0f;
+                k = 0;
+                while k < m {
+                    sum = sum + a[i * m + k] * t[j * m + k];
+                    k++;
+                }
+                c[i * n + j] = sum;
+                j++;
+            }
+            i++;
+        }
+    } catch FloatNanError(e) {
+        stdout.println("multiply {e.code()} at {i} {j} {k} {sum} {digest(c)}");
+        return;
+    }
+    stdout.println("multiply {i} {j} {k} {sum} {digest(c)}");
+}
+
+fn whole(a: Array<Int64>, t: Array<Int64>, c: Array<Int64>, n: Int64, m: Int64, scale: Int64): Void {
+    mut j: Int64 = 0;
+    mut k: Int64 = 0;
+    mut base: Int64 = 0;
+    mut sum: Int64 = 0;
+    mut total: Int64 = 0;
+    // Only the inner loop writes it.
+    mut last: Int64 = 0;
+    try {
+        for mut i: Int64 = 0; i < 2; i++ {
+            j = 0;
+            while j <= n {
+                base = j * scale;
+                sum = base;
+                k = 0;
+                while k <= m {
+                    sum = sum + a[k] * t[j * (m + 1) + k];
+                    last = t[j * (m + 1) + k] + j;
+                    k++;
+                }
+                c[j] = sum;
+                total = total + sum;
+                j++;
+            }
+        }
+    } catch ArithmeticOverflowError(e) {
+        stdout.println("whole {e.code()} at {j} {k} {base} {sum} {total} {last} {folded(c)}");
+        return;
+    }
+    stdout.println("whole {j} {k} {base} {sum} {total} {last} {folded(c)}");
+}
+
+fn folded(a: Array<Int64>): Int64 {
+    mut d: Int64 = 0;
+    for mut i: Int64 = 0; i < a.length; i++ { d = (d % 1000003) * 31 + a[i] % 1000003; }
+    return d;
+}
+
+fn ones(length: Int64): Array<Int64> {
+    inmut a: Array<Int64> = Array(length);
+    for mut i: Int64 = 0; i < length; i++ { a[i] = i % 5 + 1; }
+    return a;
+}
+
+fn run_multiply(rows: Int64, n: Int64, m: Int64): Void {
+    multiply(filled(rows * m), filled(n * m), filled(rows * n), rows, n, m);
+}
+
+// The row `at` of the second matrix makes the sum of that column a `NaN`.
+fn spoiled(n: Int64, m: Int64, at: Int64, also: Int64, where: Int64): Void {
+    inmut t: Array<Float64> = filled(n * m);
+    inmut a: Array<Float64> = filled(3 * m);
+    a[m + 1] = 0.0f;
+    t[at * m + where] = Float64.POSITIVE_INFINITY;
+    t[also * m + 1] = Float64.POSITIVE_INFINITY;
+    multiply(a, t, filled(3 * n), 3, n, m);
+}
+
+fn main(): Void {
+    for n in 0..18 {
+        run_multiply(3, n as Int64, 5);
+        run_multiply(2, 9, n as Int64);
+        whole(ones(20), ones(400), ones(20), n as Int64, 7, 3);
+        whole(ones(20), ones(400), ones(20), 11, n as Int64, 0);
+    }
+    for n in [255, 256, 257, 511, 513] {
+        run_multiply(2, n as Int64, 3);
+        run_multiply(2, 11, n as Int64);
+        whole(ones(600), ones(9000), ones(600), n as Int64, 3, 1);
+        whole(ones(600), ones(9000), ones(600), 13, n as Int64, 1);
+    }
+    // The same array read and written: the turns have to stay in order.
+    inmut a: Array<Float64> = filled(400);
+    inmut t: Array<Float64> = filled(400);
+    multiply(a, t, a, 20, 20, 20);
+    multiply(a, t, t, 20, 20, 20);
+    multiply(t, t, t, 20, 20, 20);
+    for at in [0, 1, 2, 3, 4, 5, 6, 7, 8, 15, 16, 19] {
+        spoiled(20, 300, at as Int64, at as Int64, 1);
+        spoiled(20, 300, at as Int64, 19 - at as Int64, 299);
+        spoiled(20, 9, at as Int64, (at * 7) % 20 as Int64, 4);
+    }
+    // An overflow before, inside and after the inner loop.
+    inmut top: Int64 = 9223372036854775807;
+    // Scales whose product with the turn first overflows at different turns.
+    whole(ones(20), ones(400), ones(20), 19, 9, 9223372036854775807);
+    whole(ones(20), ones(400), ones(20), 19, 9, 1844674407370955161);
+    whole(ones(20), ones(400), ones(20), 19, 9, 1317624576693539401);
+    whole(ones(20), ones(400), ones(20), 19, 9, 1024819115206086200);
+    whole(ones(20), ones(400), ones(20), 19, 9, 768614336404564650);
+    whole(ones(20), ones(400), ones(20), 19, 9, 512409557603043100);
+    for at in [0, 1, 5, 7, 8, 14, 19] {
+        inmut spiked: Array<Int64> = ones(400);
+        spiked[at as Int64 * 10 + 4] = top;
+        whole(ones(20), spiked, ones(20), 19, 9, 1);
+        inmut late: Array<Int64> = ones(400);
+        inmut part: Int64 = 230584300921369395;
+        for mut k: Int64 = 0; k < 10; k++ { late[at as Int64 * 10 + k] = part; }
+        whole(ones(20), late, ones(20), 19, 9, 0);
+    }
+    whole(ones(20), ones(400), ones(20), -3, 9, 1);
+}
+main();
+"#;
+    let printed = debug_and_release("turns-side-by-side", source);
+    assert_eq!(printed.matches("float nan").count(), 0, "{printed}");
+    assert!(printed.matches("multiply E").count() > 20, "{printed}");
+    assert!(printed.matches("whole E").count() > 10, "{printed}");
+}
+
+#[test]
 fn versioned_nests_fail_where_checked_nests_fail() {
     let source = r#"
 import { stdout } from std.io;
