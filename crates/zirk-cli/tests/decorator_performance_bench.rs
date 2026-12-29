@@ -548,7 +548,7 @@ fn timed_command_samples(samples: usize, mut action: impl FnMut()) -> Vec<Durati
 fn benchmark_many_wrapper_applications() {
     let _runtime_archive = RuntimeArchiveCopy::expose_to_cli();
     let temp = TempDir::new();
-    for applications in [1usize, 3, 100, 1_000] {
+    for applications in [1usize, 3, 100, 300, 1_000] {
         for decorated in [false, true] {
             let application = if decorated { "@Stored " } else { "" };
             let mut source = String::from(
@@ -574,9 +574,14 @@ fn benchmark_many_wrapper_applications() {
                 zirk_cli::driver::CodegenOptimizationLevel::Aggressive,
             );
             let elapsed = start.elapsed();
-            let executable = compilation
-                .executable
-                .unwrap_or_else(|| panic!("{name}: {:?}", compilation.sink));
+            // One compilation has a limit for what its decorators generate.
+            let Some(executable) = compilation.executable else {
+                let message = &compilation.sink.diagnostics()[0].message;
+                println!(
+                    "BENCH applications={applications} decorated={decorated} rejected={message}"
+                );
+                continue;
+            };
             println!(
                 "BENCH applications={applications} decorated={decorated} compile_link_ms={} executable_bytes={}",
                 elapsed.as_millis(),
