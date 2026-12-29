@@ -33,6 +33,7 @@ use zirk_ir as ir;
 use zirk_runtime_core::collections::CollectionHashEq;
 use zirk_runtime_core::permission_grant::APPLICATION_REQUESTER;
 
+mod leaf;
 mod levels;
 mod places;
 
@@ -728,6 +729,9 @@ fn emit_inner<'ctx>(
             strings: &strings,
             read_only_literals: Default::default(),
             optimized,
+            unchecked_leaf: optimized
+                && debug.is_none()
+                && leaf::needs_no_check(context, module, function),
             places: Default::default(),
             stack_strings: if optimized {
                 ir::stack_strings(module, function)
@@ -2328,6 +2332,8 @@ struct FunctionEmitter<'ctx, 'a> {
     functions: &'a HashMap<String, FunctionValue<'ctx>>,
     /// Whether the function being emitted pushed a shadow-stack frame.
     has_gc_frame: bool,
+    /// Whether the function leaves out its stack check; see [`leaf`].
+    unchecked_leaf: bool,
     /// The variants that take the stack limit, by function, with the cycle
     /// each belongs to.
     passing: &'a HashMap<&'a str, (usize, FunctionValue<'ctx>)>,
@@ -9901,8 +9907,9 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
 
             ir::InstKind::HasPendingException => Some(self.has_pending_exception().into()),
 
-            // A level's frame is part of the one already checked.
-            ir::InstKind::StackExhausted if self.is_level() => {
+            // A level's frame is part of the one already checked, and a small
+            // leaf's fits below the limit of its caller's.
+            ir::InstKind::StackExhausted if self.is_level() || self.unchecked_leaf => {
                 Some(self.context.bool_type().const_zero().into())
             }
 
