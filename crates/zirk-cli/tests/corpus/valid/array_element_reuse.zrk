@@ -1,0 +1,42 @@
+// Reaching the same element twice gives the same element, and a changed array
+// or index means another one.
+import { stdout } from std.io;
+
+fn show(a: Array<Int32>): Void {
+    stdout.println(a[0], a[1], a[2], a[3]);
+}
+
+fn swap(a: Array<Int32>, i: Int64, j: Int64): Void {
+    inmut held: Int32 = a[i];
+    a[i] = a[j];
+    a[j] = held;
+}
+
+fn main(): Void {
+    mut a: Array<Int32> = [10, 20, 30, 40];
+    swap(a, 0, 3);
+    show(a);
+    swap(a, -1, -2);
+    show(a);
+    swap(a, 1, 1);
+    show(a);
+
+    mut i: Int64 = 0;
+    inmut first: Int32 = a[i];
+    i = 2;
+    a[i] = first;
+    show(a);
+
+    mut b: Array<Int32> = a;
+    inmut before: Int32 = b[i];
+    b = [1, 2, 3, 4];
+    b[i] = before;
+    show(a);
+    show(b);
+
+    a[i] = a[i] + a[i - 1];
+    a[i] = a[i] + 1;
+    show(a);
+}
+
+main();
