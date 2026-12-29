@@ -2257,7 +2257,7 @@ impl Checker<'_> {
                     format!(
                         "values captured by {region} are immutable inside, and stay immutable wherever other code can run at the same time"
                     ),
-                    "guard the value with a `Mutex` or an atomic, return the new value instead, or work on a `clone()` made outside",
+                    "keep a shared counter or flag in an `inmut::strict` `Atomic`, return the new value instead, or work on a `clone()` made outside",
                 ),
             };
             self.error(

@@ -13613,3 +13613,21 @@ fn a_collection_clone_is_a_copy_apart_from_identity_keys() {
         rejected(program);
     }
 }
+
+/// The synchronizer the captured-value diagnostic suggests crosses every
+/// boundary that diagnostic is about.
+#[test]
+fn a_strict_atomic_is_captured_by_every_parallel_boundary() {
+    let programs = [
+        "fn main(): Void { inmut::strict count = Atomic(0); parallel { count.fetch_add(1); } }",
+        "fn main(): Void { inmut::strict count = Atomic(0); inmut::strict all: List<Int32> = [1];
+             all.parallel.for_each((n: Int32): Void => { count.fetch_add(n); }); }",
+        "fn main(): Void { inmut::strict count = Atomic(0); inmut::strict all: List<Int32> = [1];
+             mut done: List<Int32> = Parallel.each(all, (n: Int32): Int32 => { count.fetch_add(n); return n; }); }",
+        "fn main(): Void { inmut::strict count = Atomic(0);
+             Thread.run((): Void => { count.fetch_add(1); }); }",
+    ];
+    for program in programs {
+        accepted(program);
+    }
+}
