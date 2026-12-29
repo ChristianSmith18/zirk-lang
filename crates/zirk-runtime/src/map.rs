@@ -1,5 +1,6 @@
 //! Runtime helpers for `Map<K, V>`.
 
+use crate::short_copy::copy_bytes;
 use std::ffi::c_void;
 
 use crate::ordered::{CollectionTextField, IncomingRoots, TemporaryRoots, UnionField};
@@ -790,7 +791,7 @@ pub unsafe extern "C" fn zirk_rt_map_get_keyed(
         value_size,
         "map output layout does not match stored value"
     );
-    unsafe { std::ptr::copy_nonoverlapping(value.as_ptr(), output, value_size) };
+    unsafe { copy_bytes(value.as_ptr(), output, value_size) };
     1
 }
 

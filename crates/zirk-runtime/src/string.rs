@@ -13,6 +13,7 @@
 //! A string handle is the object pointer itself, with a `ZirkString` payload
 //! starting after the standard three-word GC header.
 
+use crate::short_copy::copy_bytes;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicPtr, AtomicU8, AtomicUsize, Ordering};
 
@@ -237,7 +238,7 @@ pub(crate) fn alloc_owned(text: &str) -> *mut c_void {
     unsafe {
         let payload = payload_ptr(object);
         if len > 0 {
-            std::ptr::copy_nonoverlapping(text.as_ptr(), data_ptr(object), len);
+            copy_bytes(text.as_ptr(), data_ptr(object), len);
         }
         (*payload).is_ascii = text.is_ascii();
     }
@@ -347,7 +348,7 @@ fn alloc_ascii(bytes: &[u8]) -> *mut c_void {
     let object = unsafe { alloc_string(bytes.len()) };
     unsafe {
         if !bytes.is_empty() {
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), data_ptr(object), bytes.len());
+            copy_bytes(bytes.as_ptr(), data_ptr(object), bytes.len());
         }
         (*payload_ptr(object)).is_ascii = true;
     }
@@ -613,7 +614,7 @@ unsafe fn snapshot(handles: &[*mut c_void], parts: &mut [Part]) -> usize {
 unsafe fn copy_parts(parts: &[Part], mut destination: *mut u8) {
     for part in parts {
         unsafe {
-            std::ptr::copy_nonoverlapping(part.bytes, destination, part.len);
+            copy_bytes(part.bytes, destination, part.len);
             destination = destination.add(part.len);
         }
     }

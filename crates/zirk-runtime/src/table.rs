@@ -10,6 +10,7 @@
 //! the secret; should insertion ever meet a probe sequence far longer than
 //! chance produces, the table moves to SipHash for good.
 
+use crate::short_copy::copy_bytes;
 use std::borrow::Cow;
 use std::ffi::c_void;
 use std::hash::{BuildHasher, RandomState};
@@ -341,7 +342,7 @@ impl Table {
         let words = &mut self.entries[start..(entry + 1) * self.stride];
         assert_eq!(value.len(), self.value_size, "stored value size differs");
         unsafe {
-            std::ptr::copy_nonoverlapping(value.as_ptr(), words.as_mut_ptr().cast(), value.len());
+            copy_bytes(value.as_ptr(), words.as_mut_ptr().cast(), value.len());
         }
     }
 
@@ -512,13 +513,7 @@ impl Table {
             Key::Text(None) => self.entries.extend([hash, NULL_TEXT, 0, 0]),
             Key::Text(Some(text)) if text.len() <= INLINE_TEXT => {
                 let mut words = [0_u64; 2];
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        text.as_ptr(),
-                        words.as_mut_ptr().cast(),
-                        text.len(),
-                    );
-                }
+                unsafe { copy_bytes(text.as_ptr(), words.as_mut_ptr().cast(), text.len()) };
                 self.entries
                     .extend([hash, text.len() as u64, words[0], words[1]]);
             }

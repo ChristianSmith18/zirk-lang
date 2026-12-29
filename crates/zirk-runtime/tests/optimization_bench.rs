@@ -80,6 +80,8 @@ mod scalar;
 mod services;
 #[path = "../src/set.rs"]
 mod set;
+#[path = "../src/short_copy.rs"]
+mod short_copy;
 #[path = "../src/stack_limit.rs"]
 mod stack_limit;
 #[path = "../src/string.rs"]
