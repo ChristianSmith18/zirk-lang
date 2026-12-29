@@ -32,7 +32,7 @@ class Holder<T> implements Holding<T> {
 }
 
 class Seven implements Holding<Int32> {
-    public construct() {}
+    public construct() { }
 
     public held(): Int32 {
         return 7;
