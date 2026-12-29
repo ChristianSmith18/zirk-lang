@@ -383,13 +383,7 @@ fn workspace_edit(
 ) -> Option<WorkspaceEdit> {
     let mut grouped: HashMap<Url, Vec<TextEdit>> = HashMap::new();
     for edit in edits {
-        if edit
-            .location
-            .path
-            .to_str()
-            .and_then(zirk_sema::bundled::relative)
-            .is_some()
-        {
+        if zirk_sema::bundled::relative(&edit.location.path).is_some() {
             return None;
         }
         grouped
