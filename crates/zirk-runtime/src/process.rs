@@ -57,8 +57,39 @@ impl Consent {
     }
 }
 
-/// Variables that can change what code a program runs. Their values are part of
-/// the consent as written; any other value is only told apart by its digest.
+/// Whether a variable's value is kept out of the consent text: its name, or
+/// the manifest, says it is a secret, and it is not one known to change what
+/// runs.
+fn hides_value(name: &str) -> bool {
+    !changes_what_runs(name) && (looks_secret(name) || crate::permissions::declared_secret(name))
+}
+
+/// Words of a name, so that `TOKENIZERS_PARALLELISM` is not a token.
+fn looks_secret(name: &str) -> bool {
+    let name = name.to_ascii_uppercase();
+    let words: Vec<&str> = name.split(['_', '-', '.']).collect();
+    words.iter().any(|word| {
+        [
+            "TOKEN",
+            "SECRET",
+            "PASSWORD",
+            "PASSWD",
+            "PASSPHRASE",
+            "APIKEY",
+        ]
+        .iter()
+        .any(|secret| word.ends_with(secret))
+            || matches!(
+                *word,
+                "TOKENS" | "SECRETS" | "CREDENTIAL" | "CREDENTIALS" | "PRIVATE"
+            )
+    }) || words
+        .windows(2)
+        .any(|pair| matches!(pair, ["API" | "ACCESS", "KEY"]))
+}
+
+/// Variables known to change what code a program runs. Their values are always
+/// shown.
 fn changes_what_runs(name: &str) -> bool {
     const NAMES: &[&str] = &[
         "PATH",
@@ -461,7 +492,7 @@ mod host {
             environment.push("=cleared".to_owned());
         }
         for (name, value) in &request.environment {
-            if changes_what_runs(name) {
+            if !hides_value(name) {
                 environment.push(format!("{name}={value}"));
                 continue;
             }
@@ -471,7 +502,7 @@ mod host {
             else {
                 return PERMISSION_DENIED;
             };
-            environment.push(format!("{name}#hmac-sha256:{digest}"));
+            environment.push(format!("{name} (value hidden, hmac-sha256:{digest})"));
         }
         let mut argv = vec![program_text.to_owned()];
         argv.extend(request.arguments.iter().cloned());
@@ -828,6 +859,30 @@ pub extern "C" fn zirk_rt_process_release(handle: i64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_secret_names_hide_their_value() {
+        for name in [
+            "TOKEN",
+            "GITHUB_TOKEN",
+            "PGPASSWORD",
+            "client_secret",
+            "OPENAI_API_KEY",
+            "AWS_ACCESS_KEY_ID",
+            "SSH_PRIVATE_KEY",
+        ] {
+            assert!(looks_secret(name), "{name}");
+        }
+        for name in [
+            "TOKENIZERS_PARALLELISM",
+            "PWD",
+            "MODE",
+            "KEYBOARD",
+            "SECRETARY",
+        ] {
+            assert!(!looks_secret(name), "{name}");
+        }
+    }
 
     #[test]
     fn a_resource_has_one_spelling() {

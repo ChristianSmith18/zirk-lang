@@ -98,9 +98,9 @@ file, each argument and the directory it runs in, and that file is what starts:
 ```
 
 Variables set with `env` and `clear_environment()` are part of the consent too.
-The value of a variable that changes what code runs, such as `PATH`, `LD_*` or
-`DYLD_*`, is shown; any other is named by a keyed digest, so another value asks
-again. Without consent the result is `PermissionDenied` and nothing is started.
+Values are shown, except where the name or the manifest says the value is a
+secret: then the question says it is hidden. Another value asks again either
+way. Without consent the result is `PermissionDenied` and nothing is started.
 A program reached through a symbolic link runs under the name of the file the
 link points to. A script needs a `#!` line.
 

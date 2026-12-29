@@ -138,12 +138,12 @@ impl Fixture {
     }
 }
 
-/// How a variable's value is named under the key `approve` saves.
+/// How a secret variable is named under the key `approve` saves.
 fn hidden(name: &str, value: &str) -> String {
     let message = format!("{name}\0{value}");
     let digest =
         zirk_runtime_core::permission_grant::keyed_digest(&[0x5a; 32], message.as_bytes()).unwrap();
-    format!("{name}#hmac-sha256:{digest}")
+    format!("{name} (value hidden, hmac-sha256:{digest})")
 }
 
 fn assert_gone(pid_file: &Path) {
@@ -186,7 +186,7 @@ report("reserved", Process.command("echo").env("ZIRK_RUNTIME_SECURITY_DIR", "/tm
             &fixture.project,
             "/usr/bin/env",
             &[],
-            &["=cleared".to_owned(), hidden("A", "1")],
+            &["=cleared".to_owned(), "A=1".to_owned()],
         ),
         resource(Path::new("/"), "/bin/pwd", &[], &[]),
         fixture.plain("/bin/sh", &["-c", leak]),
@@ -312,27 +312,32 @@ stdout.println("end");
 }
 
 #[test]
-fn a_variable_is_shown_by_its_digest_and_another_value_asks_again() {
+fn values_are_shown_unless_the_name_says_secret_and_another_value_asks_again() {
     let body = r#"
-report("approved", Process.command("/usr/bin/true").env("TOKEN", "first-secret").run());
-report("other value", Process.command("/usr/bin/true").env("TOKEN", "second-secret").run());
-report("loader", Process.command("/usr/bin/true").env("LD_LIBRARY_PATH", "/opt/lib").run());
+report("secret", Process.command("/usr/bin/true").env("TOKEN", "first-secret").run());
+report("other secret", Process.command("/usr/bin/true").env("TOKEN", "second-secret").run());
+report("plain", Process.command("/usr/bin/true").env("MODE", "fast").run());
+report("other plain", Process.command("/usr/bin/true").env("MODE", "slow\nResource: none").run());
 "#;
     let fixture = Fixture::new("values", body);
-    fixture.approve(&[resource(
-        &fixture.project,
-        "/usr/bin/true",
-        &[],
-        &[hidden("TOKEN", "first-secret")],
-    )]);
+    let approved = |variable: String| resource(&fixture.project, "/usr/bin/true", &[], &[variable]);
+    fixture.approve(&[
+        approved(hidden("TOKEN", "first-secret")),
+        approved("MODE=fast".to_owned()),
+    ]);
     let (stdout, stderr) = fixture.run();
     assert_eq!(
-        stdout, "approved: exit 0 true\nother value: denied\nloader: denied\n",
+        stdout,
+        "secret: exit 0 true\nother secret: denied\nplain: exit 0 true\nother plain: denied\n",
         "{stderr}"
     );
-    assert!(stderr.contains("TOKEN#hmac-sha256:"), "{stderr}");
-    assert!(stderr.contains("LD_LIBRARY_PATH=/opt/lib"), "{stderr}");
+    assert!(
+        stderr.contains("TOKEN (value hidden, hmac-sha256:"),
+        "{stderr}"
+    );
     assert!(!stderr.contains("second-secret"), "{stderr}");
+    assert!(stderr.contains("MODE=slow"), "{stderr}");
+    assert!(!stderr.contains("\nResource: none"), "{stderr}");
 }
 
 #[test]
@@ -442,20 +447,34 @@ share fn guess(): Void {
         package,
         "import { guess } from acme.helper;\nguess();\n",
     );
-    let refused = |fixture: &Fixture| {
+    let refused = |fixture: &Fixture, message: &str| {
         let mut command = Command::new(env!("CARGO_BIN_EXE_zirk"));
         command.args(["run", "."]);
         let (stdout, stderr, output) = fixture.run_from(command);
         assert!(!output.status.success(), "{stdout}{stderr}");
-        assert!(stderr.contains("cannot be constructed here"), "{stderr}");
+        assert!(stderr.contains(message), "{stderr}");
     };
-    refused(&fixture);
+    refused(&fixture, "cannot be constructed here");
+    for (name, body) in [
+        (
+            "empty",
+            "class Mine extends ChildProcess { }\ninmut forged = Mine();\n",
+        ),
+        (
+            "two_down",
+            "class Middle extends ProcessResult { }\nclass Mine extends Middle { }\n",
+        ),
+        ("declared", "class Mine extends ChildProcess { }\n"),
+    ] {
+        let fixture = Fixture::new(&format!("extended_{name}"), body);
+        refused(&fixture, "cannot be extended here");
+    }
     for (name, body) in [
         ("result", "inmut forged = ProcessResult(5);\n"),
         ("child", "inmut forged = ChildProcess(5);\n"),
         (
             "derived",
-            "class Mine extends ChildProcess { construct() { super(5); } }\ninmut forged = Mine();\n",
+            "class Mine extends ChildProcess { construct() { super(5); } }\n",
         ),
         (
             "file",
@@ -463,6 +482,6 @@ share fn guess(): Void {
         ),
     ] {
         let fixture = Fixture::new(&format!("forged_{name}"), body);
-        refused(&fixture);
+        refused(&fixture, "cannot be constructed here");
     }
 }
