@@ -1439,8 +1439,17 @@ unsafe fn dynamic_json_value(
     }
     *budget -= 1;
     let body = unsafe { &*dynamic_body(value) };
-    let bytes = body.bytes.as_ref();
-    let tag = body.tag;
+    let mut bytes = body.bytes.as_ref();
+    let mut tag = body.tag;
+    // A nullable is a presence flag followed by its payload, which starts at
+    // the payload's own alignment: half of the whole for a scalar or a handle.
+    if matches!(tag, 0x0f_0100..=0x0f_03ff | 0x101_0000..=0x103_ffff | 0x109_0000..=0x109_ffff) {
+        if bytes.first().copied() == Some(0) {
+            return Ok(serde_json::Value::Null);
+        }
+        tag &= if tag < 0x100_0000 { 0xffff } else { 0xff_ffff };
+        bytes = &bytes[bytes.len() / 2..];
+    }
     match tag {
         // `IntWidth`'s stable IR discriminants: I8..I128, U8..U128.
         0x100..=0x109 => {

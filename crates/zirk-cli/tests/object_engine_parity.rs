@@ -2907,3 +2907,64 @@ main();
 "#;
     assert_parity("array_of_enums", program, "nothing\none 7\none 2\n");
 }
+
+#[test]
+fn json_stringify_writes_the_fields_of_a_class_instance() {
+    assert_parity(
+        "json_class_fields",
+        r#"import { stdout } from std.io;
+import { JSON } from std.json;
+
+class Leaf {
+    public x: Int32 = 1;
+    construct() {}
+}
+
+class Base {
+    public id: Int64;
+    public tag: String?;
+
+    construct() {
+        this.id = 7;
+        this.tag = null;
+    }
+}
+
+class Tree extends Base {
+    public child: Leaf;
+    public maybe: Leaf?;
+    public none: Leaf?;
+    public s: String?;
+    public n: Int32?;
+    public missing: Int32?;
+    public f: Float64?;
+    public flag: Boolean?;
+    public c: Char?;
+
+    construct() {
+        super();
+        this.child = Leaf();
+        this.maybe = Leaf();
+        this.none = null;
+        this.s = "s";
+        this.n = 2;
+        this.missing = null;
+        this.f = 1.5;
+        this.flag = true;
+        this.c = 'z';
+    }
+}
+
+fn main(): Void {
+    try {
+        stdout.println(JSON.stringify(Tree()));
+    } catch JsonConversionError(error) {
+        stdout.println(error.message());
+    }
+}
+main();
+"#,
+        r#"{"id":7,"tag":null,"child":{"x":1},"maybe":{"x":1},"none":null,"s":"s","n":2,"missing":null,"f":1.5,"flag":true,"c":"z"}
+"#,
+    );
+}
