@@ -3584,6 +3584,28 @@ fn verify_instruction(
                 ));
             }
         }
+        InstKind::JsonTape { op, operands } => {
+            expect(inst.ty, op.result(), position, "JsonTape", report);
+            let parameters = op.parameters();
+            if operands.len() != parameters.len() {
+                report(format!(
+                    "{position}: JsonTape {op:?} takes {} operands, got {}",
+                    parameters.len(),
+                    operands.len()
+                ));
+            }
+            for (operand, expected) in operands.iter().zip(parameters) {
+                if let Some(actual) = type_of(operand)
+                    && actual != *expected
+                {
+                    report(format!(
+                        "{position}: JsonTape {op:?} operand is {}, expected {}",
+                        actual.as_str(),
+                        expected.as_str()
+                    ));
+                }
+            }
+        }
         InstKind::JsonPathDynamic {
             value,
             query,

@@ -729,6 +729,19 @@ pub mod symbols {
     pub const JSON_POINTER_ERROR_KIND_DYNAMIC: &str = "zirk_rt_json_pointer_error_kind_dynamic";
     pub const JSONPATH_DYNAMIC: &str = "zirk_rt_jsonpath_dynamic";
     pub const JSONPATH_ERROR_KIND_DYNAMIC: &str = "zirk_rt_jsonpath_error_kind_dynamic";
+    pub const JSON_TAPE: [&str; 11] = [
+        "zirk_rt_json_tape_read",
+        "zirk_rt_json_tape_index",
+        "zirk_rt_json_tape_matches",
+        "zirk_rt_json_tape_field",
+        "zirk_rt_json_tape_child",
+        "zirk_rt_json_tape_next",
+        "zirk_rt_json_tape_length",
+        "zirk_rt_json_tape_kind",
+        "zirk_rt_json_tape_text",
+        "zirk_rt_json_tape_fits",
+        "zirk_rt_json_tape_integer",
+    ];
     pub const JSON_SCHEMA_VALIDATE_DYNAMIC: &str = "zirk_rt_json_schema_validate_dynamic";
     /// `zirk_rt_set_new_with_layout(element_offsets, count, element_size,
     /// string_content_elements) -> *mut c_void`.
@@ -759,6 +772,8 @@ pub mod symbols {
     pub const ARRAY_ELEMENT: &str = "zirk_rt_array_element";
     /// `zirk_rt_list_element(list, index, elem_size) -> *mut c_void`.
     pub const LIST_ELEMENT: &str = "zirk_rt_list_element";
+    /// The same, answering null for a bad index.
+    pub const LIST_ELEMENT_OR_NULL: &str = "zirk_rt_list_element_or_null";
     /// `zirk_rt_list_add(list, value_ptr, elem_size, elem_align, is_ref)`.
     pub const LIST_ADD: &str = "zirk_rt_list_add";
     /// `zirk_rt_list_insert(list, index, value_ptr, elem_size, elem_align, is_ref)`.
@@ -1234,6 +1249,8 @@ pub struct Runtime<'ctx> {
     pub json_pointer_error_kind_dynamic: FunctionValue<'ctx>,
     pub jsonpath_dynamic: FunctionValue<'ctx>,
     pub jsonpath_error_kind_dynamic: FunctionValue<'ctx>,
+    /// In the order of `symbols::JSON_TAPE`.
+    pub json_tape: [FunctionValue<'ctx>; 11],
     pub json_schema_validate_dynamic: FunctionValue<'ctx>,
     pub set_new: FunctionValue<'ctx>,
     pub set_new_with_text_fields: FunctionValue<'ctx>,
@@ -1253,6 +1270,7 @@ pub struct Runtime<'ctx> {
     pub list_length: FunctionValue<'ctx>,
     pub array_element: FunctionValue<'ctx>,
     pub list_element: FunctionValue<'ctx>,
+    pub list_element_or_null: FunctionValue<'ctx>,
     pub list_add: FunctionValue<'ctx>,
     pub list_insert: FunctionValue<'ctx>,
     pub list_remove: FunctionValue<'ctx>,
@@ -3790,6 +3808,25 @@ pub fn declare<'ctx>(context: &'ctx Context, module: &Module<'ctx>) -> Runtime<'
         context.i32_type().fn_type(&[ptr.into(), ptr.into()], false),
         external,
     );
+    let json_tape = {
+        let i32 = context.i32_type();
+        let types = [
+            ptr.fn_type(&[ptr.into()], false),
+            ptr.fn_type(&[ptr.into()], false),
+            i32.fn_type(&[ptr.into(), i64.into(), ptr.into()], false),
+            i64.fn_type(&[ptr.into(), i64.into(), ptr.into()], false),
+            i64.fn_type(&[ptr.into(), i64.into()], false),
+            i64.fn_type(&[ptr.into(), i64.into()], false),
+            i64.fn_type(&[ptr.into(), i64.into()], false),
+            i32.fn_type(&[ptr.into(), i64.into()], false),
+            ptr.fn_type(&[ptr.into(), i64.into()], false),
+            i32.fn_type(&[ptr.into(), i64.into(), i64.into(), i64.into()], false),
+            i64.fn_type(&[ptr.into(), i64.into()], false),
+        ];
+        std::array::from_fn(|index| {
+            module.add_function(symbols::JSON_TAPE[index], types[index], external)
+        })
+    };
     let json_schema_validate_dynamic = module.add_function(
         symbols::JSON_SCHEMA_VALIDATE_DYNAMIC,
         context.i32_type().fn_type(
@@ -3931,6 +3968,11 @@ pub fn declare<'ctx>(context: &'ctx Context, module: &Module<'ctx>) -> Runtime<'
     let list_element = module.add_function(
         symbols::LIST_ELEMENT,
         ptr.fn_type(&[ptr.into(), i64.into(), i64.into()], false),
+        external,
+    );
+    let list_element_or_null = module.add_function(
+        symbols::LIST_ELEMENT_OR_NULL,
+        list_element.get_type(),
         external,
     );
     let list_add = module.add_function(
@@ -4635,6 +4677,7 @@ pub fn declare<'ctx>(context: &'ctx Context, module: &Module<'ctx>) -> Runtime<'
         json_pointer_error_kind_dynamic,
         jsonpath_dynamic,
         jsonpath_error_kind_dynamic,
+        json_tape,
         json_schema_validate_dynamic,
         set_new,
         set_new_with_text_fields,
@@ -4654,6 +4697,7 @@ pub fn declare<'ctx>(context: &'ctx Context, module: &Module<'ctx>) -> Runtime<'
         list_length,
         array_element,
         list_element,
+        list_element_or_null,
         list_add,
         list_insert,
         list_remove,

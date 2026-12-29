@@ -646,6 +646,7 @@ fn is_native_memory_operation(kind: &InstKind) -> bool {
         | InstKind::JsonPointerErrorKind { .. }
         | InstKind::JsonPathDynamic { .. }
         | InstKind::JsonPathErrorKind { .. }
+        | InstKind::JsonTape { .. }
         | InstKind::JsonSchemaValidateDynamic { .. }
         | InstKind::Unary { .. }
         | InstKind::Binary { .. }

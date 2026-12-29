@@ -620,10 +620,11 @@ unsafe fn is_offset_address(number: LLVMValueRef) -> bool {
 
 /// The calls that answer an address inside, or owned by, the object passed
 /// first.
-const INTERIOR: [&str; 6] = [
+const INTERIOR: [&str; 7] = [
     crate::emit::ARRAY_ELEMENT,
     "zirk_rt_array_element",
     "zirk_rt_list_element",
+    "zirk_rt_list_element_or_null",
     "zirk_rt_deque_element",
     "zirk_rt_priority_queue_element",
     "zirk_rt_map_find_word",

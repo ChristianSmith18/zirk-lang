@@ -314,18 +314,6 @@ pub unsafe extern "C" fn zirk_rt_set_suppressed(
     entries.insert(tail, child);
 }
 
-/// The `IndexOutOfBoundsError` the program's own bounds checks raised last, or
-/// zero. Shared by every thread, because a task or a parallel region hands its
-/// exception to another one.
-static INDEX_ERROR: AtomicUsize = AtomicUsize::new(0);
-
-/// Records that the pending exception is a failed bounds check, so that the
-/// report says so if it escapes `main`.
-#[unsafe(no_mangle)]
-pub extern "C" fn zirk_rt_index_error_raised() {
-    INDEX_ERROR.store(PENDING.with(|cell| cell.get()) as usize, Ordering::Relaxed);
-}
-
 /// Reports an exception that escaped `main` uncaught and terminates
 /// (roadmap Phase 4b) — `docs/ERROR_RESOURCE_PERMISSION_SEMANTICS.md`
 /// section 3: "an uncaught `main` exception emits a diagnostic/trace and
@@ -339,11 +327,6 @@ pub extern "C" fn zirk_rt_index_error_raised() {
 pub extern "C" fn zirk_rt_uncaught_exception() -> ! {
     if crate::stack_limit::is_stack_overflow(PENDING.with(|cell| cell.get())) {
         crate::failure::fatal("stack overflow: a `StackOverflowError` escaped `main` uncaught")
-    }
-    if INDEX_ERROR.load(Ordering::Relaxed) == PENDING.with(|cell| cell.get()) as usize {
-        crate::failure::fatal(
-            "index out of bounds: an `IndexOutOfBoundsError` escaped `main` uncaught",
-        )
     }
     crate::failure::fatal("an exception escaped `main` uncaught")
 }
