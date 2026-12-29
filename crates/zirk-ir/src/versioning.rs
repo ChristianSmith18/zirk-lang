@@ -36,6 +36,11 @@
 //! exact turn. Nothing outside the function can tell, as the block only wrote
 //! variables.
 //!
+//! A loop around one such loop may run several of its turns side by side,
+//! sharing the inner induction variable: what comes before the inner loop and
+//! the loop itself write only variables of their own turn, and what comes
+//! after runs turn by turn.
+//!
 //! A range loop learns its direction and its stride when it starts. It first
 //! gets a second copy for the common case, upwards one at a time, which is an
 //! ordinary counted loop and is versioned as one.
@@ -54,6 +59,7 @@ use crate::ir::*;
 mod counted;
 mod deferred;
 mod emit;
+mod jam;
 mod plan;
 mod ranges;
 mod shape;
@@ -61,6 +67,7 @@ mod terms;
 
 use deferred::*;
 use emit::*;
+use jam::*;
 use plan::*;
 use ranges::*;
 pub use shape::is_float_intrinsic;

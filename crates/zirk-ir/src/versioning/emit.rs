@@ -167,6 +167,48 @@ impl Writer<'_> {
         }
     }
 
+    /// Whether `condition` holds or `slot` holds a `NaN`, the only value that
+    /// differs from itself.
+    pub(super) fn or_nan(&mut self, condition: Operand, slot: SlotId) -> Operand {
+        let value = self.load(slot);
+        let same = self.value(
+            InstKind::Binary {
+                op: BinaryOp::Eq,
+                left: value,
+                right: value,
+            },
+            IrType::Boolean,
+        );
+        let nan = self.value(
+            InstKind::Unary {
+                op: UnaryOp::Not,
+                operand: same,
+            },
+            IrType::Boolean,
+        );
+        self.value(
+            InstKind::Binary {
+                op: BinaryOp::Or,
+                left: condition,
+                right: nan,
+            },
+            IrType::Boolean,
+        )
+    }
+
+    /// Compares what `slot` holds with `limit`, in the type of `slot`.
+    pub(super) fn compare_in(
+        &mut self,
+        op: BinaryOp,
+        slot: SlotId,
+        limit: &Term,
+        inductions: &[SlotId],
+    ) -> Operand {
+        let limit = self.evaluate(limit, inductions, None);
+        let slot = self.widened(slot);
+        self.compare(op, slot, limit)
+    }
+
     /// The value `term` has when the induction variable of each loop holds
     /// what its variable in `inductions` does. With `slow`, control goes
     /// there when that value cannot be had; without it, the proof has already
@@ -247,12 +289,22 @@ struct Targets<'a> {
     plan: &'a Plan,
     copies: HashMap<BlockId, BlockId>,
     strips: Vec<Option<Blocks>>,
+    /// Where each loop that runs in groups is entered.
+    groups: Vec<Option<BlockId>>,
 }
 
 impl Targets<'_> {
     /// What the edge from `from` to `to` becomes: entering a loop that runs in
     /// blocks goes to where a block starts.
     fn of(&self, from: Option<BlockId>, to: BlockId) -> BlockId {
+        for (of, group) in self.plan.loops.iter().zip(&self.groups) {
+            if of.header == to
+                && let Some(group) = group
+                && from.is_none_or(|from| !of.blocks.contains(&from))
+            {
+                return *group;
+            }
+        }
         for (of, blocks) in self.plan.loops.iter().zip(&self.strips) {
             if of.header == to
                 && let Some(blocks) = blocks
@@ -459,10 +511,16 @@ pub(super) fn apply(function: &mut Function, plan: &Plan, next: &mut Next) {
             marked,
         }));
     }
+    let groups = plan
+        .loops
+        .iter()
+        .map(|of| of.jam.as_ref().map(|_| writer.block_id()))
+        .collect::<Vec<_>>();
     let targets = Targets {
         plan,
         copies,
         strips,
+        groups,
     };
     let first = targets.of(None, unit.header);
     writer.finish(Terminator::Jump(first), first);
@@ -475,6 +533,20 @@ pub(super) fn apply(function: &mut Function, plan: &Plan, next: &mut Next) {
     }
     for block in &original {
         copy_block(&mut writer, &targets, block);
+    }
+    for (outer, group) in targets.groups.iter().enumerate() {
+        if let Some(entry) = *group {
+            let rest = targets.copies[&plan.loops[outer].header];
+            write_jam(
+                &mut writer,
+                plan,
+                outer,
+                &original,
+                &inductions,
+                entry,
+                rest,
+            );
+        }
     }
 
     let targets_copy = targets.copies;
@@ -570,31 +642,7 @@ fn write_blocks(
     };
     let mut failed = writer.load(marked);
     for &slot in &deferred.accumulators {
-        // Only a `NaN` differs from itself.
-        let value = writer.load(slot);
-        let same = writer.value(
-            InstKind::Binary {
-                op: BinaryOp::Eq,
-                left: value,
-                right: value,
-            },
-            IrType::Boolean,
-        );
-        let nan = writer.value(
-            InstKind::Unary {
-                op: UnaryOp::Not,
-                operand: same,
-            },
-            IrType::Boolean,
-        );
-        failed = writer.value(
-            InstKind::Binary {
-                op: BinaryOp::Or,
-                left: failed,
-                right: nan,
-            },
-            IrType::Boolean,
-        );
+        failed = writer.or_nan(failed, slot);
     }
     let again = writer.block_id();
     writer.finish(
@@ -613,6 +661,25 @@ fn write_blocks(
     writer.finish(Terminator::Jump(of.header), again);
 }
 
+/// An access the proof covers, as it is written without its check.
+pub(super) fn without_check(kind: InstKind) -> InstKind {
+    match kind {
+        InstKind::ArrayListLoad { receiver, index } => {
+            InstKind::ArrayLoadInBounds { receiver, index }
+        }
+        InstKind::ArrayListStore {
+            receiver,
+            index,
+            value,
+        } => InstKind::ArrayStoreInBounds {
+            receiver,
+            index,
+            value,
+        },
+        other => other,
+    }
+}
+
 /// Writes the copy of one block of the unit.
 fn copy_block(writer: &mut Writer, targets: &Targets, block: &Block) {
     let plan = targets.plan;
@@ -628,21 +695,7 @@ fn copy_block(writer: &mut Writer, targets: &Targets, block: &Block) {
         }
         let mut copy = instruction.clone();
         if plan.unchecked.contains(&(block.id, at)) {
-            copy.kind = match copy.kind {
-                InstKind::ArrayListLoad { receiver, index } => {
-                    InstKind::ArrayLoadInBounds { receiver, index }
-                }
-                InstKind::ArrayListStore {
-                    receiver,
-                    index,
-                    value,
-                } => InstKind::ArrayStoreInBounds {
-                    receiver,
-                    index,
-                    value,
-                },
-                other => other,
-            };
+            copy.kind = without_check(copy.kind);
         }
         for operand in copy.kind.operands_mut() {
             operand.0 = values[&operand.0];
