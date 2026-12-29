@@ -392,6 +392,8 @@ pub enum HeapEntry {
     JsonNumber(String),
     /// See `zirk_runtime_core::json_tape`. Only a generated codec holds one.
     JsonTape(Vec<u8>),
+    /// See `zirk_runtime_core::json_text`. Only a generated codec holds one.
+    JsonWriter(zirk_runtime_core::json_text::Writer),
     Tuple {
         layout: u32,
         fields: Vec<Value>,
@@ -1834,7 +1836,7 @@ impl<'module> Interpreter<'module> {
                 }
                 Some(HeapEntry::DynamicValue { ty, value }) => self.debug_render_value(*ty, value),
                 Some(HeapEntry::JsonNumber(value)) => value.clone(),
-                Some(HeapEntry::JsonTape(_)) => "<Dynamic>".into(),
+                Some(HeapEntry::JsonTape(_) | HeapEntry::JsonWriter(_)) => "<Dynamic>".into(),
                 Some(HeapEntry::Tuple { layout, .. }) => self
                     .module
                     .values
@@ -3558,7 +3560,9 @@ impl<'module> Interpreter<'module> {
                         })?
                         .display_f64()
                 } else {
-                    Self::parse_binary_float(&text)?
+                    // The text is the shortest one for its own width, so it
+                    // names the value only once rounded to that width.
+                    Self::round_binary_float(Self::parse_binary_float(&text)?, source_width)
                 };
                 Self::binary_float_value(value, width).map(Some)
             }
@@ -9555,6 +9559,18 @@ impl<'module> Interpreter<'module> {
                     .collect();
                 self.allocate_value_list(values)
             }
+            "zirk_str_byte_array" => {
+                let values: Vec<_> = text
+                    .bytes()
+                    .map(|byte| Value::Int(IntegerValue::from_bits(u128::from(byte), IntWidth::U8)))
+                    .collect();
+                let bytes = std::mem::size_of::<HeapEntry>()
+                    .saturating_add(values.len().saturating_mul(std::mem::size_of::<Value>()));
+                self.heap
+                    .allocate(HeapEntry::Array(values), bytes, self.limits)
+                    .map(Value::Heap)
+                    .map_err(ExecutionFault::Limit)
+            }
             "zirk_str_codepoints" => {
                 let values = text
                     .chars()
@@ -9726,7 +9742,9 @@ impl<'module> Interpreter<'module> {
                     | HeapEntry::Regex(_)
                     | HeapEntry::Range(_)
                     | HeapEntry::RuntimeError { .. } => return Ok(Value::Heap(source)),
-                    HeapEntry::JsonNumber(_) | HeapEntry::JsonTape(_) => {
+                    HeapEntry::JsonNumber(_)
+                    | HeapEntry::JsonTape(_)
+                    | HeapEntry::JsonWriter(_) => {
                         return Ok(Value::Heap(source));
                     }
                     HeapEntry::Object { fields, .. }
@@ -10149,7 +10167,21 @@ impl<'module> Interpreter<'module> {
         budget: &mut usize,
         limits: Option<zirk_runtime_core::json::JsonLimits>,
     ) -> Result<serde_json::Value, ()> {
-        if depth > limits.map_or(128, |limits| limits.max_nesting_depth) || *budget == 0 {
+        use zirk_runtime_core::json_text::MAX_DEPTH;
+
+        // A value counts once, however it is wrapped.
+        match value {
+            Value::Nullable(Some(value)) => {
+                return self.json_value(value, active, depth, budget, limits);
+            }
+            Value::Heap(id) => {
+                if let Some(HeapEntry::DynamicValue { value, .. }) = self.heap.get(*id) {
+                    return self.json_value(value, active, depth, budget, limits);
+                }
+            }
+            _ => {}
+        }
+        if depth > limits.map_or(MAX_DEPTH, |limits| limits.max_nesting_depth) || *budget == 0 {
             return Err(());
         }
         *budget -= 1;
@@ -10183,16 +10215,16 @@ impl<'module> Interpreter<'module> {
                 Ok(serde_json::Value::Number(number))
             }
             Value::Decimal(text) => {
+                // The literal may have zeros that the value does not.
+                let number = zirk_runtime_core::decimal::parse(text).ok_or(())?;
+                let text = zirk_runtime_core::decimal::format(number);
                 if limits.is_some_and(|limits| text.len() > limits.max_number_bytes) {
                     return Err(());
                 }
-                serde_json::from_str(text).map_err(|_| ())
+                serde_json::from_str(&text).map_err(|_| ())
             }
             Value::Boolean(value) => Ok(serde_json::Value::Bool(*value)),
             Value::Nullable(None) => Ok(serde_json::Value::Null),
-            Value::Nullable(Some(value)) => {
-                self.json_value(value, active, depth + 1, budget, limits)
-            }
             Value::Heap(id) => match self.heap.get(*id).ok_or(())? {
                 HeapEntry::String(value) | HeapEntry::Char(value) => {
                     if limits.is_some_and(|limits| value.len() > limits.max_string_bytes) {
@@ -10205,9 +10237,6 @@ impl<'module> Interpreter<'module> {
                         return Err(());
                     }
                     serde_json::from_str(value).map_err(|_| ())
-                }
-                HeapEntry::DynamicValue { value, .. } => {
-                    self.json_value(value, active, depth + 1, budget, limits)
                 }
                 HeapEntry::Object { layout, .. } if self.is_secret_layout(*layout) => {
                     Ok(serde_json::Value::String(REDACTED.to_owned()))
@@ -10387,6 +10416,7 @@ impl<'module> Interpreter<'module> {
     ) -> Result<Value, ExecutionFault> {
         use zirk_ir::JsonTapeOp as Op;
         use zirk_runtime_core::json_tape::{self, Tape};
+        use zirk_runtime_core::json_text::Writer;
 
         if matches!(op, Op::Read | Op::Index) {
             let block = if op == Op::Read {
@@ -10409,6 +10439,18 @@ impl<'module> Interpreter<'module> {
                 .map_err(ExecutionFault::Limit)?;
             return Ok(Value::Nullable(Some(Box::new(Value::Heap(id)))));
         }
+        if op == Op::WriteNew {
+            let writer = Writer::new(zirk_runtime_core::json::HARD_MAX_DOCUMENT_BYTES);
+            let bytes = std::mem::size_of::<HeapEntry>();
+            return self
+                .heap
+                .allocate(HeapEntry::JsonWriter(writer), bytes, self.limits)
+                .map(Value::Heap)
+                .map_err(ExecutionFault::Limit);
+        }
+        if op.parameters().get(1) != Some(&IrType::Int(IntWidth::U64)) || op == Op::WriteUnsigned {
+            return self.json_write(frame_index, op, operands);
+        }
 
         let Value::Int(node) = self.value(frame_index, operands[1])? else {
             return Err(ExecutionFault::Internal(
@@ -10430,7 +10472,20 @@ impl<'module> Interpreter<'module> {
         };
         let int = |value: u128, width| Ok(Value::Int(IntegerValue::from_bits(value, width)));
         match op {
-            Op::Read | Op::Index => unreachable!("handled above"),
+            Op::Read
+            | Op::Index
+            | Op::WriteNew
+            | Op::WriteOpen
+            | Op::WriteClose
+            | Op::WriteKey
+            | Op::WriteNull
+            | Op::WriteBoolean
+            | Op::WriteSigned
+            | Op::WriteUnsigned
+            | Op::WriteFloat
+            | Op::WriteText
+            | Op::WriteValue
+            | Op::WriteFinish => unreachable!("handled above"),
             Op::Matches => Ok(Value::Boolean(
                 tape.is_some_and(|tape| tape.matches(node, &name)),
             )),
@@ -10476,6 +10531,73 @@ impl<'module> Interpreter<'module> {
                 width,
             ),
         }
+    }
+
+    /// The same operations as `zirk_rt_json_write_*` in the native runtime.
+    fn json_write(
+        &mut self,
+        frame_index: usize,
+        op: zirk_ir::JsonTapeOp,
+        operands: &[zirk_ir::Operand],
+    ) -> Result<Value, ExecutionFault> {
+        use zirk_ir::JsonTapeOp as Op;
+
+        let text = match op {
+            Op::WriteKey | Op::WriteText => self.string_operand(frame_index, operands[1])?,
+            _ => String::new(),
+        };
+        let value = match operands.get(1) {
+            Some(value) => self.value(frame_index, *value)?,
+            None => Value::Void,
+        };
+        let json = match op {
+            Op::WriteValue => self
+                .json_value(
+                    &value,
+                    &mut std::collections::HashSet::new(),
+                    0,
+                    &mut 100_000,
+                    None,
+                )
+                .ok()
+                .map(|value| value.to_string()),
+            _ => None,
+        };
+        let id = match self.value(frame_index, operands[0])? {
+            Value::Heap(id) => Some(id),
+            _ => None,
+        };
+        let writer = match id.and_then(|id| self.heap.get_mut(id)) {
+            Some(HeapEntry::JsonWriter(writer)) => writer,
+            _ => return Err(ExecutionFault::Internal("not a JSON writer".into())),
+        };
+        match (op, &value) {
+            (Op::WriteOpen, Value::Boolean(is_object)) => writer.open(*is_object),
+            (Op::WriteClose, Value::Boolean(is_object)) => writer.close(*is_object),
+            (Op::WriteKey, _) => writer.key(&text),
+            (Op::WriteNull, _) => writer.null(),
+            (Op::WriteBoolean, Value::Boolean(value)) => writer.boolean(*value),
+            (Op::WriteSigned, Value::Int(value)) => writer.signed(value.signed() as i64),
+            (Op::WriteUnsigned, Value::Int(value)) => writer.unsigned(value.unsigned() as u64),
+            (Op::WriteFloat, Value::Float { text, .. }) => {
+                writer.float(text.parse().unwrap_or(f64::NAN));
+            }
+            (Op::WriteText, _) => writer.string(&text),
+            (Op::WriteValue, _) => writer.json(json.as_deref()),
+            (Op::WriteFinish, _) => {
+                let Some(text) = writer.finish() else {
+                    return Ok(Value::Nullable(None));
+                };
+                let text = self.allocate_string(text)?;
+                return Ok(Value::Nullable(Some(Box::new(Value::Heap(text)))));
+            }
+            _ => {
+                return Err(ExecutionFault::Internal(
+                    "a JSON writer took a value of another type".into(),
+                ));
+            }
+        }
+        Ok(Value::Boolean(writer.is_good()))
     }
 
     fn json5_dynamic_value(

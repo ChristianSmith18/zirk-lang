@@ -541,6 +541,124 @@ fn json_codec_encode_code(
     Some(())
 }
 
+/// Writes the statements that add the value `input` to the document of
+/// `__json_writer`. It gives the text that `json_codec_encode_code` leads to.
+fn json_codec_write_code(
+    reference: &TypeRef,
+    input: &str,
+    generated_types: &HashSet<String>,
+    generated_enums: &HashMap<String, EnumDecl>,
+    output: &mut String,
+    next_id: &mut u32,
+) -> Option<()> {
+    let id = *next_id;
+    *next_id += 1;
+    let mut write = |reference: &TypeRef, input: &str, output: &mut String| {
+        json_codec_write_code(
+            reference,
+            input,
+            generated_types,
+            generated_enums,
+            output,
+            next_id,
+        )
+    };
+    let call = |name: &str, arguments: &str| {
+        format!("_ = JSON.__codec_write_{name}(__json_writer{arguments});\n")
+    };
+    if reference.nullable {
+        let mut inner = reference.clone();
+        inner.nullable = false;
+        let inner_type = json_codec_type_source(&inner)?;
+        let unwrapped = format!("__json_unwrapped_{id}");
+        output.push_str(&format!(
+            "if {input} == null {{\n{}}} else {{\n\
+             inmut {unwrapped}: {inner_type} = JSON.unwrap_nullable<{inner_type}>({input});\n",
+            call("null", "")
+        ));
+        write(&inner, &unwrapped, output)?;
+        output.push_str("}\n");
+        return Some(());
+    }
+    if matches!(reference.name.as_str(), "List" | "Array" | "Set") && reference.arguments.len() == 1
+    {
+        let item = format!("__json_item_{id}");
+        output.push_str(&call("open", ", false"));
+        output.push_str(&format!("for {item} in {input} {{\n"));
+        write(&reference.arguments[0], &item, output)?;
+        output.push_str(&format!("}}\n{}", call("close", ", false")));
+        return Some(());
+    }
+    if reference.name == "Map" && reference.arguments.len() == 2 {
+        let entry = format!("__json_entry_{id}");
+        output.push_str(&call("open", ", false"));
+        output.push_str(&format!("for {entry} in {input}.entries() {{\n"));
+        output.push_str(&call("open", ", false"));
+        write(&reference.arguments[0], &format!("{entry}[0]"), output)?;
+        write(&reference.arguments[1], &format!("{entry}[1]"), output)?;
+        output.push_str(&call("close", ", false"));
+        output.push_str(&format!("}}\n{}", call("close", ", false")));
+        return Some(());
+    }
+    if let Some(enum_decl) = generated_enums
+        .get(&reference.name)
+        .and_then(|declaration| json_codec_enum_instance(reference, declaration))
+    {
+        if enum_decl
+            .variants
+            .iter()
+            .all(|variant| variant.associated.is_empty())
+        {
+            output.push_str(&call("text", &format!(", {input}.name")));
+            return Some(());
+        }
+        output.push_str(&format!("match {input} {{\n"));
+        for variant in &enum_decl.variants {
+            let name = &variant.name.name;
+            let bindings: Vec<_> = (0..variant.associated.len())
+                .map(|index| format!("__json_payload_{id}_{index}"))
+                .collect();
+            let pattern = if bindings.is_empty() {
+                format!("{}.{name}", reference.name)
+            } else {
+                format!("{}.{name}({})", reference.name, bindings.join(", "))
+            };
+            output.push_str(&format!("{pattern} => {{\n"));
+            output.push_str(&call("open", ", true"));
+            output.push_str(&call("key", ", \"$variant\""));
+            output.push_str(&call("text", &format!(", \"{name}\"")));
+            if !bindings.is_empty() {
+                output.push_str(&call("key", ", \"$payload\""));
+                output.push_str(&call("open", ", true"));
+                for (field, binding) in variant.associated.iter().zip(&bindings) {
+                    output.push_str(&call("key", &format!(", \"{}\"", field.name.name)));
+                    write(&field.ty, binding, output)?;
+                }
+                output.push_str(&call("close", ", true"));
+            }
+            output.push_str(&call("close", ", true"));
+            output.push_str("}\n");
+        }
+        output.push_str("}\n");
+        return Some(());
+    }
+    output.push_str(&match reference.name.as_str() {
+        "String" => call("text", &format!(", {input}")),
+        "Char" => call("text", &format!(", {input}.to_string()")),
+        "Boolean" => call("boolean", &format!(", {input}")),
+        "Int8" | "Int16" | "Int32" | "Int64" => call("signed", &format!(", {input} as Int64")),
+        "UInt8" | "UInt16" | "UInt32" | "UInt64" => {
+            call("unsigned", &format!(", {input} as UInt64"))
+        }
+        "Float32" | "Float64" => call("float", &format!(", {input} as Float64")),
+        name if generated_types.contains(name) => {
+            format!("{name}.__encode_into(__json_writer, {input});\n")
+        }
+        _ => call("value", &format!(", {input}")),
+    });
+    Some(())
+}
+
 /// `members` with every nested intersection replaced by its own members,
 /// without repetitions.
 pub fn flatten_intersection(intersections: &[Vec<Base>], members: &[Base]) -> Vec<Base> {
@@ -6285,6 +6403,20 @@ impl<'a> Checker<'a> {
                     .collect::<Vec<_>>()
                     .join(", ");
                 let encode_bindings = encode_bindings.join("\n");
+                let mut write_fields = String::new();
+                for (name, _, field_type, _) in &fields {
+                    write_fields.push_str(&format!(
+                        "_ = JSON.__codec_write_key(__json_writer, \"{name}\");\n"
+                    ));
+                    json_codec_write_code(
+                        field_type,
+                        &format!("value.{name}"),
+                        generated_types,
+                        generated_enums,
+                        &mut write_fields,
+                        &mut next_encode_id,
+                    );
+                }
                 let generated_source = format!(
                     "class __GeneratedJSONCodec {{\n\
                      decode(value: Dynamic): {name} throws JsonConversionError {{\n\
@@ -6310,6 +6442,17 @@ impl<'a> Checker<'a> {
                          {encode_bindings}\n\
                          inmut object: Object = {{ {encode_fields} }};\n\
                          return object;\n\
+                     }}\n\
+                     #override\n\
+                     __encode_document(value: {name}): String throws JsonConversionError {{\n\
+                         mut __json_writer: Dynamic = JSON.__codec_write_new();\n\
+                         {name}.__encode_into(__json_writer, value);\n\
+                         return JSON.__codec_write_finish(__json_writer);\n\
+                     }}\n\
+                     static __encode_into(__json_writer: Dynamic, value: {name}): Void {{\n\
+                         _ = JSON.__codec_write_open(__json_writer, true);\n\
+                         {write_fields}\n\
+                         _ = JSON.__codec_write_close(__json_writer, true);\n\
                      }}\n\
                      }}\n{generated_constructor}",
                     name = class.name.name,
@@ -6346,7 +6489,7 @@ impl<'a> Checker<'a> {
                     );
                     continue;
                 };
-                if generated_sink.has_errors() || generated_class.methods.len() != 6 {
+                if generated_sink.has_errors() || generated_class.methods.len() != 8 {
                     checker.error(
                         codes::NOT_LOWERED,
                         class.span,
@@ -6382,6 +6525,80 @@ impl<'a> Checker<'a> {
             &generated_types,
             &generated_enums,
         );
+
+        // The generated codecs of a class read and write whole documents
+        // without `decode` and `encode`. A class that extends it and overrides
+        // one of those has its own used instead.
+        fn restore_overridden(
+            checker: &mut Checker<'_>,
+            classes: &mut [ClassDecl],
+            codecs: &mut HashMap<String, String>,
+        ) {
+            for class in classes {
+                restore_overridden(checker, &mut class.nested, codecs);
+                let Some(base) = &class.extends else {
+                    continue;
+                };
+                let base = checker.resolved_name(&base.name, base.span);
+                let Some(value) = codecs.get(&base).cloned() else {
+                    continue;
+                };
+                if codecs
+                    .insert(class.name.name.clone(), value.clone())
+                    .is_some()
+                {
+                    continue;
+                }
+                let overrides =
+                    |name: &str| class.methods.iter().any(|method| method.name.name == name);
+                let mut methods = String::new();
+                if overrides("decode") {
+                    methods.push_str(&format!(
+                        "#override\n__decode_document(document: String): {value} throws JsonConversionError {{\n\
+                         return this.decode(JSON.parse(document));\n}}\n"
+                    ));
+                }
+                if overrides("encode") {
+                    methods.push_str(&format!(
+                        "#override\n__encode_document(value: {value}): String throws JsonConversionError {{\n\
+                         return JSON.stringify(this.encode(value));\n}}\n"
+                    ));
+                }
+                if methods.is_empty() {
+                    continue;
+                }
+                let mut file = zirk_diagnostics::SourceFile::new(
+                    "<generated-json-codec>",
+                    format!("class __GeneratedJSONCodec {{\n{methods}}}\n"),
+                );
+                if let Some(identity) = checker.sources.file(class.span.file).identity() {
+                    file.set_identity(identity.clone());
+                }
+                let id = checker.sources.add(file);
+                checker.generated_source_owners.insert(id, class.span.file);
+                let file = checker.sources.file(id).clone();
+                let mut sink = DiagnosticSink::new();
+                let tokens = zirk_lexer::tokenize(&file, &mut sink);
+                let generated = zirk_parser::parse(&file, &tokens, &mut sink);
+                debug_assert!(!sink.has_errors());
+                for generated_class in generated.classes {
+                    class.methods.extend(generated_class.methods);
+                }
+            }
+        }
+
+        let mut codecs: HashMap<_, _> = generated_types
+            .iter()
+            .map(|name| (name.clone(), name.clone()))
+            .collect();
+        // A class may come before the one it extends.
+        loop {
+            let known = codecs.len();
+            restore_overridden(self, &mut program.classes, &mut codecs);
+            if codecs.len() == known {
+                break;
+            }
+        }
     }
 
     fn resolve_project_globals(&mut self, fallback_span: Span) {

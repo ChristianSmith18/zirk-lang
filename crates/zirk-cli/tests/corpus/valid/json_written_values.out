@@ -1,0 +1,24 @@
+{"i8":-128,"i16":-32768,"i32":-2147483648,"i64":-9223372036854775807,"u8":255,"u16":65535,"u32":4294967295,"u64":18446744073709551615,"u128":340282366920938463463374607431768211455,"i128":-170141183460469231731687303715884105727,"f32":0.10000000149011612,"whole":3.0,"large":1e+300,"small":-1e-6,"price":12.5,"yes":true,"no":false,"missing":null,"present":9}
+""
+"plain text longer than eight bytes"
+"a \"quote\", a \\ and a / in it"
+"line\nreturn\rtab\tend"
+"1234567\""
+"12345678\""
+"ñandú 雪 🙂   "
+"\u0000\u0001\b\f\u001f"
+[]
+[[1,2],[],[3]]
+{"id":1,"name":"Ada","tags":["x","y\n"]}
+{}
+[{"id":1,"name":"Ada","tags":["x","y\n"]},{"id":1,"name":"Ada","tags":["x","y\n"]}]
+{"a \"b\"":{"id":1,"name":"Ada","tags":["x","y\n"]},"second":{"third":[1.5,2]},"last":"z"}
+value cannot be represented as JSON
+value cannot be represented as JSON
+"12345678"
+refused
+refused
+[[1,2],[],[3]]
+refused
+refused
+refused

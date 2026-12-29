@@ -768,6 +768,11 @@ fn lower_reporting(program: &ast::Program, checked: &CheckedProgram, report: boo
         .iter()
         .position(|&t| t == Type::of(Base::Int(SemaIntWidth::U8)))
         .map(|index| index as u32);
+    let array_u8_id = checked
+        .array_types
+        .iter()
+        .position(|&t| t == Type::of(Base::Int(SemaIntWidth::U8)))
+        .map(|index| index as u32);
     let list_u32_id = checked
         .list_types
         .iter()
@@ -2058,6 +2063,11 @@ fn lower_reporting(program: &ast::Program, checked: &CheckedProgram, report: boo
             name: "zirk_str_bytes".to_string(),
             params: vec![IrType::String],
             return_type: IrType::List(list_u8_id.unwrap_or(0)),
+        },
+        ExternFn {
+            name: "zirk_str_byte_array".to_string(),
+            params: vec![IrType::String],
+            return_type: IrType::Array(array_u8_id.unwrap_or(0)),
         },
         ExternFn {
             name: "zirk_str_codepoints".to_string(),
@@ -6880,6 +6890,19 @@ impl<'a> FunctionLowering<'a> {
         }
 
         operand
+    }
+
+    /// The UTF-8 bytes of a `String`, as the `Array<Byte>` type `returns`.
+    fn lower_text_byte_array(&mut self, text: &ast::Expr, returns: IrType, span: Span) -> Operand {
+        let text = self.lower_expr(text);
+        self.emit(
+            InstKind::Call {
+                callee: "zirk_str_byte_array".to_string(),
+                args: vec![text],
+            },
+            returns,
+            span,
+        )
     }
 
     /// Appends an instruction executed for its effect.
@@ -13949,6 +13972,9 @@ impl<'a> FunctionLowering<'a> {
                     let semantic = self.checked.expr_types[&e.span];
                     let returns = self.ir_type(semantic);
                     return match binding.as_str() {
+                        "std.text.byte_array" => {
+                            self.lower_text_byte_array(&e.args[0].value, returns, span)
+                        }
                         binding if binding.starts_with("std.json.tape.") => {
                             let op = json_tape_op(binding);
                             // An argument may suspend or allocate, so each one
@@ -13975,6 +14001,7 @@ impl<'a> FunctionLowering<'a> {
                                 JsonTapeOp::Index => {
                                     "JSON Schema is invalid, unresolved, or exceeds conversion limits"
                                 }
+                                JsonTapeOp::WriteFinish => "value cannot be represented as JSON",
                                 _ => return made,
                             };
                             let absent = self.emit(InstKind::IsNull(made), IrType::Boolean, span);
@@ -15538,6 +15565,9 @@ impl<'a> FunctionLowering<'a> {
                                 returns,
                                 span,
                             )
+                        }
+                        "std.text.byte_array" => {
+                            self.lower_text_byte_array(&e.args[0].value, returns, span)
                         }
                         "std.http.response_text" => {
                             let IrType::Enum(enum_id) = returns else {
@@ -44737,6 +44767,18 @@ fn json_tape_op(binding: &str) -> JsonTapeOp {
         "length" => JsonTapeOp::Length,
         "kind" => JsonTapeOp::Kind,
         "text" => JsonTapeOp::Text,
+        "write_new" => JsonTapeOp::WriteNew,
+        "write_open" => JsonTapeOp::WriteOpen,
+        "write_close" => JsonTapeOp::WriteClose,
+        "write_key" => JsonTapeOp::WriteKey,
+        "write_null" => JsonTapeOp::WriteNull,
+        "write_boolean" => JsonTapeOp::WriteBoolean,
+        "write_signed" => JsonTapeOp::WriteSigned,
+        "write_unsigned" => JsonTapeOp::WriteUnsigned,
+        "write_float" => JsonTapeOp::WriteFloat,
+        "write_text" => JsonTapeOp::WriteText,
+        "write_value" => JsonTapeOp::WriteValue,
+        "write_finish" => JsonTapeOp::WriteFinish,
         name => match name.strip_prefix("fits_") {
             Some(name) => JsonTapeOp::Fits(width(name)),
             None => JsonTapeOp::Integer(width(name)),

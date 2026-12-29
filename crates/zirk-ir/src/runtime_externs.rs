@@ -372,6 +372,7 @@ const RUNTIME_EXTERNS: &[&str] = &[
     "zirk_rt_zoned_datetime_parse_value",
     "zirk_rt_zoned_datetime_with_zone",
     "zirk_rt_zoned_datetime_zone",
+    "zirk_str_byte_array",
     "zirk_str_byte_length",
     "zirk_str_bytes",
     "zirk_str_chars",

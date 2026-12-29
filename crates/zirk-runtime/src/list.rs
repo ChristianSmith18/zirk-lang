@@ -595,6 +595,25 @@ pub unsafe extern "C" fn zirk_rt_list_add(
     unsafe { bump_version(list) };
 }
 
+/// A list of bytes.
+///
+/// # Safety
+///
+/// If `bytes` belong to a managed object, the caller must keep it rooted.
+pub(crate) unsafe fn from_bytes(bytes: &[u8]) -> *mut c_void {
+    let list = unsafe { zirk_rt_list_new(1, 1, false) };
+    if !bytes.is_empty() {
+        let _list = crate::ordered::TemporaryRoots::keeping(list);
+        unsafe {
+            grow_buffer(list, bytes.len(), 1, 1, false);
+            let data = element_pointer(data_pointer(list), 0, 1);
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), data.cast(), bytes.len());
+            write_usize(list, LENGTH_OFFSET, bytes.len());
+        }
+    }
+    list
+}
+
 /// Roots the references of an element that `list` does not hold yet.
 unsafe fn element_roots(
     list: *mut c_void,

@@ -649,6 +649,7 @@ pub fn compiler_binding_for_http_member(name: &str) -> Option<&'static str> {
         "websocket_close_native" => Some("std.http.websocket.close"),
         "websocket_close_with_native" => Some("std.http.websocket.close_with"),
         "decode_text_native" => Some("std.http.response_text"),
+        "utf8_bytes_native" => Some("std.text.byte_array"),
         _ => None,
     }
 }
@@ -671,6 +672,7 @@ pub fn compiler_binding_for_json_member(name: &str) -> Option<&'static str> {
         "schema_validate_with_resolver_dynamic_native" => {
             Some("std.json.schema_validate_with_resolver_dynamic")
         }
+        "utf8_bytes_native" => Some("std.text.byte_array"),
         "__codec_read" => Some("std.json.tape.read"),
         "__codec_index" => Some("std.json.tape.index"),
         "__codec_matches" => Some("std.json.tape.matches"),
@@ -696,6 +698,18 @@ pub fn compiler_binding_for_json_member(name: &str) -> Option<&'static str> {
         "__codec_uint16" => Some("std.json.tape.uint16"),
         "__codec_uint32" => Some("std.json.tape.uint32"),
         "__codec_uint64" => Some("std.json.tape.uint64"),
+        "__codec_write_new" => Some("std.json.tape.write_new"),
+        "__codec_write_open" => Some("std.json.tape.write_open"),
+        "__codec_write_close" => Some("std.json.tape.write_close"),
+        "__codec_write_key" => Some("std.json.tape.write_key"),
+        "__codec_write_null" => Some("std.json.tape.write_null"),
+        "__codec_write_boolean" => Some("std.json.tape.write_boolean"),
+        "__codec_write_signed" => Some("std.json.tape.write_signed"),
+        "__codec_write_unsigned" => Some("std.json.tape.write_unsigned"),
+        "__codec_write_float" => Some("std.json.tape.write_float"),
+        "__codec_write_text" => Some("std.json.tape.write_text"),
+        "__codec_write_value" => Some("std.json.tape.write_value"),
+        "__codec_write_finish" => Some("std.json.tape.write_finish"),
         "stream_reader_create_native" => Some("std.json.stream_reader_create"),
         "stream_reader_push_native" => Some("std.json.stream_reader_push"),
         "stream_reader_push_bytes_native" => Some("std.json.stream_reader_push_bytes"),
