@@ -40,6 +40,16 @@ impl Checker<'_> {
     /// Reports unreachable arms and a missing combination of a tuple-shaped
     /// `match`, returning whether the arms cover every value.
     pub(super) fn check_tuple_match(&mut self, expr: &MatchExpr, scrutinee: Type) -> bool {
+        // A pattern of the wrong arity was already reported; judging coverage
+        // with it would only add noise.
+        if let Base::Tuple(id) = scrutinee.without_null().base
+            && let Some(tuple) = self.tuple_types.get(id as usize)
+            && expr.arms.iter().any(|arm| {
+                matches!(&arm.pattern, Pattern::Tuple(t) if t.elements.len() != tuple.elements.len())
+            })
+        {
+            return true;
+        }
         let types = [scrutinee];
         let mut rows: Vec<Vec<Pat>> = Vec::with_capacity(expr.arms.len());
         for (index, arm) in expr.arms.iter().enumerate() {

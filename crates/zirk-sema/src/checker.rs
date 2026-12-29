@@ -15094,6 +15094,40 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// A literal too wide for `Int32` takes the integer type it is matched
+    /// against.
+    fn resolve_int_pattern(&mut self, lit: &IntLit, scrutinee: Type) -> Type {
+        if i32::try_from(lit.value).is_err()
+            && let Some(width) = self.integer_width_of(scrutinee)
+        {
+            // Out of range was already reported against the scrutinee.
+            return match ConstValue::integer(width, lit.value) {
+                Ok(value) => {
+                    let type_identity = self.name(Type::of(Base::Int(width)));
+                    self.intern_singleton_value(CanonicalConst {
+                        type_identity,
+                        value,
+                    })
+                }
+                Err(_) => Type::UNKNOWN,
+            };
+        }
+        self.resolve_pattern_singleton_literal(&TypeValue::Int(lit.clone()), lit.span)
+    }
+
+    /// The integer width of a matched value, which an arm may already have
+    /// narrowed to one of its values.
+    fn integer_width_of(&self, ty: Type) -> Option<IntWidth> {
+        match ty.without_null().base {
+            Base::Int(width) => Some(width),
+            Base::Singleton(id) => match self.singleton_values.get(id as usize)?.value {
+                ConstValue::Integer { width, .. } => Some(width),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     fn resolve_pattern_singleton_literal(&mut self, value: &TypeValue, span: Span) -> Type {
         if matches!(value, TypeValue::Temporal { .. }) {
             return self.resolve_singleton_literal(value, span);
@@ -27874,10 +27908,7 @@ impl<'a> Checker<'a> {
                 }
             }
             Pattern::Int(literal) => {
-                let ty = self.resolve_pattern_singleton_literal(
-                    &TypeValue::Int(literal.clone()),
-                    literal.span,
-                );
+                let ty = self.resolve_int_pattern(literal, remaining);
                 if matches!(remaining.base, Base::Union(_)) {
                     return self.match_union_members(remaining, ty, literal.span);
                 }
@@ -28197,9 +28228,11 @@ impl<'a> Checker<'a> {
                 });
             }
             Pattern::Int(lit) => {
-                self.check_int_literal(lit, Some(scrutinee));
-                let singleton =
-                    self.resolve_pattern_singleton_literal(&TypeValue::Int(lit.clone()), lit.span);
+                let expected = self
+                    .integer_width_of(scrutinee)
+                    .map_or(scrutinee, |width| Type::of(Base::Int(width)));
+                self.check_int_literal(lit, Some(expected));
+                let singleton = self.resolve_int_pattern(lit, scrutinee);
                 self.record_pattern_singleton(lit.span, singleton);
                 self.expect_pattern_type(scrutinee, singleton, lit.span);
                 self.cover_singleton(singleton, covered);
@@ -28316,6 +28349,18 @@ impl<'a> Checker<'a> {
                         ),
                         None,
                     );
+                    // Declare its names and count the arm, so this is the
+                    // only report.
+                    for sub in &t.elements {
+                        self.check_pattern(
+                            sub,
+                            Type::UNKNOWN,
+                            &mut Vec::new(),
+                            &mut false,
+                            bindings,
+                        );
+                    }
+                    *has_wildcard = true;
                     return;
                 }
                 // A tuple pattern never matches `null`, so it leaves that
@@ -28588,10 +28633,33 @@ impl<'a> Checker<'a> {
                 // which this pass does not build yet.
                 // A tuple payload is the exception: it is tested element by
                 // element.
-                if !matches!(
+                // A literal on a payload that is itself a scalar is tested
+                // the same way.
+                let scalar_literal = matches!(
                     sub_pattern,
-                    Pattern::Binding(_) | Pattern::Wildcard(_) | Pattern::Tuple(_)
-                ) {
+                    Pattern::Int(_)
+                        | Pattern::Float(_)
+                        | Pattern::Bool(_)
+                        | Pattern::Str(_)
+                        | Pattern::Char(_)
+                        | Pattern::Duration(_)
+                ) && !field.ty.nullable
+                    && matches!(
+                        field.ty.base,
+                        Base::Int(_)
+                            | Base::Float(_)
+                            | Base::Boolean
+                            | Base::Char
+                            | Base::String
+                            | Base::Duration
+                            | Base::Unknown
+                    );
+                if !scalar_literal
+                    && !matches!(
+                        sub_pattern,
+                        Pattern::Binding(_) | Pattern::Wildcard(_) | Pattern::Tuple(_)
+                    )
+                {
                     self.not_lowered(
                         sub_pattern.span(),
                         "a literal or nested pattern destructuring a variant's field",

@@ -6133,15 +6133,24 @@ fn valid_class_and_enum_reference_each_other_class_declared_first() {
 }
 
 #[test]
-fn invalid_literal_pattern_destructuring_a_variant_is_not_lowered_yet() {
-    // A binding or a wildcard destructures a variant's field for real
-    // (task 11.4); a literal sub-pattern would need combined-condition
-    // compilation this pass does not build.
-    let output = rejected(
+fn a_literal_tests_a_scalar_field_of_a_variant() {
+    accepted(
         "enum Shape { Circle(radius: Int32) }
          fn main(): Void {
              mut s = Shape.Circle(radius: 3);
              match s { Shape.Circle(3) => { } _ => { } }
+         }",
+    );
+}
+
+#[test]
+fn a_nested_variant_inside_a_variant_is_not_lowered_yet() {
+    let output = rejected(
+        "enum Inner { A, B }
+         enum Outer { Holds(inner: Inner) }
+         fn main(): Void {
+             mut o = Outer.Holds(inner: Inner.A);
+             match o { Outer.Holds(Inner.A) => { } _ => { } }
          }",
     );
     assert!(output.contains(codes::NOT_LOWERED.as_str()), "{output}");
@@ -13814,4 +13823,19 @@ fn a_nullable_built_in_generic_is_not_read_without_a_check() {
             "import {{ List }} from std.collections; fn main(): Void {{ {body} }}"
         ));
     }
+}
+
+#[test]
+fn two_string_literals_in_a_row_are_rejected() {
+    let output = rejected(&in_main("mut s = \"a\" \"b\";"));
+    assert!(output.contains("two string literals in a row"), "{output}");
+}
+
+#[test]
+fn a_tuple_pattern_of_the_wrong_size_is_reported_once() {
+    let (_sources, sink) = parse_and_check(&in_main(
+        "inmut t = (1, 2); match t { (a, b, c) => { mut s = a + b + c; }, }",
+    ));
+    let output = sink.render(RenderStyle::Human);
+    assert_eq!(output.matches("error[").count(), 1, "{output}");
 }

@@ -22331,11 +22331,14 @@ impl<'a> FunctionLowering<'a> {
             );
         }
         let expected = match pattern {
-            ast::Pattern::Int(lit) => self.emit(
-                InstKind::ConstInt(lit.value),
-                IrType::Int(IntWidth::I32),
-                span,
-            ),
+            ast::Pattern::Int(lit) => {
+                // An `Int64` or wider scrutinee compares at its own width.
+                let ty = match narrowed_type {
+                    IrType::Int(_) => narrowed_type,
+                    _ => IrType::Int(IntWidth::I32),
+                };
+                self.emit(InstKind::ConstInt(lit.value), ty, span)
+            }
             ast::Pattern::Float(lit) => {
                 let IrType::Float(width) = narrowed_type else {
                     unreachable!("the checker only admits Float patterns for Float scrutinees")
