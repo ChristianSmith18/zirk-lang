@@ -1320,6 +1320,25 @@ pub unsafe extern "C" fn zirk_str_slice(
     alloc_owned(&core_text::grapheme_slice(text, start, end, step))
 }
 
+/// Whether a bound written in `handle[start:end:step]` falls outside it, which
+/// the program answers by raising before it takes the slice.
+///
+/// # Safety
+///
+/// The handle must come from this runtime.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zirk_str_slice_outside(
+    handle: *const c_void,
+    start: i64,
+    end: i64,
+    step: i64,
+) -> bool {
+    let text = unsafe { borrow(handle) }
+        .map(|string| unsafe { string.as_str() })
+        .unwrap_or("");
+    core_text::slice_outside(text, start, end, step)
+}
+
 /// The byte index of the first occurrence of `pat` in `handle`, or `-1`.
 ///
 /// # Safety

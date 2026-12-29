@@ -34,10 +34,11 @@ mut values: Int32[4] = [10, 20, 30, 40];
 values[0]; // 10
 values[1] = 25; // [10, 25, 30, 40]
 values[-1]; // 40
-values[10]; // error: index out of bounds
+values[10]; // raises IndexOutOfBoundsError
 ```
 
-Bounds are checked in safe code. A negative index counts from the end.
+Bounds are checked in safe code. A negative index counts from the end. An index
+outside the array raises `IndexOutOfBoundsError`, which `catch` can handle.
 
 ## Sharing and cloning
 

@@ -848,6 +848,7 @@ fn is_native_memory_operation(kind: &InstKind) -> bool {
         | InstKind::MapNew { .. }
         | InstKind::SetNew { .. }
         | InstKind::ArrayListLoad { .. }
+        | InstKind::IndexOutside { .. }
         | InstKind::ArrayListStore { .. }
         | InstKind::ListAdd { .. }
         | InstKind::ListInsert { .. }

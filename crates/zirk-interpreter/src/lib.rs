@@ -1170,7 +1170,10 @@ fn is_browser_intrinsic(name: &str) -> bool {
     }
     matches!(
         name,
-        "zirk_rt_array_from_list" | "zirk_rt_map_sorted_keys" | "zirk_rt_set_sorted_elements"
+        "zirk_rt_array_from_list"
+            | "zirk_rt_index_error_raised"
+            | "zirk_rt_map_sorted_keys"
+            | "zirk_rt_set_sorted_elements"
     )
 }
 
@@ -4139,6 +4142,21 @@ impl<'module> Interpreter<'module> {
                 self.collection_length_value(length, instruction.ty)
                     .map(Some)
             }
+            InstKind::IndexOutside { receiver, index } => {
+                let id = self.heap_operand(frame_index, *receiver)?;
+                let index = self.integer_operand(frame_index, *index)?;
+                let length = match self.heap.get(id) {
+                    Some(HeapEntry::Array(values)) | Some(HeapEntry::List(values)) => values.len(),
+                    _ => {
+                        return Err(ExecutionFault::Internal(
+                            "index check receiver is not an array or list".into(),
+                        ));
+                    }
+                };
+                let outside =
+                    zirk_runtime_core::collections::element_index(length, index).is_none();
+                Ok(Some(Value::Boolean(outside)))
+            }
             InstKind::ArrayListLoad { receiver, index }
             | InstKind::ArrayLoadInBounds { receiver, index } => {
                 let id = self.heap_operand(frame_index, *receiver)?;
@@ -6930,6 +6948,10 @@ impl<'module> Interpreter<'module> {
         if name.starts_with("zirk_float_") {
             return self.execute_float_intrinsic(name, arguments, ty);
         }
+        // The report of an uncaught exception names its class already.
+        if name == "zirk_rt_index_error_raised" {
+            return Ok(Value::Void);
+        }
         // No timer wait parks here, so there is nothing to count or wake.
         if is_timer_signal_extern(name) {
             return self.int_result(0, ty, name);
@@ -9396,6 +9418,14 @@ impl<'module> Interpreter<'module> {
                 }
                 Ok(Value::Void)
             }
+            "zirk_str_slice_outside" => {
+                let start = self.integer_from_value(arguments.get(1))?;
+                let end = self.integer_from_value(arguments.get(2))?;
+                let step = self.integer_from_value(arguments.get(3))?;
+                Ok(Value::Boolean(zirk_runtime_core::text::slice_outside(
+                    &text, start, end, step,
+                )))
+            }
             "zirk_str_slice" => {
                 let start = self.integer_from_value(arguments.get(1))?;
                 let end = self.integer_from_value(arguments.get(2))?;
@@ -11680,6 +11710,7 @@ pub fn instruction_support(instruction: &InstKind) -> BrowserSupport {
         | InstKind::JsonStreamWriterCancel { .. }
         | InstKind::SetNew { .. }
         | InstKind::ArrayListLoad { .. }
+        | InstKind::IndexOutside { .. }
         | InstKind::ArrayListStore { .. }
         | InstKind::ArrayLoadInBounds { .. }
         | InstKind::ArrayStoreInBounds { .. }

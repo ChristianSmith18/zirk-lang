@@ -173,7 +173,7 @@ fn pair_of(
                 .map(move |(at, i)| ((id, at), i))
         })
     };
-    if instructions().count() > PAIR_SIZE {
+    if body.iter().map(|&id| shape.size(id)).sum::<usize>() > PAIR_SIZE {
         return None;
     }
     // Without a check to test once, two turns together save nothing.

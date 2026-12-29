@@ -54,7 +54,8 @@ mut safe = frozen.clone(); // valid independent copy
 ## Indexing and slicing
 
 Positive indices count from the start; negative indices count from the end.
-Every bound is checked—Zirk never clamps an invalid index silently.
+Every bound is checked—Zirk never clamps an invalid index silently. An index or
+a written slice bound outside the text raises `IndexOutOfBoundsError`.
 
 ```zirk
 text[0]

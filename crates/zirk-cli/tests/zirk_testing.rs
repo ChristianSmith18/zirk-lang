@@ -391,8 +391,8 @@ fn first(): Void { }
 fn index(): Void {
     stdout.println("about to crash");
     mut values: Array<Int32> = [1, 2];
-    mut index = 5;
-    stdout.println(values[index]);
+    mut end = 5;
+    stdout.println(values[0:end].length);
 }
 
 @test(timeout: 500ms)
@@ -461,7 +461,7 @@ fn zirk_test_reports_passes_failures_crashes_and_timeouts() {
         "on stderr",
         "returned Error: went wrong",
         "denied: environment.read HOME",
-        "fatal error: index out of bounds",
+        "fatal error: slice bounds out of range",
         "about to crash",
         "spinning",
         "11 selected of 11: 5 passed, 3 failed, 1 denied, 1 crashed, 1 timed out, 0 file errors",
@@ -635,8 +635,8 @@ class Broken {
 class Crashing {
     @before_all start() {
         mut values: Array<Int32> = [1];
-        mut index = 3;
-        inmut value = values[index];
+        mut end = 3;
+        inmut part = values[0:end];
     }
     @test one() { }
     @test two() { }
@@ -655,8 +655,8 @@ class Dies {
     @test one() { }
     @test two() {
         mut values: Array<Int32> = [1];
-        mut index = 3;
-        inmut value = values[index];
+        mut end = 3;
+        inmut part = values[0:end];
     }
     @test three() { }
     @before_all start() { }

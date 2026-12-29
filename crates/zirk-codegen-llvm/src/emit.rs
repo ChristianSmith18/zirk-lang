@@ -33,6 +33,7 @@ use zirk_ir as ir;
 use zirk_runtime_core::collections::CollectionHashEq;
 use zirk_runtime_core::permission_grant::APPLICATION_REQUESTER;
 
+mod guard;
 mod leaf;
 mod levels;
 mod places;
@@ -735,6 +736,7 @@ fn emit_inner<'ctx>(
                 && debug.is_none()
                 && leaf::needs_no_check(context, module, function),
             places: Default::default(),
+            guards: Default::default(),
             stack_strings: if optimized {
                 ir::stack_strings(module, function)
             } else {
@@ -2371,6 +2373,7 @@ struct FunctionEmitter<'ctx, 'a> {
     optimized: bool,
     /// The array elements already reached in the current block.
     places: places::Places<'ctx>,
+    guards: guard::Guards<'ctx>,
     /// The slots that only keep a value alive.
     root_slots: std::collections::HashSet<ir::SlotId>,
     project_global_handles: &'a [PointerValue<'ctx>],
@@ -2785,8 +2788,10 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
         }
 
         let mut instruction_id = 0usize;
+        self.guards = guard::Guards::of(function);
         for block in &function.blocks {
             self.builder.position_at_end(self.blocks[&block.id]);
+            self.guards.enter(block);
             self.read_only_literals = read_only_literals(block, &function.slots);
             self.places = Default::default();
 
@@ -2809,6 +2814,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 .terminator
                 .as_ref()
                 .expect("verified IR always has a terminator");
+            self.guards.leave(terminator);
             self.emit_terminator(terminator);
         }
 
@@ -15739,6 +15745,31 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     .basic()
             }
 
+            ir::InstKind::IndexOutside { receiver, index } => {
+                let array = self.operand(*receiver).into_pointer_value();
+                let position = self.operand(*index).into_int_value();
+                let is_array = matches!(self.value_types[&receiver.0], ir::IrType::Array(_));
+                let length = if is_array {
+                    self.load_array_length(self.builder, array)
+                } else {
+                    self.builder
+                        .build_call(self.runtime.list_length, &[array.into()], "list_length")
+                        .expect("list length")
+                        .try_as_basic_value()
+                        .basic()
+                        .expect("a list has a length")
+                        .into_int_value()
+                };
+                let (outside, position) = self.array_position(length, position);
+                // A list finds its element through the runtime, which tests the
+                // index itself.
+                if is_array {
+                    let result = instruction.result.expect("a check has a result");
+                    self.guards.checked(result, *receiver, *index, position);
+                }
+                Some(outside.into())
+            }
+
             // `array[i]` / `list[i]` read.
             ir::InstKind::ArrayListLoad { receiver, index } => {
                 let element = instruction.ty;
@@ -20750,6 +20781,10 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
         element_size: IntValue<'ctx>,
     ) -> PointerValue<'ctx> {
         let ty = self.value_types[&receiver.0];
+        // The branch that led here has checked this very access.
+        if let Some(position) = self.guards.position(receiver, index) {
+            return self.element_in_bounds(array, position, element_size);
+        }
         let position = self.operand(index).into_int_value();
         if !matches!(ty, ir::IrType::Array(_)) {
             return self.element_address(ty, array, position, element_size);
@@ -20763,6 +20798,82 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
             self.places.found.insert(key, address);
         }
         address
+    }
+
+    /// Whether `index` falls outside a sequence of `length` elements, and the
+    /// position it names counting a negative one from the end.
+    ///
+    /// The branch keeps the shape of [`Self::array_element_function`]: an
+    /// optimized build sends an index from the start straight to the access.
+    fn array_position(
+        &mut self,
+        length: IntValue<'ctx>,
+        index: IntValue<'ctx>,
+    ) -> (IntValue<'ctx>, IntValue<'ctx>) {
+        let entry = self
+            .builder
+            .get_insert_block()
+            .expect("emitting inside a block");
+        let function = entry.get_parent().expect("a block has a function");
+        let other = self.context.append_basic_block(function, "index.other");
+        let done = self.context.append_basic_block(function, "index.done");
+        let word = index.get_type();
+        // Unsigned, so one comparison admits exactly the indexes from the
+        // start.
+        let beyond = self
+            .builder
+            .build_int_compare(IntPredicate::UGE, index, length, "outside")
+            .expect("test the bounds");
+        let bounds = self
+            .builder
+            .build_conditional_branch(beyond, other, done)
+            .expect("branch on the bounds");
+        weigh_branch(self.context, bounds, 1, INDEX_CHECK_HOLDS);
+        self.builder.position_at_end(other);
+        let from_end = self
+            .builder
+            .build_int_add(length, index, "from_end")
+            .expect("index from the end");
+        let negative = self
+            .builder
+            .build_int_compare(IntPredicate::SLT, index, word.const_zero(), "negative")
+            .expect("test the index sign");
+        let within = self
+            .builder
+            .build_int_compare(IntPredicate::ULT, from_end, length, "within")
+            .expect("test the bounds from the end");
+        let admitted = self
+            .builder
+            .build_and(negative, within, "admitted")
+            .expect("an index from the end inside the sequence");
+        let nowhere = self.context.append_basic_block(function, "index.outside");
+        let resolved = self
+            .builder
+            .build_conditional_branch(admitted, done, nowhere)
+            .expect("branch on the index from the end");
+        weigh_branch(self.context, resolved, INDEX_CHECK_HOLDS, 1);
+        self.builder.position_at_end(nowhere);
+        self.builder.build_unconditional_branch(done).expect("join");
+        self.builder.position_at_end(done);
+        let flag = self.context.bool_type();
+        let outside = self
+            .builder
+            .build_phi(flag, "index_outside")
+            .expect("choose the answer");
+        outside.add_incoming(&[
+            (&flag.const_zero(), entry),
+            (&flag.const_zero(), other),
+            (&flag.const_all_ones(), nowhere),
+        ]);
+        let position = self
+            .builder
+            .build_phi(word, "element_index")
+            .expect("choose the index");
+        position.add_incoming(&[(&index, entry), (&from_end, other), (&index, nowhere)]);
+        (
+            outside.as_basic_value().into_int_value(),
+            position.as_basic_value().into_int_value(),
+        )
     }
 
     /// The module's own `zirk_rt_array_element`, built on first use.

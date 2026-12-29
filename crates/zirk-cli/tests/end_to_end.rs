@@ -19485,7 +19485,8 @@ fn collections_structural_positions_are_checked() {
 }
 
 /// Array accesses are checked by the generated code itself: an index past
-/// either end stops the program, at any element size, before it is used.
+/// either end raises, at any element size, before it is used. Left uncaught,
+/// the error ends the program and is reported.
 #[test]
 fn array_positions_are_checked_at_both_ends() {
     for (name, element, access) in [
@@ -19510,7 +19511,8 @@ fn array_positions_are_checked_at_both_ends() {
         assert_ne!(output.status, 0, "{name}: {}", output.stdout);
         assert!(output.stdout.is_empty(), "{name}: {}", output.stdout);
         assert!(
-            output.stderr.contains("index out of bounds"),
+            output.stderr.contains("IndexOutOfBoundsError")
+                && output.stderr.contains("index out of bounds"),
             "{name}: {}",
             output.stderr
         );
@@ -24133,7 +24135,7 @@ fn main(): Void {
     stride(10, 9223372036854775000, 9223372036854775800, 9223372036854775000, 30);
     stride(13, -5, 40, -5, 9223372036854775807);
     stdout.println("failing");
-    // An index outside its array ends the program: one per run.
+    // An index outside its array raises: one per run.
     FAILING
 }
 main();
@@ -24175,7 +24177,12 @@ main();
         };
         let checked = run(&[]);
         assert!(checked.1.contains("failing"), "{checked:?}");
-        assert_eq!(checked.0 == Some(0), number == 0, "{call}: {checked:?}");
+        // The failing call raises, and either the program catches the error or
+        // it ends there.
+        let after = checked.1.split_once("failing").expect("checked above").1;
+        let raised =
+            after.contains("E_INDEX_OUT_OF_BOUNDS") || checked.2.contains("index out of bounds");
+        assert_eq!(raised, number != 0, "{call}: {checked:?}");
         assert_eq!(run(&["--release"]), checked, "{call}");
     }
 }
@@ -24930,7 +24937,7 @@ fn main(): Void {
     unsigned(fresh(100), 1, 30);
     unsigned(fresh(100), 0, 30);
     stdout.println("failing");
-    // An index outside its array ends the program: one per run.
+    // An index outside its array raises: one per run.
     FAILING
 }
 main();

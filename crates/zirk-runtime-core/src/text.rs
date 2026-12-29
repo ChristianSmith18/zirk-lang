@@ -149,6 +149,12 @@ pub fn grapheme_slice(text: &str, start: i64, end: i64, step: i64) -> String {
     out
 }
 
+/// Whether a bound written in `text[start:end:step]` falls outside `text`.
+pub fn slice_outside(text: &str, start: i64, end: i64, step: i64) -> bool {
+    let count = text.graphemes(true).count() as i64;
+    step != 0 && !crate::collections::slice_bounds_inside(count, start, end, step)
+}
+
 /// The grapheme clusters of `text`, in order.
 pub fn graphemes(text: &str) -> Vec<&str> {
     text.graphemes(true).collect()
