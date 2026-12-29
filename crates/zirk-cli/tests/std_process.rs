@@ -63,14 +63,18 @@ impl Fixture {
     }
 
     fn approve(&self, resources: &[String]) {
+        let mut scopes = PermissionScopes::default();
+        scopes.of_mut("local").process_execute = resources.iter().cloned().collect();
+        self.save(scopes);
+    }
+
+    fn save(&self, scopes: PermissionScopes) {
         let runtime = zirk_cli::approvals::runtime_environment_for_path(&self.project)
             .unwrap()
             .unwrap();
         let security = self.home.join(".local/share/zirk/security");
         let approvals = security.join("approvals");
         std::fs::create_dir_all(&approvals).unwrap();
-        let mut scopes = PermissionScopes::default();
-        scopes.of_mut("local").process_execute = resources.iter().cloned().collect();
         let key = [0x5a; 32];
         let id = &runtime["ZIRK_RUNTIME_PROJECT_ID"];
         let signed = SignedPermissionGrant::sign(
@@ -484,4 +488,107 @@ share fn guess(): Void {
         let fixture = Fixture::new(&format!("forged_{name}"), body);
         refused(&fixture, "cannot be constructed here");
     }
+}
+
+#[test]
+fn a_secret_is_not_written_out_whatever_it_is_called() {
+    let body = r#"
+report("url", Process.command("/usr/bin/true").env("UPSTREAM", "postgres://ana:hunter2@db.example/x").run());
+report("loader", Process.command("/usr/bin/true").env("GIT_SSH_COMMAND", "ssh https://ana:hunter3@git.example/x").run());
+report("another's", Process.command("/usr/bin/true").env("DATABASE_SETTING", "hunter4").run());
+"#;
+    let fixture = Fixture::new("secrets", body);
+    let mut scopes = PermissionScopes::default();
+    scopes.of_mut("acme.other").environment_secrets = ["DATABASE_SETTING".to_owned()].into();
+    fixture.save(scopes);
+    let (stdout, stderr) = fixture.run();
+    assert_eq!(
+        stdout, "url: denied\nloader: denied\nanother's: denied\n",
+        "{stderr}"
+    );
+    for shown in [
+        "UPSTREAM (value hidden, hmac-sha256:",
+        "GIT_SSH_COMMAND=ssh https://***@git.example/x (value hidden, hmac-sha256:",
+        "DATABASE_SETTING (value hidden, hmac-sha256:",
+    ] {
+        assert!(stderr.contains(shown), "{shown}: {stderr}");
+    }
+    assert!(!stderr.contains("hunter"), "{stderr}");
+}
+
+#[test]
+fn a_child_that_ignores_the_request_to_end_blocks_no_task() {
+    let timed = "trap '' TERM; echo $$ > timed.pid; exec sleep 30";
+    let closed = "trap '' TERM; echo $$ > closed.pid; exec sleep 30";
+    let gone = "kill -0 $(cat closed.pid) 2>/dev/null";
+    let body = format!(
+        r#"
+import {{ Clock }} from std.time;
+
+fn times_out(): Void {{
+    report("timed", Process.command("/bin/sh").args(["-c", "{timed}"]).timeout(300ms).run());
+}}
+
+fn closes(): Void {{
+    match Process.command("/bin/sh").args(["-c", "{closed}"]).spawn() {{
+        Ok(child) => {{
+            Timer.sleep(500ms);
+            _ = child.close();
+            stdout.println("closed");
+        }}
+        Error(error) => stdout.println(name_of(error));
+    }};
+}}
+
+fn ticks(): Void {{
+    mut previous = Clock.monotonic.now();
+    mut late = false;
+    for i in 0 .. 800 {{
+        Timer.sleep(5ms);
+        inmut current = Clock.monotonic.now();
+        late = late || (current - previous) >= 1s;
+        previous = current;
+    }}
+    stdout.println("late {{late}}");
+}}
+
+concurrent {{
+    spawn ticks();
+    spawn times_out();
+    spawn closes();
+}}
+report("closed child left", Process.command("/bin/sh").args(["-c", "{gone}"]).run());
+"#
+    );
+    let fixture = Fixture::new("responsive", &body);
+    fixture.approve(&[timed, closed, gone].map(|script| fixture.plain("/bin/sh", &["-c", script])));
+    let (stdout, stderr) = fixture.run();
+    assert_eq!(
+        stdout, "closed\ntimed: timed out\nlate false\nclosed child left: exit 1 false\n",
+        "{stderr}"
+    );
+    assert_gone(&fixture.project.join("timed.pid"));
+}
+
+#[test]
+fn output_is_whole_when_it_is_read_late() {
+    let writes = "head -c 60000 /dev/zero; head -c 60000 /dev/zero >&2";
+    let body = format!(
+        r#"
+match Process.command("/bin/sh").args(["-c", "{writes}"]).capture().spawn() {{
+    Ok(child) => {{
+        Timer.sleep(400ms);
+        match child.wait() {{
+            Ok(ended) => stdout.println("{{ended.stdout.length}} {{ended.stderr.length}}");
+            Error(error) => stdout.println(name_of(error));
+        }};
+    }}
+    Error(error) => stdout.println(name_of(error));
+}};
+"#
+    );
+    let fixture = Fixture::new("late", &body);
+    fixture.approve(&[fixture.plain("/bin/sh", &["-c", writes])]);
+    let (stdout, stderr) = fixture.run();
+    assert_eq!(stdout, "60000 60000\n", "{stderr}");
 }

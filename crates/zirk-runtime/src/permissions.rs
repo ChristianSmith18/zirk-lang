@@ -1311,14 +1311,14 @@ fn load_verified_grant() -> Option<VerifiedPermissionGrant> {
         .then_some(verified)
 }
 
-/// Whether the manifest names this environment variable as a secret.
+/// Whether any requester holds this environment variable as a secret under
+/// `secrets.read`.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn declared_secret(name: &str) -> bool {
-    scope_contains(
-        &current_scopes().of(&active_requester()),
-        "secrets.read",
-        name,
-    )
+    current_scopes()
+        .requesters
+        .values()
+        .any(|scopes| scope_contains(scopes, "secrets.read", name))
 }
 
 /// The keyed digest of `data` under the key of the approval store, creating the

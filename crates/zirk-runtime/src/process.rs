@@ -57,18 +57,15 @@ impl Consent {
     }
 }
 
-/// Whether a variable's value is kept out of the consent text: its name, or
-/// the manifest, says it is a secret, and it is not one known to change what
-/// runs.
-fn hides_value(name: &str) -> bool {
-    !changes_what_runs(name) && (looks_secret(name) || crate::permissions::declared_secret(name))
-}
-
-/// Words of a name, so that `TOKENIZERS_PARALLELISM` is not a token.
+/// Whether a name says its value is a secret. Words are matched whole, so
+/// that `TOKENIZERS_PARALLELISM` is not a token.
 fn looks_secret(name: &str) -> bool {
     let name = name.to_ascii_uppercase();
-    let words: Vec<&str> = name.split(['_', '-', '.']).collect();
-    words.iter().any(|word| {
+    // The shell's working directories, not passwords.
+    if name == "PWD" || name == "OLDPWD" {
+        return false;
+    }
+    name.split(['_', '-', '.']).any(|word| {
         [
             "TOKEN",
             "SECRET",
@@ -80,12 +77,48 @@ fn looks_secret(name: &str) -> bool {
         .iter()
         .any(|secret| word.ends_with(secret))
             || matches!(
-                *word,
-                "TOKENS" | "SECRETS" | "CREDENTIAL" | "CREDENTIALS" | "PRIVATE"
+                word,
+                "TOKENS"
+                    | "SECRETS"
+                    | "CREDENTIAL"
+                    | "CREDENTIALS"
+                    | "PRIVATE"
+                    | "KEY"
+                    | "KEYS"
+                    | "PASS"
+                    | "PWD"
+                    | "AUTH"
+                    | "PAT"
+                    | "DSN"
+                    | "COOKIE"
+                    | "SESSION"
             )
-    }) || words
-        .windows(2)
-        .any(|pair| matches!(pair, ["API" | "ACCESS", "KEY"]))
+    })
+}
+
+/// `value` with the user and password part of every URL in it replaced, or
+/// `None` when no URL has one.
+fn without_url_credentials(value: &str) -> Option<String> {
+    let mut shown = String::new();
+    let mut rest = value;
+    let mut found = false;
+    while let Some(at) = rest.find("://") {
+        let (scheme, after) = rest.split_at(at + 3);
+        shown.push_str(scheme);
+        let end = after
+            .find(|c: char| matches!(c, '/' | '?' | '#') || c.is_whitespace())
+            .unwrap_or(after.len());
+        rest = match after[..end].rfind('@') {
+            Some(user) => {
+                shown.push_str("***");
+                found = true;
+                &after[user..]
+            }
+            None => after,
+        };
+    }
+    shown.push_str(rest);
+    found.then_some(shown)
 }
 
 /// Variables known to change what code a program runs. Their values are always
@@ -226,6 +259,8 @@ mod host {
         limit: usize,
         deadline: Option<Instant>,
         ended_at: Option<Instant>,
+        /// Set once the child is asked to end for passing its deadline.
+        kill_at: Option<Instant>,
         failure: Option<i64>,
         owner: Option<crate::task::TaskId>,
     }
@@ -252,22 +287,6 @@ mod host {
             true
         }
 
-        /// Ends and reaps the child: asks first, then kills.
-        fn stop(&mut self) {
-            if self.reap() {
-                return;
-            }
-            self.signal(libc::SIGTERM);
-            let deadline = Instant::now() + GRACE;
-            while !self.reap() {
-                if Instant::now() >= deadline {
-                    self.kill_and_reap();
-                    return;
-                }
-                std::thread::sleep(Duration::from_millis(5));
-            }
-        }
-
         fn kill_and_reap(&mut self) {
             if let Some(mut child) = self.child.take() {
                 let _ = child.kill();
@@ -291,17 +310,26 @@ mod host {
                     }
                 }
             }
+            if ended && self.kill_at.is_some() {
+                return self.fail(TIMEOUT);
+            }
+            // Bytes that are ready are all taken, however late this poll is;
+            // the capture limit bounds whatever else keeps writing.
             let drained = self.streams.iter().all(|stream| stream.pipe.is_none());
-            if ended && (drained || self.ended_at.is_some_and(|at| at.elapsed() >= DRAIN)) {
+            let quiet = !busy && self.ended_at.is_some_and(|at| at.elapsed() >= DRAIN);
+            if ended && (drained || quiet) {
                 return 0;
             }
-            if !ended
-                && self
-                    .deadline
-                    .is_some_and(|deadline| Instant::now() >= deadline)
-            {
-                self.stop();
-                return self.fail(TIMEOUT);
+            let passed = |at: Option<Instant>| at.is_some_and(|at| Instant::now() >= at);
+            if !ended {
+                if passed(self.kill_at) {
+                    if let Some(child) = &mut self.child {
+                        let _ = child.kill();
+                    }
+                } else if self.kill_at.is_none() && passed(self.deadline) {
+                    self.signal(libc::SIGTERM);
+                    self.kill_at = Some(Instant::now() + GRACE);
+                }
             }
             if busy { BUSY } else { RUNNING }
         }
@@ -315,15 +343,26 @@ mod host {
         }
     }
 
+    /// A child nobody waits for any more, asked to end.
+    struct Ending {
+        child: Child,
+        kill_at: Instant,
+    }
+
     #[derive(Default)]
     struct Table {
         requests: BTreeMap<i64, Request>,
         running: BTreeMap<i64, Running>,
+        ending: Vec<Ending>,
+        /// Whether the thread that reaps `ending` is alive.
+        reaping: bool,
     }
 
     static TABLE: Mutex<Table> = Mutex::new(Table {
         requests: BTreeMap::new(),
         running: BTreeMap::new(),
+        ending: Vec::new(),
+        reaping: false,
     });
 
     fn table() -> std::sync::MutexGuard<'static, Table> {
@@ -356,6 +395,54 @@ mod host {
             && request.requester == requester
         {
             change(request);
+        }
+    }
+
+    /// Asks the children to end and leaves them to a thread that reaps them
+    /// and kills what passes the grace, so that no task waits for one.
+    fn retire(children: impl IntoIterator<Item = Running>) {
+        let mut table = table();
+        for mut running in children {
+            if running.reap() {
+                continue;
+            }
+            running.signal(libc::SIGTERM);
+            let kill_at = running.kill_at.unwrap_or_else(|| Instant::now() + GRACE);
+            if let Some(child) = running.child.take() {
+                table.ending.push(Ending { child, kill_at });
+            }
+        }
+        if table.ending.is_empty() || table.reaping {
+            return;
+        }
+        table.reaping = std::thread::Builder::new()
+            .name("zirk-process-reaper".into())
+            .spawn(reap_ending)
+            .is_ok();
+        if !table.reaping {
+            // Nothing would reap them later.
+            for mut ending in table.ending.drain(..) {
+                let _ = ending.child.kill();
+                let _ = ending.child.wait();
+            }
+        }
+    }
+
+    fn reap_ending() {
+        loop {
+            std::thread::sleep(Duration::from_millis(5));
+            let mut table = table();
+            table.ending.retain_mut(|ending| {
+                let running = matches!(ending.child.try_wait(), Ok(None));
+                if running && Instant::now() >= ending.kill_at {
+                    let _ = ending.child.kill();
+                }
+                running
+            });
+            if table.ending.is_empty() {
+                table.reaping = false;
+                return;
+            }
         }
     }
 
@@ -497,17 +584,27 @@ mod host {
             environment.push("=cleared".to_owned());
         }
         for (name, value) in &request.environment {
-            if !hides_value(name) {
+            let redacted = without_url_credentials(value);
+            // What is known to change what runs stays readable by its name.
+            let hidden = !changes_what_runs(name)
+                && (redacted.is_some()
+                    || looks_secret(name)
+                    || crate::permissions::declared_secret(name));
+            if !hidden && redacted.is_none() {
                 environment.push(format!("{name}={value}"));
                 continue;
             }
-            // A name holds no `=`, which sets this form apart from the one above.
+            // A name holds no `=`, which sets a hidden value apart.
             let Some(digest) =
                 crate::permissions::consent_digest(format!("{name}\0{value}").as_bytes())
             else {
                 return PERMISSION_DENIED;
             };
-            environment.push(format!("{name} (value hidden, hmac-sha256:{digest})"));
+            let shown = match redacted {
+                Some(redacted) if !hidden => format!("{name}={redacted}"),
+                _ => name.clone(),
+            };
+            environment.push(format!("{shown} (value hidden, hmac-sha256:{digest})"));
         }
         let mut argv = vec![program_text.to_owned()];
         argv.extend(request.arguments.iter().cloned());
@@ -593,6 +690,7 @@ mod host {
                     .timeout_nanos
                     .and_then(|nanos| now.checked_add(Duration::from_nanos(nanos))),
                 ended_at: None,
+                kill_at: None,
                 failure: None,
                 owner: crate::executor::try_current_task(),
             },
@@ -656,9 +754,7 @@ mod host {
             table.requests.remove(&handle);
             table.running.remove(&handle)
         };
-        if let Some(mut running) = running {
-            running.stop();
-        }
+        retire(running);
     }
 
     pub(super) fn task_ended(task: crate::task::TaskId) {
@@ -675,18 +771,64 @@ mod host {
                 .filter_map(|handle| table.running.remove(&handle))
                 .collect::<Vec<_>>()
         };
-        for mut orphan in orphans {
-            orphan.stop();
+        retire(orphans);
+    }
+
+    /// The process is ending: no child outlives it, and none gets the rest of
+    /// a grace. The lock is only tried, briefly, so a forced exit is not
+    /// delayed.
+    pub(super) extern "C" fn kill_all_at_exit() {
+        for _ in 0..100 {
+            if let Ok(mut table) = TABLE.try_lock() {
+                for running in table.running.values_mut() {
+                    running.kill_and_reap();
+                }
+                for ending in &mut table.ending {
+                    let _ = ending.child.kill();
+                    let _ = ending.child.wait();
+                }
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(1));
         }
     }
 
-    /// The process is ending: no child outlives it. Waits for no lock, so a
-    /// forced exit is not delayed.
-    pub(super) extern "C" fn kill_all_at_exit() {
-        if let Ok(mut table) = TABLE.try_lock() {
-            for running in table.running.values_mut() {
-                running.kill_and_reap();
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        struct Pieces(usize);
+
+        impl Read for Pieces {
+            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                if self.0 == 0 {
+                    return Ok(0);
+                }
+                self.0 -= 1;
+                buffer[0] = b'x';
+                Ok(1)
             }
+        }
+
+        #[test]
+        fn a_late_poll_still_takes_everything_ready() {
+            let stream = |pipe: Option<Box<dyn Read + Send>>| Stream {
+                pipe,
+                bytes: Vec::new(),
+            };
+            let mut running = Running {
+                child: None,
+                status: None,
+                streams: [stream(Some(Box::new(Pieces(3)))), stream(None)],
+                limit: 100,
+                deadline: None,
+                ended_at: Instant::now().checked_sub(DRAIN * 2),
+                kill_at: None,
+                failure: None,
+                owner: None,
+            };
+            while running.poll() != 0 {}
+            assert_eq!(running.streams[0].bytes, b"xxx");
         }
     }
 }
@@ -889,17 +1031,47 @@ mod tests {
             "OPENAI_API_KEY",
             "AWS_ACCESS_KEY_ID",
             "SSH_PRIVATE_KEY",
+            "SSH_KEY",
+            "GPG_KEYS",
+            "DB_PASS",
+            "DB_PWD",
+            "NPM_AUTH",
+            "GH_PAT",
+            "SENTRY_DSN",
+            "APP_COOKIE",
+            "SESSION_ID",
         ] {
             assert!(looks_secret(name), "{name}");
         }
         for name in [
             "TOKENIZERS_PARALLELISM",
             "PWD",
+            "OLDPWD",
+            "AUTHOR",
+            "PATTERN",
+            "PASSIVE",
             "MODE",
             "KEYBOARD",
             "SECRETARY",
         ] {
             assert!(!looks_secret(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn the_user_and_password_of_a_url_are_replaced() {
+        for (value, shown) in [
+            ("postgres://ana:pw@db/x", "postgres://***@db/x"),
+            ("https://key@host?q=a@b", "https://***@host?q=a@b"),
+            (
+                "-r http://a:p@@one --to=ftp://b:q@two",
+                "-r http://***@one --to=ftp://***@two",
+            ),
+        ] {
+            assert_eq!(without_url_credentials(value).as_deref(), Some(shown));
+        }
+        for value in ["https://host/a@b", "ana@example.com", "a://", "plain"] {
+            assert_eq!(without_url_credentials(value), None, "{value}");
         }
     }
 

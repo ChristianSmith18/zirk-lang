@@ -80,8 +80,9 @@ match Process.command("sleep").arg("1").spawn() with child {
 };
 ```
 
-Closing a child that still runs asks it to end, kills it after two seconds and
-reaps it. That happens when the `with` scope is left, also by cancellation or a
+Closing a child that still runs asks it to end and returns; the runtime kills
+it if it is still there after two seconds, and reaps it. No task waits for
+that, and a program that ends first kills it then. Closing happens when the `with` scope is left, also by cancellation or a
 failure. A child that is never closed is ended when the task that started it
 ends, and no child outlives the program. Processes the child itself started are
 not ended.
@@ -98,9 +99,9 @@ file, each argument and the directory it runs in, and that file is what starts:
 ```
 
 Variables set with `env` and `clear_environment()` are part of the consent too.
-Values are shown, except where the name or the manifest says the value is a
-secret: then the question says it is hidden. Another value asks again either
-way. Without consent the result is `PermissionDenied` and nothing is started.
+Values are shown, except where the name says the value is a secret, an approval
+holds it under `secrets.read`, or it is a URL with a user or password: then the
+question says it is hidden. Another value asks again either way. Without consent the result is `PermissionDenied` and nothing is started.
 A program reached through a symbolic link runs under the name of the file the
 link points to. A script needs a `#!` line. On macOS, and for scripts on any
 system, approval covers the file at that path.
