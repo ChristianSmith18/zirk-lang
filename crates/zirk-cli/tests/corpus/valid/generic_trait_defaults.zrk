@@ -1,0 +1,59 @@
+// A default method of a generic trait is compiled once for each class that
+// takes it, with the arguments that class gives the trait.
+import { stdout } from std.io;
+import { List } from std.collections;
+
+trait Holding<T> {
+    held(): T;
+
+    again(): T {
+        return this.held();
+    }
+
+    both(): List<T> {
+        return [this.held(), this.again()];
+    }
+
+    twice(): T {
+        return this.again();
+    }
+}
+
+class Holder<T> implements Holding<T> {
+    private mut value: T;
+
+    public construct(value: T) {
+        this.value = value;
+    }
+
+    public held(): T {
+        return this.value;
+    }
+}
+
+class Seven implements Holding<Int32> {
+    public construct() {}
+
+    public held(): Int32 {
+        return 7;
+    }
+}
+
+fn show(holding: Holding<String>): Void {
+    stdout.println(holding.again());
+    stdout.println(holding.twice());
+}
+
+fn main(): Void {
+    inmut number: Holder<Int32> = Holder<Int32>(12);
+    inmut text: Holder<String> = Holder<String>("a");
+
+    stdout.println(number.again());
+    stdout.println(number.twice());
+    stdout.println(text.again());
+    stdout.println(Seven().twice());
+    show(text);
+    stdout.println(number.both()[1]);
+    stdout.println(Seven().both().length);
+}
+main();
