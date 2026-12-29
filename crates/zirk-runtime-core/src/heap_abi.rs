@@ -44,6 +44,20 @@ pub const RUN_CURSOR: u64 = 0;
 /// Offset in a run of the address the cursor stops at.
 pub const RUN_LIMIT: u64 = 8;
 
+/// Offset, in what `zirk_rt_thread_heap` returns, of the address of the head of
+/// the frame chain that code running on the thread pushes onto.
+pub const FRAME_HEAD_SLOT: u64 = CLASS_COUNT as u64 * RUN_STRIDE;
+
+/// A frame that generated code links into the chain itself: the previous head,
+/// then what `zirk_rt_push_frame` and `zirk_rt_push_union_roots` are given.
+/// Each field takes one word, in this order.
+pub const LINKED_PREV: u64 = 0;
+pub const LINKED_ROOTS: u64 = 1;
+pub const LINKED_COUNT: u64 = 2;
+pub const LINKED_UNION_ROOTS: u64 = 3;
+pub const LINKED_UNION_COUNT: u64 = 4;
+pub const LINKED_WORDS: u64 = 5;
+
 /// The bytes a `String` object takes before its text: the header and the
 /// runtime's own fields. Generated code sizes the frame buffers of the Strings
 /// it keeps out of the heap with it; the runtime asserts that it is right.
