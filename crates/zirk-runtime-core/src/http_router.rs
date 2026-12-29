@@ -68,9 +68,66 @@ pub fn match_route_pattern(
     pattern: &str,
     path: &str,
 ) -> Result<Option<HttpRouteMatch>, HttpRouteError> {
+    if let Some(parameters) = match_plain(pattern, path) {
+        return Ok(parameters.map(|parameters| HttpRouteMatch {
+            route_index: 0,
+            parameters,
+        }));
+    }
     let mut routes = HttpRouteTable::new();
     routes.register(method, pattern)?;
     routes.resolve(method, path)
+}
+
+/// Matches a pattern and a path that need no decoding, without building a
+/// table: a server asks this for every route of every request. `None` leaves
+/// anything unusual, valid or not, to the table.
+#[allow(clippy::type_complexity)]
+fn match_plain(pattern: &str, path: &str) -> Option<Option<Vec<(String, String)>>> {
+    let pattern = plain_segments(pattern)?;
+    let path = plain_segments(path)?;
+    let mut parameters: Vec<(&str, Option<&str>)> = Vec::new();
+    let mut values = path.clone();
+    let mut matches = pattern.clone().count() == path.count();
+    // The whole pattern is checked even after a difference, because an invalid
+    // pattern is an error whatever the path is.
+    for segment in pattern {
+        let value = values.next();
+        if let Some(name) = segment.strip_prefix(':') {
+            if !valid_parameter_name(name)
+                || parameters.iter().any(|(previous, _)| *previous == name)
+                || parameters.len() >= MAX_HTTP_ROUTE_PARAMETERS
+            {
+                return None;
+            }
+            parameters.push((name, value));
+        } else if segment.starts_with('*') {
+            return None;
+        } else {
+            matches &= value == Some(segment);
+        }
+    }
+    Some(matches.then(|| {
+        parameters
+            .into_iter()
+            .filter_map(|(name, value)| Some((name.to_owned(), value?.to_owned())))
+            .collect()
+    }))
+}
+
+/// The segments of a path made only of plain, non-empty segments.
+fn plain_segments(path: &str) -> Option<impl Iterator<Item = &str> + Clone> {
+    let rest = path.strip_prefix('/')?;
+    let plain = path.len() <= MAX_HTTP_ROUTE_PATTERN_BYTES
+        && path
+            .bytes()
+            .all(|byte| byte.is_ascii_graphic() && !matches!(byte, b'?' | b'#' | b'\\' | b'%'))
+        && (rest.is_empty()
+            || rest
+                .split('/')
+                .all(|segment| !matches!(segment, "" | "." | "..")));
+    // "/" has no segments, and splitting an empty text gives one.
+    plain.then(|| rest.split('/').filter(|segment| !segment.is_empty()))
 }
 
 /// A method-aware route table. Patterns that can match the same path under
@@ -392,6 +449,80 @@ mod tests {
         );
         assert_eq!(routes.resolve(HttpMethod::Post, "/users/alice"), Ok(None));
         assert_eq!(routes.pattern(1), Some("/users/:user_id"));
+    }
+
+    #[test]
+    fn matching_one_pattern_agrees_with_the_table() {
+        let texts = [
+            "",
+            "/",
+            "//",
+            "/a",
+            "/a/",
+            "/A",
+            "/a/b",
+            "/a//b",
+            "/a/b/c",
+            "a",
+            "/.",
+            "/..",
+            "/a/..",
+            "/...",
+            "/:id",
+            "/:id/b",
+            "/a/:id",
+            "/:id/:id",
+            "/:id/:other",
+            "/a/:",
+            "/:1",
+            "/:a-b",
+            "/*",
+            "/a/*rest",
+            "/a*",
+            "/%61",
+            "/a/%62",
+            "/a/%2F",
+            "/a/%2e%2e",
+            "/a/%",
+            "/a?b",
+            "/a#b",
+            "/a\\b",
+            "/a b",
+            "/a/b c",
+            "/a\t",
+            "/a\u{7f}",
+            "/\u{e1}",
+            "/a/x:y",
+            "/~a/$b",
+        ]
+        .map(str::to_owned);
+        let many = |count: usize| {
+            (0..count)
+                .map(|index| format!("/:p{index}"))
+                .collect::<String>()
+        };
+        let long = |length: usize| format!("/{}", "x".repeat(length - 1));
+        let texts = texts.into_iter().chain([
+            many(MAX_HTTP_ROUTE_PARAMETERS),
+            many(MAX_HTTP_ROUTE_PARAMETERS + 1),
+            long(MAX_HTTP_ROUTE_PATTERN_BYTES),
+            long(MAX_HTTP_ROUTE_PATTERN_BYTES + 1),
+        ]);
+        let texts = texts.collect::<Vec<_>>();
+        for pattern in &texts {
+            for path in &texts {
+                let mut table = HttpRouteTable::new();
+                let expected = table
+                    .register(HttpMethod::Get, pattern)
+                    .and_then(|_| table.resolve(HttpMethod::Get, path));
+                assert_eq!(
+                    match_route_pattern(HttpMethod::Get, pattern, path),
+                    expected,
+                    "{pattern:?} {path:?}"
+                );
+            }
+        }
+        assert!(match_plain("/users/:id", "/users/7").is_some());
     }
 
     #[test]

@@ -2632,7 +2632,10 @@ share class HTTPRequest {
     }
 
     // The server routes on the origin-form path and keeps the query separate.
-    path(): String { return this.target_value.split("?")[0]; }
+    path(): String {
+        if ! this.target_value.contains("?") { return this.target_value; }
+        return this.target_value.split("?")[0];
+    }
 
     query(): String? {
         mut parts = this.target_value.split("?");

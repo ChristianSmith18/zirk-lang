@@ -377,6 +377,19 @@ fn an_expired_handler_is_cancelled_and_the_peer_receives_503() {
 }
 
 #[test]
+fn a_handler_that_waits_for_nothing_expires_as_well() {
+    let (outcome, response, elapsed) = expired_over_http1(|_| {
+        // Nothing wakes this wait and no timer is armed: only the time limit
+        // ends it.
+        crate::executor::suspend_current(crate::task::WaitReason::Once);
+        simple_response(200, b"late")
+    });
+    assert_eq!(outcome, Err(HttpRuntimeError::Timeout));
+    assert_eq!(status(&response), "503", "{response}");
+    assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
+}
+
+#[test]
 fn a_handler_that_never_yields_does_not_delay_the_503() {
     let (outcome, response, elapsed) = expired_over_http1(blocking(Duration::from_secs(2)));
     assert_eq!(outcome, Err(HttpRuntimeError::Timeout));
@@ -665,7 +678,9 @@ fn a_cancelled_task_stops_waiting_for_a_handler() {
         let observed = Arc::new(AtomicBool::new(false));
         let saw = Arc::clone(&observed);
         let waiter = spawn(move || {
+            let (running, ended) = tokio::sync::oneshot::channel();
             let child = spawn(move || {
+                let _running: tokio::sync::oneshot::Sender<()> = running;
                 crate::executor::sleep(10_000_000_000);
                 saw.store(
                     crate::executor::current_task_cancel_requested(),
@@ -677,7 +692,7 @@ fn a_cancelled_task_stops_waiting_for_a_handler() {
                 }
                 0
             });
-            join_handler_task(child);
+            join_handler_task(child, ended);
             assert!(crate::executor::task_is_terminal(child));
             report.store(true, Ordering::SeqCst);
             0
