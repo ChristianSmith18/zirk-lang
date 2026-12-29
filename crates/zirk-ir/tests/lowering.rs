@@ -5820,6 +5820,54 @@ fn a_nest_that_is_not_a_unit_leaves_each_inner_loop_its_own() {
     }
 }
 
+/// Whether the turns of the loop around the innermost one of `body` run side by
+/// side, which writes the accesses once for each of them.
+fn jammed(body: &str) -> bool {
+    unchecked_accesses(&format!(
+        "fn f(a: Array<Float64>, b: Array<Float64>, c: Array<Float64>, n: Int64): Void {{ \
+         for mut i: Int64 = 0; i < n; i++ {{ {body} }} }}\n\
+         fn main(): Void {{}}"
+    )) > 16
+}
+
+#[test]
+fn turns_around_a_reducing_loop_run_side_by_side_when_nothing_orders_them() {
+    let sum = "for mut k: Int64 = 0; k < n; k++ { s = s + a[i * n + k] * b[j * n + k]; }";
+    for body in [
+        format!(
+            "for mut j: Int64 = 0; j < n; j++ {{ mut s: Float64 = 0.0f; {sum} c[i * n + j] = s; }}"
+        ),
+        format!(
+            "for mut j: Int64 = 0; j <= i; j++ {{ mut s: Float64 = b[j]; {sum} c[i * n + j] = s; c[j] = s; }}"
+        ),
+    ] {
+        assert!(jammed(&body), "{body}");
+    }
+    for body in [
+        // The array the turns write is one they read.
+        format!(
+            "for mut j: Int64 = 0; j < n; j++ {{ mut s: Float64 = 0.0f; {sum} a[i * n + j] = s; }}"
+        ),
+        // A value goes from one turn to the next.
+        format!(
+            "mut t: Float64 = 0.0f; for mut j: Int64 = 0; j < n; j++ {{ mut s: Float64 = t; {sum} c[i * n + j] = s; t = s; }}"
+        ),
+        format!(
+            "mut s: Float64 = 0.0f; for mut j: Int64 = 0; j < n; j++ {{ {sum} c[i * n + j] = s; }}"
+        ),
+        // The inner loop is not the same in every turn.
+        "for mut j: Int64 = 0; j < n; j++ { mut s: Float64 = 0.0f; \
+         for mut k: Int64 = 0; k < j; k++ { s = s + a[k] * b[k]; } c[i * n + j] = s; }"
+            .to_owned(),
+        // An array is written before the inner loop.
+        format!(
+            "for mut j: Int64 = 0; j < n; j++ {{ c[j] = 0.0f; mut s: Float64 = 0.0f; {sum} c[i * n + j] = s; }}"
+        ),
+    ] {
+        assert!(!jammed(&body), "{body}");
+    }
+}
+
 /// How many polls `f` has once its loops are versioned, less those it had.
 fn polls_added(body: &str) -> usize {
     let lowered = compile(&format!(

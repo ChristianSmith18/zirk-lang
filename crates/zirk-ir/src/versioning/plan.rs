@@ -37,6 +37,8 @@ pub(super) struct Loop {
     pub(super) polls: bool,
     /// Set when its copy runs in blocks of turns with a poll after each.
     pub(super) strip: Option<Strip>,
+    /// Set when its copy runs groups of turns side by side.
+    pub(super) jam: Option<Jam>,
 }
 
 /// How a loop is cut into blocks of turns.
@@ -462,11 +464,15 @@ impl Forest<'_> {
                 turns,
                 polls: true,
                 strip: None,
+                jam: None,
             });
         }
 
         let mut accesses = Vec::new();
         let mut unchecked = HashSet::new();
+        // The variable that holds the array of each of those, which an access
+        // may reach through variables that only pass it along.
+        let mut arrays = HashMap::new();
         let mut proven = Vec::new();
         let wide = IrType::Int(IntWidth::I64);
         for &id in &outer.blocks {
@@ -503,6 +509,7 @@ impl Forest<'_> {
                         if let (Some(Term::Variable(array)), Some(index)) = (array, index) {
                             accesses.push((array, index));
                             unchecked.insert((id, at));
+                            arrays.insert((id, at), array);
                         }
                     }
                     InstKind::CheckedArithmetic {
@@ -536,6 +543,7 @@ impl Forest<'_> {
         // A turn around a loop left as it is keeps its poll.
         if !alone {
             self.cut(&mut loops, &members, &writes, &unchecked, &proven);
+            plan_jams(shape, &mut loops, &arrays);
         }
         let span = shape.block(outer.header).instructions.first()?.span;
         Some(Plan {
