@@ -1361,7 +1361,7 @@ impl<'a> Parser<'a> {
     fn parse_dotted_path(&mut self, context: &str) -> Option<String> {
         let mut path = String::new();
         loop {
-            // A package segment may coincide with a reserved word (`demo.package`),
+            // A package segment may coincide with a reserved word (`demo.package`, `std.sync`),
             // because package paths are logical names rather than declarations.
             let segment = match self.peek().clone() {
                 TokenKind::Identifier(name) => {
@@ -1369,7 +1369,7 @@ impl<'a> Parser<'a> {
                     self.pos += 1;
                     Ident::new(name, span)
                 }
-                TokenKind::Keyword(Keyword::Package | Keyword::Mod) => {
+                TokenKind::Keyword(Keyword::Package | Keyword::Mod | Keyword::Sync) => {
                     let span = self.peek_span();
                     let name = match self.peek() {
                         TokenKind::Keyword(keyword) => keyword.as_str(),

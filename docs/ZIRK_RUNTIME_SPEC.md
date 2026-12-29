@@ -278,9 +278,10 @@ Channels are implemented as listed in the feature status catalog. Scalar
 `Atomic<T>` is available for Boolean and signed/unsigned integers through 64
 bits when the target provides the matching atomic width. Its payload is stored
 inline in the GC-managed object; pointer atomics are unsupported. The scoped
-`Mutex<T>.with` source API is delivered. `RwLock`, `Semaphore`, `Barrier`, and
-`Once` remain specified but unavailable as public source APIs; there is no
-importable `std.sync` package.
+`std.sync` package delivers `Mutex`, `RwLock`, `Semaphore`, `Barrier`, `Once`
+and `Atomic`. Its locks and gates are GC-managed cells that park the waiting
+task in the executor's FIFO queue; they belong to one executor, and a strict
+immutable binding lets them cross `spawn` but not `Thread.run` or `parallel`.
 
 `Channel<T>` is a typed queue for communication between cooperative branches.
 Channel operations inside `parallel` regions and `Thread.run` callbacks are
@@ -321,8 +322,7 @@ supports it; the compiler/linter diagnoses this.
 `unsafe`. Statically invalid order combinations are rejected during compilation;
 a dynamically invalid order raises `InvalidArgumentError` before the atomic is
 accessed. No pointer atomic operation is available. This API protects individual
-atomic operations and does not make arbitrary shared state race-free. The public
-`RwLock<T>`, `Semaphore`, `Barrier`, and `Once<T>` APIs remain unavailable.
+atomic operations and does not make arbitrary shared state race-free.
 
 ## 9. Memory
 

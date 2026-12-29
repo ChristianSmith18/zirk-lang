@@ -346,6 +346,12 @@ pub fn emit_object_for_triple_with_optimization(
     verify(module, &machine)?;
     if let Some(pipeline) = optimization.pipeline() {
         optimize(module, &machine, pipeline)?;
+        if pointer_bytes == 8 && !triple.starts_with("wasm") {
+            alloc::cache_thread_heap(module).map_err(|error| {
+                compiler_bug("could not build the thread cache", error.to_string())
+            })?;
+            optimize(module, &machine, "always-inline")?;
+        }
     }
 
     trace("writing object file to disk");

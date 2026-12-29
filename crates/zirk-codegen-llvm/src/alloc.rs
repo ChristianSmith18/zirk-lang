@@ -84,6 +84,66 @@ pub(crate) fn thread_heap<'ctx>(module: &Module<'ctx>) -> FunctionValue<'ctx> {
     function
 }
 
+/// Keeps what [`thread_heap`] returns in a thread-local of the program, so that
+/// only a thread's first function calls the runtime for it and every other one
+/// reads it in place.
+///
+/// Runs after the optimizations: they need the plain call, which they make once
+/// per function and which a load could not stand for.
+pub(crate) fn cache_thread_heap(module: &Module<'_>) -> Result<(), BuilderError> {
+    let Some(runtime) = module
+        .get_function("zirk_rt_thread_heap")
+        .filter(|function| function.as_global_value().get_first_use().is_some())
+    else {
+        return Ok(());
+    };
+    let context = module.get_context();
+    let builder = context.create_builder();
+    let pointer = context.ptr_type(Default::default());
+
+    let cache = module.add_global(pointer, None, "zk.thread_heap.cache");
+    cache.set_linkage(Linkage::Internal);
+    cache.set_initializer(&pointer.const_null());
+    cache.set_thread_local(true);
+    let cache = cache.as_pointer_value();
+
+    let fast = internal(module, "zk.thread_heap", runtime);
+    runtime.replace_all_uses_with(fast);
+    // The call below happens: nothing may move it above the test.
+    for attribute in ["memory", "speculatable"] {
+        runtime.remove_enum_attribute(
+            AttributeLoc::Function,
+            Attribute::get_named_enum_kind_id(attribute),
+        );
+    }
+
+    let entry = context.append_basic_block(fast, "entry");
+    let first = context.append_basic_block(fast, "first");
+    let done = context.append_basic_block(fast, "done");
+    builder.position_at_end(entry);
+    let cached = builder
+        .build_load(pointer, cache, "cached")?
+        .into_pointer_value();
+    let empty = builder.build_is_null(cached, "empty")?;
+    builder.build_conditional_branch(empty, first, done)?;
+
+    builder.position_at_end(first);
+    let asked = builder
+        .build_call(runtime, &[], "asked")?
+        .try_as_basic_value()
+        .basic()
+        .expect("the thread's runs have an address")
+        .into_pointer_value();
+    builder.build_store(cache, asked)?;
+    builder.build_unconditional_branch(done)?;
+
+    builder.position_at_end(done);
+    let heap = builder.build_phi(pointer, "heap")?;
+    heap.add_incoming(&[(&cached, entry), (&asked, first)]);
+    builder.build_return(Some(&heap.as_basic_value()))?;
+    Ok(())
+}
+
 /// The body of the replacement of `zirk_rt_alloc(size, align)`.
 fn small_object<'ctx>(
     module: &Module<'ctx>,
@@ -328,5 +388,36 @@ mod tests {
         );
         assert!(body.contains("@zirk_rt_alloc(i64 40"), "the refill: {text}");
         assert!(!text.contains("zirk.alloc.class_of"), "{text}");
+    }
+
+    #[test]
+    fn a_thread_asks_the_runtime_for_its_heap_only_the_first_time() {
+        let context = Context::create();
+        let module = context.create_module("thread");
+        let pointer = context.ptr_type(Default::default());
+        let program = module.add_function("program", pointer.fn_type(&[], false), None);
+        let builder = context.create_builder();
+        builder.position_at_end(context.append_basic_block(program, "entry"));
+        let heap = builder
+            .build_call(thread_heap(&module), &[], "heap")
+            .expect("call")
+            .try_as_basic_value()
+            .basic()
+            .expect("an address");
+        builder.build_return(Some(&heap)).expect("return");
+
+        cache_thread_heap(&module).expect("cache");
+        module.verify().expect("valid code");
+
+        let text = module.print_to_string().to_string();
+        assert!(text.contains("thread_local global ptr null"), "{text}");
+        let body = &text[text.find("@program()").expect("the caller")..];
+        let body = &body[..body.find("\n}").expect("its end")];
+        assert!(body.contains("call ptr @zk.thread_heap()"), "{text}");
+        assert_eq!(
+            text.matches("call ptr @zirk_rt_thread_heap()").count(),
+            1,
+            "{text}"
+        );
     }
 }

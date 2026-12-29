@@ -46,6 +46,7 @@ pub mod locale;
 #[cfg(feature = "native-http")]
 pub mod network_policy;
 pub mod permission_grant;
+pub mod platform;
 pub mod provider_scope;
 pub mod range;
 pub mod regex;

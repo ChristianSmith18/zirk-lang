@@ -1,3 +1,0 @@
-fn inspect(value: Semaphore): Void { }
-
-fn main(): Void { }

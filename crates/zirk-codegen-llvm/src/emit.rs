@@ -4818,6 +4818,251 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
         field_offset.const_add(header)
     }
 
+    /// Turns the cell just allocated into its `std.sync` primitive, keeping
+    /// the first failure in `status`.
+    fn emit_sync_init(
+        &self,
+        object_slot: ir::SlotId,
+        kind: ir::SyncKind,
+        status: PointerValue<'ctx>,
+    ) {
+        let i32_type = self.context.i32_type();
+        let allocated = self
+            .builder
+            .build_load(i32_type, status, "sync.alloc.status")
+            .expect("load allocation status")
+            .into_int_value();
+        let ok = self
+            .builder
+            .build_int_compare(
+                IntPredicate::EQ,
+                allocated,
+                i32_type.const_zero(),
+                "sync.alloc.ok",
+            )
+            .expect("compare allocation status");
+        let function = self
+            .builder
+            .get_insert_block()
+            .and_then(|block| block.get_parent())
+            .expect("emitting inside a function");
+        let init = self.context.append_basic_block(function, "sync.init");
+        let done = self.context.append_basic_block(function, "sync.init.done");
+        self.builder
+            .build_conditional_branch(ok, init, done)
+            .expect("branch on allocation status");
+        self.builder.position_at_end(init);
+        let ptr = self.context.ptr_type(AddressSpace::default());
+        let handle = self
+            .builder
+            .build_load(ptr, self.slots[&object_slot], "sync.handle")
+            .expect("load the new cell");
+        let initialized = self
+            .builder
+            .build_call(
+                self.runtime.gc_sync_init,
+                &[handle.into(), i32_type.const_int(kind as u64, false).into()],
+                "sync.init.status",
+            )
+            .expect("initialize the primitive")
+            .try_as_basic_value()
+            .basic()
+            .expect("initialization returns a status");
+        self.builder
+            .build_store(status, initialized)
+            .expect("store initialization status");
+        self.builder
+            .build_unconditional_branch(done)
+            .expect("leave initialization");
+        self.builder.position_at_end(done);
+    }
+
+    /// Calls the runtime to publish a `Once` value. The initializer's capture
+    /// block and the handle are rooted while the call waits and runs it.
+    fn emit_once_init(
+        &self,
+        once: ir::Operand,
+        callback: ir::Operand,
+        layout: u32,
+    ) -> BasicValueEnum<'ctx> {
+        let ptr = self.context.ptr_type(AddressSpace::default());
+        let callable = self.operand(callback).into_struct_value();
+        let capture = self
+            .builder
+            .build_extract_value(callable, CALLABLE_CAPTURE_FIELD, "once.capture.value")
+            .expect("extract callable capture pointer");
+        let capture_root = self.entry_alloca(ptr, "once.capture.root");
+        self.builder
+            .build_store(capture_root, capture)
+            .expect("store capture root");
+        let handle_root = self.entry_alloca(ptr, "once.handle.root");
+        self.builder
+            .build_store(handle_root, self.operand(once))
+            .expect("store handle root");
+        let roots_ty = ptr.array_type(2);
+        let roots = self.entry_alloca(roots_ty, "once.roots");
+        for (index, root) in [capture_root, handle_root].into_iter().enumerate() {
+            let entry = unsafe {
+                self.builder.build_gep(
+                    roots_ty,
+                    roots,
+                    &[
+                        self.context.i32_type().const_zero(),
+                        self.context.i32_type().const_int(index as u64, false),
+                    ],
+                    "once.root.entry",
+                )
+            }
+            .expect("root entry");
+            self.builder
+                .build_store(entry, root)
+                .expect("register root address");
+        }
+        self.builder
+            .build_call(
+                self.runtime.push_frame,
+                &[
+                    roots.into(),
+                    self.context.i64_type().const_int(2, false).into(),
+                ],
+                "once.push.frame",
+            )
+            .expect("push once roots");
+        let context = self.entry_alloca(callable.get_type(), "once.callback.context");
+        self.builder
+            .build_store(context, callable)
+            .expect("store callback context");
+        let thunk = self.once_init_thunk(layout);
+        let status = self
+            .builder
+            .build_call(
+                self.runtime.gc_once_init,
+                &[
+                    self.operand(once).into(),
+                    thunk.as_global_value().as_pointer_value().into(),
+                    context.into(),
+                ],
+                "once.init.status",
+            )
+            .expect("call the once initialization ABI")
+            .try_as_basic_value()
+            .basic()
+            .expect("once initialization returns a status");
+        self.builder
+            .build_call(self.runtime.pop_frame, &[], "once.pop.frame")
+            .expect("pop once roots");
+        status
+    }
+
+    /// The initializer callback of one closure layout: runs the closure and
+    /// stores its value in the cell, unless it left a pending exception or was
+    /// cancelled, in which case it answers 1.
+    fn once_init_thunk(&self, layout_id: u32) -> FunctionValue<'ctx> {
+        let name = format!("zirk.once.init.thunk.{layout_id}");
+        if let Some(existing) = self.llvm.get_function(&name) {
+            return existing;
+        }
+        let layout = &self.module.closures[layout_id as usize];
+        let ptr = self.context.ptr_type(AddressSpace::default());
+        let i32_type = self.context.i32_type();
+        let thunk = self.llvm.add_function(
+            &name,
+            i32_type.fn_type(&[ptr.into(), ptr.into()], false),
+            Some(Linkage::Internal),
+        );
+        let builder = self.context.create_builder();
+        let entry = self.context.append_basic_block(thunk, "entry");
+        let failed = self.context.append_basic_block(thunk, "failed");
+        let publish = self.context.append_basic_block(thunk, "publish");
+        builder.position_at_end(entry);
+        let context = thunk
+            .get_nth_param(1)
+            .expect("once context")
+            .into_pointer_value();
+        let callable = builder
+            .build_load(callable_struct(self.context), context, "once.callable")
+            .expect("load callable")
+            .into_struct_value();
+        let fn_ptr = builder
+            .build_extract_value(callable, CALLABLE_FUNCTION_FIELD, "once.callback.fn")
+            .expect("extract callable function")
+            .into_pointer_value();
+        let captures = builder
+            .build_extract_value(callable, CALLABLE_CAPTURE_FIELD, "once.callback.captures")
+            .expect("extract callable captures")
+            .into_pointer_value();
+        let mut arguments: Vec<BasicMetadataValueEnum> = Vec::with_capacity(layout.captures.len());
+        for (index, capture_ty) in layout.captures.iter().enumerate() {
+            let offset = self.closure_capture_offset(layout, index);
+            let address = unsafe {
+                builder.build_gep(
+                    self.context.i8_type(),
+                    captures,
+                    &[offset],
+                    "once.capture.addr",
+                )
+            }
+            .expect("capture address");
+            let ty = self.llvm_type(*capture_ty).expect("capture has LLVM type");
+            arguments.push(
+                builder
+                    .build_load(ty, address, "once.capture")
+                    .expect("load capture")
+                    .into(),
+            );
+        }
+        let signature = closure_signature(
+            self.context,
+            layout,
+            &self.module.closures,
+            &self.module.values,
+            &self.module.enums,
+        );
+        let call = builder
+            .build_indirect_call(signature, fn_ptr, &arguments, "once.callback")
+            .expect("call the initializer");
+        let pending = builder
+            .build_call(self.runtime.has_pending_exception, &[], "once.threw")
+            .expect("query the pending exception")
+            .try_as_basic_value()
+            .basic()
+            .expect("has_pending_exception returns a bool")
+            .into_int_value();
+        // A cancelled initializer also returns normally, with a value that
+        // means nothing.
+        let cancelled = builder
+            .build_call(self.runtime.is_cancelled, &[], "once.cancelled")
+            .expect("query cancellation")
+            .try_as_basic_value()
+            .basic()
+            .expect("is_cancelled returns a bool")
+            .into_int_value();
+        let unusable = builder
+            .build_or(pending, cancelled, "once.unusable")
+            .expect("combine the failures");
+        builder
+            .build_conditional_branch(unusable, failed, publish)
+            .expect("branch on the failure");
+        builder.position_at_end(failed);
+        builder
+            .build_return(Some(&i32_type.const_int(1, false)))
+            .expect("answer failure");
+        builder.position_at_end(publish);
+        if let Some(value) = call.try_as_basic_value().basic() {
+            let payload = thunk
+                .get_nth_param(0)
+                .expect("once payload")
+                .into_pointer_value();
+            builder
+                .build_store(payload, value)
+                .expect("publish the value");
+        }
+        builder
+            .build_return(Some(&i32_type.const_zero()))
+            .expect("answer success");
+        thunk
+    }
+
     /// Builds the synchronous `(payload, context) -> void` adapter required by
     /// the GC mutex ABI. The context owns only a stack copy of the callable and
     /// result address; a temporary shadow-stack frame roots its capture block
@@ -6576,6 +6821,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 callback,
                 layout,
                 result_slot,
+                mode,
             } => {
                 let ptr = self.context.ptr_type(AddressSpace::default());
                 let callable = self.operand(*callback).into_struct_value();
@@ -6665,10 +6911,16 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     .build_store(context, context_value)
                     .expect("store callback context");
                 let thunk = self.mutex_with_thunk(*layout);
+                let function = match mode {
+                    ir::LockMode::Exclusive => self.runtime.gc_mutex_with,
+                    ir::LockMode::Read => self.runtime.gc_rwlock_read,
+                    ir::LockMode::Write => self.runtime.gc_rwlock_write,
+                    ir::LockMode::OnceRead => self.runtime.gc_once_read,
+                };
                 let call = self
                     .builder
                     .build_call(
-                        self.runtime.gc_mutex_with,
+                        function,
                         &[
                             self.operand(*mutex).into(),
                             thunk.as_global_value().as_pointer_value().into(),
@@ -6686,6 +6938,26 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                         .expect("mutex.with returns status"),
                 )
             }
+            ir::InstKind::OnceInit {
+                once,
+                callback,
+                layout,
+            } => Some(self.emit_once_init(*once, *callback, *layout)),
+            ir::InstKind::SyncGate { gate, op } => Some(
+                self.builder
+                    .build_call(
+                        self.runtime.gc_sync_gate,
+                        &[
+                            self.operand(*gate).into(),
+                            self.context.i32_type().const_int(*op as u64, false).into(),
+                        ],
+                        "sync.gate.status",
+                    )
+                    .expect("call the gate ABI")
+                    .try_as_basic_value()
+                    .basic()
+                    .expect("a gate operation returns a status"),
+            ),
             ir::InstKind::ProjectGlobalInit { global, value_slot } => {
                 Some(self.emit_project_global_init(*global, *value_slot).into())
             }
@@ -6723,13 +6995,18 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
             ir::InstKind::MutexNew {
                 payload,
                 mutex_type,
+                kind,
                 object_slot,
             } => {
                 let payload_ty = self.module.mutex_types[*mutex_type as usize];
                 let llvm_ty = self.llvm_type(payload_ty).expect("Mutex payload is sized");
                 let staging = self.entry_alloca(llvm_ty, "mutex.payload.staging");
+                let value = match payload {
+                    Some(payload) => self.operand(*payload),
+                    None => llvm_ty.const_zero(),
+                };
                 self.builder
-                    .build_store(staging, self.operand(*payload))
+                    .build_store(staging, value)
                     .expect("stage mutex payload");
                 let word_offsets = marked_word_offsets(self.context, self.module, payload_ty);
                 let ptr_ty = self.context.ptr_type(AddressSpace::default());
@@ -6849,6 +7126,9 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     self.builder
                         .build_store(self.slots[object_slot], handle)
                         .expect("store Mutex handle");
+                }
+                if *kind != ir::SyncKind::Mutex {
+                    self.emit_sync_init(*object_slot, *kind, status);
                 }
                 Some(
                     self.builder

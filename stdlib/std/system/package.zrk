@@ -1,0 +1,205 @@
+package std.system;
+
+// Read-only information about this process and about the platforms involved.
+// Nothing here identifies the machine, its user or its hardware.
+import { Path } from std.path::path;
+
+share enum SystemError {
+    Unavailable,
+    InvalidEncoding,
+}
+
+share enum OperatingSystem {
+    Linux,
+    MacOS,
+    Windows,
+    Android,
+    iOS,
+    FreeBSD,
+    Unknown,
+}
+
+share enum Architecture {
+    X86_64,
+    AArch64,
+    Wasm32,
+    Unknown,
+}
+
+share enum PlatformFamily {
+    Unix,
+    Windows,
+    Wasm,
+    Unknown,
+}
+
+share enum Abi {
+    Gnu,
+    Musl,
+    Msvc,
+    Unspecified,
+}
+
+// The runtime functions behind what follows. The package does not share them.
+class PlatformLeaves {
+    static host_os_native(): Int64 { return 0; }
+
+    static host_arch_native(): Int64 { return 0; }
+
+    static host_abi_native(): Int64 { return 0; }
+
+    static target_os_native(): Int64 { return 0; }
+
+    static target_arch_native(): Int64 { return 0; }
+
+    static target_abi_native(): Int64 { return 0; }
+
+    // The codes are those of `zirk_runtime_core::platform`.
+    static operating_system(code: Int64): OperatingSystem {
+        return match code {
+            1 => OperatingSystem.Linux;
+            2 => OperatingSystem.MacOS;
+            3 => OperatingSystem.Windows;
+            4 => OperatingSystem.Android;
+            5 => OperatingSystem.iOS;
+            6 => OperatingSystem.FreeBSD;
+            _ => OperatingSystem.Unknown;
+        };
+    }
+
+    static architecture(code: Int64): Architecture {
+        return match code {
+            1 => Architecture.X86_64;
+            2 => Architecture.AArch64;
+            3 => Architecture.Wasm32;
+            _ => Architecture.Unknown;
+        };
+    }
+
+    static abi_of(code: Int64): Abi {
+        return match code {
+            1 => Abi.Gnu;
+            2 => Abi.Musl;
+            3 => Abi.Msvc;
+            _ => Abi.Unspecified;
+        };
+    }
+}
+
+class SystemLeaves {
+    static process_id_native(): Int64 { return 0; }
+
+    static available_parallelism_native(): Int64 { return 1; }
+
+    static executable_native(): String { return ""; }
+
+    static argument_count_native(): Int64 { return 0; }
+
+    static argument_native(index: Int64): String { return ""; }
+
+    static current_directory_status_native(): Int64 { return 1; }
+
+    static current_directory_native(): String { return ""; }
+
+    static exit_native(code: Int32): Void { }
+
+    static read_arguments(): List<String> {
+        mut arguments: List<String> = [];
+        mut index: Int64 = 0;
+        inmut count: Int64 = SystemLeaves.argument_count_native();
+        while index < count {
+            arguments.add(SystemLeaves.argument_native(index));
+            index = index + 1;
+        }
+        return arguments;
+    }
+}
+
+share class PlatformDescriptor {
+    inmut os: OperatingSystem;
+    inmut arch: Architecture;
+    inmut family: PlatformFamily;
+    inmut abi: Abi;
+
+    construct(os: OperatingSystem, arch: Architecture, abi: Abi) {
+        this.os = os;
+        this.arch = arch;
+        this.abi = abi;
+        if arch == Architecture.Wasm32 {
+            this.family = PlatformFamily.Wasm;
+        } else if os == OperatingSystem.Windows {
+            this.family = PlatformFamily.Windows;
+        } else if os == OperatingSystem.Unknown {
+            this.family = PlatformFamily.Unknown;
+        } else {
+            this.family = PlatformFamily.Unix;
+        }
+    }
+}
+
+share class Platform {
+    // The machine that compiled the program.
+    static inmut host: PlatformDescriptor = PlatformDescriptor(
+        PlatformLeaves.operating_system(PlatformLeaves.host_os_native()),
+        PlatformLeaves.architecture(PlatformLeaves.host_arch_native()),
+        PlatformLeaves.abi_of(PlatformLeaves.host_abi_native()),
+    );
+
+    // The machine the program was generated for. The members below describe it.
+    static inmut target: PlatformDescriptor = PlatformDescriptor(
+        PlatformLeaves.operating_system(PlatformLeaves.target_os_native()),
+        PlatformLeaves.architecture(PlatformLeaves.target_arch_native()),
+        PlatformLeaves.abi_of(PlatformLeaves.target_abi_native()),
+    );
+
+    static inmut os: OperatingSystem = PlatformLeaves.operating_system(PlatformLeaves.target_os_native());
+    static inmut arch: Architecture = PlatformLeaves.architecture(PlatformLeaves.target_arch_native());
+    static inmut abi: Abi = PlatformLeaves.abi_of(PlatformLeaves.target_abi_native());
+    static inmut family: PlatformFamily = Platform.target.family;
+    static inmut is_windows: Boolean = PlatformLeaves.target_os_native() == 3;
+    static inmut is_unix: Boolean = Platform.target.family == PlatformFamily.Unix;
+    static inmut path_separator: String = if PlatformLeaves.target_os_native() == 3 { "\\" } else { "/" };
+    static inmut line_separator: String = if PlatformLeaves.target_os_native() == 3 { "\r\n" } else { "\n" };
+    // Extensions are written without the dot.
+    static inmut executable_extension: String = if PlatformLeaves.target_os_native() == 3 { "exe" } else { "" };
+    static inmut library_extension: String = match PlatformLeaves.target_os_native() {
+        2 => "dylib";
+        6 => "so";
+        3 => "dll";
+        5 => "dylib";
+        _ => "so";
+    };
+}
+
+share class System {
+    static inmut process_id: Int64 = SystemLeaves.process_id_native();
+
+    // A hint, not a promise of dedicated cores.
+    static inmut available_parallelism: Int64 = SystemLeaves.available_parallelism_native();
+
+    // The path of the running program, or empty when the host does not say.
+    static inmut executable: String = SystemLeaves.executable_native();
+
+    // The arguments after the program's own name.
+    static inmut::strict arguments: List<String> = SystemLeaves.read_arguments();
+
+    static current_directory(): Result<Path, SystemError> {
+        inmut status: Int64 = SystemLeaves.current_directory_status_native();
+        if status == 1 {
+            return Error(SystemError.Unavailable);
+        }
+        if status == 2 {
+            return Error(SystemError.InvalidEncoding);
+        }
+        return Ok(Path(SystemLeaves.current_directory_native()));
+    }
+
+    // Ends the process now: no `finally`, no resource closing, no waiting.
+    static exit(code: Int32): Void {
+        SystemLeaves.exit_native(code);
+    }
+}
+
+share fn exit(code: Int32): Void {
+    System.exit(code);
+}

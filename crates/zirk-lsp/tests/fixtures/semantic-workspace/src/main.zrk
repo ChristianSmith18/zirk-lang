@@ -22,3 +22,5 @@ fn main(): Void {
     stdout.println(name);
     stdout.println(total);
 }
+
+main();

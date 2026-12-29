@@ -22,7 +22,7 @@ examples, and advice on choosing a type, begin with
 | Managed observation | `Weak<T>` | non-owning managed reference; upgrades through `T?` | no implicit default |
 | Native memory | `Pointer<T>`, `NativeSlice<T>`, `NativeSliceMut<T>` | unsafe raw address or bounded dependent native view | null only for raw pointer |
 | Concurrency | `Job<T>`, `Channel<T>`, `Thread.run`; `Thread<T>` lifecycle specified | `Job<T>` is a one-consume branch handle; channels and managed callback execution are delivered | no implicit default |
-| Synchronization | `Atomic<T>`, `Mutex<T>.with`; `RwLock<T>`, `Semaphore`, `Barrier`, `Once<T>` specified | `Atomic<T>` supports target-provided Boolean and signed/unsigned integer atomic widths through 64 bits; mutex access is scoped | `Atomic<T>` requires an explicit supported scalar initializer |
+| Synchronization | `Atomic<T>`, `Mutex<T>`; `RwLock<T>`, `Semaphore`, `Barrier`, `Once<T>` from `std.sync` | `Atomic<T>` supports target-provided Boolean and signed/unsigned integer atomic widths through 64 bits; mutex access is scoped | `Atomic<T>` requires an explicit supported scalar initializer |
 | Special | `Null`, `Void`, `Never`, `Object` | absence, no result, no return, and semantic root | varies |
 
 `Decimal` is the exact base-ten fractional type. `Float` is an alias for `Float64`, the opt-in IEEE 754 binary family.

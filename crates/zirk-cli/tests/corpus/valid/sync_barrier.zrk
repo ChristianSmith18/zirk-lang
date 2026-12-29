@@ -1,0 +1,45 @@
+// `std.sync`'s `Barrier`: one leader per generation, and a cancelled waiter
+// breaks the barrier for good.
+import { stdout } from std.io;
+import { Barrier, BarrierWait } from std.sync;
+
+fn arrive(barrier: Barrier, name: String): Void {
+    inmut outcome = barrier.wait();
+    if outcome == BarrierWait.Leader {
+        stdout.println(name + " leads");
+    } else if outcome == BarrierWait.Follower {
+        stdout.println(name + " follows");
+    } else {
+        stdout.println(name + " finds it broken");
+    }
+}
+
+fn cancel_soon(job: Job<Void>): Boolean {
+    Timer.sleep(1ms);
+    job.cancel();
+    return true;
+}
+
+fn main(): Void {
+    inmut::strict barrier = Barrier(3);
+    for round in 1 ..= 2 {
+        concurrent {
+            spawn arrive(barrier, "a");
+            spawn arrive(barrier, "b");
+            spawn arrive(barrier, "c");
+        }
+    }
+    concurrent {
+        spawn arrive(barrier, "waiting");
+        inmut cancelled = spawn arrive(barrier, "cancelled");
+        inmut stopped1: Boolean = cancel_soon(cancelled);
+        _ = cancelled;
+    }
+    arrive(barrier, "late");
+    try {
+        inmut::strict empty = Barrier(0);
+    } catch InvalidArgumentError(error) {
+        stdout.println(error.message());
+    }
+}
+main();

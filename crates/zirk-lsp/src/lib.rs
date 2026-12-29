@@ -3572,7 +3572,7 @@ mod tests {
         dir
     }
 
-    const EXAMPLE: &str = "import { stdout } from std.io;\n\nfn square(n: Int32) {\n    return n * n;\n}\n\nfn main() {\n    stdout.println(square(7));\n}\n";
+    const EXAMPLE: &str = "import { stdout } from std.io;\n\nfn square(n: Int32) {\n    return n * n;\n}\n\nfn main() {\n    stdout.println(square(7));\n}\nmain();\n";
 
     #[test]
     fn lsp_resolves_the_std_net_namespace_form() {
@@ -5309,7 +5309,7 @@ mod tests {
 
     #[test]
     fn same_named_locals_in_separate_functions_keep_distinct_reference_sets() {
-        let source = "fn first(): Int32 {\n    inmut item = 1;\n    return item;\n}\n\nfn second(): Int32 {\n    inmut item = 2;\n    return item;\n}\n\nfn main(): Void {}\n";
+        let source = "fn first(): Int32 {\n    inmut item = 1;\n    return item;\n}\n\nfn second(): Int32 {\n    inmut item = 2;\n    return item;\n}\n\nfn main(): Void {}\nmain();\n";
         let path = scratch("same-named-locals").join("same_named_locals.zrk");
         let analysis = analyze(&path, source);
         assert!(
@@ -5361,7 +5361,7 @@ mod tests {
 
     #[test]
     fn closures_keep_captured_and_parameter_symbol_identities() {
-        let source = "import { stdout } from std.io;\nfn main(): Void {\n    inmut outer = 5;\n    inmut g = (factor: Int32): Int32 => outer * factor;\n    stdout.println(g(3));\n}\n";
+        let source = "import { stdout } from std.io;\nfn main(): Void {\n    inmut outer = 5;\n    inmut g = (factor: Int32): Int32 => outer * factor;\n    stdout.println(g(3));\n}\nmain();\n";
         let path = scratch("semantic-closure").join("closure.zrk");
         let analysis = analyze(&path, source);
         assert!(
@@ -5399,7 +5399,7 @@ mod tests {
 
     #[test]
     fn pattern_bindings_have_explicit_semantic_identity_and_uses() {
-        let source = "enum Maybe { Value(value: Int32), Empty }\nfn unwrap(item: Maybe): Int32 {\n    return match item {\n        Maybe.Value(number) => number;\n        Maybe.Empty => 0;\n    };\n}\nfn main(): Void {}\n";
+        let source = "enum Maybe { Value(value: Int32), Empty }\nfn unwrap(item: Maybe): Int32 {\n    return match item {\n        Maybe.Value(number) => number;\n        Maybe.Empty => 0;\n    };\n}\nfn main(): Void {}\nmain();\n";
         let path = scratch("semantic-pattern").join("pattern.zrk");
         let analysis = analyze(&path, source);
         assert!(
@@ -5701,7 +5701,8 @@ fn on_age(age: Int32): Void { }
 fn attach(person: Watched<Person>): Void {
     person.on("ageChanged", on_age);
 }
-fn main(): Void { }"#;
+fn main(): Void { }
+main();"#;
         let analysis = analyze(&path, source);
         assert!(
             analysis.diagnostics.is_empty(),

@@ -42,10 +42,10 @@ pub use atomic::{
 };
 pub use ir::{
     BinaryOp, Block, BlockId, BranchKind, ClosureLayout, ContractLayout, ContractTable, EnumLayout,
-    ExternFn, FloatWidth, Function, InstKind, Instruction, IntWidth, IrType, Module, MutexId,
-    NetworkEntry, Nullable, ObjectField, ObjectLayout, Operand, ProjectGlobalLayout,
-    ProjectGlobalWatchEvent, ROOT_SLOT, SetOperation, Slot, SlotId, StringId, Terminator, UnaryOp,
-    ValueId, ValueLayout,
+    ExternFn, FloatWidth, Function, GateOp, InstKind, Instruction, IntWidth, IrType, LockMode,
+    Module, MutexId, NetworkEntry, Nullable, ObjectField, ObjectLayout, Operand,
+    ProjectGlobalLayout, ProjectGlobalWatchEvent, ROOT_SLOT, SetOperation, Slot, SlotId, StringId,
+    SyncKind, Terminator, UnaryOp, ValueId, ValueLayout,
 };
 pub use layout::{RuntimeLayoutField, RuntimeLayoutKind, RuntimeTypeLayout};
 pub use lower::{constructor_symbol, contract_method_symbol, gc_roots, lower, method_symbol};

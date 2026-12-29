@@ -22,7 +22,7 @@ STRESSED = {"zirk-runtime", "zirk-runtime-core", "zirk-ir", "zirk-codegen-llvm"}
 # Too slow to run whole: only the modules that changed.
 BY_MODULE = {"zirk-runtime"}
 # Whose tests read what another crate produces.
-READS = {"zirk-ir": "zirk-codegen-llvm"}
+READS = {"zirk-ir": "zirk-codegen-llvm", "zirk-sema": "zirk-lsp"}
 
 
 def changed(base):
@@ -79,6 +79,10 @@ def main():
     sample = {"ZIRK_CORPUS_SAMPLE": ",".join(programs)}
     run = ["cargo", "test", "-p", "zirk-cli", "--test", "end_to_end", "--"]
     step("sample programs, debug and release", *run, "the_valid_corpus", **sample)
+    if programs:
+        # Each program runs in the browser too, or says why it cannot.
+        step("corpus in the browser",
+             "cargo", "test", "-p", "zirk-browser", "--test", "corpus_parity")
     if STRESSED & crates.keys():
         stress = {**sample, "ZIRK_GC_THRESHOLD": "1"}
         step("sample programs, collecting at every allocation",
