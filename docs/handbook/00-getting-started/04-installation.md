@@ -30,6 +30,8 @@ Then check which compiler revision is active:
 zirk --version
 ```
 
+It prints the version, the commit the compiler was built from, and that commit's date, such as `zirk 0.0.0 (commit 2f70083c1a2b, 2026-12-29)`. A build made from sources without their git history reports `unknown` for both. `zirk-check --version` reports the same.
+
 The command must be discoverable through your shell's `PATH`. If the shell reports that `zirk` is not found, confirm where the executable was installed and whether a newly opened terminal inherits the updated environment.
 
 ## Verify native build prerequisites

@@ -5,6 +5,16 @@
 //! driver (lower, emit, link) is only compiled when the `backend` feature is
 //! enabled.
 
+/// What `--version` reports: the version, and the commit it was built from.
+pub const VERSION: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    " (commit ",
+    env!("ZIRK_COMMIT"),
+    ", ",
+    env!("ZIRK_COMMIT_DATE"),
+    ")"
+);
+
 #[cfg(not(target_arch = "wasm32"))]
 pub mod approvals;
 pub mod build_record;
