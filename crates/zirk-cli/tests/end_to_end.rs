@@ -24116,6 +24116,188 @@ main();
 }
 
 #[test]
+fn turns_taken_two_at_a_time_write_and_fail_as_one_after_the_other() {
+    let source = r#"
+import { stdout } from std.io;
+
+fn filled(length: Int64, step: Int64): Array<Float64> {
+    inmut a: Array<Float64> = Array(length);
+    for mut i: Int64 = 0; i < length; i++ { a[i] = Float64((i * step) % 13 + 1) / 8.0f; }
+    return a;
+}
+
+fn show(name: String, a: Array<Float64>): Void {
+    mut line: String = name;
+    for mut i: Int64 = 0; i < a.length; i++ { line = "{line} {a[i]}"; }
+    stdout.println(line);
+}
+
+fn bodies(x: Array<Float64>, vx: Array<Float64>, vy: Array<Float64>, m: Array<Float64>, n: Int64): Void {
+    mut i: Int64 = 0;
+    mut j: Int64 = 0;
+    mut last: Float64 = 0.0f;
+    try {
+        while i < n {
+            j = i + 1;
+            while j < n {
+                inmut dx: Float64 = x[i] - x[j];
+                inmut d2: Float64 = dx * dx + 0.5f;
+                inmut mag: Float64 = 0.25f / (d2 * d2.sqrt());
+                vx[i] = vx[i] - dx * m[j] * mag;
+                vy[i] = vy[i] - m[j];
+                vx[j] = vx[j] + dx * m[i] * mag;
+                vy[j] = vy[j] + m[i] * mag;
+                last = d2;
+                j++;
+            }
+            i++;
+        }
+        stdout.println("bodies {i} {j} {last}");
+    } catch FloatNanError(e) {
+        stdout.println("bodies {e.code()} at {i} {j} {last}");
+    }
+    show("x", x);
+    show("vx", vx);
+    show("vy", vy);
+    show("m", m);
+}
+
+// Each element is read again by a neighbour.
+fn shifted(a: Array<Float64>, b: Array<Float64>, n: Int64): Void {
+    mut j: Int64 = 1;
+    try {
+        while j < n {
+            a[j] = a[j - 1] + a[j + 1] * 0.5f;
+            b[j] = b[j] + a[j] - a[j - 1];
+            j++;
+        }
+        stdout.println("shifted {j}");
+    } catch FloatNanError(e) {
+        stdout.println("shifted {e.code()} at {j}");
+    }
+    show("a", a);
+    show("b", b);
+}
+
+// The inner loop starts at the element the outer one adds into.
+fn touching(v: Array<Float64>, n: Int64): Void {
+    mut i: Int64 = 0;
+    mut j: Int64 = 0;
+    try {
+        while i < n {
+            j = i;
+            while j < n {
+                v[i] = v[i] + v[j] * 0.5f;
+                v[j] = v[j] - 0.25f;
+                j++;
+            }
+            i++;
+        }
+        stdout.println("touching {i} {j}");
+    } catch FloatNanError(e) {
+        stdout.println("touching {e.code()} at {i} {j}");
+    }
+    show("v", v);
+}
+
+fn sums(a: Array<Int64>, c: Array<Int64>, d: Array<Int64>, n: Int64, stride: Int64): Void {
+    mut j: Int64 = 0;
+    mut total: Int64 = 0;
+    try {
+        while j < n {
+            total = total + a[j];
+            c[j] = c[j] + a[j] + j * stride;
+            d[j] = d[j] * 3 + a[j];
+            j++;
+        }
+        stdout.println("sums {j} {total}");
+    } catch ArithmeticOverflowError(e) {
+        stdout.println("sums {e.code()} at {j} {total}");
+    }
+    for mut k: Int64 = 0; k < c.length; k++ { stdout.println("{a[k]} {c[k]} {d[k]}"); }
+}
+
+fn ints(length: Int64): Array<Int64> {
+    inmut a: Array<Int64> = Array(length);
+    for mut i: Int64 = 0; i < length; i++ { a[i] = i % 7 + 1; }
+    return a;
+}
+
+fn main(): Void {
+    for turns in 0..11 {
+        inmut n: Int64 = turns as Int64;
+        bodies(filled(10, 3), filled(10, 5), filled(10, 7), filled(10, 11), n);
+        shifted(filled(12, 3), filled(12, 5), n);
+        touching(filled(10, 3), n);
+        sums(ints(10), ints(10), ints(10), n, 2);
+    }
+    // Every two parameters the same array, and all of them.
+    inmut one: Array<Float64> = filled(8, 3);
+    inmut two: Array<Float64> = filled(8, 5);
+    inmut three: Array<Float64> = filled(8, 7);
+    bodies(one, one, two, three, 8);
+    bodies(one, two, one, three, 8);
+    bodies(one, two, three, one, 8);
+    bodies(two, one, one, three, 8);
+    bodies(two, one, three, one, 8);
+    bodies(two, three, one, one, 8);
+    bodies(one, one, one, one, 8);
+    shifted(one, one, 7);
+    inmut whole: Array<Int64> = ints(9);
+    sums(whole, whole, ints(9), 9, 1);
+    sums(whole, ints(9), whole, 9, 1);
+    sums(ints(9), whole, whole, 9, 1);
+    // Infinities, which make a `NaN` in one statement or another, in either
+    // turn of a pair.
+    for at in [0, 1, 2, 3, 4, 5, 6] {
+        for bad in [Float64.POSITIVE_INFINITY, Float64.NEGATIVE_INFINITY] {
+            inmut x: Array<Float64> = filled(7, 3);
+            x[at] = bad;
+            bodies(x, filled(7, 5), filled(7, 7), filled(7, 11), 7);
+            inmut vx: Array<Float64> = filled(7, 5);
+            vx[at] = bad;
+            inmut far: Array<Float64> = filled(7, 3);
+            far[(at + 3) % 7] = Float64.POSITIVE_INFINITY;
+            bodies(far, vx, filled(7, 7), filled(7, 11), 7);
+            inmut vy: Array<Float64> = filled(7, 7);
+            vy[at] = bad;
+            inmut m: Array<Float64> = filled(7, 11);
+            m[(at + 2) % 7] = Float64.POSITIVE_INFINITY;
+            bodies(filled(7, 3), filled(7, 5), vy, m, 7);
+            bodies(filled(7, 3), filled(7, 5), filled(7, 7), m, 7);
+            inmut a: Array<Float64> = filled(9, 3);
+            a[at] = bad;
+            a[at + 2] = Float64.POSITIVE_INFINITY;
+            shifted(a, filled(9, 5), 8);
+            inmut v: Array<Float64> = filled(7, 3);
+            v[at] = bad;
+            v[(at + 2) % 7] = Float64.POSITIVE_INFINITY;
+            touching(v, 7);
+        }
+        // Overflows in the sum, in each element and in the number of the turn.
+        inmut top: Int64 = 9223372036854775807;
+        inmut a: Array<Int64> = ints(7);
+        a[at] = top;
+        sums(a, ints(7), ints(7), 7, 1);
+        inmut c: Array<Int64> = ints(7);
+        c[at] = top;
+        sums(ints(7), c, ints(7), 7, 1);
+        inmut d: Array<Int64> = ints(7);
+        d[at] = top;
+        sums(ints(7), ints(7), d, 7, 1);
+    }
+    sums(ints(9), ints(9), ints(9), 9, 1844674407370955161);
+}
+main();
+"#;
+    let printed = debug_and_release("turns-in-pairs", source);
+    for part in ["bodies", "shifted", "touching", "sums"] {
+        let failures = printed.matches(&format!("{part} E")).count();
+        assert!(failures > 3, "{part}: {failures}");
+    }
+}
+
+#[test]
 fn turns_run_side_by_side_fail_where_turns_in_order_fail() {
     let source = r#"
 import { stdout } from std.io;
