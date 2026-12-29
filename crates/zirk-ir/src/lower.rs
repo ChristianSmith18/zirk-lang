@@ -34900,6 +34900,46 @@ impl<'a> FunctionLowering<'a> {
         let value = self.lower_expr(&expr.left);
         let actual_ir = self.type_of_operand(value);
 
+        // An absent value is of no type; a present one is tested as itself.
+        if let IrType::Nullable(base) = actual_ir
+            && !matches!(target_ir, IrType::Nullable(_))
+        {
+            let held = self.spill(value, actual_ir, span);
+            let result = self.declare_slot("<is-result>", IrType::Boolean, span);
+            let no = self.emit(InstKind::ConstBool(false), IrType::Boolean, span);
+            self.emit_effect(InstKind::Store(result, no), span);
+            let value = self.emit(InstKind::Load(held), actual_ir, span);
+            let absent = self.emit(InstKind::IsNull(value), IrType::Boolean, span);
+            let present = self.new_block();
+            let done = self.new_block();
+            self.terminate(Terminator::Branch {
+                condition: absent,
+                then_block: done,
+                else_block: present,
+            });
+            self.current = present;
+            let inner = base.inner();
+            let value = self.emit(InstKind::Load(held), actual_ir, span);
+            let value = self.emit(InstKind::Unwrap(value), inner, span);
+            let tested = self.test_value_type(value, inner, target, target_ir, span);
+            self.emit_effect(InstKind::Store(result, tested), span);
+            self.terminate(Terminator::Jump(done));
+            self.current = done;
+            return self.emit(InstKind::Load(result), IrType::Boolean, span);
+        }
+
+        self.test_value_type(value, actual_ir, target, target_ir, span)
+    }
+
+    /// `value is target` for a value that is present.
+    fn test_value_type(
+        &mut self,
+        value: Operand,
+        actual_ir: IrType,
+        target: Type,
+        target_ir: IrType,
+        span: Span,
+    ) -> Operand {
         if actual_ir == IrType::Dynamic {
             if let IrType::Contract(contract) = target_ir {
                 let cast = self.lower_dynamic_contract_optional_cast(value, contract, span);
