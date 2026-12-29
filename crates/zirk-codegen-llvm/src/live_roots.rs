@@ -68,7 +68,9 @@ use inkwell::targets::TargetMachine;
 use inkwell::values::AsValueRef;
 use llvm_sys::core::*;
 use llvm_sys::debuginfo::LLVMInstructionGetDebugLoc;
-use llvm_sys::prelude::{LLVMBasicBlockRef, LLVMBuilderRef, LLVMTypeRef, LLVMValueRef};
+use llvm_sys::prelude::{
+    LLVMBasicBlockRef, LLVMBuilderRef, LLVMContextRef, LLVMTypeRef, LLVMValueRef,
+};
 use llvm_sys::target::{LLVMABISizeOfType, LLVMOffsetOfElement, LLVMTargetDataRef};
 use llvm_sys::{LLVMOpcode, LLVMTypeKind};
 
@@ -111,6 +113,7 @@ pub(crate) fn root_live_values(module: &Module<'_>, machine: &TargetMachine) -> 
             .get_functions()
             .map(|function| function.as_value_ref())
             .collect::<Vec<_>>();
+        mark_quiet(&functions, context.raw());
         // Decided before any frame is rewritten or removed.
         let holders = functions
             .iter()
@@ -219,6 +222,58 @@ unsafe fn keeps_its_arguments(function: LLVMValueRef) -> bool {
             .take_while(|&instruction| instruction != push)
             .any(|instruction| is_safepoint(instruction));
         !early
+    }
+}
+
+/// Marks the functions that only reach code that cannot collect, so that
+/// calling them is no safepoint and they need no frame. A call through a
+/// pointer, or to a function this module only declares, may collect.
+///
+/// A thread parks for a collection at the same calls as before: a function
+/// with a poll, an allocation or a wait anywhere below it is not marked.
+unsafe fn mark_quiet(functions: &[LLVMValueRef], context: LLVMContextRef) {
+    unsafe {
+        let bodies = functions
+            .iter()
+            .copied()
+            .filter(|&function| LLVMCountBasicBlocks(function) > 0)
+            .collect::<HashSet<_>>();
+        let mut callers = HashMap::<_, Vec<_>>::new();
+        let mut loud = Vec::new();
+        for &function in &bodies {
+            let mut collects = false;
+            for block in blocks_of(function) {
+                for instruction in instructions_of(block) {
+                    let callee = (!LLVMIsACallInst(instruction).is_null())
+                        .then(|| LLVMIsAFunction(LLVMGetCalledValue(instruction)))
+                        .filter(|callee| bodies.contains(callee));
+                    match callee {
+                        Some(callee) => callers.entry(callee).or_default().push(function),
+                        None => collects |= is_safepoint(instruction),
+                    }
+                }
+            }
+            if collects {
+                loud.push(function);
+            }
+        }
+        let mut quiet = bodies.clone();
+        while let Some(function) = loud.pop() {
+            if quiet.remove(&function) {
+                loud.extend(callers.get(&function).into_iter().flatten());
+            }
+        }
+        let name = crate::roots::QUIET;
+        for function in quiet {
+            let attribute = LLVMCreateStringAttribute(
+                context,
+                name.as_ptr().cast(),
+                name.len() as u32,
+                c"".as_ptr(),
+                0,
+            );
+            LLVMAddAttributeAtIndex(function, llvm_sys::LLVMAttributeFunctionIndex, attribute);
+        }
     }
 }
 
@@ -2862,6 +2917,56 @@ mod tests {
             ir.contains("call void @zirk_rt_push_frame(ptr %gc_roots, i64 1)"),
             "{ir}"
         );
+    }
+
+    #[test]
+    fn calling_a_function_that_cannot_collect_is_no_safepoint() {
+        let ir = rooted(
+            "declare i1 @zirk_rt_has_pending_exception()\n\
+             define i1 @count(i1 %again) {\n\
+             entry:\n\
+             %frame = alloca [4 x ptr]\n\
+             call void @zirk_rt_push_frame(ptr %frame, i64 0)\n\
+             br i1 %again, label %deeper, label %done\n\
+             deeper:\n\
+             %inner = call i1 @count(i1 false)\n\
+             br label %done\n\
+             done:\n\
+             %pending = call i1 @zirk_rt_has_pending_exception()\n\
+             call void @zirk_rt_pop_frame()\n\
+             ret i1 %pending\n\
+             }\n\
+             define void @poll() {\n\
+             entry:\n\
+             call void @work()\n\
+             ret void\n\
+             }\n\
+             define i1 @twice() {\n\
+             entry:\n\
+             %frame = alloca [4 x ptr]\n\
+             call void @zirk_rt_push_frame(ptr %frame, i64 0)\n\
+             %once = call i1 @count(i1 true)\n\
+             call void @zirk_rt_pop_frame()\n\
+             ret i1 %once\n\
+             }\n\
+             define void @f() {\n\
+             entry:\n\
+             %frame = alloca [4 x ptr]\n\
+             call void @zirk_rt_push_frame(ptr %frame, i64 0)\n\
+             %made = call ptr @make()\n\
+             call void @poll()\n\
+             call void @take(ptr %made)\n\
+             call void @zirk_rt_pop_frame()\n\
+             ret void\n\
+             }\n",
+        );
+        for quiet in ["@count(i1 %again)", "@twice()"] {
+            let body = &ir[ir.find(quiet).expect("defined")..];
+            let body = &body[..body.find("\n}").expect("its end")];
+            assert!(!body.contains("zirk_rt_push_frame"), "{ir}");
+        }
+        // What `work` may do, `poll` may do.
+        assert!(holds(&held_at(&ir, "f", "poll")[0], &["%made"]), "{ir}");
     }
 
     #[test]
