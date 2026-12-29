@@ -13945,3 +13945,14 @@ fn a_throwable_that_lacks_a_method_is_reported() {
         "{output}"
     );
 }
+
+#[test]
+fn an_unknown_member_of_a_spawn_binding_is_reported() {
+    for source in [
+        "fn main(): Void { concurrent { inmut job = spawn { 1 }; inmut other = job.nothing; } }",
+        "fn main(): Void { inmut job = spawn { 1 }; job.nothing; }",
+    ] {
+        let output = rejected(source);
+        assert!(output.contains(codes::UNKNOWN_MEMBER.as_str()), "{output}");
+    }
+}
