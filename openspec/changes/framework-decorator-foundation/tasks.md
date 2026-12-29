@@ -68,3 +68,16 @@ Stages follow design.md. The owner approved D1 and D2 on 29 December 2026. Stage
 
 - [x] 11.1 Update decorator semantics, handbook, feature status, and limitations with what the stage delivers; verify every new example is compiled by the tests.
 - [ ] 11.2 After the stage is committed and merged, run `./scripts/sync-website-content.sh` with a reviewed `--audit-date`; verify both repositories and report both revisions.
+
+## 12. Paused on 29 December 2026: resume here
+
+The branch waits until the integration work closes. The quick check against `feat/harden-optimize-complete` at `4016d755`, clippy, and the wrapper, demo, and route suites passed.
+
+- [ ] 12.1 Repeat `decorator_packages`. It failed only in the new `a_package_can_apply_its_own_wrappers_and_generate_codecs`, whose package used a promoted constructor field. The package now declares the field; verify the suite passes, since the fix of `zirk package create` for packages that apply their own wrappers is not verified until then.
+- [ ] 12.2 Repeat the HTTP selection of `end_to_end` (`controller wrapped_function consent json http_ nestjs fastapi`). It was stopped after 80 of 85 tests passed, with no failure.
+- [ ] 12.3 Merge the current integration branch. `4016d755` is included; `2f70083c` conflicts in `crates/zirk-ir/src/lower.rs`.
+- [ ] 12.4 Write route parameters only as `/:id`, as `HTTPRouter` does (the owner's decision), and reject `{id}` with a diagnostic that shows the new form. Update demos 62 and 65, their tests, `docs/DECORATOR_SEMANTICS.md`, and `docs/01_plantilla_zirk.md`; the API document keeps `{id}`. Verify the route, metadata, and OpenAPI tests. Its own commit, after the delivery.
+- [ ] 12.5 Accept a promoted constructor field in a class with a generated `JSONCodec`: `class Point implements JSONCodec<Point> { construct(public x: Int32) {} }` fails with E0423. The integration branch has the same failure.
+- [ ] 12.6 Apply the default of a decorator parameter when a wrapper or class decorator is applied without arguments: `fn dec Say(label: String = "hi")` applied as `@Say` fails with E0497. The integration branch has the same failure.
+- [ ] 12.7 Accept a field with a length decorator in a class with a generated `JSONCodec`; today `InvalidArgumentError` escapes the generated decoder with E0434.
+- [ ] 12.8 Rerun the decorator benchmark for 2.5. Compile and link, release: 1 application 657 ms without decorators and 549 with; 3 applications 617 and 667; 100 applications 1,286 and 3,709. 1,000 undecorated functions take 36,143 ms, and 1,000 applications are rejected by the limit of 10,000 generated nodes. The cost per call is not measured on this version.
