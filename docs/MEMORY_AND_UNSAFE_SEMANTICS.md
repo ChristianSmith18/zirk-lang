@@ -144,9 +144,12 @@ escape, cross an unsupported suspension point, or outlive the native operation.
 If `a.left is a.right`, then after `mut b = a.clone()`, `b.left is b.right` is
 true while `b.left is a.left` is false.
 
-A collection is the exception: `clone()` on an `Array`, `List`, `Map`, or `Set`
-makes a new collection that holds the same elements. A class whose fields hold a
-collection does not derive `Clone`.
+`clone()` on an `Array`, `List`, or `Map` copies its elements and map values in
+the same way, at any depth, with one copy per source object. Map keys and set
+elements matched by identity stay shared; `String` keys and elements are held by
+copy. Each element and value type must be `Clone`. A declared `clone()` is called
+for an element or map value of its class. A class whose fields hold a collection
+does not derive `Clone`.
 
 ## 7. Raw pointers
 

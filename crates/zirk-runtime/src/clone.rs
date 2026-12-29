@@ -21,8 +21,12 @@
 //! ordinary `Clone`-derived class object: never a `Resource`, a `Pointer<T>`
 //! (a raw, non-managed value — never a [`crate::collector::gc_field_offsets`]
 //! entry to begin with), a `Weak<T>` WeakCell, or a contract-typed
-//! reference. This is what lets the traversal below treat every reference
-//! field it finds uniformly, with no per-kind dispatch.
+//! reference.
+//!
+//! An `Array`, `List` or `Map` is cloned through the same walk, so one memo
+//! covers all it holds. Their copies are built by their own modules. Map keys
+//! and set elements are not walked: class instances among them are matched by
+//! identity and stay shared, and text is held by copy.
 //!
 //! # Memoization and cycle safety (design D2)
 //!
@@ -61,13 +65,9 @@ use std::ffi::c_void;
 ///
 /// # Safety
 ///
-/// `source` must be a non-null pointer to a live object this compiler
-/// allocated, whose descriptor carries a real class's
-/// [`crate::collector::gc_field_offsets`] table — always true for anything
-/// generated code actually calls this with, since the checker only emits
-/// `InstKind::Clone` for a `Clone`-derived class's own receiver (this
-/// module's own doc comment explains why that guarantee extends to every
-/// object the traversal goes on to reach, not only `source` itself).
+/// `source` must be a live, rooted object this compiler allocated: an instance
+/// of a `Clone` class, or an `Array`, `List` or `Map` whose elements and values
+/// the checker accepted as `Clone`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zirk_rt_clone(source: *mut c_void) -> *mut c_void {
     if source.is_null() {
@@ -78,10 +78,11 @@ pub unsafe extern "C" fn zirk_rt_clone(source: *mut c_void) -> *mut c_void {
     let mut roots = [(&raw mut result).cast::<c_void>()];
     unsafe { crate::collector::zirk_rt_push_frame(roots.as_mut_ptr(), roots.len() as i64) };
 
-    let mut pending = vec![(source, result)];
-    while let Some((source_object, destination)) = pending.pop() {
-        let descriptor = unsafe { crate::collector::object_descriptor(source_object) };
-        let offsets = unsafe { crate::collector::gc_field_offsets(descriptor as *const c_void) };
+    // Every object here is a copy whose references still name originals. The
+    // originals stay reachable through the caller, and each new copy is stored
+    // into a reachable one before the next allocation.
+    let mut pending = vec![result];
+    while let Some(destination) = pending.pop() {
         let mut clone_field = |destination_field: *mut *mut c_void| {
             let child_source = unsafe { *destination_field };
             if child_source.is_null() {
@@ -94,29 +95,67 @@ pub unsafe extern "C" fn zirk_rt_clone(source: *mut c_void) -> *mut c_void {
             let child_destination = unsafe { shallow_clone(child_source, &mut memo) };
             unsafe { *destination_field = child_destination };
             // A string copy is complete: its one reference is to the text it
-            // shares, which must not be cloned in turn.
-            let is_leaf = unsafe { crate::collector::object_descriptor(child_destination) }
-                == crate::collector::string_descriptor();
+            // shares, which must not be cloned in turn. A set keeps its
+            // elements, which are matched by identity or held by copy.
+            let descriptor = unsafe { crate::collector::object_descriptor(child_destination) };
+            let is_leaf = descriptor == crate::collector::string_descriptor()
+                || descriptor == crate::set::set_descriptor();
             if child_destination != child_source && !is_leaf {
                 if pending.try_reserve(1).is_err() {
                     crate::failure::zirk_rt_allocation_failed();
                 }
-                pending.push((child_source, child_destination));
+                pending.push(child_destination);
             }
         };
-        for &offset in offsets {
-            clone_field((destination as usize + offset) as *mut *mut c_void);
-        }
-        // A union field names its references through its active tag.
-        for root in unsafe {
-            crate::collector::object_union_roots(destination, descriptor as *const c_void)
-        } {
-            crate::collector::visit_union_references(&root, &mut clone_field);
-        }
+        unsafe { visit_references(destination, &mut clone_field) };
     }
 
     crate::collector::zirk_rt_pop_frame();
     result
+}
+
+/// Calls `visit` with the address of each reference in a copy that must be
+/// replaced by a copy of what it names. Map keys and set elements are not
+/// among them.
+unsafe fn visit_references(object: *mut c_void, visit: &mut dyn FnMut(*mut *mut c_void)) {
+    let descriptor = unsafe { crate::collector::object_descriptor(object) };
+    if descriptor == crate::set::set_descriptor()
+        || descriptor == crate::collector::string_descriptor()
+    {
+        return;
+    }
+    if descriptor == crate::map::map_descriptor() {
+        unsafe { crate::map::value_slots(object, visit) };
+        return;
+    }
+    if descriptor == crate::list::list_descriptor() {
+        // The elements live in the buffer, which is part of this list.
+        let buffer = unsafe { crate::list::buffer(object) };
+        if !buffer.is_null() {
+            unsafe { visit_offsets(buffer, visit) };
+            for root in unsafe { crate::list::union_roots(object) } {
+                crate::collector::visit_union_references(&root, visit);
+            }
+        }
+        return;
+    }
+    unsafe { visit_offsets(object, visit) };
+    // A union field names its references through its active tag.
+    for root in unsafe { crate::collector::object_union_roots(object, descriptor as *const c_void) }
+    {
+        crate::collector::visit_union_references(&root, visit);
+    }
+    for root in unsafe { crate::array::union_roots(object, descriptor) } {
+        crate::collector::visit_union_references(&root, visit);
+    }
+}
+
+unsafe fn visit_offsets(object: *mut c_void, visit: &mut dyn FnMut(*mut *mut c_void)) {
+    let descriptor = unsafe { crate::collector::object_descriptor(object) };
+    let offsets = unsafe { crate::collector::gc_field_offsets(descriptor as *const c_void) };
+    for &offset in offsets {
+        visit((object as usize + offset) as *mut *mut c_void);
+    }
 }
 
 /// The header's field region starts right after its three fixed words
@@ -149,6 +188,22 @@ unsafe fn shallow_clone(
         return copy;
     }
 
+    // A list owns its buffer and layout tables, and a map or set its table, so
+    // none of them is a byte copy.
+    let collection = if descriptor == crate::list::list_descriptor() {
+        Some(unsafe { crate::list::duplicate(source) })
+    } else if descriptor == crate::map::map_descriptor() {
+        Some(unsafe { crate::map::duplicate(source) })
+    } else if descriptor == crate::set::set_descriptor() {
+        Some(unsafe { crate::set::duplicate(source) })
+    } else {
+        None
+    };
+    if let Some(copy) = collection {
+        memo.insert(source as usize, copy);
+        return copy;
+    }
+
     // `align` is never read back from a live object (design D1 of
     // `fase-4e-colector-mark-sweep`: only `size` is in the header) and
     // `crate::collector::allocation_align` substitutes its own fixed
@@ -158,6 +213,7 @@ unsafe fn shallow_clone(
 
     // The descriptor must be valid before the next allocation:
     // `crate::collector::mark_object` reads it for every object it reaches.
+    let descriptor = crate::collector::copy_descriptor(descriptor.cast()).cast();
     unsafe { crate::collector::set_descriptor(dest, descriptor) };
 
     if size > FIELD_REGION_START {

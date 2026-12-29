@@ -51,7 +51,7 @@ second[0] = "X";
 ```
 
 Arrays are managed references. Assignment aliases the same array. To get
-another array with the same elements, use `clone()`:
+an independent array, use `clone()`, which copies the elements too:
 
 ```zirk
 inmut independent = first.clone();
@@ -204,7 +204,7 @@ removed. A managed reference: assignment aliases, `clone()` separates.
 | `a.to_array()` | `Array<T>` | New array with the same elements | implemented |
 | `a.to_map()` | `Map<K, V>` | From two-element tuples; a later key replaces the value | implemented |
 | `a.iterator()` | `Iterator<T>` | Lazy single-pass iterator | implemented |
-| `a.clone()` | `Array<T>` | New array with the same elements | implemented |
+| `a.clone()` | `Array<T>` | New array with copies of the elements | implemented |
 | `a.to_string()` | `String` | Rendering | implemented |
 
 `fill`, `copy_from`, and slice replacement preserve exact length. Structural

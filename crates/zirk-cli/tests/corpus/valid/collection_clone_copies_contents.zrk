@@ -1,0 +1,165 @@
+import { stdout } from std.io;
+import { List, Map, Set } from std.collections;
+
+// A collection clone copies what the collection holds: one copy per source
+// object, at any depth. Map keys and set elements that are matched by identity
+// stay the same objects.
+
+class Node {
+    mut name: String;
+    mut next: Node?;
+
+    construct(name: String) {
+        this.name = name;
+    }
+}
+
+class Account {
+    mut owner: String;
+    mut balance: Int32;
+
+    construct(owner: String, balance: Int32) {
+        this.owner = owner;
+        this.balance = balance;
+    }
+
+    clone(): Account throws InvalidArgumentError {
+        mut buffer = "";
+        for i in 0 .. 20 {
+            buffer = buffer + this.owner;
+        }
+        if this.balance < 0 {
+            throw InvalidArgumentError("refused {this.owner}");
+        }
+        return Account(this.owner, this.balance + 1);
+    }
+}
+
+enum Shape {
+    Empty,
+    Named(node: Node),
+}
+
+fn repeated(): Void {
+    mut node = Node("a");
+    node.next = node;
+    mut nodes: List<Node> = [node, node];
+    mut copy = nodes.clone();
+    mut first = copy[0];
+    first.name = "b";
+    mut second = copy[1];
+    stdout.println("repeated: {first is second}, {second.name}, {node.name}");
+    stdout.println("cycle: {first.next is first}, {first.next is node}");
+}
+
+fn nested(): Void {
+    mut words: Array<Array<String >> = [["one"], ["two"]];
+    mut copy = words.clone();
+    copy[0][0] = "uno";
+    mut text = copy[1][0];
+    text[0] = "T";
+    stdout.println("nested: {words[0][0]} {words[1][0]} {copy[0][0]} {copy[1][0]}");
+
+    mut lists: List<List<Int32 >> = [[1, 2], [3]];
+    mut listsCopy = lists.clone();
+    listsCopy[0].add(9);
+    stdout.println("lists: {lists} {listsCopy}");
+}
+
+fn aggregates(): Void {
+    mut node = Node("original");
+    mut tuples: Array<Tuple<String, Node >> = [("t", node)];
+    mut tuplesCopy = tuples.clone();
+    mut member = tuplesCopy[0][1];
+    member.name = "copy";
+
+    mut shapes: List<Shape> = [Shape.Empty, Shape.Named(node)];
+    mut shapesCopy = shapes.clone();
+    match shapesCopy[1] {
+        Shape.Named(inner) => {
+            mut n = inner;
+            n.name = "variant";
+        }
+        Shape.Empty => { }
+    }
+
+    mut maybe: List<Node?> = [null, node];
+    mut maybeCopy = maybe.clone();
+    mut present = maybeCopy[1];
+    if present != null {
+        present.name = "maybe";
+    }
+
+    mut mixed: List<Int32 | Node> = [1, node];
+    mut mixedCopy = mixed.clone();
+    mut alternative = mixedCopy[1];
+    if alternative is Node {
+        alternative.name = "union";
+    }
+    stdout.println("aggregates: {node.name}");
+}
+
+fn keys(): Void {
+    mut key = Node("key");
+    mut scores: Map<Node, List<Int32 >> = Map();
+    scores.set(key, List(1));
+    mut copy = scores.clone();
+    copy[key].add(2);
+    stdout.println("map: {scores[key]} {copy[key]}");
+
+    mut members: Set<Node> = Set();
+    members.add(key);
+    mut groups: List<Set<Node >> = [members];
+    mut groupsCopy = groups.clone();
+    groupsCopy[0].add(Node("other"));
+    stdout.println("set: {members.length} {groupsCopy[0].length} {groupsCopy[0].contains(key)}");
+
+    mut names: Map<String, String> = Map();
+    names.set("first", "ada");
+    mut namesCopy = names.clone();
+    mut value = namesCopy["first"];
+    value[0] = "A";
+    stdout.println("text: {names["first"]} {namesCopy["first"]}");
+}
+
+fn declared(): Void throws InvalidArgumentError {
+    mut account = Account("ada", 1);
+    mut accounts: List<Account> = [account, account];
+    mut copy = accounts.clone();
+    stdout.println("declared: {copy[0].balance} {copy[1].balance} {copy[0] is copy[1]}");
+
+    mut table: Map<String, Array<Account? >> = Map();
+    mut cells: Array<Account?> = [account, null];
+    table.set("row", cells);
+    mut tableCopy = table.clone();
+    mut row = tableCopy["row"];
+    mut held = row[0];
+    if held != null {
+        stdout.println("held: {held.balance} {held is account}");
+    }
+
+    mut refused: Array<Account> = [account, Account("bob", -1)];
+    try {
+        mut failed = refused.clone();
+        stdout.println("not reached: {failed.length}");
+    } catch InvalidArgumentError(error) {
+        stdout.println(error.message());
+    }
+    stdout.println("kept: {refused[0].balance} {accounts[0].balance}");
+}
+
+fn main(): Void {
+    for round in 0 .. 3 {
+        repeated();
+        nested();
+        aggregates();
+        keys();
+        try {
+            declared();
+        } catch InvalidArgumentError(error) {
+            stdout.println(error.message());
+        }
+    }
+}
+
+main();

@@ -21378,6 +21378,73 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// Reports a collection `clone()` whose elements or map values cannot be
+    /// cloned.
+    fn require_cloneable_contents(&mut self, collection: Type, at: Span) {
+        if self.cloneable_in_collection(collection) {
+            return;
+        }
+        let name = self.name(collection);
+        self.error(
+            codes::NOT_CLONE,
+            at,
+            format!("`{name}` is not `Clone`"),
+            "`clone()` copies every element and map value, so each of their types must be `Clone`",
+            Some("use `Clone` elements, or bound a type parameter with `T from Clone`".into()),
+        );
+    }
+
+    /// Whether the clone of a collection can copy a value of type `ty` held in
+    /// it. Map keys and set elements are not asked: class instances among them
+    /// stay shared, because lookup is by identity.
+    fn cloneable_in_collection(&mut self, ty: Type) -> bool {
+        let ty = ty.without_null();
+        match ty.base {
+            Base::Array(id) => {
+                let element = self.array_types[id as usize];
+                self.cloneable_in_collection(element)
+            }
+            Base::List(id) => {
+                let element = self.list_types[id as usize];
+                self.cloneable_in_collection(element)
+            }
+            Base::Map(id) => {
+                let value = self.map_types[id as usize].value;
+                self.cloneable_in_collection(value)
+            }
+            Base::Set(_) | Base::Unknown => true,
+            Base::Tuple(id) => self.tuple_types[id as usize]
+                .elements
+                .clone()
+                .into_iter()
+                .all(|element| self.cloneable_in_collection(element)),
+            Base::Param(id) => self.native_clone.is_some_and(|clone| {
+                self.type_params[id as usize]
+                    .constraints
+                    .contains(&Type::of(Base::Contract(clone)))
+            }),
+            Base::Class(id) if self.declares_clone(id) => {
+                let method = self.classes[id as usize].method("clone");
+                let throws = method
+                    .map(|method| method.throws.clone())
+                    .unwrap_or_default();
+                self.pending_throws.extend(throws);
+                true
+            }
+            _ => self.is_clone_type(ty, &mut Vec::new()),
+        }
+    }
+
+    /// Whether class `id` declares a `clone()` answering its own type, which
+    /// the clone of a collection calls for each instance it holds.
+    fn declares_clone(&self, id: u32) -> bool {
+        self.classes[id as usize]
+            .method("clone")
+            .is_some_and(|method| {
+                method.params.is_empty() && method.returns == Type::of(Base::Class(id))
+            })
+    }
+
     /// Whether the watch runtime can decide replacement equality for `ty`.
     /// This mirrors the equality operations that lowering can execute without
     /// falling back to object identity: primitive values, payload-free enums,
@@ -34800,6 +34867,7 @@ impl<'a> Checker<'a> {
                         None,
                     );
                 }
+                self.require_cloneable_contents(object, field.name.span);
                 Some(object)
             }
             "to_string" => {
@@ -35201,6 +35269,10 @@ impl<'a> Checker<'a> {
         match field.name.name.as_str() {
             "length" if expr.args.is_empty() => Some(Type::of(Base::Int(IntWidth::U64))),
             "is_empty" if expr.args.is_empty() => Some(Type::BOOLEAN),
+            "clone" if matches!(object.base, Base::Map(_)) && expr.args.is_empty() => {
+                self.require_cloneable_contents(object, field.name.span);
+                Some(object)
+            }
             "keys" if matches!(object.base, Base::Map(_)) => {
                 if !expr.args.is_empty() {
                     self.error(

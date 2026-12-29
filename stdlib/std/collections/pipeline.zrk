@@ -1346,10 +1346,6 @@ fn __zirk_map_map_values<K, V, U>(source: Map<K, V>, transform: Fn(K, V) => U): 
     return mapped;
 }
 
-fn __zirk_map_clone<K, V>(source: Map<K, V>): Map<K, V> {
-    return __zirk_iter_to_map<K, V>(__zirk_map_iterator<K, V>(source));
-}
-
 fn __zirk_map_get_or_insert_with<K, V>(source: Map<K, V>, key: K, factory: Fn() => V): V {
     if source.contains_key(key) { return source[key]; }
     inmut made: V = factory();

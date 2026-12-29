@@ -1,0 +1,36 @@
+repeated: true, b, a
+cycle: true, false
+nested: one two uno Two
+lists: [[1, 2], [3]] [[1, 2, 9], [3]]
+aggregates: original
+map: [1] [1, 2]
+set: 1 2 true
+text: ada Ada
+declared: 2 2 false
+held: 2 false
+refused bob
+kept: 1 1
+repeated: true, b, a
+cycle: true, false
+nested: one two uno Two
+lists: [[1, 2], [3]] [[1, 2, 9], [3]]
+aggregates: original
+map: [1] [1, 2]
+set: 1 2 true
+text: ada Ada
+declared: 2 2 false
+held: 2 false
+refused bob
+kept: 1 1
+repeated: true, b, a
+cycle: true, false
+nested: one two uno Two
+lists: [[1, 2], [3]] [[1, 2, 9], [3]]
+aggregates: original
+map: [1] [1, 2]
+set: 1 2 true
+text: ada Ada
+declared: 2 2 false
+held: 2 false
+refused bob
+kept: 1 1

@@ -63,7 +63,9 @@ destructured component or pattern binding yields the stored value: a value
 copies and a reference shares the same object. No `Clone` is needed. A slice is
 a new collection that holds the same elements. A projection used as a place, as
 in `users[index].name = "Grace"`, writes original storage. `clone()` is how a
-program asks for an independent copy.
+program asks for an independent copy. On a collection it
+copies the elements and map values too; map keys and set elements matched by
+identity stay shared.
 
 Comma-grouped binding syntax supports declarations and simultaneous assignment.
 A declaration such as `mut first, second: String;` creates two independent

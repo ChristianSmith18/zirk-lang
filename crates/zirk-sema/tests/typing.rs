@@ -13572,3 +13572,44 @@ fn a_captured_value_is_written_only_through_its_guard() {
          }",
     );
 }
+
+#[test]
+fn a_collection_clone_requires_cloneable_elements() {
+    let programs = [
+        "contract Shape {}\nfn main(): Void { mut a: Array<Shape> = []; mut b = a.clone(); }",
+        "import { List } from std.collections;\nclass Item { mut parts: List<Int32>; }\nfn main(): Void { mut a: Array<Item> = []; mut b = a.clone(); }",
+        "import { Map } from std.collections;\nclass Item { mut parts: Array<Int32>; }\nfn main(): Void { mut a: Map<String, Item> = Map(); mut b = a.clone(); }",
+        "import { List } from std.collections;\nfn copy<T>(a: List<T>): List<T> { return a.clone(); }",
+    ];
+    for program in programs {
+        rejected(program);
+    }
+    let programs = [
+        "import { List } from std.collections;\nclass Item { mut n: Int32; }\nfn main(): Void { mut a: List<List<Item?>> = List(); mut b = a.clone(); }",
+        "import { Map, Set } from std.collections;\nclass Key { mut parts: Array<Int32>; }\nmut a: Map<Key, Int32> = Map(); mut b = a.clone();\nfn main(): Void { mut e: Array<Set<Key>> = []; mut f = e.clone(); }",
+        "import { List } from std.collections;\nfn copy<T from Clone>(a: List<T>): List<T> { return a.clone(); }",
+        "class Item { mut parts: Array<Int32>; clone(): Item { return this; } }\nfn main(): Void { mut a: Array<Item> = []; mut b = a.clone(); }",
+    ];
+    for program in programs {
+        accepted(program);
+    }
+}
+
+#[test]
+fn a_collection_clone_is_a_copy_apart_from_identity_keys() {
+    let programs = [
+        "import { List } from std.collections;\nclass Item { mut n: Int32; }\nfn main(): Void { inmut::strict a: Array<Item> = []; mut b = a.clone(); mut c = b[0]; c.n = 1; }",
+        "import { Map } from std.collections;\nclass Item { mut n: Int32; }\nfn main(): Void { inmut::strict a: Map<String, Item> = Map(); mut b = a.clone(); mut c = b[\"k\"]; c.n = 1; }",
+        "import { List } from std.collections;\nfn main(): Void { inmut::strict a: Array<Array<String>> = []; mut b = a.clone(); b[0][0] = \"z\"; }",
+    ];
+    for program in programs {
+        accepted(program);
+    }
+    let programs = [
+        "import { Map } from std.collections;\nclass Item { mut n: Int32; }\nfn main(): Void { inmut::strict a: Map<Item, Int32> = Map(); mut b = a.clone(); for c in b.keys() { mut d = c; d.n = 1; } }",
+        "class Item { mut n: Int32; clone(): Item { return this; } }\nfn main(): Void { inmut::strict a: Array<Item> = []; mut b = a.clone(); mut c = b[0]; c.n = 1; }",
+    ];
+    for program in programs {
+        rejected(program);
+    }
+}

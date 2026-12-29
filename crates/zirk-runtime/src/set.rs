@@ -197,6 +197,36 @@ pub unsafe extern "C" fn zirk_rt_set_new_with_text_fields_and_union_roots(
     set
 }
 
+/// A new set holding the same elements: an element matched by identity stays
+/// the same object, and text is already held by copy.
+///
+/// # Safety
+/// `set` must be a live set.
+pub(crate) unsafe fn duplicate(set: *mut c_void) -> *mut c_void {
+    let source = unsafe { &*body(set) };
+    let Ok(elements) = source.elements.duplicate() else {
+        crate::failure::zirk_rt_allocation_failed();
+    };
+    let copy = unsafe {
+        crate::memory::zirk_rt_alloc(
+            BODY_OFFSET + std::mem::size_of::<SetBody>(),
+            std::mem::align_of::<SetBody>(),
+        )
+    };
+    unsafe {
+        crate::collector::set_descriptor(copy, set_descriptor());
+        body(copy).write(SetBody {
+            elements,
+            reference_offsets: source.reference_offsets.clone(),
+            union_roots: source.union_roots.clone(),
+            text_fields: source.text_fields.clone(),
+            element_size: source.element_size,
+            structural_version: 0,
+        });
+    }
+    copy
+}
+
 impl CollectionUnionRoot {
     fn field(&self) -> UnionField<'_> {
         UnionField {

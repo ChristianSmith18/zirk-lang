@@ -65,7 +65,6 @@ const KEEPS: &[&str] = &[
 /// Methods that answer a new collection sharing the receiver's elements.
 const NEW_CONTAINER: &[&str] = &[
     "filter",
-    "clone",
     "to_list",
     "to_array",
     "to_set",
@@ -1358,6 +1357,59 @@ impl<'a, 'p> Walk<'a, 'p> {
         }
     }
 
+    /// Whether the clone of a collection of type `ty` still holds objects of
+    /// the original: map keys and set elements that are matched by identity.
+    /// Elements and map values are copies.
+    fn clone_shares(&self, ty: Type) -> bool {
+        let checker = self.checker;
+        match ty.base {
+            Base::Array(id) => self.clone_shares(checker.array_types[id as usize]),
+            Base::List(id) => self.clone_shares(checker.list_types[id as usize]),
+            Base::Set(id) => !self.copied_as_key(checker.set_types[id as usize]),
+            Base::Map(id) => {
+                let entry = &checker.map_types[id as usize];
+                !self.copied_as_key(entry.key) || self.clone_shares(entry.value)
+            }
+            Base::Tuple(id) => checker.tuple_types[id as usize]
+                .elements
+                .iter()
+                .any(|&element| self.clone_shares(element)),
+            // Other collections are copied by no `clone()`.
+            Base::Deque(_) | Base::Queue(_) | Base::Stack(_) | Base::PriorityQueue(_) => true,
+            _ => false,
+        }
+    }
+
+    /// Whether a map or set holds its own copy of a key of this type.
+    fn copied_as_key(&self, ty: Type) -> bool {
+        match ty.base {
+            Base::String => true,
+            Base::Tuple(id) => self.checker.tuple_types[id as usize]
+                .elements
+                .iter()
+                .all(|&element| self.copied_as_key(element)),
+            _ => is_plain(ty),
+        }
+    }
+
+    /// The `clone()` methods that cloning a collection calls on what it holds.
+    fn clone_held(&mut self, at: Span, ty: Type, source: usize, result: usize) {
+        let checker = self.checker;
+        let held = match ty.base {
+            Base::Array(id) => checker.array_types[id as usize],
+            Base::List(id) => checker.list_types[id as usize],
+            Base::Map(id) => checker.map_types[id as usize].value,
+            Base::Class(_) | Base::Instance(_) | Base::Param(_) => {
+                self.implicit(at, ty, "clone", source, &[], result);
+                return;
+            }
+            _ => return,
+        };
+        let source = self.graph.inner(source);
+        let result = self.graph.inner(result);
+        self.clone_held(at, held, source, result);
+    }
+
     /// Calls the method `name` that the language calls without it being
     /// written, on every class the value's type admits.
     fn implicit(
@@ -1905,6 +1957,12 @@ impl<'a, 'p> Walk<'a, 'p> {
                 if name == "to_string" {
                     self.graph.unify(result, receiver);
                 }
+            } else if name == "clone" {
+                if self.clone_shares(ty) {
+                    let elements = self.graph.inner(receiver);
+                    self.keep(result, Some(elements));
+                }
+                self.clone_held(call.span, ty, receiver, result);
             } else if NEW_CONTAINER.contains(&name) {
                 let elements = self.graph.inner(receiver);
                 self.keep(result, Some(elements));
