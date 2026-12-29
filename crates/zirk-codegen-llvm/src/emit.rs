@@ -268,7 +268,7 @@ fn callable_dispatch_signature<'ctx>(
 
 /// Translates an IR module into an LLVM module.
 pub fn emit<'ctx>(context: &'ctx Context, module: &ir::Module, name: &str) -> LlvmModule<'ctx> {
-    emit_inner(context, module, name, None, false)
+    emit_inner(context, module, name, None, false, false)
 }
 
 /// Translates an IR module into LLVM IR and attaches source-level DWARF data.
@@ -282,7 +282,7 @@ pub fn emit_with_sources<'ctx>(
     name: &str,
     sources: &SourceMap,
 ) -> LlvmModule<'ctx> {
-    emit_inner(context, module, name, Some(sources), false)
+    emit_inner(context, module, name, Some(sources), false, false)
 }
 
 /// [`emit`], for a module the optimizer will run over: functions that recurse
@@ -291,8 +291,9 @@ pub(crate) fn emit_for_optimization<'ctx>(
     context: &'ctx Context,
     module: &ir::Module,
     name: &str,
+    frame_strings: bool,
 ) -> LlvmModule<'ctx> {
-    emit_inner(context, module, name, None, true)
+    emit_inner(context, module, name, None, true, frame_strings)
 }
 
 fn emit_inner<'ctx>(
@@ -301,6 +302,7 @@ fn emit_inner<'ctx>(
     name: &str,
     sources: Option<&SourceMap>,
     pass_stack_limits: bool,
+    frame_strings: bool,
 ) -> LlvmModule<'ctx> {
     let llvm = context.create_module(name);
     if sources.is_some() {
@@ -700,6 +702,18 @@ fn emit_inner<'ctx>(
             functions: &functions,
             strings: &strings,
             read_only_literals: Default::default(),
+            stack_strings: if frame_strings {
+                ir::stack_strings(module, function)
+            } else {
+                HashMap::new()
+            },
+            root_slots: function
+                .slots
+                .iter()
+                .enumerate()
+                .filter(|(_, slot)| slot.name == ir::ROOT_SLOT)
+                .map(|(index, _)| ir::SlotId(index as u32))
+                .collect(),
             project_global_handles: &project_global_handles,
             descriptors: &descriptors,
             closure_descriptors: &closure_descriptors,
@@ -2238,6 +2252,11 @@ struct FunctionEmitter<'ctx, 'a> {
     /// The literals of the current block that are only concatenated, which
     /// need no `String` of their own.
     read_only_literals: std::collections::HashSet<ir::ValueId>,
+    /// The Strings of this function that live in its frame, each with the most
+    /// bytes its text takes. Empty in a build that is not optimized.
+    stack_strings: HashMap<ir::ValueId, u32>,
+    /// The slots that only keep a value alive.
+    root_slots: std::collections::HashSet<ir::SlotId>,
     project_global_handles: &'a [PointerValue<'ctx>],
     /// The type descriptor of each class, by layout id.
     descriptors: &'a [PointerValue<'ctx>],
@@ -2722,6 +2741,15 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
     ///
     /// The runtime reads some of these slots as 128-bit values, so each one is
     /// aligned to 16 bytes, the widest alignment any Zirk value needs.
+    /// The buffer of `instruction`'s String, when it lives in the frame.
+    fn frame_string(&self, instruction: &ir::Instruction) -> Option<PointerValue<'ctx>> {
+        let text = *self.stack_strings.get(&instruction.result?)?;
+        let bytes = zirk_runtime_core::heap_abi::STRING_OBJECT_BYTES + u64::from(text);
+        let words = bytes.div_ceil(8);
+        let ty = self.context.i64_type().array_type(words as u32);
+        Some(self.entry_alloca(ty, "frame.string"))
+    }
+
     fn entry_alloca<T: BasicType<'ctx>>(&self, ty: T, name: &str) -> PointerValue<'ctx> {
         let entry = self
             .builder
@@ -6943,6 +6971,23 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     .const_int(*value as u64, false)
                     .into(),
             ),
+            ir::InstKind::Concat { left, right } if self.frame_string(instruction).is_some() => {
+                let buffer = self.frame_string(instruction).expect("a frame String");
+                let call = self
+                    .builder
+                    .build_call(
+                        self.runtime.str_frame_concat,
+                        &[
+                            buffer.into(),
+                            self.operand(*left).into(),
+                            self.operand(*right).into(),
+                        ],
+                        "concat",
+                    )
+                    .expect("concatenate");
+                call.try_as_basic_value().basic()
+            }
+
             ir::InstKind::Concat { left, right } => {
                 let call = self
                     .builder
@@ -6970,14 +7015,19 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                         .build_store(slot, self.operand(*part))
                         .expect("store a part");
                 }
-                let call = self
-                    .builder
-                    .build_call(
+                let call = match self.frame_string(instruction) {
+                    Some(buffer) => self.builder.build_call(
+                        self.runtime.str_frame_concat_many,
+                        &[buffer.into(), array.into(), count.into()],
+                        "concat",
+                    ),
+                    None => self.builder.build_call(
                         self.runtime.str_concat_many,
                         &[array.into(), count.into()],
                         "concat",
-                    )
-                    .expect("concatenate");
+                    ),
+                }
+                .expect("concatenate");
                 call.try_as_basic_value().basic()
             }
 
@@ -9831,6 +9881,14 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 None
             }
 
+            // Nothing has to keep a String of the frame alive.
+            ir::InstKind::Store(slot, operand)
+                if self.stack_strings.contains_key(&operand.0)
+                    && self.root_slots.contains(slot) =>
+            {
+                None
+            }
+
             ir::InstKind::Store(slot, operand) => {
                 let store = self
                     .builder
@@ -9976,6 +10034,37 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
             // other method call is (`lower_method_call`) — this dispatches
             // purely by the operand's own recorded width/signedness, the
             // same pattern `is_signed`/`emit_binary` already established.
+            ir::InstKind::ToString(operand) if self.frame_string(instruction).is_some() => {
+                let buffer = self.frame_string(instruction).expect("a frame String");
+                let ir::IrType::Int(width) = self.value_types[&operand.0] else {
+                    unreachable!("only an integer is written into a frame");
+                };
+                let signed = self.is_signed(ir::IrType::Int(width));
+                let value = self.operand(*operand).into_int_value();
+                let wide = self.context.i64_type();
+                let value = if value.get_type().get_bit_width() == 64 {
+                    value
+                } else if signed {
+                    self.builder
+                        .build_int_s_extend(value, wide, "to_string.wide")
+                        .expect("sign extension")
+                } else {
+                    self.builder
+                        .build_int_z_extend(value, wide, "to_string.wide")
+                        .expect("zero extension")
+                };
+                let converter = if signed {
+                    self.runtime.str_frame_from_i64
+                } else {
+                    self.runtime.str_frame_from_u64
+                };
+                let call = self
+                    .builder
+                    .build_call(converter, &[buffer.into(), value.into()], "str")
+                    .expect("call to the frame conversion");
+                call.try_as_basic_value().basic()
+            }
+
             ir::InstKind::ToString(operand) => {
                 // `Char` shares `String`'s representation bit for bit
                 // (ADR-014): "converting" one is retagging the same pointer,

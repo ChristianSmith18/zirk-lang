@@ -1,0 +1,110 @@
+// A String built from numbers and literals behaves the same whether it is
+// only read, which an optimized build does in the function's frame, or kept.
+import { stdout } from std.io;
+import { List, Map, Set } from std.collections;
+
+class Holder {
+    text: String;
+    construct(text: String) {
+        this.text = text;
+    }
+}
+
+fn make(i: Int64): String {
+    return "made-" + String(i);
+}
+
+fn keep(values: List<String>, text: String): Void {
+    values.add(text);
+}
+
+fn only_read(): Void {
+    inmut counts: Map<String, Int64> = Map();
+    inmut seen: Set<String> = Set();
+    for mut i: Int64 = 0; i < 6; i++ {
+        inmut key: String = "user-" + String(i % 3);
+        counts.set(key, (counts.get(key) ?? 0) + 1);
+        seen.add(key);
+        stdout.println("turn {i}: " + key);
+    }
+    for mut k: Int64 = 0; k < 4; k++ {
+        stdout.println(counts.get("user-" + String(k)) ?? 0, seen.contains("user-{k}"));
+    }
+    stdout.println(counts.keys().to_string(), seen.to_list().to_string());
+}
+
+fn previous_turn(): Void {
+    mut last: String = "none";
+    for mut i: Int64 = 0; i < 4; i++ {
+        inmut now: String = "item-" + String(i);
+        stdout.println(last, now);
+        last = now;
+    }
+    stdout.println(last);
+}
+
+fn earlier_value_read_later(): Void {
+    mut first: String = "";
+    for mut i: Int64 = 0; i < 4; i++ {
+        inmut now: String = "n" + String(i);
+        if i == 1 {
+            first = now;
+        }
+        stdout.println(now);
+    }
+    stdout.println(first);
+}
+
+fn kept(): Void {
+    inmut list: List<String> = List();
+    inmut values: Map<Int64, String> = Map();
+    mut holders: List<Holder> = List();
+    for mut i: Int64 = 0; i < 3; i++ {
+        list.add("element-" + String(i));
+        values.set(i, "value-" + String(i));
+        holders.add(Holder("field-" + String(i)));
+        keep(list, "argument-" + String(i));
+        list.add(make(i));
+        inmut captured: String = "captured-" + String(i);
+        inmut read = (): String => captured;
+        stdout.println(read());
+        inmut both: String = "both-" + String(i);
+        stdout.println(both);
+        list.add(both);
+    }
+    stdout.println(list.to_string());
+    stdout.println(values.to_string());
+    for holder in holders {
+        stdout.println(holder.text);
+    }
+}
+
+fn compared(): Void {
+    mut matches: Int64 = 0;
+    for mut i: Int64 = 0; i < 5; i++ {
+        inmut text: String = "c" + String(i);
+        if text == "c" + String(3) {
+            matches = matches + 1;
+        }
+        matches = matches + text.length;
+    }
+    stdout.println(matches);
+}
+
+fn extremes(): Void {
+    inmut small: Int8 = -128;
+    inmut large: UInt64 = 18446744073709551615;
+    inmut low: Int64 = -9223372036854775807;
+    stdout.println("<{small}|{large}|{low}>");
+    stdout.println("a" + String(small) + "b" + String(large) + "c");
+}
+
+fn main(): Void {
+    only_read();
+    previous_turn();
+    earlier_value_read_later();
+    kept();
+    compared();
+    extremes();
+}
+main();
