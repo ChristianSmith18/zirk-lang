@@ -788,52 +788,148 @@ unsafe fn values_of(function: LLVMValueRef, builder: LLVMBuilderRef) -> Result<V
     }
 }
 
-/// How many bytes into a reference the lowest byte of `piece` is, when `piece`
-/// is a narrower part cut out of one.
-unsafe fn shift_of(piece: LLVMValueRef) -> Option<u64> {
+/// Where a byte of an integer comes from, as far as a reference in it goes.
+#[derive(Clone, Copy, PartialEq)]
+enum Lane {
+    /// No part of a reference.
+    Free,
+    /// This byte of one.
+    At(u64),
+    /// Part of one, from a place that cannot be told.
+    Unknown,
+}
+
+impl Lane {
+    fn join(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Free, lane) | (lane, Self::Free) => lane,
+            (first, second) if first == second => first,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+/// The bytes of the integer `number`, the lowest first. LLVM copies a reference
+/// in pieces and puts it back together with shifts and masks.
+unsafe fn lanes(number: LLVMValueRef, values: &Values) -> Vec<Lane> {
     unsafe {
+        let width = |value| LLVMGetIntTypeWidth(LLVMTypeOf(value)).div_ceil(8) as usize;
+        // Only instructions that hold a reference have bytes of one.
+        let holds = |value: LLVMValueRef| {
+            is_integer(value)
+                && !LLVMIsAInstruction(value).is_null()
+                && !values.roots(value).is_empty()
+        };
+        let mut order = Vec::new();
         let mut seen = HashSet::new();
-        let mut next = vec![(piece, 0)];
-        let mut found = None;
-        while let Some((value, shift)) = next.pop() {
-            if !seen.insert((value, shift)) {
-                continue;
-            }
-            let opcode =
-                (!LLVMIsAInstruction(value).is_null()).then(|| LLVMGetInstructionOpcode(value));
-            let whole = is_integer(value) && LLVMGetIntTypeWidth(LLVMTypeOf(value)) == 64;
-            match opcode {
-                Some(LLVMOpcode::LLVMTrunc | LLVMOpcode::LLVMZExt | LLVMOpcode::LLVMFreeze) => {
-                    next.push((LLVMGetOperand(value, 0), shift));
-                }
-                Some(LLVMOpcode::LLVMLShr) => {
-                    let by = LLVMGetOperand(value, 1);
-                    if LLVMIsAConstantInt(by).is_null() {
-                        return None;
-                    }
-                    let bits = LLVMConstIntGetZExtValue(by);
-                    if !bits.is_multiple_of(8) || shift + bits / 8 >= 8 {
-                        return None;
-                    }
-                    next.push((LLVMGetOperand(value, 0), shift + bits / 8));
-                }
-                Some(LLVMOpcode::LLVMPHI | LLVMOpcode::LLVMSelect) => {
-                    next.extend(incoming(value).into_iter().map(|from| (from, shift)));
-                }
-                // The reference itself, as a number.
-                Some(
-                    LLVMOpcode::LLVMPtrToInt | LLVMOpcode::LLVMLoad | LLVMOpcode::LLVMExtractValue,
-                ) if whole => {
-                    if found.replace(shift).is_some_and(|other| other != shift) {
-                        return None;
-                    }
-                }
-                // A constant is no part of a reference.
-                None if LLVMIsAArgument(value).is_null() => {}
-                _ => return None,
+        let mut next = vec![number];
+        while let Some(value) = next.pop() {
+            if holds(value) && seen.insert(value) {
+                order.push(value);
+                next.extend(
+                    (0..LLVMGetNumOperands(value))
+                        .map(|at| LLVMGetOperand(value, at as u32))
+                        .filter(|&operand| LLVMIsABasicBlock(operand).is_null()),
+                );
             }
         }
-        found
+        let mut known: HashMap<_, _> = order
+            .iter()
+            .map(|&value| (value, vec![Lane::Free; width(value)]))
+            .collect();
+        loop {
+            let mut changed = false;
+            // Operands were found after their users, so they go first.
+            for &value in order.iter().rev() {
+                let size = width(value);
+                let of = |at: u32| {
+                    let operand = LLVMGetOperand(value, at);
+                    known.get(&operand).cloned().unwrap_or_default()
+                };
+                let lane = |from: &[Lane], at: usize| from.get(at).copied().unwrap_or(Lane::Free);
+                let constant = |at: u32| {
+                    let operand = LLVMGetOperand(value, at);
+                    (!LLVMIsAConstantInt(operand).is_null() && width(operand) <= 8)
+                        .then(|| LLVMConstIntGetZExtValue(operand))
+                };
+                let whole = || (0..size as u64).map(Lane::At).collect::<Vec<_>>();
+                let lost = || vec![Lane::Unknown; size];
+                let found = match LLVMGetInstructionOpcode(value) {
+                    // The reference itself, as a number.
+                    LLVMOpcode::LLVMPtrToInt => whole(),
+                    LLVMOpcode::LLVMLoad | LLVMOpcode::LLVMExtractValue if size == 8 => whole(),
+                    LLVMOpcode::LLVMTrunc
+                    | LLVMOpcode::LLVMZExt
+                    | LLVMOpcode::LLVMSExt
+                    | LLVMOpcode::LLVMFreeze => {
+                        let from = of(0);
+                        (0..size).map(|at| lane(&from, at)).collect()
+                    }
+                    opcode @ (LLVMOpcode::LLVMLShr | LLVMOpcode::LLVMShl) => match constant(1) {
+                        Some(bits) if bits.is_multiple_of(8) => {
+                            let from = of(0);
+                            let by = (bits / 8) as usize;
+                            (0..size)
+                                .map(|at| match opcode {
+                                    LLVMOpcode::LLVMLShr => lane(&from, at + by),
+                                    _ => {
+                                        at.checked_sub(by).map_or(Lane::Free, |at| lane(&from, at))
+                                    }
+                                })
+                                .collect()
+                        }
+                        _ => lost(),
+                    },
+                    LLVMOpcode::LLVMAnd if constant(1).is_some() => {
+                        let from = of(0);
+                        let mask = constant(1).unwrap_or(0);
+                        (0..size)
+                            .map(|at| match (mask >> (8 * at)) & 0xff {
+                                0 => Lane::Free,
+                                0xff => lane(&from, at),
+                                _ => lane(&from, at).join(Lane::Unknown),
+                            })
+                            .collect()
+                    }
+                    LLVMOpcode::LLVMOr => {
+                        let (first, second) = (of(0), of(1));
+                        (0..size)
+                            .map(|at| lane(&first, at).join(lane(&second, at)))
+                            .collect()
+                    }
+                    LLVMOpcode::LLVMPHI | LLVMOpcode::LLVMSelect => {
+                        let mut joined = vec![Lane::Free; size];
+                        for from in incoming(value) {
+                            if let Some(from) = known.get(&from) {
+                                for (lane, &other) in joined.iter_mut().zip(from) {
+                                    *lane = lane.join(other);
+                                }
+                            }
+                        }
+                        joined
+                    }
+                    _ => lost(),
+                };
+                // Joined with what it was, so that a loop settles.
+                let now = known.get_mut(&value).expect("listed");
+                for (lane, found) in now.iter_mut().zip(found) {
+                    let joined = lane.join(found);
+                    changed |= joined != *lane;
+                    *lane = joined;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        known.remove(&number).unwrap_or_else(|| {
+            // A constant or an argument, taken as a whole reference if it is one.
+            if values.roots(number).is_empty() {
+                vec![Lane::Free; width(number)]
+            } else {
+                (0..width(number) as u64).map(Lane::At).collect()
+            }
+        })
     }
 }
 
@@ -923,17 +1019,27 @@ unsafe fn unregistered_stores(
                         })
                         .collect()
                 };
+                // Every byte of a reference has to lie where it goes in a word,
+                // because the collector reads whole words.
+                if is_integer(value)
+                    && lanes(value, values)
+                        .into_iter()
+                        .zip(offset..)
+                        .any(|(lane, at)| match lane {
+                            Lane::Free => false,
+                            Lane::At(byte) => byte % 8 != at % 8,
+                            Lane::Unknown => true,
+                        })
+                {
+                    return refused("stores a reference across words of its stack");
+                }
                 for (at, size) in pieces {
                     let start = offset + at;
-                    // The collector reads whole words, so a reference, and each
-                    // word of a wider number, has to start one, and a piece of a
-                    // reference has to lie where its bytes go in it.
-                    let narrow = is_integer(value) && LLVMGetIntTypeWidth(ty) < 64;
-                    let fits = if narrow {
-                        start % 8 + size <= 8
-                            && shift_of(value).is_some_and(|shift| shift == start % 8)
-                    } else {
+                    // A reference, and each word of a wider number, starts one.
+                    let fits = if size >= 8 {
                         start.is_multiple_of(8)
+                    } else {
+                        start % 8 + size <= 8
                     };
                     if !fits {
                         return refused("stores a reference across words of its stack");
@@ -1679,6 +1785,27 @@ mod tests {
         let high = "%high = lshr i64 %number, 32\n%stored = trunc i64 %high to i32";
         written_at(high, "i32", 4).expect("the high half");
         assert_across_words(high, "i32", 2);
+    }
+
+    #[test]
+    fn a_reference_put_back_together_from_its_bytes_is_followed_byte_by_byte() {
+        // The two halves of a reference, taken apart and rebuilt as two bytes,
+        // the second one `back` bits up.
+        let rebuilt = |back: u32| {
+            format!(
+                "%first = trunc i64 %number to i8\n\
+                 %high = lshr i64 %number, 8\n\
+                 %second = trunc i64 %high to i8\n\
+                 %low = zext i8 %first to i64\n\
+                 %wide = zext i8 %second to i64\n\
+                 %up = shl i64 %wide, {back}\n\
+                 %both = or i64 %low, %up\n\
+                 %stored = trunc i64 %both to i32"
+            )
+        };
+        written_at(&rebuilt(8), "i32", 0).expect("each byte where it was");
+        assert_across_words(&rebuilt(16), "i32", 0);
+        assert_across_words(&rebuilt(8), "i32", 4);
     }
 
     #[test]
