@@ -1170,6 +1170,8 @@ fn is_browser_intrinsic(name: &str) -> bool {
         "zirk_rt_array_from_list"
             | "zirk_rt_map_sorted_keys"
             | "zirk_rt_set_sorted_elements"
+            | "zirk_rt_object_to_string"
+            | "zirk_rt_dynamic_to_string"
             | "zirk_rt_render_path_contains"
             | "zirk_rt_render_path_extend"
     )
@@ -6915,6 +6917,13 @@ impl<'module> Interpreter<'module> {
         if name.starts_with("zirk_rt_decimal_") || name == "zirk_str_from_decimal" {
             return self.execute_decimal_intrinsic(name, arguments, ty);
         }
+        if let ("zirk_rt_object_to_string" | "zirk_rt_dynamic_to_string", [value]) =
+            (name, arguments)
+        {
+            let mut out = String::new();
+            self.dynamic_text(value, &mut Vec::new(), &mut 0, &mut out)?;
+            return self.allocate_string(out).map(Value::Heap);
+        }
         if let ("zirk_rt_render_path_contains" | "zirk_rt_render_path_extend", [path, object]) =
             (name, arguments)
         {
@@ -9933,6 +9942,90 @@ impl<'module> Interpreter<'module> {
                 "ToString is not defined for {value:?}"
             ))),
         }
+    }
+
+    /// The text of an `Object` or `Dynamic` value, as the native runtime
+    /// writes it.
+    fn dynamic_text(
+        &self,
+        value: &Value,
+        open: &mut Vec<HeapId>,
+        values: &mut usize,
+        out: &mut String,
+    ) -> Result<(), ExecutionFault> {
+        match value {
+            Value::Nullable(Some(value)) => return self.dynamic_text(value, open, values, out),
+            Value::Heap(id) => {
+                if let Some(HeapEntry::DynamicValue { value, .. }) = self.heap.get(*id) {
+                    return self.dynamic_text(value, open, values, out);
+                }
+            }
+            _ => {}
+        }
+        *values += 1;
+        if *values > 10_000 || open.len() > 64 {
+            out.push_str("...");
+            return Ok(());
+        }
+        match value {
+            Value::Nullable(None) => out.push_str("<Null>"),
+            Value::Int(_) | Value::Boolean(_) | Value::Decimal(_) => {
+                out.push_str(&self.render_owned_value(value.clone())?)
+            }
+            Value::Float { width, .. } if *width != FloatWidth::F128 => {
+                out.push_str(&self.render_owned_value(value.clone())?)
+            }
+            Value::Heap(id) => match self.heap.get(*id) {
+                Some(
+                    HeapEntry::String(text) | HeapEntry::Char(text) | HeapEntry::JsonNumber(text),
+                ) => out.push_str(text),
+                Some(HeapEntry::Object { layout, .. }) if self.is_secret_layout(*layout) => {
+                    out.push_str(REDACTED)
+                }
+                Some(HeapEntry::Object { .. }) => out.push_str("<object>"),
+                Some(HeapEntry::DynamicObject { properties, .. }) => {
+                    if open.contains(id) {
+                        out.push_str("<cycle>");
+                        return Ok(());
+                    }
+                    open.push(*id);
+                    out.push('{');
+                    for (index, (key, value)) in properties.iter().enumerate() {
+                        if index > 0 {
+                            out.push_str(", ");
+                        }
+                        out.push_str(key);
+                        out.push_str(": ");
+                        self.dynamic_text(value, open, values, out)?;
+                    }
+                    out.push('}');
+                    open.pop();
+                }
+                Some(HeapEntry::Array(items) | HeapEntry::List(items)) => {
+                    if open.contains(id) {
+                        out.push_str("<cycle>");
+                        return Ok(());
+                    }
+                    open.push(*id);
+                    out.push('[');
+                    for (index, value) in items.iter().enumerate() {
+                        if index > 0 {
+                            out.push_str(", ");
+                        }
+                        if *values > 10_000 {
+                            out.push_str("...");
+                            break;
+                        }
+                        self.dynamic_text(value, open, values, out)?;
+                    }
+                    out.push(']');
+                    open.pop();
+                }
+                _ => out.push_str("<unsupported>"),
+            },
+            _ => out.push_str("<unsupported>"),
+        }
+        Ok(())
     }
 
     fn json_value(

@@ -3086,3 +3086,12 @@ fn the_default_text_of_a_class_ends_at_a_cycle() {
         include_str!("corpus/valid/self_referring_class_text.out"),
     );
 }
+
+#[test]
+fn objects_and_dynamic_values_have_the_same_text() {
+    assert_parity(
+        "dynamic_object_text",
+        include_str!("corpus/valid/dynamic_object_text.zrk"),
+        include_str!("corpus/valid/dynamic_object_text.out"),
+    );
+}

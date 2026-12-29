@@ -118,6 +118,11 @@ was removed.
 A class value that is already being printed around the current one renders as
 `<cycle>`. The same object twice side by side is printed twice.
 
+An `Object` renders its properties in the order they were added, as
+`{key: value, key: value}`, and a `Dynamic` value renders as the value it
+holds. Today a class instance held in either one renders as `<object>`, without
+calling its `to_string()`.
+
 ## Repetition
 
 `String * Integer` and `Integer * String` return a new repeated String:

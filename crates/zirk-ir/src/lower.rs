@@ -2455,6 +2455,16 @@ pub fn lower(program: &ast::Program, checked: &CheckedProgram) -> Module {
         // `Regex.parse` — the `ok` half; the handle comes from the existing
         // `zirk_regex_from_pattern`.
         ExternFn {
+            name: "zirk_rt_object_to_string".to_string(),
+            params: vec![IrType::ObjectAny],
+            return_type: IrType::String,
+        },
+        ExternFn {
+            name: "zirk_rt_dynamic_to_string".to_string(),
+            params: vec![IrType::Dynamic],
+            return_type: IrType::String,
+        },
+        ExternFn {
             name: "zirk_rt_render_path_contains".to_string(),
             params: vec![IrType::String, IrType::ObjectAny],
             return_type: IrType::Boolean,
@@ -40219,6 +40229,22 @@ impl<'a> FunctionLowering<'a> {
 
         if matches!(ty, IrType::Array(_) | IrType::List(_)) {
             return self.lower_collection_to_string(operand, ty, span);
+        }
+
+        if matches!(ty, IrType::ObjectAny | IrType::Dynamic) {
+            let callee = if ty == IrType::ObjectAny {
+                "zirk_rt_object_to_string"
+            } else {
+                "zirk_rt_dynamic_to_string"
+            };
+            return self.emit(
+                InstKind::Call {
+                    callee: callee.to_string(),
+                    args: vec![operand],
+                },
+                IrType::String,
+                span,
+            );
         }
 
         if let IrType::Enum(enum_id) = ty {

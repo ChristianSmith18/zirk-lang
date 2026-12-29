@@ -7885,7 +7885,9 @@ impl<'a> Checker<'a> {
             | Base::Dependent(_)
             | Base::Pin(_)
             | Base::Instance(_)
-            | Base::Singleton(_) => true,
+            | Base::Singleton(_)
+            | Base::Object
+            | Base::Dynamic => true,
             // A union prints the member it holds.
             Base::Union(id) => self.unions[id as usize]
                 .iter()
