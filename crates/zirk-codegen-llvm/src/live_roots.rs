@@ -797,7 +797,7 @@ unsafe fn unregistered_stores(
     values: &Values,
     registered: &[LLVMValueRef],
     layout: LLVMTargetDataRef,
-) -> Result<Vec<(LLVMValueRef, LLVMTypeRef, Vec<u32>)>, String> {
+) -> Result<Vec<(LLVMValueRef, u64)>, String> {
     unsafe {
         let refused = |what: &str| {
             Err(format!(
@@ -813,6 +813,24 @@ unsafe fn unregistered_stores(
             .into_iter()
             .take_while(|&instruction| instruction != push)
             .collect::<Vec<_>>();
+        // A union's storage is traced as the union it is, whatever the width of
+        // the pieces that are written into it.
+        let opening = instructions_of(blocks_of(function)[0]);
+        let mut union_tables = HashSet::new();
+        for &instruction in &opening {
+            if called_name(instruction) == Some(symbols::PUSH_UNION_ROOTS.as_bytes()) {
+                union_tables.insert(LLVMGetOperand(instruction, 0));
+            }
+        }
+        let unions = opening
+            .iter()
+            .filter(|&&instruction| !LLVMIsAStoreInst(instruction).is_null())
+            .filter(|&&instruction| {
+                slot_of(LLVMGetOperand(instruction, 1))
+                    .is_some_and(|slot| union_tables.contains(&slot))
+            })
+            .filter_map(|&instruction| slot_of(LLVMGetOperand(instruction, 0)))
+            .collect::<HashSet<_>>();
         let mut written = HashSet::new();
         for &instruction in &before {
             if !LLVMIsAStoreInst(instruction).is_null()
@@ -830,28 +848,39 @@ unsafe fn unregistered_stores(
                 }
                 let value = LLVMGetOperand(instruction, 0);
                 let into = LLVMGetOperand(instruction, 1);
-                if slot_of(into).is_none() || values.roots(value).is_empty() {
+                if slot_of(into).is_none_or(|slot| unions.contains(&slot))
+                    || values.roots(value).is_empty()
+                {
                     continue;
                 }
                 let Some((slot, offset)) = place_of(into, layout) else {
                     return refused("stores a reference at a computed place in its stack");
                 };
                 let ty = LLVMTypeOf(value);
-                let paths = if is_pointer(value) || is_integer(value) {
-                    vec![Vec::new()]
+                // Where in the stored value each word that may be a reference is.
+                let words = if is_pointer(value) {
+                    vec![0]
+                } else if is_integer(value) {
+                    if LLVMGetIntTypeWidth(ty) < 64 {
+                        return refused("stores part of a reference in its stack");
+                    }
+                    (0..words_of(value) as u64).map(|word| word * 8).collect()
                 } else {
                     pointer_fields(ty)
+                        .into_iter()
+                        .map(|path| {
+                            let indices = std::iter::once(0)
+                                .chain(path.into_iter().map(u64::from))
+                                .collect::<Vec<_>>();
+                            offset_of(ty, &indices, layout)
+                        })
+                        .collect()
                 };
-                for path in paths {
-                    let indices = std::iter::once(0)
-                        .chain(path.iter().map(|&index| u64::from(index)))
-                        .collect::<Vec<_>>();
-                    let into_it = if path.is_empty() {
-                        0
-                    } else {
-                        offset_of(ty, &indices, layout)
-                    };
+                for into_it in words {
                     let place = (slot, offset + into_it);
+                    if place.1 % 8 != 0 {
+                        return refused("stores a reference across words of its stack");
+                    }
                     if !listed.insert(place) {
                         continue;
                     }
@@ -863,7 +892,7 @@ unsafe fn unregistered_stores(
                     {
                         return refused("declares a slot after its frame");
                     }
-                    found.push((into, ty, path));
+                    found.push((into, into_it));
                 }
             }
         }
@@ -1193,20 +1222,16 @@ unsafe fn root_function(
         // The table is filled where the old one was registered.
         LLVMPositionBuilderBefore(builder, push);
         LLVMSetCurrentDebugLocation2(builder, LLVMInstructionGetDebugLoc(push));
-        for (address, ty, path) in hidden {
+        for (address, into_it) in hidden {
             let mut address = entry_address(builder, address);
-            if !path.is_empty() {
-                let index = LLVMInt32TypeInContext(context);
-                let mut indices = std::iter::once(0)
-                    .chain(path)
-                    .map(|at| LLVMConstInt(index, at.into(), 0))
-                    .collect::<Vec<_>>();
+            if into_it > 0 {
+                let mut at = LLVMConstInt(LLVMInt64TypeInContext(context), into_it, 0);
                 address = LLVMBuildInBoundsGEP2(
                     builder,
-                    ty,
+                    LLVMInt8TypeInContext(context),
                     address,
-                    indices.as_mut_ptr(),
-                    indices.len() as u32,
+                    &mut at,
+                    1,
                     c"held".as_ptr(),
                 );
             }
@@ -1333,6 +1358,7 @@ mod tests {
         let ir = format!(
             "declare void @zirk_rt_push_frame(ptr, i64)\n\
              declare void @zirk_rt_pop_frame()\n\
+             declare void @zirk_rt_push_union_roots(ptr, i64)\n\
              declare ptr @make()\n\
              declare {{ i1, ptr }} @maybe()\n\
              declare void @work()\n\
@@ -1555,6 +1581,32 @@ mod tests {
              }\n",
         );
         assert!(ir.contains("inttoptr i64 %gathered to ptr"), "{ir}");
+    }
+
+    #[test]
+    fn a_piece_of_a_reference_written_into_a_union_is_left_to_the_union() {
+        let ir = rooted(
+            "define void @f() {\n\
+             entry:\n\
+             %union = alloca [8 x i8], align 8\n\
+             %unions = alloca [1 x { ptr, ptr, ptr }]\n\
+             %frame = alloca [4 x ptr]\n\
+             call void @zirk_rt_push_frame(ptr %frame, i64 0)\n\
+             store ptr %union, ptr %unions\n\
+             call void @zirk_rt_push_union_roots(ptr %unions, i64 1)\n\
+             %made = call ptr @make()\n\
+             %number = ptrtoint ptr %made to i64\n\
+             %high = lshr i64 %number, 8\n\
+             %byte = trunc i64 %high to i8\n\
+             %into = getelementptr i8, ptr %union, i64 1\n\
+             store i8 %byte, ptr %into\n\
+             %other = call ptr @make()\n\
+             call void @take(ptr %union)\n\
+             call void @zirk_rt_pop_frame()\n\
+             ret void\n\
+             }\n",
+        );
+        assert!(!ir.contains("store ptr null, ptr %into"), "{ir}");
     }
 
     #[test]
