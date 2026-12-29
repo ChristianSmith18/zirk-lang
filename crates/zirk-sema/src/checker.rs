@@ -9866,6 +9866,13 @@ impl<'a> Checker<'a> {
         (expected.into_iter().zip(args).collect(), Some(instance))
     }
 
+    /// `Error` and `Throwable` declare requirements only, so a method that
+    /// is still theirs has no body.
+    fn is_throwable_requirement(&self, owner: u32) -> bool {
+        self.native_exceptions
+            .is_some_and(|native| owner == native.error || owner == native.throwable)
+    }
+
     /// Checks that a class supplies every required attribute and
     /// `abstract fn` an `abstract class` declares.
     ///
@@ -9924,7 +9931,7 @@ impl<'a> Checker<'a> {
             // own declaration instead of the right `MISSING_IMPLEMENTATION`.
             let supplied = self.classes[class as usize]
                 .method(&method.name)
-                .filter(|m| m.owner != abstract_id)
+                .filter(|m| m.owner != abstract_id && !self.is_throwable_requirement(m.owner))
                 .cloned();
             let Some(supplied) = supplied else {
                 self.error(

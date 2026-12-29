@@ -159,9 +159,6 @@ closed
 
 These are bugs in the compiler, not rules of Zirk.
 
-An exception class that leaves out `message()`, `code()`, or `cause()` passes
-the check and then makes the compiler panic. Write all four methods.
-
 `a < b` followed later in the file by `> (` is read as type arguments and gives
 E0301. Store the parenthesized value in a variable first.
 

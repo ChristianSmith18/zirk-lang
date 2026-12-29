@@ -13939,10 +13939,20 @@ fn a_nullable_handle_is_reported_and_never_read_as_present() {
 
 #[test]
 fn a_throwable_that_lacks_a_method_is_reported() {
-    let output = rejected("class Mine implements Throwable { construct() {} }\nfn main(): Void {}");
-    assert!(
-        output.contains("does not implement `stack_trace`"),
-        "{output}"
+    for base in ["Throwable", "RuntimeError"] {
+        let output = rejected(&format!(
+            "class Mine implements {base} {{ construct() {{}} }}\nfn main(): Void {{}}"
+        ));
+        for method in ["message", "code", "cause", "stack_trace"] {
+            let expected = format!("does not implement `{method}`");
+            assert!(output.contains(&expected), "{output}");
+        }
+    }
+    accepted(
+        "class Mine implements Throwable { construct() {} message(): String { return \"m\"; } \
+         code(): String { return \"c\"; } cause(): Error? { return null; } \
+         stack_trace(): StackTrace { return StackTrace(); } }\n\
+         class Child extends Mine { construct() { super(); } }\nfn main(): Void {}",
     );
 }
 
