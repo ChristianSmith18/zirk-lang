@@ -3,12 +3,12 @@
 //!
 //! # Hashing
 //!
-//! Text, aggregate and long keys are hashed with the standard library's keyed
-//! SipHash, under a secret chosen for each process. Keys of up to two words are
-//! hashed with two folded multiplications under the same kind of secret, which
-//! is far cheaper. Colliding keys cannot be computed in advance without the
-//! secret; should insertion ever meet a probe sequence far longer than chance
-//! produces, the table moves to SipHash for good.
+//! Aggregate and long keys are hashed with the standard library's keyed
+//! SipHash, under a secret chosen for each process. Text and keys of up to two
+//! words are hashed with folded multiplications under the same kind of secret,
+//! which is far cheaper. Colliding keys cannot be computed in advance without
+//! the secret; should insertion ever meet a probe sequence far longer than
+//! chance produces, the table moves to SipHash for good.
 
 use std::borrow::Cow;
 use std::ffi::c_void;
@@ -157,7 +157,8 @@ impl Table {
         };
         let secret = RandomState::new();
         let seeds = [secret.hash_one(0_u8), secret.hash_one(1_u8) | 1];
-        let keyed = !matches!(kind, KeyKind::Raw { size } if size <= 16);
+        let keyed =
+            !matches!(kind, KeyKind::Text) && !matches!(kind, KeyKind::Raw { size } if size <= 16);
         let word = matches!(
             kind,
             KeyKind::Raw {
@@ -211,9 +212,54 @@ impl Table {
                 fold(hash ^ self.seeds[0], MIX)
             }
             Key::Raw(bytes) => self.secret.hash_one(bytes),
+            Key::Text(text) if !self.keyed => self.text_hash(text),
             Key::Text(text) => self.secret.hash_one(text),
             Key::Composite(key) => self.secret.hash_one(key),
         }
+    }
+
+    /// The cheap hash of a text key. Each step multiplies a word of the text
+    /// mixed with a secret by another mixed with the state, which begins as the
+    /// product of a second secret, with the length, and the first. A product
+    /// only forgets a word when one of its factors is zero, and making a factor
+    /// zero, or two states agree, takes knowing the secrets.
+    #[inline]
+    fn text_hash(&self, text: Option<&str>) -> u64 {
+        let [seed, multiplier] = self.seeds;
+        let Some(text) = text else {
+            return fold(seed, MIX);
+        };
+        let bytes = text.as_bytes();
+        let len = bytes.len();
+        let word = |at: usize| word_of(&bytes[at..at + 8]);
+        let half = |at: usize| {
+            u64::from(u32::from_ne_bytes(
+                bytes[at..at + 4].try_into().expect("four bytes"),
+            ))
+        };
+        // Multiplied in, so that no word of the text can undo the length.
+        let mut state = fold(seed ^ len as u64, multiplier);
+        // The two words of the last step read the end of the text, overlapping
+        // when it is short. With the length they tell every text apart.
+        let (first, second) = if len > 16 {
+            let mut at = 0;
+            while len - at > 16 {
+                state = fold(word(at) ^ multiplier, word(at + 8) ^ state);
+                at += 16;
+            }
+            (word(len - 16), word(len - 8))
+        } else if len >= 8 {
+            (word(0), word(len - 8))
+        } else if len >= 4 {
+            (half(0), half(len - 4))
+        } else if len > 0 {
+            let [low, middle, high] = [bytes[0], bytes[len / 2], bytes[len - 1]].map(u64::from);
+            (low << 16 | middle << 8 | high, 0)
+        } else {
+            (0, 0)
+        };
+        let hash = fold(first ^ multiplier, second ^ state);
+        fold(hash ^ seed, MIX)
     }
 
     #[inline(always)]
@@ -331,7 +377,7 @@ impl Table {
             return Err(());
         }
         if (self.used + 1) * 2 > self.index.len() {
-            self.rebuild()?;
+            self.rebuild(false)?;
         }
         self.entries.try_reserve(self.stride).map_err(|_| ())?;
         if !self.removed.is_empty() {
@@ -364,7 +410,7 @@ impl Table {
     #[inline(never)]
     fn switch_to_keyed_hash(&mut self) {
         self.keyed = true;
-        if self.rebuild().is_err() {
+        if self.rebuild(true).is_err() {
             // The old index is still in place, and still of use.
             self.keyed = false;
         }
@@ -526,7 +572,10 @@ impl Table {
     }
 
     /// Makes an index with room to grow and closes the gaps removals left.
-    fn rebuild(&mut self) -> Result<(), ()> {
+    ///
+    /// `rehash` says that the hash of the table has changed, so that the one a
+    /// text entry holds is no longer its key's.
+    fn rebuild(&mut self, rehash: bool) -> Result<(), ()> {
         let slots = ((self.live + 1) * 3).next_power_of_two().max(8);
         if slots > 1 << 31 {
             return Err(());
@@ -555,6 +604,11 @@ impl Table {
                 KeyKind::Raw { size } => {
                     let words = self.entry(entry).as_ptr().cast::<u8>();
                     self.hash(Key::Raw(unsafe { std::slice::from_raw_parts(words, size) }))
+                }
+                KeyKind::Text if rehash => {
+                    let hash = self.hash(self.key_of(entry));
+                    self.entries[entry * self.stride] = hash;
+                    hash
                 }
                 KeyKind::Text | KeyKind::Composite => self.entry(entry)[0],
             };
@@ -735,6 +789,74 @@ mod tests {
         }
         table.clear();
         assert!(table.is_empty() && !table.contains(Key::Text(None)));
+    }
+
+    /// The farthest any entry of `table` sits from where its hash sends it.
+    fn longest_displacement(table: &Table) -> usize {
+        let mask = table.index.len() - 1;
+        table
+            .index
+            .iter()
+            .enumerate()
+            .filter(|&(_, &slot)| slot != 0 && slot != REMOVED)
+            .map(|(position, &slot)| {
+                let entry = (slot as usize & mask) - 1;
+                let home = table.hash(table.key_of(entry)) as usize & mask;
+                position.wrapping_sub(home) & mask
+            })
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Text keys that all land in one place move the table to the keyed hash,
+    /// which rehashes what it holds and spreads them.
+    #[test]
+    fn colliding_text_keys_move_the_table_to_the_keyed_hash() {
+        let mut table = Table::new(KeyKind::Text, 8);
+        assert!(!table.keyed);
+        let colliding: Vec<String> = (0..)
+            .map(|number| format!("key number {number}"))
+            .filter(|text| table.hash(Key::Text(Some(text))) & 0x3FF == 0)
+            .take(200)
+            .collect();
+        assert_eq!(table.insert(Key::Text(None), &word(7)), Ok(true));
+        for (number, text) in colliding.iter().enumerate() {
+            let key = Key::Text(Some(text));
+            assert_eq!(table.insert(key, &word(number as u64)), Ok(true));
+        }
+        assert!(table.keyed);
+        assert!(longest_displacement(&table) < LONG_PROBE);
+        assert_eq!(table.get(Key::Text(None)), Some(&word(7)[..]));
+        for (number, text) in colliding.iter().enumerate() {
+            let key = Key::Text(Some(text));
+            assert_eq!(table.get(key), Some(&word(number as u64)[..]));
+            assert_eq!(table.insert(key, &word(1)), Ok(false));
+        }
+        assert_eq!(table.len(), 201);
+    }
+
+    /// Texts that differ only in length, or in bytes the length of a step
+    /// could drop, hash apart.
+    #[test]
+    fn the_text_hash_reads_every_byte_and_the_length() {
+        let table = Table::new(KeyKind::Text, 0);
+        let mut texts = Vec::new();
+        for length in 0..70 {
+            let base = "\0".repeat(length);
+            for at in 0..length {
+                let mut changed = base.clone().into_bytes();
+                changed[at] = 1;
+                texts.push(String::from_utf8(changed).unwrap());
+            }
+            texts.push(base);
+        }
+        let mut hashes: Vec<u64> = texts
+            .iter()
+            .map(|text| table.hash(Key::Text(Some(text))))
+            .collect();
+        hashes.sort_unstable();
+        hashes.dedup();
+        assert_eq!(hashes.len(), texts.len());
     }
 
     /// Keys that all land in one place make the table give up its cheap hash.
