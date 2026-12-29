@@ -825,7 +825,9 @@ impl<'a> Parser<'a> {
                 continue;
             }
 
-            if self.report_if_from_another_phase() {
+            // A `parallel` block is a file-scope statement like any other,
+            // though its keyword is still listed under a later phase.
+            if !self.check_keyword(Keyword::Parallel) && self.report_if_from_another_phase() {
                 continue;
             }
 
