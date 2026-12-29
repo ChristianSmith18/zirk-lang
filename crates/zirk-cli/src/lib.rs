@@ -8,6 +8,7 @@
 #[cfg(not(target_arch = "wasm32"))]
 pub mod approvals;
 pub mod build_record;
+pub mod bundled;
 pub mod codes;
 pub mod component_templates;
 pub mod dependencies;

@@ -26,6 +26,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use zirk_ast::{Ident, ImportDecl, ImportName, ImportSource, Program};
 use zirk_diagnostics::{Diagnostic, DiagnosticSink, FileId, SourceFile, SourceMap, Span};
+use zirk_sema::bundled;
 use zirk_sema::isolation::{
     IsolatedNames, colliding_library_names, renames_for, settle_private_imports,
 };
@@ -241,14 +242,13 @@ fn load_standalone(
         .parent()
         .unwrap_or_else(|| Path::new("."))
         .to_path_buf();
-    let package_roots = standard_package_roots();
     let mut loader = Loader {
         sources: SourceMap::new(),
         units: Vec::new(),
         by_path: HashMap::new(),
         loading_stack: Vec::new(),
         overlay: &overlay,
-        package_roots: package_roots.clone(),
+        package_roots: HashMap::new(),
         local_root: local_root.clone(),
         isolated,
         sink,
@@ -263,7 +263,41 @@ fn load_standalone(
         type_only_files: HashSet::new(),
         module_roots: ModuleRoots {
             local_root,
-            packages: package_directories(&package_roots),
+            packages: HashMap::new(),
+            precompiled: HashMap::new(),
+            contents: HashMap::new(),
+        },
+        project: None,
+    })
+}
+
+/// Loads one bundled package and what it imports, without a program of the
+/// user's: `zirk api std.path`.
+pub fn load_bundled_package(package: &str, sink: &mut DiagnosticSink) -> Option<Crate> {
+    let relative = format!("{}/package.zrk", package.strip_prefix("std.")?);
+    bundled::source(&relative)?;
+    let overlay = HashMap::new();
+    let local_root = absolute_normalize(Path::new("."));
+    let mut loader = Loader {
+        sources: SourceMap::new(),
+        units: Vec::new(),
+        by_path: HashMap::new(),
+        loading_stack: Vec::new(),
+        overlay: &overlay,
+        package_roots: HashMap::new(),
+        local_root: local_root.clone(),
+        isolated: &IsolatedNames::new(),
+        sink,
+    };
+    loader.load_bundled(&relative, None)?;
+    loader.load_collection_pipeline()?;
+    Some(Crate {
+        sources: loader.sources,
+        units: loader.units,
+        type_only_files: HashSet::new(),
+        module_roots: ModuleRoots {
+            local_root,
+            packages: HashMap::new(),
             precompiled: HashMap::new(),
             contents: HashMap::new(),
         },
@@ -320,8 +354,7 @@ fn load_with_project(
     {
         sources.packages_without_native_call.insert("local".into());
     }
-    let mut package_roots = standard_package_roots();
-    package_roots.extend(resolved_package_roots);
+    let package_roots = resolved_package_roots;
     let local_root = absolute_normalize(root);
     let mut loader = Loader {
         sources,
@@ -438,41 +471,6 @@ fn isolating_library_names(
     load(&isolated, &mut DiagnosticSink::new())
 }
 
-/// Compiler-owned package roots are ordinary Zirk source trees bundled with
-/// the toolchain. They enter the same graph as a user package, but their
-/// logical identity is fixed and their trusted host bindings remain governed
-/// by `zirk_sema::stdlib` rather than source syntax.
-fn standard_package_roots() -> HashMap<String, PathBuf> {
-    [
-        "io",
-        "environment",
-        "http",
-        "json",
-        "net",
-        "path",
-        "fs",
-        "collections",
-        "time",
-        "terminal",
-        "testing",
-        "sync",
-        "system",
-        "process",
-    ]
-    .into_iter()
-    .map(|package| {
-        let entry = absolute_normalize(
-            &PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join(format!("../../stdlib/std/{package}/package.zrk")),
-        );
-        (
-            format!("std.{package}"),
-            std::fs::canonicalize(&entry).unwrap_or(entry),
-        )
-    })
-    .collect()
-}
-
 /// Whether the manifest of the package entered through `entry` requires
 /// `native.call`.
 fn requires_native_call(entry: &Path) -> bool {
@@ -482,67 +480,6 @@ fn requires_native_call(entry: &Path) -> bool {
         .find(|manifest| manifest.is_file())
         .and_then(|manifest| project::read_manifest(&manifest).ok())
         .is_some_and(|manifest| manifest.requires.contains(&project::Capability::NativeCall))
-}
-
-/// Bundled source stays available to the browser/WASM frontend without a
-/// filesystem read. Native loading uses the same text, so the package graph is
-/// identical across targets.
-fn standard_source(path: &Path) -> Option<&'static str> {
-    let directory =
-        absolute_normalize(&PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../stdlib/std"));
-    let relative = path
-        .strip_prefix(&directory)
-        .ok()?
-        .to_string_lossy()
-        .replace('\\', "/");
-    match relative.as_str() {
-        "io/package.zrk" => Some(include_str!("../../../stdlib/std/io/package.zrk")),
-        "io/stdin.zrk" => Some(include_str!("../../../stdlib/std/io/stdin.zrk")),
-        "io/stdout.zrk" => Some(include_str!("../../../stdlib/std/io/stdout.zrk")),
-        "io/stderr.zrk" => Some(include_str!("../../../stdlib/std/io/stderr.zrk")),
-        "environment/package.zrk" => {
-            Some(include_str!("../../../stdlib/std/environment/package.zrk"))
-        }
-        "environment/environment.zrk" => Some(include_str!(
-            "../../../stdlib/std/environment/environment.zrk"
-        )),
-        "http/package.zrk" => Some(include_str!("../../../stdlib/std/http/package.zrk")),
-        "http/http.zrk" => Some(include_str!("../../../stdlib/std/http/http.zrk")),
-        "json/package.zrk" => Some(include_str!("../../../stdlib/std/json/package.zrk")),
-        "json/json.zrk" => Some(include_str!("../../../stdlib/std/json/json.zrk")),
-        "json/stream.zrk" => Some(include_str!("../../../stdlib/std/json/stream.zrk")),
-        "json/stream_package.zrk" => {
-            Some(include_str!("../../../stdlib/std/json/stream_package.zrk"))
-        }
-        "net/package.zrk" => Some(include_str!("../../../stdlib/std/net/package.zrk")),
-        "net/tcp.zrk" => Some(include_str!("../../../stdlib/std/net/tcp.zrk")),
-        "net/dns.zrk" => Some(include_str!("../../../stdlib/std/net/dns.zrk")),
-        "net/address.zrk" => Some(include_str!("../../../stdlib/std/net/address.zrk")),
-        "net/tls.zrk" => Some(include_str!("../../../stdlib/std/net/tls.zrk")),
-        "net/udp.zrk" => Some(include_str!("../../../stdlib/std/net/udp.zrk")),
-        "net/local.zrk" => Some(include_str!("../../../stdlib/std/net/local.zrk")),
-        "net/options.zrk" => Some(include_str!("../../../stdlib/std/net/options.zrk")),
-        "net/cause.zrk" => Some(include_str!("../../../stdlib/std/net/cause.zrk")),
-        "net/interfaces.zrk" => Some(include_str!("../../../stdlib/std/net/interfaces.zrk")),
-        "path/package.zrk" => Some(include_str!("../../../stdlib/std/path/package.zrk")),
-        "path/path.zrk" => Some(include_str!("../../../stdlib/std/path/path.zrk")),
-        "process/package.zrk" => Some(include_str!("../../../stdlib/std/process/package.zrk")),
-        "system/package.zrk" => Some(include_str!("../../../stdlib/std/system/package.zrk")),
-        "fs/package.zrk" => Some(include_str!("../../../stdlib/std/fs/package.zrk")),
-        "fs/fs.zrk" => Some(include_str!("../../../stdlib/std/fs/fs.zrk")),
-        "terminal/package.zrk" => Some(include_str!("../../../stdlib/std/terminal/package.zrk")),
-        "terminal/terminal.zrk" => Some(include_str!("../../../stdlib/std/terminal/terminal.zrk")),
-        "collections/package.zrk" => {
-            Some(include_str!("../../../stdlib/std/collections/package.zrk"))
-        }
-        "collections/pipeline.zrk" => {
-            Some(include_str!("../../../stdlib/std/collections/pipeline.zrk"))
-        }
-        "time/package.zrk" => Some(include_str!("../../../stdlib/std/time/package.zrk")),
-        "sync/package.zrk" => Some(include_str!("../../../stdlib/std/sync/package.zrk")),
-        "testing/package.zrk" => Some(include_str!("../../../stdlib/std/testing/package.zrk")),
-        _ => None,
-    }
 }
 
 struct Loader<'a> {
@@ -595,7 +532,7 @@ impl Loader<'_> {
             .max_by_key(|(name, root)| (root.components().count(), *name != "local"));
         match (innermost, importer) {
             (Some((name, root)), _) => (name.to_owned(), root.to_path_buf()),
-            (None, Some(importer)) if !importer.package.starts_with("std.") => (
+            (None, Some(importer)) => (
                 importer.package.clone(),
                 PathBuf::from(&importer.package_root),
             ),
@@ -612,42 +549,12 @@ impl Loader<'_> {
         let path = absolute_normalize(path);
         let (path, identity_path) = self.authorize_path(&path, authorized_root, from)?;
 
-        if let Some(cycle_start) = self
-            .loading_stack
-            .iter()
-            .position(|entry| entry.path == identity_path)
-        {
-            let cycle = &self.loading_stack[cycle_start..];
-            if cycle.iter().any(|entry| entry.has_executable_body) {
-                let mut paths: Vec<_> = cycle
-                    .iter()
-                    .map(|entry| entry.path.display().to_string())
-                    .collect();
-                paths.push(identity_path.display().to_string());
-                let message = format!(
-                    "executable module initialization cycle: {}",
-                    paths.join(" -> ")
-                );
-                let mut diagnostic = Diagnostic::error(codes::IMPORT_CYCLE, message)
-                    .with_cause("at least one file in this import cycle has file-scope statements")
-                    .with_help("break the cycle or move shared declarations into a declaration-only module");
-                if let Some((file, span)) = from {
-                    let span = zirk_diagnostics::Span::in_file(file, span.start, span.end);
-                    diagnostic = diagnostic
-                        .at(self.sources.location(span))
-                        .with_snippet(self.sources.snippet(span));
-                }
-                self.sink.emit(diagnostic);
-            }
-            return Some(());
-        }
-
-        if self.by_path.contains_key(&identity_path) {
+        if self.already_loaded(&identity_path, from) {
             return Some(());
         }
 
         let overlaid = self.overlay.get(&path).cloned();
-        let read = match overlaid.or_else(|| standard_source(&path).map(str::to_owned)) {
+        let read = match overlaid {
             Some(text) => Ok(text),
             None => std::fs::read_to_string(&path),
         };
@@ -683,13 +590,128 @@ impl Loader<'_> {
             .display()
             .to_string()
             .replace(['/', '\\'], ".");
-        let mut source = SourceFile::new(path.display().to_string(), text);
-        source.set_identity(zirk_diagnostics::SourceIdentity {
-            package: package.clone(),
+        let identity = zirk_diagnostics::SourceIdentity {
+            package,
             canonical_module_path,
             written_path: path.display().to_string(),
             package_root: package_root.display().to_string(),
-        });
+        };
+        self.add(path, identity_path, text, identity)
+    }
+
+    /// Loads a file of the bundled library by its path below `stdlib/std`, and
+    /// everything it imports. Only the loader decides that a file is bundled:
+    /// an import of a `std.` package, or a relative import written by a bundled
+    /// file. Its text comes from the toolchain, never from disk.
+    fn load_bundled(
+        &mut self,
+        relative: &str,
+        from: Option<(FileId, zirk_diagnostics::Span)>,
+    ) -> Option<()> {
+        let name = bundled::name(relative);
+        let path = PathBuf::from(&name);
+        if self.already_loaded(&path, from) {
+            return Some(());
+        }
+        let Some((text, (package, module))) = bundled::source(relative).zip(
+            relative
+                .strip_suffix(".zrk")
+                .and_then(|module| module.split_once('/')),
+        ) else {
+            self.sink.emit(Diagnostic::error(
+                codes::UNREADABLE_FILE,
+                format!("this toolchain does not carry `{name}`"),
+            ));
+            return None;
+        };
+        let identity = zirk_diagnostics::SourceIdentity {
+            package: format!("std.{package}"),
+            canonical_module_path: module.replace('/', "."),
+            written_path: name,
+            package_root: bundled::name(package),
+        };
+        self.add(path.clone(), path, text.to_owned(), identity)
+    }
+
+    /// Loads what a relative import or a re-export in `file` names.
+    fn load_relative(
+        &mut self,
+        written: &str,
+        file: FileId,
+        span: zirk_diagnostics::Span,
+        directory: &Path,
+        import_root: &Path,
+    ) -> Option<()> {
+        let from = Some((file, span));
+        match self.bundled_target(file, written) {
+            Some(relative) => self.load_bundled(&relative, from),
+            None => self.load(&directory.join(format!("{written}.zrk")), from, import_root),
+        }
+    }
+
+    /// The bundled file a relative path written in `file` names, when `file` is
+    /// bundled.
+    fn bundled_target(&self, file: FileId, written: &str) -> Option<String> {
+        let source = self.sources.file(file);
+        if !source.identity()?.package.starts_with("std.") {
+            return None;
+        }
+        let (directory, _) = bundled::relative(source.name())?.rsplit_once('/')?;
+        let target = written.strip_prefix("./").unwrap_or(written);
+        Some(format!("{directory}/{target}.zrk"))
+    }
+
+    /// Whether the file is loaded already, or is being loaded: an import cycle,
+    /// reported here when it would run code.
+    fn already_loaded(
+        &mut self,
+        identity_path: &Path,
+        from: Option<(FileId, zirk_diagnostics::Span)>,
+    ) -> bool {
+        if let Some(cycle_start) = self
+            .loading_stack
+            .iter()
+            .position(|entry| entry.path == identity_path)
+        {
+            let cycle = &self.loading_stack[cycle_start..];
+            if cycle.iter().any(|entry| entry.has_executable_body) {
+                let mut paths: Vec<_> = cycle
+                    .iter()
+                    .map(|entry| entry.path.display().to_string())
+                    .collect();
+                paths.push(identity_path.display().to_string());
+                let message = format!(
+                    "executable module initialization cycle: {}",
+                    paths.join(" -> ")
+                );
+                let mut diagnostic = Diagnostic::error(codes::IMPORT_CYCLE, message)
+                    .with_cause("at least one file in this import cycle has file-scope statements")
+                    .with_help("break the cycle or move shared declarations into a declaration-only module");
+                if let Some((file, span)) = from {
+                    let span = zirk_diagnostics::Span::in_file(file, span.start, span.end);
+                    diagnostic = diagnostic
+                        .at(self.sources.location(span))
+                        .with_snippet(self.sources.snippet(span));
+                }
+                self.sink.emit(diagnostic);
+            }
+            return true;
+        }
+
+        self.by_path.contains_key(identity_path)
+    }
+
+    /// Parses a source and follows its imports.
+    fn add(
+        &mut self,
+        path: PathBuf,
+        identity_path: PathBuf,
+        text: String,
+        identity: zirk_diagnostics::SourceIdentity,
+    ) -> Option<()> {
+        let package = identity.package.clone();
+        let mut source = SourceFile::new(path.display().to_string(), text);
+        source.set_identity(identity);
         let file = self.sources.add(source);
         self.by_path.insert(identity_path.clone(), file);
 
@@ -753,24 +775,15 @@ impl Loader<'_> {
                     path: written,
                     span,
                 } => {
-                    self.load(
-                        &directory.join(format!("{written}.zrk")),
-                        Some((file, *span)),
-                        &import_root,
-                    );
+                    self.load_relative(written, file, *span, &directory, &import_root);
                 }
                 ImportSource::Package { path, span } => {
                     let package = path.split("::").next().unwrap_or(path).to_string();
                     if zirk_sema::stdlib::standard_module(path).is_some() {
-                        if let Some(root) = self.package_roots.get(&package).cloned() {
-                            let package_root = root.parent().unwrap_or_else(|| Path::new("."));
-                            self.load(&root, Some((file, *span)), package_root);
+                        if let Some(name) = package.strip_prefix("std.") {
+                            self.load_bundled(&format!("{name}/package.zrk"), Some((file, *span)));
                             if path == "std.json::stream" {
-                                self.load(
-                                    &package_root.join("stream_package.zrk"),
-                                    Some((file, *span)),
-                                    package_root,
-                                );
+                                self.load_bundled("json/stream_package.zrk", Some((file, *span)));
                             }
                         }
                         continue;
@@ -799,9 +812,19 @@ impl Loader<'_> {
             }
         }
         for reexport in &program.module_reexports.clone() {
-            let target = directory.join(format!("{}.zrk", reexport.source_path));
-            self.load(&target, Some((file, reexport.span)), &import_root);
-            let target = self.authorized_identity_path(&target);
+            self.load_relative(
+                &reexport.source_path,
+                file,
+                reexport.span,
+                &directory,
+                &import_root,
+            );
+            let target = match self.bundled_target(file, &reexport.source_path) {
+                Some(relative) => Some(PathBuf::from(bundled::name(&relative))),
+                None => self.authorized_identity_path(
+                    &directory.join(format!("{}.zrk", reexport.source_path)),
+                ),
+            };
             if let Some(target) = target
                 && let Some(target_file) = self.by_path.get(&target)
                 && let Some(target_program) = self
@@ -835,11 +858,7 @@ impl Loader<'_> {
         {
             return Some(());
         }
-        let Some(package) = self.package_roots.get("std.collections").cloned() else {
-            return Some(());
-        };
-        let root = package.parent()?.to_path_buf();
-        self.load(&root.join("pipeline.zrk"), None, &root)
+        self.load_bundled("collections/pipeline.zrk", None)
     }
 
     /// Returns the normalized source path and canonical identity key only when
@@ -999,8 +1018,7 @@ mod tests {
 
     #[test]
     fn local_network_source_is_bundled_with_the_standard_package() {
-        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../stdlib/std/net/local.zrk");
-        let source = standard_source(&absolute_normalize(&path)).unwrap();
+        let source = bundled::source("net/local.zrk").unwrap();
         assert!(source.contains("package std.net.local;"));
         assert!(source.contains("share class LocalStream"));
         assert!(source.contains("share class LocalListener"));
@@ -1009,9 +1027,7 @@ mod tests {
 
     #[test]
     fn network_interfaces_source_is_bundled_with_the_standard_package() {
-        let path =
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../stdlib/std/net/interfaces.zrk");
-        let source = standard_source(&absolute_normalize(&path)).unwrap();
+        let source = bundled::source("net/interfaces.zrk").unwrap();
         assert!(source.contains("package std.net.interfaces;"));
         assert!(source.contains("share class NetworkInterfaceAddress"));
         assert!(source.contains("network.inspect.interfaces"));
@@ -1020,14 +1036,11 @@ mod tests {
 
     #[test]
     fn filesystem_and_path_packages_are_bundled_and_resolve_from_official_roots() {
-        let std_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../stdlib/std");
-        let path_source = standard_source(&absolute_normalize(&std_root.join("path/path.zrk")))
-            .expect("bundled std.path source");
-        let fs_source = standard_source(&absolute_normalize(&std_root.join("fs/fs.zrk")))
-            .expect("bundled std.fs source");
+        let path_source = bundled::source("path/path.zrk").expect("bundled std.path source");
+        let fs_source = bundled::source("fs/fs.zrk").expect("bundled std.fs source");
         assert!(path_source.contains("share class Path"));
         assert!(fs_source.contains("share class File implements Resource<FileResourceError>"));
-        assert_eq!(standard_package_roots().len(), 14);
+        assert_eq!(bundled::packages().count(), 14);
         assert!(zirk_sema::stdlib::standard_module("std.collections").is_some());
         assert!(zirk_sema::stdlib::standard_module("std.path::path").is_some());
         assert!(zirk_sema::stdlib::standard_module("std.fs::fs").is_some());
@@ -1072,11 +1085,8 @@ mod tests {
 
     #[test]
     fn collections_package_is_bundled_and_exports_the_canonical_builtin_aliases() {
-        let std_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../stdlib/std");
-        let source = standard_source(&absolute_normalize(
-            &std_root.join("collections/package.zrk"),
-        ))
-        .expect("bundled std.collections source");
+        let source =
+            bundled::source("collections/package.zrk").expect("bundled std.collections source");
 
         for declaration in [
             "share type Array<T> = Array<T>;",

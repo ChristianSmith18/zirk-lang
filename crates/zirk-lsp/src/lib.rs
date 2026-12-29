@@ -383,6 +383,15 @@ fn workspace_edit(
 ) -> Option<WorkspaceEdit> {
     let mut grouped: HashMap<Url, Vec<TextEdit>> = HashMap::new();
     for edit in edits {
+        if edit
+            .location
+            .path
+            .to_str()
+            .and_then(zirk_sema::bundled::relative)
+            .is_some()
+        {
+            return None;
+        }
         grouped
             .entry(Url::from_file_path(edit.location.path).ok()?)
             .or_default()
@@ -478,7 +487,7 @@ fn completion_items(
                 Some(serde_json::json!({
                     "originUri": origin_uri,
                     "originVersion": document_version,
-                    "declarationUri": Url::from_file_path(&declaration.path).ok()?,
+                    "declarationUri": source_url(&declaration.path)?,
                     "start": declaration.span.start,
                     "end": declaration.span.end,
                 }))
@@ -875,7 +884,7 @@ fn workspace_symbols(
                 tags: None,
                 deprecated: None,
                 location: Location {
-                    uri: Url::from_file_path(source.name()).ok()?,
+                    uri: source_url(source.name())?,
                     range: source_range(source, symbol.selection_span),
                 },
                 container_name: None,
@@ -941,10 +950,24 @@ fn inferred_type_hints(
         .collect()
 }
 
+/// The URL of a source by its name. A bundled file is not on disk, so it opens
+/// as its read-only copy.
+fn source_url(name: impl AsRef<Path>) -> Option<Url> {
+    let name = name.as_ref();
+    match name.to_str() {
+        Some(name) => Url::from_file_path(zirk_cli::bundled::path_to_open(name)).ok(),
+        None => Url::from_file_path(name).ok(),
+    }
+}
+
+fn is_library_copy(uri: &Url) -> bool {
+    uri.to_file_path()
+        .is_ok_and(|path| zirk_cli::bundled::is_copy(&path))
+}
+
 fn file_id_for_uri(sources: &SourceMap, uri: &Url) -> Option<FileId> {
     sources.files().find_map(|(id, file)| {
-        Url::from_file_path(file.name())
-            .ok()
+        source_url(file.name())
             .filter(|candidate| candidate == uri)
             .map(|_| id)
     })
@@ -1206,7 +1229,7 @@ fn to_lsp_diagnostic(diag: &ZirkDiagnostic) -> (Option<String>, Diagnostic) {
                 let uri = if related.location.file.starts_with("zirk-package://") {
                     Url::parse(&related.location.file).ok()?
                 } else {
-                    Url::from_file_path(&related.location.file).ok()?
+                    source_url(&related.location.file)?
                 };
                 let snippet = related.snippet.as_ref();
                 let line = related.location.line.saturating_sub(1);
@@ -2129,9 +2152,9 @@ impl Backend {
         for diagnostic in &fallback.diagnostics {
             let (file, lsp) = to_lsp_diagnostic(diagnostic);
             let target = file
-                .and_then(|file| Url::from_file_path(&file).ok())
+                .and_then(|file| source_url(&file))
                 .unwrap_or_else(|| uri.clone());
-            if target == *uri {
+            if target == *uri && !is_library_copy(&target) {
                 diagnostics.push(lsp);
             }
         }
@@ -2376,8 +2399,13 @@ impl Backend {
         for diagnostic in &analysis.diagnostics {
             let (file, lsp) = to_lsp_diagnostic(diagnostic);
             let target = file
-                .and_then(|file| Url::from_file_path(&file).ok())
+                .and_then(|file| source_url(&file))
                 .unwrap_or_else(|| uri.clone());
+            // A copy of the bundled library opened by itself is not a program
+            // of the user's, so it has nothing to report.
+            if is_library_copy(&target) {
+                continue;
+            }
             by_uri.entry(target).or_default().push(lsp);
         }
 
@@ -3008,7 +3036,7 @@ impl LanguageServer for Backend {
         let Some(location) = result else {
             return Ok(None);
         };
-        let Ok(uri) = Url::from_file_path(location.path) else {
+        let Ok(uri) = source_url(location.path).ok_or(()) else {
             return Ok(None);
         };
         Ok(Some(GotoDefinitionResponse::Scalar(Location {
@@ -3054,7 +3082,7 @@ impl LanguageServer for Backend {
         let Some(location) = result else {
             return Ok(None);
         };
-        let Ok(uri) = Url::from_file_path(location.path) else {
+        let Ok(uri) = source_url(location.path).ok_or(()) else {
             return Ok(None);
         };
         Ok(Some(GotoTypeDefinitionResponse::Scalar(Location {
@@ -3265,7 +3293,7 @@ impl LanguageServer for Backend {
             .into_iter()
             .filter_map(|item| {
                 Some(Location {
-                    uri: Url::from_file_path(item.location.path).ok()?,
+                    uri: source_url(item.location.path)?,
                     range: lsp_range(item.location.range),
                 })
             })
@@ -3573,6 +3601,17 @@ mod tests {
     }
 
     const EXAMPLE: &str = "import { stdout } from std.io;\n\nfn square(n: Int32) {\n    return n * n;\n}\n\nfn main() {\n    stdout.println(square(7));\n}\nmain();\n";
+
+    #[test]
+    fn a_bundled_source_opens_as_a_file_with_the_same_text() {
+        let url = source_url(zirk_sema::bundled::name("io/stdout.zrk")).unwrap();
+        assert!(is_library_copy(&url));
+        let text = std::fs::read_to_string(url.to_file_path().unwrap()).unwrap();
+        assert_eq!(
+            Some(text.as_str()),
+            zirk_sema::bundled::source("io/stdout.zrk")
+        );
+    }
 
     #[test]
     fn lsp_resolves_the_std_net_namespace_form() {

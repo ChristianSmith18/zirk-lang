@@ -10,6 +10,12 @@ A usable development installation must provide the Zirk frontend and its command
 
 The compiler specification intentionally does not mandate an unsafe universal shell installer. Official releases should publish platform-specific archives or packages with versions and integrity information. Building the repository from source is appropriate for compiler contributors, but it is not equivalent to a stable release install.
 
+## What an installed folder holds
+
+The tools in `bin/` need no checkout of the repository: the standard library is part of the compiler, and the runtime library `libzirk_runtime.a` must stay beside `zirk` in `bin/`. Move the folder as a whole. On macOS, libraries the system does not provide are in `lib/`, and native builds use Apple's `clang` and SDK from Xcode or the Command Line Tools.
+
+Diagnostics name a file of the bundled library as `<zirk>/stdlib/std/...`. Tools that must open one, such as go-to-definition in an editor, write a read-only copy under the user's cache directory (`~/Library/Caches/zirk/library` on macOS, `$XDG_CACHE_HOME` or `~/.cache` elsewhere). The compiler never reads those copies, so editing them changes nothing.
+
 ## Verify the command
 
 After following the instructions for your release, open a new terminal and ask the executable for help:

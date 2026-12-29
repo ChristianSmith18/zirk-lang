@@ -156,13 +156,14 @@ fn info_describes_locals_members_and_standard_library_symbols() {
     assert_eq!(path[1], "share class Path");
     assert_eq!(path[4], true);
     let definition = info(&dir, "main.zrk:9:29")["symbol"]["definition"]["file"].clone();
+    let definition = definition.as_str().unwrap();
     assert!(
         definition
-            .as_str()
-            .unwrap()
             .replace('\\', "/")
             .ends_with("stdlib/std/path/path.zrk")
     );
+    // A file an editor can open, not only a name.
+    assert!(std::path::Path::new(definition).is_file(), "{definition}");
 
     let narrowed = info(&dir, "main.zrk:13:26")["symbol"].clone();
     assert_eq!(narrowed["type"], "Int32 | String");
