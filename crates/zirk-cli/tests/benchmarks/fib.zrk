@@ -1,0 +1,10 @@
+import { stdin, stdout } from std.io;
+fn fib(n: Int64): Int64 {
+    if n < 2 { return n; }
+    return fib(n - 1) + fib(n - 2);
+}
+fn main(): Void {
+    inmut n: Int64 = Int64.parse(stdin.read_line() ?? "0") ?? 0;
+    stdout.println(fib(n));
+}
+main();

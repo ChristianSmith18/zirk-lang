@@ -312,6 +312,8 @@ pub fn emit_object_for_triple_with_optimization(
         .boxed());
     }
 
+    let kept_per_slot;
+    let mut module = module;
     if optimization.pipeline().is_some() {
         // A program that can see how long a reference is held keeps each one in
         // the frame as long as its variable does.
@@ -319,8 +321,17 @@ pub fn emit_object_for_triple_with_optimization(
             roots::write_roots_at_safepoints(module);
         } else {
             verify(module, &machine)?;
-            live_roots::root_live_values(module, &machine)
-                .map_err(|cause| compiler_bug("could not root the references", cause))?;
+            // What rooting by value cannot follow is rooted slot by slot, from
+            // the module as it was.
+            let untouched = module.clone();
+            if let Err(cause) = live_roots::root_live_values(module, &machine) {
+                if std::env::var_os("ZIRK_ROOT_REPORT").is_some() {
+                    eprintln!("zirk: roots kept per slot: {cause}");
+                }
+                kept_per_slot = untouched;
+                roots::write_roots_at_safepoints(&kept_per_slot);
+                module = &kept_per_slot;
+            }
         }
         // The layout is that of the native 64-bit runtime.
         if pointer_bytes == 8 && !triple.starts_with("wasm") {
