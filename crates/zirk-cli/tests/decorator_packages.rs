@@ -352,3 +352,47 @@ fn decorators_of_two_packages_can_share_a_name() {
         assert_eq!(text, "own\n[*in] add\n7\ntrace.run\n", "{from}");
     }
 }
+
+#[test]
+fn a_package_can_apply_its_own_wrappers_and_generate_codecs() {
+    let workspace = Workspace::new(
+        r#"package acme.trace;
+import { stdout } from std.io;
+import { JSONCodec } from std.json;
+
+fn enter(name: String): Void { stdout.println("enter " + name); }
+
+share fn dec Trace() { function(target) { match target.transform { Wrap(wrapper) => { match target.wrap {
+    Around(next) => { enter(target.name); return next(...); }
+    _ => {}
+} } _ => {} } } }
+
+@Trace share fn double(value: Int32): Int32 { return value * 2; }
+@Trace share fn same<T>(value: T): T { return value; }
+
+share class Point implements JSONCodec<Point> {
+    x: Int32;
+    construct(x: Int32) { this.x = x; }
+}
+"#,
+    );
+    workspace.pack();
+    let source = r#"import { Trace, double, same } from acme.trace;
+import { stdout } from std.io;
+@Trace fn triple(value: Int32): Int32 { return value * 3; }
+fn main(): Void {
+    stdout.println(double(2));
+    stdout.println(same<Int32>(5));
+    stdout.println(triple(3));
+}
+main();
+"#;
+    for from in ["trace", "trace.zpkg"] {
+        let (ran, text) = workspace.run(from, source);
+        assert!(ran, "{from}: {text}");
+        assert_eq!(
+            text, "enter double\n4\nenter same\n5\nenter triple\n9\n",
+            "{from}"
+        );
+    }
+}

@@ -1575,7 +1575,8 @@ pub fn create_from_project(root: &Path, output: &Path) -> Result<VerifiedArtifac
         let Some(identity) = source.identity() else {
             continue;
         };
-        if identity.package != "local" {
+        // Code the compiler generates or copies is not a file of the package.
+        if identity.package != "local" || source.generated_for().is_some() {
             continue;
         }
         let source_path = Path::new(source.name()).canonicalize().map_err(|error| {
@@ -1693,7 +1694,12 @@ fn build_generic_templates(
         let Some(identity) = source.identity() else {
             continue;
         };
-        if identity.package != "local" {
+        // A wrapper copy has the name and text of the file it comes from. Other
+        // generated code has no file.
+        let copied = source
+            .generated_for()
+            .is_none_or(|owner| frontend.sources.file(owner).name() == source.name());
+        if identity.package != "local" || !copied {
             continue;
         }
         let path = Path::new(source.name()).canonicalize().map_err(|error| {
