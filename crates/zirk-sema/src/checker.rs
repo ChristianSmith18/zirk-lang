@@ -16910,71 +16910,80 @@ impl<'a> Checker<'a> {
         (self.tuple_types.len() - 1) as u32
     }
 
+    /// A reference to one of the built-in generic types, without its `?`.
+    fn resolve_builtin_type_ref(&mut self, reference: &TypeRef) -> Option<Type> {
+        if reference.name == "Pointer" {
+            Some(self.resolve_pointer_type_ref(reference))
+        } else if reference.name == "Job" {
+            Some(self.resolve_job_type_ref(reference))
+        } else if reference.name == "Channel" {
+            Some(self.resolve_channel_type_ref(reference))
+        } else if reference.name == "Atomic" {
+            Some(self.resolve_atomic_type_ref(reference))
+        } else if reference.name == "Mutex" {
+            Some(self.resolve_mutex_type_ref(reference))
+        } else if reference.name == "Weak" {
+            Some(self.resolve_weak_type_ref(reference))
+        } else if reference.name == "NativeSlice" {
+            Some(self.resolve_native_slice_type_ref(reference, false))
+        } else if reference.name == "NativeSliceMut" {
+            Some(self.resolve_native_slice_type_ref(reference, true))
+        } else if reference.name == "Dependent" {
+            Some(self.resolve_dependent_type_ref(reference))
+        } else if reference.name == "Pin" {
+            Some(self.resolve_pin_type_ref(reference))
+        } else if reference.name == "Array" {
+            Some(self.resolve_array_type_ref(reference))
+        } else if reference.name == "List" {
+            Some(self.resolve_list_type_ref(reference))
+        } else if reference.name == "Deque" {
+            Some(self.resolve_deque_type_ref(reference))
+        } else if reference.name == "Queue" {
+            Some(self.resolve_queue_type_ref(reference))
+        } else if reference.name == "Stack" {
+            Some(self.resolve_stack_type_ref(reference))
+        } else if reference.name == "PriorityQueue" {
+            Some(self.resolve_sequence_type_ref(reference, "PriorityQueue"))
+        } else if reference.name == "Range" {
+            Some(self.resolve_range_type_ref(reference))
+        } else if reference.name == "Map" {
+            Some(self.resolve_map_type_ref(reference))
+        } else if reference.name == "Set" {
+            Some(self.resolve_set_type_ref(reference))
+        } else if reference.name == "Tuple" {
+            Some(self.resolve_tuple_type_ref(reference))
+        } else {
+            None
+        }
+    }
+
     /// One alternative of a type reference on its own — never a union; see
     /// [`Self::resolve_type`] for that.
     fn resolve_type_atom(&mut self, reference: &TypeRef) -> Type {
         if let Some(function) = &reference.function {
             return self.resolve_fn_type_ref(function, reference.nullable);
         }
-        if reference.name == "Pointer" {
-            return self.resolve_pointer_type_ref(reference);
-        }
-        if reference.name == "Job" {
-            return self.resolve_job_type_ref(reference);
-        }
-        if reference.name == "Channel" {
-            return self.resolve_channel_type_ref(reference);
-        }
-        if reference.name == "Atomic" {
-            return self.resolve_atomic_type_ref(reference);
-        }
-        if reference.name == "Mutex" {
-            return self.resolve_mutex_type_ref(reference);
-        }
-        if reference.name == "Weak" {
-            return self.resolve_weak_type_ref(reference);
-        }
-        if reference.name == "NativeSlice" {
-            return self.resolve_native_slice_type_ref(reference, false);
-        }
-        if reference.name == "NativeSliceMut" {
-            return self.resolve_native_slice_type_ref(reference, true);
-        }
-        if reference.name == "Dependent" {
-            return self.resolve_dependent_type_ref(reference);
-        }
-        if reference.name == "Pin" {
-            return self.resolve_pin_type_ref(reference);
-        }
-        if reference.name == "Array" {
-            return self.resolve_array_type_ref(reference);
-        }
-        if reference.name == "List" {
-            return self.resolve_list_type_ref(reference);
-        }
-        if reference.name == "Deque" {
-            return self.resolve_deque_type_ref(reference);
-        }
-        if reference.name == "Queue" {
-            return self.resolve_queue_type_ref(reference);
-        }
-        if reference.name == "Stack" {
-            return self.resolve_stack_type_ref(reference);
-        }
-        if reference.name == "PriorityQueue" {
-            return self.resolve_sequence_type_ref(reference, "PriorityQueue");
-        }
-        if reference.name == "Range" {
-            return self.resolve_range_type_ref(reference);
-        }
-        if reference.name == "Map" {
-            return self.resolve_map_type_ref(reference);
-        }
-        if reference.name == "Set" {
-            return self.resolve_set_type_ref(reference);
-        }
-        if reference.name == "Tuple" {
-            return self.resolve_tuple_type_ref(reference);
+        if let Some(ty) = self.resolve_builtin_type_ref(reference) {
+            // The handles (`Channel`, `Job`, `Mutex`, ...) have no absent
+            // representation yet, so their `?` is still not recorded.
+            let can_be_absent = matches!(
+                ty.base,
+                Base::Array(_)
+                    | Base::List(_)
+                    | Base::Deque(_)
+                    | Base::Queue(_)
+                    | Base::Stack(_)
+                    | Base::PriorityQueue(_)
+                    | Base::Map(_)
+                    | Base::Set(_)
+                    | Base::Tuple(_)
+                    | Base::Atomic(_)
+            );
+            return if reference.nullable && can_be_absent {
+                ty.as_nullable()
+            } else {
+                ty
+            };
         }
 
         if reference.arguments.is_empty()
@@ -29424,7 +29433,7 @@ impl<'a> Checker<'a> {
             return Type::BOOLEAN;
         }
 
-        if matches!(object.base, Base::Channel(_)) {
+        if matches!(object.base, Base::Channel(_)) && !object.nullable {
             match member.name.as_str() {
                 "is_closed" => return Type::BOOLEAN,
                 "length" | "capacity" => return Type::INT32,
@@ -29464,17 +29473,19 @@ impl<'a> Checker<'a> {
             }
         }
 
-        if matches!(
-            object.base,
-            Base::Array(_)
-                | Base::List(_)
-                | Base::Deque(_)
-                | Base::Queue(_)
-                | Base::Stack(_)
-                | Base::PriorityQueue(_)
-                | Base::Map(_)
-                | Base::Set(_)
-        ) {
+        if !object.nullable
+            && matches!(
+                object.base,
+                Base::Array(_)
+                    | Base::List(_)
+                    | Base::Deque(_)
+                    | Base::Queue(_)
+                    | Base::Stack(_)
+                    | Base::PriorityQueue(_)
+                    | Base::Map(_)
+                    | Base::Set(_)
+            )
+        {
             match member.name.as_str() {
                 "length" => return Type::of(Base::Int(IntWidth::U64)),
                 "is_empty" => return Type::BOOLEAN,

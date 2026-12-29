@@ -13799,3 +13799,19 @@ fn a_job_has_no_methods_of_its_own() {
     let output = rejected("fn main(): Void { inmut job = spawn { 1 }; job.nothing(); }");
     assert!(output.contains("has no method `nothing`"), "{output}");
 }
+
+#[test]
+fn a_nullable_built_in_generic_is_not_read_without_a_check() {
+    for body in [
+        "mut x: List<Int32>? = null; mut n = x.length;",
+        "mut x: List<Int32>? = null; x.add(1);",
+        "mut x: List<Int32>? = null; mut n = x[0];",
+        "mut x: List<Int32>? = null; for v in x { }",
+        "mut x: Array<Int32>? = null; mut n = x.is_empty;",
+        "mut x: Tuple<Int32, Int32>? = null; mut n = x[0];",
+    ] {
+        rejected(&format!(
+            "import {{ List }} from std.collections; fn main(): Void {{ {body} }}"
+        ));
+    }
+}
