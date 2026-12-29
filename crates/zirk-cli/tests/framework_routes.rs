@@ -14,6 +14,7 @@ class RouteErrorDescriptor { construct(public error_type: String, public status:
 fn no_strings(): Array<String> { return []; }
 fn dec Get(path: String) { function(target) { match target.transform { Augment(builder) => { builder.emit_metadata("route", RouteDescriptor("GET", path, target.name, target.type_name, "text/plain")); } _ => {} } } }
 fn dec GetMethod(path: String) { method(target) { match target.transform { Augment(builder) => { builder.emit_metadata("route", RouteDescriptor("GET", path, target.name, target.type_name, "text/plain")); } _ => {} } } }
+fn dec Listed(handler: String) { class(target) { match target.transform { Augment(builder) => { builder.emit_metadata("route", RouteDescriptor("GET", "/listed", handler, "String", "text/plain")); } _ => {} } } }
 fn dec Fails(message: String) { function(target) { match target.transform { Augment(builder) => { builder.emit_metadata("route_error", RouteErrorDescriptor("Failure", 409, message)); } _ => {} } } }
 fn dec Bind(source: String, key: String, validators: Array<String>) { parameter(target) { match target.transform { Augment(builder) => { builder.emit_metadata("route_parameter", RouteParameterDescriptor(target.name, target.position, target.name, target.type_name, source, key, validators)); } _ => {} } } }
 share class Failure implements Throwable {
@@ -140,6 +141,28 @@ fn routes_that_cannot_be_served_are_diagnosed() {
         "flag",
         "parameter `on` has type `List<Boolean>`",
     );
+}
+
+#[test]
+fn a_route_declared_by_a_class_needs_one_of_its_public_methods() {
+    let class = |handler: &str| {
+        format!(
+            r#"@Listed("{handler}") share class Items {{
+    construct() {{}}
+    private hidden(): HTTPResponse {{ return HTTPResponse.from_text(200, "hidden"); }}
+    list(): HTTPResponse {{ return HTTPResponse.from_text(200, "ok"); }}
+}}"#
+        )
+    };
+    for handler in ["missing", "hidden"] {
+        assert_rejected(
+            &class(handler),
+            "Items",
+            "its handler is not a public method of `Items`",
+        );
+    }
+    // The method is found, and is treated as any other method.
+    assert_rejected(&class("list"), "list", "needs a provider of `Items`");
 }
 
 #[test]

@@ -90,6 +90,39 @@ impl RouteFailure {
     }
 }
 
+/// The routes that no function or method would answer. A route that a class
+/// declares for one of its public methods already belongs to that method.
+pub(crate) fn routes_without_a_handler(records: &[PortableFrameworkRecord]) -> Vec<RouteFailure> {
+    records
+        .iter()
+        .filter(|record| {
+            record.schema == "route"
+                && !matches!(record.target_kind.as_str(), "function" | "method")
+        })
+        .map(|record| {
+            let route = record.target.declaration.clone();
+            let (cause, help) = if record.target_kind == "class" {
+                (
+                    format!("its handler is not a public method of `{route}`"),
+                    "name one of the public methods of the class as the handler",
+                )
+            } else {
+                (
+                    format!("it is declared on a {}", record.target_kind),
+                    "declare the route on a function or a method",
+                )
+            };
+            RouteFailure {
+                route,
+                cause,
+                help: help.to_owned(),
+                package: record.target.package.clone(),
+                source: record.target_source.clone(),
+            }
+        })
+        .collect()
+}
+
 /// The limits of the text the generated table reads from a request.
 const MAX_QUERY_BYTES: usize = 16 * 1024;
 const MAX_FIELDS: usize = 128;
@@ -132,7 +165,7 @@ pub(crate) fn append_route_factory(
     {
         match resolve_route(context, record, index) {
             Ok(route) => resolved.push(route),
-            Err(failure) => failures.push(failure),
+            Err(failure) => failures.push(*failure),
         }
     }
     if context.requires_every_route && !failures.is_empty() {
@@ -211,13 +244,15 @@ fn resolve_route<'a>(
     context: &RouteContext<'a>,
     record: &'a PortableFrameworkRecord,
     index: usize,
-) -> Result<ResolvedRoute<'a>, RouteFailure> {
-    let fail = |cause: String, help: &str| RouteFailure {
-        route: record.target.declaration.clone(),
-        cause,
-        help: help.to_owned(),
-        package: record.target.package.clone(),
-        source: record.target_source.clone(),
+) -> Result<ResolvedRoute<'a>, Box<RouteFailure>> {
+    let fail = |cause: String, help: &str| {
+        Box::new(RouteFailure {
+            route: record.target.declaration.clone(),
+            cause,
+            help: help.to_owned(),
+            package: record.target.package.clone(),
+            source: record.target_source.clone(),
+        })
     };
     let checked = context.checked;
     let mut imports = BTreeSet::new();
@@ -303,13 +338,15 @@ fn resolve_route<'a>(
             &mut prelude,
             &mut imports,
         )
-        .map_err(|(cause, help)| RouteFailure {
-            route: record.target.declaration.clone(),
-            cause: format!("parameter `{}` {cause}", binding.label),
-            help,
-            package: record.target.package.clone(),
-            source: parameter_source(context, binding)
-                .unwrap_or_else(|| record.target_source.clone()),
+        .map_err(|(cause, help)| {
+            Box::new(RouteFailure {
+                route: record.target.declaration.clone(),
+                cause: format!("parameter `{}` {cause}", binding.label),
+                help,
+                package: record.target.package.clone(),
+                source: parameter_source(context, binding)
+                    .unwrap_or_else(|| record.target_source.clone()),
+            })
         })?;
         arguments.push(value);
     }
@@ -473,8 +510,8 @@ fn resolve_error_mappings(
     context: &RouteContext<'_>,
     route: &PortableFrameworkRecord,
     thrown: &[String],
-    fail: &impl Fn(String, &str) -> RouteFailure,
-) -> Result<Vec<ErrorMapping>, RouteFailure> {
+    fail: &impl Fn(String, &str) -> Box<RouteFailure>,
+) -> Result<Vec<ErrorMapping>, Box<RouteFailure>> {
     let mut mappings = Vec::<ErrorMapping>::new();
     for record in context
         .metadata_graph

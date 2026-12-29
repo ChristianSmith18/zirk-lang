@@ -517,6 +517,13 @@ fn aggregate_framework_metadata_graph(
                 right.application.start,
             ))
     });
+    let unattached = crate::framework_routes::routes_without_a_handler(&package_records);
+    if !unattached.is_empty() {
+        for failure in unattached {
+            sink.emit(failure.into_diagnostic(&loaded.sources));
+        }
+        return None;
+    }
     if let Err(error) = crate::zpkg::validate_framework_metadata_graph(&package_records) {
         sink.emit(
             zirk_diagnostics::Diagnostic::error(

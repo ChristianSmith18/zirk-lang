@@ -204,14 +204,13 @@ pub(super) fn input(decorators: &[&MemberDecorator]) -> CompileTimeInput {
 }
 
 /// A route that a class decorator declares belongs to the method its `handler`
-/// names, as if the decorator of that method had declared it.
+/// names, as if the decorator of that method had declared it. Any other route
+/// stays with the class, where a program that serves it reports it.
 pub(super) fn assign_routes_to_methods(
     sources: &SourceMap,
     program: &Program,
     emissions: &mut [TargetMetadataEmission],
-    sink: &mut DiagnosticSink,
-) -> bool {
-    let mut valid = true;
+) {
     for emission in emissions {
         if emission.schema != "route" || emission.target_kind != DecoratorTargetKind::Class {
             continue;
@@ -227,19 +226,6 @@ pub(super) fn assign_routes_to_methods(
             .iter()
             .find(|method| method.name.name == handler && method.visibility == Visibility::Public)
         else {
-            sink.emit(source_error(
-                sources,
-                Code::new("E0497"),
-                format!(
-                    "decorator `@{}` declares a route for `{handler}`, which is not a public method of `{}`",
-                    zirk_ast::declared_name(&emission.decorator_name),
-                    emission.target_name
-                ),
-                emission.application_span,
-                "a class decorator can declare routes only for the public methods of its class",
-                Some("use the `name` of a member whose `kind` is `method` as the handler"),
-            ));
-            valid = false;
             continue;
         };
         let application = ResolvedDecoratorApplication {
@@ -264,5 +250,4 @@ pub(super) fn assign_routes_to_methods(
         emission.target_span = method.span;
         emission.target_name = application.target_name;
     }
-    valid
 }

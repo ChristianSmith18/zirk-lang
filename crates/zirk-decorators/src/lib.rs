@@ -5199,14 +5199,7 @@ fn expand_inner_round(
         return None;
     }
 
-    if !member_decorators::assign_routes_to_methods(
-        sources,
-        program,
-        &mut staged_framework_metadata,
-        sink,
-    ) {
-        return None;
-    }
+    member_decorators::assign_routes_to_methods(sources, program, &mut staged_framework_metadata);
     let mut erased = program.clone();
     clear_program_decorator_applications(&mut erased);
     if !aggregate_registry_entries(
@@ -14394,6 +14387,56 @@ mod tests {
             new_alpha.target_reference.stable_id()
         );
 
+        let _ = std::fs::remove_dir_all(cache_directory);
+    }
+
+    #[test]
+    fn persistent_cache_tracks_the_member_decorators_that_a_class_reads() {
+        let source = "class MemberDescriptor { construct(public name: String, public type_name: String, public visibility: String, public mutability: String, public is_static: Boolean) {} }\n\
+            fn dec Get(path: String) { method(target) {} }\n\
+            fn dec Counted() { class(target) { match target.transform { Augment(builder) => {\n\
+                for member in target.members { for applied in member.decorators { for argument in applied.arguments {\n\
+                    builder.add_member(MemberDescriptor(argument.value, \"Int32\", \"public\", \"immutable\", true));\n\
+                } } }\n\
+            } _ => {} } } }\n\
+            @Counted class Alpha { construct() {} @Get(\"one\") show(): Void {} }\n\
+            @Counted class Bravo { construct() {} @Get(\"two\") show(): Void {} }";
+        let changed = source.replace("\"one\"", "\"six\"");
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock is after the Unix epoch")
+            .as_nanos();
+        let cache_directory =
+            std::env::temp_dir().join(format!("zirk-decorator-cache-members-{unique}"));
+        let run = |source: &str| {
+            let (mut sources, program, mut sink) = parsed(source);
+            let result = expand_with_project_cache(
+                &mut sources,
+                &program,
+                &[],
+                &cache_directory,
+                "/test/project",
+                &mut sink,
+            )
+            .unwrap_or_else(|| panic!("{}", sink.render(zirk_diagnostics::RenderStyle::Human)));
+            let field = |class: &str| {
+                let class = result
+                    .program
+                    .classes
+                    .iter()
+                    .find(|candidate| candidate.name.name == class)
+                    .expect("the class remains");
+                class.fields[0].name.name.clone()
+            };
+            (result.cache_stats, [field("Alpha"), field("Bravo")])
+        };
+        let (_, cold) = run(source);
+        assert_eq!(cold, ["one", "two"]);
+        let (unchanged, _) = run(source);
+        assert_eq!(unchanged.executions, 0);
+        let (stats, fields) = run(&changed);
+        assert_eq!(fields, ["six", "two"]);
+        assert!(stats.hits > 0 && stats.executions > 0, "{stats:?}");
         let _ = std::fs::remove_dir_all(cache_directory);
     }
 

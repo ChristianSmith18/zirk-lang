@@ -216,11 +216,12 @@ fn dec Route() { class(target) { match target.transform { Augment(builder) => { 
     assert!(zirk_cli::frontend::run_frontend(&project.path("main.zrk"), &mut sink).is_none());
     assert!(
         sink.diagnostics().iter().any(|diagnostic| {
-            diagnostic.message.contains("framework metadata graph")
+            diagnostic.message == "route `Controller` cannot be served"
+                && diagnostic.location.is_some()
                 && diagnostic
                     .cause
                     .as_deref()
-                    .is_some_and(|cause| cause.contains("must decorate a function or method"))
+                    .is_some_and(|cause| cause.contains("is not a public method of `Controller`"))
         }),
         "{}",
         sink.render(zirk_diagnostics::RenderStyle::Human)
