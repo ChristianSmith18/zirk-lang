@@ -5578,6 +5578,58 @@ fn an_access_excludes_the_overflow_of_one_step_from_its_index() {
 }
 
 #[test]
+fn an_instruction_that_names_a_variable_ends_what_an_access_proved() {
+    let lowered = compile(
+        "fn f(a: Array<Int64>, n: Int64): Void { mut i: Int64 = n; while a[i] < 0 { i = i + 1; } }\n\
+         fn main(): Void {}",
+    );
+    let checks = |module: &Module| {
+        module
+            .function("f")
+            .expect("f lowered")
+            .blocks
+            .iter()
+            .filter(|block| {
+                block.instructions.iter().any(|instruction| {
+                    matches!(instruction.kind, InstKind::CheckedArithmetic { .. })
+                        && matches!(block.terminator, Some(Terminator::Branch { .. }))
+                })
+            })
+            .count()
+    };
+    let versioned = |module: &Module| version_loops(module).unwrap_or_else(|| module.clone());
+    assert_eq!(checks(&versioned(&lowered)), 0);
+
+    // The loop body writes `i` through an output slot before adding to it.
+    let mut written = lowered.clone();
+    let f = written
+        .functions
+        .iter_mut()
+        .find(|function| function.name == "f")
+        .expect("f lowered");
+    let i = SlotId(
+        f.slots
+            .iter()
+            .position(|slot| slot.name == "i")
+            .expect("`i` has a slot") as u32,
+    );
+    let body =
+        f.blocks
+            .iter_mut()
+            .find(|block| {
+                block.instructions.iter().any(|instruction| {
+                    matches!(instruction.kind, InstKind::CheckedArithmetic { .. })
+                })
+            })
+            .expect("the body adds");
+    let mut output = body.instructions[0].clone();
+    output.result = None;
+    output.kind = InstKind::ProjectGlobalGet { global: 0, out: i };
+    body.instructions.insert(0, output);
+    assert_eq!(checks(&versioned(&written)), 1);
+}
+
+#[test]
 fn a_loop_computing_with_float_members_is_versioned() {
     for body in [
         "mut s: Float64 = 0.0f; for mut i: Int64 = 0; i < n; i++ { s = s + a[i].abs().floor(); }",

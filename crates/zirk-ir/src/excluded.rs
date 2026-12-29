@@ -3,7 +3,8 @@
 //! An access that does not end the program leaves its index within one length
 //! of zero on either side, and a length fits in `Int64`. One more or one less
 //! than that index fits too, so as long as the variable that held the index is
-//! not written, adding or subtracting one to it cannot overflow.
+//! not written, adding or subtracting one to it cannot overflow. An instruction
+//! that names the variable, other than to read it, counts as writing it.
 
 use std::collections::{HashMap, HashSet};
 
@@ -163,7 +164,15 @@ fn walk(block: &Block, entry: HashSet<SlotId>) -> (HashSet<SlotId>, bool) {
                     fits.extend(instruction.result);
                 }
             }
+            // Restores whichever variables were recorded.
+            InstKind::JournalRollback { .. } => variables.clear(),
             _ => {}
+        }
+        // Any other instruction that names a variable may write it.
+        if !matches!(instruction.kind, InstKind::Load(_) | InstKind::Store(..)) {
+            for slot in instruction.kind.slots() {
+                variables.remove(&slot);
+            }
         }
     }
     let checks_it = matches!(

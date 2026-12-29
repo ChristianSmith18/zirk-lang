@@ -580,6 +580,16 @@ impl<'a> Shape<'a> {
             .map(|position| &self.block(block).instructions[position])
     }
 
+    /// Whether `block` takes the square root of what `slot` holds.
+    fn takes_root_of(&self, block: BlockId, slot: SlotId) -> bool {
+        self.block(block).instructions.iter().any(|i| {
+            matches!(&i.kind, InstKind::Call { callee, args }
+                if callee == "zirk_float_sqrt"
+                    && args.first().and_then(|&arg| self.producer(block, arg))
+                        .is_some_and(|from| matches!(from.kind, InstKind::Load(loaded) if loaded == slot)))
+        })
+    }
+
     /// Whether `block` ends by testing for an overflow, for a `NaN` or for the
     /// square root of a negative value, and leaves by its first edge to raise
     /// the error. The test for a `NaN` that
@@ -596,15 +606,17 @@ impl<'a> Shape<'a> {
         };
         let kind = |value| self.producer(block, value).map(|i| &i.kind);
         match kind(*condition) {
-            // The guard of `sqrt`: below zero, with the root on the other side.
+            // The guard of `sqrt`: the value it takes the root of on the
+            // other side, below zero.
             Some(InstKind::Binary {
                 op: BinaryOp::Lt,
+                left,
                 right,
-                ..
             }) => {
-                matches!(kind(*right), Some(InstKind::ConstFloat(..)))
-                    && self.block(*else_block).instructions.iter().any(|i| {
-                        matches!(&i.kind, InstKind::Call { callee, .. } if callee == "zirk_float_sqrt")
+                matches!(kind(*right), Some(InstKind::ConstFloat(_, zero)) if zero == "0.0")
+                    && self.block(block).instructions.iter().any(|i| {
+                        matches!(i.kind, InstKind::Store(spill, stored)
+                            if stored == *left && self.takes_root_of(*else_block, spill))
                     })
             }
             Some(InstKind::CheckedArithmetic { .. }) => true,
@@ -1124,9 +1136,9 @@ impl Flow<'_> {
                 .instructions
                 .iter()
                 .find_map(|i| match i.kind {
-                    InstKind::Load(from) if from == slot => Some(true),
                     InstKind::Store(to, _) if to == slot => Some(false),
-                    _ => None,
+                    // Anything else that names it may read it.
+                    _ => i.kind.slots().contains(&slot).then_some(true),
                 });
             match first {
                 Some(true) => return true,
