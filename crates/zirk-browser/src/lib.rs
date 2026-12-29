@@ -1157,6 +1157,11 @@ fn verify_browser_package_graph(
                 "browser package graph has duplicate or incomplete package identities".into(),
             );
         }
+        // These names identify the program and the standard library, whose
+        // authority a package must never take.
+        if package.package == "local" || package.package.starts_with("std.") {
+            return Err("browser package graph names a reserved package".into());
+        }
     }
     let mut trust_roots = std::collections::BTreeMap::new();
     for root in &graph.trust_roots {
@@ -2475,6 +2480,40 @@ mod tests {
             verify_browser_package_graph(Some(&graph)).unwrap_err(),
             "package artifact is not valid base64"
         );
+    }
+
+    #[test]
+    fn package_graph_rejects_reserved_package_names() {
+        for name in ["std.io", "std.anything", "local"] {
+            let graph = crate::contract::PackageGraph {
+                schema_version: 1,
+                packages: vec![crate::contract::PackageArtifactInput {
+                    package: name.into(),
+                    version: "1.0.0".into(),
+                    artifact_base64: "".into(),
+                    signature: crate::contract::PackageSignature {
+                        schema_version: 1,
+                        registry_identity: "https://packages.example.test".into(),
+                        package: name.into(),
+                        version: "1.0.0".into(),
+                        artifact_digest: String::new(),
+                        signing_key_id: "fixture".into(),
+                        signature: String::new(),
+                    },
+                    lock: crate::contract::PackageLockBinding {
+                        registry_identity: "https://packages.example.test".into(),
+                        version: "1.0.0".into(),
+                        artifact_digest: String::new(),
+                        signing_key_id: "fixture".into(),
+                    },
+                }],
+                trust_roots: Vec::new(),
+            };
+            assert_eq!(
+                verify_browser_package_graph(Some(&graph)).unwrap_err(),
+                "browser package graph names a reserved package"
+            );
+        }
     }
 
     #[test]

@@ -1016,6 +1016,94 @@ mod tests {
         dir
     }
 
+    /// The package the loader gave the file whose name ends in `name`.
+    fn owner<'a>(krate: &'a Crate, name: &str) -> Vec<&'a str> {
+        krate
+            .sources
+            .files()
+            .filter(|(_, source)| source.name().replace('\\', "/").ends_with(name))
+            .map(|(_, source)| source.identity().unwrap().package.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn a_project_folder_named_like_the_library_is_the_project_s_own_code() {
+        let dir = scratch("lookalike-library");
+        fs::create_dir_all(dir.join("stdlib/std/io")).unwrap();
+        write(
+            &dir.join("stdlib/std/io"),
+            "package.zrk",
+            "share fn imposter(): Void { }\n",
+        );
+        let entry = write(
+            &dir,
+            "main.zrk",
+            "import { stdout } from std.io;\nimport { imposter } from \"./stdlib/std/io/package\";\nimposter();\n",
+        );
+        let mut sink = DiagnosticSink::new();
+        let krate = load(&entry, &mut sink).unwrap();
+        assert!(!sink.has_errors(), "{:?}", sink.diagnostics());
+
+        let names = owner(&krate, "stdlib/std/io/package.zrk");
+        assert_eq!(names, ["local", "std.io"], "{names:?}");
+        // The bundled file's name is relative; no file on disk has such a name.
+        let bundled = krate
+            .sources
+            .files()
+            .find(|(_, source)| source.identity().unwrap().package == "std.io")
+            .unwrap();
+        assert!(!Path::new(bundled.1.name()).is_absolute());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_inside_a_project_does_not_make_its_files_part_of_the_library() {
+        let dir = scratch("linked-library");
+        fs::create_dir_all(dir.join("copy/std/io")).unwrap();
+        write(
+            &dir.join("copy/std/io"),
+            "package.zrk",
+            "share fn imposter(): Void { }\n",
+        );
+        let _ = fs::remove_file(dir.join("stdlib"));
+        std::os::unix::fs::symlink(dir.join("copy"), dir.join("stdlib")).unwrap();
+        let entry = write(
+            &dir,
+            "main.zrk",
+            "import { imposter } from \"./stdlib/std/io/package\";\n",
+        );
+        let mut sink = DiagnosticSink::new();
+        let krate = load(&entry, &mut sink).unwrap();
+        assert!(!sink.has_errors(), "{:?}", sink.diagnostics());
+        assert_eq!(owner(&krate, "stdlib/std/io/package.zrk"), ["local"]);
+
+        // A link that leaves the project is still refused.
+        let outside = scratch("linked-library-target");
+        write(&outside, "package.zrk", "share fn imposter(): Void { }\n");
+        let _ = fs::remove_file(dir.join("outside"));
+        std::os::unix::fs::symlink(&outside, dir.join("outside")).unwrap();
+        let entry = write(
+            &dir,
+            "escape.zrk",
+            "import { imposter } from \"./outside/package\";\n",
+        );
+        let mut sink = DiagnosticSink::new();
+        let _ = load(&entry, &mut sink);
+        assert_eq!(sink.diagnostics()[0].code, codes::IMPORT_OUTSIDE_ROOT);
+    }
+
+    /// A manifest cannot declare a package with such a name either:
+    /// `tests/check.rs` covers that.
+    #[test]
+    fn a_library_package_the_toolchain_does_not_carry_is_not_found_on_disk() {
+        let dir = scratch("unknown-library-package");
+        write(&dir, "package.zrk", "share fn a(): Void { }\n");
+        let entry = write(&dir, "main.zrk", "import { a } from std.x;\n");
+        let mut sink = DiagnosticSink::new();
+        let _ = load(&entry, &mut sink);
+        assert_eq!(sink.diagnostics()[0].code, codes::PACKAGE_RESOLUTION);
+    }
+
     #[test]
     fn local_network_source_is_bundled_with_the_standard_package() {
         let source = bundled::source("net/local.zrk").unwrap();
