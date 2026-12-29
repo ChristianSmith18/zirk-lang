@@ -226,11 +226,26 @@ pub(crate) unsafe fn mark_union_entries(
     if !allocations.contains(&(data as usize)) {
         return;
     }
+    for root in unsafe { union_roots(list) } {
+        crate::collector::mark_union_root(&root, mark);
+    }
+}
+
+/// The tagged unions held in the elements of `list`.
+///
+/// # Safety
+/// `list` must be a live list.
+pub(crate) unsafe fn union_roots(list: *mut c_void) -> Vec<crate::collector::UnionRoot> {
+    let data = unsafe { data_pointer(list) };
+    let mut found = Vec::new();
+    if data.is_null() {
+        return found;
+    }
     let element_size = unsafe { read_usize(list, ELEMENT_SIZE_OFFSET) };
     let length = unsafe { zirk_rt_list_length(list) };
     let count = unsafe { read_usize(list, UNION_LAYOUT_COUNT_OFFSET) };
     if count == 0 {
-        return;
+        return found;
     }
     let words = unsafe {
         std::slice::from_raw_parts(
@@ -297,9 +312,33 @@ pub(crate) unsafe fn mark_union_entries(
                         element.as_ptr().add(offset)
                     }),
             };
-            crate::collector::mark_union_root(&union_root, mark);
+            found.push(union_root);
         }
     }
+    found
+}
+
+/// The data buffer of `list`, or null before it holds anything.
+///
+/// # Safety
+/// `list` must be a live list.
+pub(crate) unsafe fn buffer(list: *mut c_void) -> *mut c_void {
+    unsafe { data_pointer(list) }
+}
+
+/// A new list holding the same elements, with the layout read from `list`.
+///
+/// # Safety
+/// `list` must be a live, rooted list.
+pub(crate) unsafe fn duplicate(list: *mut c_void) -> *mut c_void {
+    let element_size = unsafe { read_usize(list, ELEMENT_SIZE_OFFSET) };
+    let data = unsafe { data_pointer(list) };
+    let is_ref = !data.is_null()
+        && unsafe {
+            let descriptor = crate::collector::object_descriptor(data);
+            !crate::collector::gc_field_offsets(descriptor as *const c_void).is_empty()
+        };
+    unsafe { zirk_rt_list_clone(list, element_size, 2 * WORD, is_ref) }
 }
 
 /// Returns the length of a `List<T>`.

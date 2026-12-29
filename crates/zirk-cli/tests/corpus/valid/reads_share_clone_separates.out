@@ -1,4 +1,4 @@
 class: original, copy
 tuple: original
-list: 1, shared
-element clone: shared, independent
+list: 1, original
+element clone: original, independent

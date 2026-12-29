@@ -145,6 +145,32 @@ pub(crate) fn register_dynamic_descriptor(pointer: *mut c_void, layout: Layout) 
     DYNAMIC_DESCRIPTORS_LEN.store(descriptors.len(), Ordering::Relaxed);
 }
 
+/// A descriptor for a byte copy of an object described by `descriptor`. A
+/// descriptor built for one object is released with it, so the copy gets its
+/// own; a static one is shared.
+pub(crate) fn copy_descriptor(descriptor: *mut c_void) -> *mut c_void {
+    if DYNAMIC_DESCRIPTORS_LEN.load(Ordering::Relaxed) == 0 {
+        return descriptor;
+    }
+    let layout = DYNAMIC_DESCRIPTORS
+        .get_or_init(Mutex::default)
+        .lock()
+        .expect("dynamic descriptor registry poisoned")
+        .get(&(descriptor as usize))
+        .copied();
+    let Some(layout) = layout else {
+        return descriptor;
+    };
+    let copy = unsafe { std::alloc::alloc(layout) };
+    if copy.is_null() {
+        crate::failure::zirk_rt_allocation_failed();
+    }
+    unsafe { std::ptr::copy_nonoverlapping(descriptor as *const u8, copy, layout.size()) };
+    register_dynamic_descriptor(copy.cast(), layout);
+    crate::array::copy_union_layout(descriptor, copy.cast());
+    copy.cast()
+}
+
 pub(crate) unsafe fn release_dynamic_descriptor(pointer: *mut c_void) {
     // Every dead object comes through here, and most programs build no
     // descriptor at all.
@@ -228,6 +254,13 @@ pub static zirk_rt_string_descriptor: [usize; 5] = [
 #[inline]
 fn weak_cell_descriptor() -> *mut c_void {
     (&raw const zirk_rt_weak_cell_descriptor) as *mut c_void
+}
+
+/// Whether an object of this kind cannot be copied byte for byte: it releases
+/// something held outside the heap when it dies, or the collector tracks it by
+/// address.
+pub(crate) fn is_uncopyable(descriptor: *mut c_void) -> bool {
+    descriptor == weak_cell_descriptor() || native_drop(descriptor).is_some()
 }
 
 #[inline]

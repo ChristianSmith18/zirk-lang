@@ -2878,3 +2878,12 @@ fn generated_nested_collection_keys_match_native_and_interpreter() {
     assert!(count > 60, "generated {count} cases");
     assert_parity("generated_nested_keys", &program, &expected);
 }
+
+#[test]
+fn collection_clones_copy_their_contents_in_both_engines() {
+    assert_parity(
+        "collection_clone_copies_contents",
+        include_str!("corpus/valid/collection_clone_copies_contents.zrk"),
+        include_str!("corpus/valid/collection_clone_copies_contents.out"),
+    );
+}

@@ -696,7 +696,8 @@ Network, environment, and delivered filesystem APIs use exact operation-boundary
 `Function(P...) => R` is the long callable type and `Fn(P...) => R` its
 preferred alias. `clone()` is explicit and is never inserted by a read or an
 assignment. On a class instance, tuple or enum it copies the objects reached; on
-a collection it makes a new collection that holds the same elements. Enums are data-only; enum domain transformations are ordinary
+a collection it makes a new collection with copies of the elements and map
+values, keeping map keys and set elements matched by identity. Enums are data-only; enum domain transformations are ordinary
 external functions, while native name/mapping lookup remains part of the enum
 runtime contract.
 

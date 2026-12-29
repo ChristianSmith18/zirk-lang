@@ -21,6 +21,8 @@ CORPUS = "crates/zirk-cli/tests/corpus/valid/"
 STRESSED = {"zirk-runtime", "zirk-runtime-core", "zirk-ir", "zirk-codegen-llvm"}
 # Too slow to run whole: only the modules that changed.
 BY_MODULE = {"zirk-runtime"}
+# Whose tests read what another crate produces.
+READS = {"zirk-ir": "zirk-codegen-llvm"}
 
 
 def changed(base):
@@ -63,8 +65,11 @@ def main():
         parts = name.split("/")
         if parts[0] == "crates" and (ROOT / "crates" / parts[1]).is_dir():
             crates.setdefault(parts[1], []).append(name)
+    for producer, reader in READS.items():
+        if producer in crates:
+            crates.setdefault(reader, [])
     programs = [Path(name).stem for name in files if name.startswith(CORPUS)]
-    print(f"[quick] changed crates: {', '.join(sorted(crates)) or 'none'}", flush=True)
+    print(f"[quick] crates to test: {', '.join(sorted(crates)) or 'none'}", flush=True)
 
     start = time.monotonic()
     step("format", "cargo", "fmt", "--all", "--check")

@@ -13572,3 +13572,158 @@ fn a_captured_value_is_written_only_through_its_guard() {
          }",
     );
 }
+
+#[test]
+fn a_collection_clone_requires_cloneable_elements() {
+    let programs = [
+        "contract Shape {}\nfn main(): Void { mut a: Array<Shape> = []; mut b = a.clone(); }",
+        "import { List } from std.collections;\nclass Item { mut parts: List<Int32>; }\nfn main(): Void { mut a: Array<Item> = []; mut b = a.clone(); }",
+        "import { Map } from std.collections;\nclass Item { mut parts: Array<Int32>; }\nfn main(): Void { mut a: Map<String, Item> = Map(); mut b = a.clone(); }",
+        "import { List } from std.collections;\nfn copy<T>(a: List<T>): List<T> { return a.clone(); }",
+    ];
+    for program in programs {
+        rejected(program);
+    }
+    let programs = [
+        "import { List } from std.collections;\nclass Item { mut n: Int32; }\nfn main(): Void { mut a: List<List<Item?>> = List(); mut b = a.clone(); }",
+        "import { Map, Set } from std.collections;\nclass Key { mut parts: Array<Int32>; }\nmut a: Map<Key, Int32> = Map(); mut b = a.clone();\nfn main(): Void { mut e: Array<Set<Key>> = []; mut f = e.clone(); }",
+        "import { List } from std.collections;\nfn copy<T from Clone>(a: List<T>): List<T> { return a.clone(); }",
+        "class Item { mut parts: Array<Int32>; clone(): Item { return this; } }\nfn main(): Void { mut a: Array<Item> = []; mut b = a.clone(); }",
+    ];
+    for program in programs {
+        accepted(program);
+    }
+}
+
+#[test]
+fn a_collection_clone_is_a_copy_apart_from_identity_keys() {
+    let programs = [
+        "import { List } from std.collections;\nclass Item { mut n: Int32; }\nfn main(): Void { inmut::strict a: Array<Item> = []; mut b = a.clone(); mut c = b[0]; c.n = 1; }",
+        "import { Map } from std.collections;\nclass Item { mut n: Int32; }\nfn main(): Void { inmut::strict a: Map<String, Item> = Map(); mut b = a.clone(); mut c = b[\"k\"]; c.n = 1; }",
+        "import { List } from std.collections;\nfn main(): Void { inmut::strict a: Array<Array<String>> = []; mut b = a.clone(); b[0][0] = \"z\"; }",
+    ];
+    for program in programs {
+        accepted(program);
+    }
+    let programs = [
+        "import { Map } from std.collections;\nclass Item { mut n: Int32; }\nfn main(): Void { inmut::strict a: Map<Item, Int32> = Map(); mut b = a.clone(); for c in b.keys() { mut d = c; d.n = 1; } }",
+        "class Item { mut n: Int32; clone(): Item { return this; } }\nfn main(): Void { inmut::strict a: Array<Item> = []; mut b = a.clone(); mut c = b[0]; c.n = 1; }",
+    ];
+    for program in programs {
+        rejected(program);
+    }
+}
+
+/// The synchronizer the captured-value diagnostic suggests crosses every
+/// boundary that diagnostic is about.
+#[test]
+fn a_strict_atomic_is_captured_by_every_parallel_boundary() {
+    let programs = [
+        "fn main(): Void { inmut::strict count = Atomic(0); parallel { count.fetch_add(1); } }",
+        "fn main(): Void { inmut::strict count = Atomic(0); inmut::strict all: List<Int32> = [1];
+             all.parallel.for_each((n: Int32): Void => { count.fetch_add(n); }); }",
+        "fn main(): Void { inmut::strict count = Atomic(0); inmut::strict all: List<Int32> = [1];
+             mut done: List<Int32> = Parallel.each(all, (n: Int32): Int32 => { count.fetch_add(n); return n; }); }",
+        "fn main(): Void { inmut::strict count = Atomic(0);
+             Thread.run((): Void => { count.fetch_add(1); }); }",
+    ];
+    for program in programs {
+        accepted(program);
+    }
+}
+
+/// A clone is made of the instance a value holds, so every subclass it may be
+/// has to be cloneable, and what a collection holds has to be copiable.
+#[test]
+fn a_clone_accounts_for_the_classes_and_shapes_a_value_may_have() {
+    let weak = "class Target {} class Base { mut n: Int32; }
+         class Sub extends Base { mut link: Weak<Target>?; }";
+    let rejected_programs = [
+        format!("{weak}\nfn main(): Void {{ mut a = Base(); mut b = a.clone(); }}"),
+        format!("{weak}\nfn main(): Void {{ mut a: Array<Base> = []; mut b = a.clone(); }}"),
+        format!(
+            "{weak}\nclass Holder {{ mut held: Base?; }}
+             fn main(): Void {{ mut a = Holder(); mut b = a.clone(); }}"
+        ),
+        // A `clone()` answering another class cannot fill the collection.
+        "class Base { clone(): Base { return Base(); } } class Sub extends Base {}
+         fn main(): Void { mut a: Array<Sub> = []; mut b = a.clone(); }"
+            .to_string(),
+        // A declared `clone()` reached through a shape that contains itself.
+        "class Tag { clone(): Tag { return Tag(); } }
+         enum Tree { Leaf(tag: Tag), Node(kids: List<Tree>) }
+         fn main(): Void { mut a: Array<Tree> = []; mut b = a.clone(); }"
+            .to_string(),
+    ];
+    for program in &rejected_programs {
+        rejected(program);
+    }
+    let accepted_programs = [
+        "class Base { mut n: Int32; } class Sub extends Base { mut m: Int32; }
+         class Holder { mut held: Base?; }
+         fn main(): Void { mut a: Array<Base> = []; mut b = a.clone(); mut c = Holder(); mut d = c.clone(); }",
+        // A declared `clone()` is what a value of the class calls.
+        "class Target {}
+         class Base { clone(): Base { return Base(); } }
+         class Sub extends Base { mut link: Weak<Target>?; }
+         fn main(): Void { mut a: Array<Base> = []; mut b = a.clone(); mut c = Base(); mut d = c.clone(); }",
+        "class Item { mut n: Int32; }
+         enum Tree { Leaf(item: Item), Node(kids: List<Tree>) }
+         fn main(): Void { mut a: Array<Tree> = []; mut b = a.clone(); }",
+    ];
+    for program in accepted_programs {
+        accepted(program);
+    }
+}
+
+/// A declared `clone()` may answer its receiver, wherever the collection holds
+/// it.
+#[test]
+fn a_declared_clone_held_in_an_aggregate_is_followed() {
+    let class = "class Item { mut n: Int32; clone(): Item { return this; } }
+         enum Held { One(item: Item) }";
+    let programs = [
+        "inmut::strict a: Array<Tuple<Item, Int32>> = []; mut b = a.clone(); mut d = b[0][0]; d.n = 1;",
+        "inmut::strict a: Array<Held> = []; mut b = a.clone();
+         match b[0] { Held.One(item) => { mut d = item; d.n = 1; } }",
+        "inmut::strict a: Array<Item | Int32> = []; mut b = a.clone();
+         mut d = b[0]; if d is Item { d.n = 1; }",
+    ];
+    for body in programs {
+        rejected(&format!("{class}\nfn main(): Void {{ {body} }}"));
+    }
+}
+
+/// Whether something is `Clone` does not depend on where in the program a
+/// subclass that is not `Clone` is declared.
+#[test]
+fn a_subclass_declared_later_still_decides_whether_a_clone_is_allowed() {
+    let base = "class Target {} class Base { mut n: Int32; }";
+    let sub = "class Handle extends Base { mut link: Weak<Target>?; }";
+    let uses = [
+        "fn dup(b: Base): Base { return b.clone(); }",
+        "fn dup(all: Array<Base>): Array<Base> { return all.clone(); }",
+        "class Holder { mut held: Base?; }
+         fn dup(h: Holder): Holder { return h.clone(); }",
+        "fn copy<T from Clone>(value: T): T { return value.clone(); }
+         fn dup(b: Base): Base { return copy(b); }",
+        "fn dup(all: List<Base>): List<Base> { return all.clone(); }",
+    ];
+    for function in uses {
+        accepted(&format!("{base}\n{function}\nfn main(): Void {{}}"));
+        let later = [
+            format!("fn main(): Void {{ {sub} }}"),
+            format!("fn main(): Void {{}} fn other(): Void {{ {sub} }}"),
+            format!("fn main(): Void {{ inmut make = (): Void => {{ {sub} }}; make(); }}"),
+            "class Handle<T> extends Base { mut value: T; } fn main(): Void {}".to_string(),
+        ];
+        for declared in later {
+            let program =
+                format!("class Target {{}} class Base {{ mut n: Int32; }}\n{function}\n{declared}");
+            assert!(
+                parse_and_check(&program).1.has_errors(),
+                "accepted:\n{program}"
+            );
+        }
+    }
+}

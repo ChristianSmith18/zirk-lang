@@ -1,0 +1,48 @@
+import { stdout } from std.io;
+import { List } from std.collections;
+
+// A `clone()` overridden by a local class is the one called, even by code
+// written before that class.
+
+class Animal {
+    construct() { }
+
+    speak(): String {
+        return "animal";
+    }
+
+    clone(): Animal {
+        return Animal();
+    }
+}
+
+fn one(animal: Animal): Animal {
+    return animal.clone();
+}
+
+fn all(animals: List<Animal>): List<Animal> {
+    return animals.clone();
+}
+
+fn main(): Void {
+    class Dog extends Animal {
+        construct() {
+            super();
+        }
+
+        #override speak(): String {
+            return "woof";
+        }
+
+        #override clone(): Animal {
+            return Dog();
+        }
+    }
+
+    mut dog: Animal = Dog();
+    mut animals: List<Animal> = [dog];
+    mut copies = all(animals);
+    stdout.println("{one(dog).speak()} {copies[0].speak()} {copies[0] is dog}");
+}
+
+main();

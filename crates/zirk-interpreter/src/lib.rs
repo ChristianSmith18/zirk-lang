@@ -9514,13 +9514,12 @@ impl<'module> Interpreter<'module> {
                 Some(HeapEntry::List(values)) => {
                     HeapEntry::List(self.clone_values(values, &mut cloned, &mut pending)?)
                 }
-                Some(HeapEntry::Set(values)) => {
-                    HeapEntry::Set(self.clone_values(values, &mut cloned, &mut pending)?)
-                }
+                // Set elements and map keys are matched by identity or held
+                // by copy, so a clone keeps them.
+                Some(HeapEntry::Set(values)) => HeapEntry::Set(values),
                 Some(HeapEntry::Map(entries)) => {
                     let mut patched = Vec::with_capacity(entries.len());
                     for (key, value) in entries {
-                        let key = self.clone_value(key, &mut cloned, &mut pending)?;
                         let value = self.clone_value(value, &mut cloned, &mut pending)?;
                         patched.push((key, value));
                     }

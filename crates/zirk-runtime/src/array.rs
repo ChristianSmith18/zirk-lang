@@ -229,14 +229,29 @@ pub(crate) unsafe fn mark_union_entries(
     descriptor: *mut c_void,
     mark: &mut dyn FnMut(*mut c_void),
 ) {
+    for root in unsafe { union_roots(array, descriptor) } {
+        crate::collector::mark_union_root(&root, mark);
+    }
+}
+
+/// The tagged unions held in the elements of `array`; empty for any object
+/// that is not an array with unions.
+///
+/// # Safety
+/// `descriptor` must be the descriptor of the live object `array`.
+pub(crate) unsafe fn union_roots(
+    array: *mut c_void,
+    descriptor: *mut c_void,
+) -> Vec<crate::collector::UnionRoot> {
+    let mut found = Vec::new();
     if ARRAY_UNION_LAYOUTS_LEN.load(Ordering::Relaxed) == 0 {
-        return;
+        return found;
     }
     let layouts = array_union_layouts()
         .lock()
         .expect("array union-layout registry poisoned");
     let Some(words) = layouts.get(&(descriptor as usize)) else {
-        return;
+        return found;
     };
     let length = unsafe { zirk_rt_array_length(array) };
     // Array element size is encoded in the generated reference-offset table
@@ -265,8 +280,23 @@ pub(crate) unsafe fn mark_union_entries(
                         element.as_ptr().add(offset)
                     }),
             };
-            crate::collector::mark_union_root(&union_root, mark);
+            found.push(union_root);
         }
+    }
+    found
+}
+
+/// Gives `copy` the union layout recorded for `descriptor`, if it has one.
+pub(crate) fn copy_union_layout(descriptor: *mut c_void, copy: *mut c_void) {
+    if ARRAY_UNION_LAYOUTS_LEN.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    let mut layouts = array_union_layouts()
+        .lock()
+        .expect("array union-layout registry poisoned");
+    if let Some(words) = layouts.get(&(descriptor as usize)).cloned() {
+        layouts.insert(copy as usize, words);
+        ARRAY_UNION_LAYOUTS_LEN.store(layouts.len(), Ordering::Relaxed);
     }
 }
 

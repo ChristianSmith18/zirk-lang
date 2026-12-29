@@ -185,6 +185,26 @@ impl Table {
         }
     }
 
+    /// A table with the same keys and values in the same order.
+    pub(crate) fn duplicate(&self) -> Result<Self, ()> {
+        let mut copy = Self::new(self.kind, self.value_size);
+        for (key, value) in self.iter() {
+            copy.insert(key, value)?;
+        }
+        Ok(copy)
+    }
+
+    /// The bytes of every value, for a caller that rewrites the references in
+    /// them. The pointers hold until the table is next modified.
+    pub(crate) fn value_pointers(&mut self) -> Vec<*mut u8> {
+        let (used, stride, key_words) = (self.used, self.stride, self.key_words);
+        let live: Vec<usize> = (0..used).filter(|&entry| self.is_live(entry)).collect();
+        let words = self.entries.as_mut_ptr();
+        live.into_iter()
+            .map(|entry| unsafe { words.add(entry * stride + key_words).cast() })
+            .collect()
+    }
+
     pub(crate) fn kind(&self) -> KeyKind {
         self.kind
     }

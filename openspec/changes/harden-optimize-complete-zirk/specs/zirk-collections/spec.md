@@ -35,12 +35,22 @@ Iteration SHALL use `Iteration<T>.Item/Done`, yield the stored elements, and mak
 
 ### Requirement: Collection clone and rendering
 
-`Array<T>` and `List<T>` SHALL expose `clone()` producing a new collection that holds the same elements, and `to_string()` producing `[e0, e1, …]`. `Map<K, V>`, `Set<T>`, and `Range<T>` SHALL expose deterministic `{k: v, …}`, `{e, …}`, and literal-mirroring rendering. All collection types SHALL be valid in print/println and string interpolation.
+`Array<T>`, `List<T>`, and `Map<K, V>` SHALL expose `clone()` producing a new collection whose elements and map values are copies, made at any depth with one copy per source object. Map keys and set elements matched by identity SHALL stay shared, and `String` keys and elements SHALL be held by copy. Each element and map value type SHALL be `Clone`. A declared `clone()` returning its own class SHALL be called for every value of that class held by an element or map value, including inside tuples, enum payloads, unions, nullables and nested collections. A derived clone through a class SHALL require every subclass to be `Clone`. Cloning a collection of plain values SHALL remain one buffer copy. `Array<T>` and `List<T>` SHALL expose `to_string()` producing `[e0, e1, …]`. `Map<K, V>`, `Set<T>`, and `Range<T>` SHALL expose deterministic `{k: v, …}`, `{e, …}`, and literal-mirroring rendering. All collection types SHALL be valid in print/println and string interpolation.
 
 #### Scenario: Clone separates
 
-- **WHEN** `l.clone()` is taken and the clone is mutated
-- **THEN** the source list is unchanged
+- **WHEN** `l.clone()` is taken and the clone, or an element of it, is mutated
+- **THEN** the source list and its elements are unchanged
+
+#### Scenario: Identity keys stay shared
+
+- **WHEN** a map with class-instance keys is cloned
+- **THEN** the same instances find the values in the clone
+
+#### Scenario: Element is not Clone
+
+- **WHEN** a collection whose element type is not `Clone` is cloned
+- **THEN** the program is rejected
 
 #### Scenario: Rendering
 
