@@ -26,10 +26,12 @@
 
 pub mod atomic;
 mod dominators;
+mod excluded;
 mod ir;
 mod layout;
 mod lower;
 pub mod runtime_externs;
+mod stack_strings;
 mod unions;
 mod verify;
 mod versioning;
@@ -47,6 +49,7 @@ pub use ir::{
 };
 pub use layout::{RuntimeLayoutField, RuntimeLayoutKind, RuntimeTypeLayout};
 pub use lower::{constructor_symbol, contract_method_symbol, gc_roots, lower, method_symbol};
+pub use stack_strings::stack_strings;
 pub use unions::{
     MAX_INLINE_UNION_PAYLOAD_BYTES, PORTABLE_IR_SCHEMA_MAJOR,
     UNION_LAYOUT_DESCRIPTOR_SCHEMA_VERSION, UNION_METADATA_SCHEMA_VERSION,
@@ -56,7 +59,7 @@ pub use unions::{
 };
 pub use verify::verify_functions;
 pub use verify::{IrError, verify};
-pub use versioning::version_loops;
+pub use versioning::{is_float_intrinsic, version_loops};
 
 /// Starts the name of each function raising a native failure. No source name
 /// begins with `$`.

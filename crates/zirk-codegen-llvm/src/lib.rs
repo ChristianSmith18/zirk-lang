@@ -529,7 +529,8 @@ pub fn compile_to_object_with_optimization(
     }
     let module = &versioned(module, optimization);
     let context = inkwell::context::Context::create();
-    let llvm = emit::emit_for_optimization(&context, module, name);
+    let optimized = optimization.pipeline().is_some();
+    let llvm = emit::emit_for_optimization(&context, module, name, optimized);
     emit_object_for_host_with_optimization(&llvm, output, optimization)
 }
 

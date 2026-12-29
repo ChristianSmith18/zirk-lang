@@ -24,6 +24,10 @@ At a concurrent boundary:
   specialized contracts. Locks and the corresponding `sync` APIs are not yet
   available.
 
+In `parallel` blocks, `.parallel` adapters and `Thread.run` or `Parallel.each`
+callbacks this is implemented: captured values are immutable inside. See
+[`parallel`](08-parallel.md).
+
 Concurrent branch captures use those same rules in the design. Capturing
 `users[0]` follows those rules for the element, while capturing complete
 `users` would share or transfer the complete reference only when safe. An

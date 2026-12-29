@@ -43,7 +43,8 @@ elements.
 
 `clone()` is how a program asks for an independent copy. On a class instance,
 tuple or enum it copies the objects reached. On a collection it makes a new
-collection that holds the same elements.
+collection with copies of the elements and map values; map keys and set elements
+matched by identity stay shared.
 
 ---
 

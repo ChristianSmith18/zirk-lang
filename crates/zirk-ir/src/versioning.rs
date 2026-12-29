@@ -4,7 +4,9 @@
 //!
 //! The loop is recognised from the shape of its IR, so `while` and `for` with
 //! three clauses come out the same: a header that compares one variable with a
-//! limit that the loop does not change, and one step of one. A loop over a
+//! limit that the loop does not change, and one step upwards by an amount that
+//! the loop does not change either, tested to be positive before it starts. A
+//! loop over a
 //! range does not have that shape, since its direction is decided when it
 //! runs, and keeps its checks.
 //!
@@ -31,6 +33,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use zirk_diagnostics::Span;
 
 use crate::dominators::Dominators;
+use crate::excluded::without_excluded_checks;
 use crate::ir::*;
 
 /// Turns of the copy between two polls.
@@ -49,19 +52,23 @@ pub fn version_loops(module: &Module) -> Option<Module> {
         .functions
         .iter()
         .map(|function| {
-            let forward = with_forward_ranges(function);
-            let plans = plans(forward.as_ref().unwrap_or(function));
-            (forward, plans)
+            // The checks an access excludes go first: a loop is simpler to
+            // version without them.
+            let excluded = without_excluded_checks(function);
+            let current = excluded.as_ref().unwrap_or(function);
+            let changed = with_forward_ranges(current).or(excluded);
+            let plans = plans(changed.as_ref().unwrap_or(function));
+            (changed, plans)
         })
         .collect::<Vec<_>>();
-    if found.iter().all(|(_, plans)| plans.is_empty()) {
+    if found
+        .iter()
+        .all(|(changed, plans)| changed.is_none() && plans.is_empty())
+    {
         return None;
     }
     let mut module = module.clone();
     for (function, (forward, plans)) in module.functions.iter_mut().zip(found) {
-        if plans.is_empty() {
-            continue;
-        }
         if let Some(forward) = forward {
             *function = forward;
         }
@@ -453,7 +460,7 @@ impl Next {
 
 /// What an integer computed in the loop is, in terms of what is known before
 /// it starts.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 enum Term {
     /// The induction variable.
     Index,
@@ -498,6 +505,8 @@ struct Plan {
     /// `true` for `<=`, `false` for `<`.
     through: bool,
     limit: Term,
+    /// What each turn adds to the induction variable.
+    stride: Term,
     /// The array and the index of each access to prove.
     accesses: Vec<(SlotId, Term)>,
     /// Checked operations of the body that the proof covers: their block,
@@ -575,16 +584,45 @@ impl<'a> Shape<'a> {
             .map(|position| &self.block(block).instructions[position])
     }
 
-    /// Whether `block` ends by testing for an overflow or for a `NaN`, and
-    /// leaves by its first edge to raise the error. The test for a `NaN` that
+    /// Whether `block` takes the square root of what `slot` holds.
+    fn takes_root_of(&self, block: BlockId, slot: SlotId) -> bool {
+        self.block(block).instructions.iter().any(|i| {
+            matches!(&i.kind, InstKind::Call { callee, args }
+                if callee == "zirk_float_sqrt"
+                    && args.first().and_then(|&arg| self.producer(block, arg))
+                        .is_some_and(|from| matches!(from.kind, InstKind::Load(loaded) if loaded == slot)))
+        })
+    }
+
+    /// Whether `block` ends by testing for an overflow, for a `NaN` or for the
+    /// square root of a negative value, and leaves by its first edge to raise
+    /// the error. The test for a `NaN` that
     /// the lowering adds compares one value with itself; `x == x` in a program
     /// reads `x` twice.
     fn is_check(&self, block: BlockId) -> bool {
-        let Some(Terminator::Branch { condition, .. }) = &self.block(block).terminator else {
+        let Some(Terminator::Branch {
+            condition,
+            else_block,
+            ..
+        }) = &self.block(block).terminator
+        else {
             return false;
         };
         let kind = |value| self.producer(block, value).map(|i| &i.kind);
         match kind(*condition) {
+            // The guard of `sqrt`: the value it takes the root of on the
+            // other side, below zero.
+            Some(InstKind::Binary {
+                op: BinaryOp::Lt,
+                left,
+                right,
+            }) => {
+                matches!(kind(*right), Some(InstKind::ConstFloat(_, zero)) if zero == "0.0")
+                    && self.block(block).instructions.iter().any(|i| {
+                        matches!(i.kind, InstKind::Store(spill, stored)
+                            if stored == *left && self.takes_root_of(*else_block, spill))
+                    })
+            }
             Some(InstKind::CheckedArithmetic { .. }) => true,
             Some(InstKind::Unary {
                 op: UnaryOp::Not,
@@ -618,9 +656,34 @@ impl<'a> Shape<'a> {
     }
 }
 
+/// The `Float` helpers that only compute, which native code lowers to
+/// instructions of its own.
+pub fn is_float_intrinsic(callee: &str) -> bool {
+    matches!(
+        callee.strip_prefix("zirk_float_"),
+        Some(
+            "abs"
+                | "floor"
+                | "ceil"
+                | "round"
+                | "truncate"
+                | "fraction"
+                | "sqrt"
+                | "sign"
+                | "is_zero"
+                | "is_finite"
+                | "is_infinite"
+                | "is_negative"
+        )
+    )
+}
+
 /// Whether the copy of a loop may hold `kind`: nothing that calls, allocates,
 /// suspends or can be seen from outside the function but a write to an array.
 fn is_plain(kind: &InstKind) -> bool {
+    if let InstKind::Call { callee, .. } = kind {
+        return is_float_intrinsic(callee);
+    }
     matches!(
         kind,
         InstKind::Load(_)
@@ -826,10 +889,13 @@ fn plan(
     let InstKind::Store(_, next) = shape.block(step_block).instructions[step_at].kind else {
         return None;
     };
-    match terms.of(step_block, next)? {
-        Term::Add(left, right)
-            if matches!(*left, Term::Index) && matches!(*right, Term::Constant(1)) => {}
+    let stride = match terms.of(step_block, next)? {
+        Term::Add(left, right) if *left == Term::Index && right.step() == Some(0) => *right,
+        Term::Add(left, right) if *right == Term::Index && left.step() == Some(0) => *left,
         _ => return None,
+    };
+    if matches!(stride, Term::Constant(value) if value < 1) {
+        return None;
     }
 
     let mut accesses = Vec::new();
@@ -899,6 +965,7 @@ fn plan(
         induction,
         through,
         limit,
+        stride,
         accesses,
         proven,
         unchecked,
@@ -1077,9 +1144,9 @@ impl Flow<'_> {
                 .instructions
                 .iter()
                 .find_map(|i| match i.kind {
-                    InstKind::Load(from) if from == slot => Some(true),
                     InstKind::Store(to, _) if to == slot => Some(false),
-                    _ => None,
+                    // Anything else that names it may read it.
+                    _ => i.kind.slots().contains(&slot).then_some(true),
                 });
             match first {
                 Some(true) => return true,
@@ -1493,9 +1560,15 @@ fn apply(function: &mut Function, plan: &Plan, next: &mut Next) {
         writer.checked(BinaryOp::Sub, limit, one, slow)
     };
 
-    // The step fits at the last turn, so the variable never wraps, whether or
+    // No turn starts above `last`, so what holds there holds in the last one.
+    // The step upwards fits there, so the variable never wraps, whether or
     // not the program checks it.
-    writer.checked(BinaryOp::Add, last, one, slow);
+    let stride = writer.evaluate(&plan.stride, first, slow);
+    if !matches!(plan.stride, Term::Constant(_)) {
+        let not_upwards = writer.compare(BinaryOp::Lt, stride, one);
+        writer.leave_if(not_upwards, slow);
+    }
+    writer.checked(BinaryOp::Add, last, stride, slow);
 
     // The checks the copy drops hold at both ends, and so everywhere between.
     for (_, _, term) in &plan.proven {
@@ -1519,7 +1592,11 @@ fn apply(function: &mut Function, plan: &Plan, next: &mut Next) {
     }
 
     // One block of turns: up to the limit, or a whole block of them.
-    let reach = writer.kept(InstKind::ConstInt(BLOCK - i128::from(plan.through)));
+    let turns = writer.kept(InstKind::ConstInt(BLOCK));
+    let mut reach = writer.checked(BinaryOp::Mul, turns, stride, slow);
+    if plan.through {
+        reach = writer.known(BinaryOp::Sub, reach, one);
+    }
     let bound = writer.slot("<block>", wide);
     let strip = writer.block_id();
     let whole = writer.block_id();

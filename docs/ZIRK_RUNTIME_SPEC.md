@@ -301,6 +301,15 @@ references may share, exclusive mutable references may transfer, clones become
 independent, and synchronization-aware references may share. `Transfer` and
 `Share` are internal compiler-derived properties, not forgeable user traits.
 
+Everything captured by a `parallel` block, a `.parallel` adapter, or a
+`Thread.run` or `Parallel.each` callback (with `Parallel.each`'s input and its
+elements) is immutable inside it, as if held by
+`inmut::strict`, with nothing declared. `Mutex`, `Atomic` and `Channel` values
+are changed through their own operations. This does not decide what may cross a
+boundary: of the three, an `inmut::strict` `Atomic` crosses all of them. A region's captures are writable
+again outside it, unless another task can reach the value while the region runs;
+a value captured by `Thread.run` stays immutable throughout the program.
+
 `sync` delimits protected access. The future synchronization API must prevent
 holding a mutex across a suspending operation unless that lock explicitly
 supports it; the compiler/linter diagnoses this.

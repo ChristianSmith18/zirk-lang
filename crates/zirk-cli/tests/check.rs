@@ -3050,3 +3050,42 @@ fn a_default_of_a_signature_without_body_is_checked() {
     assert!(!success);
     assert_eq!(stderr.matches("error[E0403]").count(), 2, "{stderr}");
 }
+
+/// A set is cloned by the bundled collection source, so this needs the whole
+/// frontend: the elements of the copy are still the original's.
+#[test]
+fn a_cloned_set_still_holds_the_elements_of_a_strict_original() {
+    let dir = workspace("strict-set-clone");
+    let prefix = "import { Set } from std.collections;\nclass Item { mut n: Int32; construct(n: Int32) { this.n = n; } }\n";
+    let cases = [
+        (
+            "element",
+            "inmut::strict a: Set<Item> = Set(); mut b = a.clone(); for c in b { mut d = c; d.n = 1; }\n",
+            false,
+        ),
+        (
+            "nested",
+            "inmut::strict a: Array<Set<Item>> = []; mut b = a.clone(); for c in b[0] { mut d = c; d.n = 1; }\n",
+            false,
+        ),
+        (
+            "membership",
+            "inmut::strict a: Set<Item> = Set(); mut b = a.clone(); b.add(Item(2));\n",
+            true,
+        ),
+    ];
+    for (name, body, accepted) in cases {
+        let source = dir.join(format!("{name}.zrk"));
+        std::fs::write(&source, format!("{prefix}{body}")).expect("write the fixture");
+        let output = Command::new(compiler())
+            .arg("check")
+            .arg(&source)
+            .output()
+            .expect("run zirk check");
+        let rendered = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.success(), accepted, "{name}:\n{rendered}");
+        if !accepted {
+            assert!(rendered.contains("E0430"), "{name}:\n{rendered}");
+        }
+    }
+}

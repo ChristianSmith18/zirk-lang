@@ -1,0 +1,179 @@
+overflow 0
+overflow 1
+overflow 2
+overflow 3
+overflow 4
+overflow 5
+overflow 6
+64
+boom 0
+boom 1
+boom 2
+boom 3
+boom 4
+boom 5
+boom 6
+boom 7
+boom 8
+8
+caught boom 0 at 1
+108
+23456789
+caught boom 0 at 2
+107
+13456789
+caught boom 0 at 3
+106
+12456789
+caught boom 0 at 4
+105
+12356789
+caught boom 0 at 5
+104
+12346789
+caught boom 0 at 6
+103
+12345789
+caught boom 0 at 7
+102
+12345689
+caught boom 0 at 8
+101
+12345679
+caught boom 0 at 9
+100
+12345678
+boom 1
+23456789
+caught boom 1 at 2
+107
+3456789
+caught boom 1 at 3
+106
+2456789
+caught boom 1 at 4
+105
+2356789
+caught boom 1 at 5
+104
+2346789
+caught boom 1 at 6
+103
+2345789
+caught boom 1 at 7
+102
+2345689
+caught boom 1 at 8
+101
+2345679
+caught boom 1 at 9
+100
+2345678
+boom 2
+3456789
+boom 2
+3456789
+caught boom 2 at 3
+106
+456789
+caught boom 2 at 4
+105
+356789
+caught boom 2 at 5
+104
+346789
+caught boom 2 at 6
+103
+345789
+caught boom 2 at 7
+102
+345689
+caught boom 2 at 8
+101
+345679
+caught boom 2 at 9
+100
+345678
+boom 3
+456789
+boom 3
+456789
+boom 3
+456789
+caught boom 3 at 4
+105
+56789
+caught boom 3 at 5
+104
+46789
+caught boom 3 at 6
+103
+45789
+caught boom 3 at 7
+102
+45689
+caught boom 3 at 8
+101
+45679
+caught boom 3 at 9
+100
+45678
+boom 4
+56789
+boom 4
+56789
+boom 4
+56789
+boom 4
+56789
+caught boom 4 at 5
+104
+6789
+caught boom 4 at 6
+103
+5789
+caught boom 4 at 7
+102
+5689
+caught boom 4 at 8
+101
+5679
+caught boom 4 at 9
+100
+5678
+boom 5
+6789
+boom 5
+6789
+boom 5
+6789
+boom 5
+6789
+boom 5
+6789
+caught boom 5 at 6
+103
+789
+caught boom 5 at 7
+102
+689
+caught boom 5 at 8
+101
+679
+caught boom 5 at 9
+100
+678
+64 324967
+101902
+121.86661338806152
+4
+-1
+2584 18
+21
+509
+327640
+63
+40
+E_STACK_OVERFLOW E_STACK_OVERFLOW
+-7
+task E_STACK_OVERFLOW E_STACK_OVERFLOW

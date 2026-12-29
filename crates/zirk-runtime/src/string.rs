@@ -13,6 +13,7 @@
 //! A string handle is the object pointer itself, with a `ZirkString` payload
 //! starting after the standard three-word GC header.
 
+use crate::short_copy::copy_bytes;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicPtr, AtomicU8, AtomicUsize, Ordering};
 
@@ -96,6 +97,10 @@ const _: () = {
     assert!(std::mem::offset_of!(ZirkString, one_byte_graphemes) == 19);
     assert!(std::mem::offset_of!(ZirkString, backing) == 24);
     assert!(HEADER_BYTES == 24);
+    assert!(
+        (HEADER_BYTES + std::mem::size_of::<ZirkString>()) as u64
+            == zirk_runtime_core::heap_abi::STRING_OBJECT_BYTES
+    );
 };
 
 impl ZirkString {
@@ -213,6 +218,19 @@ unsafe fn alloc_string(len: usize) -> *mut c_void {
     unsafe {
         let size = HEADER_BYTES + std::mem::size_of::<ZirkString>() + len;
         let object = crate::zirk_rt_alloc(size, std::mem::align_of::<ZirkString>());
+        init_string(object, len);
+        object
+    }
+}
+
+/// Writes all of an owned string object but its text and `is_ascii`.
+///
+/// # Safety
+///
+/// `object` must be a fresh allocation with room for `len` inline bytes.
+#[inline]
+unsafe fn init_string(object: *mut c_void, len: usize) {
+    unsafe {
         let payload = payload_ptr(object);
         *(object as *mut *mut c_void) = string_descriptor();
         (*payload).len = len;
@@ -226,6 +244,112 @@ unsafe fn alloc_string(len: usize) -> *mut c_void {
         (*payload).nfc = AtomicU8::new(UNKNOWN);
         (*payload).concatenated = false;
         // `is_ascii` is left for the caller to set after writing the bytes.
+    }
+}
+
+/// Writes a String of `len` ASCII bytes over `buffer`, which generated code
+/// keeps in its frame for a String that never leaves the function. Returns the
+/// handle; the caller writes the bytes.
+///
+/// The collector looks a root up by address and ignores one outside the heap,
+/// and nothing that receives such a String keeps it.
+///
+/// # Safety
+///
+/// `buffer` must be aligned to 8 and hold `HEADER_BYTES`, a `ZirkString` and
+/// `len` more bytes.
+#[inline]
+unsafe fn init_in_frame(buffer: *mut c_void, len: usize) -> *mut c_void {
+    unsafe {
+        buffer.cast::<u8>().write_bytes(0, HEADER_BYTES);
+        let size = HEADER_BYTES + std::mem::size_of::<ZirkString>() + len;
+        *buffer
+            .cast::<u8>()
+            .add(zirk_runtime_core::heap_abi::OBJECT_SIZE_WORD as usize)
+            .cast::<usize>() = size;
+        init_string(buffer, len);
+        (*payload_ptr(buffer)).is_ascii = true;
+    }
+    buffer
+}
+
+/// # Safety
+///
+/// As [`init_in_frame`].
+unsafe fn decimal_in_frame(buffer: *mut c_void, negative: bool, magnitude: u64) -> *mut c_void {
+    let mut bytes = [0u8; DECIMAL_BYTES];
+    let at = write_decimal(negative, magnitude, &mut bytes);
+    unsafe {
+        let object = init_in_frame(buffer, DECIMAL_BYTES - at);
+        copy_bytes(bytes.as_ptr().add(at), data_ptr(object), DECIMAL_BYTES - at);
+        object
+    }
+}
+
+/// [`zirk_str_from_i64`] into a buffer of the caller's frame, for every signed
+/// width up to 64 bits.
+///
+/// # Safety
+///
+/// `buffer` must be aligned to 8 and hold a String object of the number's text.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zirk_str_frame_from_i64(buffer: *mut c_void, value: i64) -> *mut c_void {
+    unsafe { decimal_in_frame(buffer, value < 0, value.unsigned_abs()) }
+}
+
+/// [`zirk_str_frame_from_i64`] for the unsigned widths.
+///
+/// # Safety
+///
+/// As [`zirk_str_frame_from_i64`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zirk_str_frame_from_u64(buffer: *mut c_void, value: u64) -> *mut c_void {
+    unsafe { decimal_in_frame(buffer, false, value) }
+}
+
+/// [`zirk_str_concat`] into a buffer of the caller's frame.
+///
+/// # Safety
+///
+/// Both operands must be handles of this runtime holding ASCII text, and
+/// `buffer` must be aligned to 8, distinct from both, and hold a String object
+/// of their joined text.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zirk_str_frame_concat(
+    buffer: *mut c_void,
+    left: *const c_void,
+    right: *const c_void,
+) -> *mut c_void {
+    unsafe {
+        let parts = [Part::of(left.cast_mut()), Part::of(right.cast_mut())];
+        let object = init_in_frame(buffer, parts[0].len + parts[1].len);
+        copy_parts(&parts, data_ptr(object));
+        object
+    }
+}
+
+/// [`zirk_str_concat_many`] into a buffer of the caller's frame.
+///
+/// # Safety
+///
+/// `parts` must point at `count` handles, each as [`zirk_str_frame_concat`]
+/// requires of its operands.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zirk_str_frame_concat_many(
+    buffer: *mut c_void,
+    parts: *const *mut c_void,
+    count: usize,
+) -> *mut c_void {
+    unsafe {
+        let parts = std::slice::from_raw_parts(parts, count);
+        let len = parts.iter().map(|&part| Part::of(part).len).sum();
+        let object = init_in_frame(buffer, len);
+        let mut destination = data_ptr(object);
+        for &part in parts {
+            let part = Part::of(part);
+            copy_bytes(part.bytes, destination, part.len);
+            destination = destination.add(part.len);
+        }
         object
     }
 }
@@ -237,7 +361,7 @@ pub(crate) fn alloc_owned(text: &str) -> *mut c_void {
     unsafe {
         let payload = payload_ptr(object);
         if len > 0 {
-            std::ptr::copy_nonoverlapping(text.as_ptr(), data_ptr(object), len);
+            copy_bytes(text.as_ptr(), data_ptr(object), len);
         }
         (*payload).is_ascii = text.is_ascii();
     }
@@ -308,29 +432,91 @@ impl std::fmt::Write for Digits {
     }
 }
 
+/// The two digits of every number below one hundred, in order.
+const DIGIT_PAIRS: &[u8; 200] = b"\
+00010203040506070809101112131415161718192021222324\
+25262728293031323334353637383940414243444546474849\
+50515253545556575859606162636465666768697071727374\
+75767778798081828384858687888990919293949596979899";
+
 /// Renders an integer straight into its String, without a temporary one.
-fn alloc_integer(value: impl std::fmt::Display) -> *mut c_void {
+///
+/// This is the conversion of every width up to 64 bits, so it writes the
+/// digits itself instead of going through the formatting machinery.
+fn alloc_decimal(negative: bool, magnitude: u64) -> *mut c_void {
+    let mut bytes = [0u8; DECIMAL_BYTES];
+    let at = write_decimal(negative, magnitude, &mut bytes);
+    alloc_ascii(&bytes[at..])
+}
+
+/// A sign and the 20 digits of `UInt64`.
+const DECIMAL_BYTES: usize = 21;
+
+/// Writes the number at the end of `bytes` and returns where it starts.
+#[inline]
+fn write_decimal(negative: bool, mut magnitude: u64, bytes: &mut [u8; DECIMAL_BYTES]) -> usize {
+    let mut at = bytes.len();
+    while magnitude >= 10 {
+        let pair = (magnitude % 100) as usize * 2;
+        magnitude /= 100;
+        at -= 2;
+        bytes[at..at + 2].copy_from_slice(&DIGIT_PAIRS[pair..pair + 2]);
+    }
+    // What is left is a single digit, unless the pairs took them all.
+    if magnitude > 0 || at == bytes.len() {
+        at -= 1;
+        bytes[at] = b'0' + magnitude as u8;
+    }
+    if negative {
+        at -= 1;
+        bytes[at] = b'-';
+    }
+    at
+}
+
+/// Builds a string from bytes that are all ASCII.
+fn alloc_ascii(bytes: &[u8]) -> *mut c_void {
+    debug_assert!(bytes.is_ascii());
+    let object = unsafe { alloc_string(bytes.len()) };
+    unsafe {
+        if !bytes.is_empty() {
+            copy_bytes(bytes.as_ptr(), data_ptr(object), bytes.len());
+        }
+        (*payload_ptr(object)).is_ascii = true;
+    }
+    object
+}
+
+fn alloc_signed(value: i64) -> *mut c_void {
+    alloc_decimal(value < 0, value.unsigned_abs())
+}
+
+/// The 128-bit widths: most of their values fit in 64 bits.
+fn alloc_wide(negative: bool, magnitude: u128) -> *mut c_void {
     use std::fmt::Write;
 
+    if let Ok(narrow) = u64::try_from(magnitude) {
+        return alloc_decimal(negative, narrow);
+    }
     let mut digits = Digits {
         bytes: [0; 40],
         len: 0,
     };
-    write!(digits, "{value}").expect("an integer fits in its digits");
-    let text = std::str::from_utf8(&digits.bytes[..digits.len]).expect("digits are ASCII");
-    alloc_owned(text)
+    let sign = if negative { "-" } else { "" };
+    write!(digits, "{sign}{magnitude}").expect("an integer fits in its digits");
+    alloc_ascii(&digits.bytes[..digits.len])
 }
 
 /// Converts an `Int8` into a `String`.
 #[unsafe(no_mangle)]
 pub extern "C" fn zirk_str_from_i8(value: i8) -> *mut c_void {
-    alloc_integer(value)
+    alloc_signed(value.into())
 }
 
 /// Converts an `Int16` into a `String`.
 #[unsafe(no_mangle)]
 pub extern "C" fn zirk_str_from_i16(value: i16) -> *mut c_void {
-    alloc_integer(value)
+    alloc_signed(value.into())
 }
 
 /// Converts an `Int32` into a `String`.
@@ -342,13 +528,13 @@ pub extern "C" fn zirk_str_from_i16(value: i16) -> *mut c_void {
 /// through — codegen picks the right one from the value's own recorded width.
 #[unsafe(no_mangle)]
 pub extern "C" fn zirk_str_from_i32(value: i32) -> *mut c_void {
-    alloc_integer(value)
+    alloc_signed(value.into())
 }
 
 /// Converts an `Int64` into a `String`.
 #[unsafe(no_mangle)]
 pub extern "C" fn zirk_str_from_i64(value: i64) -> *mut c_void {
-    alloc_integer(value)
+    alloc_signed(value)
 }
 
 /// Converts an `Int128` into a `String`.
@@ -363,31 +549,32 @@ pub extern "C" fn zirk_str_from_i64(value: i64) -> *mut c_void {
 /// `value` must point at a readable, initialized `i128`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zirk_str_from_i128(value: *const i128) -> *mut c_void {
-    alloc_integer(unsafe { value.read_unaligned() })
+    let value = unsafe { value.read_unaligned() };
+    alloc_wide(value < 0, value.unsigned_abs())
 }
 
 /// Converts a `UInt8` into a `String`.
 #[unsafe(no_mangle)]
 pub extern "C" fn zirk_str_from_u8(value: u8) -> *mut c_void {
-    alloc_integer(value)
+    alloc_decimal(false, value.into())
 }
 
 /// Converts a `UInt16` into a `String`.
 #[unsafe(no_mangle)]
 pub extern "C" fn zirk_str_from_u16(value: u16) -> *mut c_void {
-    alloc_integer(value)
+    alloc_decimal(false, value.into())
 }
 
 /// Converts a `UInt32` into a `String`.
 #[unsafe(no_mangle)]
 pub extern "C" fn zirk_str_from_u32(value: u32) -> *mut c_void {
-    alloc_integer(value)
+    alloc_decimal(false, value.into())
 }
 
 /// Converts a `UInt64` into a `String`.
 #[unsafe(no_mangle)]
 pub extern "C" fn zirk_str_from_u64(value: u64) -> *mut c_void {
-    alloc_integer(value)
+    alloc_decimal(false, value)
 }
 
 /// Converts a `UInt128` into a `String`. See [`zirk_str_from_i128`] for why
@@ -398,7 +585,7 @@ pub extern "C" fn zirk_str_from_u64(value: u64) -> *mut c_void {
 /// `value` must point at a readable, initialized `u128`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zirk_str_from_u128(value: *const u128) -> *mut c_void {
-    alloc_integer(unsafe { value.read_unaligned() })
+    alloc_wide(false, unsafe { value.read_unaligned() })
 }
 
 /// Converts a `Float32` (surface name) into a `String`.
@@ -559,7 +746,7 @@ unsafe fn snapshot(handles: &[*mut c_void], parts: &mut [Part]) -> usize {
 unsafe fn copy_parts(parts: &[Part], mut destination: *mut u8) {
     for part in parts {
         unsafe {
-            std::ptr::copy_nonoverlapping(part.bytes, destination, part.len);
+            copy_bytes(part.bytes, destination, part.len);
             destination = destination.add(part.len);
         }
     }
@@ -604,17 +791,11 @@ unsafe fn append_in_place(parts: &[Part], total: usize) -> Option<*mut c_void> {
 ///
 /// # Safety
 ///
-/// As [`Part::of`] for every handle, which the caller keeps rooted.
-unsafe fn concat_all(handles: &[*mut c_void]) -> *mut c_void {
-    let mut few = [Part::EMPTY; 8];
-    let mut many = Vec::new();
-    let parts: &mut [Part] = if handles.len() <= few.len() {
-        &mut few[..handles.len()]
-    } else {
-        many.resize(handles.len(), Part::EMPTY);
-        &mut many
-    };
-
+/// As [`Part::of`] for every handle, which the caller keeps rooted. `parts`
+/// is scratch room for one snapshot per handle, so that the usual two operands
+/// do not pay for preparing more.
+unsafe fn concat_all(handles: &[*mut c_void], parts: &mut [Part]) -> *mut c_void {
+    debug_assert_eq!(handles.len(), parts.len());
     let first = handles.first().copied().unwrap_or(std::ptr::null_mut());
     loop {
         let start = unsafe { Part::of(first) };
@@ -674,6 +855,38 @@ unsafe fn concat_all(handles: &[*mut c_void]) -> *mut c_void {
     }
 }
 
+/// The usual concatenation of two: the result has room in this thread's run,
+/// so that nothing can collect or change between reading the operands and
+/// copying them, and nothing needs rooting or a second look.
+///
+/// Appending to a result that is, or is due to become, a [`Buffer`] is not for
+/// here.
+///
+/// # Safety
+///
+/// As [`Part::of`] for both handles.
+unsafe fn concat_in_run(left: *mut c_void, right: *mut c_void) -> Option<*mut c_void> {
+    #[cfg(test)]
+    if tests::a_test_waits_for_the_allocation() {
+        return None;
+    }
+    let parts = unsafe { [Part::of(left), Part::of(right)] };
+    let len = parts[0].len.checked_add(parts[1].len)?;
+    if !parts[0].buffer.is_null() || (parts[0].concatenated && len >= BUFFERED_LENGTH) {
+        return None;
+    }
+    let size = (HEADER_BYTES + std::mem::size_of::<ZirkString>()).checked_add(len)?;
+    let object = crate::collector::allocate_from_run(size)?;
+    unsafe {
+        init_string(object, len);
+        copy_parts(&parts, data_ptr(object));
+        let payload = payload_ptr(object);
+        (*payload).is_ascii = parts[0].is_ascii && parts[1].is_ascii;
+        (*payload).concatenated = true;
+    }
+    Some(object)
+}
+
 /// Concatenates two strings.
 ///
 /// `ZIRK_LANGUAGE_SPEC.md` section 4: `String + String` concatenates. The
@@ -685,13 +898,16 @@ unsafe fn concat_all(handles: &[*mut c_void]) -> *mut c_void {
 /// Both handles must come from this runtime.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zirk_str_concat(left: *const c_void, right: *const c_void) -> *mut c_void {
+    if let Some(joined) = unsafe { concat_in_run(left.cast_mut(), right.cast_mut()) } {
+        return joined;
+    }
     let mut handles = [left.cast_mut(), right.cast_mut()];
     // The operands are read after allocating, so they stay rooted.
     let mut slots = handles
         .each_mut()
         .map(|handle| std::ptr::from_mut(handle).cast::<c_void>());
     let _rooted = unsafe { Rooted::new(&mut slots) };
-    unsafe { concat_all(&handles) }
+    unsafe { concat_all(&handles, &mut [Part::EMPTY; 2]) }
 }
 
 /// Concatenates `count` strings, copying each once into one of the final size:
@@ -717,7 +933,15 @@ pub unsafe extern "C" fn zirk_str_concat_many(
         *slot = unsafe { parts.add(index) }.cast();
     }
     let _rooted = unsafe { Rooted::new(slots) };
-    unsafe { concat_all(std::slice::from_raw_parts(parts, count)) }
+    let mut few = [Part::EMPTY; 8];
+    let mut many = Vec::new();
+    let snapshots: &mut [Part] = if count <= few.len() {
+        &mut few[..count]
+    } else {
+        many.resize(count, Part::EMPTY);
+        &mut many
+    };
+    unsafe { concat_all(std::slice::from_raw_parts(parts, count), snapshots) }
 }
 
 /// Repeats a string a non-negative number of times.
@@ -1513,6 +1737,63 @@ mod tests {
     }
 
     #[test]
+    fn integers_of_every_width_render_as_their_decimal_text() {
+        let mut values = vec![0_i128, 1, -1, i128::from(u64::MAX), i128::MAX, i128::MIN];
+        // Both sides of every change in the number of digits, and of the
+        // bounds of each width.
+        let mut power = 1_i128;
+        while let Some(next) = power.checked_mul(10) {
+            values.extend([next - 1, next, 1 - next, -next]);
+            power = next;
+        }
+        for bits in [8, 16, 32, 64] {
+            let bound = 1_i128 << bits;
+            values.extend([bound - 1, bound, bound / 2 - 1, -(bound / 2), bound / 2]);
+        }
+        for value in values {
+            let text = |handle| read(handle).to_string();
+            let same = value.to_string();
+            assert_eq!(text(unsafe { zirk_str_from_i128(&value) }), same);
+            if let Ok(value) = i64::try_from(value) {
+                assert_eq!(text(zirk_str_from_i64(value)), same);
+            }
+            if let Ok(value) = u64::try_from(value) {
+                assert_eq!(text(zirk_str_from_u64(value)), same);
+            }
+            if let Ok(value) = i8::try_from(value) {
+                assert_eq!(text(zirk_str_from_i8(value)), same);
+            }
+            if let Ok(value) = u32::try_from(value) {
+                assert_eq!(text(zirk_str_from_u32(value)), same);
+            }
+        }
+        assert_eq!(
+            read(unsafe { zirk_str_from_u128(&u128::MAX) }),
+            u128::MAX.to_string()
+        );
+    }
+
+    /// Short operands, joined from the thread's run or, when it is used up, by
+    /// the general path: the same text either way, across many runs.
+    #[test]
+    fn short_concatenations_agree_across_the_runs_of_a_thread() {
+        let mut handles = [build(""), build("user-"), build("ñandú"), build("\r")];
+        let mut slots = handles
+            .each_mut()
+            .map(|handle| std::ptr::from_mut(handle).cast::<c_void>());
+        let _rooted = unsafe { Rooted::new(&mut slots) };
+        for turn in 0..2_000 {
+            let [left, right] = [handles[turn % 4], handles[turn / 4 % 4]];
+            let joined = unsafe { zirk_str_concat(left, right) };
+            let expected = read(left) + &read(right);
+            assert_eq!(read(joined), expected);
+            let joined = unsafe { &*payload_ptr(joined) };
+            assert_eq!(joined.is_ascii, expected.is_ascii());
+            assert!(joined.concatenated);
+        }
+    }
+
+    #[test]
     fn appending_to_a_result_never_changes_another_string() {
         let text = build("0123456789abcdef0123456789abcdef");
         let dash = build("-");
@@ -1539,6 +1820,12 @@ mod tests {
     thread_local! {
         static AFTER_ALLOCATING: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
             const { std::cell::RefCell::new(None) };
+    }
+
+    /// Whether a test is to run something after an allocation, which only the
+    /// general concatenation does.
+    pub(super) fn a_test_waits_for_the_allocation() -> bool {
+        AFTER_ALLOCATING.with_borrow(Option::is_some)
     }
 
     /// Runs, once, what a test put between an allocation of `concat_all` and

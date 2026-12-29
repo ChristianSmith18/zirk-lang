@@ -33,6 +33,9 @@ use zirk_ir as ir;
 use zirk_runtime_core::collections::CollectionHashEq;
 use zirk_runtime_core::permission_grant::APPLICATION_REQUESTER;
 
+mod levels;
+mod places;
+
 fn uses_direct_text_collection_snapshot(capability: &CollectionHashEq) -> bool {
     match capability {
         CollectionHashEq::Text(_) => true,
@@ -266,7 +269,7 @@ fn callable_dispatch_signature<'ctx>(
 
 /// Translates an IR module into an LLVM module.
 pub fn emit<'ctx>(context: &'ctx Context, module: &ir::Module, name: &str) -> LlvmModule<'ctx> {
-    emit_inner(context, module, name, None, false)
+    emit_inner(context, module, name, None, false, false)
 }
 
 /// Translates an IR module into LLVM IR and attaches source-level DWARF data.
@@ -280,7 +283,7 @@ pub fn emit_with_sources<'ctx>(
     name: &str,
     sources: &SourceMap,
 ) -> LlvmModule<'ctx> {
-    emit_inner(context, module, name, Some(sources), false)
+    emit_inner(context, module, name, Some(sources), false, false)
 }
 
 /// [`emit`], for a module the optimizer will run over: functions that recurse
@@ -289,8 +292,9 @@ pub(crate) fn emit_for_optimization<'ctx>(
     context: &'ctx Context,
     module: &ir::Module,
     name: &str,
+    optimized: bool,
 ) -> LlvmModule<'ctx> {
-    emit_inner(context, module, name, None, true)
+    emit_inner(context, module, name, None, true, optimized)
 }
 
 fn emit_inner<'ctx>(
@@ -299,6 +303,7 @@ fn emit_inner<'ctx>(
     name: &str,
     sources: Option<&SourceMap>,
     pass_stack_limits: bool,
+    optimized: bool,
 ) -> LlvmModule<'ctx> {
     let llvm = context.create_module(name);
     if sources.is_some() {
@@ -669,12 +674,24 @@ fn emit_inner<'ctx>(
         })
         .collect();
 
+    // The levels of the self-recursive ones among them, outermost first.
+    let mut levels = HashMap::new();
+    for function in &module.functions {
+        if let Some(&(_, passed)) = passing.get(function.name.as_str()) {
+            let variants = (1..=levels::plan(context, module, function))
+                .map(|level| levels::declare(context, &llvm, passed, &function.name, level))
+                .collect::<Vec<_>>();
+            levels.insert(function.name.as_str(), variants);
+        }
+    }
+
     for function in &module.functions {
         let subprogram = debug
             .as_ref()
             .filter(|_| !function.span.is_empty())
             .map(|debug| debug.function(function, functions[&function.name]));
-        let emitter = |stack_limit| FunctionEmitter {
+        let emitter = |stack_limit, recursive| FunctionEmitter {
+            recursive,
             context,
             passing: &passing,
             cycle: passing.get(function.name.as_str()).map(|&(cycle, _)| cycle),
@@ -686,6 +703,20 @@ fn emit_inner<'ctx>(
             functions: &functions,
             strings: &strings,
             read_only_literals: Default::default(),
+            optimized,
+            places: Default::default(),
+            stack_strings: if optimized {
+                ir::stack_strings(module, function)
+            } else {
+                HashMap::new()
+            },
+            root_slots: function
+                .slots
+                .iter()
+                .enumerate()
+                .filter(|(_, slot)| slot.name == ir::ROOT_SLOT)
+                .map(|(index, _)| ir::SlotId(index as u32))
+                .collect(),
             project_global_handles: &project_global_handles,
             descriptors: &descriptors,
             closure_descriptors: &closure_descriptors,
@@ -704,10 +735,27 @@ fn emit_inner<'ctx>(
             has_gc_frame: false,
             blocks: HashMap::new(),
         };
-        emitter(None).emit(function, functions[&function.name]);
+        emitter(None, None).emit(function, functions[&function.name]);
         if let Some(&(_, variant)) = passing.get(function.name.as_str()) {
-            let limit = variant.get_last_param().expect("the stack limit");
-            emitter(Some(limit.into_int_value())).emit(function, variant);
+            // The checked body, then each level: `depth` counts them.
+            let levels = &levels[function.name.as_str()];
+            let bodies = std::iter::once(variant).chain(levels.iter().copied());
+            for (depth, body) in bodies.enumerate() {
+                let next = levels.get(depth).copied();
+                let recursive = (!levels.is_empty()).then(|| levels::Recursive {
+                    next: next.unwrap_or(variant),
+                    next_is_level: next.is_some(),
+                    own: variant,
+                    is_level: depth > 0,
+                    pending: None,
+                });
+                // A level's last parameter is where it reports; the limit
+                // is the one before.
+                let limit = body
+                    .get_nth_param(variant.count_params() - 1)
+                    .expect("the stack limit");
+                emitter(Some(limit.into_int_value()), recursive).emit(function, body);
+            }
         }
     }
 
@@ -2205,10 +2253,21 @@ struct FunctionEmitter<'ctx, 'a> {
     cycle: Option<usize>,
     /// The limit this variant was handed.
     stack_limit: Option<IntValue<'ctx>>,
+    /// How this variant of a self-recursive function differs.
+    recursive: Option<levels::Recursive<'ctx>>,
     strings: &'a [PointerValue<'ctx>],
     /// The literals of the current block that are only concatenated, which
     /// need no `String` of their own.
     read_only_literals: std::collections::HashSet<ir::ValueId>,
+    /// The Strings of this function that live in its frame, each with the most
+    /// bytes its text takes. Empty in a build that is not optimized.
+    stack_strings: HashMap<ir::ValueId, u32>,
+    /// Whether the optimizer runs over this module.
+    optimized: bool,
+    /// The array elements already reached in the current block.
+    places: places::Places<'ctx>,
+    /// The slots that only keep a value alive.
+    root_slots: std::collections::HashSet<ir::SlotId>,
     project_global_handles: &'a [PointerValue<'ctx>],
     /// The type descriptor of each class, by layout id.
     descriptors: &'a [PointerValue<'ctx>],
@@ -2382,6 +2441,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
             self.slots.insert(ir::SlotId(index as u32), pointer);
             self.slot_types.insert(ir::SlotId(index as u32), slot.ty);
         }
+        self.open_level();
 
         // Collection/channel helpers take element values by pointer. Keep one
         // scratch slot per static helper instruction in the entry frame so a
@@ -2623,10 +2683,12 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
         for block in &function.blocks {
             self.builder.position_at_end(self.blocks[&block.id]);
             self.read_only_literals = read_only_literals(block, &function.slots);
+            self.places = Default::default();
 
             for instruction in &block.instructions {
                 self.current_instruction = instruction_id;
                 instruction_id += 1;
+                self.places.pass(instruction);
                 if let (Some(debug), Some(subprogram)) = (self.debug, self.subprogram) {
                     self.builder.set_current_debug_location(debug.location(
                         instruction.span,
@@ -2634,6 +2696,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                         self.context,
                     ));
                 }
+                self.note_effects(&instruction.kind, &function.name);
                 self.emit_instruction(instruction);
             }
 
@@ -2682,6 +2745,21 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 store.as_value_ref(),
             );
         }
+    }
+
+    fn is_frame_string(&self, instruction: &ir::Instruction) -> bool {
+        instruction
+            .result
+            .is_some_and(|result| self.stack_strings.contains_key(&result))
+    }
+
+    /// The buffer of `instruction`'s String, when it lives in the frame.
+    fn frame_string(&self, instruction: &ir::Instruction) -> Option<PointerValue<'ctx>> {
+        let text = *self.stack_strings.get(&instruction.result?)?;
+        let bytes = zirk_runtime_core::heap_abi::STRING_OBJECT_BYTES + u64::from(text);
+        let words = bytes.div_ceil(8);
+        let ty = self.context.i64_type().array_type(words as u32);
+        Some(self.entry_alloca(ty, "frame.string"))
     }
 
     /// Stack storage in the current function's entry block. Storage allocated
@@ -6912,6 +6990,23 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     .const_int(*value as u64, false)
                     .into(),
             ),
+            ir::InstKind::Concat { left, right } if self.is_frame_string(instruction) => {
+                let buffer = self.frame_string(instruction).expect("a frame String");
+                let call = self
+                    .builder
+                    .build_call(
+                        self.runtime.str_frame_concat,
+                        &[
+                            buffer.into(),
+                            self.operand(*left).into(),
+                            self.operand(*right).into(),
+                        ],
+                        "concat",
+                    )
+                    .expect("concatenate");
+                call.try_as_basic_value().basic()
+            }
+
             ir::InstKind::Concat { left, right } => {
                 let call = self
                     .builder
@@ -6939,14 +7034,19 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                         .build_store(slot, self.operand(*part))
                         .expect("store a part");
                 }
-                let call = self
-                    .builder
-                    .build_call(
+                let call = match self.frame_string(instruction) {
+                    Some(buffer) => self.builder.build_call(
+                        self.runtime.str_frame_concat_many,
+                        &[buffer.into(), array.into(), count.into()],
+                        "concat",
+                    ),
+                    None => self.builder.build_call(
                         self.runtime.str_concat_many,
                         &[array.into(), count.into()],
                         "concat",
-                    )
-                    .expect("concatenate");
+                    ),
+                }
+                .expect("concatenate");
                 call.try_as_basic_value().basic()
             }
 
@@ -9717,19 +9817,26 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 )
             }
 
-            ir::InstKind::HasPendingException => Some(
-                self.flag_guarded_query(
-                    self.runtime.pending_threads,
-                    self.runtime.has_pending_exception,
-                )
-                .into(),
-            ),
+            ir::InstKind::HasPendingException => Some(self.has_pending_exception().into()),
 
-            ir::InstKind::StackExhausted => Some(self.stack_exhausted().into()),
+            // A level's frame is part of the one already checked.
+            ir::InstKind::StackExhausted if self.is_level() => {
+                Some(self.context.bool_type().const_zero().into())
+            }
+
+            ir::InstKind::StackExhausted => {
+                self.checked_entry();
+                Some(self.stack_exhausted().into())
+            }
 
             ir::InstKind::IsCancelled => Some(
-                self.flag_guarded_query(self.runtime.cancel_requested, self.runtime.is_cancelled)
-                    .into(),
+                self.when_maybe_pending(|emitter| {
+                    emitter.flag_guarded_query(
+                        emitter.runtime.cancel_requested,
+                        emitter.runtime.is_cancelled,
+                    )
+                })
+                .into(),
             ),
             ir::InstKind::CancelShieldEnter => {
                 self.builder
@@ -9793,6 +9900,14 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 None
             }
 
+            // Nothing has to keep a String of the frame alive.
+            ir::InstKind::Store(slot, operand)
+                if self.stack_strings.contains_key(&operand.0)
+                    && self.root_slots.contains(slot) =>
+            {
+                None
+            }
+
             ir::InstKind::Store(slot, operand) => {
                 let store = self
                     .builder
@@ -9835,6 +9950,10 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 let l = self.operand(*left).into_int_value();
                 let r = self.operand(*right).into_int_value();
                 Some(self.emit_overflowed(*op, l, r, *signed))
+            }
+
+            ir::InstKind::Call { callee, args } if ir::is_float_intrinsic(callee) => {
+                Some(self.emit_float_intrinsic(callee, args))
             }
 
             ir::InstKind::Call { callee, args } => {
@@ -9911,11 +10030,17 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                         target = variant;
                         arguments.push(self.current_stack_limit().into());
                     }
-                    let call = self
-                        .builder
-                        .build_call(target, &arguments, "call")
-                        .expect("function call");
-                    call.try_as_basic_value().basic()
+                    match self.recursive {
+                        Some(recursive) if recursive.next_is_level && target == recursive.own => {
+                            self.call_level(recursive.next, &arguments)
+                        }
+                        _ => self
+                            .builder
+                            .build_call(target, &arguments, "call")
+                            .expect("function call")
+                            .try_as_basic_value()
+                            .basic(),
+                    }
                 }
             }
 
@@ -9928,6 +10053,37 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
             // other method call is (`lower_method_call`) — this dispatches
             // purely by the operand's own recorded width/signedness, the
             // same pattern `is_signed`/`emit_binary` already established.
+            ir::InstKind::ToString(operand) if self.is_frame_string(instruction) => {
+                let buffer = self.frame_string(instruction).expect("a frame String");
+                let ir::IrType::Int(width) = self.value_types[&operand.0] else {
+                    unreachable!("only an integer is written into a frame");
+                };
+                let signed = self.is_signed(ir::IrType::Int(width));
+                let value = self.operand(*operand).into_int_value();
+                let wide = self.context.i64_type();
+                let value = if value.get_type().get_bit_width() == 64 {
+                    value
+                } else if signed {
+                    self.builder
+                        .build_int_s_extend(value, wide, "to_string.wide")
+                        .expect("sign extension")
+                } else {
+                    self.builder
+                        .build_int_z_extend(value, wide, "to_string.wide")
+                        .expect("zero extension")
+                };
+                let converter = if signed {
+                    self.runtime.str_frame_from_i64
+                } else {
+                    self.runtime.str_frame_from_u64
+                };
+                let call = self
+                    .builder
+                    .build_call(converter, &[buffer.into(), value.into()], "str")
+                    .expect("call to the frame conversion");
+                call.try_as_basic_value().basic()
+            }
+
             ir::InstKind::ToString(operand) => {
                 // `Char` shares `String`'s representation bit for bit
                 // (ADR-014): "converting" one is retagging the same pointer,
@@ -15201,10 +15357,10 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
             ir::InstKind::ArrayListLoad { receiver, index } => {
                 let element = instruction.ty;
                 let receiver_value = self.operand(*receiver);
-                let ptr = self.element_address(
-                    self.value_types[&receiver.0],
+                let ptr = self.indexed_element(
+                    *receiver,
                     receiver_value.into_pointer_value(),
-                    self.operand(*index).into_int_value(),
+                    *index,
                     self.byte_size_of(element),
                 );
                 let llvm_element = self.llvm_type(element).expect("an element is never Void");
@@ -15224,10 +15380,10 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 let value_operand = self.operand(*value);
                 let element_ty = self.value_types[&value.0];
                 let receiver_value = self.operand(*receiver);
-                let ptr = self.element_address(
-                    self.value_types[&receiver.0],
+                let ptr = self.indexed_element(
+                    *receiver,
                     receiver_value.into_pointer_value(),
-                    self.operand(*index).into_int_value(),
+                    *index,
                     self.byte_size_of(element_ty),
                 );
                 self.builder
@@ -19550,6 +19706,91 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
     /// this helper just extracts the `overflowed` bit from the matching
     /// `llvm.*.with.overflow` intrinsic so `zirk-ir`'s `Lower` can branch on
     /// it and throw `ArithmeticOverflowError` itself.
+    /// A `Float` helper of `zirk-runtime` as the instructions its body
+    /// compiles to, so that both give the same bits.
+    fn emit_float_intrinsic(&mut self, callee: &str, args: &[ir::Operand]) -> BasicValueEnum<'ctx> {
+        let value = self.operand(args[0]).into_float_value();
+        let ty = value.get_type();
+        let zero = ty.const_zero();
+        let builder = &self.builder;
+        let apply = |name: &str, operand: inkwell::values::FloatValue<'ctx>| {
+            inkwell::intrinsics::Intrinsic::find(name)
+                .and_then(|intrinsic| intrinsic.get_declaration(self.llvm, &[ty.into()]))
+                .and_then(|function| {
+                    builder
+                        .build_call(function, &[operand.into()], "float_op")
+                        .expect("call a float intrinsic")
+                        .try_as_basic_value()
+                        .basic()
+                })
+                .expect("LLVM provides this intrinsic for doubles")
+                .into_float_value()
+        };
+        let compare = |predicate, left, right| {
+            builder
+                .build_float_compare(predicate, left, right, "float_test")
+                .expect("compare floats")
+        };
+        use inkwell::FloatPredicate::{OEQ, OGT, OLT};
+        match callee.trim_start_matches("zirk_float_") {
+            "abs" => apply("llvm.fabs", value).into(),
+            "floor" => apply("llvm.floor", value).into(),
+            "ceil" => apply("llvm.ceil", value).into(),
+            "round" => apply("llvm.round", value).into(),
+            "truncate" => apply("llvm.trunc", value).into(),
+            "sqrt" => apply("llvm.sqrt", value).into(),
+            "fraction" => builder
+                .build_float_sub(value, apply("llvm.trunc", value), "fraction")
+                .expect("subtract the whole part")
+                .into(),
+            "is_zero" => compare(OEQ, value, zero).into(),
+            "is_finite" => compare(
+                OLT,
+                apply("llvm.fabs", value),
+                ty.const_float(f64::INFINITY),
+            )
+            .into(),
+            "is_infinite" => compare(
+                OEQ,
+                apply("llvm.fabs", value),
+                ty.const_float(f64::INFINITY),
+            )
+            .into(),
+            // The sign bit, which `-0.0` has too.
+            "is_negative" => {
+                let integer = self.context.i64_type();
+                let bits = builder
+                    .build_bit_cast(value, integer, "bits")
+                    .expect("read the bits of a float")
+                    .into_int_value();
+                builder
+                    .build_int_compare(IntPredicate::SLT, bits, integer.const_zero(), "negative")
+                    .expect("test the sign bit")
+                    .into()
+            }
+            "sign" => {
+                let integer = self.context.i32_type();
+                let below = builder
+                    .build_select(
+                        compare(OLT, value, zero),
+                        integer.const_all_ones(),
+                        integer.const_zero(),
+                        "below",
+                    )
+                    .expect("pick the sign");
+                builder
+                    .build_select(
+                        compare(OGT, value, zero),
+                        integer.const_int(1, false),
+                        below.into_int_value(),
+                        "sign",
+                    )
+                    .expect("pick the sign")
+            }
+            other => unreachable!("`{other}` is not a float intrinsic"),
+        }
+    }
+
     fn emit_overflowed(
         &mut self,
         op: ir::BinaryOp,
@@ -20003,6 +20244,20 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
         self.query_when(set, query, &[])
     }
 
+    /// Tells the optimizer that `branch` almost never takes its first target,
+    /// so that it lays the other out as the straight path.
+    fn expect_false(&self, branch: inkwell::values::InstructionValue<'ctx>) {
+        let weight = |value| self.context.i32_type().const_int(value, false).into();
+        let weights = self.context.metadata_node(&[
+            self.context.metadata_string("branch_weights").into(),
+            weight(1),
+            weight(2000),
+        ]);
+        branch
+            .set_metadata(weights, self.context.get_kind_id("prof"))
+            .expect("weigh a branch");
+    }
+
     /// `query(arguments)` when `condition` holds, and "no" otherwise.
     fn query_when(
         &self,
@@ -20017,9 +20272,11 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
         let function = before.get_parent().expect("a block has a function");
         let ask = self.context.append_basic_block(function, "flag.ask");
         let done = self.context.append_basic_block(function, "flag.done");
-        self.builder
+        let branch = self
+            .builder
             .build_conditional_branch(condition, ask, done)
             .expect("branch on the condition");
+        self.expect_false(branch);
 
         self.builder.position_at_end(ask);
         let answer = self
@@ -20102,6 +20359,32 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 .build_gep(self.context.i8_type(), array, &[offset], "element")
         }
         .expect("element address")
+    }
+
+    /// The address of `receiver[index]`, checked. An `Array` element that this
+    /// block has already reached through the same two values keeps the address
+    /// found then, so that a swap checks each index once.
+    fn indexed_element(
+        &mut self,
+        receiver: ir::Operand,
+        array: PointerValue<'ctx>,
+        index: ir::Operand,
+        element_size: IntValue<'ctx>,
+    ) -> PointerValue<'ctx> {
+        let ty = self.value_types[&receiver.0];
+        let position = self.operand(index).into_int_value();
+        if !matches!(ty, ir::IrType::Array(_)) {
+            return self.element_address(ty, array, position, element_size);
+        }
+        let key = (self.places.number(receiver), self.places.number(index));
+        if let Some(&address) = self.places.found.get(&key) {
+            return address;
+        }
+        let address = self.element_address(ty, array, position, element_size);
+        if self.optimized {
+            self.places.found.insert(key, address);
+        }
+        address
     }
 
     /// The module's own `zirk_rt_array_element`, built on first use.
@@ -20249,11 +20532,13 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
             }
             ir::Terminator::Return(None) => {
                 self.pop_gc_frame();
+                self.report_failure(false);
                 self.builder.build_return(None).expect("empty return");
             }
             ir::Terminator::Return(Some(operand)) => {
                 let value = self.operand(*operand);
                 self.pop_gc_frame();
+                self.report_failure(false);
                 self.builder
                     .build_return(Some(&value as &dyn BasicValue))
                     .expect("return with a value");
@@ -20270,6 +20555,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     .get_type()
                     .get_return_type()
                     .map(|ty| ty.const_zero());
+                self.report_failure(true);
                 self.builder
                     .build_return(result.as_ref().map(|value| value as &dyn BasicValue))
                     .expect("return cancellation marker");

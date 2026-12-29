@@ -3513,6 +3513,407 @@ pub enum InstKind {
 /// Only values produced by earlier instructions: constants have their own
 /// instruction so every operand carries a type and a location uniformly.
 impl InstKind {
+    /// Every variable this instruction names, whether it reads or writes it.
+    /// There is no catch-all arm: a new instruction has to say.
+    pub(crate) fn slots(&self) -> Vec<SlotId> {
+        match self {
+            InstKind::ProjectGlobalInit { value_slot, .. } => vec![*value_slot],
+            InstKind::ProjectGlobalGet { out, .. } => vec![*out],
+            InstKind::ProjectGlobalSet { event, .. } => {
+                event.iter().map(|event| event.object_slot).collect()
+            }
+            InstKind::ProjectGlobalWatchSubscribe {
+                snapshot_out,
+                token_out,
+                revision_out,
+                ..
+            } => vec![*snapshot_out, *token_out, *revision_out],
+            InstKind::ProjectGlobalWatchNext { out, .. } => vec![*out],
+            InstKind::MutexAcquire { mutex, .. } => vec![*mutex],
+            InstKind::MutexRelease { mutex, .. } => vec![*mutex],
+            InstKind::MutexWithCall { result_slot, .. } => result_slot.iter().copied().collect(),
+            InstKind::MutexNew { object_slot, .. } => vec![*object_slot],
+            InstKind::AtomicNew { object, .. } => vec![*object],
+            InstKind::AtomicLoad { out, .. } => vec![*out],
+            InstKind::AtomicExchange { out, .. } => vec![*out],
+            InstKind::AtomicFetchAdd { out, .. } => vec![*out],
+            InstKind::AtomicFetchSub { out, .. } => vec![*out],
+            InstKind::AtomicCompareExchange {
+                observed,
+                exchanged,
+                ..
+            } => vec![*observed, *exchanged],
+            InstKind::Load(s0) => vec![*s0],
+            InstKind::Store(s0, _) => vec![*s0],
+            InstKind::ThreadRun {
+                callable_slot,
+                exception_slot,
+                result_slot,
+                ..
+            } => [
+                vec![*callable_slot, *exception_slot],
+                result_slot.iter().copied().collect(),
+            ]
+            .concat(),
+            InstKind::ScopeOutcomeWaitTake {
+                ordinal_slot,
+                value_slot,
+                throwable_slot,
+                ..
+            } => vec![*ordinal_slot, *value_slot, *throwable_slot],
+            InstKind::BranchStart { status_slot, .. } => vec![*status_slot],
+            InstKind::BackgroundStart { status_slot, .. } => vec![*status_slot],
+            InstKind::ServiceStart { status_slot, .. } => vec![*status_slot],
+            InstKind::ServiceReady { status_slot, .. } => vec![*status_slot],
+            InstKind::JobOutcomeWaitTake {
+                value_slot,
+                throwable_slot,
+                ..
+            } => vec![*value_slot, *throwable_slot],
+            InstKind::JobOutcomeTake {
+                value_slot,
+                throwable_slot,
+                ..
+            } => vec![*value_slot, *throwable_slot],
+            InstKind::PointerFromSlot(s0) => vec![*s0],
+            InstKind::JournalRecordSlot { slot, .. } => vec![*slot],
+            InstKind::JournalCommit { journal, .. } => vec![*journal],
+            InstKind::JournalRollback { journal, .. } => vec![*journal],
+            InstKind::ProjectGlobalWatchClose { .. }
+            | InstKind::BorrowViewStart { .. }
+            | InstKind::BorrowViewEnd { .. }
+            | InstKind::BorrowViewLoad { .. }
+            | InstKind::BorrowViewStore { .. }
+            | InstKind::BorrowViewFieldLoad { .. }
+            | InstKind::BorrowViewFieldStore { .. }
+            | InstKind::SafepointPoll
+            | InstKind::ConstInt { .. }
+            | InstKind::ConstBool { .. }
+            | InstKind::AtomicStore { .. }
+            | InstKind::ConstString { .. }
+            | InstKind::ConstChar { .. }
+            | InstKind::FatalError { .. }
+            | InstKind::Throw { .. }
+            | InstKind::SetSuppressed { .. }
+            | InstKind::StackTrace { .. }
+            | InstKind::Suppressed { .. }
+            | InstKind::HasPendingException
+            | InstKind::IsCancelled
+            | InstKind::StackExhausted
+            | InstKind::CancelShieldEnter
+            | InstKind::CancelShieldExit
+            | InstKind::TakePendingException
+            | InstKind::StringGraphemeOffset { .. }
+            | InstKind::GraphemeLenAt { .. }
+            | InstKind::GraphemeSlice { .. }
+            | InstKind::Alloc { .. }
+            | InstKind::BuildValue { .. }
+            | InstKind::BuildEnum { .. }
+            | InstKind::UnionInject { .. }
+            | InstKind::UnionTag { .. }
+            | InstKind::UnionProject { .. }
+            | InstKind::Discriminant { .. }
+            | InstKind::CheckedCast { .. }
+            | InstKind::Undefined
+            | InstKind::Keep { .. }
+            | InstKind::IsInstance { .. }
+            | InstKind::Retype { .. }
+            | InstKind::IntCast { .. }
+            | InstKind::WordCast { .. }
+            | InstKind::ConstFloat { .. }
+            | InstKind::FloatCast { .. }
+            | InstKind::IntToFloat { .. }
+            | InstKind::FloatToInt { .. }
+            | InstKind::ConstDecimal { .. }
+            | InstKind::IntToDecimal { .. }
+            | InstKind::DecimalToInt { .. }
+            | InstKind::DecimalToFloat { .. }
+            | InstKind::FloatToDecimal { .. }
+            | InstKind::Concat { .. }
+            | InstKind::ConcatParts { .. }
+            | InstKind::Repeat { .. }
+            | InstKind::CallContract { .. }
+            | InstKind::CallVirtual { .. }
+            | InstKind::LoadField { .. }
+            | InstKind::StoreField { .. }
+            | InstKind::ObjectNew
+            | InstKind::ObjectSeal { .. }
+            | InstKind::DynamicObjectUnbox { .. }
+            | InstKind::ObjectConform { .. }
+            | InstKind::DynamicPack { .. }
+            | InstKind::DynamicIsType { .. }
+            | InstKind::DynamicUnbox { .. }
+            | InstKind::ObjectSet { .. }
+            | InstKind::ObjectGet { .. }
+            | InstKind::ObjectMerge { .. }
+            | InstKind::ObjectRest { .. }
+            | InstKind::JsonStringifyDynamic { .. }
+            | InstKind::JsonStringifyDynamicPretty { .. }
+            | InstKind::JsonCanonicalizeDynamic { .. }
+            | InstKind::JsonStringifyDynamicWithLimits { .. }
+            | InstKind::JsonNullDynamic
+            | InstKind::JsonParseDynamic { .. }
+            | InstKind::Json5ParseDynamic { .. }
+            | InstKind::JsonParseDynamicWithLimits { .. }
+            | InstKind::JsonStreamReaderCreate { .. }
+            | InstKind::JsonStreamReaderPush { .. }
+            | InstKind::JsonStreamReaderPushBytes { .. }
+            | InstKind::JsonStreamReaderFinish { .. }
+            | InstKind::JsonStreamReaderCancel { .. }
+            | InstKind::JsonStreamWriterCreate { .. }
+            | InstKind::JsonStreamWriterNextStatus { .. }
+            | InstKind::JsonStreamWriterTake { .. }
+            | InstKind::JsonStreamWriterCancel { .. }
+            | InstKind::JsonPointerDynamic { .. }
+            | InstKind::JsonPointerErrorKind { .. }
+            | InstKind::JsonPathDynamic { .. }
+            | InstKind::JsonPathErrorKind { .. }
+            | InstKind::JsonSchemaValidateDynamic { .. }
+            | InstKind::Unary { .. }
+            | InstKind::Binary { .. }
+            | InstKind::CheckedArithmetic { .. }
+            | InstKind::Call { .. }
+            | InstKind::ToString { .. }
+            | InstKind::Float128Format { .. }
+            | InstKind::Println { .. }
+            | InstKind::Print { .. }
+            | InstKind::PrintlnStderr { .. }
+            | InstKind::PrintStderr { .. }
+            | InstKind::FlushStdout { .. }
+            | InstKind::FlushStderr { .. }
+            | InstKind::StdinReadLineResult { .. }
+            | InstKind::StdinReadChar { .. }
+            | InstKind::StdinReadBytes { .. }
+            | InstKind::StdinReadExact { .. }
+            | InstKind::EnvironmentGet { .. }
+            | InstKind::EnvironmentContains { .. }
+            | InstKind::EnvironmentListNames { .. }
+            | InstKind::FilesystemCall { .. }
+            | InstKind::StreamCall { .. }
+            | InstKind::NetworkTcpConnect { .. }
+            | InstKind::NetworkDnsResolve { .. }
+            | InstKind::NetworkInterfacesSnapshot { .. }
+            | InstKind::NetworkIpAddressParse { .. }
+            | InstKind::NetworkTcpOriginNormalize { .. }
+            | InstKind::NetworkTlsConnect { .. }
+            | InstKind::NetworkTlsConnectWithRoots { .. }
+            | InstKind::NetworkTlsConnectWithAlpn { .. }
+            | InstKind::NetworkTlsConnectWithClientIdentity { .. }
+            | InstKind::NetworkTlsUpgradeTcp { .. }
+            | InstKind::NetworkTlsListen { .. }
+            | InstKind::NetworkTlsListenWithClientAuth { .. }
+            | InstKind::NetworkTlsAccept { .. }
+            | InstKind::NetworkTlsCloseListener { .. }
+            | InstKind::NetworkTlsListenerIsClosed { .. }
+            | InstKind::NetworkTlsRead { .. }
+            | InstKind::NetworkTlsWriteAll { .. }
+            | InstKind::NetworkTlsShutdown { .. }
+            | InstKind::NetworkTlsClose { .. }
+            | InstKind::NetworkTlsIsClosed { .. }
+            | InstKind::NetworkTlsPeerAddress { .. }
+            | InstKind::NetworkTlsNegotiatedAlpn { .. }
+            | InstKind::NetworkTlsPeerCertificateSha256 { .. }
+            | InstKind::NetworkTcpRead { .. }
+            | InstKind::NetworkTcpWrite { .. }
+            | InstKind::NetworkTcpWriteAll { .. }
+            | InstKind::NetworkTcpShutdown { .. }
+            | InstKind::NetworkTcpClose { .. }
+            | InstKind::NetworkTcpIsClosed { .. }
+            | InstKind::NetworkTcpPeerAddress { .. }
+            | InstKind::NetworkTcpListen { .. }
+            | InstKind::NetworkTcpAccept { .. }
+            | InstKind::NetworkTcpCloseListener { .. }
+            | InstKind::NetworkTcpListenerIsClosed { .. }
+            | InstKind::NetworkUdpConnect { .. }
+            | InstKind::NetworkUdpBind { .. }
+            | InstKind::NetworkUdpSend { .. }
+            | InstKind::NetworkUdpSendTo { .. }
+            | InstKind::NetworkUdpSendBroadcast { .. }
+            | InstKind::NetworkUdpSendMulticast { .. }
+            | InstKind::NetworkUdpJoinMulticast { .. }
+            | InstKind::NetworkUdpLeaveMulticast { .. }
+            | InstKind::NetworkUdpReceive { .. }
+            | InstKind::NetworkUdpClose { .. }
+            | InstKind::NetworkUdpLocalAddress { .. }
+            | InstKind::NetworkUdpIsClosed { .. }
+            | InstKind::NetworkLocalConnect { .. }
+            | InstKind::NetworkLocalBind { .. }
+            | InstKind::NetworkLocalAccept { .. }
+            | InstKind::NetworkLocalRead { .. }
+            | InstKind::NetworkLocalWrite { .. }
+            | InstKind::NetworkLocalShutdown { .. }
+            | InstKind::NetworkLocalClose { .. }
+            | InstKind::NetworkLocalIsClosed { .. }
+            | InstKind::HttpGet { .. }
+            | InstKind::HttpRequest { .. }
+            | InstKind::HttpClientCreate { .. }
+            | InstKind::HttpClientCreateWithOptions { .. }
+            | InstKind::HttpClientCreateWithTrustRoots { .. }
+            | InstKind::HttpClientCreateWithProxy { .. }
+            | InstKind::HttpClientCreateWithProxyAndTrustRoots { .. }
+            | InstKind::HttpClientRequest { .. }
+            | InstKind::HttpClientRequestStream { .. }
+            | InstKind::HttpClientAction { .. }
+            | InstKind::HttpWebSocketConnect { .. }
+            | InstKind::HttpWebSocketConnectWithTrustRoots { .. }
+            | InstKind::HttpWebSocketSend { .. }
+            | InstKind::HttpWebSocketReceive { .. }
+            | InstKind::HttpWebSocketClose { .. }
+            | InstKind::HttpWebSocketCloseWith { .. }
+            | InstKind::HttpRequestSecret { .. }
+            | InstKind::HttpHead { .. }
+            | InstKind::HttpQuery { .. }
+            | InstKind::HttpQueryWithContentType { .. }
+            | InstKind::HttpPost { .. }
+            | InstKind::HttpPostJson { .. }
+            | InstKind::HttpPostBytes { .. }
+            | InstKind::HttpGetStream { .. }
+            | InstKind::HttpResponseToStream { .. }
+            | InstKind::HttpRequestStream { .. }
+            | InstKind::HttpRegisterServerResponseProducer { .. }
+            | InstKind::HttpResponseReadChunk { .. }
+            | InstKind::HttpResponseReadAll { .. }
+            | InstKind::HttpResponseReadSseEvent { .. }
+            | InstKind::HttpResponseSseHeartbeatCount { .. }
+            | InstKind::HttpResponseStreamClose { .. }
+            | InstKind::HttpUrlNormalize { .. }
+            | InstKind::HttpValueOperation { .. }
+            | InstKind::NetworkOperation { .. }
+            | InstKind::HttpUrlResolve { .. }
+            | InstKind::HttpResponseText { .. }
+            | InstKind::HttpResponseHeaderValues { .. }
+            | InstKind::HttpRouteMatch { .. }
+            | InstKind::HttpFormParse { .. }
+            | InstKind::HttpMultipartParse { .. }
+            | InstKind::HttpUploadRead { .. }
+            | InstKind::HttpUploadClose { .. }
+            | InstKind::HttpServerControlCreate
+            | InstKind::HttpServerControlRequestShutdown { .. }
+            | InstKind::HttpServerApplyLimits { .. }
+            | InstKind::HttpServerServeOnce { .. }
+            | InstKind::HttpServerServeListener { .. }
+            | InstKind::HttpServerServeHttp3 { .. }
+            | InstKind::HttpServerWebSocketServeOnce { .. }
+            | InstKind::HttpServerWebSocketServeHttp3Once { .. }
+            | InstKind::NullValue { .. }
+            | InstKind::Wrap { .. }
+            | InstKind::IsNull { .. }
+            | InstKind::Unwrap { .. }
+            | InstKind::MakeClosure { .. }
+            | InstKind::CallClosure { .. }
+            | InstKind::MakeCallable { .. }
+            | InstKind::CallCallable { .. }
+            | InstKind::ScopeEnter
+            | InstKind::ScopeEnterCollectAll
+            | InstKind::ScopeExit { .. }
+            | InstKind::ScopeExitCollectAll { .. }
+            | InstKind::ScopeCancel { .. }
+            | InstKind::ParallelForStart { .. }
+            | InstKind::JobWait { .. }
+            | InstKind::JobWaitAny { .. }
+            | InstKind::JobWaitAnyWithTimer { .. }
+            | InstKind::JobResultLoad { .. }
+            | InstKind::JobDone { .. }
+            | InstKind::JobCancel { .. }
+            | InstKind::JobCancelWithCleanupFailure { .. }
+            | InstKind::TimerSleep { .. }
+            | InstKind::AppSetShutdownGrace { .. }
+            | InstKind::AppSetBackgroundError { .. }
+            | InstKind::ChannelNew { .. }
+            | InstKind::ChannelSend { .. }
+            | InstKind::ChannelRecv { .. }
+            | InstKind::ChannelTrySend { .. }
+            | InstKind::ChannelTryRecv { .. }
+            | InstKind::ChannelClose { .. }
+            | InstKind::ChannelLength { .. }
+            | InstKind::ChannelIsClosed { .. }
+            | InstKind::ChannelCapacity { .. }
+            | InstKind::ChannelDrain { .. }
+            | InstKind::PointerFromField { .. }
+            | InstKind::PointerRead { .. }
+            | InstKind::PointerWrite { .. }
+            | InstKind::PointerOffset { .. }
+            | InstKind::PointerOffsetBytes { .. }
+            | InstKind::PointerCast { .. }
+            | InstKind::PointerIsNull { .. }
+            | InstKind::WeakFrom { .. }
+            | InstKind::WeakUpgrade { .. }
+            | InstKind::WeakIsAlive { .. }
+            | InstKind::Clone { .. }
+            | InstKind::JournalBegin
+            | InstKind::JournalRecordField { .. }
+            | InstKind::NativeSliceValidate { .. }
+            | InstKind::NativeSliceValue { .. }
+            | InstKind::NativeSliceLength { .. }
+            | InstKind::ArrayLength { .. }
+            | InstKind::ListLength { .. }
+            | InstKind::DequeLength { .. }
+            | InstKind::DequeIsEmpty { .. }
+            | InstKind::DequeVersion { .. }
+            | InstKind::ListVersion { .. }
+            | InstKind::SetVersion { .. }
+            | InstKind::NativeSliceLoad { .. }
+            | InstKind::NativeSliceStore { .. }
+            | InstKind::ArrayNew { .. }
+            | InstKind::ListNew { .. }
+            | InstKind::DequeNew { .. }
+            | InstKind::DequePushFront { .. }
+            | InstKind::DequePushBack { .. }
+            | InstKind::DequeFront { .. }
+            | InstKind::DequeBack { .. }
+            | InstKind::DequePopFront { .. }
+            | InstKind::DequePopBack { .. }
+            | InstKind::DequeClear { .. }
+            | InstKind::PriorityQueueNew { .. }
+            | InstKind::PriorityQueueEnqueue { .. }
+            | InstKind::PriorityQueuePeek { .. }
+            | InstKind::PriorityQueueDequeue { .. }
+            | InstKind::PriorityQueueLength { .. }
+            | InstKind::PriorityQueueIsEmpty { .. }
+            | InstKind::PriorityQueueVersion { .. }
+            | InstKind::MapNew { .. }
+            | InstKind::SetNew { .. }
+            | InstKind::ArrayListLoad { .. }
+            | InstKind::ArrayListStore { .. }
+            | InstKind::ArrayLoadInBounds { .. }
+            | InstKind::ArrayStoreInBounds { .. }
+            | InstKind::ListAdd { .. }
+            | InstKind::ListInsert { .. }
+            | InstKind::ListRemove { .. }
+            | InstKind::ListRemoveValue { .. }
+            | InstKind::ArrayClone { .. }
+            | InstKind::ListClone { .. }
+            | InstKind::MapLength { .. }
+            | InstKind::MapVersion { .. }
+            | InstKind::MapKeys { .. }
+            | InstKind::MapSortedKeys { .. }
+            | InstKind::MapValues { .. }
+            | InstKind::MapEntries { .. }
+            | InstKind::MapIsEmpty { .. }
+            | InstKind::MapSet { .. }
+            | InstKind::MapContainsKey { .. }
+            | InstKind::MapGet { .. }
+            | InstKind::MapFind { .. }
+            | InstKind::MapRemove { .. }
+            | InstKind::MapClear { .. }
+            | InstKind::SetLength { .. }
+            | InstKind::SetValues { .. }
+            | InstKind::SetSortedElements { .. }
+            | InstKind::SetIsEmpty { .. }
+            | InstKind::SetAdd { .. }
+            | InstKind::SetContains { .. }
+            | InstKind::SetRemove { .. }
+            | InstKind::SetClear { .. }
+            | InstKind::SetOperation { .. }
+            | InstKind::ArraySlice { .. }
+            | InstKind::SliceAssign { .. }
+            | InstKind::ResourceTransfer { .. }
+            | InstKind::DependentFrom { .. }
+            | InstKind::PinObject { .. }
+            | InstKind::UnpinObject { .. } => Vec::new(),
+        }
+    }
+
     /// The operands an instruction reads, borrowed for rewriting.
     pub fn operands_mut(&mut self) -> Vec<&mut Operand> {
         match self {

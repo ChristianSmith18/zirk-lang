@@ -1,8 +1,8 @@
 import { stdout } from std.io;
 
 // `clone()` is how a program asks for an independent copy. A class, tuple or
-// enum clone copies the objects it reaches. A collection clone makes a new
-// collection that holds the same elements.
+// enum clone copies the objects it reaches, and a collection clone copies its
+// elements the same way.
 
 class User {
     mut name: String;
@@ -38,7 +38,7 @@ fn main(): Void {
 
     mut users: List<User> = [User("original")];
     mut usersCopy = users.clone();
-    usersCopy[0].name = "shared";
+    usersCopy[0].name = "copy";
     usersCopy.add(User("added"));
     stdout.println("list: {users.length}, {users[0].name}");
 

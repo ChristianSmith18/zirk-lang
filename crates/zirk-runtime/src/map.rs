@@ -1,5 +1,6 @@
 //! Runtime helpers for `Map<K, V>`.
 
+use crate::short_copy::copy_bytes;
 use std::ffi::c_void;
 
 use crate::ordered::{CollectionTextField, IncomingRoots, TemporaryRoots, UnionField};
@@ -21,6 +22,7 @@ struct MapBody {
     structural_version: u64,
 }
 
+#[derive(Clone)]
 struct CollectionUnionRoot {
     offset: usize,
     descriptor: *const usize,
@@ -306,6 +308,73 @@ unsafe fn collection_union_roots(
 }
 
 /// Called by the collector after validating the owner allocation.
+/// A new map with the same keys and values. Keys stay as they are; the caller
+/// rewrites the values through [`value_slots`].
+///
+/// # Safety
+/// `map` must be a live map.
+pub(crate) unsafe fn duplicate(map: *mut c_void) -> *mut c_void {
+    let source = unsafe { &*body(map) };
+    let Ok(entries) = source.entries.duplicate() else {
+        crate::failure::zirk_rt_allocation_failed();
+    };
+    let copy = unsafe {
+        crate::memory::zirk_rt_alloc(
+            BODY_OFFSET + std::mem::size_of::<MapBody>(),
+            std::mem::align_of::<MapBody>(),
+        )
+    };
+    unsafe {
+        crate::collector::set_descriptor(copy, map_descriptor());
+        body(copy).write(MapBody {
+            entries,
+            key_reference_offsets: source.key_reference_offsets.clone(),
+            value_reference_offsets: source.value_reference_offsets.clone(),
+            key_union_roots: source.key_union_roots.clone(),
+            value_union_roots: source.value_union_roots.clone(),
+            key_text_fields: source.key_text_fields.clone(),
+            key_size: source.key_size,
+            value_size: source.value_size,
+            structural_version: 0,
+        });
+    }
+    copy
+}
+
+/// Calls `visit` with the address of every reference held by a value of `map`.
+///
+/// # Safety
+/// `map` must be a live map that `visit` does not modify otherwise.
+pub(crate) unsafe fn value_slots(map: *mut c_void, visit: &mut dyn FnMut(*mut *mut c_void)) {
+    let body = unsafe { &mut *body(map) };
+    if body.value_reference_offsets.is_empty() && body.value_union_roots.is_empty() {
+        return;
+    }
+    for value in body.entries.value_pointers() {
+        for &offset in &body.value_reference_offsets {
+            visit(unsafe { value.add(offset).cast() });
+        }
+        for root in &body.value_union_roots {
+            let active = root.enum_guards.iter().all(|(offset, expected)| unsafe {
+                value.add(*offset).cast::<u32>().read_unaligned() == *expected
+            });
+            if !active {
+                continue;
+            }
+            crate::collector::visit_union_references(
+                &crate::collector::UnionRoot {
+                    base: unsafe { value.add(root.offset) },
+                    descriptor: root.descriptor,
+                    present: root
+                        .present_offset
+                        .map_or(std::ptr::null(), |offset| unsafe { value.add(offset) }),
+                },
+                visit,
+            );
+        }
+    }
+}
+
 pub(crate) unsafe fn mark_entries(
     map: *mut c_void,
     allocations: &crate::collector::AllocationSet,
@@ -790,7 +859,7 @@ pub unsafe extern "C" fn zirk_rt_map_get_keyed(
         value_size,
         "map output layout does not match stored value"
     );
-    unsafe { std::ptr::copy_nonoverlapping(value.as_ptr(), output, value_size) };
+    unsafe { copy_bytes(value.as_ptr(), output, value_size) };
     1
 }
 

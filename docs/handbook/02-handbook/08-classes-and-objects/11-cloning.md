@@ -40,9 +40,43 @@ from destructured values when a new identity is intended.
 `clone()` is the explicit escape from shared-reference behavior. Its contract must specify depth: a deep clone recursively produces independent mutable referents, while an explicitly documented shallow clone may retain nested aliases. `inmut::strict` does not itself clone; clone first, then choose the binding permission for the independent result.
 
 Reading a field or element never clones; it shares the referenced object. The
-derived `clone()` of a class, tuple or enum copies the objects it reaches. The
-`clone()` of an `Array`, `List`, `Map` or `Set` makes a new collection that holds
-the same elements.
+derived `clone()` of a class, tuple or enum copies the objects it reaches.
+
+## Cloning a collection
+
+`clone()` on an `Array`, `List` or `Map` copies every element or map value as
+above, at any depth: nested collections are copied too, and an object held twice
+is copied once. Each element and value type must be `Clone`, so inside a generic
+function the type parameter needs `T from Clone`.
+
+```zirk
+mut users: List<User> = [User(name: "Ada")];
+mut copy = users.clone();
+copy[0].name = "Grace";
+stdout.println(users[0].name); // "Ada"
+```
+
+Map keys and set elements that are matched by identity, such as class
+instances, stay the same objects in the copy, so `map[key]` and
+`set.contains(item)` still find them. Text keys and elements are copies.
+
+A class that declares `clone()` returning its own type is copied by that method
+wherever the collection holds one of its instances: as an element or map value,
+or inside a tuple, enum payload, union, nullable or nested collection that is
+one. It is called once for each place that holds the instance. A field of a
+class instance is copied with its class, field by field. A type that contains
+itself and also reaches a declared `clone()` cannot be cloned in a collection.
+
+## Cloning through a base class
+
+`value.clone()` follows the class of the variable, and elements of a collection
+follow the same rule with their element type:
+
+- If that class declares `clone()`, the call is dispatched like any method, so a
+  subclass override runs.
+- Otherwise the instance is copied field by field as the class it really is. A
+  `clone()` that only a subclass declares is not used, and every subclass must be
+  `Clone`.
 
 ---
 

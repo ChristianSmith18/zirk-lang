@@ -62,7 +62,8 @@ forbids a weaker alias.
 
 Copying is explicit. `clone()` on a class instance, tuple, or enum copies the
 objects it reaches, preserving internal sharing and cycles. `clone()` on a
-collection makes a new collection that holds the same elements.
+collection copies its elements and map values in the same way; map keys and set
+elements matched by identity stay shared.
 
 Comma-grouped declarations apply one explicit type and permission to every
 name. Without explicit initializers, each name receives the type default;

@@ -134,9 +134,9 @@ Every implementation task includes a regression test that fails without the chan
 - [ ] 8.72 Read a union held by a `Mutex` inside `with`: return it, test it with `is`, and call functions that allocate.
 - [x] 8.73 Fix a generic method called through a contract. The call passes fewer arguments than the implementation takes: a default build prints wrong values without an error, and `--release` is refused by the LLVM verifier (demo 42). Run the LLVM verifier in every build, not only in optimized ones, and run every corpus program and demo with `--release` as part of the tests.
 - [ ] 8.74 Make an artifact built against a path dependency usable: its manifest keeps a relative path that a consumer cannot resolve, and the consumer cannot declare that package from another source. Say so when the artifact is created, or carry what the consumer needs.
-- [ ] 8.75 Keep `inmut::strict` guarantees through function parameters, loop elements, and aliases of `inmut` bindings, for every reference type, by recording in each function's effect summary which parameters it modifies.
-- [ ] 8.76 Treat captures of `parallel` regions, `.parallel` callbacks, and `Thread.run` as `inmut::strict` inside, without a declaration, for every reference type; avoid a silent copy proportional to the size, and measure each type before enabling it.
-- [ ] 8.77 Make collection `clone()` match the documented independent logical copy.
+- [x] 8.75 Keep `inmut::strict` guarantees through function parameters, loop elements, and aliases of `inmut` bindings, for every reference type, by recording in each function's effect summary which parameters it modifies.
+- [x] 8.76 Treat captures of `parallel` regions, `.parallel` callbacks, and `Thread.run` as `inmut::strict` inside, without a declaration, for every reference type; avoid a silent copy proportional to the size, and measure each type before enabling it.
+- [x] 8.77 Make collection `clone()` match the documented independent logical copy.
 
 ## 9. Testing tools
 

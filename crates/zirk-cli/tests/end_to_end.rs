@@ -700,7 +700,7 @@ fn dynamic_object_properties_read_write_and_raise_catchable_missing_errors() {
 /// Every valid program compiles, runs with its declared status, and prints its `.out` file.
 #[test]
 fn the_valid_corpus_compiles_and_produces_the_expected_output() {
-    check_valid_corpus(&[], "valid", 1);
+    check_valid_corpus(&[], "valid", 4);
 }
 
 /// The optimized build of every valid program must match the same status and
@@ -721,6 +721,10 @@ fn check_valid_corpus(extra: &[&str], prefix: &str, workers: usize) {
         "the corpus shrank unexpectedly: {} programs",
         programs.len()
     );
+    let programs = match std::env::var("ZIRK_CORPUS_SAMPLE") {
+        Ok(always) => corpus_sample(programs, &always),
+        Err(_) => programs,
+    };
 
     let next = std::sync::atomic::AtomicUsize::new(0);
     std::thread::scope(|scope| {
@@ -734,6 +738,21 @@ fn check_valid_corpus(extra: &[&str], prefix: &str, workers: usize) {
             });
         }
     });
+}
+
+/// The programs `scripts/check-quick.py` runs: one of every six of each
+/// feature, which is the first word of the name, and those named in `always`.
+fn corpus_sample(mut programs: Vec<PathBuf>, always: &str) -> Vec<PathBuf> {
+    programs.sort();
+    let mut seen = std::collections::HashMap::new();
+    programs.retain(|path| {
+        let name = path.file_stem().expect("stem").to_string_lossy();
+        let feature = name.split('_').next().unwrap_or(&name).to_owned();
+        let position = seen.entry(feature).or_insert(0);
+        *position += 1;
+        (*position - 1) % 6 == 0 || always.split(',').any(|other| other == name)
+    });
+    programs
 }
 
 fn check_valid_program(path: &Path, extra: &[&str], prefix: &str) {
@@ -23433,6 +23452,41 @@ fn ranged(to: Array<Int64>, scale: Int64, count: Int64): Void {
     }
 }
 
+fn stride_below(to: Array<Int64>, start: Int64, limit: Int64, base: Int64, step: Int64): Void {
+    mut i: Int64 = start;
+    while i < limit {
+        to[i - base] = to[i - base] + 1;
+        i = i + step;
+    }
+}
+
+fn stride_up_to(to: Array<Int64>, start: Int64, limit: Int64, base: Int64, step: Int64): Void {
+    for mut i: Int64 = start; i <= limit; i += step {
+        to[i - base] = to[i - base] + 1;
+    }
+}
+
+fn stride(label: Int64, start: Int64, limit: Int64, base: Int64, step: Int64): Void {
+    inmut a: Array<Int64> = fresh(1000);
+    try {
+        stride_below(a, start, limit, base, step);
+        stdout.println("stride below {label} {digest(a)}");
+    } catch IndexOutOfBoundsError(e) {
+        stdout.println("stride below {label} {e.code()} {digest(a)}");
+    } catch ArithmeticOverflowError(e) {
+        stdout.println("stride below {label} {e.code()} {digest(a)}");
+    }
+    inmut b: Array<Int64> = fresh(1000);
+    try {
+        stride_up_to(b, start, limit, base, step);
+        stdout.println("stride up to {label} {digest(b)}");
+    } catch IndexOutOfBoundsError(e) {
+        stdout.println("stride up to {label} {e.code()} {digest(b)}");
+    } catch ArithmeticOverflowError(e) {
+        stdout.println("stride up to {label} {e.code()} {digest(b)}");
+    }
+}
+
 fn report(label: String, a: Array<Int64>, b: Array<Int64>, start: Int64, count: Int64, factor: Int64): Void {
     try {
         shift(a, b, start, count, factor);
@@ -23693,6 +23747,19 @@ fn spread(a: Array<Float64>, first: Int64, last: Int64, step: Int64): Void {
     stdout.println("spread {s} {at}");
 }
 
+fn stepped(a: Array<Int64>, i: Int64, touch: Boolean): Void {
+    mut j: Int64 = i;
+    try {
+        if touch {
+            a[j] = 1;
+        }
+        j = j + 1;
+        stdout.println("stepped {j}");
+    } catch ArithmeticOverflowError(e) {
+        stdout.println("stepped {e.code()} {j}");
+    }
+}
+
 fn main(): Void {
     for length in [0, 1, 11, 12, 13, 63, 64, 65, 128, 200] {
         report("whole", fresh(length), fresh(length), 0, length, 3);
@@ -23860,6 +23927,21 @@ fn main(): Void {
         spread(a, 1, 135, 1);
         spread(a, 5, 5, 1);
     }
+    stepped(fresh(4), 3, true);
+    stepped(fresh(4), -4, true);
+    stepped(fresh(4), 9223372036854775807, false);
+    // Within bounds, past them at each place around a block of turns, at the
+    // end of `Int64`, and with steps that do not go up.
+    stride(1, 0, 1000, 0, 3);
+    stride(2, 0, 999, 0, 1);
+    stride(3, 0, 999, 0, 37);
+    stride(5, 0, 1000, 0, 5000);
+    stride(6, 0, 192, 0, 3);
+    stride(7, 0, 193, 0, 3);
+    stride(8, 9223372036854775000, 9223372036854775807, 9223372036854775000, 13);
+    stride(9, 9223372036854775000, 9223372036854775800, 9223372036854775000, 8);
+    stride(10, 9223372036854775000, 9223372036854775800, 9223372036854775000, 30);
+    stride(13, -5, 40, -5, 9223372036854775807);
     stdout.println("failing");
     // An index outside its array ends the program: one per run.
     FAILING
@@ -23880,6 +23962,9 @@ main();
         "run_through(fresh(100), big - 2, big);",
         "run_at_the_edge(-5, big, -5);",
         "wrapped(fresh(100), fresh(200), 50);",
+        "stride(4, 0, 3000, 0, 3);",
+        "stride(11, 500, 1000, 0, -7);",
+        "stride(12, 0, 9223372036854775807, 0, 9223372036854775807);",
     ];
     let dir = workspace("versioned_loops");
     for (number, call) in failing.iter().enumerate() {

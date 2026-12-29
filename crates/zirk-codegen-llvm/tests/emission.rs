@@ -2593,12 +2593,17 @@ fn array_clone_and_slice_preserve_managed_class_references() {
     let ir = llvm_ir(
         "class Inner { text: String; construct(text: String) { this.text = text; } }\n\
          class Outer { prefix: Int64; inner: Inner; construct(prefix: Int64, inner: Inner) { this.prefix = prefix; this.inner = inner; } }\n\
+         class Declared { text: String; construct(text: String) { this.text = text; } clone(): Declared { return Declared(this.text); } }\n\
          fn main(): Void {\n\
            mut arrays: Array<Outer> = Array(2);\n\
            mut cloned = arrays.clone();\n\
+           mut declared: Array<Declared> = Array(2);\n\
+           mut each = declared.clone();\n\
            mut sliced = arrays[0: 1];\n\
          }",
     );
+    // The runtime copies the graph; a declared `clone()` needs the array first.
+    assert!(ir.contains("call ptr @zirk_rt_clone("), "{ir}");
     assert!(ir.contains(&format!("@{}", symbols::ARRAY_CLONE_WITH_LAYOUT)));
     assert!(ir.contains(&format!("@{}", symbols::ARRAY_SLICE_WITH_LAYOUT)));
     assert!(ir.contains("zk.array.clone.offsets."));
