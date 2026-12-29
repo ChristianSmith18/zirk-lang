@@ -1632,6 +1632,15 @@ impl CheckedProgram {
     }
 }
 
+/// Where the code on the far side of a capture boundary runs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Boundary {
+    /// A task of the executor that owns the captured values.
+    SameExecutor,
+    /// Another operating system thread.
+    OtherThread,
+}
+
 struct OwnershipDeriver<'a> {
     classes: &'a [ClassType],
     enums: &'a [EnumType],
@@ -16085,6 +16094,17 @@ impl<'a> Checker<'a> {
         (self.atomic_types.len() - 1) as u32
     }
 
+    /// The `__Zirk` names stand for what only `std.sync` publishes, so nowhere
+    /// else declares them.
+    fn may_write_sync_name(&self, name: &str, at: Span) -> bool {
+        !name.starts_with("__Zirk")
+            || self
+                .sources
+                .file(at.file)
+                .identity()
+                .is_some_and(|identity| identity.package == "std.sync")
+    }
+
     /// The synchronization kind `name` constructs: `Mutex`, or a name
     /// `std.sync` publishes for another kind.
     fn sync_constructor(&mut self, name: &str, at: Span) -> Option<SyncKind> {
@@ -16092,7 +16112,7 @@ impl<'a> Checker<'a> {
             return None;
         }
         if let Some(kind) = SyncKind::from_name(name) {
-            return Some(kind);
+            return self.may_write_sync_name(name, at).then_some(kind);
         }
         let resolved = self.resolved_name(name, at);
         let target = self.type_aliases.get(&resolved)?;
@@ -17192,7 +17212,9 @@ impl<'a> Checker<'a> {
             Some(self.resolve_channel_type_ref(reference))
         } else if reference.name == "Atomic" {
             Some(self.resolve_atomic_type_ref(reference))
-        } else if let Some(kind) = SyncKind::from_name(&reference.name) {
+        } else if let Some(kind) = SyncKind::from_name(&reference.name)
+            && self.may_write_sync_name(&reference.name, reference.span)
+        {
             Some(self.resolve_sync_type_ref(reference, kind))
         } else if reference.name == "Weak" {
             Some(self.resolve_weak_type_ref(reference))
@@ -20927,10 +20949,16 @@ impl<'a> Checker<'a> {
     /// Whatever crosses is immutable inside the region, for every type that
     /// holds a reference: `Checker::validate_strict_flow` enforces that.
     fn check_parallel_boundary(&mut self, span: Span, captures: &[Capture]) {
-        self.check_capture_boundary(span, "`parallel`", captures);
+        self.check_capture_boundary(span, "`parallel`", Boundary::OtherThread, captures);
     }
 
-    fn check_capture_boundary(&mut self, span: Span, boundary: &str, captures: &[Capture]) {
+    fn check_capture_boundary(
+        &mut self,
+        span: Span,
+        boundary: &str,
+        runs_on: Boundary,
+        captures: &[Capture],
+    ) {
         if self.unsafe_depth > 0 {
             return;
         }
@@ -20939,10 +20967,7 @@ impl<'a> Checker<'a> {
                 continue;
             };
             let mut deriver = OwnershipDeriver::from_checker(self);
-            deriver.cooperative = !matches!(
-                boundary,
-                "`parallel`" | "`Thread.run`" | "`.parallel` callback" | "`Parallel.each` callback"
-            );
+            deriver.cooperative = runs_on == Boundary::SameExecutor;
             let ownership = deriver.derive(capture.ty);
             let moved = resolved.binding.moved && ownership.transfer;
             let synchronized = matches!(capture.ty.base, Base::Channel(_));
@@ -24425,7 +24450,7 @@ impl<'a> Checker<'a> {
                 .or_default()
                 .insert(expr.span);
         }
-        self.check_capture_boundary(expr.span, "`spawn`", &captures);
+        self.check_capture_boundary(expr.span, "`spawn`", Boundary::SameExecutor, &captures);
         let closure_captures_checked = matches!(
             &expr.body,
             SpawnBody::Expr(body) if matches!(&**body, Expr::Lambda(_))
@@ -34243,6 +34268,7 @@ impl<'a> Checker<'a> {
             self.check_capture_boundary(
                 lambda.span,
                 &format!("`Timer.{}` callback", field.name.name),
+                Boundary::SameExecutor,
                 &info.captures,
             );
         }
@@ -34361,6 +34387,7 @@ impl<'a> Checker<'a> {
             self.check_capture_boundary(
                 expr.args[1].value.span(),
                 "`Parallel.each` callback",
+                Boundary::OtherThread,
                 &info.captures,
             );
         }
@@ -34514,7 +34541,12 @@ impl<'a> Checker<'a> {
             );
         }
         if let Some(info) = self.lambdas.get(&lambda.span).cloned() {
-            self.check_capture_boundary(lambda.span, &format!("`{api}` callback"), &info.captures);
+            self.check_capture_boundary(
+                lambda.span,
+                &format!("`{api}` callback"),
+                Boundary::SameExecutor,
+                &info.captures,
+            );
         }
         self.check_concurrent_result(
             lambda.span,
@@ -34639,7 +34671,12 @@ impl<'a> Checker<'a> {
             if let Expr::Lambda(lambda) = &arg.value
                 && let Some(info) = self.lambdas.get(&lambda.span).cloned()
             {
-                self.check_capture_boundary(lambda.span, "`Concurrent.of` branch", &info.captures);
+                self.check_capture_boundary(
+                    lambda.span,
+                    "`Concurrent.of` branch",
+                    Boundary::SameExecutor,
+                    &info.captures,
+                );
             }
             self.check_concurrent_result(
                 arg.value.span(),
@@ -35682,7 +35719,12 @@ impl<'a> Checker<'a> {
                 .into_iter()
                 .filter(|capture| matches!(capture.ty.base, Base::Mutex(_)))
                 .collect();
-            self.check_capture_boundary(lambda.span, "`.parallel` callback", &mutexes);
+            self.check_capture_boundary(
+                lambda.span,
+                "`.parallel` callback",
+                Boundary::OtherThread,
+                &mutexes,
+            );
         }
     }
 
@@ -36652,7 +36694,12 @@ impl<'a> Checker<'a> {
                     .get(&lambda.span)
                     .map(|l| l.captures.clone())
                     .unwrap_or_default();
-                self.check_capture_boundary(expr.span, "`application.spawn_service`", &captures);
+                self.check_capture_boundary(
+                    expr.span,
+                    "`application.spawn_service`",
+                    Boundary::SameExecutor,
+                    &captures,
+                );
                 (span, captures)
             }
             Expr::Path(path) => {
@@ -37401,7 +37448,12 @@ impl<'a> Checker<'a> {
             if let Expr::Lambda(lambda) = &arg.value
                 && let Some(info) = self.lambdas.get(&lambda.span).cloned()
             {
-                self.check_capture_boundary(arg.value.span(), "`Thread.run`", &info.captures);
+                self.check_capture_boundary(
+                    arg.value.span(),
+                    "`Thread.run`",
+                    Boundary::OtherThread,
+                    &info.captures,
+                );
             }
             let span = arg.value.span();
             if let Base::Function(function) = actual.base
@@ -37569,6 +37621,7 @@ impl<'a> Checker<'a> {
                 self.check_capture_boundary(
                     arg.value.span(),
                     "`Concurrent.detach`",
+                    Boundary::SameExecutor,
                     &info.captures,
                 );
             }
