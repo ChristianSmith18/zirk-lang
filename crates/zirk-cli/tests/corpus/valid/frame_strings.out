@@ -1,0 +1,35 @@
+turn 0: user-0
+turn 1: user-1
+turn 2: user-2
+turn 3: user-0
+turn 4: user-1
+turn 5: user-2
+2 true
+2 true
+2 true
+0 false
+[user-0, user-1, user-2] [user-0, user-1, user-2]
+none item-0
+item-0 item-1
+item-1 item-2
+item-2 item-3
+item-3
+n0
+n1
+n2
+n3
+n1
+captured-0
+both-0
+captured-1
+both-1
+captured-2
+both-2
+[element-0, argument-0, made-0, both-0, element-1, argument-1, made-1, both-1, element-2, argument-2, made-2, both-2]
+{0: value-0, 1: value-1, 2: value-2}
+field-0
+field-1
+field-2
+11
+<-128|18446744073709551615|-9223372036854775807>
+a-128b18446744073709551615c
