@@ -293,7 +293,7 @@ fn is_compiler_signature(module: &Module, external: &zirk_ir::ExternFn, declared
     }) {
         return true;
     }
-    // The declarations lowering adds only when a program has the list types.
+    // The declarations lowering adds only when a program has the types they take.
     let element = |list: u32| module.list_types.get(list as usize).copied();
     match (external.name.as_str(), external.params.as_slice()) {
         ("zirk_rt_array_from_list", &[IrType::List(list), from, count, IrType::Boolean]) => {
@@ -306,6 +306,10 @@ fn is_compiler_signature(module: &Module, external: &zirk_ir::ExternFn, declared
                 && element(list)
                     .zip(module.array_types.get(array as usize).copied())
                     .is_some_and(|(left, right)| left == right)
+        }
+        ("zirk_str_byte_array", &[IrType::String]) => {
+            matches!(external.return_type, IrType::Array(array)
+                if module.array_types.get(array as usize) == Some(&IrType::Int(zirk_ir::IntWidth::U8)))
         }
         ("zirk_regex_split", &[IrType::Regex, IrType::String]) => {
             matches!(external.return_type, IrType::List(list) if element(list) == Some(IrType::String))

@@ -2067,11 +2067,6 @@ fn lower_reporting(program: &ast::Program, checked: &CheckedProgram, report: boo
             return_type: IrType::List(list_u8_id.unwrap_or(0)),
         },
         ExternFn {
-            name: "zirk_str_byte_array".to_string(),
-            params: vec![IrType::String],
-            return_type: IrType::Array(array_u8_id.unwrap_or(0)),
-        },
-        ExternFn {
             name: "zirk_str_codepoints".to_string(),
             params: vec![IrType::String],
             return_type: IrType::List(list_u32_id.unwrap_or(0)),
@@ -2748,6 +2743,14 @@ fn lower_reporting(program: &ast::Program, checked: &CheckedProgram, report: boo
             name: "zirk_regex_find_all".to_string(),
             params: vec![IrType::Regex, IrType::String],
             return_type: IrType::List(id),
+        });
+    }
+
+    if let Some(id) = array_u8_id {
+        module.externs.push(ExternFn {
+            name: "zirk_str_byte_array".to_string(),
+            params: vec![IrType::String],
+            return_type: IrType::Array(id),
         });
     }
 
