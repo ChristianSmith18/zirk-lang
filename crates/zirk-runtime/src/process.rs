@@ -363,11 +363,10 @@ mod host {
         table().running.get_mut(&handle).map(read)
     }
 
-    /// Whether the file is one the host runs itself. Anything else the C
-    /// library would hand to a shell.
-    fn is_program(path: &Path) -> bool {
-        const MAGIC: &[&[u8]] = &[
-            b"#!",
+    /// `None` for a file the C library would hand to a shell; otherwise whether
+    /// the host loads it itself, with no interpreter that opens it again.
+    fn program_kind(file: &std::fs::File) -> Option<bool> {
+        const LOADED: &[&[u8]] = &[
             b"\x7fELF",
             &[0xfe, 0xed, 0xfa, 0xce],
             &[0xfe, 0xed, 0xfa, 0xcf],
@@ -377,13 +376,19 @@ mod host {
             &[0xca, 0xfe, 0xba, 0xbf],
         ];
         let mut start = Vec::with_capacity(4);
-        std::fs::File::open(path).is_ok_and(|file| file.take(4).read_to_end(&mut start).is_ok())
-            && MAGIC.iter().any(|magic| start.starts_with(magic))
+        file.take(4).read_to_end(&mut start).ok()?;
+        if start.starts_with(b"#!") {
+            return Some(false);
+        }
+        LOADED
+            .iter()
+            .any(|magic| start.starts_with(magic))
+            .then_some(true)
     }
 
     /// What tells one file from another that took its path.
-    fn identity(path: &Path) -> Option<(u64, u64, i64, i64, u64)> {
-        let it = path.metadata().ok()?;
+    fn identity(metadata: std::io::Result<std::fs::Metadata>) -> Option<(u64, u64, i64, i64, u64)> {
+        let it = metadata.ok()?;
         Some((it.dev(), it.ino(), it.mtime(), it.mtime_nsec(), it.len()))
     }
 
@@ -484,7 +489,7 @@ mod host {
         else {
             return INVALID_ARGUMENT;
         };
-        let approved = identity(&program);
+        let approved = identity(program.metadata());
 
         let mut environment = Vec::new();
         if request.clear_environment {
@@ -515,14 +520,28 @@ mod host {
             return PERMISSION_DENIED;
         }
         // The file the answer was about is the one that starts.
+        let Ok(file) = std::fs::File::open(&program) else {
+            return START_FAILED;
+        };
         if program.canonicalize().ok().as_ref() != Some(&program)
-            || identity(&program) != approved
-            || !is_program(&program)
+            || identity(file.metadata()) != approved
         {
             return START_FAILED;
         }
+        let Some(loaded_by_host) = program_kind(&file) else {
+            return START_FAILED;
+        };
 
-        let mut command = Command::new(&program);
+        // Linux can start the very file that was checked, through its
+        // descriptor. A script would be opened again by name, so it cannot.
+        let descriptor = PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()));
+        let mut command = if cfg!(target_os = "linux") && loaded_by_host && descriptor.exists() {
+            let mut command = Command::new(descriptor);
+            command.arg0(&program);
+            command
+        } else {
+            Command::new(&program)
+        };
         command.args(&request.arguments).env_clear();
         if !request.clear_environment {
             command

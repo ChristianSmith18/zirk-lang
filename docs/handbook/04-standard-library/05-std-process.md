@@ -102,7 +102,8 @@ Values are shown, except where the name or the manifest says the value is a
 secret: then the question says it is hidden. Another value asks again either
 way. Without consent the result is `PermissionDenied` and nothing is started.
 A program reached through a symbolic link runs under the name of the file the
-link points to. A script needs a `#!` line.
+link points to. A script needs a `#!` line. On macOS, and for scripts on any
+system, approval covers the file at that path.
 
 ## Environment and descriptors
 
