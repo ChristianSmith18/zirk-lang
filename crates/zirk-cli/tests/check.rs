@@ -3333,7 +3333,10 @@ fn pathless_check_and_build_report_a_missing_manifest_or_entry_as_run_does() {
     let (_, run) = pathless(compiler(), &["run"], &root);
     for command in ["check", "build"] {
         let (success, stderr) = pathless(compiler(), &[command], &root);
-        assert!(!success && stderr.contains("start.zrk"), "{command}: {stderr}");
+        assert!(
+            !success && stderr.contains("start.zrk"),
+            "{command}: {stderr}"
+        );
         assert_eq!(stderr, run, "{command}");
     }
 }

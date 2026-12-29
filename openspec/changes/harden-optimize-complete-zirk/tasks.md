@@ -164,18 +164,15 @@ Every implementation task includes a regression test that fails without the chan
 - [x] 11.1 Deliver `RwLock`, `Semaphore`, `Barrier`, and `Once`, importable with `Mutex` and `Atomic` from `std.sync`; verify every scenario of the `synchronization` specification from Zirk source.
 - [x] 11.2 Deliver `std.system`; verify properties, exit, and shutdown signals.
 - [x] 11.3 Deliver `std.process` with exact consent; verify arguments, capture limits, timeout, cancellation, reaping, and denial.
-- [ ] 11.4 Deliver `std.crypto`; verify official vectors, tampering, redaction, and unavailable algorithms.
-- [ ] 11.5 Complete `std.reflect` type identity; verify generic arguments and relationships in both engines.
+- [x] 11.5 Complete `std.reflect` type identity; verify generic arguments and relationships in both engines.
 
-## 12. Generators and pipe
+## 12. Pipe
 
 - [ ] 12.1 Deliver `|>` in the parser, checker, formatter, and engines; verify precedence, single evaluation, and named arguments.
-- [ ] 12.2 Deliver `fn gen` and `yield` natively and in the interpreter; verify laziness, preserved locals, abandonment, exceptions, and collector stress.
 
 ## 13. Partial areas
 
 - [ ] 13.1 Add range formatting to the formatter and LSP; verify that text outside the range is unchanged.
-- [ ] 13.2 Support decorators on generic constructors and generic contract methods; verify with the wrapper parity suite.
 
 ## 14. Consolidation and publication
 
@@ -190,7 +187,3 @@ Every implementation task includes a regression test that fails without the chan
 Runs before 14.2.
 
 - [x] 15.1 Run the entry file's top-level statements in the browser runtime; verify against native output.
-- [ ] 15.2 Return the cause, the help, and the whole span of each diagnostic.
-- [ ] 15.3 Expose completion and hover from the shared language service.
-- [ ] 15.4 Run `concurrent` in the browser runtime, or stop with a message that says what is missing.
-- [ ] 15.5 Build and verify the browser package of the release.

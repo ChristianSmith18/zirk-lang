@@ -1546,7 +1546,7 @@ fn the_executable_stays_small() {
     #[cfg(target_os = "linux")]
     const SIZE_LIMIT: u64 = 24 * 1024 * 1024;
     #[cfg(not(target_os = "linux"))]
-    const SIZE_LIMIT: u64 = 5632 * 1024;
+    const SIZE_LIMIT: u64 = 5 * 1024 * 1024;
     let source = corpus("valid").join("hello.zrk");
     let dir = workspace("binary_size");
     let copied = dir.join("hello.zrk");
@@ -19292,6 +19292,15 @@ fn edit_precompiled_dependency(
     home: &Path,
     edit: impl FnOnce(&mut serde_json::Value, &mut String),
 ) {
+    expect_success(&install_edited_dependency(root, home, edit));
+}
+
+/// The same, for an edit that may make the install fail.
+fn install_edited_dependency(
+    root: &Path,
+    home: &Path,
+    edit: impl FnOnce(&mut serde_json::Value, &mut String),
+) -> std::process::Output {
     let artifact = zirk_cli::zpkg::decode(&std::fs::read(root.join("pre.zpkg")).unwrap()).unwrap();
     let mut envelope: serde_json::Value =
         serde_json::from_slice(&artifact.entries["portable.ir.json"]).unwrap();
@@ -19320,7 +19329,66 @@ fn edit_precompiled_dependency(
         .unwrap()
         .replace("path:../pre.zpkg", "path:../edited.zpkg");
     std::fs::write(&app, source).unwrap();
-    expect_success(&run_zirk(&root.join("app"), home, &["install"]));
+    run_zirk(&root.join("app"), home, &["install"])
+}
+
+/// A precompiled module answers `type()` for its own classes, and its class
+/// lookup takes nothing but an object.
+#[test]
+fn a_precompiled_package_identifies_only_objects() {
+    let (root, home) = precompiled_package_fixture(
+        "precompiled_type_identity",
+        "",
+        "import { Type } from std.reflect;\nclass Hidden { }\nshare fn name(): String { inmut held: Object = Hidden(); return held.type().name; }\n",
+        "import { name } from acme.pre;\nimport { stdout } from std.io;\nstdout.println(name());\n",
+    );
+    let output = run_zirk(&root.join("app"), &home, &["run", "."]);
+    expect_success(&output);
+    assert_eq!(
+        normalize(&String::from_utf8_lossy(&output.stdout)),
+        "Hidden\n"
+    );
+
+    // Turn what the lookup reads into a number.
+    let output = install_edited_dependency(&root, &home, |envelope, _| {
+        let mut edited = 0;
+        for function in envelope["module"]["functions"].as_array_mut().unwrap() {
+            let Some(number) = function["blocks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .flat_map(|block| block["instructions"].as_array().unwrap())
+                .find(|instruction| instruction["kind"].get("ConstInt").is_some())
+                .cloned()
+            else {
+                continue;
+            };
+            for block in function["blocks"].as_array_mut().unwrap() {
+                let instructions = block["instructions"].as_array_mut().unwrap();
+                let Some(read) = instructions
+                    .iter()
+                    .find_map(|it| it["kind"].get("ClassIndex"))
+                    .map(|lookup| lookup["object"].clone())
+                else {
+                    continue;
+                };
+                for instruction in instructions.iter_mut() {
+                    if instruction["result"] == read {
+                        instruction["kind"] = number["kind"].clone();
+                        instruction["ty"] = number["ty"].clone();
+                        edited += 1;
+                    }
+                }
+            }
+        }
+        assert!(edited > 0, "the package has no class lookup to edit");
+    });
+    assert!(!output.status.success());
+    let errors = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        errors.contains("neither an object nor a contract"),
+        "{errors}"
+    );
 }
 
 /// The functions raising native failures are named per module, so two
@@ -25283,5 +25351,32 @@ fn an_enum_of_a_thousand_variants_builds_and_runs_in_both_profiles() {
         let output = zirk("run", &source, name, extra);
         assert_eq!(output.status, 0, "{name}: {}", output.stderr);
         assert_eq!(normalize(&output.stdout), "false\ntrue\n1006\n", "{name}");
+    }
+}
+
+// The program is not in the corpus: a union read through a view is rooted slot
+// by slot in a release build, and the list of such corpus programs may only
+// shrink. The interpreter has no `Mutex`.
+#[test]
+fn a_union_held_by_a_mutex_is_read_inside_with_while_collecting() {
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/views/mutex_union_in_with.zrk");
+    for (name, extra) in [
+        ("mutex_union_in_with", &[][..]),
+        ("mutex_union_in_with_release", &["--release"][..]),
+    ] {
+        let output = zirk_with_runtime_env(
+            "run",
+            &source,
+            name,
+            "mutex_union_in_with.zrk",
+            extra,
+            &COLLECT_ALWAYS,
+        );
+        assert_eq!(output.status, 0, "{name}\nstderr:\n{}", output.stderr);
+        assert_eq!(
+            normalize(&output.stdout),
+            include_str!("views/mutex_union_in_with.out"),
+            "{name}"
+        );
     }
 }

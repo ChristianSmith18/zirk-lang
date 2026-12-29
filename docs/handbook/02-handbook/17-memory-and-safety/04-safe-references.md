@@ -28,7 +28,7 @@ cache entries, listeners, and other non-owning relationships.
 
 ```zirk
 mut cache = "expensive";
-mut weak = Weak.from (cache);
+mut weak = Weak.from(cache);
 
 match weak.upgrade() {
     null => stdout.println("gone"),
@@ -109,7 +109,7 @@ the referent is freed.
 
 ```zirk
 mut cache = "expensive";
-mut weak = Weak.from (cache);
+mut weak = Weak.from(cache);
 
 match weak.upgrade() {
     null => stdout.println("gone"),

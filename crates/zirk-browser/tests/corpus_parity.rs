@@ -9,8 +9,9 @@
 
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
-use zirk_browser::contract::{Completion, FailureKind, Request};
+use zirk_browser::contract::{Completion, FailureKind, Request, Response};
 
 /// Programs that fill the heap to make the native collector run, past what the
 /// browser allows.
@@ -108,7 +109,6 @@ const EXCLUDED: &[(&str, &str)] = &[
         "`unsafe` journal blocks",
     ),
     ("mutex_with_exception_unlock", "type Mutex"),
-    ("mutex_union_in_with", "type Mutex"),
     ("mutex_with_mutates_payload", "type Mutex"),
     ("parallel_adapter", "`parallel` regions"),
     ("parallel_cores_option", "`parallel` regions"),
@@ -209,6 +209,44 @@ fn corpus_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../zirk-cli/tests/corpus/valid")
 }
 
+/// Runs the programs that have an expected output, several at a time, and
+/// answers in the order they were given.
+fn run_side_by_side(programs: &[PathBuf]) -> Vec<(String, String, Response)> {
+    let next = AtomicUsize::new(0);
+    let work = || {
+        let mut done = Vec::new();
+        while let Some((at, path)) = {
+            let at = next.fetch_add(1, Ordering::Relaxed);
+            programs.get(at).map(|path| (at, path))
+        } {
+            let name = path.file_stem().unwrap().to_string_lossy().into_owned();
+            let Ok(expected) = fs::read_to_string(path.with_extension("out")) else {
+                continue; // Not a runnable end-to-end program.
+            };
+            let response = zirk_browser::run(Request {
+                api_version: zirk_browser::API_VERSION,
+                trace: None,
+                package_graph: None,
+                source: fs::read_to_string(path).expect("corpus source"),
+                virtual_name: format!("corpus/{name}.zrk"),
+                limits: None,
+            });
+            done.push((at, (name, expected, response)));
+        }
+        done
+    };
+    let workers = std::thread::available_parallelism().map_or(1, |cores| cores.get().min(6));
+    let mut done: Vec<_> = std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..workers).map(|_| scope.spawn(work)).collect();
+        workers
+            .into_iter()
+            .flat_map(|worker| worker.join().expect("a worker finishes"))
+            .collect()
+    });
+    done.sort_by_key(|(at, _)| *at);
+    done.into_iter().map(|(_, answer)| answer).collect()
+}
+
 #[test]
 fn native_corpus_runs_in_the_browser_or_is_explicitly_excluded() {
     let mut programs: Vec<PathBuf> = fs::read_dir(corpus_dir())
@@ -221,21 +259,7 @@ fn native_corpus_runs_in_the_browser_or_is_explicitly_excluded() {
     let mut problems = Vec::new();
     let mut passed = 0usize;
     let mut excluded_seen = 0usize;
-    for path in programs {
-        let name = path.file_stem().unwrap().to_string_lossy().into_owned();
-        let expected_path = path.with_extension("out");
-        let Ok(expected) = fs::read_to_string(&expected_path) else {
-            continue; // Not a runnable end-to-end program.
-        };
-        let source = fs::read_to_string(&path).expect("corpus source");
-        let response = zirk_browser::run(Request {
-            api_version: zirk_browser::API_VERSION,
-            trace: None,
-            package_graph: None,
-            source,
-            virtual_name: format!("corpus/{name}.zrk"),
-            limits: None,
-        });
+    for (name, expected, response) in run_side_by_side(&programs) {
         let output: String = response
             .output
             .iter()

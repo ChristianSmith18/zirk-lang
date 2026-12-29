@@ -11,7 +11,7 @@ fn churn(): Void {
 }
 
 fn increment(mutex: Mutex<Int32>): Void {
-    mutex.with ((value: Int32): Void => { value = value + 1; });
+    mutex.with((value: Int32): Void => { value = value + 1; });
 }
 
 fn main(): Void {
@@ -43,13 +43,13 @@ fn main(): Void {
     }
     churn();
     stdout.println(names.read((value: List<String>): UInt64 => value.length));
-    stdout.println(mutex.with ((value: List<Int32>): UInt64 => value.length));
+    stdout.println(mutex.with((value: List<Int32>): UInt64 => value.length));
 
     inmut::strict counter: Mutex<Int32> = Mutex(0);
     concurrent {
         spawn increment(counter);
-        spawn { counter.with ((value: Int32): Void => { value = value + 1; }); };
+        spawn { counter.with((value: Int32): Void => { value = value + 1; }); };
     }
-    stdout.println(counter.with ((value: Int32): Int32 => value));
+    stdout.println(counter.with((value: Int32): Int32 => value));
 }
 main();

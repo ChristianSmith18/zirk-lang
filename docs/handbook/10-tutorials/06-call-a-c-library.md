@@ -26,7 +26,7 @@ share fn checksum(bytes: Array<UInt8>): Result<UInt64, ChecksumError> {
     for byte in bytes {
         unsafe {
             commit {
-                status = checksum_update(Pointer.from (state), byte);
+                status = checksum_update(Pointer.from(state), byte);
             }
         }
         if status != 0 {

@@ -6387,6 +6387,37 @@ impl<'module> Interpreter<'module> {
                     });
                 Ok(Some(Value::Boolean(matched)))
             }
+            InstKind::ClassIndex {
+                object,
+                classes,
+                open,
+            } => {
+                let Value::Heap(id) = self
+                    .value(frame_index, *object)
+                    .map_err(ExecutionFault::Internal)?
+                else {
+                    return Err(ExecutionFault::Internal(
+                        "a type identity reads a non-object value".into(),
+                    ));
+                };
+                let position = match self.heap.get(id) {
+                    Some(HeapEntry::Object { layout, .. }) => {
+                        classes.iter().position(|class| class == layout)
+                    }
+                    _ if *open => {
+                        let none = IntegerValue::from_bits(u128::from(u32::MAX), IntWidth::I32);
+                        return Ok(Some(Value::Int(none)));
+                    }
+                    _ => None,
+                };
+                let position = position.ok_or_else(|| {
+                    ExecutionFault::Internal(
+                        "std.reflect has no identity for the class of this value".into(),
+                    )
+                })?;
+                let position = IntegerValue::from_bits(position as u128, IntWidth::I32);
+                Ok(Some(Value::Int(position)))
+            }
             InstKind::CheckedCast {
                 object,
                 target_class,
@@ -12095,6 +12126,7 @@ pub fn instruction_support(instruction: &InstKind) -> BrowserSupport {
         | InstKind::Alloc(_)
         | InstKind::CheckedCast { .. }
         | InstKind::IsInstance { .. }
+        | InstKind::ClassIndex { .. }
         | InstKind::Concat { .. }
         | InstKind::ConcatParts(_)
         | InstKind::Repeat { .. }

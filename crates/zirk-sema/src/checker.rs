@@ -1207,6 +1207,8 @@ pub struct ProjectGlobalSubscriptionCallInfo {
 /// The result of checking, for later stages.
 #[derive(Debug, Default, Clone)]
 pub struct CheckedProgram {
+    /// Where the program asks for the identity of a type.
+    pub reflect: crate::reflect::Reflect,
     /// Program after compiler-owned source transformations such as generated
     /// `JSONCodec<T>` methods. Backends lower this tree so generated bodies
     /// and the checked metadata always describe the same declarations.
@@ -2836,6 +2838,10 @@ struct Checker<'a> {
     clock_reads: HashMap<Span, u32>,
     /// See [`CheckedProgram::host_clock_reads`].
     host_clock_reads: HashMap<Span, &'static str>,
+    /// See [`CheckedProgram::reflect`].
+    reflect: crate::reflect::Reflect,
+    /// Arguments of `is`, `extends` and `implements` that name a type.
+    reflect_type_arguments: std::collections::HashSet<Span>,
     /// See [`CheckedProgram::parallel_adapter_accesses`].
     parallel_adapter_accesses: std::collections::HashSet<Span>,
     /// See [`CheckedProgram::parallel_each_calls`].
@@ -4088,6 +4094,8 @@ impl<'a> Checker<'a> {
             clock_reads: HashMap::new(),
             host_clock_reads: HashMap::new(),
             parallel_adapter_accesses: std::collections::HashSet::new(),
+            reflect: Default::default(),
+            reflect_type_arguments: Default::default(),
             parallel_each_calls: std::collections::HashSet::new(),
             imported: HashMap::new(),
             standard_output_imports: HashMap::new(),
@@ -5319,6 +5327,7 @@ impl<'a> Checker<'a> {
             clock_reads: self.clock_reads,
             host_clock_reads: self.host_clock_reads,
             parallel_adapter_accesses: self.parallel_adapter_accesses,
+            reflect: self.reflect,
             parallel_each_calls: self.parallel_each_calls,
             aliases: self.aliases,
             standard_stream_calls: self.standard_stream_calls,
@@ -12406,6 +12415,16 @@ impl<'a> Checker<'a> {
                 .file(decl.name.span.file)
                 .identity()
                 .is_some_and(|identity| identity.package.starts_with("std."))
+        {
+            self.sealed_constructors.insert(id);
+        }
+        // The compiler alone builds a type's identity.
+        if decl.name.name.rsplit('$').next() == Some("Type")
+            && self
+                .sources
+                .file(decl.name.span.file)
+                .identity()
+                .is_some_and(|identity| identity.package == "std.reflect")
         {
             self.sealed_constructors.insert(id);
         }
@@ -24285,6 +24304,19 @@ impl<'a> Checker<'a> {
             }
             Expr::Bool(_) => Type::BOOLEAN,
             Expr::Null(_) => Type::NULL,
+            Expr::Path(ident)
+                if self.reflect_type_arguments.contains(&ident.span)
+                    && self.reflect_type().is_some() =>
+            {
+                let declared = self.resolved_name(&ident.name, ident.span);
+                let subject = self.resolve_type(&TypeRef::new(declared, ident.span));
+                let query = crate::reflect::ReflectQuery {
+                    subject,
+                    from_value: false,
+                };
+                self.reflect.queries.insert(ident.span, query);
+                self.reflect_type().unwrap_or(Type::UNKNOWN)
+            }
             Expr::Path(ident) => self.check_path(ident),
             Expr::Unary(e) => self.check_unary(e, expected),
             Expr::Binary(e) => self.check_binary(e, expected),
@@ -37253,11 +37285,113 @@ impl<'a> Checker<'a> {
         result_type
     }
 
+    /// The class `std.reflect` declares as `Type`, when the module is loaded.
+    fn reflect_type(&mut self) -> Option<Type> {
+        let id = self.classes.iter().position(|class| {
+            // A program's own `Type` leaves this one under its package's name.
+            class.name.rsplit('$').next() == Some("Type")
+                && self
+                    .sources
+                    .file(class.span.file)
+                    .identity()
+                    .is_some_and(|identity| identity.package == "std.reflect")
+        })?;
+        let id = id as u32;
+        if self.reflect.type_class.is_none() {
+            self.reflect.type_class = Some(id);
+            for (file, source) in self.sources.files() {
+                let Some(identity) = source.identity() else {
+                    continue;
+                };
+                let module = identity.canonical_module_path.replace('/', ".");
+                let name = if identity.package != "local" {
+                    format!("{}::{module}", identity.package)
+                } else if let Some(project) = &self.sources.project_name {
+                    let module = module.strip_prefix("src.").unwrap_or(&module);
+                    format!("{project}::{module}")
+                } else {
+                    // A file outside any project has no name to qualify with,
+                    // in either engine.
+                    continue;
+                };
+                self.reflect.modules.insert(file, name);
+            }
+        }
+        Some(Type::of(Base::Class(id)))
+    }
+
+    /// Whether `name` is written for a type rather than for a value.
+    fn names_a_type(&mut self, name: &Ident) -> bool {
+        if self.scopes.lookup(&name.name).is_some() {
+            return false;
+        }
+        let declared = self.resolved_name(&name.name, name.span);
+        self.is_resolvable_type_name(&declared)
+    }
+
+    /// `value.type()` and `T.type()`. `None` when the call is something else.
+    fn check_type_query(&mut self, expr: &CallExpr) -> Option<Type> {
+        let Expr::Field(field) = &*expr.callee else {
+            return None;
+        };
+        if field.name.name != "type" || !expr.args.is_empty() {
+            return None;
+        }
+        let result = self.reflect_type()?;
+        let (subject, from_value) = match &*field.object {
+            Expr::Path(name) if self.names_a_type(name) => {
+                let mut reference = TypeRef::new(name.name.clone(), name.span);
+                reference.arguments = expr.type_args.clone();
+                (self.resolve_type(&reference), false)
+            }
+            object => {
+                let ty = self.check_expr(object);
+                // A `Stringifiable` view holds a copy of the text of a
+                // value that is no object, so its type is gone.
+                let erased =
+                    matches!(ty.base, Base::Contract(id) if Some(id) == self.native_stringifiable);
+                if ty.nullable || erased || matches!(ty.base, Base::Union(_) | Base::Dynamic) {
+                    let written = self.name(ty);
+                    self.error(
+                        codes::TYPE_MISMATCH,
+                        field.name.span,
+                        format!("`type()` needs a narrowed value, not `{written}`"),
+                        "the identity of a value that may hold several types is not \
+                         delivered yet",
+                        Some("narrow the value first".into()),
+                    );
+                }
+                (ty, true)
+            }
+        };
+        if !subject.is_unknown() {
+            self.reflect.queries.insert(
+                expr.span,
+                crate::reflect::ReflectQuery {
+                    subject,
+                    from_value,
+                },
+            );
+        }
+        Some(result)
+    }
+
     #[allow(clippy::nonminimal_bool)]
     fn check_call(&mut self, expr: &CallExpr, expected: Option<Type>) -> Type {
         self.record_pipeline_intrinsic(expr);
         if let Some(ty) = self.check_testing_call(expr) {
             return ty;
+        }
+        if let Some(ty) = self.check_type_query(expr) {
+            return ty;
+        }
+        if let Expr::Field(field) = &*expr.callee
+            && matches!(field.name.name.as_str(), "is" | "extends" | "implements")
+            && let [argument] = expr.args.as_slice()
+            && let Expr::Path(name) = &argument.value
+            && self.names_a_type(name)
+        {
+            self.reflect_type_arguments.insert(name.span);
         }
         if let Expr::Field(field) = &*expr.callee {
             // Member calls inspect the receiver's declared type to resolve
