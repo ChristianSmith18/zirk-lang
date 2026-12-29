@@ -406,6 +406,8 @@ struct Values {
     /// For a `phi` or `select` over pointers into objects, the parallel ones
     /// over the objects.
     merged: HashMap<LLVMValueRef, Vec<LLVMValueRef>>,
+    /// How far into its stack slot each read of a reference's bytes is.
+    loaded: HashMap<LLVMValueRef, u64>,
     /// The answers already given, so that a chain of operations is walked once.
     known: RefCell<HashMap<LLVMValueRef, Vec<LLVMValueRef>>>,
 }
@@ -482,6 +484,9 @@ impl Values {
                 | LLVMOpcode::LLVMSExt
                 | LLVMOpcode::LLVMFreeze => of(0),
                 LLVMOpcode::LLVMInsertValue => both(of(0), of(1)),
+                // The pointers of an aggregate are read where it is defined;
+                // a number taken out of one holds what the aggregate does.
+                LLVMOpcode::LLVMExtractValue if !is_pointer(value) => of(0),
                 // A number made from an address, tagged, shifted or packed
                 // with another, is still about the same object.
                 LLVMOpcode::LLVMAdd
@@ -623,7 +628,12 @@ unsafe fn read_words(
     }
 }
 
-unsafe fn values_of(function: LLVMValueRef, builder: LLVMBuilderRef) -> Result<Values, String> {
+unsafe fn values_of(
+    function: LLVMValueRef,
+    builder: LLVMBuilderRef,
+    registered: &[LLVMValueRef],
+    layout: LLVMTargetDataRef,
+) -> Result<Values, String> {
     unsafe {
         let blocks = blocks_of(function);
         let mut fields = HashMap::new();
@@ -671,6 +681,7 @@ unsafe fn values_of(function: LLVMValueRef, builder: LLVMBuilderRef) -> Result<V
             fields,
             reads,
             merged: HashMap::new(),
+            loaded: HashMap::new(),
             known: RefCell::default(),
         };
         let merges = blocks
@@ -680,7 +691,9 @@ unsafe fn values_of(function: LLVMValueRef, builder: LLVMBuilderRef) -> Result<V
                 matches!(
                     LLVMGetInstructionOpcode(instruction),
                     LLVMOpcode::LLVMPHI | LLVMOpcode::LLVMSelect
-                ) && (is_pointer(instruction) || is_integer(instruction))
+                ) && (is_pointer(instruction)
+                    || is_integer(instruction)
+                    || pointer_fields(LLVMTypeOf(instruction)).is_empty())
             })
             .collect::<Vec<_>>();
         let pointer = LLVMPointerTypeInContext(LLVMGetTypeContext(LLVMTypeOf(function)), 0);
@@ -716,7 +729,13 @@ unsafe fn values_of(function: LLVMValueRef, builder: LLVMBuilderRef) -> Result<V
                 // words. A loop that packs another one in at every turn would ask
                 // for ever more `phi`s, so its words are rooted instead.
                 let words = words_of(merge);
-                if needed > words {
+                if !is_pointer(merge) && !is_integer(merge) && needed > 8 {
+                    return Err(format!(
+                        "`{}` gathers addresses in an aggregate",
+                        String::from_utf8_lossy(crate::roots::name_of(function))
+                    ));
+                }
+                if needed > words && (is_pointer(merge) || is_integer(merge)) {
                     if is_integer(merge) && LLVMGetIntTypeWidth(LLVMTypeOf(merge)) < 64 {
                         return Err(format!(
                             "`{}` gathers addresses in a number too narrow to hold them",
@@ -755,7 +774,11 @@ unsafe fn values_of(function: LLVMValueRef, builder: LLVMBuilderRef) -> Result<V
                 values.known.get_mut().clear();
             }
             if !changed {
-                break;
+                prime(&values);
+                changed = read_stack_words(function, &mut values, registered, builder, layout)?;
+                if !changed {
+                    break;
+                }
             }
             prime(&values);
         }
@@ -785,6 +808,172 @@ unsafe fn values_of(function: LLVMValueRef, builder: LLVMBuilderRef) -> Result<V
             }
         }
         Ok(values)
+    }
+}
+
+/// The words of the stack that hold references: those in the frame, those a
+/// reference is written into, and the payload of each union.
+unsafe fn reference_words(
+    function: LLVMValueRef,
+    values: &Values,
+    registered: &[LLVMValueRef],
+    layout: LLVMTargetDataRef,
+) -> HashSet<(LLVMValueRef, u64)> {
+    unsafe {
+        let all = blocks_of(function)
+            .into_iter()
+            .flat_map(|block| instructions_of(block))
+            .collect::<Vec<_>>();
+        let stores = || {
+            all.iter()
+                .copied()
+                .filter(|&instruction| !LLVMIsAStoreInst(instruction).is_null())
+        };
+        let mut words = registered
+            .iter()
+            .filter_map(|&address| place_of(address, layout))
+            .map(|(slot, offset)| (slot, offset / 8))
+            .collect::<HashSet<_>>();
+        let tables = union_tables(function);
+        for store in stores() {
+            let value = LLVMGetOperand(store, 0);
+            let into = LLVMGetOperand(store, 1);
+            if slot_of(into).is_some_and(|slot| tables.contains(&slot))
+                && let Some((slot, offset)) = place_of(value, layout)
+            {
+                // The first word of a union is its tag.
+                let size = LLVMABISizeOfType(layout, LLVMGetAllocatedType(slot));
+                words.extend((offset / 8 + 1..size.div_ceil(8)).map(|word| (slot, word)));
+            } else if !values.roots(value).is_empty()
+                && let Some((slot, offset)) = place_of(into, layout)
+            {
+                let size = LLVMABISizeOfType(layout, LLVMTypeOf(value));
+                words.extend((offset / 8..(offset + size).div_ceil(8)).map(|word| (slot, word)));
+            }
+        }
+        words
+    }
+}
+
+/// The tables of the unions `function` registers.
+unsafe fn union_tables(function: LLVMValueRef) -> HashSet<LLVMValueRef> {
+    unsafe {
+        instructions_of(blocks_of(function)[0])
+            .into_iter()
+            .filter(|&instruction| {
+                called_name(instruction) == Some(symbols::PUSH_UNION_ROOTS.as_bytes())
+            })
+            .map(|instruction| LLVMGetOperand(instruction, 0))
+            .collect()
+    }
+}
+
+/// Whether `load` is only compared or branched on, as a tag or a flag is.
+unsafe fn only_tested(load: LLVMValueRef) -> bool {
+    unsafe {
+        let mut next = LLVMGetFirstUse(load);
+        while !next.is_null() {
+            let user = LLVMGetUser(next);
+            next = LLVMGetNextUse(next);
+            let tests = !LLVMIsAICmpInst(user).is_null()
+                || !LLVMIsASwitchInst(user).is_null()
+                || !LLVMIsABranchInst(user).is_null();
+            if !tests {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// LLVM copies references through numbers. Where one is read from a word of the
+/// stack that holds a reference, the word is read as a reference too, so that it
+/// is kept for as long as what was read. Whether any read was found.
+unsafe fn read_stack_words(
+    function: LLVMValueRef,
+    values: &mut Values,
+    registered: &[LLVMValueRef],
+    builder: LLVMBuilderRef,
+    layout: LLVMTargetDataRef,
+) -> Result<bool, String> {
+    unsafe {
+        let words = reference_words(function, values, registered, layout);
+        let slots = words.iter().map(|&(slot, _)| slot).collect::<HashSet<_>>();
+        let context = LLVMGetTypeContext(LLVMTypeOf(function));
+        let pointer = LLVMPointerTypeInContext(context, 0);
+        let refused = |what: &str| {
+            Err(format!(
+                "`{}` {what}",
+                String::from_utf8_lossy(crate::roots::name_of(function))
+            ))
+        };
+        let mut found = false;
+        for block in blocks_of(function) {
+            for instruction in instructions_of(block) {
+                if let Some(name) = called_name(instruction)
+                    && (name.starts_with(b"llvm.memcpy") || name.starts_with(b"llvm.memmove"))
+                    && slot_of(LLVMGetOperand(instruction, 1))
+                        .is_some_and(|slot| slots.contains(&slot))
+                {
+                    return refused("copies references inside its stack as bytes");
+                }
+                if LLVMIsALoadInst(instruction).is_null()
+                    || values.fields.contains_key(&instruction)
+                {
+                    continue;
+                }
+                let ty = LLVMTypeOf(instruction);
+                let numbers = match LLVMGetTypeKind(ty) {
+                    LLVMTypeKind::LLVMIntegerTypeKind => LLVMGetIntTypeWidth(ty) >= 8,
+                    LLVMTypeKind::LLVMStructTypeKind | LLVMTypeKind::LLVMArrayTypeKind => {
+                        pointer_fields(ty).is_empty()
+                    }
+                    _ => false,
+                };
+                let from = LLVMGetOperand(instruction, 0);
+                let Some(slot) = slot_of(from).filter(|slot| slots.contains(slot)) else {
+                    continue;
+                };
+                if !numbers || only_tested(instruction) {
+                    continue;
+                }
+                let Some((_, offset)) = place_of(from, layout) else {
+                    return refused("reads a reference at a computed place in its stack");
+                };
+                let size = LLVMABISizeOfType(layout, ty);
+                let covered = (offset / 8..(offset + size).div_ceil(8))
+                    .filter(|&word| words.contains(&(slot, word)))
+                    .collect::<Vec<_>>();
+                if covered.is_empty() {
+                    continue;
+                }
+                LLVMPositionBuilderBefore(builder, LLVMGetNextInstruction(instruction));
+                LLVMSetCurrentDebugLocation2(builder, LLVMInstructionGetDebugLoc(instruction));
+                let held = covered
+                    .into_iter()
+                    .map(|word| {
+                        let mut at = LLVMConstInt(LLVMInt64TypeInContext(context), word * 8, 0);
+                        let address = LLVMBuildInBoundsGEP2(
+                            builder,
+                            LLVMInt8TypeInContext(context),
+                            slot,
+                            &mut at,
+                            1,
+                            c"word".as_ptr(),
+                        );
+                        LLVMBuildLoad2(builder, pointer, address, c"held".as_ptr())
+                    })
+                    .collect::<Vec<_>>();
+                values.reads.extend(held.iter().copied());
+                values.fields.insert(instruction, held);
+                values.loaded.insert(instruction, offset);
+                found = true;
+            }
+        }
+        if found {
+            values.known.get_mut().clear();
+        }
+        Ok(found)
     }
 }
 
@@ -857,6 +1046,13 @@ unsafe fn lanes(number: LLVMValueRef, values: &Values) -> Vec<Lane> {
                 let found = match LLVMGetInstructionOpcode(value) {
                     // The reference itself, as a number.
                     LLVMOpcode::LLVMPtrToInt => whole(),
+                    // Read from the stack, each byte is where it was there.
+                    LLVMOpcode::LLVMLoad if values.loaded.contains_key(&value) => {
+                        let offset = values.loaded[&value];
+                        (0..size as u64)
+                            .map(|at| Lane::At((offset + at) % 8))
+                            .collect()
+                    }
                     LLVMOpcode::LLVMLoad | LLVMOpcode::LLVMExtractValue if size == 8 => whole(),
                     LLVMOpcode::LLVMTrunc
                     | LLVMOpcode::LLVMZExt
@@ -1008,6 +1204,8 @@ unsafe fn unregistered_stores(
                     vec![(0, 8)]
                 } else if is_integer(value) {
                     vec![(0, u64::from(LLVMGetIntTypeWidth(ty).div_ceil(8)))]
+                } else if pointer_fields(ty).is_empty() {
+                    vec![(0, LLVMABISizeOfType(layout, ty))]
                 } else {
                     pointer_fields(ty)
                         .into_iter()
@@ -1120,7 +1318,7 @@ unsafe fn root_function(
             return Ok(true);
         }
 
-        let values = values_of(function, builder)?;
+        let values = values_of(function, builder, &kept, layout)?;
         let hidden = unregistered_stores(function, push, &values, &kept, layout)?;
 
         let code = blocks
@@ -1806,6 +2004,104 @@ mod tests {
         written_at(&rebuilt(8), "i32", 0).expect("each byte where it was");
         assert_across_words(&rebuilt(16), "i32", 0);
         assert_across_words(&rebuilt(8), "i32", 4);
+    }
+
+    /// A function that writes a new object into one word of the stack, reads it
+    /// back with `read`, writes another over it, and collects while only what
+    /// `read` got is left.
+    fn read_back(read: &str) -> String {
+        format!(
+            "define void @f(i64 %where) {{\n\
+             entry:\n\
+             %first = alloca [16 x i8], align 16\n\
+             %second = alloca [16 x i8], align 16\n\
+             %frame = alloca [4 x ptr]\n\
+             call void @zirk_rt_push_frame(ptr %frame, i64 0)\n\
+             %made = call ptr @make()\n\
+             store volatile ptr %made, ptr %first\n\
+             {read}\n\
+             %other = call ptr @make()\n\
+             store volatile ptr %other, ptr %first\n\
+             call void @work()\n\
+             call void @take(ptr %first)\n\
+             call void @take(ptr %second)\n\
+             call void @zirk_rt_pop_frame()\n\
+             ret void\n\
+             }}\n"
+        )
+    }
+
+    /// The second place is in the frame, so what was copied into it is kept.
+    fn assert_copy_registered(ir: &str) {
+        assert!(ir.contains("store ptr %second, ptr %gc_root_slot"), "{ir}");
+    }
+
+    #[test]
+    fn a_reference_copied_in_the_stack_as_a_number_keeps_its_object() {
+        assert_copy_registered(&rooted(&read_back(
+            "%number = load volatile i64, ptr %first\n\
+             store volatile i64 %number, ptr %second",
+        )));
+    }
+
+    #[test]
+    fn a_reference_copied_in_the_stack_in_halves_keeps_its_object() {
+        assert_copy_registered(&rooted(&read_back(
+            "%low = load volatile i32, ptr %first\n\
+             %next = getelementptr i8, ptr %first, i64 4\n\
+             %high = load volatile i32, ptr %next\n\
+             store volatile i32 %low, ptr %second\n\
+             %into = getelementptr i8, ptr %second, i64 4\n\
+             store volatile i32 %high, ptr %into",
+        )));
+    }
+
+    #[test]
+    fn a_reference_copied_in_the_stack_byte_by_byte_keeps_its_object() {
+        assert_copy_registered(&rooted(&read_back(
+            "%byte = load volatile i8, ptr %first\n\
+             store volatile i8 %byte, ptr %second",
+        )));
+    }
+
+    #[test]
+    fn a_reference_read_from_the_stack_and_kept_as_a_number_keeps_its_object() {
+        let ir = rooted(
+            "define void @f() {\n\
+             entry:\n\
+             %first = alloca [16 x i8], align 16\n\
+             %frame = alloca [4 x ptr]\n\
+             call void @zirk_rt_push_frame(ptr %frame, i64 0)\n\
+             %made = call ptr @make()\n\
+             store volatile ptr %made, ptr %first\n\
+             %number = load volatile i64, ptr %first\n\
+             %other = call ptr @make()\n\
+             store volatile ptr %other, ptr %first\n\
+             call void @work()\n\
+             %back = inttoptr i64 %number to ptr\n\
+             call void @take(ptr %back)\n\
+             call void @take(ptr %first)\n\
+             call void @zirk_rt_pop_frame()\n\
+             ret void\n\
+             }\n",
+        );
+        let held = &held_at(&ir, "f", "work")[0];
+        assert!(
+            held.iter()
+                .any(|value| value.starts_with("%held") || value == "%back"),
+            "{ir}"
+        );
+    }
+
+    #[test]
+    fn a_reference_read_from_a_computed_place_of_the_stack_is_refused() {
+        let error = rooting(&read_back(
+            "%at = getelementptr i8, ptr %first, i64 %where\n\
+             %number = load volatile i64, ptr %at\n\
+             store volatile i64 %number, ptr %second",
+        ))
+        .expect_err("refused");
+        assert!(error.contains("computed place"), "{error}");
     }
 
     #[test]
