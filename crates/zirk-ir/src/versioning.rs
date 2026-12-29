@@ -31,6 +31,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use zirk_diagnostics::Span;
 
 use crate::dominators::Dominators;
+use crate::excluded::without_excluded_checks;
 use crate::ir::*;
 
 /// Turns of the copy between two polls.
@@ -49,19 +50,23 @@ pub fn version_loops(module: &Module) -> Option<Module> {
         .functions
         .iter()
         .map(|function| {
-            let forward = with_forward_ranges(function);
-            let plans = plans(forward.as_ref().unwrap_or(function));
-            (forward, plans)
+            // The checks an access excludes go first: a loop is simpler to
+            // version without them.
+            let excluded = without_excluded_checks(function);
+            let current = excluded.as_ref().unwrap_or(function);
+            let changed = with_forward_ranges(current).or(excluded);
+            let plans = plans(changed.as_ref().unwrap_or(function));
+            (changed, plans)
         })
         .collect::<Vec<_>>();
-    if found.iter().all(|(_, plans)| plans.is_empty()) {
+    if found
+        .iter()
+        .all(|(changed, plans)| changed.is_none() && plans.is_empty())
+    {
         return None;
     }
     let mut module = module.clone();
     for (function, (forward, plans)) in module.functions.iter_mut().zip(found) {
-        if plans.is_empty() {
-            continue;
-        }
         if let Some(forward) = forward {
             *function = forward;
         }

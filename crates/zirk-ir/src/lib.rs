@@ -26,6 +26,7 @@
 
 pub mod atomic;
 mod dominators;
+mod excluded;
 mod ir;
 mod layout;
 mod lower;
