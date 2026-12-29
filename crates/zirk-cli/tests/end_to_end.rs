@@ -24453,7 +24453,7 @@ fn main(): Void {
         a[at] = top;
         short_weigh(a, fresh(36));
     }
-    for at in [0, 1, 99, 500, 998, 999] {
+    for at in [0, 1, 99, 255, 256, 257, 500, 998, 999] {
         inmut a: Array<Float64> = Array(1000);
         for mut i: Int64 = 0; i < 1000; i++ { a[i] = 1.0f; }
         floats(a, zeros(10), 10, 100);
@@ -24544,6 +24544,124 @@ main();
         assert_eq!(checked.0 == Some(0), number == 0, "{call}: {checked:?}");
         assert_eq!(run(&["--release"]), checked, "{call}");
     }
+}
+
+#[test]
+fn a_task_cancelled_during_a_long_versioned_loop_ends_as_a_checked_one() {
+    let source = r#"import { stdout } from std.io;
+
+fn fill(a: Array<Int64>, rounds: Int64): Int64 {
+    mut sum: Int64 = 0;
+    for mut r: Int64 = 0; r < rounds; r++ {
+        for mut i: Int64 = 0; i < a.length; i++ {
+            a[i] = a[i] + 1;
+            sum = sum + a[i];
+        }
+    }
+    return sum;
+}
+
+fn cancel_later(job: Job<Void>): Boolean {
+    Timer.sleep(1ms);
+    job.cancel();
+    return true;
+}
+
+fn work(): Void {
+    inmut a: Array<Int64> = Array(1000);
+    try {
+        stdout.println("sum {fill(a, 20000)}");
+        Timer.sleep(1s);
+        stdout.println("not cancelled");
+    } finally {
+        stdout.println("finally {a[999]}");
+    }
+}
+
+fn main(): Void {
+    concurrent {
+        inmut job = spawn {
+            work();
+        };
+        inmut cancelled: Boolean = cancel_later(job);
+        _ = job;
+    }
+    stdout.println("done");
+}
+main();
+"#;
+    let printed = debug_and_release("versioned_cancel", source);
+    assert_eq!(printed, "sum 200010000000\nfinally 20000\ndone\n");
+}
+
+#[test]
+fn a_collection_waits_for_a_thread_in_a_long_versioned_loop() {
+    let source = r#"import { stdout } from std.io;
+
+class Node {
+    mut next: Node?;
+    construct() { }
+}
+
+fn fill(a: Array<Int64>, rounds: Int64): Int64 {
+    mut sum: Int64 = 0;
+    for mut r: Int64 = 0; r < rounds; r++ {
+        for mut i: Int64 = 0; i < a.length; i++ {
+            a[i] = a[i] + 1;
+            sum = sum + a[i];
+        }
+    }
+    return sum;
+}
+
+fn churn(n: Int64): Int64 {
+    mut made: Int64 = 0;
+    for mut i: Int64 = 0; i < n; i++ {
+        mut a = Node();
+        mut b = Node();
+        a.next = b;
+        b.next = a;
+        made = made + 1;
+    }
+    return made;
+}
+
+fn part(which: Int64): Int64 {
+    if which == 0 {
+        inmut a: Array<Int64> = Array(1000);
+        return fill(a, 20000);
+    }
+    return churn(400000);
+}
+
+fn main(): Void {
+    inmut::strict values: List<Int64> = [0, 1];
+    mut parts: List<Int64> = values.parallel.map((which: Int64): Int64 => part(which));
+    stdout.println("{parts[0]} {parts[1]}");
+}
+main();
+"#;
+    let printed = debug_and_release("versioned_collection", source);
+    assert_eq!(printed, "200010000000 400000\n");
+}
+
+/// What a program prints, the same when checked and when versioned.
+fn debug_and_release(name: &str, source: &str) -> String {
+    let dir = workspace(name);
+    write_entry(dir.join("main.zrk"), source).expect("write the program");
+    let run = |extra: &[&str]| {
+        let output = TestCommand::new(compiler())
+            .args(["run", "main.zrk"])
+            .args(extra)
+            .current_dir(&dir)
+            .output()
+            .expect("run the compiler");
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    };
+    let checked = run(&[]);
+    assert_eq!(run(&["--release"]), checked);
+    checked
 }
 
 #[test]

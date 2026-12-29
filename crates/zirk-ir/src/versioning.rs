@@ -68,7 +68,7 @@ use shape::*;
 use terms::*;
 
 /// The most turns a copy goes through between two polls.
-const BLOCK: i128 = 64;
+const BLOCK: i128 = 256;
 
 /// A loop alone with fewer turns than this is left to the original, which the
 /// proof and the blocks would only slow down, unless it is known to be short.
