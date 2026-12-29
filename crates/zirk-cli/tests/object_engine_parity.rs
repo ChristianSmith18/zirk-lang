@@ -3245,3 +3245,29 @@ main();
         "{\"x\":4,\"label\":\"here\"}\n{\"x\":5,\"label\":\"origin\"}\n{\"x\":7,\"label\":\"origin\"}\n",
     );
 }
+
+#[test]
+fn a_nullable_field_may_default_to_null() {
+    assert_parity(
+        "nullable_field_null_default",
+        r#"
+import { stdout } from std.io;
+class Box {
+    public x: Int64? = null;
+    static y: Int64? = null;
+}
+class Built {
+    public x: Int32? = null;
+    construct() {}
+}
+fn main(): Void {
+    inmut box = Box();
+    stdout.println(box.x == null);
+    stdout.println(Box.y == null);
+    stdout.println(Built().x == null);
+}
+main();
+"#,
+        "true\ntrue\ntrue\n",
+    );
+}
