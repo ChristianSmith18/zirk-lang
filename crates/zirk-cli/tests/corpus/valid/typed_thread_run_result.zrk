@@ -1,0 +1,10 @@
+import { stdout } from std.io;
+
+fn main(): Void {
+    mut got: Int32 = Thread.run((): Int32 => 4);
+    mut base = 1;
+    mut more: Int32 = Thread.run((): Int32 => base + 1);
+    stdout.println("{got} {more}");
+}
+
+main();

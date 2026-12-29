@@ -42624,14 +42624,15 @@ impl<'a> FunctionLowering<'a> {
         }
         if let ast::Expr::Call(call) = expr
             && (self.checked.mutex_with_calls.contains_key(&call.span)
-                || self.is_mutex_constructor_call(call))
+                || self.is_mutex_constructor_call(call)
+                || self.is_thread_run_call(call))
         {
             return self
                 .checked
                 .expr_types
                 .get(&call.span)
                 .map(|ty| self.ir_type(*ty))
-                .expect("the checker records Mutex construction and with result types");
+                .expect("the checker records these result types");
         }
         // A flow-refined path keeps its declared slot type in storage, while
         // operations in this branch use the checked narrowed type. The path
