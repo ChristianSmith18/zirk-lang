@@ -35,6 +35,7 @@ use zirk_runtime_core::permission_grant::APPLICATION_REQUESTER;
 
 mod levels;
 mod places;
+mod weights;
 
 fn uses_direct_text_collection_snapshot(capability: &CollectionHashEq) -> bool {
     match capability {
@@ -705,6 +706,7 @@ fn emit_inner<'ctx>(
             read_only_literals: Default::default(),
             optimized,
             places: Default::default(),
+            seldom: Default::default(),
             stack_strings: if optimized {
                 ir::stack_strings(module, function)
             } else {
@@ -2169,9 +2171,12 @@ fn emit_c_entrypoint<'ctx>(
         .into_int_value();
     let uncaught_block = context.append_basic_block(main, "uncaught_exception");
     let clean_block = context.append_basic_block(main, "clean_exit");
-    builder
-        .build_conditional_branch(pending, uncaught_block, clean_block)
-        .expect("branch on the pending exception");
+    weights::seldom_first(
+        context,
+        builder
+            .build_conditional_branch(pending, uncaught_block, clean_block)
+            .expect("branch on the pending exception"),
+    );
 
     builder.position_at_end(uncaught_block);
     builder
@@ -2262,6 +2267,9 @@ struct FunctionEmitter<'ctx, 'a> {
     optimized: bool,
     /// The array elements already reached in the current block.
     places: places::Places<'ctx>,
+    /// The conditions that are seldom taken towards a failure, as
+    /// [`weights::seldom_sides`] finds them.
+    seldom: HashMap<ir::ValueId, bool>,
     /// The slots that only keep a value alive.
     root_slots: std::collections::HashSet<ir::SlotId>,
     project_global_handles: &'a [PointerValue<'ctx>],
@@ -2675,6 +2683,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
             }
         }
 
+        self.seldom = weights::seldom_sides(function);
         let mut instruction_id = 0usize;
         for block in &function.blocks {
             self.builder.position_at_end(self.blocks[&block.id]);
@@ -4006,9 +4015,12 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
         let done_block = self
             .context
             .append_basic_block(function, "project.global.get.done");
-        self.builder
-            .build_conditional_branch(okay, success_block, failed_block)
-            .expect("branch on project-global acquire status");
+        weights::seldom_second(
+            self.context,
+            self.builder
+                .build_conditional_branch(okay, success_block, failed_block)
+                .expect("branch on project-global acquire status"),
+        );
 
         self.builder.position_at_end(failed_block);
         self.builder
@@ -4123,9 +4135,12 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
         let done_block = self
             .context
             .append_basic_block(function, "project.global.set.done");
-        self.builder
-            .build_conditional_branch(okay, success_block, failed_block)
-            .expect("branch on project-global acquire status");
+        weights::seldom_second(
+            self.context,
+            self.builder
+                .build_conditional_branch(okay, success_block, failed_block)
+                .expect("branch on project-global acquire status"),
+        );
 
         self.builder.position_at_end(failed_block);
         self.builder
@@ -4364,9 +4379,12 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
         let done_block = self
             .context
             .append_basic_block(function, "project.global.watch.done");
-        self.builder
-            .build_conditional_branch(okay, success_block, failed_block)
-            .expect("branch on project-global watch acquire status");
+        weights::seldom_second(
+            self.context,
+            self.builder
+                .build_conditional_branch(okay, success_block, failed_block)
+                .expect("branch on project-global watch acquire status"),
+        );
 
         self.builder.position_at_end(failed_block);
         self.builder
@@ -4511,9 +4529,12 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
         let invalid = self
             .context
             .append_basic_block(function, "dynamic_unbox_invalid");
-        self.builder
-            .build_conditional_branch(copied, valid, invalid)
-            .expect("guard the unboxed value");
+        weights::seldom_second(
+            self.context,
+            self.builder
+                .build_conditional_branch(copied, valid, invalid)
+                .expect("guard the unboxed value"),
+        );
         self.builder.position_at_end(invalid);
         self.builder
             .build_call(self.runtime.invalid_cast, &[], "dynamic_unbox_failure")
@@ -4959,9 +4980,12 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
             .expect("combine HTTP handler failure checks");
         let failure = self.context.append_basic_block(thunk, "handler_failed");
         let succeeded = self.context.append_basic_block(thunk, "handler_succeeded");
-        builder
-            .build_conditional_branch(failed, failure, succeeded)
-            .expect("branch on HTTP handler failure");
+        weights::seldom_first(
+            self.context,
+            builder
+                .build_conditional_branch(failed, failure, succeeded)
+                .expect("branch on HTTP handler failure"),
+        );
         builder.position_at_end(failure);
         builder
             .build_return(Some(&i32_type.const_int(1, false)))
@@ -5250,9 +5274,12 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 .expect("test HTTP producer result tag");
             let ok_block = self.context.append_basic_block(thunk, "producer.ok");
             let error_block = self.context.append_basic_block(thunk, "producer.error");
-            builder
-                .build_conditional_branch(is_ok, ok_block, error_block)
-                .expect("branch on HTTP producer result");
+            weights::seldom_second(
+                self.context,
+                builder
+                    .build_conditional_branch(is_ok, ok_block, error_block)
+                    .expect("branch on HTTP producer result"),
+            );
 
             builder.position_at_end(ok_block);
             let value_field = result_layout.variants[0][0] + ENUM_HEADER_FIELDS;
@@ -5461,9 +5488,12 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
             .into_int_value();
         let failed = self.context.append_basic_block(thunk, "failed");
         let returned = self.context.append_basic_block(thunk, "returned");
-        self.builder
-            .build_conditional_branch(pending, failed, returned)
-            .expect("branch on service callback result");
+        weights::seldom_first(
+            self.context,
+            self.builder
+                .build_conditional_branch(pending, failed, returned)
+                .expect("branch on service callback result"),
+        );
         self.builder.position_at_end(failed);
         self.builder
             .build_call(
@@ -5554,9 +5584,12 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
             .into_int_value();
         let threw = self.context.append_basic_block(thunk, "threw");
         let succeeded = self.context.append_basic_block(thunk, "succeeded");
-        builder
-            .build_conditional_branch(pending, threw, succeeded)
-            .expect("branch on callback exception");
+        weights::seldom_first(
+            self.context,
+            builder
+                .build_conditional_branch(pending, threw, succeeded)
+                .expect("branch on callback exception"),
+        );
 
         builder.position_at_end(threw);
         let exception = builder
@@ -5694,9 +5727,12 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
             .into_int_value();
         let threw = self.context.append_basic_block(thunk, "handler_threw");
         let returned = self.context.append_basic_block(thunk, "handler_returned");
-        self.builder
-            .build_conditional_branch(pending, threw, returned)
-            .expect("handler exception branch");
+        weights::seldom_first(
+            self.context,
+            self.builder
+                .build_conditional_branch(pending, threw, returned)
+                .expect("handler exception branch"),
+        );
 
         self.builder.position_at_end(threw);
         let exception = self
@@ -5894,9 +5930,12 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
             .into_int_value();
         let failed = self.context.append_basic_block(thunk, "failed");
         let ok = self.context.append_basic_block(thunk, "ok");
-        self.builder
-            .build_conditional_branch(pending, failed, ok)
-            .expect("branch pending check");
+        weights::seldom_first(
+            self.context,
+            self.builder
+                .build_conditional_branch(pending, failed, ok)
+                .expect("branch pending check"),
+        );
 
         self.builder.position_at_end(failed);
         let exception = self
@@ -7271,9 +7310,12 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     let callable_invalid = self
                         .context
                         .append_basic_block(function, "contract.callable.invalid");
-                    self.builder
-                        .build_conditional_branch(unpacked, callable_ready, callable_invalid)
-                        .expect("reject a callable whose signature changed after conformance");
+                    weights::seldom_second(
+                        self.context,
+                        self.builder
+                            .build_conditional_branch(unpacked, callable_ready, callable_invalid)
+                            .expect("reject a callable whose signature changed after conformance"),
+                    );
                     self.builder.position_at_end(callable_invalid);
                     self.builder
                         .build_call(
@@ -7715,9 +7757,12 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     let failure = self
                         .context
                         .append_basic_block(function, "f128.to_int.failure");
-                    self.builder
-                        .build_conditional_branch(valid, success, failure)
-                        .expect("branch on Float128 conversion status");
+                    weights::seldom_second(
+                        self.context,
+                        self.builder
+                            .build_conditional_branch(valid, success, failure)
+                            .expect("branch on Float128 conversion status"),
+                    );
                     self.builder.position_at_end(failure);
                     self.builder
                         .build_call(self.runtime.invalid_cast, &[], "f128.to_int.failure")
@@ -7804,9 +7849,12 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     let invalid = self
                         .context
                         .append_basic_block(function, "float_to_int_invalid");
-                    self.builder
-                        .build_conditional_branch(in_range, valid, invalid)
-                        .expect("branch on checked float conversion range");
+                    weights::seldom_second(
+                        self.context,
+                        self.builder
+                            .build_conditional_branch(in_range, valid, invalid)
+                            .expect("branch on checked float conversion range"),
+                    );
                     self.builder.position_at_end(invalid);
                     self.builder
                         .build_call(self.runtime.invalid_cast, &[], "invalid_float_to_int")
@@ -9548,9 +9596,12 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 let invalid_block = self
                     .context
                     .append_basic_block(function, "union.project.invalid");
-                self.builder
-                    .build_conditional_branch(matches, valid_block, invalid_block)
-                    .expect("guard union projection payload");
+                weights::seldom_second(
+                    self.context,
+                    self.builder
+                        .build_conditional_branch(matches, valid_block, invalid_block)
+                        .expect("guard union projection payload"),
+                );
                 self.builder.position_at_end(invalid_block);
                 self.builder
                     .build_call(self.runtime.invalid_union_tag, &[], "union.invalid.tag")
@@ -20060,9 +20111,12 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
         let failure = self
             .context
             .append_basic_block(function, "f128.binary.failure");
-        self.builder
-            .build_conditional_branch(valid, success, failure)
-            .expect("branch on Float128 arithmetic status");
+        weights::seldom_second(
+            self.context,
+            self.builder
+                .build_conditional_branch(valid, success, failure)
+                .expect("branch on Float128 arithmetic status"),
+        );
         self.builder.position_at_end(failure);
         self.builder
             .build_call(self.runtime.invalid_cast, &[], "f128.binary.failure")
@@ -20231,20 +20285,6 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
         self.query_when(set, query, &[])
     }
 
-    /// Tells the optimizer that `branch` almost never takes its first target,
-    /// so that it lays the other out as the straight path.
-    fn expect_false(&self, branch: inkwell::values::InstructionValue<'ctx>) {
-        let weight = |value| self.context.i32_type().const_int(value, false).into();
-        let weights = self.context.metadata_node(&[
-            self.context.metadata_string("branch_weights").into(),
-            weight(1),
-            weight(2000),
-        ]);
-        branch
-            .set_metadata(weights, self.context.get_kind_id("prof"))
-            .expect("weigh a branch");
-    }
-
     /// `query(arguments)` when `condition` holds, and "no" otherwise.
     fn query_when(
         &self,
@@ -20263,7 +20303,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
             .builder
             .build_conditional_branch(condition, ask, done)
             .expect("branch on the condition");
-        self.expect_false(branch);
+        weights::seldom_first(self.context, branch);
 
         self.builder.position_at_end(ask);
         let answer = self
@@ -20414,9 +20454,12 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
         let outside = builder
             .build_int_compare(IntPredicate::UGE, index, length, "outside")
             .expect("test the bounds");
-        builder
-            .build_conditional_branch(outside, other, inside)
-            .expect("branch on the bounds");
+        weights::seldom_first(
+            self.context,
+            builder
+                .build_conditional_branch(outside, other, inside)
+                .expect("branch on the bounds"),
+        );
         builder.position_at_end(other);
         let from_end = builder
             .build_int_add(length, index, "from_end")
@@ -20430,9 +20473,12 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
         let admitted = builder
             .build_and(negative, within, "admitted")
             .expect("an index from the end inside the array");
-        builder
-            .build_conditional_branch(admitted, inside, fail)
-            .expect("branch on the index from the end");
+        weights::seldom_second(
+            self.context,
+            builder
+                .build_conditional_branch(admitted, inside, fail)
+                .expect("branch on the index from the end"),
+        );
         builder.position_at_end(fail);
         builder
             .build_call(self.runtime.index_out_of_bounds, &[], "")
@@ -20557,13 +20603,19 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 then_block,
                 else_block,
             } => {
-                self.builder
+                let branch = self
+                    .builder
                     .build_conditional_branch(
                         self.operand(*condition).into_int_value(),
                         self.blocks[then_block],
                         self.blocks[else_block],
                     )
                     .expect("conditional branch");
+                match self.seldom.get(&condition.0) {
+                    Some(true) => weights::seldom_first(self.context, branch),
+                    Some(false) => weights::seldom_second(self.context, branch),
+                    None => {}
+                }
             }
             ir::Terminator::UnionDispatch {
                 value,
