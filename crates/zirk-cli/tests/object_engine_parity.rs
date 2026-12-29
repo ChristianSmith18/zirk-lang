@@ -3218,3 +3218,30 @@ main();
         "9\n18\n",
     );
 }
+
+#[test]
+fn a_codec_of_promoted_constructor_parameters_reads_and_writes_its_fields() {
+    assert_parity(
+        "codec_promoted_parameters",
+        r#"
+import { stdout } from std.io;
+import { JSON, JSONCodec } from std.json;
+class Point implements JSONCodec<Point> {
+    construct(public x: Int32, public label: String = "origin") {}
+}
+fn main(): Void {
+    try {
+        inmut given = Point.decode_json(JSON.parse("\{\"x\": 4, \"label\": \"here\"}"));
+        stdout.println(JSON.stringify(given));
+        inmut defaulted = Point.decode_json(JSON.parse("\{\"x\": 5}"));
+        stdout.println(JSON.stringify(defaulted));
+        stdout.println(JSON.stringify(Point(7)));
+    } catch JsonConversionError(error) {
+        stdout.println("rejected");
+    }
+}
+main();
+"#,
+        "{\"x\":4,\"label\":\"here\"}\n{\"x\":5,\"label\":\"origin\"}\n{\"x\":7,\"label\":\"origin\"}\n",
+    );
+}

@@ -6179,9 +6179,51 @@ impl<'a> Checker<'a> {
                     continue;
                 }
 
-                let mut fields = Vec::new();
+                // A class may declare its fields as promoted `construct`
+                // parameters; the codec then builds it from all of them.
+                let parameters = class
+                    .constructors
+                    .first()
+                    .map_or(&[][..], |constructor| &constructor.params[..]);
+                let promotes = parameters.iter().any(|param| param.promoted.is_some());
+                let mut declared = class.fields.clone();
                 let mut unsupported = None;
-                for field in &class.fields {
+                if promotes {
+                    if class.constructors.len() != 1
+                        || declared.iter().any(|field| !field.is_static)
+                        || parameters
+                            .iter()
+                            .any(|param| param.promoted.is_none() || param.optional)
+                    {
+                        unsupported = Some((
+                            parameters[0].name.name.clone(),
+                            "a generated codec needs every field to be a promoted parameter of the only `construct`, none of them optional",
+                        ));
+                    }
+                    declared = parameters
+                        .iter()
+                        .filter_map(|param| {
+                            let promoted = param.promoted?;
+                            Some(FieldDecl {
+                                name: param.name.clone(),
+                                decorators: Vec::new(),
+                                ty: param.ty.clone(),
+                                visibility: promoted.visibility,
+                                mutability: promoted.mutability,
+                                explicit_modifiers: false,
+                                default: param.default.clone(),
+                                is_static: false,
+                                span: param.span,
+                            })
+                        })
+                        .collect();
+                }
+
+                let mut fields = Vec::new();
+                for field in &declared {
+                    if unsupported.is_some() {
+                        break;
+                    }
                     if field.is_static {
                         continue;
                     }
@@ -6242,18 +6284,18 @@ impl<'a> Checker<'a> {
                 // overload that receives the document and where each value is,
                 // decodes supplied values inside the constructor, and evaluates
                 // the original initializer only when the property is absent.
-                let immutable_default_fields = class
-                    .fields
+                let immutable_default_fields = declared
                     .iter()
                     .filter(|field| {
-                        !field.is_static
+                        !promotes
+                            && !field.is_static
                             && field.default.is_some()
                             && field.mutability != Mutability::Mutable
                     })
                     .collect::<Vec<_>>();
                 let uses_immutable_default_constructor = !immutable_default_fields.is_empty();
 
-                let instance_fields = || class.fields.iter().filter(|field| !field.is_static);
+                let instance_fields = || declared.iter().filter(|field| !field.is_static);
                 let mut shape = format!("{{{};", instance_fields().count());
                 for field in instance_fields() {
                     shape.push(if field.default.is_none() { '!' } else { '~' });
@@ -6302,10 +6344,11 @@ impl<'a> Checker<'a> {
                     .enumerate()
                     .filter(|(_, (_, _, _, has_default))| *has_default)
                     .map(|(index, (name, _, field_type, _))| {
-                        if uses_immutable_default_constructor
-                            && immutable_default_fields
-                                .iter()
-                                .any(|field| field.name.name == *name)
+                        if promotes
+                            || uses_immutable_default_constructor
+                                && immutable_default_fields
+                                    .iter()
+                                    .any(|field| field.name.name == *name)
                         {
                             return String::new();
                         }
@@ -6330,7 +6373,46 @@ impl<'a> Checker<'a> {
                     .collect::<Vec<_>>()
                     .join("\n");
                 let mut generated_constructor = String::new();
-                let construct_instance = if uses_immutable_default_constructor {
+                let construct_instance = if promotes {
+                    // Every field is a parameter, so each one is settled
+                    // first: from the document, or from its default.
+                    let mut decode_id = next_optional_decode_id;
+                    let mut code = String::new();
+                    for (index, field) in declared.iter().enumerate() {
+                        let Some(default) = &field.default else {
+                            continue;
+                        };
+                        let default = default.span();
+                        let default = checker.sources.file(default.file).slice(default);
+                        let node = format!("__json_node_{index}");
+                        let decoded = format!("__json_decoded_{index}");
+                        let target = format!("__json_field_{index}");
+                        let mut decode_body = String::new();
+                        json_codec_decode_code(
+                            &field.ty,
+                            &node,
+                            &decoded,
+                            generated_types,
+                            generated_enums,
+                            &mut decode_body,
+                            &mut decode_id,
+                            &field.name.name,
+                        );
+                        code.push_str(&format!(
+                            "mut {target}: {field_type};\ninmut {node}: UInt64 = JSON.__codec_field(__json_document, __json_node, \"{name}\");\nif {node} != 0 {{\n{decode_body}{target} = {decoded};\n}} else {{\n{target} = {default};\n}}\n",
+                            field_type = fields[index].1,
+                            name = field.name.name,
+                        ));
+                    }
+                    let arguments = (0..fields.len())
+                        .map(|index| format!("__json_field_{index}"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    format!(
+                        "{code}mut __json_instance: {name} = {name}({arguments});",
+                        name = class.name.name
+                    )
+                } else if uses_immutable_default_constructor {
                     // More marker parameters than any user constructor can
                     // declare make this generated overload unambiguous while
                     // keeping the generated static decode_json API unchanged.
@@ -30666,7 +30748,12 @@ impl<'a> Checker<'a> {
         let owner = field.owner;
         self.record_semantic_reference(member.span, declared, ReferenceRole::MemberRead);
 
-        if field.promoted && !self.in_constructor {
+        // A generated codec reads the fields the class declares; that is not
+        // the program using them.
+        if field.promoted
+            && !self.in_constructor
+            && !self.generated_source_owners.contains_key(&member.span.file)
+        {
             self.warning(
                 codes::PROMOTED_FIELD_LEGIBILITY,
                 declared,
