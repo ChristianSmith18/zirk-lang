@@ -7637,15 +7637,6 @@ impl<'a> FunctionLowering<'a> {
             .map(|(id, _)| id)
     }
 
-    /// Lowers an expression into the type its destination expects.
-    ///
-    /// `T` is accepted where `T?` is expected, `null` fits any nullable type,
-    /// and a subclass or a contract implementation is accepted where a base
-    /// class or that contract is expected (D5's ordinary subtyping — an
-    /// object's own address does not change shape between the two, only
-    /// which methods a static type promises). None of those is a conversion
-    /// the IR performs implicitly: this is where the widening becomes an
-    /// instruction.
     /// Takes the payload of a union whose alternatives all hold `expected`.
     fn project_single_payload(
         &mut self,
@@ -7706,6 +7697,15 @@ impl<'a> FunctionLowering<'a> {
         self.emit(InstKind::Load(result), expected, span)
     }
 
+    /// Lowers an expression into the type its destination expects.
+    ///
+    /// `T` is accepted where `T?` is expected, `null` fits any nullable type,
+    /// and a subclass or a contract implementation is accepted where a base
+    /// class or that contract is expected (D5's ordinary subtyping — an
+    /// object's own address does not change shape between the two, only
+    /// which methods a static type promises). None of those is a conversion
+    /// the IR performs implicitly: this is where the widening becomes an
+    /// instruction.
     fn lower_expr_as(&mut self, expr: &ast::Expr, expected: IrType) -> Operand {
         if let Some(union_id) = self.union_id_for_ir_type(expected)
             && let Some(actual) = self.alternative_type(expr.span())
