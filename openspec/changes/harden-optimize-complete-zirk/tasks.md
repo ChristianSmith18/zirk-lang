@@ -164,7 +164,7 @@ Every implementation task includes a regression test that fails without the chan
 - [x] 11.1 Deliver `RwLock`, `Semaphore`, `Barrier`, and `Once`, importable with `Mutex` and `Atomic` from `std.sync`; verify every scenario of the `synchronization` specification from Zirk source.
 - [x] 11.2 Deliver `std.system`; verify properties, exit, and shutdown signals.
 - [x] 11.3 Deliver `std.process` with exact consent; verify arguments, capture limits, timeout, cancellation, reaping, and denial.
-- [ ] 11.5 Complete `std.reflect` type identity; verify generic arguments and relationships in both engines.
+- [x] 11.5 Complete `std.reflect` type identity; verify generic arguments and relationships in both engines.
 
 ## 12. Pipe
 
