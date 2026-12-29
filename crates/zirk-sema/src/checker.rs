@@ -3004,6 +3004,9 @@ struct Checker<'a> {
     for_in_iteration: HashMap<Span, u32>,
     for_in_iterators: HashSet<Span>,
     for_in_shutdown_events: HashSet<Span>,
+    /// Classes of the bundled packages whose constructors are all private.
+    /// Their objects hold runtime handles, so only the package builds them.
+    sealed_constructors: HashSet<u32>,
     /// See [`CheckedProgram::variant_constructions`].
     variant_constructions: HashMap<Span, u32>,
     /// See [`CheckedProgram::native_result`].
@@ -4116,6 +4119,7 @@ impl<'a> Checker<'a> {
             for_in_iteration: HashMap::new(),
             for_in_iterators: HashSet::new(),
             for_in_shutdown_events: HashSet::new(),
+            sealed_constructors: HashSet::new(),
             variant_constructions: HashMap::new(),
             pointer_types: Vec::new(),
             weak_types: Vec::new(),
@@ -12244,6 +12248,19 @@ impl<'a> Checker<'a> {
 
         self.classes[id as usize].fields = fields;
         self.classes[id as usize].constructors = constructors;
+        if !decl.constructors.is_empty()
+            && decl
+                .constructors
+                .iter()
+                .all(|it| it.visibility == zirk_ast::Visibility::Private)
+            && self
+                .sources
+                .file(decl.name.span.file)
+                .identity()
+                .is_some_and(|identity| identity.package.starts_with("std."))
+        {
+            self.sealed_constructors.insert(id);
+        }
         self.classes[id as usize].constructor_throws = constructor_throws;
         self.classes[id as usize].methods = methods;
 
@@ -31973,6 +31990,32 @@ impl<'a> Checker<'a> {
         result
     }
 
+    /// Refuses building a bundled package's handle-holding class from outside
+    /// that package.
+    fn require_constructible(&mut self, class: u32, at: Span) {
+        if !self.sealed_constructors.contains(&class) {
+            return;
+        }
+        let owner = self.classes[class as usize].span.file;
+        let package = |file| {
+            self.sources
+                .file(file)
+                .identity()
+                .map(|identity| identity.package.clone())
+        };
+        if package(owner) == package(at.file) {
+            return;
+        }
+        let name = self.classes[class as usize].name.clone();
+        self.error(
+            codes::NOT_CALLABLE,
+            at,
+            format!("`{name}` cannot be constructed here"),
+            "its constructor is private to its package",
+            Some("use the package's functions that return one".into()),
+        );
+    }
+
     /// `super(...)`, which runs the base's constructor on this instance.
     fn check_super_construction(&mut self, expr: &CallExpr) -> Type {
         let Some(base) = self.enclosing_base(expr.span, "super(...)") else {
@@ -31996,6 +32039,7 @@ impl<'a> Checker<'a> {
             return Type::VOID;
         }
 
+        self.require_constructible(base, expr.span);
         let class = &self.classes[base as usize];
         let name = class.name.clone();
         let span = class.span;
@@ -33092,6 +33136,7 @@ impl<'a> Checker<'a> {
 
         self.require_visible(span, shared, callee, kind.as_str());
         self.record_semantic_reference(callee.span, span, ReferenceRole::Call);
+        self.require_constructible(id, expr.span);
 
         if kind == ClassKind::Abstract {
             self.error(
