@@ -183,8 +183,9 @@ fn launch(
 
 #[test]
 fn adapter_process_runs_breakpoint_stack_and_variable_lifecycle() {
-    let (root, file) =
-        fixture("fn main(): Void {\n    inmut value: Int32 = 41;\n    inmut copy = value;\n}\n");
+    let (root, file) = fixture(
+        "fn main(): Void {\n    inmut value: Int32 = 41;\n    inmut copy = value;\n}\nmain();\n",
+    );
     let mut client = DapClient::spawn();
     initialize(&mut client);
     launch(&mut client, &root, &file, false);
@@ -265,8 +266,9 @@ fn adapter_process_runs_breakpoint_stack_and_variable_lifecycle() {
 
 #[test]
 fn adapter_process_pauses_a_running_program_and_terminates_it() {
-    let (root, file) =
-        fixture("fn main(): Void {\n    while true {\n        inmut value: Int32 = 1;\n    }\n}\n");
+    let (root, file) = fixture(
+        "fn main(): Void {\n    while true {\n        inmut value: Int32 = 1;\n    }\n}\nmain();\n",
+    );
     let mut client = DapClient::spawn();
     initialize(&mut client);
     launch(&mut client, &root, &file, false);
@@ -286,7 +288,7 @@ fn adapter_process_pauses_a_running_program_and_terminates_it() {
 
 #[test]
 fn adapter_process_stops_on_entry_and_steps() {
-    let (root, file) = fixture("fn main(): Void {\n    inmut value: Int32 = 7;\n}\n");
+    let (root, file) = fixture("fn main(): Void {\n    inmut value: Int32 = 7;\n}\nmain();\n");
     let mut client = DapClient::spawn();
     initialize(&mut client);
     launch(&mut client, &root, &file, true);
@@ -312,7 +314,7 @@ fn adapter_process_steps_into_out_of_and_over_calls() {
     let (root, file) = fixture(
         "fn first(): Void {\n    inmut a: Int32 = 1;\n}\n\
          fn second(): Void {\n    inmut b: Int32 = 2;\n}\n\
-         fn main(): Void {\n    first();\n    second();\n    inmut done: Int32 = 3;\n}\n",
+         fn main(): Void {\n    first();\n    second();\n    inmut done: Int32 = 3;\n}\nmain();\n",
     );
     let mut client = DapClient::spawn();
     initialize(&mut client);
@@ -321,10 +323,13 @@ fn adapter_process_steps_into_out_of_and_over_calls() {
     client.response("configurationDone");
     assert_eq!(client.event("stopped")["body"]["reason"], "entry");
 
-    client.request("stepIn", json!({"threadId": 1}));
-    client.response("stepIn");
-    client.event("continued");
-    assert_eq!(client.event("stopped")["body"]["reason"], "step");
+    // From the top-level call into `main`, then into `first`.
+    for _ in 0..2 {
+        client.request("stepIn", json!({"threadId": 1}));
+        client.response("stepIn");
+        client.event("continued");
+        assert_eq!(client.event("stopped")["body"]["reason"], "step");
+    }
     client.request("stepIn", json!({"threadId": 1}));
     client.response("stepIn");
     client.event("continued");
@@ -369,6 +374,71 @@ fn adapter_process_steps_into_out_of_and_over_calls() {
         .unwrap()
         .clone();
     assert_eq!(frames[0]["line"], 10);
+
+    client.request("continue", json!({"threadId": 1}));
+    client.response("continue");
+    client.event("continued");
+    client.event("terminated");
+    client.close();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn adapter_process_debugs_a_program_of_top_level_statements() {
+    let (root, file) = fixture(
+        "// Top-level statements.\ninmut value: Int32 = 41;\ninmut next: Int32 = value + 1;\ninmut done = next;\n",
+    );
+    let mut client = DapClient::spawn();
+    initialize(&mut client);
+    launch(&mut client, &root, &file, true);
+    client.request(
+        "setBreakpoints",
+        json!({"source": {"path": file}, "breakpoints": [{"line": 4}]}),
+    );
+    client.response("setBreakpoints");
+    client.request("configurationDone", json!({}));
+    client.response("configurationDone");
+    assert_eq!(client.event("stopped")["body"]["reason"], "entry");
+
+    let name = file.file_name().unwrap().to_str().unwrap();
+    client.request("stackTrace", json!({"threadId": 1}));
+    let frames = client.response("stackTrace")["body"]["stackFrames"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(frames.len(), 1, "{frames:?}");
+    assert_eq!(frames[0]["name"], name);
+    assert_eq!(frames[0]["line"], 2);
+
+    client.request("continue", json!({"threadId": 1}));
+    client.response("continue");
+    client.event("continued");
+    assert_eq!(client.event("stopped")["body"]["reason"], "breakpoint");
+    client.request("stackTrace", json!({"threadId": 1}));
+    let frames = client.response("stackTrace")["body"]["stackFrames"]
+        .as_array()
+        .unwrap()
+        .clone();
+    client.request(
+        "scopes",
+        json!({"frameId": frames[0]["id"].as_i64().unwrap()}),
+    );
+    let locals = client.response("scopes")["body"]["scopes"][0]["variablesReference"]
+        .as_i64()
+        .unwrap();
+    client.request("variables", json!({"variablesReference": locals}));
+    let variables = client.response("variables")["body"]["variables"]
+        .as_array()
+        .unwrap()
+        .clone();
+    for (name, value) in [("value", "41"), ("next", "42")] {
+        assert!(
+            variables
+                .iter()
+                .any(|variable| variable["name"] == name && variable["value"] == value),
+            "{variables:?}"
+        );
+    }
 
     client.request("continue", json!({"threadId": 1}));
     client.response("continue");

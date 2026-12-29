@@ -117,10 +117,14 @@ pub const GENERATED_NAME_PREFIX: &str = "$zirk.";
 /// The generated entry function of an application.
 pub const GENERATED_ENTRYPOINT: &str = "$zirk.entry";
 
+/// How the name of the function that runs one file's top-level statements
+/// starts.
+pub const MODULE_INITIALIZER_PREFIX: &str = "$zirk.module.";
+
 /// The function that runs one file's top-level statements, and the statement
 /// of the entry point that calls it.
 pub fn module_initializer(statements: Vec<Stmt>, span: Span) -> (FnDecl, Stmt) {
-    let name = format!("{GENERATED_NAME_PREFIX}module.{}", span.file.0);
+    let name = format!("{MODULE_INITIALIZER_PREFIX}{}", span.file.0);
     let call = Stmt::Expr(ExprStmt {
         expr: Expr::Call(CallExpr {
             callee: Box::new(Expr::Path(Ident::new(name.clone(), span))),

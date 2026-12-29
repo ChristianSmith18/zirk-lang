@@ -4409,7 +4409,7 @@ main();
         interpreter.set_bundled_standard_sources(standard_sources);
         let mut host = zirk_interpreter::CapturedHost::default();
         interpreter
-            .prepare_main_for_debug(&host)
+            .prepare_main_for_debug(&mut host)
             .expect("the fixture can be debugged");
         let mut secret_frames = 0;
         for _ in 0..20_000 {
