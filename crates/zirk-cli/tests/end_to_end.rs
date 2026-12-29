@@ -755,6 +755,113 @@ fn corpus_sample(mut programs: Vec<PathBuf>, always: &str) -> Vec<PathBuf> {
     programs
 }
 
+/// The programs whose references the compiler cannot yet follow by value, so
+/// that it roots them slot by slot: slower, and just as correct. The list may
+/// only shrink.
+const ROOTED_PER_SLOT: [&str; 17] = [
+    "corpus/alias_parameter_heads.zrk",
+    "corpus/collection_clone_copies_contents.zrk",
+    "corpus/collections_large_text_keys.zrk",
+    "corpus/collections_list_remove.zrk",
+    "corpus/collections_mixed_union_keys.zrk",
+    "corpus/collections_structural_ops.zrk",
+    "corpus/collections_union_conversions.zrk",
+    "corpus/collections_union_literals.zrk",
+    "corpus/collections_wide_elements.zrk",
+    "corpus/map_aggregate_values.zrk",
+    "corpus/std_terminal_alone.zrk",
+    "corpus/std_terminal_plain.zrk",
+    "corpus/union_composite_members.zrk",
+    "corpus/union_equality.zrk",
+    "corpus/union_nullable.zrk",
+    "corpus/union_widening.zrk",
+    "demo/36-uniones-y-narrowing.zrk",
+];
+
+/// No benchmark, and no other program of the corpus or the demos than the known
+/// ones, is rooted slot by slot. A program that is meant not to compile says
+/// nothing here.
+#[test]
+fn only_the_known_programs_are_rooted_per_slot() {
+    // Builds write next to their sources, so they run on copies.
+    fn copy(from: &Path, to: &Path, found: &mut Vec<PathBuf>) {
+        std::fs::create_dir_all(to).expect("create a directory");
+        for entry in std::fs::read_dir(from).expect("read a directory") {
+            let entry = entry.expect("entry");
+            let (path, copied) = (entry.path(), to.join(entry.file_name()));
+            if path.is_dir() {
+                if entry.file_name() != "build" {
+                    copy(&path, &copied, found);
+                }
+            } else {
+                std::fs::copy(&path, &copied).expect("copy a source");
+                if copied.extension().is_some_and(|e| e == "zrk") {
+                    found.push(copied);
+                }
+            }
+        }
+    }
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let out = workspace("rooted_per_slot");
+    let mut programs = Vec::new();
+    copy(&corpus("valid"), &out.join("corpus"), &mut programs);
+    for path in &programs {
+        let source = std::fs::read_to_string(path).expect("read a source");
+        if !source.lines().any(|line| line.starts_with("main();")) {
+            std::fs::write(path, format!("{source}\nmain();\n")).expect("write a source");
+        }
+    }
+    for dir in ["demo", "examples"] {
+        copy(&root.join(dir), &out.join(dir), &mut programs);
+    }
+    let benchmarks = out.join("benchmarks");
+    copy(
+        &root.join("crates/zirk-cli/tests/benchmarks"),
+        &benchmarks,
+        &mut programs,
+    );
+    assert_eq!(
+        programs
+            .iter()
+            .filter(|p| p.starts_with(&benchmarks))
+            .count(),
+        8
+    );
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let found = std::sync::Mutex::new(Vec::new());
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                loop {
+                    let at = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(path) = programs.get(at) else { break };
+                    let output = TestCommand::new(compiler())
+                        .args(["build", "--release"])
+                        .arg(path.file_name().expect("file name"))
+                        .current_dir(path.parent().expect("directory"))
+                        .env("ZIRK_ROOT_REPORT", "1")
+                        .output()
+                        .expect("run the compiler");
+                    let stderr = String::from_utf8_lossy(&output.stderr);
+                    if path.starts_with(&benchmarks) {
+                        assert!(output.status.success(), "{path:?}: {stderr}");
+                    }
+                    if stderr.contains("roots kept per slot") {
+                        let name = path.strip_prefix(&out).expect("a copy");
+                        found
+                            .lock()
+                            .expect("results")
+                            .push(name.to_string_lossy().replace('\\', "/"));
+                    }
+                }
+            });
+        }
+    });
+    let mut found = found.into_inner().expect("results");
+    found.sort();
+    assert_eq!(found, ROOTED_PER_SLOT);
+}
+
 fn check_valid_program(path: &Path, extra: &[&str], prefix: &str) {
     let name = path
         .file_stem()

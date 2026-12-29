@@ -1,0 +1,36 @@
+import { stdin, stdout } from std.io;
+fn quicksort(a: Array<Int32>, low: Int64, high: Int64): Void {
+    if low >= high { return; }
+    inmut pivot: Int32 = a[(low + high) >> 1];
+    mut i: Int64 = low;
+    mut j: Int64 = high;
+    while i <= j {
+        while a[i] < pivot { i = i + 1; }
+        while a[j] > pivot { j = j - 1; }
+        if i <= j {
+            inmut swap: Int32 = a[i];
+            a[i] = a[j];
+            a[j] = swap;
+            i = i + 1;
+            j = j - 1;
+        }
+    }
+    quicksort(a, low, j);
+    quicksort(a, i, high);
+}
+fn main(): Void {
+    inmut n: Int64 = Int64.parse(stdin.read_line() ?? "0") ?? 0;
+    inmut a: Array<Int32> = Array(n);
+    mut seed: Int64 = 42;
+    for mut i: Int64 = 0; i < n; i++ {
+        seed = (seed * 16807) % 2147483647;
+        a[i] = Int32(seed);
+    }
+    quicksort(a, 0, n - 1);
+    mut check: Int64 = 0;
+    for mut i: Int64 = 0; i < n; i++ {
+        check = (check * 31 + Int64(a[i])) % 1000000007;
+    }
+    stdout.println(check);
+}
+main();

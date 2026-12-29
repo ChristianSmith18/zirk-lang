@@ -36,6 +36,30 @@ use zirk_runtime_core::permission_grant::APPLICATION_REQUESTER;
 mod levels;
 mod places;
 
+/// How much more often an index check holds than not. Enough to lay that side
+/// out as the straight path; a far larger ratio also makes the register
+/// allocator favour that path so strongly that a floating-point loop loses.
+const INDEX_CHECK_HOLDS: u64 = 16;
+
+/// Tells the optimizer how often `branch` takes its first target against its
+/// second.
+fn weigh_branch(
+    context: &Context,
+    branch: inkwell::values::InstructionValue,
+    first: u64,
+    second: u64,
+) {
+    let weight = |value| context.i32_type().const_int(value, false).into();
+    let weights = context.metadata_node(&[
+        context.metadata_string("branch_weights").into(),
+        weight(first),
+        weight(second),
+    ]);
+    branch
+        .set_metadata(weights, context.get_kind_id("prof"))
+        .expect("weigh a branch");
+}
+
 fn uses_direct_text_collection_snapshot(capability: &CollectionHashEq) -> bool {
     match capability {
         CollectionHashEq::Text(_) => true,
@@ -20247,15 +20271,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
     /// Tells the optimizer that `branch` almost never takes its first target,
     /// so that it lays the other out as the straight path.
     fn expect_false(&self, branch: inkwell::values::InstructionValue<'ctx>) {
-        let weight = |value| self.context.i32_type().const_int(value, false).into();
-        let weights = self.context.metadata_node(&[
-            self.context.metadata_string("branch_weights").into(),
-            weight(1),
-            weight(2000),
-        ]);
-        branch
-            .set_metadata(weights, self.context.get_kind_id("prof"))
-            .expect("weigh a branch");
+        weigh_branch(self.context, branch, 1, 2000);
     }
 
     /// `query(arguments)` when `condition` holds, and "no" otherwise.
@@ -20427,9 +20443,10 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
         let outside = builder
             .build_int_compare(IntPredicate::UGE, index, length, "outside")
             .expect("test the bounds");
-        builder
+        let bounds = builder
             .build_conditional_branch(outside, other, inside)
             .expect("branch on the bounds");
+        weigh_branch(self.context, bounds, 1, INDEX_CHECK_HOLDS);
         builder.position_at_end(other);
         let from_end = builder
             .build_int_add(length, index, "from_end")
@@ -20443,9 +20460,10 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
         let admitted = builder
             .build_and(negative, within, "admitted")
             .expect("an index from the end inside the array");
-        builder
+        let resolved = builder
             .build_conditional_branch(admitted, inside, fail)
             .expect("branch on the index from the end");
+        weigh_branch(self.context, resolved, INDEX_CHECK_HOLDS, 1);
         builder.position_at_end(fail);
         builder
             .build_call(self.runtime.index_out_of_bounds, &[], "")
