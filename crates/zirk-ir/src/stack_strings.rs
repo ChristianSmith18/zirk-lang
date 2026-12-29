@@ -224,14 +224,23 @@ impl Uses {
                     }
                 }
             }
-            if let Some(
-                Terminator::Return(Some(value))
-                | Terminator::Branch {
-                    condition: value, ..
-                }
-                | Terminator::UnionDispatch { value, .. },
-            ) = &block.terminator
-            {
+            let read = match &block.terminator {
+                Some(
+                    Terminator::Return(Some(value))
+                    | Terminator::Branch {
+                        condition: value, ..
+                    }
+                    | Terminator::UnionDispatch { value, .. },
+                ) => Some(value),
+                Some(
+                    Terminator::Return(None)
+                    | Terminator::Cancel
+                    | Terminator::Unreachable
+                    | Terminator::Jump(_),
+                )
+                | None => None,
+            };
+            if let Some(value) = read {
                 escaping.insert(value.0);
                 if let Some(&from) = loaded.get(&value.0) {
                     unsafe_slots.insert(from);

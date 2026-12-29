@@ -2734,13 +2734,12 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
         }
     }
 
-    /// Stack storage in the current function's entry block. Storage allocated
-    /// where it is used would grow the stack every time a loop reaches it. One
-    /// slot therefore serves every execution of its instruction: write it
-    /// before anything reads it.
-    ///
-    /// The runtime reads some of these slots as 128-bit values, so each one is
-    /// aligned to 16 bytes, the widest alignment any Zirk value needs.
+    fn is_frame_string(&self, instruction: &ir::Instruction) -> bool {
+        instruction
+            .result
+            .is_some_and(|result| self.stack_strings.contains_key(&result))
+    }
+
     /// The buffer of `instruction`'s String, when it lives in the frame.
     fn frame_string(&self, instruction: &ir::Instruction) -> Option<PointerValue<'ctx>> {
         let text = *self.stack_strings.get(&instruction.result?)?;
@@ -2750,6 +2749,13 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
         Some(self.entry_alloca(ty, "frame.string"))
     }
 
+    /// Stack storage in the current function's entry block. Storage allocated
+    /// where it is used would grow the stack every time a loop reaches it. One
+    /// slot therefore serves every execution of its instruction: write it
+    /// before anything reads it.
+    ///
+    /// The runtime reads some of these slots as 128-bit values, so each one is
+    /// aligned to 16 bytes, the widest alignment any Zirk value needs.
     fn entry_alloca<T: BasicType<'ctx>>(&self, ty: T, name: &str) -> PointerValue<'ctx> {
         let entry = self
             .builder
@@ -6971,7 +6977,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     .const_int(*value as u64, false)
                     .into(),
             ),
-            ir::InstKind::Concat { left, right } if self.frame_string(instruction).is_some() => {
+            ir::InstKind::Concat { left, right } if self.is_frame_string(instruction) => {
                 let buffer = self.frame_string(instruction).expect("a frame String");
                 let call = self
                     .builder
@@ -10034,7 +10040,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
             // other method call is (`lower_method_call`) — this dispatches
             // purely by the operand's own recorded width/signedness, the
             // same pattern `is_signed`/`emit_binary` already established.
-            ir::InstKind::ToString(operand) if self.frame_string(instruction).is_some() => {
+            ir::InstKind::ToString(operand) if self.is_frame_string(instruction) => {
                 let buffer = self.frame_string(instruction).expect("a frame String");
                 let ir::IrType::Int(width) = self.value_types[&operand.0] else {
                     unreachable!("only an integer is written into a frame");
