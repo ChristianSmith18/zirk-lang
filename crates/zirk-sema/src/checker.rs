@@ -21540,6 +21540,8 @@ impl<'a> Checker<'a> {
                 self.cloneable_in_collection(answer.ty)
             } else if let Base::Function(id) = answer.ty.base {
                 self.callable_is_clone(id, &mut Vec::new())
+            } else if matches!(answer.ty.base, Base::Tuple(_)) {
+                self.tuple_part_is_clone(answer.ty)
             } else {
                 self.is_clone_type(answer.ty, &mut Vec::new())
             };
@@ -23667,6 +23669,7 @@ impl<'a> Checker<'a> {
             Expr::Binary(e) => self.check_binary(e, expected),
             Expr::Call(e) => {
                 let ty = self.check_call(e, expected);
+                self.reject_adapter_mutex_captures(e);
                 // Calls may retain or mutate values passed across the call
                 // boundary. Invalidate only paths that actually escape into
                 // the call; unrelated locals keep their refinements.
@@ -35222,6 +35225,31 @@ impl<'a> Checker<'a> {
         );
     }
 
+    /// A `.parallel` callback runs on the worker pool, where a `Mutex` cannot
+    /// be captured, as at the other parallel boundaries.
+    fn reject_adapter_mutex_captures(&mut self, call: &CallExpr) {
+        let Expr::Field(field) = &*call.callee else {
+            return;
+        };
+        if !self.sequence_receiver_is_parallel(&field.object) {
+            return;
+        }
+        for arg in &call.args {
+            let Expr::Lambda(lambda) = &arg.value else {
+                continue;
+            };
+            let Some(info) = self.lambdas.get(&lambda.span).cloned() else {
+                continue;
+            };
+            let mutexes: Vec<Capture> = info
+                .captures
+                .into_iter()
+                .filter(|capture| matches!(capture.ty.base, Base::Mutex(_)))
+                .collect();
+            self.check_capture_boundary(lambda.span, "`.parallel` callback", &mutexes);
+        }
+    }
+
     /// Whether a chained receiver originates at `collection.parallel`.
     /// Intervening calls such as `.map(...)` remain part of the same chain.
     fn sequence_receiver_is_parallel(&self, receiver: &Expr) -> bool {
@@ -35406,10 +35434,47 @@ impl<'a> Checker<'a> {
                 if !expr.args.is_empty() {
                     self.sequence_wrong_arity(expr, "clone", 0);
                 }
+                if self.tuple_part_is_clone(object) {
+                    self.claim_clone(object, field.name.span);
+                } else {
+                    self.reject_clone_of(object, field.name.span);
+                }
                 Some(object)
             }
             _ => None,
         }
+    }
+
+    /// Whether a tuple, or an element of one, can be cloned. A type parameter
+    /// bounded by `Clone` can.
+    fn tuple_part_is_clone(&mut self, ty: Type) -> bool {
+        let ty = ty.without_null();
+        match ty.base {
+            Base::Unknown => true,
+            Base::Tuple(id) => self.tuple_types[id as usize]
+                .elements
+                .clone()
+                .into_iter()
+                .all(|element| self.tuple_part_is_clone(element)),
+            Base::Param(id) => self.native_clone.is_some_and(|clone| {
+                self.type_params[id as usize]
+                    .constraints
+                    .contains(&Type::of(Base::Contract(clone)))
+            }),
+            _ => self.is_clone_type(ty, &mut Vec::new()),
+        }
+    }
+
+    fn reject_clone_of(&mut self, ty: Type, at: Span) {
+        let name = self.name(ty);
+        let path = self.find_non_clone_path(ty);
+        self.error(
+            codes::NOT_CLONE,
+            at,
+            format!("`{name}` is not `Clone`"),
+            format!("its value reaches {path}, which is not `Clone`"),
+            Some("replace the member that is not `Clone`, or provide a clone operation".into()),
+        );
     }
 
     /// Built-in methods on `Map<K, V>` and `Set<T>`.
