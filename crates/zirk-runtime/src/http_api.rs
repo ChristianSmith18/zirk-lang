@@ -2007,51 +2007,38 @@ fn serialize_request_headers(headers: &Headers) -> Result<Vec<u8>, i32> {
 }
 
 fn serialize_headers(headers: &Headers) -> Result<Vec<u8>, i32> {
-    let mut names = std::collections::BTreeSet::new();
-    for (name, _) in headers.iter() {
-        names.insert(name.as_str().to_owned());
-    }
-    let mut entries = Vec::new();
-    for name in names {
-        let values = headers.get_all(&name).ok_or(3)?;
-        for value in values {
-            let name_bytes = name.as_bytes();
-            let value_bytes = value.as_bytes();
-            let name_len = u16::try_from(name_bytes.len()).map_err(|_| 3)?;
-            let value_len = u32::try_from(value_bytes.len()).map_err(|_| 3)?;
-            entries.push((
-                name_bytes.to_vec(),
-                value_bytes.to_vec(),
-                name_len,
-                value_len,
-            ));
-        }
-    }
+    // Ordered by name; the sort is stable, so the values of a repeated name
+    // keep the order in which they were added.
+    let mut entries = headers
+        .iter()
+        .map(|(name, value)| (name.as_str().as_bytes(), value.as_bytes()))
+        .collect::<Vec<_>>();
+    entries.sort_by_key(|(name, _)| *name);
     let count = u32::try_from(entries.len()).map_err(|_| 3)?;
     if entries.len() > zirk_runtime_core::http_values::MAX_HTTP_HEADER_COUNT {
         return Err(3);
     }
-    let total_bytes = entries
-        .iter()
-        .try_fold(4usize, |total, (name, value, _, _)| {
-            total
-                .checked_add(6)?
-                .checked_add(name.len())?
-                .checked_add(value.len())
-        });
+    let total_bytes = entries.iter().try_fold(4usize, |total, (name, value)| {
+        total
+            .checked_add(6)?
+            .checked_add(name.len())?
+            .checked_add(value.len())
+    });
     let Some(total_bytes) = total_bytes else {
         return Err(3);
     };
     if total_bytes > zirk_runtime_core::http_values::MAX_HTTP_HEADER_BYTES + 6 * entries.len() + 4 {
         return Err(3);
     }
-    let mut encoded = Vec::new();
+    let mut encoded = Vec::with_capacity(total_bytes);
     encoded.extend_from_slice(&count.to_le_bytes());
-    for (name, value, name_len, value_len) in entries {
+    for (name, value) in entries {
+        let name_len = u16::try_from(name.len()).map_err(|_| 3)?;
+        let value_len = u32::try_from(value.len()).map_err(|_| 3)?;
         encoded.extend_from_slice(&name_len.to_le_bytes());
         encoded.extend_from_slice(&value_len.to_le_bytes());
-        encoded.extend_from_slice(&name);
-        encoded.extend_from_slice(&value);
+        encoded.extend_from_slice(name);
+        encoded.extend_from_slice(value);
     }
     Ok(encoded)
 }

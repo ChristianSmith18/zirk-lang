@@ -8191,6 +8191,30 @@ fn verify_instruction(
                 ));
             }
         }
+        InstKind::ScanBlock {
+            receiver,
+            index,
+            value,
+            lanes,
+            ..
+        } => {
+            let int64 = IrType::Int(IntWidth::I64);
+            expect(inst.ty, int64, position, "ScanBlock", report);
+            let element = match type_of(receiver) {
+                Some(IrType::Array(id)) => module.array_types.get(id as usize).copied(),
+                _ => None,
+            };
+            if !matches!(element, Some(IrType::Int(_) | IrType::Float(_)))
+                || type_of(value) != element
+                || type_of(index) != Some(int64)
+                || !lanes.is_power_of_two()
+            {
+                report(format!(
+                    "{position}: ScanBlock needs an Array of numbers, one of its element \
+                     type to compare with and an Int64 index"
+                ));
+            }
+        }
         InstKind::ArrayListLoad { receiver, index }
         | InstKind::ArrayLoadInBounds { receiver, index } => {
             let element = match type_of(receiver).unwrap_or(IrType::Void) {

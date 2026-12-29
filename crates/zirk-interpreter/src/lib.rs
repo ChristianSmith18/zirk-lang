@@ -4226,6 +4226,9 @@ impl<'module> Interpreter<'module> {
                     zirk_runtime_core::collections::element_index(length, index).is_none();
                 Ok(Some(Value::Boolean(outside)))
             }
+            InstKind::ScanBlock { .. } => Err(ExecutionFault::Internal(
+                "a block scan is native code only".into(),
+            )),
             InstKind::ArrayListLoad { receiver, index }
             | InstKind::ArrayLoadInBounds { receiver, index } => {
                 let id = self.heap_operand(frame_index, *receiver)?;
@@ -12166,6 +12169,7 @@ pub fn instruction_support(instruction: &InstKind) -> BrowserSupport {
         | InstKind::IndexOutside { .. }
         | InstKind::ArrayListStore { .. }
         | InstKind::ArrayLoadInBounds { .. }
+        | InstKind::ScanBlock { .. }
         | InstKind::ArrayStoreInBounds { .. }
         | InstKind::ListAdd { .. }
         | InstKind::ListInsert { .. }
