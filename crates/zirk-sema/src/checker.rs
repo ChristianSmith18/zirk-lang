@@ -1085,9 +1085,10 @@ fn capabilities_for_standard_binding(binding: &str) -> &'static [&'static str] {
     }
 }
 
-fn is_standard_io_source(name: &str) -> bool {
-    let name = name.replace('\\', "/");
-    name.contains("/stdlib/std/io/") || name.starts_with("std.io/")
+/// Decided by the identity the loader assigned, never by the file's name.
+fn is_standard_io_source(file: &zirk_diagnostics::SourceFile) -> bool {
+    file.identity()
+        .is_some_and(|identity| identity.package == "std.io")
 }
 
 fn is_borrowed_scalar_value(ty: Type) -> bool {
@@ -7050,8 +7051,10 @@ impl<'a> Checker<'a> {
     /// resolution rather than textual name matching.
     fn build_semantic_index(&self, program: &Program, type_map: &[TypeMapEntry]) -> SemanticIndex {
         fn is_stdlib(sources: &SourceMap, span: Span) -> bool {
-            let name = sources.file(span.file).name().replace('\\', "/");
-            name.contains("/stdlib/std/") || name.starts_with("std.")
+            sources
+                .file(span.file)
+                .identity()
+                .is_some_and(|identity| identity.package.starts_with("std."))
         }
 
         #[allow(clippy::too_many_arguments)] // Symbol metadata is assembled from independent source facts.
@@ -7609,8 +7612,7 @@ impl<'a> Checker<'a> {
             .extend(program.modules.iter().map(|module| module.body.span.file));
         for module in &program.modules {
             let file = module.body.span.file;
-            let source_name = self.sources.file(file).name();
-            if is_standard_io_source(source_name)
+            if is_standard_io_source(self.sources.file(file))
                 && matches!(module.name.name.as_str(), "stdin" | "stdout" | "stderr")
             {
                 self.standard_stream_source_modules
@@ -8230,9 +8232,9 @@ impl<'a> Checker<'a> {
         {
             return;
         }
-        let owner_name = self.sources.file(owner.file).name();
-        let used_name = self.sources.file(used_file).name();
-        if is_standard_io_source(owner_name) && is_standard_io_source(used_name) {
+        if is_standard_io_source(self.sources.file(owner.file))
+            && is_standard_io_source(self.sources.file(used_file))
+        {
             return;
         }
 
@@ -43330,11 +43332,20 @@ mod borrowed_view_checker_tests {
     use zirk_diagnostics::{RenderStyle, SourceFile};
 
     #[test]
-    fn standard_io_source_detection_accepts_windows_paths() {
-        assert!(is_standard_io_source(
-            r"D:\a\zirk-lang\zirk-lang\stdlib\std\io\stderr.zrk"
-        ));
-        assert!(is_standard_io_source("std.io/stderr.zrk"));
+    fn standard_io_sources_are_known_by_identity_never_by_name() {
+        let mut bundled = SourceFile::new("<zirk>/stdlib/std/io/stderr.zrk", "");
+        assert!(!is_standard_io_source(&bundled));
+        assert!(!is_standard_io_source(&SourceFile::new(
+            "/project/stdlib/std/io/stderr.zrk",
+            ""
+        )));
+        bundled.set_identity(zirk_diagnostics::SourceIdentity {
+            package: "std.io".into(),
+            canonical_module_path: "stderr".into(),
+            written_path: String::new(),
+            package_root: String::new(),
+        });
+        assert!(is_standard_io_source(&bundled));
     }
 
     #[test]

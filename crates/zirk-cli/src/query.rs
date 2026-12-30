@@ -23,6 +23,7 @@ use zirk_diagnostics::{
 use zirk_ide::{IdeSnapshot, Position};
 use zirk_lexer::{StrPart, TokenKind};
 use zirk_runtime_core::display::escape_display;
+use zirk_sema::bundled;
 use zirk_sema::{SemanticIndex, SemanticSymbol, SemanticSymbolKind, TypeMapKind};
 
 use crate::{codes, frontend, modules};
@@ -245,7 +246,7 @@ pub fn info_answer(
     Ok(InfoAnswer {
         version: VERSION,
         position: SourcePosition {
-            file: source.name().to_owned(),
+            file: file_to_open(source.name().to_owned()),
             line,
             column,
         },
@@ -337,7 +338,11 @@ pub fn api_answer(target: &str, name: Option<&str>) -> Result<ApiAnswer, QueryFa
         };
         (path, loaded, None)
     } else {
-        let Some(directory) = standard_package_directory(target) else {
+        let entry = target
+            .strip_prefix("std.")
+            .map(|name| format!("{name}/package.zrk"))
+            .filter(|relative| bundled::source(relative).is_some());
+        let Some(entry) = entry else {
             return Err(QueryFailure::diagnostic(
                 Diagnostic::error(codes::INVALID_USAGE, format!("unknown target: `{target}`"))
                     .with_cause(
@@ -348,9 +353,8 @@ pub fn api_answer(target: &str, name: Option<&str>) -> Result<ApiAnswer, QueryFa
                     ),
             ));
         };
-        let entry = directory.join("package.zrk");
-        let loaded = modules::load(&entry, &mut sink);
-        (entry, loaded, Some(target))
+        let loaded = modules::load_bundled_package(target, &mut sink);
+        (PathBuf::from(bundled::name(&entry)), loaded, Some(target))
     };
     let not_analyzed = || {
         QueryFailure::new(
@@ -439,15 +443,6 @@ fn parses(source: &SourceFile) -> bool {
     let tokens = zirk_lexer::tokenize(source, &mut sink);
     zirk_parser::parse(source, &tokens, &mut sink);
     !sink.has_errors()
-}
-
-/// Where the module loader keeps a bundled package. Asking the loader, through
-/// an empty program that exists only in memory, keeps one list of packages.
-fn standard_package_directory(package: &str) -> Option<PathBuf> {
-    let probe = std::env::current_dir().ok()?.join("__zirk_query__.zrk");
-    let overlay = HashMap::from([(probe.clone(), String::new())]);
-    let loaded = modules::load_with_overlay(&probe, &overlay, &mut DiagnosticSink::new())?;
-    loaded.module_roots.packages.get(package).cloned()
 }
 
 struct Lister<'a> {
@@ -913,10 +908,17 @@ fn file_id(sources: &SourceMap, path: &Path) -> Option<FileId> {
     })
 }
 
+/// The file an answer names: a bundled source is answered with its copy on disk.
+fn file_to_open(name: String) -> String {
+    crate::bundled::path_to_open(&name)
+        .to_string_lossy()
+        .into_owned()
+}
+
 fn source_position(sources: &SourceMap, span: Span) -> SourcePosition {
     let location = sources.location(span);
     SourcePosition {
-        file: location.file,
+        file: file_to_open(location.file),
         line: location.line,
         column: location.column,
     }
