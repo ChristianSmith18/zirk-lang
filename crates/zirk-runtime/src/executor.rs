@@ -1883,6 +1883,9 @@ impl Drop for Restore {
 /// and it holds no executor borrow while it does.
 fn drive(terminate_on_deadline: bool) {
     let mut managed_pool_shutdown: Option<std::thread::JoinHandle<()>> = None;
+    // Since when there has been nothing to run.
+    let mut idle_since = None;
+    let mut turns = 0u32;
     loop {
         if let Some(signal) = crate::host_signal::take() {
             with_exec(|exec| exec.request_host_shutdown(signal));
@@ -2000,6 +2003,25 @@ fn drive(terminate_on_deadline: bool) {
         ) {
             let _ = crate::io::flush_stdout();
         }
+        // Free task stacks that nothing has needed for a while. An idle
+        // thread is woken for it once.
+        let mut trim_at = None;
+        match next {
+            NextStep::Run(_) => {
+                idle_since = None;
+                turns = turns.wrapping_add(1);
+                if turns.is_multiple_of(256) {
+                    context::trim_stacks(Instant::now(), None);
+                }
+            }
+            NextStep::SleepUntil(_) | NextStep::WaitNetwork(_) | NextStep::WaitPool(_) => {
+                let now = Instant::now();
+                let idle = *idle_since.get_or_insert(now);
+                trim_at = context::trim_stacks(now, Some(idle))
+                    .map(|at| at.saturating_duration_since(now));
+            }
+            _ => {}
+        }
         match next {
             NextStep::Run(task) => run_one_turn(task),
             NextStep::Done => {
@@ -2037,8 +2059,9 @@ fn drive(terminate_on_deadline: bool) {
             // A `parallel` region is running on the worker pool and no I/O
             // branch is ready. Wait for a chunk to join (or a GC request);
             // the 1 ms is only a backstop, `notify_pool_event` wakes us.
-            NextStep::WaitPool(timeout) => wait_pool_event(timeout),
-            NextStep::WaitNetwork(timeout) => wait_pool_event(timeout),
+            NextStep::WaitPool(timeout) | NextStep::WaitNetwork(timeout) => {
+                wait_pool_event(trim_at.map_or(timeout, |at| at.min(timeout)));
+            }
             NextStep::SleepUntil(deadline) => {
                 let now = Instant::now();
                 if deadline > now {
@@ -3731,6 +3754,41 @@ mod tests {
                 yield_now();
             };
             assert_eq!(reported, Some(1), "the failure of the first branch");
+            0
+        });
+    }
+
+    #[cfg(all(task_context_native, unix))]
+    #[test]
+    fn the_loop_frees_unused_task_stacks_while_idle_and_while_busy() {
+        use crate::context::reused::{KEPT, UNUSED_FOR, free};
+
+        fn use_stacks_at_once() {
+            let tasks: Vec<TaskId> = (0..KEPT + 100)
+                .map(|_| {
+                    spawn(|| {
+                        yield_now();
+                        0
+                    })
+                })
+                .collect();
+            for task in tasks {
+                await_task(task);
+            }
+            assert!(free() >= KEPT + 100);
+        }
+
+        run(|| {
+            use_stacks_at_once();
+            sleep(i64::try_from((UNUSED_FOR * 3 / 2).as_nanos()).unwrap());
+            assert!(free() <= KEPT, "idle: {} free", free());
+
+            use_stacks_at_once();
+            let start = Instant::now();
+            while start.elapsed() < UNUSED_FOR * 5 / 2 {
+                yield_now();
+            }
+            assert!(free() <= KEPT, "busy: {} free", free());
             0
         });
     }
