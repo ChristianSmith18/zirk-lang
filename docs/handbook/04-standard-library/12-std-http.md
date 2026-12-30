@@ -398,6 +398,11 @@ observed or where protocol semantics prove them safe.
 
 ## URLs
 
+Printing a `URL` shows it without user information or fragment, and with its
+query replaced by `?redacted`; `as_string()` gives the whole value. A request
+prints its method and path, and a response its status; neither prints headers,
+cookies or bodies.
+
 `URL` is immutable, validated, and normalized without losing significant
 escaping. `URL.parse`, `URL.resolve`, and `as_string()` handle whole URLs; the
 accessors and builders below handle their components. Parsing rejects malformed syntax and credentials where the
