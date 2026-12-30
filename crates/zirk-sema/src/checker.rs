@@ -16521,7 +16521,8 @@ impl<'a> Checker<'a> {
             };
             match produces {
                 Some(produced) => {
-                    self.expect_assignable(payload, produced, init.span(), "the initialized value")
+                    self.expect_assignable(payload, produced, init.span(), "the initialized value");
+                    self.throw_from_callback(actual, init, &api);
                 }
                 None if actual.is_unknown() => {}
                 None => self.error(
@@ -16585,6 +16586,7 @@ impl<'a> Checker<'a> {
                 None,
             );
         }
+        self.throw_from_callback(callback, callback_argument, &api);
         self.mutex_callbacks.push((lambda.span, api));
         Some(signature.returns)
     }
@@ -35481,6 +35483,7 @@ impl<'a> Checker<'a> {
             None => false,
         };
         if valid {
+            self.throw_from_callback(actual, &expr.args[0].value, "Concurrent.protect");
             self.protected_cleanup_calls
                 .push((expr.span, Some(lambda.span)));
             return Type::VOID;
@@ -38008,6 +38011,7 @@ impl<'a> Checker<'a> {
                     );
                 }
                 self.check_concurrent_result(span, "`Thread.run`", shape.returns, false);
+                self.throw_from_callback(actual, &arg.value, "Thread.run");
                 return shape.returns;
             }
             if !actual.is_unknown() {
