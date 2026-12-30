@@ -32,7 +32,8 @@ enum Tree<T> {
 Generic code may use itself only at the same type arguments, or at arguments
 that stop growing. A cycle of functions, classes, or methods that wraps its own
 type parameter at each step, such as `grow<T>` calling `grow<Box<T>>`, would
-need endless instantiations and is rejected.
+need endless instantiations and is rejected, also when a step of the cycle is a
+call through a trait.
 
 > **Implementation status:** `Box<T>` and recursive enums are not available
 > yet. Keep the children in a `List`, or use a non-generic class with a

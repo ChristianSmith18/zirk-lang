@@ -267,6 +267,15 @@ impl SyncKind {
         }
     }
 
+    /// The name the constructor's argument may be written with.
+    pub fn parameter(self) -> &'static str {
+        match self {
+            Self::Mutex | Self::RwLock | Self::Once => "value",
+            Self::Semaphore => "permits",
+            Self::Barrier => "participants",
+        }
+    }
+
     /// Whether the handle has no type argument: its payload is a count.
     pub fn is_gate(self) -> bool {
         matches!(self, Self::Semaphore | Self::Barrier)

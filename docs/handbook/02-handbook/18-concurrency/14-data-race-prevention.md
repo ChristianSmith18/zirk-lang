@@ -4,7 +4,7 @@
 > data races en código Zirk.** `Atomic<T>` está disponible para escalares
 > compatibles y protege sus operaciones individuales; no reemplaza locks ni
 > demuestra por sí solo que un programa completo esté libre de carreras. La tabla
-> [Phase 5 — Concurrency and parallelism](../../../init/ZIRK_FEATURE_STATUS.md#phase-5-concurrency-and-parallelism)
+> [Phase 5 — Concurrency and parallelism](../../../init/ZIRK_FEATURE_STATUS.md#phase-5--concurrency-and-parallelism)
 > registra `parallel`, `concurrent`, `Thread.run`, `Mutex<T>.with` y
 > `Atomic<T>` como entregados; los handles generales `Thread<T>`, RwLock,
 > Semaphore, Barrier y Once siguen pendientes.

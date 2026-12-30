@@ -1,0 +1,43 @@
+Int8 at max: 127
+Int8 above max: arithmetic overflow
+Int8 at min: -128
+Int8 below min: arithmetic overflow
+Int8 out and back: arithmetic overflow
+Int16 at max: 32767
+Int16 above max: arithmetic overflow
+Int16 at min: -32768
+Int16 below min: arithmetic overflow
+Int16 out and back: arithmetic overflow
+Int32 at max: 2147483647
+Int32 above max: arithmetic overflow
+Int32 at min: -2147483648
+Int32 below min: arithmetic overflow
+Int32 out and back: arithmetic overflow
+Int64 at max: 9223372036854775807
+Int64 above max: arithmetic overflow
+Int64 at min: -9223372036854775808
+Int64 below min: arithmetic overflow
+Int64 out and back: arithmetic overflow
+UInt8 at max: 255
+UInt8 above max: arithmetic overflow
+UInt16 at max: 65535
+UInt16 above max: arithmetic overflow
+UInt32 at max: 4294967295
+UInt32 above max: arithmetic overflow
+UInt64 at max: 18446744073709551615
+UInt64 above max: arithmetic overflow
+empty: 0
+zeros: 0
+mapped: 127
+mapped above: arithmetic overflow
+taken above: arithmetic overflow
+taken: 127
+filtered above: arithmetic overflow
+float: 3.75
+float empty: 0
+decimal: 3.75
+decimal mapped: 3.75
+range: arithmetic overflow
+10
+fixed array: arithmetic overflow
+set: arithmetic overflow

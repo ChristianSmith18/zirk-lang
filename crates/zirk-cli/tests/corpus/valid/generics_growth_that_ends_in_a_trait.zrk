@@ -1,0 +1,36 @@
+// A trait method may ask another of the same trait for a larger type argument
+// when nothing comes back from it: the instantiations are finite.
+import { println } from std.io::stdout;
+
+trait Show {
+    one<T>(value: T): String;
+    many<T>(value: T): String;
+}
+
+class Plain implements Show {
+    public other: Show?;
+
+    public construct(other: Show?) { this.other = other; }
+
+    public one<T>(value: T): String {
+        inmut next = this.other;
+        if next == null { return "end"; }
+        return next.many<Array<T>>([value]);
+    }
+
+    public many<T>(value: T): String { return "many"; }
+}
+
+// The same between the defaults of a trait.
+trait Defaults {
+    one<T>(value: T): String { return this.many<List<T>>(List<T>()); }
+    many<T>(value: T): String { return "many defaults"; }
+}
+
+class Adopter implements Defaults { public construct() { } }
+
+inmut last = Plain(null);
+inmut first = Plain(last);
+println(first.one<Int32>(1));
+println(last.one<Int32>(1));
+println(Adopter().one<Int32>(1));

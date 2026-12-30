@@ -16,6 +16,7 @@ mod carry;
 mod compound;
 #[path = "lower_equality.rs"]
 mod equality;
+mod instantiate;
 mod temporal_library;
 mod unions;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque, hash_map::DefaultHasher};
@@ -99,13 +100,16 @@ fn lower_reporting(program: &ast::Program, checked: &CheckedProgram, report: boo
     // Generic free functions are emitted only for concrete call-site
     // instantiations. Their source declarations remain templates and never
     // reach LLVM with a `Base::Param` ABI type.
+    let reached = instantiate::instantiate(program, &mut checked);
+    if reached.too_many {
+        return Module {
+            too_many_instances: true,
+            ..Module::default()
+        };
+    }
     let generic_static_method_specializations =
         specialize_generic_static_methods(program, &mut checked);
-    let generic_function_specializations = specialize_generic_functions(
-        program,
-        &mut checked,
-        &generic_static_method_specializations,
-    );
+    let generic_function_specializations = specialize_generic_functions(program, &mut checked);
     let contract_method_specialization_keys = contract_method_specialization_keys(&checked);
     let generic_contract_method_specializations = specialize_generic_contract_methods(
         program,
@@ -201,7 +205,7 @@ fn lower_reporting(program: &ast::Program, checked: &CheckedProgram, report: boo
             materialize_specialized_type(&mut checked, Type::of(Base::Function(*id)), substitution);
         }
     }
-    materialize_generic_class_bodies(program, &mut checked);
+    materialize_generic_class_bodies(program, &mut checked, &reached.class_methods);
     if (0..checked.generic_instances.len()).any(|index| beyond_instance_limits(&checked, index)) {
         return Module {
             too_many_instances: true,
@@ -217,8 +221,12 @@ fn lower_reporting(program: &ast::Program, checked: &CheckedProgram, report: boo
         .collect();
     let instance_base_of_classes = checked.classes.len() as u32;
     checked.classes.extend(specialized);
-    let generic_class_method_specializations =
-        specialize_generic_class_methods(program, &checked, instance_base_of_classes);
+    let generic_class_method_specializations = specialize_generic_class_methods(
+        program,
+        &checked,
+        instance_base_of_classes,
+        &reached.class_methods,
+    );
     // Again, now that the instantiations of generic classes are classes too.
     let mut generic_contract_default_specializations =
         specialize_generic_contract_defaults(program, &checked);
@@ -413,8 +421,10 @@ fn lower_reporting(program: &ast::Program, checked: &CheckedProgram, report: boo
                                         supplied.type_params.len() == arguments.len()
                                     })
                                     .map(|supplied| match supplied.from_contract {
-                                        Some(contract) => generic_trait_default_symbol(
-                                            &checked.contracts[contract as usize].name,
+                                        Some(contract) => adopted_trait_default_symbol(
+                                            checked,
+                                            implementing_class_id,
+                                            contract,
                                             &supplied.name,
                                             arguments,
                                         ),
@@ -3462,15 +3472,15 @@ fn class_instance_substitution(
 
 /// Interns the concrete compound types the body of every generic class
 /// instantiation needs, so that `T` may appear nested (`Fn() => Iteration<T>`).
-fn materialize_generic_class_bodies(program: &ast::Program, checked: &mut CheckedProgram) {
+fn materialize_generic_class_bodies(
+    program: &ast::Program,
+    checked: &mut CheckedProgram,
+    asked: &[instantiate::ClassMethodArguments],
+) {
     if checked.generic_instances.is_empty() {
         return;
     }
     let declarations = class_decls(program, checked);
-    let calls: Vec<_> = generic_calls(checked)
-        .into_iter()
-        .map(|(_, call)| call.clone())
-        .collect();
     // Materializing one body can intern further instances, so the length is
     // read again on every pass.
     let mut index = 0;
@@ -3499,16 +3509,22 @@ fn materialize_generic_class_bodies(program: &ast::Program, checked: &mut Checke
         }
         // The methods with type parameters of their own that some call asks
         // this class for, and the defaults it takes from generic traits.
-        for call in &calls {
-            let Some((method, arguments)) = generic_class_method_call(checked, &instance, call)
-            else {
+        for (class_id, name, arguments) in asked {
+            if *class_id != instance.class {
+                continue;
+            }
+            let Some(method) = checked.classes[instance.class as usize].method(name) else {
                 continue;
             };
+            let method = method.clone();
             let mut substitution = substitution.clone();
-            for (parameter, argument) in method.type_params.iter().zip(arguments) {
-                let argument = materialize_specialized_type(checked, argument, &substitution);
-                substitution.insert(*parameter, argument);
-            }
+            substitution.extend(
+                method
+                    .type_params
+                    .iter()
+                    .copied()
+                    .zip(arguments.iter().copied()),
+            );
             let Some(declaration) = declarations.get(&instance.class) else {
                 continue;
             };
@@ -3607,70 +3623,42 @@ fn generic_calls(checked: &CheckedProgram) -> Vec<(Span, &zirk_sema::GenericCall
     calls
 }
 
-/// The method with type parameters of its own that `call` asks of the generic
-/// class `instance` instantiates, and the arguments it gives them.
-fn generic_class_method_call(
-    checked: &CheckedProgram,
-    instance: &zirk_sema::GenericInstance,
-    call: &zirk_sema::GenericCallInfo,
-) -> Option<(MethodInfo, Vec<Type>)> {
-    if call.owner_class != Some(instance.class) || call.is_static_method {
-        return None;
-    }
-    let method = checked.classes[instance.class as usize].method(&call.callable)?;
-    if method.is_static || method.type_params.is_empty() {
-        return None;
-    }
-    let arguments = method
-        .type_params
-        .iter()
-        .map(|parameter| call.substitutions.get(parameter).copied())
-        .collect::<Option<Vec<_>>>()?;
-    Some((method.clone(), arguments))
-}
-
 /// One body per concrete generic class and arguments of each of its methods
 /// that has type parameters of its own.
 fn specialize_generic_class_methods(
     program: &ast::Program,
     checked: &CheckedProgram,
     instance_base: u32,
+    asked: &[instantiate::ClassMethodArguments],
 ) -> Vec<GenericStaticMethodSpecialization> {
     let declarations = class_decls(program, checked);
-    let calls = generic_calls(checked);
     let mut specializations = Vec::new();
-    let mut emitted = HashSet::new();
     for (index, instance) in checked.generic_instances.iter().enumerate() {
         if instance_names_parameter(checked, index) {
             continue;
         }
         let id = instance_base + index as u32;
-        for (_, call) in &calls {
-            let Some((method, arguments)) = generic_class_method_call(checked, instance, call)
-            else {
-                continue;
-            };
-            let mut substitution = class_instance_substitution(checked, instance);
-            let arguments: Vec<Type> = arguments
-                .into_iter()
-                .map(|argument| substitute_specialized_type(checked, argument, &substitution))
-                .collect();
-            if arguments
-                .iter()
-                .any(|argument| type_contains_param(checked, *argument, &mut HashSet::new()))
-            {
+        for (class_id, name, arguments) in asked {
+            if *class_id != instance.class {
                 continue;
             }
+            let Some(method) = checked.classes[instance.class as usize].method(name) else {
+                continue;
+            };
             let symbol = generic_method_symbol(
                 &checked.classes[id as usize].name,
                 &method.name,
-                &arguments,
+                arguments,
                 false,
             );
-            if !emitted.insert(symbol.clone()) {
-                continue;
-            }
-            substitution.extend(method.type_params.iter().copied().zip(arguments));
+            let mut substitution = class_instance_substitution(checked, instance);
+            substitution.extend(
+                method
+                    .type_params
+                    .iter()
+                    .copied()
+                    .zip(arguments.iter().copied()),
+            );
             let Some(class) = declarations.get(&instance.class) else {
                 continue;
             };
@@ -3919,16 +3907,35 @@ fn generic_trait_default_symbol(contract: &str, method: &str, arguments: &[Type]
     )
 }
 
+/// The symbol of the default `class` adopts, asked for with `arguments`. A
+/// generic contract's body also depends on what the class names for it.
+fn adopted_trait_default_symbol(
+    checked: &CheckedProgram,
+    class: u32,
+    contract: u32,
+    method: &str,
+    arguments: &[Type],
+) -> String {
+    let declared = &checked.contracts[contract as usize];
+    let adopted = contract_substitution_for_class(checked, class, contract).unwrap_or_default();
+    let all: Vec<Type> = declared
+        .type_params
+        .iter()
+        .filter_map(|parameter| adopted.get(parameter).copied())
+        .chain(arguments.iter().copied())
+        .collect();
+    generic_trait_default_symbol(&declared.name, method, &all)
+}
+
 /// The instantiations of generic default methods that some call asks for,
 /// through the trait itself or through a class adopting it.
 fn specialize_generic_trait_default_methods(
     program: &ast::Program,
     checked: &CheckedProgram,
 ) -> Vec<GenericContractDefaultSpecialization> {
-    let calls = generic_calls(checked);
     let mut result = Vec::new();
     let mut emitted = HashSet::new();
-    for (_, call) in calls {
+    for call in &checked.instantiated_calls {
         let Some(contract_id) = call.owner_contract.or_else(|| {
             checked.classes[call.owner_class? as usize]
                 .method(&call.callable)?
@@ -3937,9 +3944,6 @@ fn specialize_generic_trait_default_methods(
             continue;
         };
         let contract_info = &checked.contracts[contract_id as usize];
-        if !contract_info.type_params.is_empty() {
-            continue;
-        }
         let Some(method) = contract_info.method(&call.callable) else {
             continue;
         };
@@ -3972,14 +3976,54 @@ fn specialize_generic_trait_default_methods(
         else {
             continue;
         };
-        let symbol = generic_trait_default_symbol(&contract_info.name, &method.name, &arguments);
-        if !emitted.insert(symbol.clone()) {
-            continue;
+        // One body, or for a generic contract one for each class adopting it.
+        let adopters: Vec<(String, HashMap<u32, Type>)> = if contract_info.type_params.is_empty() {
+            let symbol =
+                generic_trait_default_symbol(&contract_info.name, &method.name, &arguments);
+            vec![(symbol, HashMap::new())]
+        } else {
+            (0..checked.classes.len() as u32)
+                .filter(|&class| {
+                    let class = &checked.classes[class as usize];
+                    class.type_params.is_empty()
+                        && class
+                            .method(&call.callable)
+                            .is_some_and(|m| m.from_contract == Some(contract_id))
+                })
+                .filter_map(|class| {
+                    let adopted = contract_substitution_for_class(checked, class, contract_id)?;
+                    if adopted
+                        .values()
+                        .any(|ty| type_contains_param(checked, *ty, &mut HashSet::new()))
+                    {
+                        return None;
+                    }
+                    let symbol = adopted_trait_default_symbol(
+                        checked,
+                        class,
+                        contract_id,
+                        &method.name,
+                        &arguments,
+                    );
+                    Some((symbol, adopted))
+                })
+                .collect()
+        };
+        for (symbol, mut substitution) in adopters {
+            if !emitted.insert(symbol.clone()) {
+                continue;
+            }
+            substitution.extend(
+                method
+                    .type_params
+                    .iter()
+                    .copied()
+                    .zip(arguments.iter().copied()),
+            );
+            let mut body = body.clone();
+            body.type_params.clear();
+            result.push((contract_id, declaration.clone(), body, symbol, substitution));
         }
-        let substitution = method.type_params.iter().copied().zip(arguments).collect();
-        let mut body = body.clone();
-        body.type_params.clear();
-        result.push((contract_id, declaration.clone(), body, symbol, substitution));
     }
     result
 }
@@ -4074,10 +4118,7 @@ fn contract_method_specialization_keys(
     checked: &CheckedProgram,
 ) -> Vec<ContractMethodSpecializationKey> {
     let mut keys = Vec::new();
-    for (_, call) in generic_calls(checked)
-        .into_iter()
-        .filter(|(_, call)| call.owner_contract.is_some())
-    {
+    for call in &checked.instantiated_calls {
         let Some(contract_id) = call.owner_contract else {
             continue;
         };
@@ -4213,7 +4254,13 @@ fn specialize_generic_contract_defaults(
             let Some(contract_info) = checked.contracts.get(contract_id as usize) else {
                 continue;
             };
-            if contract_info.type_params.is_empty() {
+            // A default with type parameters of its own is emitted for each
+            // set of arguments some call asks it with.
+            if contract_info.type_params.is_empty()
+                || contract_info
+                    .method(&adopted.name)
+                    .is_some_and(|method| !method.type_params.is_empty())
+            {
                 continue;
             }
             let Some(substitution) =
@@ -4259,10 +4306,11 @@ fn specialize_generic_static_methods(
     checked: &mut CheckedProgram,
 ) -> Vec<GenericStaticMethodSpecialization> {
     let declarations = class_decls(program, checked);
-    let calls: Vec<_> = generic_calls(checked)
-        .into_iter()
-        .map(|(_, call)| call.clone())
-        .filter(|call| call.owner_class.is_some())
+    let calls: Vec<_> = checked
+        .instantiated_calls
+        .iter()
+        .filter(|call| call.owner_class.is_some() && call.owner_contract.is_none())
+        .cloned()
         .collect();
     let mut specializations = Vec::new();
     let mut emitted = HashSet::new();
@@ -4277,7 +4325,10 @@ fn specialize_generic_static_methods(
         let Some(method_info) = class_info.method(&call.callable).cloned() else {
             continue;
         };
-        if method_info.is_static != call.is_static_method || method_info.type_params.is_empty() {
+        if method_info.is_static != call.is_static_method
+            || method_info.type_params.is_empty()
+            || method_info.from_contract.is_some()
+        {
             continue;
         }
         // A method of an instance of a generic class is compiled for that
@@ -4369,6 +4420,11 @@ const MAX_GENERIC_DEPTH: u32 = 64;
 
 /// Whether the instance at `index` goes beyond those limits.
 fn beyond_instance_limits(checked: &CheckedProgram, index: usize) -> bool {
+    index >= MAX_GENERIC_INSTANCES || too_deep(checked, &checked.generic_instances[index].args)
+}
+
+/// Whether some argument is written inside more types than lowering follows.
+fn too_deep(checked: &CheckedProgram, arguments: &[Type]) -> bool {
     /// How many types `ty` has written one inside another, at most `left + 1`.
     fn depth(checked: &CheckedProgram, ty: Type, left: u32, known: &mut HashMap<Base, u32>) -> u32 {
         if let Some(&depth) = known.get(&ty.base) {
@@ -4386,107 +4442,24 @@ fn beyond_instance_limits(checked: &CheckedProgram, index: usize) -> bool {
         known.insert(ty.base, depth);
         depth
     }
-    if index >= MAX_GENERIC_INSTANCES {
-        return true;
-    }
     let mut known = HashMap::new();
-    checked.generic_instances[index]
-        .args
-        .iter()
-        .any(|&argument| {
-            depth(checked, argument, MAX_GENERIC_DEPTH, &mut known) >= MAX_GENERIC_DEPTH
-        })
-}
-
-/// The calls written inside `span`.
-fn generic_calls_within(checked: &CheckedProgram, span: Span) -> Vec<zirk_sema::GenericCallInfo> {
-    generic_calls(checked)
-        .into_iter()
-        .filter(|(at, _)| at.file == span.file && at.start >= span.start && at.end <= span.end)
-        .map(|(_, call)| call.clone())
-        .collect()
-}
-
-/// Queues the calls a generic class instance makes, each under the arguments
-/// of the class and, for a method with its own type parameters, of the method.
-fn queue_instance_calls(
-    checked: &mut CheckedProgram,
-    declaration: &ast::ClassDecl,
-    instance: &zirk_sema::GenericInstance,
-    pending: &mut VecDeque<(zirk_sema::GenericCallInfo, HashMap<u32, Type>)>,
-) {
-    let substitution = class_instance_substitution(checked, instance);
-    for ty in types_within(checked, declaration.span) {
-        materialize_specialized_type(checked, ty, &substitution);
-    }
-    for call in generic_calls_within(checked, declaration.span) {
-        pending.push_back((call, substitution.clone()));
-    }
-    let method_calls: Vec<_> = generic_calls(checked)
-        .into_iter()
-        .filter_map(|(_, call)| generic_class_method_call(checked, instance, call))
-        .collect();
-    for (method, arguments) in method_calls {
-        let mut substitution = substitution.clone();
-        for (parameter, argument) in method.type_params.iter().zip(arguments) {
-            let argument = materialize_specialized_type(checked, argument, &substitution);
-            substitution.insert(*parameter, argument);
-        }
-        let Some(declared) = declaration
-            .methods
-            .iter()
-            .find(|candidate| candidate.name.name == method.name)
-        else {
-            continue;
-        };
-        for call in generic_calls_within(checked, declared.span) {
-            pending.push_back((call, substitution.clone()));
-        }
-    }
+    arguments.iter().any(|&argument| {
+        depth(checked, argument, MAX_GENERIC_DEPTH, &mut known) >= MAX_GENERIC_DEPTH
+    })
 }
 
 fn specialize_generic_functions(
     program: &ast::Program,
     checked: &mut CheckedProgram,
-    methods: &[GenericStaticMethodSpecialization],
 ) -> Vec<GenericFunctionSpecialization> {
     let declarations = &program.functions;
-    let classes = class_decls(program, checked);
-    let calls: Vec<_> = generic_calls(checked)
-        .into_iter()
-        .map(|(_, call)| call.clone())
-        .collect();
     let mut specializations = Vec::new();
     let mut emitted = HashSet::new();
-    let mut pending: VecDeque<_> = calls
-        .into_iter()
-        .map(|call| (call, HashMap::<u32, Type>::new()))
-        .collect();
-    for (_, _, method, _, substitution) in methods {
-        for call in generic_calls_within(checked, method.span) {
-            pending.push_back((call, substitution.clone()));
-        }
-    }
-    // Generic functions create instances of generic classes and the bodies of
-    // those call generic functions again, so the two lists are read in turns.
-    let mut next_instance = 0;
 
-    loop {
-        let Some((call, enclosing_substitution)) = pending.pop_front() else {
-            let Some(instance) = checked.generic_instances.get(next_instance).cloned() else {
-                break;
-            };
-            if beyond_instance_limits(checked, next_instance) {
-                break;
-            }
-            next_instance += 1;
-            if !instance_names_parameter(checked, next_instance - 1)
-                && let Some(declaration) = classes.get(&instance.class)
-            {
-                queue_instance_calls(checked, declaration, &instance, &mut pending);
-            }
+    for call in checked.instantiated_calls.clone() {
+        if call.owner_class.is_some() || call.owner_contract.is_some() {
             continue;
-        };
+        }
         let Some(signature) = checked.functions.get(&call.callable).cloned() else {
             continue;
         };
@@ -4505,38 +4478,17 @@ fn specialize_generic_functions(
         let Some(arguments) = signature
             .type_params
             .iter()
-            .map(|parameter| {
-                call.substitutions.get(parameter).map(|argument| {
-                    substitute_specialized_type(checked, *argument, &enclosing_substitution)
-                })
-            })
+            .map(|parameter| call.substitutions.get(parameter).copied())
             .collect::<Option<Vec<_>>>()
         else {
             continue;
         };
-        if arguments
-            .iter()
-            .any(|argument| type_contains_param(checked, *argument, &mut HashSet::new()))
-        {
-            // A generic function called from another generic body is expanded
-            // once that enclosing body's substitution is known.
-            continue;
-        }
 
         let symbol = generic_function_symbol(&call.callable, &arguments);
         // Keep synthetic substitutions such as a deferred `T[K]` placeholder
         // alongside ordinary generic arguments. They are part of the checked
         // callback signature but never become runtime type metadata.
-        let mut substitution: HashMap<_, _> = call
-            .substitutions
-            .iter()
-            .map(|(parameter, argument)| {
-                (
-                    *parameter,
-                    substitute_specialized_type(checked, *argument, &enclosing_substitution),
-                )
-            })
-            .collect();
+        let mut substitution = call.substitutions.clone();
         substitution.extend(
             signature
                 .type_params
@@ -4576,28 +4528,6 @@ fn specialize_generic_functions(
         specialized_declaration.name.name = symbol;
         specialized_declaration.type_params.clear();
         specializations.push((specialized_declaration, substitution.clone()));
-
-        for ty in types_within(checked, declaration.body.span) {
-            materialize_specialized_type(checked, ty, &substitution);
-        }
-
-        // A call inside a generic template is recorded against its unresolved
-        // type parameters. Revisit those calls under each concrete outer
-        // specialization so direct forwarding such as `wrap<T>(x) {
-        // return identity(x); }` receives the same concrete monomorphization
-        // as an equivalent call written at top level.
-        let nested_calls: Vec<_> = generic_calls(checked)
-            .into_iter()
-            .filter(|(span, _)| {
-                span.file == declaration.span.file
-                    && span.start >= declaration.body.span.start
-                    && span.end <= declaration.body.span.end
-            })
-            .map(|(_, nested)| nested.clone())
-            .collect();
-        for nested in nested_calls {
-            pending.push_back((nested, substitution.clone()));
-        }
     }
 
     specializations
@@ -28181,11 +28111,8 @@ impl<'a> FunctionLowering<'a> {
             .unwrap_or_default();
         if let Some(call) = generic {
             for (parameter, argument) in &call.substitutions {
-                let argument = if instance.is_some() {
-                    substitute_specialized_type(self.checked, *argument, &self.type_substitution)
-                } else {
-                    *argument
-                };
+                let argument =
+                    substitute_specialized_type(self.checked, *argument, &self.type_substitution);
                 specialization.insert(*parameter, argument);
             }
         }
@@ -28202,11 +28129,9 @@ impl<'a> FunctionLowering<'a> {
             .as_deref()
             .filter(|_| !method.overridden)
             .map(|types| match method.from_contract {
-                Some(contract) => generic_trait_default_symbol(
-                    &self.checked.contracts[contract as usize].name,
-                    &method.name,
-                    types,
-                ),
+                Some(contract) => {
+                    adopted_trait_default_symbol(self.checked, id, contract, &method.name, types)
+                }
                 None => generic_method_symbol(
                     &self.checked.classes[method.owner as usize].name,
                     &method.name,
@@ -28222,9 +28147,9 @@ impl<'a> FunctionLowering<'a> {
             .copied()
             .or_else(|| self.checked.expr_types.get(&span).copied())
             .filter(|ty| !ty.is_unknown())
-            .map(|ty| match instance {
-                Some(_) => substitute_specialized_type(self.checked, ty, &specialization),
-                None => ty,
+            .map(|ty| {
+                let ty = substitute_specialized_type(self.checked, ty, &self.type_substitution);
+                substitute_specialized_type(self.checked, ty, &specialization)
             })
             .map(|ty| self.ir_type(ty))
             .unwrap_or_else(|| self.ir_type(method.returns));
@@ -32410,7 +32335,8 @@ impl<'a> FunctionLowering<'a> {
                 Some(self.lower_sequence_reduce(call, receiver, receiver_ty, element_ty, span))
             }
             ("sum", 0, IrType::Array(_) | IrType::List(_)) if parallel => {
-                Some(self.lower_parallel_sequence_sum(receiver, receiver_ty, element_ty, span))
+                let by_total = self.sequence_receiver_is_parallel(&field.object);
+                Some(self.lower_parallel_sequence_sum(receiver, element_ty, by_total, span))
             }
             ("sum", 0, IrType::Array(_) | IrType::List(_)) => {
                 Some(self.lower_sequence_sum(receiver, receiver_ty, element_ty, span))
@@ -32449,7 +32375,8 @@ impl<'a> FunctionLowering<'a> {
                 Some(self.emit(InstKind::IntCast(length), IrType::Int(IntWidth::I32), span))
             }
             ("collect", 0, IrType::Array(_) | IrType::List(_)) => {
-                Some(self.lower_sequence_collect(receiver, receiver_ty, element_ty, span))
+                let list_id = self.list_id_for(element_ty);
+                Some(self.lower_sequence_collect(receiver, receiver_ty, list_id, span))
             }
             ("contains", 1, IrType::Array(_) | IrType::List(_)) => {
                 let receiver_slot = self.spill(receiver, receiver_ty, span);
@@ -32656,7 +32583,8 @@ impl<'a> FunctionLowering<'a> {
         let result = self.emit(InstKind::Load(result_slot), result_array_ty, span);
 
         if matches!(public_result_ty, IrType::List(_)) {
-            self.lower_sequence_collect(result, result_array_ty, result_element, span)
+            let list_id = self.list_id_of(public_result_ty, result_element);
+            self.lower_sequence_collect(result, result_array_ty, list_id, span)
         } else {
             result
         }
@@ -32759,7 +32687,7 @@ impl<'a> FunctionLowering<'a> {
             span,
         );
         let flags_slot = self.spill(flags, IrType::Array(bool_array), span);
-        let list_id = self.list_id_for(element_ty);
+        let list_id = self.list_id_of(receiver_ty, element_ty);
         let result = self.emit(
             InstKind::ListNew {
                 element_id: list_id,
@@ -33166,10 +33094,12 @@ impl<'a> FunctionLowering<'a> {
     fn lower_parallel_sequence_sum(
         &mut self,
         receiver: Operand,
-        receiver_ty: IrType,
         element_ty: IrType,
+        by_total: bool,
         span: Span,
     ) -> Operand {
+        // What an adapter built may name its list by another id.
+        let receiver_ty = self.type_of_operand(receiver);
         let array_id = self.array_id_for(element_ty);
         let array_ty = IrType::Array(array_id);
         let length = self.sequence_length(receiver, receiver_ty, span);
@@ -33222,7 +33152,60 @@ impl<'a> FunctionLowering<'a> {
             span,
         );
         let partials = self.emit(InstKind::Load(partials_slot), array_ty, span);
-        self.lower_sequence_sum(partials, array_ty, element_ty, span)
+        // The `.parallel` adapter promises no order, so only its total has to
+        // fit. A `sum()` that merely sits inside a `parallel` block keeps the
+        // order of a loop.
+        match element_ty {
+            IrType::Int(width) if by_total && width.bits() <= 64 => {
+                self.lower_sequence_total(partials, array_ty, width, span)
+            }
+            _ => self.lower_sequence_sum(partials, array_ty, element_ty, span),
+        }
+    }
+
+    /// The sum of integers added in a wider type, which cannot overflow, and
+    /// rejected only when the total does not fit the element type.
+    fn lower_sequence_total(
+        &mut self,
+        receiver: Operand,
+        receiver_ty: IrType,
+        width: IntWidth,
+        span: Span,
+    ) -> Operand {
+        let element_ty = IrType::Int(width);
+        let wide_ty = IrType::Int(IntWidth::I128);
+        let total = self.lower_sequence_fold(receiver, receiver_ty, element_ty, wide_ty, span);
+        let total_slot = self.spill(total, wide_ty, span);
+        let total = self.emit(InstKind::Load(total_slot), wide_ty, span);
+        let narrowed = self.emit(InstKind::IntCast(total), element_ty, span);
+        let narrowed_slot = self.spill(narrowed, element_ty, span);
+        let narrowed = self.emit(InstKind::Load(narrowed_slot), element_ty, span);
+        let widened = self.emit(InstKind::IntCast(narrowed), wide_ty, span);
+        let total = self.emit(InstKind::Load(total_slot), wide_ty, span);
+        let overflowed = self.emit(
+            InstKind::Binary {
+                op: BinaryOp::NotEq,
+                left: widened,
+                right: total,
+            },
+            IrType::Boolean,
+            span,
+        );
+        let fail = self.new_block();
+        let cont = self.new_block();
+        self.terminate(Terminator::Branch {
+            condition: overflowed,
+            then_block: fail,
+            else_block: cont,
+        });
+        self.current = fail;
+        let native = self
+            .checked
+            .native_exceptions
+            .expect("a program with integer arithmetic registered the exception hierarchy");
+        self.throw_native_failure(native.arithmetic_overflow, "arithmetic overflow", span);
+        self.current = cont;
+        self.emit(InstKind::Load(narrowed_slot), element_ty, span)
     }
 
     fn lift_parallel_sequence_sum_body(
@@ -33260,24 +33243,12 @@ impl<'a> FunctionLowering<'a> {
             element_ty,
             span,
         );
-        let zero = inner
-            .default_value(element_ty, span)
-            .expect("numeric sum element has a zero value");
-        let partial = inner.emit(
-            InstKind::Binary {
-                op: BinaryOp::Add,
-                left: zero,
-                right: value,
-            },
-            element_ty,
-            span,
-        );
         let output = inner.emit(InstKind::Load(result_slot), result_array_ty, span);
         inner.emit_effect(
             InstKind::ArrayListStore {
                 receiver: output,
                 index,
-                value: partial,
+                value,
             },
             span,
         );
@@ -33372,7 +33343,8 @@ impl<'a> FunctionLowering<'a> {
                 Some(self.lower_sequence_reduce(call, values, list_ty, element_ty, span))
             }
             "sum" if call.args.is_empty() && parallel => {
-                Some(self.lower_parallel_sequence_sum(values, values_ty, element_ty, span))
+                let by_total = self.sequence_receiver_is_parallel(&field.object);
+                Some(self.lower_parallel_sequence_sum(values, element_ty, by_total, span))
             }
             "sum" if call.args.is_empty() => {
                 let list_ty = IrType::List(self.list_id_for(element_ty));
@@ -33402,6 +33374,16 @@ impl<'a> FunctionLowering<'a> {
         let id = self.module.list_types.len() as u32;
         self.module.list_types.push(element);
         id
+    }
+
+    /// The id of the list a call builds. Two ids can name a list of one
+    /// element type, and the value keeps the one the checker gave the call,
+    /// which is what its users declare.
+    fn list_id_of(&mut self, declared: IrType, element: IrType) -> u32 {
+        match declared {
+            IrType::List(id) if self.module.list_types[id as usize] == element => id,
+            _ => self.list_id_for(element),
+        }
     }
 
     fn array_id_for(&mut self, element: IrType) -> u32 {
@@ -33573,7 +33555,7 @@ impl<'a> FunctionLowering<'a> {
         } else {
             callback_returns
         };
-        let result_id = self.list_id_for(result_element);
+        let result_id = self.list_id_of(result_ty, result_element);
         let result_slot = if discarding {
             None
         } else {
@@ -34062,6 +34044,7 @@ impl<'a> FunctionLowering<'a> {
         self.emit(InstKind::Load(accumulator), result_ty, span)
     }
 
+    /// The elements added in order, with the outcome of a loop of `+`.
     fn lower_sequence_sum(
         &mut self,
         receiver: Operand,
@@ -34069,8 +34052,37 @@ impl<'a> FunctionLowering<'a> {
         element_ty: IrType,
         span: Span,
     ) -> Operand {
-        let accumulator = self.declare_slot("<sum_accumulator>", element_ty, span);
-        let zero = self.emit(InstKind::ConstInt(0), element_ty, span);
+        self.lower_sequence_fold(receiver, receiver_ty, element_ty, element_ty, span)
+    }
+
+    /// `left + right` exactly as the operator does it for a number.
+    pub(super) fn add_as_operator(
+        &mut self,
+        left: Operand,
+        right: Operand,
+        ty: IrType,
+        span: Span,
+    ) -> Operand {
+        if ty == IrType::Decimal {
+            return self.lower_decimal_binary(BinaryOp::Add, left, right, span);
+        }
+        self.emit_checked_binary(BinaryOp::Add, left, right, ty, span)
+    }
+
+    /// Adds the elements in an accumulator of `sum_ty`. Every addition is
+    /// checked as `+` is, unless `sum_ty` is wider than the elements.
+    fn lower_sequence_fold(
+        &mut self,
+        receiver: Operand,
+        receiver_ty: IrType,
+        element_ty: IrType,
+        sum_ty: IrType,
+        span: Span,
+    ) -> Operand {
+        let accumulator = self.declare_slot("<sum_accumulator>", sum_ty, span);
+        let zero = self
+            .default_value(sum_ty, span)
+            .expect("numeric sum element has a zero value");
         self.emit_effect(InstKind::Store(accumulator, zero), span);
         let receiver_slot = self.spill(receiver, receiver_ty, span);
         let source = self.emit(InstKind::Load(receiver_slot), receiver_ty, span);
@@ -34124,16 +34136,24 @@ impl<'a> FunctionLowering<'a> {
             element_ty,
             span,
         );
-        let acc = self.emit(InstKind::Load(accumulator), element_ty, span);
-        let next = self.emit(
-            InstKind::Binary {
-                op: BinaryOp::Add,
-                left: acc,
-                right: value,
-            },
-            element_ty,
-            span,
-        );
+        let next = if sum_ty == element_ty {
+            let value_slot = self.spill(value, element_ty, span);
+            let acc = self.emit(InstKind::Load(accumulator), element_ty, span);
+            let value = self.emit(InstKind::Load(value_slot), element_ty, span);
+            self.add_as_operator(acc, value, element_ty, span)
+        } else {
+            let value = self.emit(InstKind::IntCast(value), sum_ty, span);
+            let acc = self.emit(InstKind::Load(accumulator), sum_ty, span);
+            self.emit(
+                InstKind::Binary {
+                    op: BinaryOp::Add,
+                    left: acc,
+                    right: value,
+                },
+                sum_ty,
+                span,
+            )
+        };
         self.emit_effect(InstKind::Store(accumulator, next), span);
         self.terminate(Terminator::Jump(step));
         self.current = step;
@@ -34151,20 +34171,20 @@ impl<'a> FunctionLowering<'a> {
         self.emit_effect(InstKind::Store(index_slot, next), span);
         self.terminate(Terminator::Jump(header));
         self.current = done;
-        self.emit(InstKind::Load(accumulator), element_ty, span)
+        self.emit(InstKind::Load(accumulator), sum_ty, span)
     }
 
     fn lower_sequence_collect(
         &mut self,
         receiver: Operand,
         receiver_ty: IrType,
-        element_ty: IrType,
+        list_id: u32,
         span: Span,
     ) -> Operand {
         if let IrType::List(_) = receiver_ty {
             return self.emit(InstKind::ListClone { receiver }, receiver_ty, span);
         }
-        let list_id = self.list_id_for(element_ty);
+        let element_ty = self.module.list_types[list_id as usize];
         let list = self.emit(
             InstKind::ListNew {
                 element_id: list_id,

@@ -1,0 +1,313 @@
+// `sum` in parallel: the `.parallel` adapter raises the overflow only when the
+// total does not fit, and a plain `sum()` inside a region keeps a loop's order.
+import { println } from std.io::stdout;
+import { List } from std.collections;
+
+fn case3(): Void {
+    inmut::strict l: List<Int8> = [127, 1];
+    try {
+        inmut total: Int8 = l.parallel.sum();
+        println("Int8 above max, parallel: {total}");
+    } catch ArithmeticOverflowError(e) {
+        println("Int8 above max, parallel: " + e.message());
+    }
+}
+
+fn case4(): Void {
+    inmut::strict l: List<Int8> = [126, 1];
+    try {
+        inmut total: Int8 = l.parallel.sum();
+        println("Int8 at max, parallel: {total}");
+    } catch ArithmeticOverflowError(e) {
+        println("Int8 at max, parallel: " + e.message());
+    }
+}
+
+fn case7(): Void {
+    inmut::strict l: List<Int8> = [-127, -2];
+    try {
+        inmut total: Int8 = l.parallel.sum();
+        println("Int8 below min, parallel: {total}");
+    } catch ArithmeticOverflowError(e) {
+        println("Int8 below min, parallel: " + e.message());
+    }
+}
+
+fn case9(): Void {
+    inmut::strict l: List<Int8> = [127, 1, -1];
+    try {
+        inmut total: Int8 = l.parallel.sum();
+        println("Int8 out and back, parallel: {total}");
+    } catch ArithmeticOverflowError(e) {
+        println("Int8 out and back, parallel: " + e.message());
+    }
+}
+
+fn case12(): Void {
+    inmut::strict l: List<Int16> = [32767, 1];
+    try {
+        inmut total: Int16 = l.parallel.sum();
+        println("Int16 above max, parallel: {total}");
+    } catch ArithmeticOverflowError(e) {
+        println("Int16 above max, parallel: " + e.message());
+    }
+}
+
+fn case13(): Void {
+    inmut::strict l: List<Int16> = [32766, 1];
+    try {
+        inmut total: Int16 = l.parallel.sum();
+        println("Int16 at max, parallel: {total}");
+    } catch ArithmeticOverflowError(e) {
+        println("Int16 at max, parallel: " + e.message());
+    }
+}
+
+fn case16(): Void {
+    inmut::strict l: List<Int16> = [-32767, -2];
+    try {
+        inmut total: Int16 = l.parallel.sum();
+        println("Int16 below min, parallel: {total}");
+    } catch ArithmeticOverflowError(e) {
+        println("Int16 below min, parallel: " + e.message());
+    }
+}
+
+fn case18(): Void {
+    inmut::strict l: List<Int16> = [32767, 1, -1];
+    try {
+        inmut total: Int16 = l.parallel.sum();
+        println("Int16 out and back, parallel: {total}");
+    } catch ArithmeticOverflowError(e) {
+        println("Int16 out and back, parallel: " + e.message());
+    }
+}
+
+fn case21(): Void {
+    inmut::strict l: List<Int32> = [2147483647, 1];
+    try {
+        inmut total: Int32 = l.parallel.sum();
+        println("Int32 above max, parallel: {total}");
+    } catch ArithmeticOverflowError(e) {
+        println("Int32 above max, parallel: " + e.message());
+    }
+}
+
+fn case22(): Void {
+    inmut::strict l: List<Int32> = [2147483646, 1];
+    try {
+        inmut total: Int32 = l.parallel.sum();
+        println("Int32 at max, parallel: {total}");
+    } catch ArithmeticOverflowError(e) {
+        println("Int32 at max, parallel: " + e.message());
+    }
+}
+
+fn case25(): Void {
+    inmut::strict l: List<Int32> = [-2147483647, -2];
+    try {
+        inmut total: Int32 = l.parallel.sum();
+        println("Int32 below min, parallel: {total}");
+    } catch ArithmeticOverflowError(e) {
+        println("Int32 below min, parallel: " + e.message());
+    }
+}
+
+fn case27(): Void {
+    inmut::strict l: List<Int32> = [2147483647, 1, -1];
+    try {
+        inmut total: Int32 = l.parallel.sum();
+        println("Int32 out and back, parallel: {total}");
+    } catch ArithmeticOverflowError(e) {
+        println("Int32 out and back, parallel: " + e.message());
+    }
+}
+
+fn case30(): Void {
+    inmut::strict l: List<Int64> = [9223372036854775807, 1];
+    try {
+        inmut total: Int64 = l.parallel.sum();
+        println("Int64 above max, parallel: {total}");
+    } catch ArithmeticOverflowError(e) {
+        println("Int64 above max, parallel: " + e.message());
+    }
+}
+
+fn case31(): Void {
+    inmut::strict l: List<Int64> = [9223372036854775806, 1];
+    try {
+        inmut total: Int64 = l.parallel.sum();
+        println("Int64 at max, parallel: {total}");
+    } catch ArithmeticOverflowError(e) {
+        println("Int64 at max, parallel: " + e.message());
+    }
+}
+
+fn case34(): Void {
+    inmut::strict l: List<Int64> = [-9223372036854775807, -2];
+    try {
+        inmut total: Int64 = l.parallel.sum();
+        println("Int64 below min, parallel: {total}");
+    } catch ArithmeticOverflowError(e) {
+        println("Int64 below min, parallel: " + e.message());
+    }
+}
+
+fn case36(): Void {
+    inmut::strict l: List<Int64> = [9223372036854775807, 1, -1];
+    try {
+        inmut total: Int64 = l.parallel.sum();
+        println("Int64 out and back, parallel: {total}");
+    } catch ArithmeticOverflowError(e) {
+        println("Int64 out and back, parallel: " + e.message());
+    }
+}
+
+fn case39(): Void {
+    inmut::strict l: List<UInt8> = [255, 1];
+    try {
+        inmut total: UInt8 = l.parallel.sum();
+        println("UInt8 above max, parallel: {total}");
+    } catch ArithmeticOverflowError(e) {
+        println("UInt8 above max, parallel: " + e.message());
+    }
+}
+
+fn case40(): Void {
+    inmut::strict l: List<UInt8> = [254, 1];
+    try {
+        inmut total: UInt8 = l.parallel.sum();
+        println("UInt8 at max, parallel: {total}");
+    } catch ArithmeticOverflowError(e) {
+        println("UInt8 at max, parallel: " + e.message());
+    }
+}
+
+fn case43(): Void {
+    inmut::strict l: List<UInt16> = [65535, 1];
+    try {
+        inmut total: UInt16 = l.parallel.sum();
+        println("UInt16 above max, parallel: {total}");
+    } catch ArithmeticOverflowError(e) {
+        println("UInt16 above max, parallel: " + e.message());
+    }
+}
+
+fn case44(): Void {
+    inmut::strict l: List<UInt16> = [65534, 1];
+    try {
+        inmut total: UInt16 = l.parallel.sum();
+        println("UInt16 at max, parallel: {total}");
+    } catch ArithmeticOverflowError(e) {
+        println("UInt16 at max, parallel: " + e.message());
+    }
+}
+
+fn case47(): Void {
+    inmut::strict l: List<UInt32> = [4294967295, 1];
+    try {
+        inmut total: UInt32 = l.parallel.sum();
+        println("UInt32 above max, parallel: {total}");
+    } catch ArithmeticOverflowError(e) {
+        println("UInt32 above max, parallel: " + e.message());
+    }
+}
+
+fn case48(): Void {
+    inmut::strict l: List<UInt32> = [4294967294, 1];
+    try {
+        inmut total: UInt32 = l.parallel.sum();
+        println("UInt32 at max, parallel: {total}");
+    } catch ArithmeticOverflowError(e) {
+        println("UInt32 at max, parallel: " + e.message());
+    }
+}
+
+fn case51(): Void {
+    inmut::strict l: List<UInt64> = [18446744073709551615, 1];
+    try {
+        inmut total: UInt64 = l.parallel.sum();
+        println("UInt64 above max, parallel: {total}");
+    } catch ArithmeticOverflowError(e) {
+        println("UInt64 above max, parallel: " + e.message());
+    }
+}
+
+fn case52(): Void {
+    inmut::strict l: List<UInt64> = [18446744073709551614, 1];
+    try {
+        inmut total: UInt64 = l.parallel.sum();
+        println("UInt64 at max, parallel: {total}");
+    } catch ArithmeticOverflowError(e) {
+        println("UInt64 at max, parallel: " + e.message());
+    }
+}
+
+fn case54(): Void {
+    inmut::strict l: List<UInt64> = [];
+    try {
+        inmut total: UInt64 = l.parallel.sum();
+        println("empty, parallel: {total}");
+    } catch ArithmeticOverflowError(e) {
+        println("empty, parallel: " + e.message());
+    }
+}
+
+fn case56(): Void {
+    inmut::strict l: List<Int8> = [127, 1, -1];
+    try {
+        inmut total: Int8 = parallel { l.sum() };
+        println("inside a region: {total}");
+    } catch ArithmeticOverflowError(e) {
+        println("inside a region: " + e.message());
+    }
+}
+
+fn case59(): Void {
+    inmut::strict l: List<Int8> = [127, 1, -1];
+    try {
+        inmut total: Int8 = l.parallel.map((x: Int8): Int8 => x).sum();
+        println("mapped in parallel: {total}");
+    } catch ArithmeticOverflowError(e) {
+        println("mapped in parallel: " + e.message());
+    }
+}
+
+fn case64(): Void {
+    inmut::strict l: List<Float64> = [1.5, 2.25];
+    try {
+        inmut total: Float64 = l.parallel.sum();
+        println("float, parallel: {total}");
+    } catch ArithmeticOverflowError(e) {
+        println("float, parallel: " + e.message());
+    }
+}
+
+case3();
+case4();
+case7();
+case9();
+case12();
+case13();
+case16();
+case18();
+case21();
+case22();
+case25();
+case27();
+case30();
+case31();
+case34();
+case36();
+case39();
+case40();
+case43();
+case44();
+case47();
+case48();
+case51();
+case52();
+case54();
+case56();
+case59();
+case64();

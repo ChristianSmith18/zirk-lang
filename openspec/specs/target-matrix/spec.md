@@ -10,7 +10,7 @@ It distinguishes two kinds of portability that do not cost the same: producing b
 
 ### Requirement: Object emission for the spec's targets
 
-The backend SHALL emit valid object files for the targets in `ZIRK_COMPILER_SPEC.md` section 6, from any supported host. This capability corresponds to *portability B* from [ADR-004](../../../../docs/decisions/ADR-004-portabilidad.md): what the compiler produces.
+The backend SHALL emit valid object files for the targets in `ZIRK_COMPILER_SPEC.md` section 6, from any supported host. This capability corresponds to *portability B* from [ADR-004](../../../docs/decisions/ADR-004-portabilidad.md): what the compiler produces.
 
 Covered targets: `x86-windows`, `x86_64-windows`, `aarch64-windows`, `x86-linux`, `x86_64-linux`, `armv7-linux`, `aarch64-linux`, `x86_64-macos`, `aarch64-macos`.
 

@@ -163,6 +163,12 @@ inmut squares: List<Int32> =(1 ..= 3)
 .collect();
 ```
 
+`sum()` gives what a loop adding the elements with `+` in order gives: an
+`ArithmeticOverflowError` as soon as a partial total does not fit the element
+type. `.parallel.sum()`, and `sum()` after other `.parallel` steps, promise no
+order, so they raise that error only when the total itself does not fit.
+Floating-point sums follow the rules of floating-point `+`.
+
 A transformation throws what its function declares, at that call: see
 [exceptions](../15-errors/04-exceptions.md#callbacks-of-collection-operations).
 

@@ -1,0 +1,118 @@
+// A type argument reaches every kind of generic body from every other: a
+// function, a method of a generic class, generic methods, trait defaults and
+// the lambdas inside them.
+import { stdout } from std.io;
+
+class P {
+    v: Int32;
+    public construct(v: Int32) { this.v = v; }
+}
+
+fn one(): List<Int32> { mut list = List<Int32>(); list.add(1); return list; }
+fn leaf<T>(x: T): T { return x; }
+
+// Each step hands `T` to the next kind of body.
+fn start<T>(x: T): T { return InClass<T>().step(x); }
+class InClass<T> {
+    public construct() { }
+    step(x: T): T { inmut next: Fn() => T = (): T => OwnMethod().step<T>(x); return next(); }
+}
+class OwnMethod {
+    public construct() { }
+    step<T>(x: T): T { return OwnStatic.step<T>(x); }
+}
+class OwnStatic {
+    static step<T>(x: T): T { inmut next: Fn() => T = (): T => Defaulted().step<T>(x); return next(); }
+}
+trait HasDefault {
+    step<T>(x: T): T { return GenericAdopter<T>().step(x); }
+}
+class Defaulted implements HasDefault { public construct() { } }
+trait GenericDefault<T> {
+    step(x: T): T { inmut next: Fn() => T = (): T => this.more<Boolean>(x, true); return next(); }
+    more<U>(x: T, y: U): T { inmut kept: U = leaf<U>(y); return leaf<T>(x); }
+}
+class GenericAdopter<T> implements GenericDefault<T> { public construct() { } }
+
+// The same kinds in the other order.
+trait Backwards<T> {
+    back(x: T): T { inmut next: Fn() => T = (): T => Reverse().back<T>(x); return next(); }
+}
+class BackwardsAdopter<T> implements Backwards<T> { public construct() { } }
+trait ReverseDefault {
+    back<T>(x: T): T { return ReverseStatic.back<T>(x); }
+}
+class Reverse implements ReverseDefault { public construct() { } }
+class ReverseStatic {
+    static back<T>(x: T): T { return ReverseMethod().back<T>(x); }
+}
+class ReverseMethod {
+    public construct() { }
+    back<T>(x: T): T { return ReverseClass<T>().back(x); }
+}
+class ReverseClass<T> {
+    public construct() { }
+    back(x: T): T { return leaf<T>(x); }
+}
+
+// A default that calls itself, and a generic default calling a function.
+trait Counting {
+    count<T>(x: T, n: Int32): T { if n <= 0 { return x; } return this.count<T>(x, n - 1); }
+}
+class Counter implements Counting { public construct() { } }
+trait Echo<T> {
+    echo(value: T): T { return leaf<T>(value); }
+}
+class Echoing<T> implements Echo<T> { public construct() { } }
+
+// Calls through a contract, from generic bodies.
+trait Show { show<T>(x: T): T; }
+class Shows implements Show {
+    public construct() { }
+    show<T>(x: T): T { return leaf<T>(x); }
+}
+class ShowsGeneric<A> implements Show {
+    public construct() { }
+    show<T>(x: T): T { return leaf<T>(x); }
+}
+trait Kept { keep<T>(x: T): T { return leaf<T>(x); } }
+class Keeper implements Kept { public construct() { } }
+trait Pair<T> {
+    both<U>(x: T, y: U): U { inmut first: T = leaf<T>(x); return leaf<U>(y); }
+}
+class IntPair implements Pair<Int32> { public construct() { } }
+class AnyPair<A> implements Pair<A> { public construct() { } }
+
+fn show<T>(s: Show, x: T): T { return s.show<T>(x); }
+fn keep<T>(k: Kept, x: T): T { return k.keep<T>(x); }
+fn both<T, U>(p: Pair<T>, x: T, y: U): U { return p.both<U>(x, y); }
+
+fn main(): Void {
+    inmut a: Int32 = start<Int32>(7);
+    inmut b: String = start<String>("s");
+    inmut c: P = start<P>(P(3));
+    inmut d: Int32? = start<Int32?>(4);
+    inmut e: List<Int32> = start<List<Int32>>(one());
+    stdout.println("forward {a} {b} {c.v} {d} {e.length}");
+
+    inmut f: Int32 = BackwardsAdopter<Int32>().back(7);
+    inmut g: String = BackwardsAdopter<String>().back("s");
+    inmut h: P = BackwardsAdopter<P>().back(P(3));
+    inmut i: Int32? = BackwardsAdopter<Int32?>().back(4);
+    inmut j: List<Int32> = BackwardsAdopter<List<Int32>>().back(one());
+    stdout.println("backwards {f} {g} {h.v} {i} {j.length}");
+
+    stdout.println("self {Counter().count<Int32>(7, 3)} {Counter().count<String>("s", 2)}");
+    stdout.println("echo {Echoing<Int32>().echo(7)} {Echoing<String>().echo("s")}");
+    stdout.println(
+        "contract {show<Int32>(Shows(), 1)} {show<String>(ShowsGeneric<Boolean>(), "a")} {keep<Int32>(Keeper(), 2)}",
+    );
+    stdout.println(
+        "pair {both<Int32, String>(IntPair(), 3, "c")} {both<String, Int32>(AnyPair<String>(), "d", 4)}",
+    );
+    stdout.println(
+        "pair {AnyPair<Boolean>().both<String>(true, "e")} {IntPair().both<Int32>(5, 6)}",
+    );
+}
+
+main();
