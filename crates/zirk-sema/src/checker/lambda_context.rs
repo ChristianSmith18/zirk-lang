@@ -4,25 +4,30 @@
 
 use super::*;
 
-/// Whether `reference` stands for a type that was not written.
-pub(super) fn omitted(reference: &TypeRef) -> bool {
-    reference.name == "Unknown"
-        && reference.arguments.is_empty()
-        && reference.union_with.is_empty()
-        && reference.intersection_with.is_empty()
-}
-
 /// Whether checking `expr` is better left until its expected type is known.
 pub(super) fn needs_context(expr: &Expr) -> bool {
     matches!(expr, Expr::Lambda(lambda)
-        if omitted(&lambda.return_type)
-            || lambda.params.iter().any(|parameter| omitted(&parameter.ty)))
+        if lambda.return_type.omitted
+            || lambda.params.iter().any(|parameter| parameter.ty.omitted))
 }
 
 impl Checker<'_> {
-    pub(super) fn require_lambda_types(&mut self, expr: &LambdaExpr, params: &[ParamInfo]) {
-        for (parameter, info) in expr.params.iter().zip(params) {
-            if omitted(&parameter.ty) && info.ty.is_unknown() {
+    /// Reports a parameter that was left out and that nothing can type. A
+    /// borrowed view only reaches the parameter of the lock that lends it, so
+    /// `skip` names that one.
+    pub(super) fn require_lambda_types(
+        &mut self,
+        expr: &LambdaExpr,
+        params: &mut [ParamInfo],
+        skip: usize,
+    ) {
+        for (parameter, info) in expr.params.iter().zip(params).skip(skip) {
+            if parameter.ty.omitted && info.ty.borrowed_scope().is_some() {
+                self.borrowed_view_escape(parameter.name.span, "passed to a closure");
+                info.ty = Type::UNKNOWN;
+                continue;
+            }
+            if parameter.ty.omitted && info.ty.is_unknown() {
                 self.error(
                     codes::UNKNOWN_TYPE,
                     parameter.name.span,
@@ -37,12 +42,28 @@ impl Checker<'_> {
         }
     }
 
+    /// The result of an expression body that nothing else fixes is the type
+    /// of the expression, held to the same rules as a returned value.
+    pub(super) fn infer_lambda_result(&mut self, expr: &LambdaExpr, body: &Expr) -> Type {
+        let outer = self.inferred_returns.replace(ReturnCollection::default());
+        let result = self.check_expr(body);
+        let returns = std::mem::replace(&mut self.inferred_returns, outer).unwrap_or_default();
+        if !returns.valued.is_empty() || !returns.bare.is_empty() {
+            self.require_written_result(expr);
+        }
+        if result.borrowed_scope().is_some() {
+            self.borrowed_view_escape(body.span(), "returned from a function or closure");
+            return Type::UNKNOWN;
+        }
+        result
+    }
+
     pub(super) fn require_written_result(&mut self, expr: &LambdaExpr) {
         self.error(
             codes::UNKNOWN_TYPE,
             expr.return_type.span,
             "cannot infer the result of this lambda",
-            "nothing around it says what its block returns",
+            "nothing around it says what it returns",
             Some("write it before the arrow, as in `(x: Int32): Int32 => { ... }`".into()),
         );
     }
@@ -152,14 +173,18 @@ impl Checker<'_> {
         let Expr::Lambda(lambda) = &*expr.callee else {
             return;
         };
-        if !lambda.params.iter().any(|parameter| omitted(&parameter.ty)) {
+        if !lambda.params.iter().any(|parameter| parameter.ty.omitted) {
             return;
         }
-        let params = expr
+        let params: Vec<Type> = expr
             .args
             .iter()
             .map(|argument| self.check_expr(&argument.value))
             .collect();
+        // The call that follows takes these instead of checking them again,
+        // which in a chain of steps would double the work at every link.
+        self.called_lambda_arguments
+            .insert(lambda.span, params.clone());
         self.lambda_contexts
             .insert(lambda.span, (params, Type::UNKNOWN));
     }

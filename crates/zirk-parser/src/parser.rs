@@ -2550,7 +2550,7 @@ impl<'a> Parser<'a> {
                 let Some(ty) = self.parse_type() else { break };
                 ty
             } else if allow_inference {
-                TypeRef::new("Unknown", name.span)
+                TypeRef::omitted(name.span)
             } else {
                 self.error(
                     codes::UNEXPECTED_TOKEN,
@@ -4826,7 +4826,7 @@ impl<'a> Parser<'a> {
         let return_type = if self.eat(&TokenKind::Colon) {
             self.parse_type()?
         } else {
-            TypeRef::new("Unknown", self.tokens[self.pos - 1].span)
+            TypeRef::omitted(self.tokens[self.pos - 1].span)
         };
 
         self.expect(&TokenKind::FatArrow, "before the lambda body");

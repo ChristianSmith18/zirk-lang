@@ -14556,3 +14556,43 @@ fn a_task_that_reaches_its_launcher_keeps_its_captures() {
         );
     }
 }
+
+#[test]
+fn a_return_inside_an_inferred_expression_body_asks_for_the_result_type() {
+    for body in [
+        "inmut f = (n: Int32) => match n { 1 => { if n > 0 { return \"text\"; } 5 }, _ => 6 };",
+        "inmut f = (n: Int32) => if n > 0 { return \"text\"; } else { 6 };",
+    ] {
+        let output = rejected(&in_main(body));
+        assert!(
+            output.contains("cannot infer the result of this lambda"),
+            "{body}: {output}"
+        );
+    }
+    accepted_body(
+        "inmut f = (n: Int32): Int32 => match n { 1 => { if n > 0 { return 2; } 5 }, _ => 6 };",
+    );
+}
+
+#[test]
+fn a_long_chain_of_lambda_steps_is_checked_once_per_link() {
+    // Each link nests one call in the next, so the walk needs more stack than
+    // a test thread has.
+    std::thread::Builder::new()
+        .stack_size(256 * 1024 * 1024)
+        .spawn(|| {
+            let chain = " |> ((a) => a + 1)".repeat(200);
+            accepted_body(&format!(
+                "inmut start: Int32 = 1;\ninmut end = start{chain};"
+            ));
+        })
+        .expect("a thread for the check")
+        .join()
+        .expect("the chain checks");
+}
+
+#[test]
+fn a_written_type_named_unknown_is_not_an_omitted_one() {
+    let output = rejected(&in_main("inmut f = (value: Unknown) => 1;"));
+    assert!(output.contains("unknown type"), "{output}");
+}

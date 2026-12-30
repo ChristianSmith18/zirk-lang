@@ -2755,6 +2755,9 @@ struct Checker<'a> {
     /// The parameter and result types the context gives the lambda at a span,
     /// where no callable type of its own says them.
     lambda_contexts: HashMap<Span, (Vec<Type>, Type)>,
+    /// The argument types of a lambda written where it is called, by its span,
+    /// between typing its parameters and checking the call.
+    called_lambda_arguments: HashMap<Span, Vec<Type>>,
     sources: &'a mut SourceMap,
     sink: &'a mut DiagnosticSink,
     project_global_specs: Vec<ProjectGlobalSpec>,
@@ -4151,6 +4154,7 @@ impl<'a> Checker<'a> {
             pipeline_calls: HashMap::new(),
             iterable_adapters: HashMap::new(),
             lambda_contexts: HashMap::new(),
+            called_lambda_arguments: HashMap::new(),
             pipeline_intrinsics: HashSet::new(),
             generic_call_owners: HashMap::new(),
             ambiguous_imports: HashMap::new(),
@@ -16610,6 +16614,10 @@ impl<'a> Checker<'a> {
         }
         self.throw_from_callback(callback, callback_argument, &api);
         self.mutex_callbacks.push((lambda.span, api));
+        if signature.returns.borrowed_scope().is_some() {
+            self.borrowed_view_escape(lambda.span, "returned by the operation that lends it");
+            return Some(Type::UNKNOWN);
+        }
         Some(signature.returns)
     }
 
@@ -31968,11 +31976,7 @@ impl<'a> Checker<'a> {
             .params
             .iter()
             .map(|parameter| {
-                let contextually_typed = parameter.ty.name == "Unknown"
-                    && parameter.ty.arguments.is_empty()
-                    && parameter.ty.union_with.is_empty()
-                    && parameter.ty.intersection_with.is_empty();
-                if contextually_typed {
+                if parameter.ty.omitted {
                     ParamInfo {
                         name: parameter.name.name.clone(),
                         ty: Type::UNKNOWN,
@@ -31991,16 +31995,12 @@ impl<'a> Checker<'a> {
             for ((parameter, info), contextual) in
                 expr.params.iter().zip(&mut params).zip(contextual_params)
             {
-                if parameter.ty.name == "Unknown"
-                    && parameter.ty.arguments.is_empty()
-                    && parameter.ty.union_with.is_empty()
-                    && parameter.ty.intersection_with.is_empty()
-                {
+                if parameter.ty.omitted {
                     info.ty = contextual;
                 }
             }
         }
-        let return_omitted = lambda_context::omitted(&expr.return_type);
+        let return_omitted = expr.return_type.omitted;
         let mut returns = if return_omitted {
             contextual_returns.unwrap_or(Type::UNKNOWN)
         } else {
@@ -32046,7 +32046,7 @@ impl<'a> Checker<'a> {
         // this.
         let own_recursive_binding = self.recursive_binding.take();
 
-        self.require_lambda_types(expr, &params);
+        self.require_lambda_types(expr, &mut params, usize::from(is_mutex_view));
 
         for (index, (param, info)) in expr.params.iter().zip(&params).enumerate() {
             if let Some(default) = &param.default {
@@ -32097,7 +32097,7 @@ impl<'a> Checker<'a> {
         match &*expr.body {
             // Nothing around it fixes the result: it is the body's own type.
             LambdaBody::Expr(e) if return_omitted && returns.is_unknown() => {
-                returns = self.check_expr(e);
+                returns = self.infer_lambda_result(expr, e);
             }
             LambdaBody::Expr(e) => {
                 let saved_expected = self.expected_type;
@@ -40588,8 +40588,12 @@ impl<'a> Checker<'a> {
 
         let fn_type = self.fn_types[id as usize].clone();
         let fixed = fn_type.variadic.unwrap_or(fn_type.params.len());
-        let mut arguments = Vec::with_capacity(expr.args.len());
-        for (index, arg) in expr.args.iter().enumerate() {
+        let checked = match &*expr.callee {
+            Expr::Lambda(lambda) => self.called_lambda_arguments.remove(&lambda.span),
+            _ => None,
+        };
+        let mut arguments = checked.unwrap_or_else(|| Vec::with_capacity(expr.args.len()));
+        for (index, arg) in expr.args.iter().enumerate().skip(arguments.len()) {
             // A collection literal takes the collection the parameter names.
             let collection = (index < fixed && matches!(arg.value, Expr::Collection(_)))
                 .then(|| fn_type.params[index])
