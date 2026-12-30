@@ -3189,6 +3189,8 @@ impl<'module> Interpreter<'module> {
                         ExecutionFault::Internal("pending exception metadata is unavailable".into())
                     })
             }
+            // There are no services here, so cancellation simply wins.
+            InstKind::OfferPendingException => Ok(None),
             InstKind::Suppressed(exception) => {
                 let value = self.value(frame_index, *exception)?;
                 let id = self.exception_id(&value)?;
@@ -12293,7 +12295,8 @@ pub fn instruction_support(instruction: &InstKind) -> BrowserSupport {
         | InstKind::StackTrace(_)
         | InstKind::Suppressed(_)
         | InstKind::HasPendingException
-        | InstKind::TakePendingException => BrowserSupport::StructuredFailure,
+        | InstKind::TakePendingException
+        | InstKind::OfferPendingException => BrowserSupport::StructuredFailure,
         InstKind::ScopeEnter
         | InstKind::ScopeEnterCollectAll
         | InstKind::ScopeExit { .. }

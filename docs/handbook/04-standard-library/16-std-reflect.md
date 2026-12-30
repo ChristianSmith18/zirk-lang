@@ -70,11 +70,11 @@ express the same identity test:
 
 ```zirk
 if user.type().is(User) {
-    stdout.println("concrete User");
+    println("concrete User");
 }
 
 if user.type() == User.type() {
-    stdout.println("same type identity");
+    println("same type identity");
 }
 ```
 
@@ -181,11 +181,11 @@ system:
 
 ```zirk
 if user.type().implements(Serializable) {
-    stdout.println("serializable contract");
+    println("serializable contract");
 }
 
 if AdminAccount.type().extends(BaseAccount) {
-    stdout.println("class inheritance");
+    println("class inheritance");
 }
 ```
 
@@ -201,7 +201,7 @@ Reflection observes identity; casts perform checked conversion or narrowing:
 ```zirk
 if value.type().is(User) {
     inmut user = value as User;
-    stdout.println(user.name);
+    println(user.name);
 }
 ```
 

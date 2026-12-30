@@ -26,9 +26,17 @@ Classes and collections:
 - Sorts are stable and work on a copy, so a comparison that throws leaves the
   collection as it was.
 - Adjacent string literals are rejected; join them with `+`.
+- Addresses, ports, paths, DNS records, and the errors of the library print their
+  own text, such as `10.0.0.1`, where they printed only a class name.
 - A write to a static field, or a change to a collection held in one, is an
   error: the field held no state, so the write was lost.
 - A default value cannot name a parameter of its own callable.
+- A default value uses the names of the place that declares it, whatever the
+  caller has under the same name.
+- An operator method is chosen by the class of the left object, as every other
+  method is.
+- A local class cannot use the locals of the function around it; pass them to its
+  constructor.
 
 Concurrency:
 
@@ -39,6 +47,12 @@ Concurrency:
 - `Mutex` and `RwLock` may cross `spawn`, not `Thread.run` or `parallel`.
 - `Timer.after` and `Timer.every`, like `spawn`, are written inside a
   `concurrent` block or in the top-level statements of the entry file.
+- What a task throws is caught in a `try` around its `concurrent` block, or
+  declared with `throws`. Each `construct` declares what the initializers of the
+  fields throw, and the initializer of a static field throws nothing.
+- An error a service or a detached task does not handle is always reported, with
+  its class and message. A service that returns while nothing is stopping it
+  counts as failed.
 - A handle that a `concurrent` block binds can be waited for or cancelled after
   the block. Waiting for it, or transferring a resource, in a loop turn that may
   run again is an error.
@@ -56,16 +70,26 @@ Commands and permissions:
   them from `std.io::stdout`.
 - A second interrupt ends a program that is still shutting down.
 - Programs for macOS on ARM need an M1 or later.
+- `zirk package create` and `zirk publish` warn about a dependency named by a
+  path, which does not travel with the package. `zirk install` refuses a package
+  that names a directory it cannot reach.
+- A `.zpkg` built by an earlier version is refused; build the package again.
 
 ### Added
 
 - `std.process`, `std.sync`, `std.system`, `std.testing` with `zirk test` and
   `zirk bench`, and type identity in `std.reflect`.
+- Printing a URL, an HTTP request, or a response leaves out its query values,
+  user information, headers, and body.
 - Lazy iterators and the full sequence, set, and map operations. An `Array`,
   `List`, `Range`, or `Iterator` is accepted where `Iterable<T>` is expected, and
   a generic class may hold `Array`, `List`, `Set`, and `Map` fields of its type
   parameters.
 - The pipe operator: `value |> step(argument)`.
+- `Ok()` builds and matches a `Result` whose success is `Void`.
+- `value as Shape` takes a class value up to a contract it implements, and a
+  contract value is accepted where a contract it implements is expected. An
+  object literal typed as a contract must provide the inherited members too.
 - A lambda may omit the types that its context gives:
   `list.map((x) => x * 2)`.
 - The formatter and the language server format a range of a file.

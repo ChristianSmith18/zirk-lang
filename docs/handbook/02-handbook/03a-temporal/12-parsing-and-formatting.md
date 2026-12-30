@@ -8,30 +8,30 @@ parser uses the selected locale's exact CLDR style; it does not guess a style
 or a century for two-digit years.
 
 ```zirk
-import { stdout } from std.io;
+import { println } from std.io::stdout;
 import { Date, Instant, Period, Time } from std.time;
 
 fn main(): Void {
     match Date.parse("2026-08-15") {
-        Ok(value) => stdout.println(value.to_iso_string());
-        Error(_) => stdout.println("invalid date");
+        Ok(value) => println(value.to_iso_string());
+        Error(_) => println("invalid date");
     };
     match Date.parse_locale("May 17, 2026", "en-US", "long") {
-        Ok(value) => stdout.println(value.to_iso_string());
-        Error(error) => stdout.println(error.message());
+        Ok(value) => println(value.to_iso_string());
+        Error(error) => println(error.message());
     };
     match Time.parse_locale("4:12:20 PM", "en-US", "medium") {
-        Ok(value) => stdout.println(value.to_iso_string());
-        Error(error) => stdout.println(error.message());
+        Ok(value) => println(value.to_iso_string());
+        Error(error) => println(error.message());
     };
     match Instant.parse("2026-08-15T18:30:00Z") {
-        Ok(value) => stdout.println(value.to_iso_string());
-        Error(_) => stdout.println("invalid instant");
+        Ok(value) => println(value.to_iso_string());
+        Error(_) => println("invalid instant");
     };
-    stdout.println(2h + 30m);
+    println(2h + 30m);
     match Period.parse("P1Y2M3D") {
-        Ok(value) => stdout.println(value.to_iso_string());
-        Error(_) => stdout.println("invalid period");
+        Ok(value) => println(value.to_iso_string());
+        Error(_) => println("invalid period");
     };
 }
 main();
@@ -54,12 +54,12 @@ must read the same value, and every component the type needs must be present.
 Seconds and milliseconds default to zero.
 
 ```zirk
-import { stdout } from std.io;
+import { println } from std.io::stdout;
 
 fn main(): Void {
     match Date.parse("15/08/2026", "DD/MM/YYYY") {
-        Ok(value) => { stdout.println(value); } // 2026-08-15
-        Error(_) => { stdout.println("invalid date"); }
+        Ok(value) => { println(value); } // 2026-08-15
+        Error(_) => { println("invalid date"); }
     };
 }
 main();
@@ -72,14 +72,14 @@ Formatting a Date with an hour token is an error rather than an empty
 substitution.
 
 ```zirk
-import { stdout } from std.io;
+import { println } from std.io::stdout;
 import { Date, Duration } from std.time;
 
 fn main(): Void {
     inmut date = Date(2026, 8, 15);
     inmut duration = 90m;
-    stdout.println(date.format("DD/MM/YYYY"));
-    stdout.println(duration.humanize("es", 2)); // 1 hora y 30 minutos
+    println(date.format("DD/MM/YYYY"));
+    println(duration.humanize("es", 2)); // 1 hora y 30 minutos
 }
 main();
 ```

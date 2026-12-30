@@ -11,7 +11,7 @@ concurrent {
     inmut profile = load_profile();
     inmut permissions = load_permissions();
 }
-stdout.println(profile);
+println(profile);
 ```
 
 Direct bindings are branches. Independent bindings start together; a binding
@@ -26,6 +26,8 @@ The top-level statements of the entry file are themselves a concurrent scope:
 `spawn`, `Timer.after` and `Timer.every` may be written there directly.
 Anywhere else, including a function or a lambda body, they belong inside a
 `concurrent` block.
+A branch may start others, with `spawn` in its body or in a binding's
+initialiser; they belong to the same block, which waits for them too.
 
 Every way out of the block closes it. An exception thrown by one of its own
 statements cancels the branches and waits for their cleanup before it leaves;

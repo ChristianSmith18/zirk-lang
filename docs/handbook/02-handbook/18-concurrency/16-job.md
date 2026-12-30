@@ -7,7 +7,7 @@
 concurrent {
     inmut report: Job<String> = spawn build_report();
     inmut text: String = report.wait();
-    stdout.println(text);
+    println(text);
 }
 ```
 

@@ -6,7 +6,7 @@ A lambda creates a callable value without a declaration name.
 inmut add = (a: Int32, b: Int32): Int32 => a + b;
 inmut subtract = fn(a: Int32, b: Int32): Int32 => a - b;
 inmut log = (message: String): Void => {
-    stdout.println(message);
+    println(message);
 };
 ```
 

@@ -4,7 +4,7 @@
 
 ```zirk
 for item in items {
-    stdout.println(item.name);
+    println(item.name);
 }
 ```
 

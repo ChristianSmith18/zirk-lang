@@ -1128,6 +1128,7 @@ impl Resolver {
         importer_root: &Path,
         dependency: &Dependency,
     ) -> Result<(), ProjectError> {
+        self.check_artifact_directory(importer_root, dependency)?;
         let locator = project::dependency_locator(&dependency.source);
         if let Some(existing) = self.new_lock.get(&dependency.name).cloned() {
             return self.check_same_request(importer_root, dependency, &locator, &existing);
@@ -1283,6 +1284,35 @@ impl Resolver {
             )));
         }
         Ok(())
+    }
+
+    /// A directory named by an artifact is read from the artifact's own files,
+    /// whoever else declares the package. Stops here when it is not there,
+    /// since building the project would.
+    fn check_artifact_directory(
+        &self,
+        importer_root: &Path,
+        dependency: &Dependency,
+    ) -> Result<(), ProjectError> {
+        let (DependencySource::Local(path) | DependencySource::Vendored(path)) = &dependency.source
+        else {
+            return Ok(());
+        };
+        if !self.importer.is_artifact
+            || path
+                .extension()
+                .is_some_and(|extension| extension == "zpkg")
+            || project::canonical_child_without_symlinks(importer_root, path, "dependency")
+                .is_ok_and(|root| root.join(".zkinit").is_file())
+        {
+            return Ok(());
+        }
+        let importer = &self.importer.name;
+        let name = &dependency.name;
+        Err(ProjectError(format!(
+            "package `{importer}` names `{name}` as `{}`, a directory that cannot be resolved from its artifact; use a build of `{importer}` that names `{name}` as a `.zpkg`, a registry or a Git repository",
+            project::dependency_locator(&dependency.source)
+        )))
     }
 
     /// A second request for a package must name what the first one did.

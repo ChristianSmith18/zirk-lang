@@ -24,8 +24,8 @@ inmut total = 2h + 30m; // 2h30m
 inmut scaled = 3 * 90s; // 270s
 inmut ratio = 3h / 30m; // 6.0 (Float)
 
-stdout.println(total); // prints a human-readable form
-stdout.println("wait {total}");
+println(total); // prints a human-readable form
+println("wait {total}");
 ```
 
 Negative durations are allowed; `task.sleep` and similar wait APIs reject them.
@@ -62,7 +62,7 @@ component, rounding, formatting, and `std.time` surface is documented in
 inmut total = 2h + 30m; // 2h30m
 inmut scaled = 3 * 90s; // 270s
 inmut ratio = 3h / 30m; // 6.0 (Float)
-stdout.println("wait {total}");
+println("wait {total}");
 ```
 
 > Component accessors, `total_*`/`whole_*` methods, rounding, `format()`,

@@ -517,7 +517,7 @@ fn execute_portable_generator(
             generator.declaration.package
         ))
     })?;
-    if envelope.schema_version != 1
+    if envelope.schema_version != zirk_package_core::PORTABLE_IR_SCHEMA_VERSION
         || envelope.package != generator.declaration.package
         || envelope.version != generator.declaration.version
         || envelope.package != generator.locked_package.name
@@ -891,7 +891,7 @@ mod tests {
             ..Module::default()
         };
         let envelope = PortableIrEnvelope {
-            schema_version: 1,
+            schema_version: zirk_package_core::PORTABLE_IR_SCHEMA_VERSION,
             package: "acme/codegen".into(),
             version: "1.2.3".into(),
             module,

@@ -3050,7 +3050,7 @@ fn lower_reporting(program: &ast::Program, checked: &CheckedProgram, report: boo
     }
 
     loop {
-        if let Some(id) = module.render_functions.pending.pop() {
+        if let Some(node) = module.render_functions.pending.pop() {
             let lowering = FunctionLowering::new(
                 &mut module,
                 checked,
@@ -3058,7 +3058,10 @@ fn lower_reporting(program: &ast::Program, checked: &CheckedProgram, report: boo
                 instance_base,
                 enum_instance_base,
             );
-            let (function, lifted) = lowering.run_render(id);
+            let (function, lifted) = match node {
+                RenderNode::Class(id) => lowering.run_render(id),
+                RenderNode::Enum(id) => lowering.run_render_enum(id),
+            };
             module.functions.push(function);
             module.functions.extend(lifted);
             continue;
@@ -3076,6 +3079,32 @@ fn lower_reporting(program: &ast::Program, checked: &CheckedProgram, report: boo
         let (function, lifted) = lowering.run_equality(pending);
         module.functions.push(function);
         module.functions.extend(lifted);
+    }
+
+    // A service that returns by itself raises like one that throws.
+    if let Some(native) = checked.native_exceptions
+        && module
+            .functions
+            .iter()
+            .flat_map(|function| &function.blocks)
+            .flat_map(|block| &block.instructions)
+            .any(|inst| matches!(inst.kind, InstKind::ServiceStart { .. }))
+    {
+        for (message, name) in [
+            (
+                "service returned before it was ready",
+                crate::SERVICE_RETURNED_EARLY,
+            ),
+            (
+                "service returned after it was ready",
+                crate::SERVICE_RETURNED,
+            ),
+        ] {
+            module.native_raisers.insert(
+                (native.service_lifecycle_error, message.to_string()),
+                name.to_string(),
+            );
+        }
     }
 
     for ((class_id, message), name) in std::mem::take(&mut module.native_raisers) {
@@ -5816,79 +5845,92 @@ fn render_symbol(id: u32) -> String {
     format!("render${id}")
 }
 
-/// Whether printing an object of this class can reach another of the same
-/// class through the types of what is listed, without a `to_string` of its own
-/// in between.
-fn class_holds_itself(
+fn render_enum_symbol(id: u32) -> String {
+    format!("render_enum${id}")
+}
+
+/// The classes and enums that the text of a value of one of `types` prints
+/// next, looking through the structural types in between. With
+/// `through_classes` false, a class is not reported: it guards its own cycles.
+fn printed_nodes(
     checked: &CheckedProgram,
-    class: u32,
+    types: Vec<zirk_sema::Type>,
     instance_base: u32,
     enum_instance_base: u32,
-) -> bool {
+) -> Vec<RenderNode> {
     use zirk_sema::Base;
-    let mut pending: Vec<zirk_sema::Type> = listed_fields(&checked.classes[class as usize])
-        .into_iter()
-        .map(|field| field.2)
-        .collect();
+    let mut pending = types;
     let mut seen = HashSet::new();
+    let mut nodes = Vec::new();
     while let Some(ty) = pending.pop() {
         if !seen.insert(ty.base) {
             continue;
         }
-        let other = match ty.base {
-            Base::Class(id) => id,
-            Base::Instance(id) => instance_base + id,
-            Base::Tuple(id) => {
-                pending.extend(&checked.tuple_types[id as usize].elements);
-                continue;
-            }
-            Base::Array(id) => {
-                pending.push(checked.array_types[id as usize]);
-                continue;
-            }
-            Base::List(id) => {
-                pending.push(checked.list_types[id as usize]);
-                continue;
-            }
-            Base::Set(id) => {
-                pending.push(checked.set_types[id as usize]);
-                continue;
-            }
+        match ty.base {
+            Base::Class(id) => nodes.push(RenderNode::Class(id)),
+            Base::Instance(id) => nodes.push(RenderNode::Class(instance_base + id)),
+            Base::Enum(id) => nodes.push(RenderNode::Enum(id)),
+            Base::EnumInstance(id) => nodes.push(RenderNode::Enum(enum_instance_base + id)),
+            Base::Tuple(id) => pending.extend(&checked.tuple_types[id as usize].elements),
+            Base::Array(id) => pending.push(checked.array_types[id as usize]),
+            Base::List(id) => pending.push(checked.list_types[id as usize]),
+            Base::Set(id) => pending.push(checked.set_types[id as usize]),
             Base::Map(id) => {
                 let map = &checked.map_types[id as usize];
                 pending.extend([map.key, map.value]);
-                continue;
             }
-            Base::Union(id) => {
-                pending.extend(
-                    checked.unions[id as usize]
-                        .iter()
-                        .map(|&m| zirk_sema::Type::of(m)),
-                );
-                continue;
+            Base::Union(id) => pending.extend(
+                checked.unions[id as usize]
+                    .iter()
+                    .map(|&m| zirk_sema::Type::of(m)),
+            ),
+            _ => {}
+        }
+    }
+    nodes
+}
+
+/// The types the default text of `node` prints, none when a class writes its
+/// own `to_string`.
+fn printed_members(checked: &CheckedProgram, node: RenderNode) -> Vec<zirk_sema::Type> {
+    match node {
+        RenderNode::Class(id) => {
+            let class = &checked.classes[id as usize];
+            if class.method("to_string").is_some() {
+                return Vec::new();
             }
-            Base::Enum(_) | Base::EnumInstance(_) => {
-                let id = match ty.base {
-                    Base::Enum(id) => id,
-                    Base::EnumInstance(id) => enum_instance_base + id,
-                    _ => unreachable!(),
-                };
-                let variants = &checked.enums[id as usize].variants;
-                pending.extend(
-                    variants
-                        .iter()
-                        .flat_map(|v| v.associated.iter().map(|f| f.ty)),
-                );
-                continue;
-            }
-            _ => continue,
-        };
-        if other == class {
+            listed_fields(class)
+                .into_iter()
+                .map(|field| field.2)
+                .collect()
+        }
+        RenderNode::Enum(id) => checked.enums[id as usize]
+            .variants
+            .iter()
+            .flat_map(|variant| variant.associated.iter().map(|field| field.ty))
+            .collect(),
+    }
+}
+
+/// Whether printing `node` can reach it again.
+fn holds_itself(
+    checked: &CheckedProgram,
+    node: RenderNode,
+    instance_base: u32,
+    enum_instance_base: u32,
+) -> bool {
+    let next = |from| {
+        let members = printed_members(checked, from);
+        printed_nodes(checked, members, instance_base, enum_instance_base)
+    };
+    let mut pending = next(node);
+    let mut seen = std::collections::BTreeSet::new();
+    while let Some(found) = pending.pop() {
+        if found == node {
             return true;
         }
-        let info = &checked.classes[other as usize];
-        if info.method("to_string").is_none() {
-            pending.extend(listed_fields(info).into_iter().map(|field| field.2));
+        if seen.insert(found) {
+            pending.extend(next(found));
         }
     }
     false
@@ -6356,6 +6398,9 @@ pub fn gc_roots(module: &Module, slots: &[Slot]) -> Vec<SlotId> {
         .collect()
 }
 
+/// The name of the capture that hands a branch body its scope.
+const SCOPE_CAPTURE: &str = "<scope>";
+
 #[derive(Clone, Copy)]
 enum PreparedCollectionElement {
     Scalar(SlotId),
@@ -6511,6 +6556,9 @@ enum BranchBody<'b> {
 struct TryFrame {
     catches: Vec<CatchFrame>,
     finally: Option<ast::Block>,
+    /// The names `finally` is written among. A cleanup can run from a place
+    /// that sees others: a default evaluated inside the `try` body.
+    names: Vec<HashMap<String, SlotId>>,
     /// Active lexical watch scopes at the start of the try body.
     watch_scope_depth: usize,
     /// The frame is a loop over the shutdown events: leaving it releases the
@@ -7707,16 +7755,16 @@ impl<'a> FunctionLowering<'a> {
             .map(|member| self.resolve_written_type(member).base)
             .collect();
         let intersections = &self.checked.intersections;
-        let written = zirk_sema::flatten_intersection(intersections, &members);
+        let mut written = zirk_sema::flatten_intersection(intersections, &members);
+        written.sort_unstable();
         let same = |left: &[Base], right: &[Base]| {
             left.len() == right.len() && left.iter().all(|base| right.contains(base))
         };
         let decided = self
             .checked
             .intersection_reductions
-            .iter()
-            .find(|(members, _)| same(members, &written))
-            .and_then(|(_, reduced)| match reduced.as_slice() {
+            .get(&written)
+            .and_then(|reduced| match reduced.as_slice() {
                 [single] => Some(*single),
                 reduced => intersections
                     .iter()
@@ -7883,54 +7931,22 @@ impl<'a> FunctionLowering<'a> {
                     base => bases.push(base),
                 }
             }
-            let source_bases = bases.clone();
-            let class_id = |base: Base| match base {
-                Base::Class(id) => Some(id),
-                Base::Instance(id) => self
-                    .checked
-                    .generic_instances
-                    .get(id as usize)
-                    .map(|instance| instance.class),
-                _ => None,
-            };
-            bases.retain(|candidate| {
-                !source_bases.iter().any(|other| {
-                    if other == candidate {
-                        return false;
-                    }
-                    if Type::of(*other).accepts(Type::of(*candidate)) {
-                        return true;
-                    }
-                    let (Some(superclass), Some(mut subclass)) =
-                        (class_id(*other), class_id(*candidate))
-                    else {
-                        return false;
-                    };
-                    while let Some(parent) = self
-                        .checked
-                        .classes
-                        .get(subclass as usize)
-                        .and_then(|class| class.base)
-                    {
-                        if parent == superclass {
-                            return true;
-                        }
-                        subclass = parent;
-                    }
-                    false
-                })
-            });
-            // The checker stores union members in canonical order, whereas a
-            // source alias preserves its written order. Compare normalized
-            // sets instead of assuming those orderings coincide.
-            bases.sort_by_key(|base| union_member_canonical_key(*base, self.checked));
+            bases.retain(|base| *base != Base::Never);
+            bases.sort_unstable();
             bases.dedup();
+            if let Some(reduced) = self.checked.union_reductions.get(&bases) {
+                bases.clone_from(reduced);
+            }
             self.checked
-                .unions
-                .iter()
-                .position(|candidate| {
-                    candidate.len() == bases.len()
-                        && candidate.iter().all(|member| bases.contains(member))
+                .union_ids
+                .get(&bases)
+                .map(|&id| id as usize)
+                // Specialization interns unions of its own, after the checker.
+                .or_else(|| {
+                    self.checked.unions.iter().position(|candidate| {
+                        candidate.len() == bases.len()
+                            && candidate.iter().all(|member| bases.contains(member))
+                    })
                 })
                 .map(|id| {
                     let mut ty = Type::of(Base::Union(id as u32));
@@ -7938,12 +7954,7 @@ impl<'a> FunctionLowering<'a> {
                     ty
                 })
                 .or_else(|| {
-                    // Semantic union normalization removes alternatives
-                    // already accepted by a remaining supertype (for
-                    // example `Int32 | Decimal` becomes `Decimal`). Mirror
-                    // that canonical result when resolving the source alias
-                    // instead of looking for a union node that was never
-                    // interned.
+                    // One member left, so no union node was ever interned.
                     (bases.len() == 1).then(|| {
                         let mut ty = Type::of(bases[0]);
                         ty.nullable = nullable || reference.nullable;
@@ -8765,6 +8776,21 @@ impl<'a> FunctionLowering<'a> {
                 return value;
             }
 
+            // A reference read as a wider type keeps its object, but absence
+            // has to be carried over rather than wrapped as a value.
+            if let IrType::Nullable(from) = actual
+                && matches!(
+                    from,
+                    Nullable::Object(_) | Nullable::Contract(_) | Nullable::ObjectAny
+                )
+                && matches!(
+                    base,
+                    Nullable::Object(_) | Nullable::Contract(_) | Nullable::ObjectAny
+                )
+            {
+                return self.widen_nullable_reference(value, from, base, expr.span());
+            }
+
             // A bare `T` widens to `T?` by wrapping; a subclass or contract
             // implementation additionally needs its declared type retagged
             // first, and a narrower integer needs its bits actually
@@ -8799,7 +8825,7 @@ impl<'a> FunctionLowering<'a> {
                 base,
                 Nullable::Object(_) | Nullable::Contract(_) | Nullable::ObjectAny
             ) {
-                self.emit(InstKind::Retype(value), base.inner(), expr.span())
+                self.reference_as(value, base, expr.span())
             } else if Self::is_numeric_ir_type(actual) && Self::is_numeric_ir_type(base.inner()) {
                 self.convert_numeric(value, actual, base.inner(), expr.span())
             } else {
@@ -8883,11 +8909,83 @@ impl<'a> FunctionLowering<'a> {
         value
     }
 
+    /// A present reference as the one `base` holds. An open object is checked
+    /// against a contract, which leaves a different current block; a class
+    /// value is sealed, as where it cannot be absent.
+    fn reference_as(&mut self, value: Operand, base: Nullable, span: Span) -> Operand {
+        let actual = self.type_of_operand(value);
+        if let Nullable::Contract(contract) = base {
+            if actual == IrType::ObjectAny {
+                return self.lower_object_contract_conversion(value, contract, span);
+            }
+            if matches!(actual, IrType::Object(_)) {
+                let open = self.emit(InstKind::Retype(value), IrType::ObjectAny, span);
+                self.emit(
+                    InstKind::ObjectSeal { object: open },
+                    IrType::Int(IntWidth::I32),
+                    span,
+                );
+            }
+        }
+        self.emit(InstKind::Retype(value), base.inner(), span)
+    }
+
+    /// `value`, a reference that may be absent, as one of the wider type
+    /// `base` may be.
+    fn widen_nullable_reference(
+        &mut self,
+        value: Operand,
+        from: Nullable,
+        base: Nullable,
+        span: Span,
+    ) -> Operand {
+        let source = IrType::Nullable(from);
+        let expected = IrType::Nullable(base);
+        let slot = self.spill(value, source, span);
+        let result = self.declare_slot("<widened>", expected, span);
+        let held = self.emit(InstKind::Load(slot), source, span);
+        let absent = self.emit(InstKind::IsNull(held), IrType::Boolean, span);
+        let empty = self.new_block();
+        let full = self.new_block();
+        let join = self.new_block();
+        self.terminate(Terminator::Branch {
+            condition: absent,
+            then_block: empty,
+            else_block: full,
+        });
+        self.current = empty;
+        let null = self.emit(InstKind::NullValue(base), expected, span);
+        self.emit_effect(InstKind::Store(result, null), span);
+        self.terminate(Terminator::Jump(join));
+        self.current = full;
+        let held = self.emit(InstKind::Load(slot), source, span);
+        let present = self.emit(InstKind::Unwrap(held), from.inner(), span);
+        let value = self.reference_as(present, base, span);
+        let value = self.emit(InstKind::Wrap { base, value }, expected, span);
+        self.emit_effect(InstKind::Store(result, value), span);
+        self.terminate(Terminator::Jump(join));
+        self.current = join;
+        self.emit(InstKind::Load(result), expected, span)
+    }
+
     fn contract_object_requirements(&self, contract: u32) -> Vec<ObjectConformanceRequirement> {
-        let contract = &self.checked.contracts[contract as usize];
-        let mut requirements: Vec<_> = contract
-            .properties
-            .iter()
+        // What the contract extends is part of it.
+        let mut contracts = vec![contract];
+        let mut next = 0;
+        while next < contracts.len() {
+            for link in &self.checked.contracts[contracts[next] as usize].implements {
+                if !contracts.contains(&link.contract) {
+                    contracts.push(link.contract);
+                }
+            }
+            next += 1;
+        }
+        let contracts = contracts
+            .into_iter()
+            .map(|id| &self.checked.contracts[id as usize]);
+        let mut requirements: Vec<_> = contracts
+            .clone()
+            .flat_map(|contract| &contract.properties)
             .map(|property| {
                 let tag = self.ir_type(property.ty).dynamic_tag().unwrap_or(0);
                 ObjectConformanceRequirement {
@@ -8897,9 +8995,8 @@ impl<'a> FunctionLowering<'a> {
             })
             .collect();
         requirements.extend(
-            contract
-                .methods
-                .iter()
+            contracts
+                .flat_map(|contract| &contract.methods)
                 .filter(|method| !method.is_static)
                 .map(|method| ObjectConformanceRequirement {
                     key: method.name.clone(),
@@ -9551,7 +9648,7 @@ impl<'a> FunctionLowering<'a> {
                 if self.awaits_generated_member(default.span()) {
                     continue;
                 }
-                self.lower_expr_as(default, *ty)
+                self.lower_declared_default(default, *ty)
             } else {
                 let Some(value) = self.default_value(*ty, span) else {
                     // No default: the checker already required the constructor to
@@ -12502,6 +12599,7 @@ impl<'a> FunctionLowering<'a> {
             self.try_stack.push(TryFrame {
                 catches: Vec::new(),
                 finally: None,
+                names: self.scopes.clone(),
                 watch_scope_depth: self.watch_scopes.len(),
                 releases_shutdown: true,
                 closes: None,
@@ -12633,6 +12731,7 @@ impl<'a> FunctionLowering<'a> {
             watch_scope_depth: self.watch_scopes.len(),
             releases_shutdown: false,
             closes: Some(slot),
+            names: self.scopes.clone(),
             pushed_at,
         });
     }
@@ -12713,7 +12812,7 @@ impl<'a> FunctionLowering<'a> {
                     if frame.releases_shutdown {
                         self.release_shutdown(span);
                     }
-                    self.lower_finally_block(&frame.finally);
+                    self.lower_frame_finally(frame);
                     if let Some(slot) = frame.closes {
                         self.close_scope_on_exit(slot, span);
                     }
@@ -12733,9 +12832,26 @@ impl<'a> FunctionLowering<'a> {
 
     fn lower_expr(&mut self, expr: &ast::Expr) -> Operand {
         let value = self.lower_expr_as_written(expr);
+        let value = self.read_as_member_view(value, expr.span());
         match self.checked.iterable_adapters.get(&expr.span()) {
             Some(&call) => self.lower_iterable_adapter(value, call, expr.span()),
             None => value,
+        }
+    }
+
+    /// The receiver of an inherited member, as the contract that declares it.
+    fn read_as_member_view(&mut self, value: Operand, span: Span) -> Operand {
+        let Some(&view) = self.checked.member_views.get(&span) else {
+            return value;
+        };
+        let expected = self.ir_type(view);
+        match (self.type_of_operand(value), expected) {
+            (actual, _) if actual == expected => value,
+            (IrType::Nullable(from), IrType::Nullable(base)) => {
+                self.widen_nullable_reference(value, from, base, span)
+            }
+            (actual, _) if actual == expected.unwrapped() => value,
+            (_, _) => self.emit(InstKind::Retype(value), expected.unwrapped(), span),
         }
     }
 
@@ -13112,6 +13228,7 @@ impl<'a> FunctionLowering<'a> {
                 let class = &self.checked.classes[id as usize];
                 let method = class.method(&name).expect("the checker resolved it");
                 let symbol = class_body_symbol(self.checked, id, method);
+                let slot = method.overridden.then_some(method.index as u32);
                 let returns = self.ir_type(method.returns);
                 let param = method
                     .params
@@ -13122,14 +13239,7 @@ impl<'a> FunctionLowering<'a> {
                 let left = self.lower_expr(&e.left);
                 let right = self.lower_expr_as(&e.right, param);
 
-                let result = self.emit(
-                    InstKind::Call {
-                        callee: symbol,
-                        args: vec![left, right],
-                    },
-                    returns,
-                    span,
-                );
+                let result = self.emit_operator_call(symbol, slot, left, right, returns, span);
 
                 if e.op == ast::BinaryOp::NotEq {
                     return self.emit(
@@ -17428,7 +17538,7 @@ impl<'a> FunctionLowering<'a> {
             .iter()
             .map(|capture| self.lookup_slot(&capture.name))
             .collect();
-        let capture_types: Vec<IrType> = capture_slots
+        let mut capture_types: Vec<IrType> = capture_slots
             .iter()
             .map(|slot| self.slot_type(*slot))
             .collect();
@@ -17436,7 +17546,14 @@ impl<'a> FunctionLowering<'a> {
         let mut id = info.fn_type;
         let name = self.lifted_name("branch", key);
 
-        if !info.captures.is_empty() {
+        // A body that starts a branch of its own is handed the scope it runs
+        // in, so that branch belongs to the same block.
+        let shares_scope = self.checked.nesting_branches.contains(&key);
+        if shares_scope {
+            capture_types.push(IrType::Int(IntWidth::I64));
+        }
+
+        if !capture_types.is_empty() {
             id = self.define_lifted_layout(
                 id,
                 ClosureLayout {
@@ -17448,11 +17565,19 @@ impl<'a> FunctionLowering<'a> {
             );
         }
 
-        let captures: Vec<Operand> = capture_slots
+        let mut captures: Vec<Operand> = capture_slots
             .iter()
             .map(|slot| self.emit(InstKind::Load(*slot), self.slot_type(*slot), span))
             .collect();
-        let names: Vec<String> = info.captures.iter().map(|c| c.name.clone()).collect();
+        let mut names: Vec<String> = info.captures.iter().map(|c| c.name.clone()).collect();
+        if shares_scope {
+            let scope = *self
+                .scope_stack
+                .last()
+                .expect("the checker requires a scope around every branch");
+            captures.push(self.emit(InstKind::Load(scope), IrType::Int(IntWidth::I64), span));
+            names.push(SCOPE_CAPTURE.to_string());
+        }
 
         let lifted = self.lift_branch_body(&name, &names, &capture_types, returns, body, span);
         self.lifted.push(lifted);
@@ -19214,6 +19339,9 @@ impl<'a> FunctionLowering<'a> {
             .zip(types)
             .map(|(name, ty)| inner.declare_slot(name, *ty, span))
             .collect();
+        if let Some(position) = params.iter().position(|name| name == SCOPE_CAPTURE) {
+            inner.scope_stack.push(slots[position]);
+        }
 
         match body {
             BranchBody::Expr(e) => {
@@ -19250,7 +19378,6 @@ impl<'a> FunctionLowering<'a> {
         }
     }
 
-    /// `spawn expr` / `spawn { block }` in expression position.
     /// Lowers an expression whose value the program drops. A job handle
     /// dropped by the expression that creates it can never be named again, so
     /// the runtime is told to keep nothing for it.
@@ -19270,6 +19397,7 @@ impl<'a> FunctionLowering<'a> {
         }
     }
 
+    /// `spawn expr` / `spawn { block }` in expression position.
     fn lower_spawn(&mut self, expr: &ast::SpawnExpr) -> Operand {
         let body = match &expr.body {
             ast::SpawnBody::Expr(inner) => BranchBody::Expr(inner),
@@ -22628,6 +22756,7 @@ impl<'a> FunctionLowering<'a> {
                 self.try_stack.push(TryFrame {
                     catches: Vec::new(),
                     finally: Some(finally.clone()),
+                    names: self.scopes.clone(),
                     watch_scope_depth: self.watch_scopes.len(),
                     releases_shutdown: false,
                     closes: None,
@@ -23494,6 +23623,7 @@ impl<'a> FunctionLowering<'a> {
         self.try_stack.push(TryFrame {
             catches: Vec::new(),
             finally: finally.clone(),
+            names: self.scopes.clone(),
             watch_scope_depth: self.watch_scopes.len(),
             releases_shutdown: false,
             closes: None,
@@ -24192,6 +24322,31 @@ impl<'a> FunctionLowering<'a> {
         self.checked.classes[id as usize]
             .method(name)
             .map(|_| (id, name.to_string()))
+    }
+
+    /// Calls an operator method on its left operand. An overridden one is
+    /// found through the object's own table, as any method call is.
+    fn emit_operator_call(
+        &mut self,
+        callee: String,
+        slot: Option<u32>,
+        left: Operand,
+        right: Operand,
+        returns: IrType,
+        span: Span,
+    ) -> Operand {
+        let call = match slot {
+            Some(index) => InstKind::CallVirtual {
+                object: left,
+                index,
+                args: vec![right],
+            },
+            None => InstKind::Call {
+                callee,
+                args: vec![left, right],
+            },
+        };
+        self.emit(call, returns, span)
     }
 
     /// The contract method a call invokes, if the receiver is a contract.
@@ -25804,6 +25959,7 @@ impl<'a> FunctionLowering<'a> {
                 else_block: continue_block,
             });
             self.current = discard_block;
+            self.emit_effect(InstKind::OfferPendingException, span);
             self.emit_effect(InstKind::TakePendingException, span);
             self.terminate(Terminator::Jump(continue_block));
             self.current = continue_block;
@@ -25840,6 +25996,7 @@ impl<'a> FunctionLowering<'a> {
         });
 
         self.current = discard_block;
+        self.emit_effect(InstKind::OfferPendingException, span);
         self.emit_effect(InstKind::TakePendingException, span);
         self.terminate(Terminator::Jump(cleanup_block));
 
@@ -26006,7 +26163,7 @@ impl<'a> FunctionLowering<'a> {
                     if frame.releases_shutdown {
                         self.release_shutdown(span);
                     }
-                    self.lower_finally_block(&frame.finally);
+                    self.lower_frame_finally(frame);
                     if let Some(slot) = frame.closes {
                         // What is being thrown stays the failure of the scope;
                         // what its branches fail with is attached to it.
@@ -26590,6 +26747,13 @@ impl<'a> FunctionLowering<'a> {
         }
     }
 
+    /// The `finally` of a frame being left from somewhere inside it.
+    fn lower_frame_finally(&mut self, frame: &TryFrame) {
+        let leaving = std::mem::replace(&mut self.scopes, frame.names.clone());
+        self.lower_finally_block(&frame.finally);
+        self.scopes = leaving;
+    }
+
     // --- `unsafe { }`/`commit { }` transactional journal (roadmap Phase 4e,
     // `fase-4e-unsafe-journal`, design D1/D2/D4) -------------------------
 
@@ -27134,6 +27298,7 @@ impl<'a> FunctionLowering<'a> {
         self.try_stack.push(TryFrame {
             catches: catches.clone(),
             finally: stmt.finally.clone(),
+            names: self.scopes.clone(),
             watch_scope_depth: self.watch_scopes.len(),
             releases_shutdown: false,
             closes: None,
@@ -35671,7 +35836,7 @@ impl<'a> FunctionLowering<'a> {
                 .collect();
             for (index, (ty, default)) in fields.into_iter().enumerate() {
                 let value = match default {
-                    Some(expr) => self.lower_expr_as(&expr, ty),
+                    Some(expr) => self.lower_declared_default(&expr, ty),
                     None => match self.default_value(ty, span) {
                         Some(value) => value,
                         None => continue,
@@ -35905,9 +36070,12 @@ impl<'a> FunctionLowering<'a> {
             given[index] = Some(self.lower_expr_as(&arg.value, field_types[index]));
         }
 
+        // Only a `Void` payload may be left out, and it holds nothing.
         let fields: Vec<Operand> = given
             .into_iter()
-            .map(|value| value.expect("the checker required every associated field"))
+            .map(|value| {
+                value.unwrap_or_else(|| self.emit(InstKind::Undefined, IrType::Void, span))
+            })
             .collect();
 
         self.emit(
@@ -35931,6 +36099,19 @@ impl<'a> FunctionLowering<'a> {
     /// operand's type is always `IrType::Object` here.
     fn lower_cast(&mut self, expr: &ast::CastExpr, span: Span) -> Operand {
         let target_ty = self.ir_type_from_ref(&expr.target);
+        // Up to a contract the value implements, which cannot fail.
+        if let IrType::Contract(_) = target_ty
+            && self
+                .alternative_type(expr.expr.span())
+                .is_none_or(|actual| actual.base != Base::Dynamic)
+        {
+            let value = self.lower_expr_as(&expr.expr, target_ty);
+            if !expr.optional {
+                return value;
+            }
+            let base = Nullable::of(target_ty).expect("a contract value can be absent");
+            return self.emit(InstKind::Wrap { base, value }, IrType::Nullable(base), span);
+        }
         let value = self.lower_expr(&expr.expr);
         let actual_ty = self.type_of_operand(value);
 
@@ -36988,13 +37169,33 @@ impl<'a> FunctionLowering<'a> {
             let object = self.emit(InstKind::Retype(object), IrType::ObjectAny, span);
             let key = self.const_string(&expr.name.name, expr.name.span);
             let property_ty = self.type_of(&ast::Expr::Field(expr.clone()), span);
-            return self.lower_dynamic_object_get_as(
+            // The checker may type the read as one that may be absent, as the
+            // present half of `a?.b` does. The object holds the property as
+            // the contract declares it.
+            let declared_present = matches!(
+                self.type_of(&expr.object, expr.object.span()),
+                IrType::Contract(contract)
+                    if self.checked.contracts[contract as usize]
+                        .properties
+                        .iter()
+                        .any(|property| property.name == expr.name.name
+                            && !property.ty.nullable)
+            );
+            let widened = match property_ty {
+                IrType::Nullable(base) if declared_present => Some(base),
+                _ => None,
+            };
+            let value = self.lower_dynamic_object_get_as(
                 object,
                 key,
-                property_ty,
+                widened.map_or(property_ty, Nullable::inner),
                 &expr.name.name,
                 span,
             );
+            return match widened {
+                Some(base) => self.emit(InstKind::Wrap { base, value }, property_ty, span),
+                None => value,
+            };
         }
 
         if let Some((view_slot, mut path, object_ty)) = self.borrowed_view_field_path(&expr.object)
@@ -38092,8 +38293,30 @@ impl<'a> FunctionLowering<'a> {
             IrType::Contract(id) => {
                 let contract = &self.checked.contracts[id as usize];
                 let method = contract.method(&field.name.name)?;
-                let returns = self.ir_type(method.returns);
-                let params = method.params.iter().map(|p| self.ir_type(p.ty)).collect();
+                // A generic contract's signature is written over its `T`.
+                let substitution: HashMap<u32, Type> = match self
+                    .checked
+                    .expr_types
+                    .get(&field.object.span())
+                    .map(|ty| ty.base)
+                {
+                    Some(Base::ContractInstance(instance)) => contract
+                        .type_params
+                        .iter()
+                        .copied()
+                        .zip(
+                            self.checked.contract_instances[instance as usize]
+                                .args
+                                .iter()
+                                .copied(),
+                        )
+                        .collect(),
+                    _ => HashMap::new(),
+                };
+                let concrete =
+                    |ty| self.ir_type(substitute_specialized_type(self.checked, ty, &substitution));
+                let returns = concrete(method.returns);
+                let params = method.params.iter().map(|p| concrete(p.ty)).collect();
                 let dispatch = SafeDispatch::Contract {
                     contract: id,
                     index: method.index as u32,
@@ -41411,29 +41634,13 @@ impl<'a> FunctionLowering<'a> {
 
             // A class that can hold itself is printed by a function of its
             // own, which calls itself and stops at an object already open.
-            if class_holds_itself(
+            if holds_itself(
                 self.checked,
-                id,
+                RenderNode::Class(id),
                 self.instance_base,
                 self.enum_instance_base,
             ) {
-                let functions = &mut self.module.render_functions;
-                if functions.requested.insert(id) {
-                    functions.pending.push(id);
-                }
-                let path = match self.render_path {
-                    Some(slot) => self.emit(InstKind::Load(slot), IrType::String, span),
-                    None => self.const_string("", span),
-                };
-                let result = self.emit(
-                    InstKind::Call {
-                        callee: render_symbol(id),
-                        args: vec![operand, path],
-                    },
-                    IrType::String,
-                    span,
-                );
-                return self.lower_throws_check(result, IrType::String, span);
+                return self.call_render(RenderNode::Class(id), render_symbol(id), operand, span);
             }
 
             return self.lower_class_default_to_string(operand, id, span);
@@ -41746,6 +41953,164 @@ impl<'a> FunctionLowering<'a> {
         (function, lifted)
     }
 
+    /// Calls the function printing `node`, built once for the module.
+    fn call_render(
+        &mut self,
+        node: RenderNode,
+        callee: String,
+        operand: Operand,
+        span: Span,
+    ) -> Operand {
+        let functions = &mut self.module.render_functions;
+        if functions.requested.insert(node) {
+            functions.pending.push(node);
+        }
+        let path = self.load_render_path(span);
+        let result = self.emit(
+            InstKind::Call {
+                callee,
+                args: vec![operand, path],
+            },
+            IrType::String,
+            span,
+        );
+        self.lower_throws_check(result, IrType::String, span)
+    }
+
+    /// The objects being printed around the current value.
+    fn load_render_path(&mut self, span: Span) -> Operand {
+        match self.render_path {
+            Some(slot) => self.emit(InstKind::Load(slot), IrType::String, span),
+            None => self.const_string("", span),
+        }
+    }
+
+    /// Prints a collection through `render`. One that holds an enum which can
+    /// hold itself may hold itself too, with no class in between, so it joins
+    /// the path and prints as `<cycle>` when met again.
+    fn lower_guarded_collection(
+        &mut self,
+        receiver: Operand,
+        ty: IrType,
+        held: Vec<zirk_sema::Type>,
+        span: Span,
+        render: impl FnOnce(&mut Self, Operand) -> Operand,
+    ) -> Operand {
+        let mut pending = printed_nodes(
+            self.checked,
+            held,
+            self.instance_base,
+            self.enum_instance_base,
+        );
+        let mut seen = std::collections::BTreeSet::new();
+        let mut guarded = false;
+        while let Some(node) = pending.pop() {
+            if !matches!(node, RenderNode::Enum(_)) || !seen.insert(node) {
+                continue;
+            }
+            if holds_itself(
+                self.checked,
+                node,
+                self.instance_base,
+                self.enum_instance_base,
+            ) {
+                guarded = true;
+                break;
+            }
+            pending.extend(printed_nodes(
+                self.checked,
+                printed_members(self.checked, node),
+                self.instance_base,
+                self.enum_instance_base,
+            ));
+        }
+        if !guarded {
+            return render(self, receiver);
+        }
+
+        let collection = self.spill(receiver, ty, span);
+        let result = self.declare_slot("<guarded_text>", IrType::String, span);
+        let so_far = self.load_render_path(span);
+        let receiver = self.emit(InstKind::Load(collection), ty, span);
+        let held_object = self.emit(InstKind::Retype(receiver), IrType::ObjectAny, span);
+        let open = self.emit(
+            InstKind::Call {
+                callee: "zirk_rt_render_path_contains".to_string(),
+                args: vec![so_far, held_object],
+            },
+            IrType::Boolean,
+            span,
+        );
+        let cycle = self.new_block();
+        let text = self.new_block();
+        let done = self.new_block();
+        self.terminate(Terminator::Branch {
+            condition: open,
+            then_block: cycle,
+            else_block: text,
+        });
+        self.current = cycle;
+        let marker = self.const_string("<cycle>", span);
+        self.emit_effect(InstKind::Store(result, marker), span);
+        self.terminate(Terminator::Jump(done));
+
+        self.current = text;
+        let so_far = self.load_render_path(span);
+        let receiver = self.emit(InstKind::Load(collection), ty, span);
+        let held_object = self.emit(InstKind::Retype(receiver), IrType::ObjectAny, span);
+        let extended = self.emit(
+            InstKind::Call {
+                callee: "zirk_rt_render_path_extend".to_string(),
+                args: vec![so_far, held_object],
+            },
+            IrType::String,
+            span,
+        );
+        let inner = self.declare_slot("<guarded_path>", IrType::String, span);
+        self.emit_effect(InstKind::Store(inner, extended), span);
+        let outer = self.render_path.replace(inner);
+        let receiver = self.emit(InstKind::Load(collection), ty, span);
+        let rendered = render(self, receiver);
+        self.render_path = outer;
+        self.emit_effect(InstKind::Store(result, rendered), span);
+        self.terminate(Terminator::Jump(done));
+
+        self.current = done;
+        self.emit(InstKind::Load(result), IrType::String, span)
+    }
+
+    /// The body of `render_enum_symbol(id)`. A value has no identity, so it
+    /// only passes the path on; the stack check bounds a deep one.
+    fn run_render_enum(mut self, id: u32) -> (Function, Vec<Function>) {
+        let span = self.checked.enums[id as usize].span;
+        self.return_type = IrType::String;
+        let entry = self.new_block();
+        self.current = entry;
+        self.scopes.push(HashMap::new());
+        self.lower_stack_check(span);
+        let ty = IrType::Enum(id);
+        let value = self.declare_slot("<render.value>", ty, span);
+        let path = self.declare_slot("<render.path>", IrType::String, span);
+        self.render_path = Some(path);
+        let held = self.emit(InstKind::Load(value), ty, span);
+        let rendered = self.lower_enum_text(held, id, span);
+        self.terminate(Terminator::Return(Some(rendered)));
+        self.scopes.pop();
+
+        let lifted = std::mem::take(&mut self.lifted);
+        let function = Function {
+            name: render_enum_symbol(id),
+            params: vec![value, path],
+            return_type: IrType::String,
+            gc_roots: gc_roots(self.module, &self.slots),
+            slots: self.slots,
+            blocks: self.blocks,
+            entry,
+            span,
+        };
+        (function, lifted)
+    }
+
     /// Default `to_string` for an algebraic enum: switch on the discriminant
     /// and return the matching variant's name — `Variant(field: v, …)` when
     /// the variant carries data, each payload field rendered through the
@@ -41754,6 +42119,19 @@ impl<'a> FunctionLowering<'a> {
     /// `value` or `error` renders positionally — `Ok(5)` and `Error(boom)`,
     /// not `Ok(value: 5)`/`Error(error: boom)`.
     fn lower_enum_to_string(&mut self, operand: Operand, enum_id: u32, span: Span) -> Operand {
+        let node = RenderNode::Enum(enum_id);
+        if holds_itself(
+            self.checked,
+            node,
+            self.instance_base,
+            self.enum_instance_base,
+        ) {
+            return self.call_render(node, render_enum_symbol(enum_id), operand, span);
+        }
+        self.lower_enum_text(operand, enum_id, span)
+    }
+
+    fn lower_enum_text(&mut self, operand: Operand, enum_id: u32, span: Span) -> Operand {
         let result_slot = self.declare_slot("<enum_to_string>", IrType::String, span);
 
         let has_payload = enum_has_payload(self.checked, enum_id);
@@ -41900,6 +42278,23 @@ impl<'a> FunctionLowering<'a> {
     /// looping over the collection, converting each element with
     /// [`Self::lower_to_string`], and concatenating with `", ".
     fn lower_collection_to_string(
+        &mut self,
+        receiver: Operand,
+        receiver_ty: IrType,
+        span: Span,
+    ) -> Operand {
+        let held = match receiver_ty {
+            IrType::Array(id) => self.checked.array_types.get(id as usize),
+            IrType::List(id) => self.checked.list_types.get(id as usize),
+            _ => None,
+        };
+        let held = held.copied().into_iter().collect();
+        self.lower_guarded_collection(receiver, receiver_ty, held, span, |this, receiver| {
+            this.lower_sequence_text(receiver, receiver_ty, span)
+        })
+    }
+
+    fn lower_sequence_text(
         &mut self,
         receiver: Operand,
         receiver_ty: IrType,
@@ -42298,6 +42693,15 @@ impl<'a> FunctionLowering<'a> {
     /// with the key's complete declared layout and the value fetched through
     /// the ordinary `MapGet` path.
     fn lower_map_to_string(&mut self, receiver: Operand, map_id: u32, span: Span) -> Operand {
+        let map = &self.checked.map_types[map_id as usize];
+        let held = vec![map.key, map.value];
+        let ty = IrType::Map(map_id);
+        self.lower_guarded_collection(receiver, ty, held, span, |this, receiver| {
+            this.lower_map_text(receiver, map_id, span)
+        })
+    }
+
+    fn lower_map_text(&mut self, receiver: Operand, map_id: u32, span: Span) -> Operand {
         let u64_ty = IrType::Int(IntWidth::U64);
         let map_ty = IrType::Map(map_id);
         let key_sem = self.checked.map_types[map_id as usize].key;
@@ -42454,6 +42858,14 @@ impl<'a> FunctionLowering<'a> {
     /// `{v0, v1, …}` over the runtime's sorted element snapshot — the same
     /// loop `lower_map_to_string` builds, minus the value lookup.
     fn lower_set_to_string(&mut self, receiver: Operand, set_id: u32, span: Span) -> Operand {
+        let held = vec![self.checked.set_types[set_id as usize]];
+        let ty = IrType::Set(set_id);
+        self.lower_guarded_collection(receiver, ty, held, span, |this, receiver| {
+            this.lower_set_text(receiver, set_id, span)
+        })
+    }
+
+    fn lower_set_text(&mut self, receiver: Operand, set_id: u32, span: Span) -> Operand {
         let u64_ty = IrType::Int(IntWidth::U64);
         let elem_sem = self.checked.set_types[set_id as usize];
         let elem_ir = self.module.set_types[set_id as usize];
@@ -43184,6 +43596,15 @@ impl<'a> FunctionLowering<'a> {
         args
     }
 
+    /// Lowers a default where it is evaluated, with the names of where it is
+    /// declared: a name there never means a binding of the evaluating place.
+    fn lower_declared_default(&mut self, default: &ast::Expr, ty: IrType) -> Operand {
+        let evaluating = std::mem::replace(&mut self.scopes, vec![HashMap::new()]);
+        let value = self.lower_expr_as(default, ty);
+        self.scopes = evaluating;
+        value
+    }
+
     /// The value a parameter takes when the call omits it.
     fn lower_default(
         &mut self,
@@ -43197,7 +43618,7 @@ impl<'a> FunctionLowering<'a> {
             .expect("the checker rejects a call missing a parameter with no default");
 
         match &param.default {
-            Some(expr) => self.lower_expr_as(expr, ty),
+            Some(expr) => self.lower_declared_default(expr, ty),
             // An optional parameter with no default is absent, and absence is
             // `null`: the checker made its type nullable for exactly this.
             None => {
@@ -43214,7 +43635,7 @@ impl<'a> FunctionLowering<'a> {
     /// functions, methods, constructors, and both forms of `super`.
     fn lower_param_default(&mut self, param: &ParamInfo, ty: IrType, span: Span) -> Operand {
         match &param.default {
-            Some(expr) => self.lower_expr_as(expr, ty),
+            Some(expr) => self.lower_declared_default(expr, ty),
             None if param.optional => {
                 let IrType::Nullable(base) = ty else {
                     unreachable!("an omitted parameter without a default is nullable")
@@ -44211,6 +44632,14 @@ impl<'a> FunctionLowering<'a> {
     /// Total on a verified program. It is derivation, not checking: everything
     /// the checker would have rejected never reaches this point.
     fn type_of(&self, expr: &ast::Expr, _span: Span) -> IrType {
+        if let Some(&view) = self.checked.member_views.get(&expr.span()) {
+            let ty = self.ir_type(view);
+            return if self.present_receivers.contains_key(&expr.span()) {
+                ty.unwrapped()
+            } else {
+                ty
+            };
+        }
         if let Some(&slot) = self.present_receivers.get(&expr.span()) {
             return self.slot_type(slot);
         }

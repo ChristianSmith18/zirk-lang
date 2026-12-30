@@ -31,15 +31,15 @@ Values have nanosecond maximum precision where a clock component exists.
 Transformations return new values:
 
 ```zirk
-import { stdout } from std.io;
+import { println } from std.io::stdout;
 import { Duration, Period, TimeShift } from std.time;
 
 fn main(): Void {
     inmut today = Date.today();
-    stdout.println(today);
+    println(today);
     match TimeShift.calendar(Period.days(1), 0ns, "reject", "forward") {
-        Ok(shift) => stdout.println(shift.kind);
-        Error(_) => stdout.println("invalid calendar shift");
+        Ok(shift) => println(shift.kind);
+        Error(_) => println("invalid calendar shift");
     };
 }
 main();

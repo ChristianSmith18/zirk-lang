@@ -486,6 +486,10 @@ pub struct Executor {
     service_tasks: HashMap<TaskId, ServiceId>,
     service_task_ids: HashMap<ServiceId, TaskId>,
     service_drain: VecDeque<ServiceId>,
+    /// The task building the text of the queued failure.
+    background_report_task: Option<TaskId>,
+    /// Services whose failure is already queued or delivered.
+    reported_services: HashSet<ServiceId>,
     services_started: bool,
 }
 
@@ -495,12 +499,19 @@ struct ServiceCallback {
     callback: Option<Box<dyn FnOnce(ServiceContext) -> usize + Send + 'static>>,
 }
 
+/// What failed with nobody to take the failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FailedWork {
+    Job(BackgroundJobId),
+    Service(ServiceId),
+}
+
 /// A failed detached task awaiting supervisor delivery. `throwable` remains
 /// part of the executor root set until the diagnostic/handler callback has
 /// returned, even if the task's TCB is reclaimed first.
 #[derive(Clone)]
 struct PendingBackgroundFailure {
-    job: BackgroundJobId,
+    work: FailedWork,
     message: String,
     throwable: Option<usize>,
 }
@@ -615,6 +626,8 @@ impl Executor {
             service_tasks: HashMap::new(),
             service_task_ids: HashMap::new(),
             service_drain: VecDeque::new(),
+            background_report_task: None,
+            reported_services: HashSet::new(),
             services_started: false,
         }
     }
@@ -1150,7 +1163,17 @@ impl Executor {
             .expect("task completion sequence exhausted");
         // Nobody joins a detached job. A cancelled one keeps its stack until
         // shutdown: a native callback may still point into it.
-        let detached = background_job.is_some() || managed_handler_delivery.is_some();
+        let report_task = self.background_report_task == Some(task);
+        if report_task {
+            self.background_report_task = None;
+            self.background_delivery_active = false;
+            // Delivered from here as text, built or not.
+            if let Some(pending) = self.pending_background_failures.front_mut() {
+                pending.throwable = None;
+            }
+        }
+        let detached =
+            background_job.is_some() || managed_handler_delivery.is_some() || report_task;
         let keep_stack = detached && state == TaskState::Cancelled;
         let (waiter, release_timer_reservation, parked, consumed) = {
             let tcb = self.registry.get_mut(task).unwrap();
@@ -1209,7 +1232,7 @@ impl Executor {
         {
             self.pending_background_failures
                 .push_back(PendingBackgroundFailure {
-                    job,
+                    work: FailedWork::Job(job),
                     message,
                     throwable: background_throwable,
                 });
@@ -1224,7 +1247,7 @@ impl Executor {
                 .pending_background_failures
                 .pop_front()
                 .expect("managed handler delivery retains its pending failure");
-            debug_assert_eq!(removed.job, delivery.job);
+            debug_assert_eq!(removed.work, delivery.work);
             self.background_delivery_active = false;
             let handler_failure = self.background_handler_failures.contains_key(&task);
             if state == TaskState::Failed || state == TaskState::Cancelled || handler_failure {
@@ -1235,17 +1258,21 @@ impl Executor {
                 } else {
                     "managed background error handler failed internally"
                 };
-                self.background
-                    .report_error_handler_failure(delivery.job, message.to_owned());
+                let work = match delivery.work {
+                    FailedWork::Job(job) => {
+                        self.background
+                            .report_error_handler_failure(job, message.to_owned());
+                        format!("job {job:?}")
+                    }
+                    FailedWork::Service(id) => format!("service {}", id.0),
+                };
                 crate::io::flush_stdout_at_exit();
-                eprintln!(
-                    "background error handler failed for job {:?}: {message}",
-                    delivery.job
-                );
+                eprintln!("background error handler failed for {work}: {message}");
             }
             self.background_handler_failures.remove(&task);
-            self.background
-                .complete_handled(delivery.job, delivery.message);
+            if let FailedWork::Job(job) = delivery.work {
+                self.background.complete_handled(job, delivery.message);
+            }
         }
         self.wake_any_waiters(task);
         self.reclaim();
@@ -1424,9 +1451,13 @@ impl Executor {
             .get(&task)
             .copied()
             .ok_or(ServiceError::WrongExecutorTask)?;
-        if crate::exceptions::zirk_rt_take_pending_exception().is_null() {
+        let exception = crate::exceptions::zirk_rt_take_pending_exception();
+        if exception.is_null() {
             return Err(ServiceError::ServiceNotStarting(id));
         }
+        // Whatever state the supervisor is in, the exception has no other
+        // taker.
+        self.report_service_failure(id, exception as usize);
         let state = self.services.service_state(id)?;
         let order = match state {
             ServiceState::Starting => self
@@ -1435,6 +1466,8 @@ impl Executor {
             ServiceState::Ready => self
                 .services
                 .fail_runtime(id, "service callback raised a Zirk exception"),
+            // It failed while stopping: the shutdown is already under way.
+            ServiceState::Draining => return Ok(()),
             _ => return Err(ServiceError::ServiceNotStarting(id)),
         }?;
         self.service_drain = order.into();
@@ -1491,6 +1524,11 @@ impl Executor {
             return;
         };
         self.service_task_ids.remove(&id);
+        if let TaskOutcome::Panicked(payload) = outcome
+            && let Some(failure) = payload.downcast_ref::<BranchFailure>()
+        {
+            self.report_service_failure(id, failure.0);
+        }
         let service_state = self.services.service_state(id).ok();
         match service_state {
             Some(ServiceState::Starting) => {
@@ -1516,6 +1554,20 @@ impl Executor {
             }
             _ => {}
         }
+    }
+
+    /// Queues the exception a service callback did not handle for the
+    /// application's background error handler.
+    fn report_service_failure(&mut self, id: ServiceId, throwable: usize) {
+        if !self.reported_services.insert(id) {
+            return;
+        }
+        self.pending_background_failures
+            .push_back(PendingBackgroundFailure {
+                work: FailedWork::Service(id),
+                message: "service callback raised a Zirk exception".to_owned(),
+                throwable: Some(throwable),
+            });
     }
 
     /// Deliver one queued notification without holding `&mut Executor` across
@@ -1558,6 +1610,30 @@ impl Executor {
                 exec.active_tasks += 1;
                 return Some(Dispatch::Managed);
             }
+            // With no handler, the report names the class and message of the
+            // Throwable, which takes a task to ask for.
+            if let (None, Some(throwable), Some(report)) = (
+                exec.background_error_handler,
+                pending.throwable,
+                failure_report(),
+            ) && exec.background_report_task.is_none()
+            {
+                if exec.ensure_task_capacity().is_err() {
+                    return None;
+                }
+                exec.background_delivery_active = true;
+                let task = exec.registry.insert_with_capture_root(
+                    TaskContext::new(crate::context::DEFAULT_TASK_STACK_BYTES, move |_| {
+                        describe_queued_failure(report, throwable);
+                        0
+                    }),
+                    None,
+                );
+                exec.background_report_task = Some(task);
+                exec.ready.push_back(task);
+                exec.active_tasks += 1;
+                return Some(Dispatch::Managed);
+            }
             // Native-only failures (without a managed Throwable) cannot be
             // passed to the source callback; preserve the documented stderr
             // diagnostic and release the queue entry after reporting it.
@@ -1573,13 +1649,21 @@ impl Executor {
         match dispatch {
             Dispatch::Managed => {}
             Dispatch::Fallback(pending, supervisor) => {
-                supervisor.complete(pending.job, Some(pending.message.clone()));
+                match pending.work {
+                    FailedWork::Job(job) => {
+                        supervisor.complete(job, Some(pending.message.clone()));
+                    }
+                    FailedWork::Service(id) => {
+                        crate::io::flush_stdout_at_exit();
+                        eprintln!("service {} failed: {}", id.0, pending.message);
+                    }
+                }
                 with_exec(|exec| {
                     let removed = exec
                         .pending_background_failures
                         .pop_front()
                         .expect("the in-flight background failure remains queued");
-                    debug_assert_eq!(removed.job, pending.job);
+                    debug_assert_eq!(removed.work, pending.work);
                     exec.background_delivery_active = false;
                 });
             }
@@ -1620,7 +1704,14 @@ impl Executor {
             .filter_map(|(task, job)| jobs.contains(job).then_some(*task))
             .collect::<Vec<_>>();
         let mut tasks = tasks;
-        tasks.extend(self.background_handler_tasks.keys().copied());
+        // A service's failure reaches the handler however late it comes; the
+        // grace period still bounds the handler.
+        tasks.extend(
+            self.background_handler_tasks
+                .iter()
+                .filter(|(_, pending)| matches!(pending.work, FailedWork::Job(_)))
+                .map(|(task, _)| *task),
+        );
         for task in tasks {
             self.request_cancel(task);
         }
@@ -1657,6 +1748,7 @@ impl Executor {
                 .filter(|task| {
                     !self.background_tasks.contains_key(task)
                         && !self.background_handler_tasks.contains_key(task)
+                        && self.background_report_task != Some(*task)
                         && !self.service_tasks.contains_key(task)
                 })
                 .map(|task| task.to_bits())
@@ -2121,6 +2213,54 @@ struct DrainExpiredReport {
     jobs: Vec<u64>,
     services: Vec<u64>,
     other_tasks: Vec<u64>,
+}
+
+/// Takes a Throwable and answers the line that reports it as uncaught.
+pub type FailureReportThunk =
+    unsafe extern "C" fn(*const std::ffi::c_void) -> *const std::ffi::c_void;
+
+static FAILURE_REPORT: std::sync::OnceLock<FailureReportThunk> = std::sync::OnceLock::new();
+
+pub(crate) fn set_failure_report(report: FailureReportThunk) {
+    let _ = FAILURE_REPORT.set(report);
+}
+
+fn failure_report() -> Option<FailureReportThunk> {
+    FAILURE_REPORT.get().copied()
+}
+
+/// Replaces the text of the queued failure with its class and message. Runs as
+/// a task: `message()` is program code.
+fn describe_queued_failure(report: FailureReportThunk, throwable: usize) {
+    // SAFETY: the Throwable stays rooted in the queue until this returns, and
+    // the thunk is the one the program registered.
+    let line = unsafe { report(throwable as *const std::ffi::c_void) };
+    // SAFETY: the thunk answers a live `String`, read before anything else
+    // can allocate.
+    let line =
+        unsafe { crate::string::borrow(line) }.map(|line| failure_text(unsafe { line.as_str() }));
+    if let Some(line) = line {
+        with_exec(|exec| {
+            if let Some(pending) = exec.pending_background_failures.front_mut() {
+                pending.message = line;
+            }
+        });
+    }
+}
+
+/// `Class: message`, from the line the program builds for an uncaught one.
+fn failure_text(uncaught: &str) -> String {
+    const ESCAPED: &str = " escaped `main` uncaught";
+    if uncaught.starts_with("stack overflow: ") {
+        return "StackOverflowError: stack overflow".to_owned();
+    }
+    match uncaught
+        .strip_prefix('`')
+        .and_then(|rest| rest.split_once(&format!("`{ESCAPED}")))
+    {
+        Some((class, message)) => format!("{class}{message}"),
+        None => uncaught.to_owned(),
+    }
 }
 
 fn service_outcome_message(state: TaskState, outcome: &TaskOutcome) -> String {
@@ -2697,6 +2837,45 @@ pub fn shutdown_services_current() -> Result<(), ServiceError> {
 pub fn service_failed_current() -> Result<(), ServiceError> {
     let task = CURRENT_TASK.get().ok_or(ServiceError::WrongExecutorTask)?;
     with_exec(|exec| exec.service_failed(task))
+}
+
+/// Why the service callback that just returned should not have: `0` when the
+/// application is stopping it, `1` before `ready()`, `2` after.
+pub(crate) fn service_returned_current() -> i32 {
+    let Some(task) = CURRENT_TASK.get() else {
+        return 0;
+    };
+    with_exec(|exec| {
+        let Some(&id) = exec.service_tasks.get(&task) else {
+            return 0;
+        };
+        let stopping = exec
+            .registry
+            .get(task)
+            .is_some_and(|tcb| tcb.cancel_requested);
+        if stopping {
+            return 0;
+        }
+        match exec.services.service_state(id) {
+            Ok(ServiceState::Starting) => 1,
+            Ok(ServiceState::Ready) => 2,
+            _ => 0,
+        }
+    })
+}
+
+/// An exception that cancellation takes precedence over. A service that is
+/// being stopped has nobody else to take it.
+pub(crate) fn offer_pending_exception_current() {
+    let exception = crate::exceptions::pending_exception();
+    let Some(task) = CURRENT_TASK.get() else {
+        return;
+    };
+    with_exec(|exec| {
+        if let Some(&id) = exec.service_tasks.get(&task) {
+            exec.report_service_failure(id, exception as usize);
+        }
+    });
 }
 
 pub(crate) fn service_ready_current(id: ServiceId) -> Result<ServiceState, ServiceError> {
@@ -4661,6 +4840,20 @@ mod tests {
     }
 
     #[test]
+    fn a_background_failure_is_worded_by_class_and_message() {
+        for (uncaught, expected) in [
+            ("`Boom` escaped `main` uncaught: boom", "Boom: boom"),
+            ("`Boom` escaped `main` uncaught", "Boom"),
+            (
+                "stack overflow: a `StackOverflowError` escaped `main` uncaught",
+                "StackOverflowError: stack overflow",
+            ),
+        ] {
+            assert_eq!(failure_text(uncaught), expected);
+        }
+    }
+
+    #[test]
     fn pending_cancellation_wins_over_return_with_unbalanced_cleanup_shield() {
         let outcome = std::panic::catch_unwind(|| {
             run(|| {
@@ -4855,7 +5048,7 @@ mod tests {
                         exec.background.admit(BackgroundJobId(2)).unwrap();
                         exec.pending_background_failures
                             .push_back(PendingBackgroundFailure {
-                                job: BackgroundJobId(2),
+                                work: FailedWork::Job(BackgroundJobId(2)),
                                 message: "second deferred failure".to_owned(),
                                 throwable: None,
                             });

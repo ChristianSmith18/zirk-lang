@@ -5,7 +5,7 @@ Braces group declarations and expressions and create lexical scope. A name decla
 ```zirk
 if authenticated {
     inmut greeting = "Welcome back";
-    stdout.println(greeting);
+    println(greeting);
 }
 
 // greeting is not visible here.
@@ -19,7 +19,7 @@ Invalid example:
 if ready {
     inmut message = "go";
 }
-stdout.println(message);
+println(message);
 ```
 
 The compiler should report that `message` is out of scope and point to its declaration. Move the declaration outward only if the value logically belongs to the wider lifetime.

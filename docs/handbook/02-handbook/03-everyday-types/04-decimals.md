@@ -126,7 +126,7 @@ inmut tax = price * 0.08; // 1.5992 — exact
 inmut total =(price + tax).round(2); // 21.59
 
 inmut near = 1.0f - Float64.EPSILON;
-stdout.println(near.is_finite()); // true
+println(near.is_finite()); // true
 ```
 
 ---

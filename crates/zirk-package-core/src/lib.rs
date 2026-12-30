@@ -12,6 +12,9 @@ use sha2::{Digest, Sha256};
 
 const MAGIC: &[u8; 4] = b"ZPKG";
 const FORMAT_VERSION: u16 = 1;
+/// The version of `portable.ir.json`. It rises when an earlier compiler could
+/// not read the instructions, or would read them with another meaning.
+pub const PORTABLE_IR_SCHEMA_VERSION: u16 = 2;
 const HEADER_BYTES: usize = 4 + 2 + 2 + 8 + 32;
 const ROOT_DOMAIN: &[u8] = b"zirk-zpkg-integrity-v1\0";
 const SIGNING_DOMAIN: &[u8] = b"ZIRK-ZPKG-SIGNATURE\0v1\0";
@@ -164,11 +167,12 @@ pub fn verify_signed_package(
     {
         return Err("`.zpkg` public API identity or schema is unsupported".into());
     }
-    if ir.get("schema_version").and_then(serde_json::Value::as_u64) != Some(1)
+    if ir.get("schema_version").and_then(serde_json::Value::as_u64)
+        != Some(u64::from(PORTABLE_IR_SCHEMA_VERSION))
         || ir.get("package").and_then(serde_json::Value::as_str) != Some(input.package)
         || ir.get("version").and_then(serde_json::Value::as_str) != Some(input.version)
     {
-        return Err("`.zpkg` portable IR identity or schema is unsupported".into());
+        return Err("`.zpkg` portable IR identity or schema is unsupported; build the package again with this version of Zirk".into());
     }
     if provenance
         .get("schema_version")

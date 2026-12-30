@@ -23,7 +23,7 @@ use crate::types::{
     pending_type,
 };
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 mod contract_defaults;
 mod equality;
@@ -1437,10 +1437,20 @@ pub struct CheckedProgram {
     pub union_aliases: HashMap<u32, Vec<String>>,
     /// Interned intersections, indexed by their `Base::Intersection` ids.
     pub intersections: Vec<Vec<Base>>,
-    /// What each written set of intersection members reduced to, as
-    /// `(members, reduced)` with nested intersections spelled out. Lowering
-    /// gives a written intersection the same type by looking it up here.
-    pub intersection_reductions: Vec<(Vec<Base>, Vec<Base>)>,
+    /// What each written set of intersection members reduced to, keyed by the
+    /// members in `Base` order, with nested intersections spelled out.
+    /// Lowering gives a written intersection the same type by looking it up.
+    pub intersection_reductions: HashMap<Vec<Base>, Vec<Base>>,
+    /// What each written set of union members reduced to, keyed by the
+    /// members in `Base` order, with nested unions spelled out and `null`
+    /// apart. Lowering gives a written union the same type by looking it up.
+    pub union_reductions: HashMap<Vec<Base>, Vec<Base>>,
+    /// The id of each interned union, keyed by its members as `unions` holds
+    /// them.
+    pub union_ids: HashMap<Vec<Base>, u32>,
+    /// Receivers of a member their contract inherits, with the contract that
+    /// declares it. Lowering reads the receiver as that one.
+    pub member_views: HashMap<Span, Type>,
     /// Canonical anonymous structural object types.
     pub structural_types: Vec<StructuralType>,
     /// Names of recursive shape placeholders, used to stop recursive type
@@ -1604,6 +1614,8 @@ pub struct CheckedProgram {
     /// A `spawn` or timer at the top level of the entry file needs the
     /// implicit root scope.
     pub starts_root_branch: bool,
+    /// Branch bodies (`spawn`, a `concurrent` binding) that start another one.
+    pub nesting_branches: HashSet<Span>,
 }
 
 /// Reserved marker contracts relevant to ownership proofs. `None` means the
@@ -2981,6 +2993,10 @@ struct Checker<'a> {
     in_main_scope: bool,
     /// Whether a `spawn` or a timer belongs to that implicit scope.
     starts_root_branch: bool,
+    /// The branch bodies being checked, inside the innermost block.
+    branch_bodies: Vec<Span>,
+    /// Those that start a branch of their own, in the block they run in.
+    nesting_branches: HashSet<Span>,
     /// How many `unsafe` boundaries (an `unsafe {}` block or an `unsafe fn`
     /// body) enclose the statement being checked (design D3, roadmap Phase
     /// 4e). Zero means a pointer operation or an extern call has nothing
@@ -3085,7 +3101,13 @@ struct Checker<'a> {
     union_aliases: HashMap<u32, Vec<String>>,
     /// Interned intersection members, sorted and deduplicated on insertion.
     intersections: Vec<Vec<Base>>,
-    intersection_reductions: Vec<(Vec<Base>, Vec<Base>)>,
+    intersection_reductions: HashMap<Vec<Base>, Vec<Base>>,
+    union_reductions: HashMap<Vec<Base>, Vec<Base>>,
+    union_ids: HashMap<Vec<Base>, u32>,
+    member_views: HashMap<Span, Type>,
+    /// What each class and contract declares it extends or implements, known
+    /// before any type is resolved.
+    declared_parents: HashMap<Base, Vec<Base>>,
     /// Map key and set element types, checked once every signature is known.
     pending_key_types: Vec<(Type, Span)>,
     /// Enums whose capability is being derived, so one that names itself
@@ -4195,6 +4217,8 @@ impl<'a> Checker<'a> {
             concurrent_depth: 0,
             in_main_scope: false,
             starts_root_branch: false,
+            branch_bodies: Vec::new(),
+            nesting_branches: HashSet::new(),
             unsafe_depth: 0,
             commit_depth: 0,
             parallel_depth: 0,
@@ -4222,7 +4246,11 @@ impl<'a> Checker<'a> {
             unions: Vec::new(),
             union_aliases: HashMap::new(),
             intersections: Vec::new(),
-            intersection_reductions: Vec::new(),
+            intersection_reductions: HashMap::new(),
+            union_reductions: HashMap::new(),
+            union_ids: HashMap::new(),
+            member_views: HashMap::new(),
+            declared_parents: HashMap::new(),
             pending_key_types: Vec::new(),
             hashing_enums: Vec::new(),
             structural_types: Vec::new(),
@@ -5140,6 +5168,21 @@ impl<'a> Checker<'a> {
         }
         self.expand_json_codec_classes(program);
 
+        for decl in Self::class_decls_flat(program) {
+            if let Some(id) = self.class_decl_id(decl) {
+                self.record_declared_parents(
+                    Base::Class(id),
+                    decl.extends.as_ref(),
+                    &decl.implements,
+                );
+            }
+        }
+        for decl in &program.contracts {
+            if let Some(id) = self.contract_id(&decl.name.name) {
+                self.record_declared_parents(Base::Contract(id), None, &decl.implements);
+            }
+        }
+
         // Contract inheritance arguments can mention any declared class or
         // enum, including nested applications such as `Container<Box<T>>`.
         // Resolve them only after all nominal type names have been registered.
@@ -5394,6 +5437,7 @@ impl<'a> Checker<'a> {
             concurrent_each_plans: self.concurrent_each_plans,
             thread_run_calls: self.thread_run_calls,
             starts_root_branch: self.starts_root_branch,
+            nesting_branches: self.nesting_branches,
             matches: self.matches,
             match_arm_types: self.match_arm_types,
             tuple_matches: self.tuple_matches,
@@ -5436,6 +5480,9 @@ impl<'a> Checker<'a> {
             union_aliases: self.union_aliases,
             intersections: self.intersections,
             intersection_reductions: self.intersection_reductions,
+            union_reductions: self.union_reductions,
+            union_ids: self.union_ids,
+            member_views: self.member_views,
             structural_types: self.structural_types,
             recursive_shape_names: self.recursive_shape_names,
             singleton_values: self.singleton_values,
@@ -12834,6 +12881,10 @@ impl<'a> Checker<'a> {
             }
         }
 
+        if matches!(actual.base, Base::Contract(_) | Base::ContractInstance(_)) {
+            return self.contract_extends(actual.base, expected.base);
+        }
+
         let (current, subst) = match actual.base {
             Base::Class(id) => (id, Vec::new()),
             Base::Instance(id) => {
@@ -12890,6 +12941,64 @@ impl<'a> Checker<'a> {
             }
             _ => false,
         }
+    }
+
+    /// Whether the contract `actual` declares that it implements `expected`,
+    /// directly or through others. A class that satisfies the first then
+    /// satisfies the second, so a value of one is read as the other as it is.
+    fn contract_extends(&self, actual: Base, expected: Base) -> bool {
+        let written = |base| match base {
+            Base::Contract(id) => Some((id, Vec::new())),
+            Base::ContractInstance(id) => {
+                let instance = &self.contract_instances[id as usize];
+                Some((instance.contract, instance.args.clone()))
+            }
+            _ => None,
+        };
+        let (Some(start), Some((target, wanted))) = (written(actual), written(expected)) else {
+            return false;
+        };
+        let mut seen = HashSet::new();
+        let mut pending = vec![start];
+        while let Some((current, arguments)) = pending.pop() {
+            if !seen.insert((current, arguments.clone())) {
+                continue;
+            }
+            let contract = &self.contracts[current as usize];
+            let subst: Vec<(u32, Type)> = contract
+                .type_params
+                .iter()
+                .copied()
+                .zip(arguments)
+                .collect();
+            for link in &contract.implements {
+                if link.contract == target
+                    && link.args.len() == wanted.len()
+                    && link
+                        .args
+                        .iter()
+                        .zip(&wanted)
+                        .all(|(&arg, &other)| self.type_matches_with_subst(arg, other, &subst))
+                {
+                    return true;
+                }
+                let arguments =
+                    link.args
+                        .iter()
+                        .map(|&arg| match arg.base {
+                            Base::Param(id) => subst.iter().find(|(param, _)| *param == id).map_or(
+                                arg,
+                                |&(_, ty)| {
+                                    if arg.nullable { ty.as_nullable() } else { ty }
+                                },
+                            ),
+                            _ => arg,
+                        })
+                        .collect();
+                pending.push((link.contract, arguments));
+            }
+        }
+        false
     }
 
     /// `Iterable<out T>` and `Iterator<out T>`: they only give elements out,
@@ -14040,7 +14149,6 @@ impl<'a> Checker<'a> {
         self.leave_type_params();
     }
 
-    /// Runs a member body with `this` and the parameters in scope.
     fn check_param_default(&mut self, params: &[Param], default: &Expr, declared: Type) {
         let previous_expected = self.expected_type.replace(declared);
         let previous_siblings = std::mem::replace(
@@ -14053,6 +14161,7 @@ impl<'a> Checker<'a> {
         self.expect_assignable(declared, actual, default.span(), "the default value");
     }
 
+    /// Runs a member body with `this` and the parameters in scope.
     fn check_member_body(
         &mut self,
         class_type: Type,
@@ -15276,45 +15385,7 @@ impl<'a> Checker<'a> {
             }
         }
 
-        // The complete Boolean value domain is exactly `{true, false}`.
-        // Keep a lone Boolean singleton precise, but canonicalize the pair
-        // to Boolean and absorb Boolean singletons when the primitive is
-        // already present.
-        let boolean_values: Vec<bool> = bases
-            .iter()
-            .filter_map(|base| match *base {
-                Base::Singleton(id) => self.singleton_values.get(id as usize).and_then(|value| {
-                    if value.type_identity == "Boolean" {
-                        match value.value {
-                            crate::constant_value::ConstValue::Boolean(value) => Some(value),
-                            _ => None,
-                        }
-                    } else {
-                        None
-                    }
-                }),
-                _ => None,
-            })
-            .collect();
-        if bases.contains(&Base::Boolean)
-            || (boolean_values.contains(&true) && boolean_values.contains(&false))
-        {
-            bases.retain(|base| {
-                !matches!(base, Base::Singleton(id) if self.singleton_values.get(*id as usize).is_some_and(|value| value.type_identity == "Boolean"))
-            });
-            if !bases.contains(&Base::Boolean) {
-                bases.push(Base::Boolean);
-            }
-        }
-
-        let snapshot = bases.clone();
-        bases.retain(|&candidate| {
-            !snapshot.iter().any(|&other| {
-                other != candidate
-                    && (Type::of(other).accepts(Type::of(candidate))
-                        || self.is_subclass_of(Type::of(candidate), Type::of(other)))
-            })
-        });
+        self.reduce_union(&mut bases);
         Self::sort_bases(&mut bases);
         let base = match bases.len() {
             0 => Base::Null,
@@ -15505,21 +15576,19 @@ impl<'a> Checker<'a> {
     /// Removes the members another one already implies, recording the
     /// decision for lowering.
     fn reduce_intersection(&mut self, members: &mut Vec<Base>) {
-        let written = flatten_intersection(&self.intersections, members);
+        let mut written = flatten_intersection(&self.intersections, members);
+        written.sort_unstable();
         self.remove_intersection_supertypes(members);
         let reduced = flatten_intersection(&self.intersections, members);
-        let decision = (written, reduced);
-        if !self.intersection_reductions.contains(&decision) {
-            self.intersection_reductions.push(decision);
-        }
+        self.intersection_reductions.insert(written, reduced);
     }
 
     fn remove_intersection_supertypes(&self, members: &mut Vec<Base>) {
         let snapshot = members.clone();
         members.retain(|&candidate| {
-            !snapshot.iter().any(|&other| {
-                other != candidate && self.is_subclass_of(Type::of(other), Type::of(candidate))
-            })
+            !snapshot
+                .iter()
+                .any(|&other| other != candidate && self.declared_subtype(other, candidate))
         });
     }
 
@@ -15996,17 +16065,7 @@ impl<'a> Checker<'a> {
             }
         }
 
-        // A class alternative that is a subclass of another in the same
-        // union contributes nothing a value of the supertype does not
-        // already cover.
-        let snapshot = bases.clone();
-        bases.retain(|&candidate| {
-            !snapshot.iter().any(|&other| {
-                other != candidate
-                    && (Type::of(other).accepts(Type::of(candidate))
-                        || self.is_subclass_of(Type::of(candidate), Type::of(other)))
-            })
-        });
+        self.reduce_union(&mut bases);
 
         Self::sort_bases(&mut bases);
 
@@ -16180,11 +16239,160 @@ impl<'a> Checker<'a> {
     /// Interns a normalized union, returning the id its [`Base::Union`]
     /// carries.
     fn intern_union(&mut self, bases: Vec<Base>) -> u32 {
-        if let Some(index) = self.unions.iter().position(|u| *u == bases) {
-            return index as u32;
+        if let Some(&id) = self.union_ids.get(&bases) {
+            return id;
         }
+        let id = self.unions.len() as u32;
+        self.union_ids.insert(bases.clone(), id);
         self.unions.push(bases);
-        (self.unions.len() - 1) as u32
+        id
+    }
+
+    /// Notes what a declaration says it extends and implements. A generic
+    /// contract is left out: whether a class satisfies one instance of it is
+    /// only known from its members.
+    fn record_declared_parents(
+        &mut self,
+        child: Base,
+        extends: Option<&Ident>,
+        implements: &[TypeRef],
+    ) {
+        let mut parents = Vec::new();
+        if let Some(base) = extends {
+            let name = self.declared_name(&base.name, base.span);
+            parents.extend(self.class_id(&name).map(Base::Class));
+        }
+        for named in implements {
+            let name = self.declared_name(&named.name, named.span);
+            // `implements` also names abstract classes.
+            if let Some(class) = self.class_id(&name) {
+                parents.push(Base::Class(class));
+            } else if let Some(contract) = self.contract_id(&name)
+                && named.arguments.is_empty()
+            {
+                parents.push(Base::Contract(contract));
+            }
+        }
+        self.declared_parents.insert(child, parents);
+    }
+
+    /// The name a declaration is registered under, for one written at `at`.
+    fn declared_name(&self, name: &str, at: Span) -> String {
+        let imported = self
+            .imported
+            .get(&at.file)
+            .and_then(|names| names.get(name));
+        match imported {
+            Some(original) => original
+                .rsplit_once("::")
+                .map_or(original.as_str(), |(_, member)| member)
+                .to_string(),
+            None => name.to_string(),
+        }
+    }
+
+    /// Whether a union member adds nothing beside `other`.
+    fn member_covered(&self, member: Base, other: Base) -> bool {
+        Type::of(other).accepts(Type::of(member)) || self.declared_subtype(member, other)
+    }
+
+    /// Whether every value of `member` is one of `other`. Between classes and
+    /// contracts only the declarations answer, so that a union or an
+    /// intersection means the same wherever it is first written.
+    fn declared_subtype(&self, member: Base, other: Base) -> bool {
+        if let Base::Intersection(id) = member {
+            return self.intersections.get(id as usize).is_some_and(|members| {
+                members
+                    .iter()
+                    .any(|&part| part == other || self.declared_subtype(part, other))
+            });
+        }
+        let nominal = match member {
+            Base::Class(_) | Base::Contract(_) => member,
+            Base::Instance(id) => match self.generic_instances.get(id as usize) {
+                Some(instance) => Base::Class(instance.class),
+                None => return false,
+            },
+            Base::ContractInstance(id) => match self.contract_instances.get(id as usize) {
+                Some(instance) => Base::Contract(instance.contract),
+                None => return false,
+            },
+            _ => return self.is_subclass_of(Type::of(member), Type::of(other)),
+        };
+        if !matches!(other, Base::Class(_) | Base::Contract(_)) {
+            return false;
+        }
+        let mut seen = HashSet::new();
+        let mut pending = vec![nominal];
+        while let Some(base) = pending.pop() {
+            if base == other {
+                return true;
+            }
+            if !seen.insert(base) {
+                continue;
+            }
+            match (self.declared_parents.get(&base), base) {
+                (Some(parents), _) => pending.extend(parents),
+                // A class of the language has no declaration to read.
+                (None, Base::Class(id)) => {
+                    let class = &self.classes[id as usize];
+                    pending.extend(class.base.map(Base::Class));
+                    pending.extend(class.contracts.iter().map(|&id| Base::Contract(id)));
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
+    /// Removes the members of a union that others already cover, recording
+    /// the decision for lowering.
+    fn reduce_union(&mut self, bases: &mut Vec<Base>) {
+        let mut written = bases.clone();
+        written.sort_unstable();
+        if let Some(reduced) = self.union_reductions.get(&written) {
+            bases.clone_from(reduced);
+            return;
+        }
+        // The complete Boolean value domain is exactly `{true, false}`.
+        // Keep a lone Boolean singleton precise, but canonicalize the pair
+        // to Boolean and absorb Boolean singletons when the primitive is
+        // already present.
+        let boolean_values: Vec<bool> = bases
+            .iter()
+            .filter_map(|base| match *base {
+                Base::Singleton(id) => self.singleton_values.get(id as usize).and_then(|value| {
+                    if value.type_identity == "Boolean" {
+                        match value.value {
+                            crate::constant_value::ConstValue::Boolean(value) => Some(value),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    }
+                }),
+                _ => None,
+            })
+            .collect();
+        if bases.contains(&Base::Boolean)
+            || (boolean_values.contains(&true) && boolean_values.contains(&false))
+        {
+            bases.retain(|base| {
+                !matches!(base, Base::Singleton(id) if self.singleton_values.get(*id as usize).is_some_and(|value| value.type_identity == "Boolean"))
+            });
+            if !bases.contains(&Base::Boolean) {
+                bases.push(Base::Boolean);
+            }
+        }
+
+        let snapshot = bases.clone();
+        bases.retain(|&candidate| {
+            !snapshot
+                .iter()
+                .any(|&other| other != candidate && self.member_covered(candidate, other))
+        });
+        Self::sort_bases(bases);
+        self.union_reductions.insert(written, bases.clone());
     }
 
     /// Canonical join used for values readable through every branch of a
@@ -16224,40 +16432,7 @@ impl<'a> Checker<'a> {
                 charged += 1;
             }
         }
-        let boolean_values: Vec<bool> = bases
-            .iter()
-            .filter_map(|base| match *base {
-                Base::Singleton(id) => self.singleton_values.get(id as usize).and_then(|value| {
-                    if value.type_identity == "Boolean" {
-                        match value.value {
-                            crate::constant_value::ConstValue::Boolean(value) => Some(value),
-                            _ => None,
-                        }
-                    } else {
-                        None
-                    }
-                }),
-                _ => None,
-            })
-            .collect();
-        if bases.contains(&Base::Boolean)
-            || (boolean_values.contains(&true) && boolean_values.contains(&false))
-        {
-            bases.retain(|base| {
-                !matches!(base, Base::Singleton(id) if self.singleton_values.get(*id as usize).is_some_and(|value| value.type_identity == "Boolean"))
-            });
-            if !bases.contains(&Base::Boolean) {
-                bases.push(Base::Boolean);
-            }
-        }
-        let snapshot = bases.clone();
-        bases.retain(|&candidate| {
-            !snapshot.iter().any(|&other| {
-                other != candidate
-                    && (Type::of(other).accepts(Type::of(candidate))
-                        || self.is_subclass_of(Type::of(candidate), Type::of(other)))
-            })
-        });
+        self.reduce_union(&mut bases);
         Self::sort_bases(&mut bases);
         let base = match bases.as_slice() {
             [] => Base::Null,
@@ -20240,9 +20415,12 @@ impl<'a> Checker<'a> {
             .map(|binding| binding.statement_index)
             .collect();
 
+        let outer_bodies = std::mem::take(&mut self.branch_bodies);
         for &i in &order {
             if let Some(stmt) = statements.get(scope.bindings[i].statement_index) {
+                self.branch_bodies.push(scope.bindings[i].span);
                 self.check_stmt(stmt);
+                self.branch_bodies.pop();
             }
         }
 
@@ -20279,6 +20457,7 @@ impl<'a> Checker<'a> {
             self.check_stmt(stmt);
         }
 
+        self.branch_bodies = outer_bodies;
         self.local_class_names.truncate(locals_at_entry);
         self.local_class_marks.pop();
         let escaping = std::mem::replace(&mut self.pending_throws, outer_pending);
@@ -20366,6 +20545,12 @@ impl<'a> Checker<'a> {
     /// are checked, and the statement's position is exactly where its
     /// block scope begins.
     fn check_local_class(&mut self, decl: &ClassDecl) {
+        self.scopes.seal();
+        self.check_sealed_local_class(decl);
+        self.scopes.unseal();
+    }
+
+    fn check_sealed_local_class(&mut self, decl: &ClassDecl) {
         // A local class's method bodies are their own function contexts:
         // a `return` inside them is the method's, not the enclosing
         // function's — so they stay out of return-type inference's
@@ -20411,6 +20596,7 @@ impl<'a> Checker<'a> {
             .insert(decl as *const ClassDecl as usize, id);
         self.local_class_names.push((decl.name.name.clone(), id));
         self.register_nested_classes(decl, id);
+        self.record_declared_parents(Base::Class(id), decl.extends.as_ref(), &decl.implements);
 
         // `extends`, resolved the same way `resolve_bases` does it — every
         // name it can refer to is already registered.
@@ -23312,6 +23498,11 @@ impl<'a> Checker<'a> {
             return property.ty;
         }
         let ty = self.member_type(object, &field.name, field.object.span(), false);
+        let object = self
+            .member_views
+            .get(&field.object.span())
+            .copied()
+            .unwrap_or(object);
         let contract_property = match object.base {
             Base::Contract(id) => self.contracts[id as usize]
                 .properties
@@ -24811,7 +25002,16 @@ impl<'a> Checker<'a> {
             Expr::Unary(e) => self.check_unary(e, expected),
             Expr::Binary(e) => self.check_binary(e, expected),
             Expr::Call(e) => {
-                let ty = self.check_call(e, expected);
+                let mut ty = self.check_call(e, expected);
+                // A method a decorator has yet to add has no type to check:
+                // the program is checked again once it exists.
+                if let Expr::Field(field) = &*e.callee
+                    && self
+                        .decorator_provisional_member_accesses
+                        .contains(&field.span)
+                {
+                    ty = expected.unwrap_or(ty);
+                }
                 self.reject_adapter_mutex_captures(e);
                 // Calls may retain or mutate values passed across the call
                 // boundary. Invalidate only paths that actually escape into
@@ -25210,6 +25410,7 @@ impl<'a> Checker<'a> {
         // the branch's, not the enclosing function's — so it stays out of
         // return-type inference's collection too.
         let outer_inferred = self.inferred_returns.take();
+        self.branch_bodies.push(expr.span);
         let result = match &expr.body {
             SpawnBody::Expr(body) => self.check_expr(body),
             SpawnBody::Block(body) => {
@@ -25221,6 +25422,7 @@ impl<'a> Checker<'a> {
                 value
             }
         };
+        self.branch_bodies.pop();
         self.inferred_returns = outer_inferred;
         let thrown = std::mem::replace(&mut self.pending_throws, outer_pending);
         self.spawned_throws.extend(thrown);
@@ -25434,6 +25636,16 @@ impl<'a> Checker<'a> {
                 | (Base::Float(_), Base::Decimal)
         ) {
             return true;
+        }
+        // Up to a contract the value implements: the conversion assignment
+        // already makes, with nothing to check at run time.
+        if matches!(target.base, Base::Contract(_) | Base::ContractInstance(_))
+            && matches!(
+                actual.base,
+                Base::Class(_) | Base::Instance(_) | Base::Contract(_) | Base::ContractInstance(_)
+            )
+        {
+            return self.is_subclass_of(actual, target);
         }
         matches!(
             actual.base,
@@ -26369,6 +26581,11 @@ impl<'a> Checker<'a> {
         {
             self.expected_type = Some(hint);
             left = self.check_expr(&expr.left);
+        }
+        if self.decorator_expansion_mode
+            && (left.base == Base::Dynamic || right.base == Base::Dynamic)
+        {
+            return outer_expected.unwrap_or(Type::DYNAMIC);
         }
         let left = if is_borrowed_scalar_value(left) {
             without_borrowed_scope(left)
@@ -28137,7 +28354,31 @@ impl<'a> Checker<'a> {
             }
             _ => unreachable!("caller filters contract types"),
         };
-        let contract = self.contracts[contract_id as usize].clone();
+        let mut contract = self.contracts[contract_id as usize].clone();
+        // The value is also read as whatever the contract extends, so the
+        // literal provides those members too.
+        for (inherited, subst) in self
+            .transitive_contract_substitutions(contract_id, &substitution)
+            .into_iter()
+            .skip(1)
+        {
+            let inherited = self.contracts[inherited as usize].clone();
+            for mut property in inherited.properties {
+                if contract.properties.iter().all(|p| p.name != property.name) {
+                    property.ty = self.substitute_type(property.ty, &subst);
+                    contract.properties.push(property);
+                }
+            }
+            for mut method in inherited.methods {
+                if contract.method(&method.name).is_none() {
+                    for param in &mut method.params {
+                        param.ty = self.substitute_type(param.ty, &subst);
+                    }
+                    method.returns = self.substitute_type(method.returns, &subst);
+                    contract.methods.push(method);
+                }
+            }
+        }
         let mut provided: HashMap<String, Span> = HashMap::new();
         let mut has_unknown_keys = false;
 
@@ -29776,7 +30017,8 @@ impl<'a> Checker<'a> {
                 "nothing to destructure, so it takes no `(...)`",
                 None,
             );
-        } else if !associated.is_empty() && pattern.bindings.is_empty() {
+        } else if pattern.bindings.is_empty() && associated.iter().any(|f| f.ty != Type::VOID) {
+            // A `Void` payload has nothing to name: `Ok()`.
             let fields: Vec<&str> = associated.iter().map(|f| f.name.as_str()).collect();
             self.error(
                 codes::WRONG_ARGUMENT_COUNT,
@@ -29789,7 +30031,7 @@ impl<'a> Checker<'a> {
                     fields.join(", ")
                 )),
             );
-        } else if associated.len() != pattern.bindings.len() {
+        } else if !pattern.bindings.is_empty() && associated.len() != pattern.bindings.len() {
             self.error(
                 codes::WRONG_ARGUMENT_COUNT,
                 pattern.span,
@@ -30703,7 +30945,18 @@ impl<'a> Checker<'a> {
     /// nullable even when the member itself is not (D7). It only changes
     /// what happens when `object` is nullable — the rest is the same lookup
     /// plain `.` would do, over the narrowed non-null type.
-    fn member_type(&mut self, object: Type, member: &Ident, object_span: Span, safe: bool) -> Type {
+    fn member_type(
+        &mut self,
+        mut object: Type,
+        member: &Ident,
+        object_span: Span,
+        safe: bool,
+    ) -> Type {
+        if let Some(mut view) = self.inherited_member(object, &member.name) {
+            self.read_receiver_as(object_span, view);
+            view.nullable = object.nullable;
+            object = view;
+        }
         if object.is_unknown() {
             return Type::UNKNOWN;
         }
@@ -31725,6 +31978,20 @@ impl<'a> Checker<'a> {
             return Type::of(Base::Enum(enum_id));
         }
 
+        // A payload the expected type makes `Void` may be left out: `Ok()`.
+        let void_payload = expr.args.is_empty()
+            && matches!(&variant.associated[..], [f] if match (f.ty.base, expected.map(|t| t.base)) {
+                (Base::Param(param), Some(Base::EnumInstance(instance))) => {
+                    let instance = &self.enum_instances[instance as usize];
+                    instance.enum_id == enum_id
+                        && self.enums[enum_id as usize]
+                            .type_params
+                            .iter()
+                            .zip(&instance.args)
+                            .any(|(id, arg)| *id == param && *arg == Type::VOID)
+                }
+                _ => false,
+            });
         let params: Vec<ParamInfo> = variant
             .associated
             .iter()
@@ -31732,7 +31999,7 @@ impl<'a> Checker<'a> {
                 name: f.name.clone(),
                 ty: f.ty,
                 open_template_pattern: None,
-                optional: false,
+                optional: void_payload,
                 has_default: false,
                 default: None,
                 variadic: false,
@@ -32364,6 +32631,7 @@ impl<'a> Checker<'a> {
         self.lambda_depth += 1;
         // The body runs when it is called, not inside the block or the top
         // level it is written in.
+        let outer_bodies = std::mem::take(&mut self.branch_bodies);
         let outer_concurrent = std::mem::replace(&mut self.concurrent_depth, 0);
         let outer_main = std::mem::replace(&mut self.in_main_scope, false);
         self.callable_spans.insert(expr.span);
@@ -32587,6 +32855,7 @@ impl<'a> Checker<'a> {
         self.current_function = enclosing_function;
         self.lambda_depth -= 1;
         self.concurrent_depth = outer_concurrent;
+        self.branch_bodies = outer_bodies;
         self.in_main_scope = outer_main;
         if let Some(parent) = enclosing_function {
             self.capability_function_calls
@@ -32620,6 +32889,11 @@ impl<'a> Checker<'a> {
             } else {
                 format!("its methods are: {}", known.join(", "))
             };
+            if let Some(view) =
+                self.inherited_member(Type::of(Base::Contract(id)), &field.name.name)
+            {
+                return self.check_call_through(expr, field, view);
+            }
             self.error(
                 codes::UNKNOWN_MEMBER,
                 field.name.span,
@@ -32676,6 +32950,83 @@ impl<'a> Checker<'a> {
         result
     }
 
+    /// The contract whose `name` a receiver of type `object` has only through
+    /// what its contract implements. The nearest one wins.
+    fn inherited_member(&mut self, object: Type, name: &str) -> Option<Type> {
+        let written = |checker: &Self, base| match base {
+            Base::Contract(id) => Some((id, Vec::new())),
+            Base::ContractInstance(id) => {
+                let instance = &checker.contract_instances[id as usize];
+                Some((instance.contract, instance.args.clone()))
+            }
+            _ => None,
+        };
+        let roots: Vec<(u32, Vec<Type>)> = match object.base {
+            Base::Intersection(id) => self.intersections[id as usize]
+                .iter()
+                .filter_map(|&member| written(self, member))
+                .collect(),
+            base => written(self, base).into_iter().collect(),
+        };
+        let declares = |checker: &Self, id: u32| {
+            let contract = &checker.contracts[id as usize];
+            contract.method(name).is_some() || contract.properties.iter().any(|p| p.name == name)
+        };
+        if roots.iter().any(|&(id, _)| declares(self, id)) {
+            return None;
+        }
+        let mut seen = HashSet::new();
+        let mut pending = VecDeque::from(roots);
+        while let Some((current, arguments)) = pending.pop_front() {
+            if !seen.insert((current, arguments.clone())) {
+                continue;
+            }
+            if declares(self, current) {
+                if arguments.is_empty() {
+                    return Some(Type::of(Base::Contract(current)));
+                }
+                let instance = self.intern_contract_instance(GenericContractInstance {
+                    contract: current,
+                    args: arguments,
+                });
+                return Some(Type::of(Base::ContractInstance(instance)));
+            }
+            let contract = self.contracts[current as usize].clone();
+            let subst: Vec<(u32, Type)> = contract
+                .type_params
+                .iter()
+                .copied()
+                .zip(arguments)
+                .collect();
+            for link in contract.implements {
+                let arguments = link
+                    .args
+                    .iter()
+                    .map(|&arg| self.substitute_type(arg, &subst))
+                    .collect();
+                pending.push_back((link.contract, arguments));
+            }
+        }
+        None
+    }
+
+    /// Records that the receiver at `span` is read as the contract `view`,
+    /// keeping whether it may be absent.
+    fn read_receiver_as(&mut self, span: Span, mut view: Type) {
+        view.nullable = self.expr_types.get(&span).is_some_and(|ty| ty.nullable);
+        self.expr_types.insert(span, view);
+        self.member_views.insert(span, view);
+    }
+
+    fn check_call_through(&mut self, expr: &CallExpr, field: &FieldExpr, view: Type) -> Type {
+        self.read_receiver_as(field.object.span(), view);
+        match view.base {
+            Base::Contract(id) => self.check_contract_call(expr, field, id),
+            Base::ContractInstance(id) => self.check_contract_instance_call(expr, field, id),
+            _ => unreachable!("an inherited member belongs to a contract"),
+        }
+    }
+
     /// `s.m(...)` where `s` is a generic contract instantiation
     /// (`Tagged<String>`, roadmap Phase 7): the contract's own `T` is
     /// substituted by the instantiation's arguments before the signature is
@@ -32707,6 +33058,11 @@ impl<'a> Checker<'a> {
             } else {
                 format!("its methods are: {}", known.join(", "))
             };
+            if let Some(view) =
+                self.inherited_member(Type::of(Base::ContractInstance(inst_id)), &field.name.name)
+            {
+                return self.check_call_through(expr, field, view);
+            }
             self.error(
                 codes::UNKNOWN_MEMBER,
                 field.name.span,
@@ -33271,7 +33627,11 @@ impl<'a> Checker<'a> {
                 [(_, Some(instance))] => {
                     return self.check_contract_instance_call(expr, field, *instance);
                 }
-                [] => {}
+                [] => {
+                    if let Some(view) = self.inherited_member(object, &field.name.name) {
+                        return self.check_call_through(expr, field, view);
+                    }
+                }
                 _ => {
                     let names = contracts
                         .iter()
@@ -35129,11 +35489,10 @@ impl<'a> Checker<'a> {
     /// A branch belongs to a `concurrent` block, or to the scope the
     /// top-level statements of the entry file run in.
     fn require_scope(&mut self, at: Span, what: &str) {
-        if self.concurrent_depth > 0 {
-            return;
-        }
-        if self.in_main_scope {
-            self.starts_root_branch = true;
+        if self.concurrent_depth > 0 || self.in_main_scope {
+            self.starts_root_branch |= self.concurrent_depth == 0;
+            // The bodies on the way there need the scope handed to them.
+            self.nesting_branches.extend(&self.branch_bodies);
             return;
         }
         self.error(
@@ -40782,6 +41141,7 @@ impl<'a> Checker<'a> {
                     object.base,
                     Base::Class(_)
                         | Base::Contract(_)
+                        | Base::ContractInstance(_)
                         | Base::Param(_)
                         | Base::Instance(_)
                         | Base::Intersection(_)
@@ -40803,7 +41163,10 @@ impl<'a> Checker<'a> {
                 // stays gated.
                 if !matches!(
                     object.base,
-                    Base::Class(_) | Base::Contract(_) | Base::Instance(_)
+                    Base::Class(_)
+                        | Base::Contract(_)
+                        | Base::ContractInstance(_)
+                        | Base::Instance(_)
                 ) {
                     self.not_lowered(
                         field.object.span(),
@@ -43188,7 +43551,9 @@ impl<'a> Checker<'a> {
         // The question is whether a `Boolean` slot could hold this value, not
         // whether this value's type could hold a `Boolean`: the second is the
         // widening direction, and it answers yes for `Boolean?`.
-        if Type::BOOLEAN.accepts(actual) {
+        if Type::BOOLEAN.accepts(actual)
+            || (self.decorator_expansion_mode && actual.base == Base::Dynamic)
+        {
             return;
         }
 
@@ -43335,6 +43700,16 @@ impl<'a> Checker<'a> {
     }
 
     fn undeclared(&mut self, ident: &Ident) {
+        if self.scopes.is_sealed_off(&ident.name) {
+            self.error(
+                codes::UNDECLARED_NAME,
+                ident.span,
+                format!("a local class cannot use the local `{}`", ident.name),
+                "a local class captures nothing of the body around it",
+                Some("pass the value through a constructor parameter and a field".into()),
+            );
+            return;
+        }
         if self.default_siblings.contains(&ident.name) {
             self.refused_in_defaults.insert(ident.name.clone());
             self.error(

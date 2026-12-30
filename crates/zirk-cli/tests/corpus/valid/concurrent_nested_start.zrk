@@ -1,0 +1,39 @@
+// A branch started from inside another branch belongs to the same block.
+import { stdout } from std.io;
+
+fn work(number: Int32): Int32 {
+    return number * 2;
+}
+
+fn total(job: Job<Int32>): Int32 {
+    return job.wait() + 1;
+}
+
+fn run(base: Int32): Void {
+    concurrent {
+        inmut first = total(spawn work(base));
+        spawn {
+            inmut inner = spawn work(base + 1);
+            stdout.println(inner.wait());
+        };
+    }
+    stdout.println(first);
+}
+
+run(1);
+concurrent {
+    spawn {
+        spawn {
+            spawn {
+                stdout.println("deep");
+            };
+            stdout.println("middle");
+        };
+        stdout.println("outer");
+    };
+}
+stdout.println("joined");
+spawn {
+    inmut root = spawn work(5);
+    stdout.println(root.wait());
+};

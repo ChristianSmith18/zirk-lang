@@ -588,3 +588,64 @@ fn a_fetched_package_cannot_name_a_path_outside_itself() {
         &["acme.outside", "outside the package"],
     );
 }
+
+#[test]
+fn packaging_warns_about_a_dependency_named_by_a_path() {
+    let root = workspace("path-warning");
+    package(&root, "pre", &answering("sources"));
+    write(
+        &root.join("wrapper/.zkinit"),
+        "project { name: \"acme.wrapper\"; version: \"1.0.0\"; type: package; root: \"src/package.zrk\"; }\ndependencies { acme.pre: { from: \"path:../pre\"; version: \"^1.0\"; } }\n",
+    );
+    write(
+        &root.join("wrapper/src/package.zrk"),
+        "package acme.wrapper;\nshare fn one(): Int32 { return 1; }\n",
+    );
+    let create = |label: &str| {
+        succeed(zirk(&root, "wrapper", &["install"]));
+        let output = zirk(
+            &root,
+            ".",
+            &["package", "create", "wrapper", "--output", label],
+        );
+        let warning = String::from_utf8_lossy(&output.stderr).into_owned();
+        succeed(output);
+        warning
+    };
+
+    let directory = create("directory.zpkg");
+    assert!(
+        directory.contains("`acme.pre` as `path:../pre`, a directory"),
+        "{directory}"
+    );
+
+    // Declaring the same directory does not make the artifact able to read it,
+    // so installing says so.
+    write(
+        &root.join("app/.zkinit"),
+        "project { name: \"app\"; version: \"0.1.0\"; type: application; }\ndependencies { acme.pre: { from: \"path:../pre\"; version: \"^1.0\"; } acme.wrapper: { from: \"path:../directory.zpkg\"; version: \"^1.0\"; } }\n",
+    );
+    let refused = zirk(&root, "app", &["install"]);
+    let message = String::from_utf8_lossy(&refused.stderr);
+    assert!(!refused.status.success());
+    assert!(
+        message.contains("package `acme.wrapper` names `acme.pre` as `path:../pre`"),
+        "{message}"
+    );
+    assert!(!root.join("app/zirk.lock").exists());
+
+    succeed(zirk(
+        &root,
+        ".",
+        &["package", "create", "pre", "--output", "pre.zpkg"],
+    ));
+    write(
+        &root.join("wrapper/.zkinit"),
+        "project { name: \"acme.wrapper\"; version: \"1.0.0\"; type: package; root: \"src/package.zrk\"; }\ndependencies { acme.pre: { from: \"path:../pre.zpkg\"; version: \"^1.0\"; } }\n",
+    );
+    let artifact = create("artifact.zpkg");
+    assert!(
+        artifact.contains("declare `acme.pre` in its own manifest"),
+        "{artifact}"
+    );
+}

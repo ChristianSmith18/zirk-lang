@@ -1,0 +1,25 @@
+import { stdout } from std.io;
+
+fn report(error: Throwable): Void {
+    stdout.println(error.message());
+}
+
+fn serve(context: ServiceContext): Void {
+    context.ready();
+    while true {
+        Timer.sleep(1ms);
+    }
+}
+
+fn quit(context: ServiceContext): Void {
+    context.ready();
+}
+
+fn main(): Void {
+    App.on_background_error = report;
+    application.spawn_service(serve);
+    application.spawn_service(quit);
+    Timer.sleep(20ms);
+}
+
+main();

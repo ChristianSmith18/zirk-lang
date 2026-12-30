@@ -8767,12 +8767,11 @@ fn valid_cast_between_a_class_and_its_base() {
 
 #[test]
 fn valid_cast_between_a_class_and_a_contract() {
-    let output = rejected(
+    accepted(
         "contract Shape {  area(): Int32; }
          class Circle implements Shape { construct() { }  area(): Int32 { return 1; } }
          fn main(): Void { mut c = Circle(); mut s = c as Shape; mut back = <Circle>s; }",
     );
-    assert!(!output.contains(codes::TYPE_MISMATCH.as_str()), "{output}");
 }
 
 #[test]
@@ -13656,8 +13655,8 @@ fn a_strict_value_is_not_modified_through_callbacks_results_or_implicit_calls() 
          fn main(): Void { inmut::strict h = Holder(); inmut other = Holder();
              inmut t = h.text; t[0] = \"X\"; }",
         "fn main(): Void { inmut::strict name = \"abc\";
-             class Holder { text: String = name; }
-             inmut t = Holder().text; t[0] = \"X\"; }",
+             class Holder { text: String; construct(text: String) { this.text = text; } }
+             inmut t = Holder(name).text; t[0] = \"X\"; }",
     ];
     for program in programs {
         let output = rejected(program);
@@ -13749,9 +13748,9 @@ fn a_strict_value_is_followed_into_the_body_that_actually_runs() {
              _equals(other: Key): Boolean { other.text[0] = \"X\"; return true; } }
          fn main(): Void { inmut::strict a = Key(\"abc\"); inmut same = (Key(\"b\"), 1) == (a, 1); }",
         "fn main(): Void { inmut::strict name = \"abc\";
-             class Base { text: String = name; }
-             class Sub extends Base { }
-             inmut t = Sub().text; t[0] = \"X\"; }",
+             class Base { text: String; construct(text: String) { this.text = text; } }
+             class Sub extends Base { construct(text: String) { super(text); } }
+             inmut t = Sub(name).text; t[0] = \"X\"; }",
     ];
     for program in programs {
         let output = rejected(program);
@@ -14874,6 +14873,29 @@ fn a_return_inside_an_inferred_expression_body_asks_for_the_result_type() {
 }
 
 #[test]
+fn a_local_class_cannot_name_a_local_of_the_body_around_it() {
+    for member in [
+        "m(): Int32 { return base; }",
+        "m(b: Int32 = base): Int32 { return b; }",
+        "construct(b: Int32 = base) { _ = b; }",
+        "public v: Int32 = base;",
+    ] {
+        let report = rejected(&format!(
+            "fn main(): Void {{ inmut base: Int32 = 3; class C {{ {member} }} _ = base; }}"
+        ));
+        assert!(
+            report.contains("a local class cannot use the local `base`"),
+            "{member}: {report}"
+        );
+    }
+    accepted_body(
+        "inmut base: Int32 = 3;
+         class C { construct() {} m(b: Int32 = 5): Int32 { inmut base2 = b; return base2; } }
+         _ = C().m() + base;",
+    );
+}
+
+#[test]
 fn a_long_chain_of_lambda_steps_is_checked_once_per_link() {
     // Each link nests one call in the next, so the walk needs more stack than
     // a test thread has.
@@ -14980,6 +15002,89 @@ fn invalid_timer_outside_a_concurrent_scope() {
 }
 
 #[test]
+fn a_union_means_the_same_wherever_it_is_first_written() {
+    let parts = [
+        "contract Named { name(): Int32; }",
+        "class Circle implements Named { construct() {} name(): Int32 { return 1; } }",
+        "class Holder { public v: Named | Circle; construct(v: Named | Circle) { this.v = v; } }",
+        "type Either = Named | Circle;",
+        "class Both { public v: Named & Circle; construct(v: Named & Circle) { this.v = v; } }",
+    ];
+    // With the class covered by the contract, the union is `Named` alone and
+    // its member can be called.
+    // The intersection is `Circle` alone, so it is read as one.
+    for order in [
+        [0, 1, 2, 3, 4],
+        [4, 2, 0, 1, 3],
+        [3, 2, 1, 4, 0],
+        [0, 4, 2, 3, 1],
+    ] {
+        let mut program: Vec<&str> = order.iter().map(|&i| parts[i]).collect();
+        program.push(
+            "fn main(): Void { inmut h = Holder(Circle()); inmut e: Either = h.v;
+                 inmut n: Named = e; _ = n.name();
+                 inmut c: Circle = Both(Circle()).v; _ = c.name(); }",
+        );
+        accepted(&program.join("\n"));
+    }
+}
+
+/// A `Void` success has nothing to write; any other payload is still required.
+#[test]
+fn a_void_payload_may_be_left_out() {
+    let prelude = "enum Failure { Full }";
+    accepted(&format!(
+        "{prelude}
+         fn save(): Result<Void, Failure> {{ return Ok(); }}
+         fn main(): Void {{ match save() {{ Ok() => {{ }} Error(e) => {{ }} }} }}"
+    ));
+    for body in [
+        "fn count(): Result<Int32, Failure> { return Ok(); }",
+        "fn main(): Void { inmut unknown = Ok(); }",
+        "fn count(r: Result<Int32, Failure>): Void { match r { Ok() => { } Error(e) => { } } }",
+        "fn save(): Result<Void, Failure> { return Error(); }",
+    ] {
+        rejected(&format!("{prelude}\n{body}"));
+    }
+}
+
+#[test]
+fn a_contract_is_assignable_only_to_what_it_implements() {
+    accepted(
+        "contract Held<T> { held(): T; }
+         contract Sub<T> implements Held<T> { other(): T; }
+         fn f(s: Sub<Int32>): Held<Int32> { return s; }
+         fn main(): Void { }",
+    );
+    for program in [
+        "contract Root { id(): Int32; } contract Named implements Root { name(): String; }
+         fn f(r: Root): Named { return r; } fn main(): Void { }",
+        "contract Held<T> { held(): T; } contract Sub<T> implements Held<T> { }
+         fn f(s: Sub<Int32>): Held<String> { return s; } fn main(): Void { }",
+        "contract Root { id(): Int32; } contract Named implements Root { }
+         fn f(n: Named?): Root { return n; } fn main(): Void { }",
+    ] {
+        let output = rejected(program);
+        assert!(output.contains(codes::TYPE_MISMATCH.as_str()), "{output}");
+    }
+}
+
+#[test]
+fn an_object_literal_provides_what_the_contract_extends() {
+    let contracts = "contract Root { mut id: Int32; } contract Named implements Root { }";
+    accepted(&format!(
+        "{contracts} fn main(): Void {{ inmut n: Named = {{ id: 1 }}; inmut r: Root = n; _ = r.id; }}"
+    ));
+    let output = rejected(&format!(
+        "{contracts} fn main(): Void {{ inmut n: Named = {{ other: 1 }}; _ = n; }}"
+    ));
+    assert!(
+        output.contains("missing contract property `id`"),
+        "{output}"
+    );
+}
+
+#[test]
 fn a_choice_between_a_function_and_null_is_rejected() {
     for body in [
         "inmut f = true ? ((x: Int32): Int32 => x) : null;",
@@ -14992,6 +15097,26 @@ fn a_choice_between_a_function_and_null_is_rejected() {
             "{body}: {report}"
         );
     }
+}
+
+#[test]
+fn an_inherited_member_keeps_its_type_and_mutability() {
+    let contracts =
+        "contract Held<T> { held(): T; inmut first: T; } contract Sub implements Held<String> { }";
+    accepted(&format!(
+        "{contracts} fn f(s: Sub): String {{ inmut a: String = s.first; _ = a; return s.held(); }} fn main(): Void {{ }}"
+    ));
+    let output = rejected(&format!(
+        "{contracts} fn f(s: Sub): Int32 {{ return s.held(); }} fn main(): Void {{ }}"
+    ));
+    assert!(output.contains(codes::TYPE_MISMATCH.as_str()), "{output}");
+    let output = rejected(&format!(
+        "{contracts} fn f(s: Sub): Void {{ s.first = \"x\"; }} fn main(): Void {{ }}"
+    ));
+    assert!(
+        output.contains(codes::ASSIGN_TO_IMMUTABLE.as_str()),
+        "{output}"
+    );
 }
 
 const BOOM: &str = "class Boom implements Throwable {

@@ -74,6 +74,11 @@ pub(crate) const NATIVE_RAISER: &str = "$raise$";
 /// `main`. No source name begins with `$`.
 pub const UNCAUGHT_REPORT: &str = "$uncaught_report";
 
+/// The raisers for a service callback that returns when nothing stops it,
+/// before and after `ready()`.
+pub const SERVICE_RETURNED_EARLY: &str = "$raise$service_returned_early";
+pub const SERVICE_RETURNED: &str = "$raise$service_returned";
+
 /// Whether `function` raises a native failure, also under the prefix a
 /// precompiled package gives its functions.
 pub fn is_native_raiser(function: &str) -> bool {

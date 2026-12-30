@@ -4,7 +4,7 @@ Ranges describe an ordered interval and are commonly consumed by loops, slicing,
 
 ```zirk
 for index in 0 .. 10 {
-    stdout.println("{index}");
+    println("{index}");
 }
 ```
 
