@@ -691,6 +691,20 @@ impl Executor {
         scope.unfinished += usize::from(unfinished);
     }
 
+    /// Records that the program dropped the handle of `task` where it created
+    /// it: its record is freed when it ends. A scope that keeps outcomes for
+    /// collection keeps this one too.
+    pub fn job_discard(&mut self, task: TaskId) {
+        let Some(tcb) = self.registry.get_mut(task) else {
+            return;
+        };
+        let fail_fast = tcb
+            .parent
+            .and_then(|id| self.scopes.get(id))
+            .is_some_and(|scope| scope.mode == ScopeMode::FailFast);
+        tcb.unheld = fail_fast && !tcb.state.is_terminal();
+    }
+
     /// Makes a timer job owned by `scope`. Ambient timers receive parent
     /// cancellation, but `scope_exit` never waits for their natural result.
     pub fn ambient_timer_register(&mut self, scope: ScopeId, task: TaskId) {
@@ -1021,8 +1035,39 @@ impl Executor {
         let Some(scope) = self.scopes.get_mut(id) else {
             return;
         };
+        let unheld_failure =
+            state == TaskState::Failed && self.registry.get(task).is_some_and(|tcb| tcb.unheld);
         if scope.ambient_timers.contains(&task) {
+            // The close never reads a timer's outcome.
+            if unheld_failure {
+                self.consume(task);
+            }
             return;
+        }
+        // The close reports the failed branch registered first, so of those
+        // nobody holds a handle to only that one has to be kept, and none once
+        // the failure to report is chosen.
+        let mut superseded = None;
+        if unheld_failure {
+            superseded = match scope.unheld_failure {
+                _ if scope.primary_failure.is_some() => Some(task),
+                Some(kept) => {
+                    let first = scope
+                        .branches
+                        .iter()
+                        .find(|&&branch| branch == kept || branch == task);
+                    if first == Some(&task) {
+                        scope.unheld_failure = Some(task);
+                        Some(kept)
+                    } else {
+                        Some(task)
+                    }
+                }
+                None => {
+                    scope.unheld_failure = Some(task);
+                    None
+                }
+            };
         }
         scope.unfinished = scope.unfinished.saturating_sub(1);
         let failed = scope.mode == ScopeMode::FailFast && state == TaskState::Failed;
@@ -1030,6 +1075,32 @@ impl Executor {
             && let Some(owner) = scope.closing.take()
         {
             self.make_ready(owner);
+        }
+        if let Some(superseded) = superseded {
+            self.consume(superseded);
+        }
+    }
+
+    /// Accounts for a freed record of the scope `id`, and drops the freed ids
+    /// from its lists once they are half of them.
+    fn forget_branch(&mut self, id: ScopeId) {
+        let registry = &self.registry;
+        let Some(scope) = self.scopes.get_mut(id) else {
+            return;
+        };
+        // A collecting scope names its branches by position.
+        if scope.mode != ScopeMode::FailFast {
+            return;
+        }
+        scope.released += 1;
+        if scope.released >= 64
+            && scope.released * 2 >= scope.branches.len() + scope.ambient_timers.len()
+        {
+            scope.branches.retain(|&task| registry.get(task).is_some());
+            scope
+                .ambient_timers
+                .retain(|&task| registry.get(task).is_some());
+            scope.released = 0;
         }
     }
 
@@ -1091,7 +1162,7 @@ impl Executor {
             tcb.completion_sequence = Some(completion_sequence);
             let parked = (tcb.state == TaskState::Suspended).then_some(tcb.wait);
             tcb.state = state;
-            if detached && !keep_stack {
+            if (detached && !keep_stack) || (tcb.unheld && state != TaskState::Failed) {
                 tcb.result_consumed = true;
             }
             if !keep_stack {
@@ -1756,8 +1827,10 @@ impl Executor {
         for id in dead {
             if Some(id) == self.root || Some(id) == current {
                 self.reclaimable.push(id);
-            } else {
-                self.registry.remove(id);
+            } else if let Some(tcb) = self.registry.remove(id)
+                && let Some(scope) = tcb.parent
+            {
+                self.forget_branch(scope);
             }
         }
     }
@@ -3383,10 +3456,16 @@ pub(crate) fn registered_tasks() -> usize {
 /// (returns `false`).
 pub fn is_done(target: TaskId) -> bool {
     with_exec(|exec| {
+        // A record is only freed after its task ended.
         exec.registry
             .get(target)
-            .is_some_and(|tcb| tcb.state.is_terminal())
+            .is_none_or(|tcb| tcb.state.is_terminal())
     })
+}
+
+/// Drops the handle of `task`: see [`Executor::job_discard`].
+pub(crate) fn job_discard_current(task: TaskId) {
+    with_exec(|exec| exec.job_discard(task));
 }
 
 /// Waits cooperatively until at least one target completes. Targets remain
@@ -3554,6 +3633,106 @@ mod tests {
             TaskOutcome::Value(v) => v,
             TaskOutcome::Panicked(p) => std::panic::resume_unwind(p),
         }
+    }
+
+    /// A branch of `scope` as a statement `spawn` starts it.
+    fn unheld_branch(scope: ScopeId, body: impl FnOnce() -> usize + Send + 'static) {
+        let task = spawn(body);
+        branch_register_current(scope, task);
+        job_discard_current(task);
+    }
+
+    /// The registry's slots and the ids the scope lists.
+    fn footprint(scope: ScopeId) -> (usize, usize) {
+        with_exec(|exec| {
+            let scope = exec.scopes.get(scope).expect("the scope is open");
+            (
+                exec.registry.slot_count(),
+                scope.branches.len() + scope.ambient_timers.len(),
+            )
+        })
+    }
+
+    #[test]
+    fn a_million_tasks_in_batches_leave_no_records() {
+        run(|| {
+            let scope = scope_enter_current();
+            for batch in 0..1000 {
+                let joined: Vec<TaskId> = (0..500)
+                    .map(|value| {
+                        let task = spawn(move || value);
+                        branch_register_current(scope, task);
+                        task
+                    })
+                    .collect();
+                for _ in 0..500 {
+                    unheld_branch(scope, || 0);
+                }
+                for (value, task) in joined.into_iter().enumerate() {
+                    assert_eq!(await_task(task), value);
+                    assert!(is_done(task), "a freed record still reads as ended");
+                }
+                yield_now();
+                let (slots, listed) = footprint(scope);
+                // The joined half of a batch is freed when the next task ends.
+                assert!(slots <= 1501, "batch {batch}: {slots} slots");
+                assert!(listed <= 2002, "batch {batch}: {listed} ids listed");
+            }
+            while !scope_exit_current(scope) {
+                yield_now();
+            }
+            0
+        });
+    }
+
+    #[test]
+    fn a_dropped_handle_per_iteration_leaves_no_records() {
+        run(|| {
+            let scope = scope_enter_current();
+            for iteration in 0..1_000_000 {
+                unheld_branch(scope, || 0);
+                spawn_background(|| 0).expect("one detached task at a time");
+                yield_now();
+                let (slots, listed) = footprint(scope);
+                assert!(slots <= 4, "iteration {iteration}: {slots} slots");
+                assert!(listed <= 128, "iteration {iteration}: {listed} ids listed");
+            }
+            while !scope_exit_current(scope) {
+                yield_now();
+            }
+            0
+        });
+    }
+
+    #[test]
+    fn failed_unheld_branches_keep_only_the_first_registered() {
+        run(|| {
+            let scope = scope_enter_current();
+            for batch in 0..10 {
+                // Later branches fail first: the earlier one waits a turn more.
+                for turns in [2, 1] {
+                    unheld_branch(scope, move || {
+                        for _ in 0..turns {
+                            yield_now();
+                        }
+                        std::panic::resume_unwind(Box::new(BranchFailure(100 * batch + 3 - turns)))
+                    });
+                }
+                for _ in 0..4 {
+                    yield_now();
+                }
+                let records = with_exec(|exec| exec.registry.len());
+                assert_eq!(records, 2, "the root and the failure to report");
+            }
+            let reported = loop {
+                if let Some(primary) = scope_exit_poll(scope) {
+                    break primary;
+                }
+                yield_now();
+            };
+            assert_eq!(reported, Some(1), "the failure of the first branch");
+            0
+        });
     }
 
     #[test]

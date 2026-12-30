@@ -10506,7 +10506,7 @@ impl<'a> FunctionLowering<'a> {
             if let ast::AssignTarget::Name(name) = &stmt.targets[i]
                 && name.name == "_"
             {
-                self.lower_expr(&stmt.values[i]);
+                self.lower_dropped(&stmt.values[i]);
                 temps.push(None);
                 continue;
             }
@@ -10574,7 +10574,7 @@ impl<'a> FunctionLowering<'a> {
             // (`Checker::check_assign`'s own `_` handling never declared
             // one), which is exactly the point (roadmap Phase 4a).
             ast::AssignTarget::Name(name) if name.name == "_" => {
-                self.lower_expr(&stmt.value);
+                self.lower_dropped(&stmt.value);
             }
             ast::AssignTarget::Slice(slice) => {
                 self.lower_slice_assign(slice, Some(&stmt.value), None, stmt.span);
@@ -19215,6 +19215,25 @@ impl<'a> FunctionLowering<'a> {
     }
 
     /// `spawn expr` / `spawn { block }` in expression position.
+    /// Lowers an expression whose value the program drops. A job handle
+    /// dropped by the expression that creates it can never be named again, so
+    /// the runtime is told to keep nothing for it.
+    fn lower_dropped(&mut self, expr: &ast::Expr) {
+        let creates_job = matches!(expr, ast::Expr::Spawn(_))
+            || matches!(expr, ast::Expr::Call(call) if self.is_timer_call(call));
+        let value = match expr {
+            ast::Expr::Spawn(spawn) => self.lower_spawn(spawn),
+            ast::Expr::Call(call) if self.is_timer_call(call) => {
+                self.lower_timer_call(call, expr.span())
+            }
+            _ => self.lower_expr(expr),
+        };
+        // `Timer.sleep` is a timer call that produces no handle.
+        if creates_job && self.type_of_operand(value) == IrType::Job {
+            self.emit_effect(InstKind::JobDiscard { job: value }, expr.span());
+        }
+    }
+
     fn lower_spawn(&mut self, expr: &ast::SpawnExpr) -> Operand {
         let body = match &expr.body {
             ast::SpawnBody::Expr(inner) => BranchBody::Expr(inner),
@@ -41065,13 +41084,13 @@ impl<'a> FunctionLowering<'a> {
             // statements: recognized before any arm that would resolve the
             // receiver (`Timer` is not a value; `method_of` would panic).
             ast::Expr::Call(e) if self.is_timer_call(e) => {
-                self.lower_timer_call(e, expr.span());
+                self.lower_dropped(expr);
             }
             ast::Expr::Call(e) if self.is_job_method_call(e) => {
                 self.lower_job_method_call(e, expr.span());
             }
-            ast::Expr::Spawn(s) => {
-                self.lower_spawn(s);
+            ast::Expr::Spawn(_) => {
+                self.lower_dropped(expr);
             }
             // `.write(v)` as a bare statement (roadmap Phase 4e) — checked
             // ahead of the later "void call by name" arm below, whose own

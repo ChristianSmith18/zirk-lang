@@ -8973,6 +8973,17 @@ fn verify_instruction(
                 ));
             }
         }
+        InstKind::JobDiscard { job } => {
+            expect(inst.ty, IrType::Void, position, "JobDiscard", report);
+            if let Some(ty) = type_of(job)
+                && ty != IrType::Job
+            {
+                report(format!(
+                    "{position}: JobDiscard's operand is {}, expected Job",
+                    ty.as_str()
+                ));
+            }
+        }
         InstKind::ScopeOutcomeWaitTake {
             scope,
             ordinal_slot,
