@@ -872,6 +872,12 @@ impl Executor {
 
     /// Advances the join-or-cancel-and-clean protocol for `scope`.
     pub fn scope_exit(&mut self, scope: ScopeId) -> ScopeExit {
+        self.scope_exit_with_branches(scope).0
+    }
+
+    /// `scope_exit`, handing over the branches of the scope it closed. They
+    /// are moved out of the closed scope, so asking for them costs nothing.
+    fn scope_exit_with_branches(&mut self, scope: ScopeId) -> (ScopeExit, Vec<TaskId>) {
         let (branches, ambient_timers, mode) = {
             let scope_tcb = self.scopes.get(scope).expect("unknown scope");
             (
@@ -936,14 +942,15 @@ impl Executor {
             })
         });
         if !all_clean {
-            return ScopeExit::Pending;
+            return (ScopeExit::Pending, Vec::new());
         }
 
         let scope_tcb = self.scopes.remove(scope).expect("scope exists");
-        ScopeExit::Complete {
+        let exit = ScopeExit::Complete {
             primary_failure: scope_tcb.primary_failure,
             suppressed: scope_tcb.suppressed,
-        }
+        };
+        (exit, scope_tcb.branches)
     }
 
     /// Spawns `body` as the root task, runs the loop until the root and every
@@ -2563,7 +2570,7 @@ const SUPPRESSED_BEFORE_CLOSE: usize = 32;
 /// primary failure's exception pointer (as bits) to re-raise, or `None` inside
 /// the `Some` when every branch finished normally.
 pub fn scope_exit_poll(scope: ScopeId) -> Option<Option<usize>> {
-    let (branches, exit) = with_exec(|exec| {
+    let (exit, branches) = with_exec(|exec| {
         let scope_state = exec
             .scopes
             .get(scope)
@@ -2571,7 +2578,7 @@ pub fn scope_exit_poll(scope: ScopeId) -> Option<Option<usize>> {
         if scope_state.mode != ScopeMode::FailFast {
             fatal("fail-fast scope exit used with a collect-all scope");
         }
-        (scope_state.branches.clone(), exec.scope_exit(scope))
+        exec.scope_exit_with_branches(scope)
     });
     match exit {
         ScopeExit::Pending => None,
@@ -2622,7 +2629,7 @@ pub(crate) fn suppress(thrown: usize, other: usize) {
 /// the order they were started.
 pub(crate) fn scope_abandon_current(scope: ScopeId) -> Vec<usize> {
     loop {
-        let branches = with_exec(|exec| {
+        with_exec(|exec| {
             let state = exec
                 .scopes
                 .get(scope)
@@ -2637,9 +2644,10 @@ pub(crate) fn scope_abandon_current(scope: ScopeId) -> Vec<usize> {
                 }
             }
             exec.request_scope_cancel(scope);
-            branches
         });
-        if let ScopeExit::Complete { .. } = with_exec(|exec| exec.scope_exit(scope)) {
+        if let (ScopeExit::Complete { .. }, branches) =
+            with_exec(|exec| exec.scope_exit_with_branches(scope))
+        {
             return take_failures(&branches);
         }
         park_in_scope_exit(scope);
