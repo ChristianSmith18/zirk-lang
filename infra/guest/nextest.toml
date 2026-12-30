@@ -1,0 +1,34 @@
+# One process per test: LLVM keeps process-wide state, so the suite is serial inside a process
+# but can run several processes at once.
+[profile.platform]
+fail-fast = false
+# A second attempt separates a real failure from a port or a deadline lost to another process.
+# nextest reports a test that needs it as flaky.
+retries = 1
+slow-timeout = { period = "120s", terminate-after = 8 }
+failure-output = "immediate-final"
+success-output = "never"
+status-level = "slow"
+final-status-level = "flaky"
+
+[profile.platform.junit]
+path = "junit.xml"
+
+# These measure time or depend on short deadlines, so nothing else runs beside them.
+[[profile.platform.overrides]]
+filter = '''
+binary(/_bench$/) | binary(=executor_model) | binary(=executor_cancel_model) | binary(=cli_os_signals)
+| (package(zirk-fuzz) & binary(=limits))
+| test(/(^|::)(hostile_peer_tests|http3_hostile_tests|limits_tests|executor|[a-z_]*_bench)::/)
+'''
+threads-required = "num-test-threads"
+
+# Starts four compilers of its own.
+[[profile.platform.overrides]]
+filter = 'test(/^the_valid_corpus_matches_in_release_builds$/)'
+threads-required = 4
+
+# One test that walks a whole corpus takes far longer than any other.
+[[profile.platform.overrides]]
+filter = 'test(/^(the_valid_corpus|demos_and_examples)_/)'
+slow-timeout = { period = "300s", terminate-after = 10 }
