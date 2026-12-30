@@ -6591,7 +6591,7 @@ impl<'a> Parser<'a> {
     /// it. Anything else, such as `a < b && c > (d)`, is left to the
     /// comparison operators.
     fn generic_call_ahead(&self) -> bool {
-        if !matches!(self.peek(), TokenKind::Lt) {
+        if !matches!(self.peek(), TokenKind::Lt) || !self.angles_close_ahead() {
             return false;
         }
         // The list is read by the type grammar itself, on a copy of the parser
@@ -6630,6 +6630,45 @@ impl<'a> Parser<'a> {
                     && matches!(probe.peek_at(1), TokenKind::Keyword(Keyword::Type))
                     && matches!(probe.peek_at(2), TokenKind::LParen)))
             && !probe.sink.has_errors()
+    }
+
+    /// Whether the `<` here has its `>` within reach. Without one there is
+    /// no list to read, and finding that out stays linear in the length of the
+    /// file even where every `<` is a comparison.
+    fn angles_close_ahead(&self) -> bool {
+        let (mut angles, mut groups) = (0_i32, 0_usize);
+        // Nothing but `name <` so far: a run of those past the nesting limit
+        // is reported as such, whether or not it ever closes.
+        let mut only_openers = true;
+        for offset in 0..LONGEST_TYPE_ARGUMENT_LIST {
+            only_openers &= matches!(
+                self.peek_at(offset),
+                TokenKind::Lt | TokenKind::Identifier(_)
+            );
+            if only_openers && angles > MAX_NESTING as i32 {
+                return true;
+            }
+            match self.peek_at(offset) {
+                TokenKind::Lt => angles += 1,
+                TokenKind::Gt => angles -= 1,
+                TokenKind::Shr => angles -= 2,
+                TokenKind::LParen | TokenKind::LBracket | TokenKind::LBrace => groups += 1,
+                TokenKind::RParen | TokenKind::RBracket | TokenKind::RBrace => {
+                    // A list cannot close what was opened before it.
+                    let Some(open) = groups.checked_sub(1) else {
+                        return false;
+                    };
+                    groups = open;
+                }
+                TokenKind::Semicolon if groups == 0 => return false,
+                TokenKind::Eof => return false,
+                _ => {}
+            }
+            if angles <= 0 {
+                return true;
+            }
+        }
+        false
     }
 
     /// The `end` and `step` of a slice after the first `:` was consumed:
@@ -6832,6 +6871,9 @@ enum ClassMember {
     /// A nested class: `class` (static) or `inner class`.
     Class(ClassDecl),
 }
+
+/// How many tokens a type argument list written in an expression may span.
+const LONGEST_TYPE_ARGUMENT_LIST: usize = 4_096;
 
 /// How many operators one chain may have. The tools that compile run with a
 /// stack that holds this many levels.
