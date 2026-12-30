@@ -245,9 +245,9 @@ impl RequestDispatch {
         if timeout.is_zero() || !crate::executor::in_executor_task() {
             return Err(HttpRuntimeError::InvalidRequest);
         }
-        let started = std::time::Instant::now();
         let response = handler(request);
-        if started.elapsed() >= timeout {
+        // The protocol side reads the clock.
+        if self.expired.load(std::sync::atomic::Ordering::Acquire) {
             return Err(HttpRuntimeError::Timeout);
         }
         if crate::executor::current_task_cancel_requested() {
@@ -6515,6 +6515,7 @@ fn serve_http2_offloaded(
                     DEFAULT_HTTP_SERVER_TIMEOUTS.response_idle,
                     transfer_timeout,
                     &limits,
+                    &LastServer::default(),
                 )
                 .await
                 {
@@ -6742,11 +6743,13 @@ fn serve_http2_many_offloaded(
     let headers_tx: Http2ShutdownSignal = Arc::new(std::sync::Mutex::new(Some(headers_tx)));
     let activity = Activity::new();
     let admissions = Arc::clone(&activity);
+    let last_server = Arc::new(LastServer::default());
     let server = crate::network_future::spawn_on_reactor(async move {
         let service = hyper::service::service_fn(move |request: Request<hyper::body::Incoming>| {
             let request_tx = request_tx.clone();
             let shutdown_tx = Arc::clone(&shutdown_tx);
             let admitted = Arc::clone(&admitted);
+            let last_server = Arc::clone(&last_server);
             let headers_tx = Arc::clone(&headers_tx);
             let stream = admissions.admit();
             let tracked = |response: Response<_>| {
@@ -6768,6 +6771,7 @@ fn serve_http2_many_offloaded(
                         timeouts.response_idle,
                         transfer_timeout,
                         &limits,
+                        &last_server,
                     )
                     .await
                     {
@@ -7108,10 +7112,12 @@ where
     let (request_tx, mut request_rx) = tokio::sync::mpsc::channel(1);
     let oversized = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let oversized_for_service = Arc::clone(&oversized);
+    let server = Arc::new(LastServer::default());
     let service = hyper::service::service_fn(move |request: Request<hyper::body::Incoming>| {
         let request_tx = request_tx.clone();
         let oversized = Arc::clone(&oversized_for_service);
         let kept = kept_for_service.clone();
+        let server = Arc::clone(&server);
         let in_flight = kept.as_ref().map(|kept| kept.arrive());
         async move {
             let parsed = if oversized.load(std::sync::atomic::Ordering::Acquire) {
@@ -7123,6 +7129,7 @@ where
                     timeouts.response_idle,
                     transfer_timeout,
                     &limits,
+                    &server,
                 )
                 .await
             };
@@ -7444,12 +7451,51 @@ fn request_authority(
         .filter(|authority| !authority.as_str().contains('@'))
 }
 
+/// The server that the last request of a connection named, which the next one
+/// nearly always names again.
+#[derive(Default)]
+struct LastServer(
+    std::sync::Mutex<
+        Option<(
+            hyper::http::uri::Authority,
+            zirk_runtime_core::http_values::Url,
+        )>,
+    >,
+);
+
+impl LastServer {
+    fn url(
+        &self,
+        secure: bool,
+        authority: hyper::http::uri::Authority,
+        target: &str,
+    ) -> Result<zirk_runtime_core::http_values::Url, HttpRuntimeError> {
+        let mut last = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((named, url)) = &*last
+            && named.as_str() == authority.as_str()
+            && let Some(url) = url.with_target(target)
+        {
+            return Ok(url);
+        }
+        let scheme = if secure { "https" } else { "http" };
+        let whole = [scheme, "://", authority.as_str(), target].concat();
+        let url = zirk_runtime_core::http_values::Url::parse(&whole)
+            .map_err(|_| HttpRuntimeError::InvalidRequest)?;
+        *last = Some((authority, url.clone()));
+        Ok(url)
+    }
+}
+
 async fn parse_incoming_request(
     request: Request<hyper::body::Incoming>,
     secure: bool,
     body_idle_timeout: Duration,
     body_timeout: Duration,
     limits: &ServerLimits,
+    server: &LastServer,
 ) -> Result<HttpRequestValues, HttpRuntimeError> {
     let method = match request.method().as_str() {
         "GET" => zirk_runtime_core::http_values::HttpMethod::Get,
@@ -7476,12 +7522,9 @@ async fn parse_incoming_request(
         && request.body().size_hint().lower() > limits.body_bytes as u64;
     let authority = request_authority(request.uri(), request.headers())
         .ok_or(HttpRuntimeError::InvalidRequest)?;
-    let scheme = if secure { "https" } else { "http" };
     let uri = request.uri();
     let target = uri.path_and_query().map_or("/", |value| value.as_str());
-    let whole = [scheme, "://", authority.as_str(), target].concat();
-    let url = zirk_runtime_core::http_values::Url::parse(&whole)
-        .map_err(|_| HttpRuntimeError::InvalidRequest)?;
+    let url = server.url(secure, authority, target)?;
     let (parts, mut body) = request.into_parts();
     let headers = Headers::received(parts.headers).map_err(|_| HttpRuntimeError::InvalidRequest)?;
     headers
