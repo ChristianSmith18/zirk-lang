@@ -1382,6 +1382,35 @@ fn build_portable_framework_metadata(
     Ok(metadata)
 }
 
+/// What a consumer of the artifact has to know about a dependency named by a
+/// path on this machine: only the package's own files travel with it.
+fn path_dependency_warning(
+    package: &str,
+    dependency: &crate::project::Dependency,
+) -> Option<String> {
+    use crate::project::DependencySource;
+    let (DependencySource::Local(path) | DependencySource::Vendored(path)) = &dependency.source
+    else {
+        return None;
+    };
+    let name = &dependency.name;
+    let locator = crate::project::dependency_locator(&dependency.source);
+    Some(
+        if path
+            .extension()
+            .is_some_and(|extension| extension == "zpkg")
+        {
+            format!(
+                "`{package}` names `{name}` as `{locator}`, which is not part of the artifact: a consumer has to declare `{name}` in its own manifest with that same `from`"
+            )
+        } else {
+            format!(
+                "`{package}` names `{name}` as `{locator}`, a directory that a consumer of the artifact cannot resolve: name a `.zpkg` of `{name}`, or publish it and declare it from a registry or a Git repository"
+            )
+        },
+    )
+}
+
 #[cfg(feature = "backend")]
 pub fn create_from_project(root: &Path, output: &Path) -> Result<VerifiedArtifact, ProjectError> {
     let manifest_path = crate::project::discover(root).ok_or_else(|| {
@@ -1541,6 +1570,16 @@ pub fn create_from_project(root: &Path, output: &Path) -> Result<VerifiedArtifac
         }
     }
     artifact_manifest.generators.clear();
+    for warning in artifact_manifest
+        .dependencies
+        .values()
+        .filter_map(|dependency| path_dependency_warning(&manifest.name, dependency))
+    {
+        eprintln!(
+            "warning: {}",
+            zirk_runtime_core::display::escape_display(&warning)
+        );
+    }
     let manifest_bytes = crate::project::format_manifest(&artifact_manifest).into_bytes();
     let api_bytes = serde_json::to_vec(&api)
         .map_err(|error| ProjectError(format!("could not encode public API: {error}")))?;
