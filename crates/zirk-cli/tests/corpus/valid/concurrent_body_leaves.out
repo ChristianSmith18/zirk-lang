@@ -1,0 +1,69 @@
+released binding
+released job
+caught body
+inner finally
+released job
+caught thrown
+finished before return
+returned
+finished round 0
+finished round 1
+out of the loop
+caught branch
+cleanup of job
+caught body
+suppressed job failed too
+shielded job
+caught body
+released inner job
+released outer job
+caught inner body
+released other thunk
+released job of the cancelled
+timeout
+released binding
+released job
+caught body
+inner finally
+released job
+caught thrown
+finished before return
+returned
+finished round 0
+finished round 1
+out of the loop
+caught branch
+cleanup of job
+caught body
+suppressed job failed too
+shielded job
+caught body
+released inner job
+released outer job
+caught inner body
+released other thunk
+released job of the cancelled
+timeout
+released binding
+released job
+caught body
+inner finally
+released job
+caught thrown
+finished before return
+returned
+finished round 0
+finished round 1
+out of the loop
+caught branch
+cleanup of job
+caught body
+suppressed job failed too
+shielded job
+caught body
+released inner job
+released outer job
+caught inner body
+released other thunk
+released job of the cancelled
+timeout
