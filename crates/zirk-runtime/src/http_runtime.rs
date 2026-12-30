@@ -36,6 +36,7 @@ use zirk_runtime_core::http_values::{
 };
 use zirk_runtime_core::network_policy::EffectiveNetworkGrant;
 
+use crate::network_future::ConnectionPlace;
 use crate::network_transport::{
     NegotiatedHttpProtocol, NetworkTransportError, TcpStream, TlsClientStream, TlsServerStream,
 };
@@ -5921,7 +5922,19 @@ fn serve_kept_http1(
     reuse: crate::http_reuse::Reuse,
     handler: impl Fn(HttpRequestValues) -> HttpResponseValues + Clone + Send + 'static,
 ) -> Result<(), HttpRuntimeError> {
+    let (place, stream) = match stream {
+        HttpServerIo::Plain(stream) => {
+            let place = ConnectionPlace::take();
+            let stream = place
+                .adopt(stream)
+                .map_err(|_| HttpRuntimeError::Transport)?;
+            (place, HttpServerIo::Plain(stream))
+        }
+        // Its handshake is over, so it is left where it began.
+        tls => (ConnectionPlace::first(), tls),
+    };
     serve_http1_requests(
+        &place,
         stream,
         secure,
         HttpTimeouts {
@@ -7058,6 +7071,7 @@ fn serve_http1_request(
 ) -> Result<(), HttpRuntimeError> {
     let mut handler = Some(handler);
     serve_http1_requests(
+        &ConnectionPlace::first(),
         stream,
         secure,
         timeouts,
@@ -7075,6 +7089,7 @@ fn serve_http1_request(
 /// Serves one request, or several when the connection is `kept`. `next_handler`
 /// is called once for each.
 fn serve_http1_requests<H>(
+    place: &ConnectionPlace,
     stream: HttpServerIo,
     secure: bool,
     timeouts: HttpTimeouts,
@@ -7178,7 +7193,7 @@ where
         service,
     );
     let clock = kept.clone();
-    let connection_task = crate::network_future::spawn_on_reactor(async move {
+    let connection_task = place.spawn(async move {
         let mut connection = std::pin::pin!(connection);
         let Some(clock) = clock else {
             return connection.await.map_err(|_| HttpRuntimeError::Protocol);

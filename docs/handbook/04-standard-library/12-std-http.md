@@ -1080,6 +1080,9 @@ fn main(): Void { }
 Returning `HTTPResponse` directly is lifted into the expected successful result.
 Route handlers run on their owning Zirk task. HTTP/2 framing and flow control
 run on the native reactor, with bounded request transfers to that task.
+On a machine with four processors or more, a second native reactor shares the
+kept HTTP/1.1 connections without TLS once a server has several of them. It
+needs no configuration, and handlers still run on one thread.
 HTTP/2 route handlers run in independently cancelable child tasks, bounded to
 eight per connection. Disconnect and drain cancellation propagate to those
 tasks at cooperative safe points. An uncaught `Throwable` from a route or
