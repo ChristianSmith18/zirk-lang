@@ -102,6 +102,27 @@ Current high-impact delivery limits include:
 
 - One chain of operators, `|>` included, holds at most 1,000 of them.
 
+- Some ordinary forms are reported as errors for now:
+  - a closure cannot write a local variable of the function around it. The
+    specification lets closures share it; until then keep the state in an object;
+  - a static field holds no state: it is evaluated at each read, and writing to
+    it, or changing a collection through it, is an error;
+  - `...` does not spread a `String`, a `Set`, or a `Map`;
+  - a union of literals, such as `"red" | "blue"`, cannot be the element of a
+    `Set` or the key of a `Map`;
+  - `pick([1])` cannot infer the `T` of `fn pick<T>(xs: List<T>)` from a literal.
+    Write `pick<Int32>([1])` or pass a variable of the list type.
+
+- `private` on a constructor is accepted but not enforced.
+
+- An instance of a class inside an `Object` prints as `<object>`, without the
+  text its class defines.
+
+- On Windows, ending `zirk run` from outside does not end the program it started.
+
+- A function of the application that a dependency receives and calls runs with
+  the identity and the approvals of the application.
+
 - Decorators remain a partial implementation of the normative contract. The
   [support matrix](../../DECORATOR_SUPPORT_MATRIX.md) lists the closed typed
   builder/validator catalog and tested backend cells. Arbitrary source/body
