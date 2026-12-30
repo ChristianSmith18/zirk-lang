@@ -1,6 +1,6 @@
 // A redirected destination gets plain, escaped text and whole lines only.
 import { stdout } from std.io;
-import { Color, ColorLevel, Progress, StandardStream, Style, Terminal } from std.terminal;
+import { Color, ColorLevel, Progress, StandardStream, Style, Terminal, TerminalError, TerminalResourceError } from std.terminal;
 
 fn main(): Void {
     stdout.println(Terminal.is_terminal(StandardStream.Stdout));
@@ -36,6 +36,7 @@ fn main(): Void {
         }
         Error(error) => stdout.println(error.to_string());
     }
+    stdout.println(TerminalResourceError(TerminalError.Busy));
     stdout.println("end");
 }
 

@@ -2,7 +2,6 @@ import { HostName, HostPortAddress, IPAddress, IPv4Address, IPv6Address, Network
 import { MXRecord, SRVRecord, TXTRecord } from std.net::dns;
 import { Path } from std.path;
 import { FileError, FileResourceError } from std.fs;
-import { TerminalError, TerminalResourceError } from std.terminal;
 import { stdout } from std.io;
 
 class LabelledPort extends Port {
@@ -59,7 +58,6 @@ fn main(): Void {
     stdout.println(TXTRecord("104.105"));
     stdout.println(Path.of("dir/file.txt"));
     stdout.println(FileResourceError(FileError.NotFound));
-    stdout.println(TerminalResourceError(TerminalError.Busy));
 }
 
 main();

@@ -26,6 +26,8 @@ Classes and collections:
 - Sorts are stable and work on a copy, so a comparison that throws leaves the
   collection as it was.
 - Adjacent string literals are rejected; join them with `+`.
+- Addresses, ports, paths, DNS records, and the errors of the library print their
+  own text, such as `10.0.0.1`, where they printed only a class name.
 - A write to a static field, or a change to a collection held in one, is an
   error: the field held no state, so the write was lost.
 - A default value cannot name a parameter of its own callable.
@@ -72,6 +74,8 @@ Commands and permissions:
   a generic class may hold `Array`, `List`, `Set`, and `Map` fields of its type
   parameters.
 - The pipe operator: `value |> step(argument)`.
+- `Ok()` builds and matches a `Result` whose success is `Void`.
+- `value as Shape` takes a class value up to a contract it implements.
 - A lambda may omit the types that its context gives:
   `list.map((x) => x * 2)`.
 - The formatter and the language server format a range of a file.
