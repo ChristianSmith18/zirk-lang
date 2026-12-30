@@ -1249,6 +1249,10 @@ fn collect_long_call_replacements(
             let Some((head, arguments)) = call_pieces(source, call) else {
                 continue;
             };
+            // There is nothing to put on a line of its own.
+            if arguments.is_empty() {
+                continue;
+            }
             let inner_indent = format!("{line_indent}{}", " ".repeat(INDENT_WIDTH));
             replacements.push(Replacement {
                 start,
@@ -2136,6 +2140,12 @@ mod tests {
             "{formatted}"
         );
         assert_eq!(format("long.zrk", &formatted).unwrap(), formatted);
+    }
+
+    #[test]
+    fn a_long_call_without_arguments_keeps_its_parentheses_together() {
+        let source = "fn main(): Void {\n    return a_receiver_with_a_rather_long_name.and_another_long_name.a_method_that_takes_nothing_at_all_here();\n}\n";
+        assert_eq!(format("empty.zrk", source).unwrap(), source);
     }
 
     #[test]
