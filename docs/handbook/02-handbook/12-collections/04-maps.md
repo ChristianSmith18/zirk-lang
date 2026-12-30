@@ -78,8 +78,8 @@ Unique key/value associations; insertion-order iteration; `K` requires coherent
 mut users: Map<UserId, User> = Map();
 users.set(user.id, user); // Void
 match users.get(id) {
-    Error(_) => stdout.println("absent"),
-    Ok(user) => stdout.println(user.name),
+    Error(_) => println("absent"),
+    Ok(user) => println(user.name),
 }
 
 mut labels: Map<String, Int32> = Map();

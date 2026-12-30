@@ -33,7 +33,7 @@ mut users = [User(name: "Ada")]
 mut alias = users // shares the whole list
 mut first = users[0] // the same User as users[0]
 users[0].name = "Grace" // place write
-stdout.println(first.name) // Grace
+println(first.name) // Grace
 ```
 
 The same expression can be a read or a place. On the left of assignment,

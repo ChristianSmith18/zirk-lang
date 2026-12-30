@@ -38,7 +38,7 @@ is given, so it never reads the host, and it works in the browser. A program can
 also extend `Clock`.
 
 ```zirk
-import { stdout } from std.io;
+import { println } from std.io::stdout;
 import { ManualClock } from std.time;
 
 fn main(): Void {
@@ -46,10 +46,10 @@ fn main(): Void {
         Ok(start) => {
             inmut clock = ManualClock(start);
             clock.advance(1h);
-            stdout.println(Instant.now(clock)); // 2027-01-01T00:30:00+00:00
-            stdout.println(Date.today(clock)); // 2027-01-01
+            println(Instant.now(clock)); // 2027-01-01T00:30:00+00:00
+            println(Date.today(clock)); // 2027-01-01
         }
-        Error(_) => { stdout.println("invalid instant"); }
+        Error(_) => { println("invalid instant"); }
     };
 }
 main();
@@ -63,13 +63,13 @@ and cannot be mixed with `Instant`. `measure` runs a callback and returns a
 callback reaches the caller.
 
 ```zirk
-import { stdout } from std.io;
+import { println } from std.io::stdout;
 import { Clock, Measurement } from std.time;
 
 fn main(): Void {
     inmut measured: Measurement<Int32> = Clock.monotonic.measure((): Int32 => 41 + 1);
-    stdout.println(measured.value);
-    stdout.println(measured.elapsed >= 0s);
+    println(measured.value);
+    println(measured.elapsed >= 0s);
 }
 main();
 ```
@@ -82,16 +82,16 @@ timestamps in different units identify the same instant; nanoseconds retain
 their exact precision.
 
 ```zirk
-import { stdout } from std.io;
+import { println } from std.io::stdout;
 
 fn main(): Void {
     match Instant.from_unix_seconds(0) {
-        Ok(epoch) => stdout.println(epoch);
-        Error(_) => stdout.println("timestamp out of range");
+        Ok(epoch) => println(epoch);
+        Error(_) => println("timestamp out of range");
     };
     match Instant.from_unix_nanoseconds(1500000000) {
-        Ok(value) => stdout.println(value);
-        Error(_) => stdout.println("timestamp out of range");
+        Ok(value) => println(value);
+        Error(_) => println("timestamp out of range");
     };
 }
 main();
@@ -138,11 +138,11 @@ Existing unqualified built-in spellings remain supported.
 ## Timers
 
 ```zirk
-import { stdout } from std.io;
+import { println } from std.io::stdout;
 import { Timer } from std.time;
 
-fn report_timeout(): Void { stdout.println("timeout"); }
-fn refresh_status(): Void { stdout.println("refresh"); }
+fn report_timeout(): Void { println("timeout"); }
+fn refresh_status(): Void { println("refresh"); }
 
 fn main(): Void {
     concurrent {
@@ -168,19 +168,19 @@ scheduling is intentionally an official package rather than `std.time`.
 the task until a tick is due.
 
 ```zirk
-import { stdout } from std.io;
+import { println } from std.io::stdout;
 import { TickerPolicy, TimerError, Timer } from std.time;
 
 fn main(): Void {
     match Timer.ticker(1s, TickerPolicy.FixedRate) {
         Ok(ticker) => {
             match ticker.next() {
-                Ok(tick) => { stdout.println("missed {tick.missed}"); }
-                Error(error) => { stdout.println(error); }
+                Ok(tick) => { println("missed {tick.missed}"); }
+                Error(error) => { println(error); }
             };
             _ = ticker.close();
         }
-        Error(error) => { stdout.println(error); }
+        Error(error) => { println(error); }
     };
 }
 main();
@@ -208,7 +208,7 @@ A resource belongs to one task, so another task cannot call `close()` on it. It
 takes a `closer()` instead:
 
 ```zirk
-import { stdout } from std.io;
+import { println } from std.io::stdout;
 import { TickerPolicy, TimerCloser, Timer } from std.time;
 
 fn stop_later(closer: TimerCloser): Void {
@@ -223,12 +223,12 @@ fn main(): Void {
             concurrent {
                 spawn stop_later(closer);
                 match ticker.next() {
-                    Ok(_) => { stdout.println("tick"); }
-                    Error(error) => { stdout.println(error); } // Closed
+                    Ok(_) => { println("tick"); }
+                    Error(error) => { println(error); } // Closed
                 };
             }
         }
-        Error(error) => { stdout.println(error); }
+        Error(error) => { println(error); }
     };
 }
 main();

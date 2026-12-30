@@ -12808,6 +12808,7 @@ impl<'a> FunctionLowering<'a> {
 
     fn lower_expr(&mut self, expr: &ast::Expr) -> Operand {
         let value = self.lower_expr_as_written(expr);
+        let value = self.read_as_member_view(value, expr.span());
         if let Some(&fit) = self.checked.array_fits.get(&expr.span()) {
             return self.lower_array_fit(value, fit, expr.span());
         }
@@ -12976,6 +12977,22 @@ impl<'a> FunctionLowering<'a> {
             span,
         );
         self.lower_throw_value(object, span);
+    }
+
+    /// The receiver of an inherited member, as the contract that declares it.
+    fn read_as_member_view(&mut self, value: Operand, span: Span) -> Operand {
+        let Some(&view) = self.checked.member_views.get(&span) else {
+            return value;
+        };
+        let expected = self.ir_type(view);
+        match (self.type_of_operand(value), expected) {
+            (actual, _) if actual == expected => value,
+            (IrType::Nullable(from), IrType::Nullable(base)) => {
+                self.widen_nullable_reference(value, from, base, span)
+            }
+            (actual, _) if actual == expected.unwrapped() => value,
+            (_, _) => self.emit(InstKind::Retype(value), expected.unwrapped(), span),
+        }
     }
 
     /// Holds `value` in the pipeline object that makes it an `Iterable<T>`.
@@ -37273,13 +37290,33 @@ impl<'a> FunctionLowering<'a> {
             let object = self.emit(InstKind::Retype(object), IrType::ObjectAny, span);
             let key = self.const_string(&expr.name.name, expr.name.span);
             let property_ty = self.type_of(&ast::Expr::Field(expr.clone()), span);
-            return self.lower_dynamic_object_get_as(
+            // The checker may type the read as one that may be absent, as the
+            // present half of `a?.b` does. The object holds the property as
+            // the contract declares it.
+            let declared_present = matches!(
+                self.type_of(&expr.object, expr.object.span()),
+                IrType::Contract(contract)
+                    if self.checked.contracts[contract as usize]
+                        .properties
+                        .iter()
+                        .any(|property| property.name == expr.name.name
+                            && !property.ty.nullable)
+            );
+            let widened = match property_ty {
+                IrType::Nullable(base) if declared_present => Some(base),
+                _ => None,
+            };
+            let value = self.lower_dynamic_object_get_as(
                 object,
                 key,
-                property_ty,
+                widened.map_or(property_ty, Nullable::inner),
                 &expr.name.name,
                 span,
             );
+            return match widened {
+                Some(base) => self.emit(InstKind::Wrap { base, value }, property_ty, span),
+                None => value,
+            };
         }
 
         if let Some((view_slot, mut path, object_ty)) = self.borrowed_view_field_path(&expr.object)
@@ -38377,8 +38414,30 @@ impl<'a> FunctionLowering<'a> {
             IrType::Contract(id) => {
                 let contract = &self.checked.contracts[id as usize];
                 let method = contract.method(&field.name.name)?;
-                let returns = self.ir_type(method.returns);
-                let params = method.params.iter().map(|p| self.ir_type(p.ty)).collect();
+                // A generic contract's signature is written over its `T`.
+                let substitution: HashMap<u32, Type> = match self
+                    .checked
+                    .expr_types
+                    .get(&field.object.span())
+                    .map(|ty| ty.base)
+                {
+                    Some(Base::ContractInstance(instance)) => contract
+                        .type_params
+                        .iter()
+                        .copied()
+                        .zip(
+                            self.checked.contract_instances[instance as usize]
+                                .args
+                                .iter()
+                                .copied(),
+                        )
+                        .collect(),
+                    _ => HashMap::new(),
+                };
+                let concrete =
+                    |ty| self.ir_type(substitute_specialized_type(self.checked, ty, &substitution));
+                let returns = concrete(method.returns);
+                let params = method.params.iter().map(|p| concrete(p.ty)).collect();
                 let dispatch = SafeDispatch::Contract {
                     contract: id,
                     index: method.index as u32,
@@ -38563,20 +38622,7 @@ impl<'a> FunctionLowering<'a> {
             .copied()
             .filter(|ty| !ty.is_unknown())
         {
-            let ty = self.ir_type(ty);
-            // `a?.b` is read as `a.b` on the present value, which keeps the
-            // span the checker typed as absent too.
-            if let IrType::Nullable(present) = ty
-                && self.present_receivers.contains_key(&expr.object.span())
-                && let IrType::Contract(contract) = self.type_of(&expr.object, expr.object.span())
-                && self.checked.contracts[contract as usize]
-                    .properties
-                    .iter()
-                    .any(|property| property.name == expr.name.name && !property.ty.nullable)
-            {
-                return present.inner();
-            }
-            return ty;
+            return self.ir_type(ty);
         }
         let object_type = self.checked.expr_types.get(&expr.object.span()).copied();
         let contract_instance = object_type.and_then(|ty| match ty.base {
@@ -44707,6 +44753,14 @@ impl<'a> FunctionLowering<'a> {
     /// Total on a verified program. It is derivation, not checking: everything
     /// the checker would have rejected never reaches this point.
     fn type_of(&self, expr: &ast::Expr, _span: Span) -> IrType {
+        if let Some(&view) = self.checked.member_views.get(&expr.span()) {
+            let ty = self.ir_type(view);
+            return if self.present_receivers.contains_key(&expr.span()) {
+                ty.unwrapped()
+            } else {
+                ty
+            };
+        }
         if let Some(&slot) = self.present_receivers.get(&expr.span()) {
             return self.slot_type(slot);
         }

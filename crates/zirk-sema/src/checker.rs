@@ -23,7 +23,7 @@ use crate::types::{
     pending_type,
 };
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 mod contract_defaults;
 mod equality;
@@ -1456,6 +1456,9 @@ pub struct CheckedProgram {
     /// The id of each interned union, keyed by its members as `unions` holds
     /// them.
     pub union_ids: HashMap<Vec<Base>, u32>,
+    /// Receivers of a member their contract inherits, with the contract that
+    /// declares it. Lowering reads the receiver as that one.
+    pub member_views: HashMap<Span, Type>,
     /// Canonical anonymous structural object types.
     pub structural_types: Vec<StructuralType>,
     /// Names of recursive shape placeholders, used to stop recursive type
@@ -3274,6 +3277,7 @@ struct Checker<'a> {
     intersection_reductions: HashMap<Vec<Base>, Vec<Base>>,
     union_reductions: HashMap<Vec<Base>, Vec<Base>>,
     union_ids: HashMap<Vec<Base>, u32>,
+    member_views: HashMap<Span, Type>,
     /// What each class and contract declares it extends or implements, known
     /// before any type is resolved.
     declared_parents: HashMap<Base, Vec<Base>>,
@@ -4424,6 +4428,7 @@ impl<'a> Checker<'a> {
             intersection_reductions: HashMap::new(),
             union_reductions: HashMap::new(),
             union_ids: HashMap::new(),
+            member_views: HashMap::new(),
             declared_parents: HashMap::new(),
             pending_key_types: Vec::new(),
             hashing_enums: Vec::new(),
@@ -5659,6 +5664,7 @@ impl<'a> Checker<'a> {
             intersection_reductions: self.intersection_reductions,
             union_reductions: self.union_reductions,
             union_ids: self.union_ids,
+            member_views: self.member_views,
             structural_types: self.structural_types,
             recursive_shape_names: self.recursive_shape_names,
             singleton_values: self.singleton_values,
@@ -23720,6 +23726,11 @@ impl<'a> Checker<'a> {
             return property.ty;
         }
         let ty = self.member_type(object, &field.name, field.object.span(), false);
+        let object = self
+            .member_views
+            .get(&field.object.span())
+            .copied()
+            .unwrap_or(object);
         let contract_property = match object.base {
             Base::Contract(id) => self.contracts[id as usize]
                 .properties
@@ -31344,7 +31355,18 @@ impl<'a> Checker<'a> {
     /// nullable even when the member itself is not (D7). It only changes
     /// what happens when `object` is nullable — the rest is the same lookup
     /// plain `.` would do, over the narrowed non-null type.
-    fn member_type(&mut self, object: Type, member: &Ident, object_span: Span, safe: bool) -> Type {
+    fn member_type(
+        &mut self,
+        mut object: Type,
+        member: &Ident,
+        object_span: Span,
+        safe: bool,
+    ) -> Type {
+        if let Some(mut view) = self.inherited_member(object, &member.name) {
+            self.read_receiver_as(object_span, view);
+            view.nullable = object.nullable;
+            object = view;
+        }
         if object.is_unknown() {
             return Type::UNKNOWN;
         }
@@ -33277,6 +33299,11 @@ impl<'a> Checker<'a> {
             } else {
                 format!("its methods are: {}", known.join(", "))
             };
+            if let Some(view) =
+                self.inherited_member(Type::of(Base::Contract(id)), &field.name.name)
+            {
+                return self.check_call_through(expr, field, view);
+            }
             self.error(
                 codes::UNKNOWN_MEMBER,
                 field.name.span,
@@ -33333,6 +33360,83 @@ impl<'a> Checker<'a> {
         result
     }
 
+    /// The contract whose `name` a receiver of type `object` has only through
+    /// what its contract implements. The nearest one wins.
+    fn inherited_member(&mut self, object: Type, name: &str) -> Option<Type> {
+        let written = |checker: &Self, base| match base {
+            Base::Contract(id) => Some((id, Vec::new())),
+            Base::ContractInstance(id) => {
+                let instance = &checker.contract_instances[id as usize];
+                Some((instance.contract, instance.args.clone()))
+            }
+            _ => None,
+        };
+        let roots: Vec<(u32, Vec<Type>)> = match object.base {
+            Base::Intersection(id) => self.intersections[id as usize]
+                .iter()
+                .filter_map(|&member| written(self, member))
+                .collect(),
+            base => written(self, base).into_iter().collect(),
+        };
+        let declares = |checker: &Self, id: u32| {
+            let contract = &checker.contracts[id as usize];
+            contract.method(name).is_some() || contract.properties.iter().any(|p| p.name == name)
+        };
+        if roots.iter().any(|&(id, _)| declares(self, id)) {
+            return None;
+        }
+        let mut seen = HashSet::new();
+        let mut pending = VecDeque::from(roots);
+        while let Some((current, arguments)) = pending.pop_front() {
+            if !seen.insert((current, arguments.clone())) {
+                continue;
+            }
+            if declares(self, current) {
+                if arguments.is_empty() {
+                    return Some(Type::of(Base::Contract(current)));
+                }
+                let instance = self.intern_contract_instance(GenericContractInstance {
+                    contract: current,
+                    args: arguments,
+                });
+                return Some(Type::of(Base::ContractInstance(instance)));
+            }
+            let contract = self.contracts[current as usize].clone();
+            let subst: Vec<(u32, Type)> = contract
+                .type_params
+                .iter()
+                .copied()
+                .zip(arguments)
+                .collect();
+            for link in contract.implements {
+                let arguments = link
+                    .args
+                    .iter()
+                    .map(|&arg| self.substitute_type(arg, &subst))
+                    .collect();
+                pending.push_back((link.contract, arguments));
+            }
+        }
+        None
+    }
+
+    /// Records that the receiver at `span` is read as the contract `view`,
+    /// keeping whether it may be absent.
+    fn read_receiver_as(&mut self, span: Span, mut view: Type) {
+        view.nullable = self.expr_types.get(&span).is_some_and(|ty| ty.nullable);
+        self.expr_types.insert(span, view);
+        self.member_views.insert(span, view);
+    }
+
+    fn check_call_through(&mut self, expr: &CallExpr, field: &FieldExpr, view: Type) -> Type {
+        self.read_receiver_as(field.object.span(), view);
+        match view.base {
+            Base::Contract(id) => self.check_contract_call(expr, field, id),
+            Base::ContractInstance(id) => self.check_contract_instance_call(expr, field, id),
+            _ => unreachable!("an inherited member belongs to a contract"),
+        }
+    }
+
     /// `s.m(...)` where `s` is a generic contract instantiation
     /// (`Tagged<String>`, roadmap Phase 7): the contract's own `T` is
     /// substituted by the instantiation's arguments before the signature is
@@ -33364,6 +33468,11 @@ impl<'a> Checker<'a> {
             } else {
                 format!("its methods are: {}", known.join(", "))
             };
+            if let Some(view) =
+                self.inherited_member(Type::of(Base::ContractInstance(inst_id)), &field.name.name)
+            {
+                return self.check_call_through(expr, field, view);
+            }
             self.error(
                 codes::UNKNOWN_MEMBER,
                 field.name.span,
@@ -33928,7 +34037,11 @@ impl<'a> Checker<'a> {
                 [(_, Some(instance))] => {
                     return self.check_contract_instance_call(expr, field, *instance);
                 }
-                [] => {}
+                [] => {
+                    if let Some(view) = self.inherited_member(object, &field.name.name) {
+                        return self.check_call_through(expr, field, view);
+                    }
+                }
                 _ => {
                     let names = contracts
                         .iter()
@@ -41416,6 +41529,7 @@ impl<'a> Checker<'a> {
                     object.base,
                     Base::Class(_)
                         | Base::Contract(_)
+                        | Base::ContractInstance(_)
                         | Base::Param(_)
                         | Base::Instance(_)
                         | Base::Intersection(_)
@@ -41437,7 +41551,10 @@ impl<'a> Checker<'a> {
                 // stays gated.
                 if !matches!(
                     object.base,
-                    Base::Class(_) | Base::Contract(_) | Base::Instance(_)
+                    Base::Class(_)
+                        | Base::Contract(_)
+                        | Base::ContractInstance(_)
+                        | Base::Instance(_)
                 ) {
                     self.not_lowered(
                         field.object.span(),

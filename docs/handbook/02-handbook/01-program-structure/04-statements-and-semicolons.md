@@ -4,7 +4,7 @@ Zirk permits a semicolon to be omitted when parsing remains unambiguous, but the
 
 ```zirk
 inmut name = "Ada";
-stdout.println(name);
+println(name);
 ```
 
 Braced constructs do not acquire an extra semantic terminator simply because they span lines. An expression assigned to a binding does:

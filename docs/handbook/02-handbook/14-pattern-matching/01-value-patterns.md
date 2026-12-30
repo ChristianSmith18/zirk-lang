@@ -4,9 +4,9 @@ A value pattern selects a branch when the subject equals a literal or constant a
 
 ```zirk
 match exit_code {
-    0 { stdout.println("success"); }
-    1 { stdout.println("general failure"); }
-    _ { stdout.println("other failure"); }
+    0 { println("success"); }
+    1 { println("general failure"); }
+    _ { println("other failure"); }
 }
 ```
 
@@ -18,9 +18,9 @@ Regex literals are value patterns for strings. They use the `re'pattern'` form:
 
 ```zirk
 match input {
-    re'^[0-9]+$' => stdout.println("integer text");
-    re'^[a-zA-Z]+$' => stdout.println("letters");
-    _ => stdout.println("mixed input");
+    re'^[0-9]+$' => println("integer text");
+    re'^[a-zA-Z]+$' => println("letters");
+    _ => println("mixed input");
 }
 ```
 

@@ -15,9 +15,9 @@ Choose a name that states the new role instead:
 inmut label = "outer";
 if detailed {
     inmut detailed_label = "detailed";
-    stdout.println(detailed_label);
+    println(detailed_label);
 }
-stdout.println(label);
+println(label);
 ```
 
 This removes ambiguity about which binding an assignment or capture uses.

@@ -3763,3 +3763,79 @@ main();
          direct\nsecond\nfirst\nnone\nclass\nclass\nnone\n",
     );
 }
+
+#[test]
+fn an_inherited_member_is_reached_through_the_contract_that_extends_it() {
+    assert_parity(
+        "inherited_contract_members",
+        r#"
+import { stdout } from std.io;
+contract Root { id(): Int32; tag(): String; mut size: Int32; }
+contract Middle implements Root { middle(): Int32; }
+contract Named implements Middle { name(): String; }
+contract Held<T> { held(): T; mut last: T; }
+contract Sub<T> implements Held<T> { other(): T; }
+contract Fixed implements Held<String> { fixed(): Int32; }
+contract Near implements Root { id(): Int32; }
+contract Marked { mark(): Int32; }
+class B implements Named, Marked {
+    mark(): Int32 { return 0; }
+    public mut size: Int32 = 5;
+    construct() {}
+    id(): Int32 { return 1; }
+    tag(): String { return "tag"; }
+    middle(): Int32 { return 2; }
+    name(): String { return "b"; }
+}
+class H implements Sub<Int32> {
+    public mut last: Int32 = 11;
+    construct() {}
+    held(): Int32 { return 3; }
+    other(): Int32 { return 4; }
+}
+class F implements Fixed {
+    public mut last: String = "last";
+    construct() {}
+    held(): String { return "held"; }
+    fixed(): Int32 { return 6; }
+}
+class N implements Near {
+    public mut size: Int32 = 0;
+    construct() {}
+    id(): Int32 { return 8; }
+    tag(): String { return "near"; }
+}
+fn maybe(n: Named?): Void {
+    stdout.println(n?.id());
+    stdout.println(n?.tag());
+    stdout.println(n?.size);
+    if n != null { stdout.println(n.id()); stdout.println(n.size); }
+}
+fn generic(s: Sub<Int32>): Void { stdout.println(s.held() + s.other()); stdout.println(s.last); }
+fn absent(s: Sub<Int32>?): Void { stdout.println(s?.held()); stdout.println(s?.last); }
+fn fixed(f: Fixed): Void { stdout.println(f.held().length); stdout.println(f.held()); }
+fn both(v: Named & Marked): Void { stdout.println(v.id()); }
+fn main(): Void {
+    mut n: Named = B();
+    stdout.println(n.id());
+    stdout.println(n.tag());
+    stdout.println(n.size);
+    n.size = 9;
+    n.size += 1;
+    stdout.println(n.size);
+    maybe(n);
+    maybe(null);
+    generic(H());
+    absent(H());
+    absent(null);
+    both(B());
+    fixed(F());
+    inmut near: Near = N();
+    stdout.println(near.id());
+    stdout.println(near.tag());
+}
+main();
+"#,
+        "1\ntag\n5\n10\n1\ntag\n10\n1\n10\n<Null>\n<Null>\n<Null>\n7\n11\n3\n11\n<Null>\n<Null>\n1\n4\nheld\n8\nnear\n",
+    );
+}

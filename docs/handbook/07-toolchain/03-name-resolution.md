@@ -40,10 +40,10 @@ mut name = "outer";
 
 if condition {
     mut name = "inner";
-    stdout.println(name); // inner binding
+    println(name); // inner binding
 }
 
-stdout.println(name); // outer binding
+println(name); // outer binding
 ```
 
 A read before declaration does not search future locals. Definite initialization

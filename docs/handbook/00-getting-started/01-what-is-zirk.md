@@ -9,9 +9,9 @@ That combination matters because many programs eventually cross abstraction leve
 The smallest useful program imports standard output and uses the selected file as its entry:
 
 ```zirk
-import { stdout } from std.io;
+import { println } from std.io::stdout;
 
-stdout.println("Hello from Zirk");
+println("Hello from Zirk");
 ```
 
 Even this small program exposes several parts of the language:

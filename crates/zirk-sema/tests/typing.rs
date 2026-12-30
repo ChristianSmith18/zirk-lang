@@ -15099,6 +15099,26 @@ fn a_choice_between_a_function_and_null_is_rejected() {
     }
 }
 
+#[test]
+fn an_inherited_member_keeps_its_type_and_mutability() {
+    let contracts =
+        "contract Held<T> { held(): T; inmut first: T; } contract Sub implements Held<String> { }";
+    accepted(&format!(
+        "{contracts} fn f(s: Sub): String {{ inmut a: String = s.first; _ = a; return s.held(); }} fn main(): Void {{ }}"
+    ));
+    let output = rejected(&format!(
+        "{contracts} fn f(s: Sub): Int32 {{ return s.held(); }} fn main(): Void {{ }}"
+    ));
+    assert!(output.contains(codes::TYPE_MISMATCH.as_str()), "{output}");
+    let output = rejected(&format!(
+        "{contracts} fn f(s: Sub): Void {{ s.first = \"x\"; }} fn main(): Void {{ }}"
+    ));
+    assert!(
+        output.contains(codes::ASSIGN_TO_IMMUTABLE.as_str()),
+        "{output}"
+    );
+}
+
 const BOOM: &str = "class Boom implements Throwable {
     construct() {}
     message(): String { return \"boom\"; }

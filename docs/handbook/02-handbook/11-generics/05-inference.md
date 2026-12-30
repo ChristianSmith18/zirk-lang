@@ -5,13 +5,13 @@ contextual result, expected `Fn` type, and constraints when one unambiguous
 solution satisfies all evidence.
 
 ```zirk
-import { stdout } from std.io;
+import { println } from std.io::stdout;
 
 fn identity<T>(value: T): T { return value; }
 
 fn main(): Void {
     inmut name = identity("Zirk"); // T is String
-    stdout.println(name);
+    println(name);
 }
 main();
 ```

@@ -4,7 +4,7 @@
 
 ```zirk
 if expected == actual {
-    stdout.println("same value");
+    println("same value");
 }
 ```
 

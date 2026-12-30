@@ -285,14 +285,15 @@ Namespace and direct imports expose the same symbols:
 
 ```zirk
 import { HTTP, HTTPClient, HTTPHeaders, HTTPMethod, URL } from std.http;
-import { stderr, stdout } from std.io;
+import { stderr } from std.io;
+import { println } from std.io::stdout;
 
 fn main(): Void {
     match URL.parse("https://example.com") {
         Ok(url) => {
             match HTTP.get(url) {
                 Ok(response) => {
-                    stdout.println(response.status_code());
+                    println(response.status_code());
                     _ = response.close();
                 }
                 Error(error) => stderr.println(error);
@@ -302,14 +303,14 @@ fn main(): Void {
                 Ok(client) => {
                     match client.request(HTTPMethod.Get, url, empty_body, HTTPHeaders.create()) {
                         Ok(response) => {
-                            stdout.println(response.status_code());
+                            println(response.status_code());
                             _ = response.close();
-                            stdout.println("response closed");
+                            println("response closed");
                         }
                         Error(error) => stderr.println(error);
                     }
                     _ = client.close();
-                    stdout.println("client closed");
+                    println("client closed");
                 }
                 Error(error) => stderr.println(error);
             }
@@ -386,7 +387,7 @@ the maximum is twenty.
 inmut filter = "\{\"published_after\": \"2026-01-01\"\}";
 
 match HTTP.query(url, filter) {
-    Ok(response) => stdout.println(response.status_code());
+    Ok(response) => println(response.status_code());
     Error(error) => stderr.println(error);
 }
 ```
@@ -411,7 +412,7 @@ selected policy forbids them; resolution follows URI reference rules.
 ```zirk
 match URL.parse("https://api.example.com/users?page=2") {
     Ok(url) => match URL.resolve(url, "?page=3") {
-        Ok(next) => stdout.println(next.as_string());
+        Ok(next) => println(next.as_string());
         Error(error) => stderr.println(error);
     }
     Error(error) => stderr.println(error);
@@ -450,15 +451,16 @@ request with secure defaults:
 
 ```zirk
 import { HTTP, URL } from std.http;
-import { stderr, stdout } from std.io;
+import { stderr } from std.io;
+import { println } from std.io::stdout;
 
 fn main(): Void {
     match URL.parse("https://api.example.com/profile") {
         Ok(url) => match HTTP.get(url) {
             Ok(response) => {
-                stdout.println(response.status_code());
+                println(response.status_code());
                 _ = response.close();
-                stdout.println("response closed");
+                println("response closed");
             }
             Error(error) => stderr.println(error);
         }
@@ -506,12 +508,12 @@ match HTTPClient.create(8) {
     Ok(client) => {
         _ = client.enable_cookies();
         match client.request(HTTPMethod.Get, url, [], HTTPHeaders.create()) {
-            Ok(response) => stdout.println(response.status_code());
-            Error(error) => stdout.println(error.to_string());
+            Ok(response) => println(response.status_code());
+            Error(error) => println(error.to_string());
         }
         _ = client.close();
     }
-    Error(error) => stdout.println(error.to_string());
+    Error(error) => println(error.to_string());
 }
 ```
 
@@ -576,19 +578,19 @@ Use `request` to send a request through the client:
 
 ```zirk
 import { HTTPClient, HTTPHeaders, HTTPMethod, URL } from std.http;
-import { stdout } from std.io;
+import { println } from std.io::stdout;
 
 fn main(): Void {
     match HTTPClient.create(8) {
-        Error(_) => stdout.println("client creation failed");
+        Error(_) => println("client creation failed");
         Ok(client) => {
             match URL.parse("https://example.com/") {
-                Error(_) => stdout.println("invalid URL");
+                Error(_) => println("invalid URL");
                 Ok(url) => {
                     mut empty: Array<Byte> = [];
                     match client.request(HTTPMethod.Get, url, empty, HTTPHeaders.create()) {
-                        Ok(response) => stdout.println(response.status_code());
-                        Error(error) => stdout.println(error.to_string());
+                        Ok(response) => println(response.status_code());
+                        Error(error) => println(error.to_string());
                     }
                 }
             }
@@ -789,8 +791,8 @@ unrelated standard case.
 
 ```zirk
 inmut status = response.status_code();
-if status == 200 { stdout.println("success"); }
-else if status == 404 { stdout.println("missing"); }
+if status == 200 { println("success"); }
+else if status == 404 { println("missing"); }
 else if status >= 500 { stderr.println(status); }
 ```
 
@@ -851,10 +853,10 @@ jars show no values.
 ```zirk
 match CookieJar.create() {
     Ok(jar) => match jar.export_document() {
-        Ok(document) => stdout.println("save this document privately");
-        Error(error) => stdout.println(error.to_string());
+        Ok(document) => println("save this document privately");
+        Error(error) => println(error.to_string());
     };
-    Error(error) => stdout.println(error.to_string());
+    Error(error) => println(error.to_string());
 };
 ```
 
@@ -932,7 +934,7 @@ inmut outgoing = HTTPFormData.create();
 _ = outgoing.add("q", "hello world");
 _ = outgoing.add("tag", "a+b");
 match HTTP.post_form(url, outgoing) {
-    Ok(response) => stdout.println(response.status_code());
+    Ok(response) => println(response.status_code());
     Error(error) => report(error);
 }
 match outgoing.encode_urlencoded() {
@@ -995,7 +997,7 @@ match multipart.add("avatar", image_bytes, "avatar.png", "image/png") {
     Error(error) => report(error);
     Ok(_) => match HTTP.post_multipart(url, multipart, "zirk-upload-2026") {
         Error(error) => report(error);
-        Ok(response) => stdout.println(response.status_code());
+        Ok(response) => println(response.status_code());
     }
 }
 ```
@@ -1009,10 +1011,10 @@ match HTTPMultipartData.parse(request) {
             match form.part(index) {
                 null => { }
                 part => {
-                    stdout.println(part.name());
+                    println(part.name());
                     inmut filename = part.filename();
                     inmut bytes = part.bytes();
-                    stdout.println(bytes.length);
+                    println(bytes.length);
                 }
             }
             index = index + 1;
@@ -1027,11 +1029,11 @@ The server uses `HTTPRouter` with an explicit listener. A
 plain TCP server can serve a bounded number of requests:
 
 ```zirk
-import { stdout } from std.io;
+import { println } from std.io::stdout;
 
 inmut router = HTTPRouter();
 match HTTPServer.bind("tcp://127.0.0.1:8080") {
-    Error(error) => stdout.println(error.to_string());
+    Error(error) => println(error.to_string());
     Ok(listener) => {
         _ = router.route(HTTPMethod.Get, "/users/:id", get_user);
         _ = router.route(HTTPMethod.Query, "/users", query_users);
@@ -1141,7 +1143,7 @@ Middleware is installed on an `HTTPRouter`:
 
 ```zirk
 fn logging(request: HTTPRequest, next: HTTPNext): HTTPResponse {
-    stdout.println(request.method());
+    println(request.method());
     inmut response = next.proceed(request);
     return response;
 }
@@ -1272,7 +1274,7 @@ match HTTPEventStream.connect(url) {
         loop {
             match events.next_event() {
                 Ok(poll) => match poll {
-                    HTTPEventPoll.Event(value) => stdout.println(value.data());
+                    HTTPEventPoll.Event(value) => println(value.data());
                     HTTPEventPoll.End => break;
                 }
                 Error(error) => {
@@ -1384,19 +1386,20 @@ protocol Pong. Applications should not send a second Pong for the same Ping.
 
 ```zirk
 import { HTTPError, HTTPWebSocket, HTTPWebSocketMessage, URL } from std.http;
-import { stderr, stdout } from std.io;
+import { stderr } from std.io;
+import { println } from std.io::stdout;
 
 fn show_message(message: HTTPWebSocketMessage): Void {
     match message {
-        HTTPWebSocketMessage.Text(value) => stdout.println(value);
-        HTTPWebSocketMessage.Binary(bytes) => stdout.println(bytes.length);
-        HTTPWebSocketMessage.Ping(bytes) => stdout.println("ping {bytes.length}");
-        HTTPWebSocketMessage.Pong(bytes) => stdout.println("pong {bytes.length}");
+        HTTPWebSocketMessage.Text(value) => println(value);
+        HTTPWebSocketMessage.Binary(bytes) => println(bytes.length);
+        HTTPWebSocketMessage.Ping(bytes) => println("ping {bytes.length}");
+        HTTPWebSocketMessage.Pong(bytes) => println("pong {bytes.length}");
         HTTPWebSocketMessage.Close(code, reason) => {
-            stdout.println(code);
-            stdout.println(reason);
+            println(code);
+            println(reason);
         }
-        HTTPWebSocketMessage.End => stdout.println("end");
+        HTTPWebSocketMessage.End => println("end");
     }
 }
 
@@ -1628,12 +1631,12 @@ of each request. It is immutable, and every serving method of `HTTPServer`,
 
 ```zirk
 import { HTTPServerLimits } from std.http;
-import { stdout } from std.io;
+import { println } from std.io::stdout;
 
 fn main(): Void {
     match HTTPServerLimits.create(max_body_bytes: 65536, handler_timeout_ms: 5000) {
-        Ok(limits) => stdout.println(limits.max_body_bytes());
-        Error(error) => stdout.println(error.to_string());
+        Ok(limits) => println(limits.max_body_bytes());
+        Error(error) => println(error.to_string());
     }
 }
 ```

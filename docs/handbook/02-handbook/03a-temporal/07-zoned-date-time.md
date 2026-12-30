@@ -12,16 +12,16 @@ checks that the textual UTC offset agrees with the bundled rule data and
 returns `Result<ZonedDateTime, ParseError>`.
 
 ```zirk
-import { stdout } from std.io;
+import { println } from std.io::stdout;
 import { ZonedDateTime } from std.time;
 
 fn main(): Void {
     match ZonedDateTime.parse("2024-03-10T03:30:00-04:00[America/New_York]") {
         Ok(value) => {
-            stdout.println(value.local_datetime.to_iso_string());
-            stdout.println(value.offset_seconds);
+            println(value.local_datetime.to_iso_string());
+            println(value.offset_seconds);
         }
-        Error(_) => stdout.println("invalid zoned timestamp");
+        Error(_) => println("invalid zoned timestamp");
     };
 }
 main();

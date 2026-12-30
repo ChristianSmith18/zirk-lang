@@ -17,8 +17,8 @@ class Counter {
 Static members are reached through the type name, not through an instance:
 
 ```zirk
-stdout.println(Math.add(2, 3));
-stdout.println(Counter.value);
+println(Math.add(2, 3));
+println(Counter.value);
 ```
 
 Accessing a static member through an instance (`counter.value`, `m.x`) is a

@@ -11,7 +11,7 @@ concurrent {
     inmut profile = load_profile();
     inmut permissions = load_permissions();
 }
-stdout.println(profile);
+println(profile);
 ```
 
 Direct bindings are branches. Independent bindings start together; a binding

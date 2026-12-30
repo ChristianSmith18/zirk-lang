@@ -31,8 +31,8 @@ mut cache = "expensive";
 mut weak = Weak.from(cache);
 
 match weak.upgrade() {
-    null => stdout.println("gone"),
-    live => stdout.println(live),
+    null => println("gone"),
+    live => println(live),
 }
 ```
 
@@ -112,8 +112,8 @@ mut cache = "expensive";
 mut weak = Weak.from(cache);
 
 match weak.upgrade() {
-    null => stdout.println("gone"),
-    live => stdout.println(live),
+    null => println("gone"),
+    live => println(live),
 }
 ```
 
