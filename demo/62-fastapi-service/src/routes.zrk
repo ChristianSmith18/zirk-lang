@@ -4,7 +4,7 @@ import { ServiceFailure } from "./errors";
 import { ApplicationVisits, RequestVisits } from "./services";
 
 @MapError("ServiceFailure", 503, "service temporarily unavailable")
-@Route("/items/\{id\}")
+@Route("/items/:id")
 share fn item(
     @Path("id", ["min:1"]) id: Int32,
     @Body(no_strings()) quantity: Int32,

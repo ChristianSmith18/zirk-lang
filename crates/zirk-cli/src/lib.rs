@@ -25,6 +25,7 @@ pub mod dependencies;
 pub mod doc;
 pub mod format;
 pub mod framework_openapi;
+mod framework_routes;
 pub mod frontend;
 #[cfg(feature = "backend")]
 pub mod generator;
@@ -34,6 +35,7 @@ mod manifest_edit;
 mod manifest_parser;
 pub mod modules;
 pub mod packages;
+mod portable_decorators;
 #[path = "../../zirk-runtime/src/private_storage.rs"]
 mod private_storage;
 pub mod project;

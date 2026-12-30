@@ -2422,6 +2422,23 @@ impl Arg {
             is_spread: false,
         }
     }
+
+    /// The `...` of `next(...)`, which stands for every argument the
+    /// decorated target received. The parser accepts it only there, and
+    /// decorator expansion replaces it before the program is checked.
+    pub fn forwarded(span: Span) -> Self {
+        Self {
+            name: None,
+            value: Expr::Path(Ident::new("...", span)),
+            is_spread: true,
+            span,
+        }
+    }
+
+    /// Whether this is the argument built by [`Self::forwarded`].
+    pub fn is_forwarded(&self) -> bool {
+        self.is_spread && matches!(&self.value, Expr::Path(path) if path.name == "...")
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]

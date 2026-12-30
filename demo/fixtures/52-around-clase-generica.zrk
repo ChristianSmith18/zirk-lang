@@ -1,0 +1,63 @@
+import { stdout } from std.io;
+
+fn keep<T>(value: T): T {
+    inmut kept: List<T> = [value];
+    stdout.println("kept " + kept.length.to_string());
+    return value;
+}
+
+fn dec Remember() {
+    function(target) {
+        match target.transform {
+            Wrap(wrapper) => {
+                match target.wrap {
+                    Around(next) => {
+                        inmut result = next(...);
+                        inmut pair = [result, result];
+                        stdout.println("pair " + pair.length.to_string());
+                        return keep(result);
+                    }
+                    _ => { }
+                }
+            }
+            _ => { }
+        }
+    }
+    method(target) {
+        match target.transform {
+            Wrap(wrapper) => {
+                match target.wrap {
+                    Around(next) => {
+                        inmut result = next(...);
+                        inmut pair = [result, result];
+                        stdout.println("pair " + pair.length.to_string());
+                        return keep(result);
+                    }
+                    _ => { }
+                }
+            }
+            _ => { }
+        }
+    }
+}
+
+class Box<T> {
+    value: T;
+    construct(value: T) { this.value = value; }
+
+    @Remember
+    read(): T { return this.value; }
+}
+
+@Remember
+fn identity<T>(value: T): T {
+    return value;
+}
+
+fn main(): Void {
+    stdout.println(identity("text"));
+    stdout.println(Box(7).read().to_string());
+    stdout.println(Box(true).read().to_string());
+}
+
+main();

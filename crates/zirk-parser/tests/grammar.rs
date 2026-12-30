@@ -3620,6 +3620,28 @@ fn standard_io_sources_are_ordinary_package_and_module_declarations() {
     assert_eq!(stdout.functions[1].name.name, "println");
 }
 
+#[test]
+fn forwarded_arguments_are_accepted_only_by_the_around_binding() {
+    let parsed = program(
+        "fn dec Trace() { function(target) { match target.wrap { Around(next) => { return next(...); } _ => {} } } }\n\
+         fn main(): Void { }",
+    );
+    assert_eq!(parsed.decorator_declarations.len(), 1);
+
+    for source in [
+        "fn main(): Void { other(...); }",
+        "fn main(): Void { value.other(...); }",
+        "fn dec Trace() { function(target) { match target.wrap { Around(next) => { return other(...); } _ => {} } } }",
+        "fn dec Trace() { function(target) { match target.wrap { Before() => { next(...); } _ => {} } } }",
+    ] {
+        let output = errors(source);
+        assert!(
+            output.contains("can only be passed to the binding of `Around`"),
+            "{source}\n{output}"
+        );
+    }
+}
+
 /// The initializer of the only binding in `main`.
 fn initializer(source: &str) -> Expr {
     let parsed = program(&format!("fn main(): Void {{ inmut x = {source}; }}"));

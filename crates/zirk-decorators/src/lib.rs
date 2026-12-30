@@ -8,6 +8,8 @@
 
 mod cache;
 mod framework_metadata;
+mod member_decorators;
+mod wrapper_body;
 mod wrapper_spans;
 pub use cache::DecoratorCacheStats;
 pub use framework_metadata::{
@@ -2431,6 +2433,8 @@ fn decorator_target_metadata_classes(name: &str, span: Span) -> Vec<ClassDecl> {
     let member_name = format!("{name}.member");
     let parameter_name = format!("{name}.parameter");
     let type_parameter_name = format!("{name}.type_parameter");
+    let decorator_name = format!("{name}.decorator");
+    let argument_name = format!("{name}.argument");
     let string_field = |name: &str| FieldDecl {
         name: Ident::new(name, span),
         decorators: Vec::new(),
@@ -2508,8 +2512,27 @@ fn decorator_target_metadata_classes(name: &str, span: Span) -> Vec<ClassDecl> {
             .into_iter()
             .map(string_field)
             .chain(["is_static", "has_body"].into_iter().map(boolean_field))
+            .chain(std::iter::once(list_field("decorators", &decorator_name)))
             .collect(),
         ),
+    );
+    let decorator = record_class(
+        &decorator_name,
+        strict_fields(vec![
+            string_field("name"),
+            string_field("package_name"),
+            list_field("arguments", &argument_name),
+        ]),
+    );
+    let argument = record_class(
+        &argument_name,
+        strict_fields(vec![
+            string_field("name"),
+            string_field("type_name"),
+            string_field("value"),
+            boolean_field("is_null"),
+            list_field("values", "String"),
+        ]),
     );
     let parameter = record_class(
         &parameter_name,
@@ -2583,7 +2606,14 @@ fn decorator_target_metadata_classes(name: &str, span: Span) -> Vec<ClassDecl> {
             .collect(),
         ),
     );
-    vec![member, parameter, type_parameter, target]
+    vec![
+        argument,
+        decorator,
+        member,
+        parameter,
+        type_parameter,
+        target,
+    ]
 }
 
 fn decorator_application_group_classes(
@@ -2749,7 +2779,7 @@ fn decorator_target_metadata_input(
         CompileTimeInput::Sequence(
             data.members
                 .into_iter()
-                .map(TargetMemberMetadata::into_input)
+                .map(|member| member.into_input(&application.member_decorators))
                 .collect(),
         ),
         CompileTimeInput::Sequence(
@@ -2946,10 +2976,15 @@ struct TargetMemberMetadata {
     mutability: String,
     is_static: bool,
     has_body: bool,
+    span: Span,
 }
 
 impl TargetMemberMetadata {
-    fn into_input(self) -> CompileTimeInput {
+    fn into_input(self, decorators: &[zirk_sema::MemberDecorator]) -> CompileTimeInput {
+        let own = decorators
+            .iter()
+            .filter(|decorator| decorator.member == self.span)
+            .collect::<Vec<_>>();
         CompileTimeInput::Record(vec![
             CompileTimeInput::String(self.name),
             CompileTimeInput::String(self.kind),
@@ -2959,6 +2994,7 @@ impl TargetMemberMetadata {
             CompileTimeInput::String(self.mutability),
             CompileTimeInput::Value(Value::Boolean(self.is_static)),
             CompileTimeInput::Value(Value::Boolean(self.has_body)),
+            member_decorators::input(&own),
         ])
     }
 }
@@ -3143,6 +3179,7 @@ fn find_decorator_target_data(
             mutability: mutability_name(field.mutability).into(),
             is_static: field.is_static,
             has_body: false,
+            span: field.span,
         }
     }
 
@@ -3165,6 +3202,7 @@ fn find_decorator_target_data(
             mutability: String::new(),
             is_static: method.is_static,
             has_body: method.body.is_some(),
+            span: method.span,
         }
     }
 
@@ -3186,6 +3224,7 @@ fn find_decorator_target_data(
             mutability: String::new(),
             is_static: false,
             has_body: true,
+            span: constructor.span,
         }
     }
 
@@ -4488,6 +4527,9 @@ fn expand_inner_round(
         sink.emit(diagnostic);
         return None;
     }
+    if !member_decorators::attach(sources, program, &mut resolved, sink) {
+        return None;
+    }
     let mut staged_reports = Vec::new();
     let mut staged_generated_members = Vec::new();
     let mut staged_generated_methods = Vec::new();
@@ -5161,6 +5203,7 @@ fn expand_inner_round(
         return None;
     }
 
+    member_decorators::assign_routes_to_methods(sources, program, &mut staged_framework_metadata);
     let mut erased = program.clone();
     clear_program_decorator_applications(&mut erased);
     if !aggregate_registry_entries(
@@ -5379,6 +5422,12 @@ fn validate_framework_metadata_collisions(
             continue;
         }
         let Some(normalized_path) = normalize_framework_route_path(path) else {
+            let braced = path.contains(['{', '}']);
+            let colon = path.replace('{', ":").replace('}', "");
+            let help = match normalize_framework_route_path(&colon) {
+                Some(colon) if braced => format!("write `{colon}`"),
+                _ => "move query and fragment data into separate typed binding metadata".into(),
+            };
             sink.emit(source_error(
                 sources,
                 Code::new("E0497"),
@@ -5387,8 +5436,12 @@ fn validate_framework_metadata_collisions(
                     emission.decorator_name
                 ),
                 emission.application_span,
-                "route paths must be absolute normalized paths without query or fragment text",
-                Some("move query and fragment data into separate typed binding metadata"),
+                if braced {
+                    "a route parameter is written `:name`, as `HTTPRouter` reads it"
+                } else {
+                    "route paths must be absolute normalized paths without query or fragment text"
+                },
+                Some(&help),
             ));
             valid = false;
             continue;
@@ -5462,7 +5515,7 @@ fn validate_framework_metadata_collisions(
 pub fn normalize_framework_route_path(path: &str) -> Option<String> {
     if !path.starts_with('/')
         || path.contains("//")
-        || path.contains(['?', '#', '\\'])
+        || path.contains(['?', '#', '\\', '{', '}'])
         || path.chars().any(char::is_control)
         || path.chars().any(char::is_whitespace)
     {
@@ -5480,19 +5533,10 @@ pub fn normalize_framework_route_path(path: &str) -> Option<String> {
         if segment.is_empty() || matches!(segment, "." | "..") {
             return None;
         }
-        let open = segment.matches('{').count();
-        let close = segment.matches('}').count();
-        if open != close || open > 1 {
-            return None;
-        }
-        if open == 1 {
-            let (Some(start), Some(end)) = (segment.find('{'), segment.find('}')) else {
-                return None;
-            };
-            if start != 0 || end + 1 != segment.len() || start >= end || start + 1 == end {
+        if let Some(name) = framework_route_parameter(segment) {
+            if name.is_empty() {
                 return None;
             }
-            let name = &segment[start + 1..end];
             if !name.chars().enumerate().all(|(index, character)| {
                 character == '_'
                     || character.is_alphanumeric() && (index > 0 || !character.is_numeric())
@@ -5502,6 +5546,11 @@ pub fn normalize_framework_route_path(path: &str) -> Option<String> {
         }
     }
     Some(canonical.to_owned())
+}
+
+/// The name a segment of a route path captures: `id` for `:id`.
+pub fn framework_route_parameter(segment: &str) -> Option<&str> {
+    segment.strip_prefix(':')
 }
 
 /// Returns the dispatch-equivalence key for a normalized route path. Parameter
@@ -5515,8 +5564,8 @@ pub fn framework_route_pattern_key(path: &str) -> Option<String> {
         normalized
             .split('/')
             .map(|segment| {
-                if segment.starts_with('{') && segment.ends_with('}') {
-                    "{}"
+                if framework_route_parameter(segment).is_some() {
+                    ":"
                 } else {
                     segment
                 }
@@ -8081,6 +8130,8 @@ fn wrapper_template_file(
     if let Some(identity) = identity {
         file.set_identity(identity);
     }
+    // It also keeps reaching the private declarations of the original file.
+    file.set_generated_for(template_span.file);
     let generated = sources.add(file);
     files.insert(application_span, generated);
     generated
@@ -8135,10 +8186,310 @@ fn renamed_wrapper_params(
     (renamed, renames)
 }
 
+/// One callable of a wrapped target: the original body, or one wrapper.
+struct WrapperLayer {
+    name: String,
+    params: Vec<Param>,
+    body: Block,
+    span: Span,
+}
+
+/// How the layers of a wrapped target reach each other.
+enum LayerForm {
+    /// Each layer is a closure bound inside the target. It works for every
+    /// use of `next`, and allocates the closures on each call.
+    Lambdas,
+    /// Each layer is a function beside the target, called by name.
+    Functions { type_args: Vec<TypeRef>, span: Span },
+    /// Each layer is a private method of the target's class.
+    Methods { span: Span },
+}
+
+impl LayerForm {
+    /// Declared layers have scopes of their own and keep the parameter names
+    /// of the target. Closures nest inside it, so theirs must be unique.
+    fn layer_params(
+        &self,
+        params: &[Param],
+        target_span: Span,
+        scope: usize,
+    ) -> (Vec<Param>, HashMap<String, String>) {
+        if matches!(self, Self::Lambdas) {
+            return renamed_wrapper_params(params, target_span, scope);
+        }
+        let params = params
+            .iter()
+            .cloned()
+            .map(|mut parameter| {
+                parameter.decorators.clear();
+                parameter
+            })
+            .collect();
+        (params, HashMap::new())
+    }
+
+    fn callee(&self, name: &str, span: Span) -> (Expr, Vec<TypeRef>) {
+        // Keep the callee identity at an empty span distinct from the call
+        // expression span. Semantic expression types are keyed by spans; if
+        // both nodes share one, the call result type can overwrite the
+        // callable type when IR lowering inspects the callee.
+        let at = |span: Span| Span::empty_in(span.file, span.start);
+        match self {
+            Self::Lambdas => (Expr::Path(Ident::new(name, at(span))), Vec::new()),
+            // A declared layer is private to the target's file, so the name
+            // is looked up from there and not from the wrapper's template.
+            Self::Functions { type_args, span } => {
+                (Expr::Path(Ident::new(name, at(*span))), type_args.clone())
+            }
+            Self::Methods { span } => (
+                Expr::Field(FieldExpr {
+                    // The receiver and the member access have different
+                    // types, so they need different spans as well.
+                    object: Box::new(Expr::This(ThisExpr { span: at(*span) })),
+                    name: Ident::new(name, at(*span)),
+                    safe: false,
+                    access: FieldAccess::Dot,
+                    span: Span::in_file(span.file, span.start, span.start + 1),
+                }),
+                Vec::new(),
+            ),
+        }
+    }
+
+    fn call(&self, name: &str, params: &[Param], span: Span) -> Expr {
+        let (callee, type_args) = self.callee(name, span);
+        Expr::Call(CallExpr {
+            callee: Box::new(callee),
+            type_args,
+            args: params
+                .iter()
+                .map(|parameter| {
+                    let mut argument = Arg::positional(Expr::Path(parameter.name.clone()));
+                    argument.is_spread = parameter.variadic;
+                    argument
+                })
+                .collect(),
+            span,
+        })
+    }
+}
+
+/// The form that avoids closures for this target, where there is one.
+///
+/// Exported generic code is published as a template that must stand alone, so
+/// its layers stay inside it. A static method has no receiver to call its
+/// layers through, and a function in a nested module is resolved by a
+/// qualified name; both keep the closure form as well.
+fn declared_layer_form(program: &Program, wrapper: &StagedGeneratedWrapper) -> LayerForm {
+    let span = wrapper.target_span;
+    match wrapper.target_kind {
+        DecoratorTargetKind::Function => {
+            let Some(function) = program
+                .functions
+                .iter()
+                .find(|function| function.span == span)
+            else {
+                return LayerForm::Lambdas;
+            };
+            if function.is_const || (function.shared && !function.type_params.is_empty()) {
+                return LayerForm::Lambdas;
+            }
+            LayerForm::Functions {
+                type_args: function
+                    .type_params
+                    .iter()
+                    .map(|parameter| TypeRef::new(&parameter.name.name, parameter.span))
+                    .collect(),
+                span,
+            }
+        }
+        DecoratorTargetKind::Method => {
+            match find_class_with_method(&program.classes, span)
+                .and_then(|class| class.methods.iter().find(|method| method.span == span))
+            {
+                Some(method) if !method.is_static && method.type_params.is_empty() => {
+                    LayerForm::Methods { span }
+                }
+                _ => LayerForm::Lambdas,
+            }
+        }
+        _ => LayerForm::Lambdas,
+    }
+}
+
+fn find_class_with_method(classes: &[ClassDecl], span: Span) -> Option<&ClassDecl> {
+    classes.iter().find_map(|class| {
+        if class.methods.iter().any(|method| method.span == span) {
+            Some(class)
+        } else {
+            find_class_with_method(&class.nested, span)
+        }
+    })
+}
+
+/// Adds the layers that are functions or methods next to their target, with
+/// the target's own signature.
+fn declare_wrapper_layers(
+    program: &mut Program,
+    wrapper: &StagedGeneratedWrapper,
+    layers: Vec<WrapperLayer>,
+) {
+    let target = wrapper.target_span;
+    let returns = |declared: &Option<TypeRef>| {
+        declared.clone().or_else(|| {
+            wrapper
+                .returns_type_name
+                .as_ref()
+                .map(|name| TypeRef::new(name, target))
+        })
+    };
+    // Every declaration needs a span of its own, inside the target's file. It
+    // is not empty: the span of a function names the package that asks for its
+    // permissions, and an empty one would leave the target's own code asking
+    // as the package of the decorator that called it.
+    let span = |index: usize| {
+        let start = target.start + index as u32 + 1;
+        Span::in_file(target.file, start, target.end.max(start + 1))
+    };
+    if wrapper.target_kind == DecoratorTargetKind::Function {
+        let Some(function) = program
+            .functions
+            .iter()
+            .find(|function| function.span == target)
+            .cloned()
+        else {
+            return;
+        };
+        program
+            .functions
+            .extend(layers.into_iter().enumerate().map(|(index, layer)| FnDecl {
+                name: Ident::new(&layer.name, span(index)),
+                decorators: Vec::new(),
+                params: layer.params,
+                return_type: returns(&function.return_type),
+                body: layer.body,
+                shared: false,
+                span: span(index),
+                ..function.clone()
+            }));
+    } else if let Some(class) = find_class_with_method_mut(&mut program.classes, target) {
+        let Some(method) = class
+            .methods
+            .iter()
+            .find(|method| method.span == target)
+            .cloned()
+        else {
+            return;
+        };
+        class.methods.extend(
+            layers
+                .into_iter()
+                .enumerate()
+                .map(|(index, layer)| MethodDecl {
+                    name: Ident::new(&layer.name, span(index)),
+                    decorators: Vec::new(),
+                    is_override: false,
+                    is_final: false,
+                    params: layer.params,
+                    return_type: returns(&method.return_type),
+                    body: Some(layer.body),
+                    visibility: Visibility::Private,
+                    span: span(index),
+                    ..method.clone()
+                }),
+        );
+    }
+}
+
+fn find_class_with_method_mut(classes: &mut [ClassDecl], span: Span) -> Option<&mut ClassDecl> {
+    for class in classes {
+        if class.methods.iter().any(|method| method.span == span) {
+            return Some(class);
+        }
+        if let Some(nested) = find_class_with_method_mut(&mut class.nested, span) {
+            return Some(nested);
+        }
+    }
+    None
+}
+
+/// Prepares a wrapper that calls `next(...)` for a target whose parameters it
+/// does not know, and writes out the arguments.
+///
+/// The wrapper's own variables, and `next` itself, get a new name where one of
+/// the parameters has the same one. A parameter hidden by a parameter of the
+/// decorator cannot be named here, so that call stays as written until
+/// [`compose_wrapper_layers`] has renamed the decorator's parameters.
+fn expand_forwarded_arguments(wrapper: &mut StagedGeneratedWrapper, params: &[Param]) {
+    if wrapper.arm.variant != "Around" {
+        return;
+    }
+    let Some(Pattern::Binding(next)) = wrapper.arm.bindings.first().cloned() else {
+        return;
+    };
+    let mut body = wrapper_arm_block(&wrapper.arm);
+    if !wrapper_body::forwards_arguments(&body, &next.name) {
+        return;
+    }
+    let names = params
+        .iter()
+        .map(|parameter| {
+            let name = &parameter.name.name;
+            (
+                name.clone(),
+                format!("__zirk_internal_decorator_local_{name}"),
+            )
+        })
+        .collect::<HashMap<_, _>>();
+    // `next` is declared by the arm, so a block that starts with it is
+    // renamed as a whole.
+    body.statements.insert(
+        0,
+        Stmt::Let(LetStmt {
+            mutability: Mutability::Immutable,
+            pattern: Pattern::Binding(next),
+            ty: None,
+            init: None,
+            span: wrapper.arm.span,
+        }),
+    );
+    wrapper_body::rename_declared(&mut body, &names);
+    let Stmt::Let(LetStmt {
+        pattern: Pattern::Binding(next),
+        ..
+    }) = body.statements.remove(0)
+    else {
+        unreachable!("the binding was inserted above");
+    };
+    let hidden = names
+        .keys()
+        .any(|name| wrapper.parameter_renames.contains_key(name));
+    if !hidden {
+        wrapper_body::expand_forwarding(&mut body, &next.name, params);
+    }
+    wrapper.arm.bindings[0] = Pattern::Binding(next);
+    wrapper.arm.body = ArmBody::Block(body);
+}
+
+/// Whether no wrapper needs `next` as a value.
+fn wrappers_call_next_directly(wrappers: &[StagedGeneratedWrapper], params: &[Param]) -> bool {
+    wrappers.iter().all(|wrapper| {
+        let next = match wrapper.arm.bindings.first() {
+            Some(Pattern::Binding(next)) if wrapper.arm.variant == "Around" => next,
+            _ => return true,
+        };
+        let mut body = wrapper_arm_block(&wrapper.arm);
+        wrapper_body::rewrite_direct_calls(&mut body, &next.name, params, &|| {
+            (Expr::Path(Ident::new("", next.span)), Vec::new())
+        })
+    })
+}
+
 #[allow(clippy::too_many_arguments)] // Wrapper composition consumes a complete target expansion context.
 fn compose_wrapper_layers(
     target_body: &mut Block,
     target_params: &[Param],
+    form: &LayerForm,
     returns: Option<zirk_sema::Type>,
     returns_type_name: Option<&str>,
     wrappers: &[StagedGeneratedWrapper],
@@ -8147,7 +8498,7 @@ fn compose_wrapper_layers(
     sources: &SourceMap,
     template_files: &HashMap<Span, FileId>,
     sink: &mut DiagnosticSink,
-) -> bool {
+) -> Option<Vec<WrapperLayer>> {
     let Some(returns_type_name) = returns_type_name else {
         let wrapper = &wrappers[0];
         sink.emit(source_error(
@@ -8161,11 +8512,9 @@ fn compose_wrapper_layers(
             "the target return type is required to synthesize a typed callable layer",
             Some("give the decorated callable an explicit return type"),
         ));
-        return false;
+        return None;
     };
-    let Some(returns) = returns else {
-        return false;
-    };
+    let returns = returns?;
     let is_void = returns == zirk_sema::Type::VOID;
     let callable_name = |index: usize| {
         format!(
@@ -8173,7 +8522,7 @@ fn compose_wrapper_layers(
             target_span.file.0, target_span.start, index
         )
     };
-    let mut statements = Vec::with_capacity(wrappers.len() + 2);
+    let mut layers = Vec::with_capacity(wrappers.len() + 1);
     let base_name = callable_name(0);
     let mut original_body = std::mem::replace(
         target_body,
@@ -8182,21 +8531,14 @@ fn compose_wrapper_layers(
             span: target_span,
         },
     );
-    let (base_params, base_renames) = renamed_wrapper_params(target_params, target_span, 0);
+    let (base_params, base_renames) = form.layer_params(target_params, target_span, 0);
     replace_target_name_in_block(&mut original_body, "", "", Some(&base_renames));
-    let base_lambda = Expr::Lambda(LambdaExpr {
+    layers.push(WrapperLayer {
+        name: base_name.clone(),
         params: base_params,
-        return_type: TypeRef::new(returns_type_name, target_span),
-        body: Box::new(LambdaBody::Block(original_body)),
+        body: original_body,
         span: target_span,
     });
-    statements.push(Stmt::Let(LetStmt {
-        mutability: Mutability::Immutable,
-        pattern: Pattern::Binding(Ident::new(&base_name, target_span)),
-        ty: None,
-        init: Some(base_lambda),
-        span: target_span,
-    }));
 
     let mut current_callable = base_name;
     for (layer_index, wrapper) in wrappers.iter().rev().enumerate() {
@@ -8210,7 +8552,7 @@ fn compose_wrapper_layers(
         }
         wrapper_spans::arm_body(&mut arm.body, template_file);
         let (layer_params, mut layer_renames) =
-            renamed_wrapper_params(target_params, target_span, layer_index + 1);
+            form.layer_params(target_params, target_span, layer_index + 1);
         // Captures and target parameters receive separate generated locals.
         // If source names collide, the decorator's declared parameter keeps
         // lexical precedence inside its own wrapper template.
@@ -8219,21 +8561,34 @@ fn compose_wrapper_layers(
         match arm.variant.as_str() {
             "Around" => {
                 if let Some(Pattern::Binding(next)) = arm.bindings.first() {
-                    let binding = Stmt::Let(LetStmt {
-                        mutability: Mutability::Immutable,
-                        pattern: Pattern::Binding(next.clone()),
-                        ty: None,
-                        init: Some(Expr::Path(Ident::new(&current_callable, arm.span))),
-                        span: arm.span,
-                    });
                     let mut body = wrapper_arm_block(&arm);
-                    body.statements.insert(0, binding);
                     replace_target_name_in_block(
                         &mut body,
                         &wrapper.target_binding,
                         target_name,
                         Some(&layer_renames),
                     );
+                    wrapper_body::expand_forwarding(&mut body, &next.name, &layer_params);
+                    if matches!(form, LayerForm::Lambdas) {
+                        body.statements.insert(
+                            0,
+                            Stmt::Let(LetStmt {
+                                mutability: Mutability::Immutable,
+                                pattern: Pattern::Binding(next.clone()),
+                                ty: None,
+                                init: Some(Expr::Path(Ident::new(&current_callable, arm.span))),
+                                span: arm.span,
+                            }),
+                        );
+                    } else {
+                        let direct = wrapper_body::rewrite_direct_calls(
+                            &mut body,
+                            &next.name,
+                            target_params,
+                            &|| form.callee(&current_callable, arm.span),
+                        );
+                        debug_assert!(direct, "the form was chosen from the same bodies");
+                    }
                     append_runtime_wrapper_body(&mut layer_statements, body, wrapper);
                 } else {
                     let mut body = wrapper_arm_block(&arm);
@@ -8255,7 +8610,7 @@ fn compose_wrapper_layers(
                     Some(&layer_renames),
                 );
                 append_runtime_wrapper_body(&mut layer_statements, body, wrapper);
-                let call = call_decorator_callable(&current_callable, &layer_params, arm.span);
+                let call = form.call(&current_callable, &layer_params, arm.span);
                 if is_void {
                     layer_statements.push(Stmt::Expr(ExprStmt {
                         expr: call,
@@ -8269,7 +8624,7 @@ fn compose_wrapper_layers(
                 }
             }
             "After" => {
-                let call = call_decorator_callable(&current_callable, &layer_params, arm.span);
+                let call = form.call(&current_callable, &layer_params, arm.span);
                 if is_void {
                     layer_statements.push(Stmt::Expr(ExprStmt {
                         expr: call,
@@ -8328,7 +8683,7 @@ fn compose_wrapper_layers(
                             "the one-shot transform is materialized as assignment to the invocation result",
                             Some("write `transform(value);` as a direct statement in the `After` arm"),
                         ));
-                        return false;
+                        return None;
                     }
                     append_runtime_wrapper_body(&mut layer_statements, body, wrapper);
                     layer_statements.push(Stmt::Return(ReturnStmt {
@@ -8337,29 +8692,70 @@ fn compose_wrapper_layers(
                     }));
                 }
             }
-            _ => continue,
+            "Catch" => {
+                let call = form.call(&current_callable, &layer_params, arm.span);
+                let statement = if is_void {
+                    Stmt::Expr(ExprStmt {
+                        expr: call,
+                        span: arm.span,
+                    })
+                } else {
+                    Stmt::Return(ReturnStmt {
+                        value: Some(call),
+                        span: arm.span,
+                    })
+                };
+                let mut body = Block {
+                    statements: vec![statement],
+                    span: arm.span,
+                };
+                let mut handler = wrapper.clone();
+                handler.arm = arm.clone();
+                handler.parameter_renames = layer_renames;
+                if !wrap_target_with_catches(&mut body, &[handler], target_name, sources, sink) {
+                    return None;
+                }
+                layer_statements = body.statements;
+            }
+            variant => unreachable!("`{variant}` was rejected with the wrapper's arms"),
         }
         let layer_name = callable_name(layer_index + 1);
-        let layer_lambda = Expr::Lambda(LambdaExpr {
+        layers.push(WrapperLayer {
+            name: layer_name.clone(),
             params: layer_params,
-            return_type: TypeRef::new(returns_type_name, target_span),
-            body: Box::new(LambdaBody::Block(Block {
+            // The arm's span is only its pattern. Generic specialization
+            // finds the calls of a function inside the span of its body.
+            body: Block {
                 statements: layer_statements,
-                span: arm.span,
-            })),
+                span: Span::in_file(
+                    template_file,
+                    arm.span.start,
+                    wrapper_arm_block(&arm).span.end,
+                ),
+            },
             span: arm.span,
         });
-        statements.push(Stmt::Let(LetStmt {
-            mutability: Mutability::Immutable,
-            pattern: Pattern::Binding(Ident::new(&layer_name, arm.span)),
-            ty: None,
-            init: Some(layer_lambda),
-            span: arm.span,
-        }));
         current_callable = layer_name;
     }
 
-    let call = call_decorator_callable(&current_callable, target_params, target_span);
+    let mut statements = Vec::with_capacity(layers.len() + 1);
+    if matches!(form, LayerForm::Lambdas) {
+        statements.extend(layers.drain(..).map(|layer| {
+            Stmt::Let(LetStmt {
+                mutability: Mutability::Immutable,
+                pattern: Pattern::Binding(Ident::new(&layer.name, layer.span)),
+                ty: None,
+                init: Some(Expr::Lambda(LambdaExpr {
+                    params: layer.params,
+                    return_type: TypeRef::new(returns_type_name, target_span),
+                    body: Box::new(LambdaBody::Block(layer.body)),
+                    span: layer.span,
+                })),
+                span: layer.span,
+            })
+        }));
+    }
+    let call = form.call(&current_callable, target_params, target_span);
     if is_void {
         statements.push(Stmt::Expr(ExprStmt {
             expr: call,
@@ -8372,7 +8768,7 @@ fn compose_wrapper_layers(
         }));
     }
     target_body.statements = statements;
-    true
+    Some(layers)
 }
 
 /// A wrapper that does nothing except forward the exact target arguments has
@@ -8623,29 +9019,6 @@ fn hygienic_wrapper_parameter_bindings(
     (bindings, renames)
 }
 
-fn call_decorator_callable(name: &str, params: &[Param], span: Span) -> Expr {
-    Expr::Call(CallExpr {
-        // Keep the callee identity at an empty span distinct from the call
-        // expression span. Semantic expression types are keyed by spans; if
-        // both nodes share one, the call result type can overwrite the
-        // callable type when IR lowering inspects the callee.
-        callee: Box::new(Expr::Path(Ident::new(
-            name,
-            Span::empty_in(span.file, span.start),
-        ))),
-        type_args: Vec::new(),
-        args: params
-            .iter()
-            .map(|parameter| {
-                let mut argument = Arg::positional(Expr::Path(parameter.name.clone()));
-                argument.is_spread = parameter.variadic;
-                argument
-            })
-            .collect(),
-        span,
-    })
-}
-
 fn apply_staged_generated_wrappers(
     sources: &mut SourceMap,
     program: &mut Program,
@@ -8703,6 +9076,7 @@ fn apply_staged_generated_wrappers(
                 .collect::<Vec<_>>();
             program.uses.extend(uses);
         }
+        let declared_form = declared_layer_form(program, &wrappers[0]);
         let target_parts = match target_kind {
             DecoratorTargetKind::Function => {
                 find_function_at_span_mut(program, wrappers[0].target_span)
@@ -8735,6 +9109,9 @@ fn apply_staged_generated_wrappers(
             continue;
         };
 
+        for wrapper in &mut wrappers {
+            expand_forwarded_arguments(wrapper, &params);
+        }
         // Keep provenance and compile-time expansion events, but omit a
         // per-call callable allocation for layers that only forward `next`.
         wrappers.retain(|wrapper| !is_transparent_around_layer(wrapper, &params));
@@ -8772,9 +9149,15 @@ fn apply_staged_generated_wrappers(
             ) {
                 continue;
             }
-            if !compose_wrapper_layers(
+            let form = if wrappers_call_next_directly(&wrappers, &params) {
+                declared_form
+            } else {
+                LayerForm::Lambdas
+            };
+            let layers = compose_wrapper_layers(
                 body,
                 &params,
+                &form,
                 returns,
                 wrappers[0].returns_type_name.as_deref(),
                 &wrappers,
@@ -8783,8 +9166,10 @@ fn apply_staged_generated_wrappers(
                 sources,
                 &template_files,
                 sink,
-            ) {
-                valid = false;
+            );
+            match layers {
+                Some(layers) => declare_wrapper_layers(program, &wrappers[0], layers),
+                None => valid = false,
             }
             continue;
         }
@@ -11283,231 +11668,13 @@ fn replace_target_name_in_block(
     target_name: &str,
     parameter_renames: Option<&HashMap<String, String>>,
 ) {
-    fn expression(
-        value: &mut Expr,
-        target_binding: &str,
-        target_name: &str,
-        parameter_renames: Option<&HashMap<String, String>>,
-    ) {
-        if let Expr::Path(path) = value
-            && let Some(replacement) = parameter_renames.and_then(|renames| renames.get(&path.name))
-        {
-            path.name = replacement.clone();
-            return;
-        }
-        if let Expr::Field(field) = value
-            && field.name.name == "name"
-            && matches!(field.object.as_ref(), Expr::Path(name) if name.name == target_binding)
-        {
-            let span = field.span;
-            *value = Expr::Str(StrLit {
-                value: target_name.to_owned(),
-                span,
-            });
-            return;
-        }
-        match value {
-            Expr::Call(call) => {
-                expression(
-                    &mut call.callee,
-                    target_binding,
-                    target_name,
-                    parameter_renames,
-                );
-                for argument in &mut call.args {
-                    expression(
-                        &mut argument.value,
-                        target_binding,
-                        target_name,
-                        parameter_renames,
-                    );
-                }
-            }
-            Expr::Field(field) => expression(
-                &mut field.object,
-                target_binding,
-                target_name,
-                parameter_renames,
-            ),
-            Expr::Binary(binary) => {
-                expression(
-                    &mut binary.left,
-                    target_binding,
-                    target_name,
-                    parameter_renames,
-                );
-                expression(
-                    &mut binary.right,
-                    target_binding,
-                    target_name,
-                    parameter_renames,
-                );
-            }
-            Expr::Unary(unary) => expression(
-                &mut unary.operand,
-                target_binding,
-                target_name,
-                parameter_renames,
-            ),
-            Expr::Interpolated(value) => {
-                for part in &mut value.parts {
-                    if let InterpolatedPart::Expr(value) = part {
-                        expression(value, target_binding, target_name, parameter_renames);
-                    }
-                }
-            }
-            Expr::Collection(value) => {
-                for item in &mut value.elements {
-                    match item {
-                        CollectionElement::Scalar(value) => {
-                            expression(value, target_binding, target_name, parameter_renames)
-                        }
-                        CollectionElement::Spread(value) => expression(
-                            &mut value.expr,
-                            target_binding,
-                            target_name,
-                            parameter_renames,
-                        ),
-                    }
-                }
-            }
-            Expr::Object(value) => {
-                for element in &mut value.elements {
-                    match element {
-                        ObjectLiteralElement::Field(field) => expression(
-                            &mut field.value,
-                            target_binding,
-                            target_name,
-                            parameter_renames,
-                        ),
-                        ObjectLiteralElement::Spread(spread) => expression(
-                            &mut spread.expr,
-                            target_binding,
-                            target_name,
-                            parameter_renames,
-                        ),
-                    }
-                }
-            }
-            Expr::If(value) => block(
-                &mut value.then_branch,
-                target_binding,
-                target_name,
-                parameter_renames,
-            ),
-            Expr::Match(value) => {
-                for arm in &mut value.arms {
-                    match &mut arm.body {
-                        ArmBody::Expr(value) => {
-                            expression(value, target_binding, target_name, parameter_renames)
-                        }
-                        ArmBody::Block(value) => {
-                            block(value, target_binding, target_name, parameter_renames)
-                        }
-                    }
-                }
-            }
-            Expr::Ternary(value) => {
-                expression(
-                    &mut value.condition,
-                    target_binding,
-                    target_name,
-                    parameter_renames,
-                );
-                expression(
-                    &mut value.when_true,
-                    target_binding,
-                    target_name,
-                    parameter_renames,
-                );
-                expression(
-                    &mut value.when_false,
-                    target_binding,
-                    target_name,
-                    parameter_renames,
-                );
-            }
-            Expr::Index(value) => {
-                expression(
-                    &mut value.receiver,
-                    target_binding,
-                    target_name,
-                    parameter_renames,
-                );
-                expression(
-                    &mut value.index,
-                    target_binding,
-                    target_name,
-                    parameter_renames,
-                );
-            }
-            Expr::Tuple(value) => {
-                for value in &mut value.elements {
-                    expression(value, target_binding, target_name, parameter_renames);
-                }
-            }
-            _ => {}
-        }
-    }
-    fn block(
-        block_value: &mut Block,
-        target_binding: &str,
-        target_name: &str,
-        parameter_renames: Option<&HashMap<String, String>>,
-    ) {
-        for statement in &mut block_value.statements {
-            match statement {
-                Stmt::Expr(value) => expression(
-                    &mut value.expr,
-                    target_binding,
-                    target_name,
-                    parameter_renames,
-                ),
-                Stmt::Let(value) => {
-                    if let Some(value) = &mut value.init {
-                        expression(value, target_binding, target_name, parameter_renames);
-                    }
-                }
-                Stmt::Return(value) => {
-                    if let Some(value) = &mut value.value {
-                        expression(value, target_binding, target_name, parameter_renames);
-                    }
-                }
-                Stmt::Block(value) => block(value, target_binding, target_name, parameter_renames),
-                Stmt::If(value) => {
-                    expression(
-                        &mut value.condition,
-                        target_binding,
-                        target_name,
-                        parameter_renames,
-                    );
-                    block(
-                        &mut value.then_branch,
-                        target_binding,
-                        target_name,
-                        parameter_renames,
-                    );
-                    if let Some(ElseBranch::Block(value)) = &mut value.else_branch {
-                        block(value, target_binding, target_name, parameter_renames);
-                    }
-                }
-                Stmt::Loop(value) => block(
-                    &mut value.body,
-                    target_binding,
-                    target_name,
-                    parameter_renames,
-                ),
-                Stmt::ForIn(value) => block(
-                    &mut value.body,
-                    target_binding,
-                    target_name,
-                    parameter_renames,
-                ),
-                _ => {}
-            }
-        }
-    }
-    block(root_block, target_binding, target_name, parameter_renames);
+    let none = HashMap::new();
+    wrapper_body::substitute(
+        root_block,
+        target_binding,
+        target_name,
+        parameter_renames.unwrap_or(&none),
+    );
 }
 
 fn apply_staged_generated_members(
@@ -13790,8 +13957,8 @@ mod tests {
     #[test]
     fn route_path_normalization_rejects_traversal_and_malformed_parameters() {
         assert_eq!(
-            normalize_framework_route_path("/users/{user_id}/"),
-            Some("/users/{user_id}".into())
+            normalize_framework_route_path("/users/:user_id/"),
+            Some("/users/:user_id".into())
         );
         assert_eq!(normalize_framework_route_path("/"), Some("/".into()));
         for invalid in [
@@ -13799,9 +13966,11 @@ mod tests {
             "/users//items",
             "/users/../admin",
             "/users/./items",
-            "/users/{}/items",
+            "/users/:/items",
+            "/users/:1st",
+            "/users/:id.json",
+            "/users/{id}",
             "/users/{id/items",
-            "/users/{id}suffix",
             "/users?active=true",
             "/users\\admin",
         ] {
@@ -14255,6 +14424,56 @@ mod tests {
             new_alpha.target_reference.stable_id()
         );
 
+        let _ = std::fs::remove_dir_all(cache_directory);
+    }
+
+    #[test]
+    fn persistent_cache_tracks_the_member_decorators_that_a_class_reads() {
+        let source = "class MemberDescriptor { construct(public name: String, public type_name: String, public visibility: String, public mutability: String, public is_static: Boolean) {} }\n\
+            fn dec Get(path: String) { method(target) {} }\n\
+            fn dec Counted() { class(target) { match target.transform { Augment(builder) => {\n\
+                for member in target.members { for applied in member.decorators { for argument in applied.arguments {\n\
+                    builder.add_member(MemberDescriptor(argument.value, \"Int32\", \"public\", \"immutable\", true));\n\
+                } } }\n\
+            } _ => {} } } }\n\
+            @Counted class Alpha { construct() {} @Get(\"one\") show(): Void {} }\n\
+            @Counted class Bravo { construct() {} @Get(\"two\") show(): Void {} }";
+        let changed = source.replace("\"one\"", "\"six\"");
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock is after the Unix epoch")
+            .as_nanos();
+        let cache_directory =
+            std::env::temp_dir().join(format!("zirk-decorator-cache-members-{unique}"));
+        let run = |source: &str| {
+            let (mut sources, program, mut sink) = parsed(source);
+            let result = expand_with_project_cache(
+                &mut sources,
+                &program,
+                &[],
+                &cache_directory,
+                "/test/project",
+                &mut sink,
+            )
+            .unwrap_or_else(|| panic!("{}", sink.render(zirk_diagnostics::RenderStyle::Human)));
+            let field = |class: &str| {
+                let class = result
+                    .program
+                    .classes
+                    .iter()
+                    .find(|candidate| candidate.name.name == class)
+                    .expect("the class remains");
+                class.fields[0].name.name.clone()
+            };
+            (result.cache_stats, [field("Alpha"), field("Bravo")])
+        };
+        let (_, cold) = run(source);
+        assert_eq!(cold, ["one", "two"]);
+        let (unchanged, _) = run(source);
+        assert_eq!(unchanged.executions, 0);
+        let (stats, fields) = run(&changed);
+        assert_eq!(fields, ["six", "two"]);
+        assert!(stats.hits > 0 && stats.executions > 0, "{stats:?}");
         let _ = std::fs::remove_dir_all(cache_directory);
     }
 

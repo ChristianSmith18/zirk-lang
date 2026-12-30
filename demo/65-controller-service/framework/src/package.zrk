@@ -1,0 +1,206 @@
+package demo.framework;
+
+share class ProviderDescriptor {
+    construct(
+        public token: String,
+        public qualifier: String,
+        public implementation: String,
+        public factory: String,
+        public scope: String,
+        public dependencies: Array<String>,
+    ) {}
+}
+share class RouteDescriptor {
+    construct(
+        public method: String,
+        public path: String,
+        public handler: String,
+        public response_type: String,
+        public media_types: String,
+    ) {}
+}
+share class RouteParameterDescriptor {
+    construct(
+        public parameter: String,
+        public position: String,
+        public label: String,
+        public type_name: String,
+        public binding: String,
+        public key: String,
+        public validators: Array<String>,
+    ) {}
+}
+
+share fn no_strings(): Array<String> { return []; }
+
+share fn dec Provide(token: String, scope: String) {
+    function(target) {
+        match target.transform {
+            Augment(builder) => {
+                builder.emit_metadata(
+                    "provider",
+                    ProviderDescriptor(token, "", target.name, "", scope, no_strings()),
+                );
+            }
+            _ => {}
+        }
+    }
+}
+
+share fn dec ProvideDepends(token: String, scope: String, dependencies: Array<String>) {
+    function(target) {
+        match target.transform {
+            Augment(builder) => {
+                builder.emit_metadata(
+                    "provider",
+                    ProviderDescriptor(token, "", target.name, "", scope, dependencies),
+                );
+            }
+            _ => {}
+        }
+    }
+}
+
+// `Controller` reads these two and declares the routes.
+share fn dec Get(path: String = "") { method(target) {} }
+share fn dec Post(path: String = "") { method(target) {} }
+
+share fn dec Controller(prefix: String) {
+    class(target) {
+        match target.transform {
+            Augment(builder) => {
+                for member in target.members {
+                    for applied in member.decorators {
+                        if applied.package_name == "demo.framework" && (applied.name == "Get" || applied.name == "Post") {
+                            mut method: String = "GET";
+                            if applied.name == "Post" { method = "POST"; }
+                            mut path: String = prefix;
+                            for argument in applied.arguments { path = path + argument.value; }
+                            builder.emit_metadata(
+                                "route",
+                                RouteDescriptor(
+                                    method,
+                                    path,
+                                    member.name,
+                                    "String",
+                                    "text/plain",
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+share fn dec Path(key: String, validators: Array<String>) {
+    parameter(target) {
+        match target.transform {
+            Augment(builder) => {
+                builder.emit_metadata(
+                    "route_parameter",
+                    RouteParameterDescriptor(
+                        target.name,
+                        target.position,
+                        target.name,
+                        target.type_name,
+                        "path",
+                        key,
+                        validators,
+                    ),
+                );
+            }
+            _ => {}
+        }
+    }
+}
+
+share fn dec Query(key: String, validators: Array<String>) {
+    parameter(target) {
+        match target.transform {
+            Augment(builder) => {
+                builder.emit_metadata(
+                    "route_parameter",
+                    RouteParameterDescriptor(
+                        target.name,
+                        target.position,
+                        target.name,
+                        target.type_name,
+                        "query",
+                        key,
+                        validators,
+                    ),
+                );
+            }
+            _ => {}
+        }
+    }
+}
+
+share fn dec Header(key: String, validators: Array<String>) {
+    parameter(target) {
+        match target.transform {
+            Augment(builder) => {
+                builder.emit_metadata(
+                    "route_parameter",
+                    RouteParameterDescriptor(
+                        target.name,
+                        target.position,
+                        target.name,
+                        target.type_name,
+                        "header",
+                        key,
+                        validators,
+                    ),
+                );
+            }
+            _ => {}
+        }
+    }
+}
+
+share fn dec Cookie(key: String, validators: Array<String>) {
+    parameter(target) {
+        match target.transform {
+            Augment(builder) => {
+                builder.emit_metadata(
+                    "route_parameter",
+                    RouteParameterDescriptor(
+                        target.name,
+                        target.position,
+                        target.name,
+                        target.type_name,
+                        "cookie",
+                        key,
+                        validators,
+                    ),
+                );
+            }
+            _ => {}
+        }
+    }
+}
+
+share fn dec Body() {
+    parameter(target) {
+        match target.transform {
+            Augment(builder) => {
+                builder.emit_metadata(
+                    "route_parameter",
+                    RouteParameterDescriptor(
+                        target.name,
+                        target.position,
+                        target.name,
+                        target.type_name,
+                        "json_body",
+                        "",
+                        no_strings(),
+                    ),
+                );
+            }
+            _ => {}
+        }
+    }
+}

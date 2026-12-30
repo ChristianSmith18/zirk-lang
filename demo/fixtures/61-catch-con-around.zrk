@@ -1,0 +1,80 @@
+import { stdout } from std.io;
+
+// `Catch` keeps its place in the order when `Around` wraps the same function.
+class Failure implements Throwable {
+    construct() {}
+    message(): String { return "failed"; }
+    code(): String { return "FAILURE"; }
+    cause(): Error? { return null; }
+    stack_trace(): StackTrace { return StackTrace(); }
+}
+
+fn dec Recover(value: Int32) {
+    function(target) { match target.transform { Wrap(wrapper) => { match target.wrap {
+        Catch(error) => {
+            stdout.println("recovered " + target.name + ": " + error.message());
+            return value;
+        }
+        _ => {}
+    } } _ => {} } }
+    method(target) { match target.transform { Wrap(wrapper) => { match target.wrap {
+        Catch(error) => {
+            stdout.println("recovered " + target.name + ": " + error.message());
+            return value;
+        }
+        _ => {}
+    } } _ => {} } }
+}
+
+fn dec Traced() {
+    function(target) { match target.transform { Wrap(wrapper) => { match target.wrap {
+        Around(next) => {
+            stdout.println("enter " + target.name);
+            inmut result: Int32 = next(...);
+            stdout.println("leave " + target.name);
+            return result;
+        }
+        _ => {}
+    } } _ => {} } }
+    method(target) { match target.transform { Wrap(wrapper) => { match target.wrap {
+        Around(next) => {
+            stdout.println("enter " + target.name);
+            return next(...);
+        }
+        _ => {}
+    } } _ => {} } }
+}
+
+@Recover(1) @Traced
+fn outside(fails: Boolean): Int32 throws Failure {
+    if fails { throw Failure(); }
+    return 10;
+}
+
+@Traced @Recover(2)
+fn inside(fails: Boolean): Int32 throws Failure {
+    if fails { throw Failure(); }
+    return 20;
+}
+
+class Service {
+    construct() {}
+    @Recover(3) @Traced
+    load(fails: Boolean): Int32 throws Failure {
+        if fails { throw Failure(); }
+        return 30;
+    }
+}
+
+fn main(): Void {
+    try {
+        stdout.println(outside(true));
+        stdout.println(outside(false));
+        stdout.println(inside(true));
+        stdout.println(Service().load(true));
+    } catch Failure(error) {
+        stdout.println("escaped");
+    }
+}
+
+main();

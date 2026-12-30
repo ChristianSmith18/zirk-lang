@@ -55,8 +55,8 @@ pub use decorators::{
     DecoratorMemberSnapshot, DecoratorOnlyType, DecoratorOnlyValue, DecoratorParameterSnapshot,
     DecoratorPhase, DecoratorPhasePayload, DecoratorPhasePayloadError, DecoratorTargetMetadata,
     DecoratorTargetMetadataError, DecoratorTargetSnapshot, DecoratorTypeParameter,
-    DecoratorWrapper, DecoratorWrappingPayload, ResolvedDecoratorApplication,
-    TypedDecoratorArgument,
+    DecoratorWrapper, DecoratorWrappingPayload, MemberDecorator, MemberDecoratorArgument,
+    ResolvedDecoratorApplication, TypedDecoratorArgument,
 };
 pub use ide::{
     ReferenceRole, SemanticIndex, SemanticReference, SemanticSymbol, SemanticSymbolKind,

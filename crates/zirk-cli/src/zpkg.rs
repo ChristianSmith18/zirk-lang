@@ -30,6 +30,7 @@ const HEADER_BYTES: usize = 4 + 2 + 2 + 8 + 32;
 const ROOT_DOMAIN: &[u8] = b"zirk-zpkg-integrity-v1\0";
 static NEXT_TEMPORARY_FILE: AtomicU64 = AtomicU64::new(0);
 
+use zirk_package_core::decorators::{DECORATORS_ENTRY, DECORATORS_KIND, PortableDecorators};
 pub use zirk_package_core::{ArtifactEntry, ArtifactIndex, VerifiedArtifact};
 pub const MAX_INDEX_BYTES: usize = zirk_package_core::MAX_INDEX_BYTES;
 pub const MAX_ENTRIES: usize = zirk_package_core::MAX_ENTRIES;
@@ -48,15 +49,6 @@ pub struct PortableApi {
     pub module_imports: Vec<PortableModuleImport>,
     pub module_reexports: Vec<PortableModuleReexport>,
     pub declarations: Vec<TypedApiDeclaration>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ApiShimOriginRange {
-    source_file: String,
-    start: u32,
-    end: u32,
-    declaration: String,
-    origin_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1617,11 +1609,13 @@ pub fn create_from_project(root: &Path, output: &Path) -> Result<VerifiedArtifac
     );
 
     let mut source_files = Vec::new();
+    let mut package_paths = BTreeMap::new();
     for (file_id, source) in frontend.sources.files() {
         let Some(identity) = source.identity() else {
             continue;
         };
-        if identity.package != "local" {
+        // Code the compiler generates or copies is not a file of the package.
+        if identity.package != "local" || source.generated_for().is_some() {
             continue;
         }
         let source_path = Path::new(source.name()).canonicalize().map_err(|error| {
@@ -1654,7 +1648,7 @@ pub fn create_from_project(root: &Path, output: &Path) -> Result<VerifiedArtifac
             length: contents.len() as u64,
             sha256: format!("sha256:{:x}", Sha256::digest(contents)),
         });
-        let _ = file_id;
+        package_paths.insert(file_id.0, package_path);
     }
     for generated_path in frontend
         .component_template_maps
@@ -1707,6 +1701,14 @@ pub fn create_from_project(root: &Path, output: &Path) -> Result<VerifiedArtifac
         ("source-map".into(), source_map_bytes),
     );
 
+    if let Some(decorators) =
+        crate::portable_decorators::collect(&manifest.name, &frontend.sources, &package_paths)?
+    {
+        let bytes = serde_json::to_vec(&decorators)
+            .map_err(|error| ProjectError(format!("could not encode decorators: {error}")))?;
+        entries.insert(DECORATORS_ENTRY.into(), (DECORATORS_KIND.into(), bytes));
+    }
+
     collect_package_documentation(&root, &mut entries)?;
     let bytes = encode(manifest.name.clone(), manifest.version.clone(), entries)?;
     write_atomic(output, &bytes)?;
@@ -1731,7 +1733,12 @@ fn build_generic_templates(
         let Some(identity) = source.identity() else {
             continue;
         };
-        if identity.package != "local" {
+        // A wrapper copy has the name and text of the file it comes from. Other
+        // generated code has no file.
+        let copied = source
+            .generated_for()
+            .is_none_or(|owner| frontend.sources.file(owner).name() == source.name());
+        if identity.package != "local" || !copied {
             continue;
         }
         let path = Path::new(source.name()).canonicalize().map_err(|error| {
@@ -2529,6 +2536,14 @@ pub fn verify_payload(artifact: &VerifiedArtifact) -> Result<(), ProjectError> {
         .iter()
         .map(|file| file.path.as_str())
         .collect::<std::collections::BTreeSet<_>>();
+    if let Some(bytes) = artifact.entries.get(DECORATORS_ENTRY) {
+        decode_decorators(
+            bytes,
+            &artifact.index.package,
+            &artifact.index.version,
+            &source_map,
+        )?;
+    }
     if let Some(bytes) = artifact.entries.get("framework-metadata.json") {
         let metadata: PortableFrameworkMetadata =
             serde_json::from_slice(bytes).map_err(|error| {
@@ -3438,7 +3453,13 @@ fn validate_portable_route_parameter_bindings(
                 _ => None,
             })
             .ok_or_else(|| ProjectError("route descriptor is missing its path".into()))?;
-        if binding == "path" && !route_path.contains(&format!("{{{key}}}")) {
+        let captured = || {
+            route_path
+                .split('/')
+                .filter_map(zirk_decorators::framework_route_parameter)
+                .any(|name| name == key)
+        };
+        if binding == "path" && !captured() {
             return Err(ProjectError(format!(
                 "path parameter `{key}` for route `{}` is not present in `{route_path}`",
                 route.target_name
@@ -4063,7 +4084,6 @@ fn is_sha256(value: &str) -> bool {
 
 /// The path of `source` below `root`. The two may be spelled differently for
 /// the same place, such as with and without the verbatim prefix of Windows.
-#[cfg(feature = "backend")]
 fn path_below(source: &str, root: &str) -> Option<String> {
     let (source, root) = (Path::new(source), Path::new(root));
     let relative = match source.strip_prefix(root) {
@@ -4086,24 +4106,8 @@ fn remap_local_range(
 ) -> PortableSourceRange {
     let mut start_line = 0;
     let mut start_column = 0;
-    for (file_id, source) in sources.files() {
-        let Some(identity) = source.identity() else {
-            continue;
-        };
-        if identity.package != package
-            && !(identity.package == "local" && range.file.starts_with("local/"))
-        {
-            continue;
-        }
-        let Some(relative) = path_below(source.name(), &identity.package_root) else {
-            continue;
-        };
-        let expected = format!("{package}/{relative}");
-        let local_relative = range.file.strip_prefix("local/");
-        if range.file == expected || local_relative == Some(relative.as_str()) {
-            (start_line, start_column) = sources.file(file_id).line_column(range.start);
-            break;
-        }
+    if let Some(file) = find_portable_source(sources, package, &range.file) {
+        (start_line, start_column) = sources.file(file).line_column(range.start);
     }
     let mut range = PortableSourceRange {
         file: range.file,
@@ -4116,6 +4120,28 @@ fn remap_local_range(
         range.file = format!("{package}/{path}");
     }
     range
+}
+
+/// The loaded file a portable source range names, where `package` is the one
+/// the file belongs to.
+pub fn find_portable_source(
+    sources: &zirk_diagnostics::SourceMap,
+    package: &str,
+    file: &str,
+) -> Option<zirk_diagnostics::FileId> {
+    sources.files().find_map(|(file_id, source)| {
+        let identity = source.identity()?;
+        if identity.package != package && identity.package != "local" {
+            return None;
+        }
+        let relative = path_below(source.name(), &identity.package_root)?;
+        let is_named = file
+            .strip_prefix(package)
+            .and_then(|rest| rest.strip_prefix('/'))
+            == Some(relative.as_str())
+            || file.strip_prefix("local/") == Some(relative.as_str());
+        is_named.then_some(file_id)
+    })
 }
 
 fn normalize_relative_path(path: &Path) -> Result<PathBuf, ProjectError> {
@@ -5287,7 +5313,8 @@ pub fn materialize_api_package(
     if provenance_value.schema_version != 1 {
         return Err(ProjectError("unsupported `.zpkg` provenance schema".into()));
     }
-    let shims = generate_api_shims(&api, &source_map)?;
+    let decorators = artifact.entries.get(DECORATORS_ENTRY).map(Vec::as_slice);
+    let (shims, _) = generate_api_shims(&api, &source_map, decorators)?;
     for (relative, contents) in shims {
         write_cache_file(destination, &relative, contents.as_bytes())?;
     }
@@ -5303,6 +5330,13 @@ pub fn materialize_api_package(
     )?;
     if let Some(metadata) = artifact.entries.get("framework-metadata.json") {
         write_cache_file(destination, ".zirk/framework-metadata.json", metadata)?;
+    }
+    if let Some(decorators) = decorators {
+        write_cache_file(
+            destination,
+            &format!(".zirk/{DECORATORS_ENTRY}"),
+            decorators,
+        )?;
     }
     write_cache_file(
         destination,
@@ -5355,7 +5389,8 @@ pub fn verify_materialized_api_package(
             )));
         }
     }
-    let expected_shims = generate_api_shims(&api, &source_map)?;
+    let decorators = artifact.entries.get(DECORATORS_ENTRY).map(Vec::as_slice);
+    let (expected_shims, _) = generate_api_shims(&api, &source_map, decorators)?;
     let mut actual = std::collections::BTreeSet::new();
     for (relative, contents) in &expected_shims {
         actual.insert(relative.clone());
@@ -5388,6 +5423,12 @@ pub fn verify_materialized_api_package(
     {
         return Err(ProjectError(
             "materialized package framework metadata differs from the verified artifact".into(),
+        ));
+    }
+    let materialized = std::fs::read(destination.join(".zirk").join(DECORATORS_ENTRY)).ok();
+    if materialized.as_deref() != decorators {
+        return Err(ProjectError(
+            "materialized package decorators differ from the verified artifact".into(),
         ));
     }
     let mut discovered = std::collections::BTreeSet::new();
@@ -5443,120 +5484,53 @@ pub fn verify_materialized_api_package(
     Ok(())
 }
 
+type ApiShims = (
+    BTreeMap<String, String>,
+    Vec<zirk_package_core::api::ApiShimOriginRange>,
+);
+
 fn generate_api_shims(
     api: &PortableApi,
     source_map: &PortableSourceMap,
-) -> Result<BTreeMap<String, String>, ProjectError> {
+    decorators: Option<&[u8]>,
+) -> Result<ApiShims, ProjectError> {
+    let decorators = decorators
+        .map(|bytes| decode_decorators(bytes, &api.package, &api.version, source_map))
+        .transpose()?;
     let api = serde_json::from_value(
         serde_json::to_value(api)
             .map_err(|error| ProjectError(format!("could not encode portable API: {error}")))?,
     )
     .map_err(|error| ProjectError(format!("could not decode portable API: {error}")))?;
-    let source_map = serde_json::from_value(
-        serde_json::to_value(source_map)
-            .map_err(|error| ProjectError(format!("could not encode source map: {error}")))?,
+    zirk_package_core::api::generate_api_shims_with_origins(
+        &api,
+        &core_source_map(source_map)?,
+        decorators.as_ref(),
     )
-    .map_err(|error| ProjectError(format!("could not decode source map: {error}")))?;
-    zirk_package_core::api::generate_api_shims(&api, &source_map)
-        .map_err(|error| ProjectError(error.0))
+    .map_err(|error| ProjectError(error.0))
 }
 
-fn generate_api_shims_with_origins(
-    api: &PortableApi,
+fn core_source_map(
     source_map: &PortableSourceMap,
-) -> Result<(BTreeMap<String, String>, Vec<ApiShimOriginRange>), ProjectError> {
-    let mut modules = source_map
-        .files
-        .iter()
-        .map(|file| {
-            let mut text = format!("package {};\n", api.package);
-            for import in api
-                .module_imports
-                .iter()
-                .filter(|import| import.source_file == file.path)
-            {
-                let names = import
-                    .names
-                    .iter()
-                    .map(|name| match &name.alias {
-                        Some(alias) => format!("{} -> {alias}", name.name),
-                        None => name.name.clone(),
-                    })
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                let source = match import.source_kind.as_str() {
-                    "local" => serde_json::to_string(&import.source_path).map_err(|error| {
-                        ProjectError(format!("could not encode local import path: {error}"))
-                    })?,
-                    "package" => import.source_path.clone(),
-                    _ => {
-                        return Err(ProjectError(format!(
-                            "unsupported API import kind `{}`",
-                            import.source_kind
-                        )));
-                    }
-                };
-                text.push_str(&format!("import {{ {names} }} from {source};\n"));
-            }
-            for reexport in api
-                .module_reexports
-                .iter()
-                .filter(|reexport| reexport.source_file == file.path)
-            {
-                let quoted = serde_json::to_string(&reexport.source_path).map_err(|error| {
-                    ProjectError(format!("could not encode package module path: {error}"))
-                })?;
-                text.push_str(&format!("share mod {} from {quoted};\n", reexport.name));
-            }
-            Ok((file.path.clone(), text))
-        })
-        .collect::<Result<BTreeMap<_, _>, ProjectError>>()?;
+) -> Result<zirk_package_core::api::PortableSourceMap, ProjectError> {
+    serde_json::to_value(source_map)
+        .and_then(serde_json::from_value)
+        .map_err(|error| ProjectError(format!("could not convert source map: {error}")))
+}
 
-    let mut origin_ranges = Vec::new();
-    for declaration in &api.declarations {
-        let relative = package_relative_api_path(&declaration.source.file, &api.package)?;
-        let module = modules.get_mut(&relative).ok_or_else(|| {
-            ProjectError(format!(
-                "API declaration `{}` refers to missing source-map file `{relative}`",
-                declaration.name
-            ))
-        })?;
-        let mut path = declaration.module_path.clone();
-        if let Some(name) = path.first()
-            && api.module_reexports.iter().any(|reexport| {
-                reexport.name == *name
-                    && reexport_target_file(reexport).as_deref() == Some(&relative)
-            })
-        {
-            path.remove(0);
-        }
-        let mut declaration_text = render_api_declaration(declaration)?;
-        for name in path.iter().rev() {
-            declaration_text = format!("share mod {name} {{\n{declaration_text}}}\n");
-        }
-        let start = module.len() as u32;
-        module.push_str(&declaration_text);
-        let end = module.len() as u32;
-        let mut origin_ids = declaration.generated_by.clone();
-        origin_ids.extend(
-            declaration
-                .members
-                .iter()
-                .flat_map(|member| member.generated_by.iter().cloned()),
-        );
-        origin_ids.sort();
-        origin_ids.dedup();
-        if !origin_ids.is_empty() {
-            origin_ranges.push(ApiShimOriginRange {
-                source_file: relative,
-                start,
-                end,
-                declaration: format!("{} `{}`", declaration.kind, declaration.name),
-                origin_ids,
-            });
-        }
-    }
-    Ok((modules, origin_ranges))
+fn decode_decorators(
+    bytes: &[u8],
+    package: &str,
+    version: &str,
+    source_map: &PortableSourceMap,
+) -> Result<PortableDecorators, ProjectError> {
+    zirk_package_core::decorators::decode_decorators(
+        bytes,
+        package,
+        version,
+        &core_source_map(source_map)?,
+    )
+    .map_err(|error| ProjectError(error.0))
 }
 
 pub(crate) fn attach_imported_decorator_origins(
@@ -5611,7 +5585,11 @@ pub(crate) fn attach_imported_decorator_origins(
                 "imported package `{package}` manifest does not match its API metadata"
             )));
         }
-        let (_, shim_ranges) = generate_api_shims_with_origins(&api, &source_map)?;
+        let decorators = match metadata_root.join(DECORATORS_ENTRY).is_file() {
+            true => Some(read_metadata(DECORATORS_ENTRY)?),
+            false => None,
+        };
+        let (_, shim_ranges) = generate_api_shims(&api, &source_map, decorators.as_deref())?;
         for range in shim_ranges {
             let shim_path = package_base.join(&range.source_file);
             let shim_path = std::fs::canonicalize(&shim_path).unwrap_or(shim_path);
@@ -5721,277 +5699,6 @@ fn reexport_target_file(reexport: &PortableModuleReexport) -> Option<String> {
         .map(|path| path.to_string_lossy().replace('\\', "/"))
 }
 
-fn render_api_declaration(declaration: &TypedApiDeclaration) -> Result<String, ProjectError> {
-    let mut out = String::new();
-    if let Some(documentation) = &declaration.documentation {
-        for line in documentation.lines() {
-            out.push_str("/// ");
-            out.push_str(line);
-            out.push('\n');
-        }
-    }
-    match declaration.kind.as_str() {
-        "function" => {
-            let return_type = api_type_syntax(declaration.returns.as_deref().unwrap_or("Void"));
-            out.push_str(&format!(
-                "share fn {}{}({}): {}{} {}\n",
-                declaration.name,
-                api_generic_suffix(&declaration.type_parameters),
-                render_api_parameters(&declaration.parameters)?,
-                return_type,
-                api_throws_suffix(&declaration.throws),
-                api_stub_body(&return_type),
-            ));
-        }
-        "class" | "abstract class" => {
-            let is_final = declaration.signature.starts_with("class final ");
-            let mut header = if is_final {
-                format!("final class {}", declaration.name)
-            } else if declaration.kind == "abstract class" {
-                format!("abstract class {}", declaration.name)
-            } else {
-                format!("class {}", declaration.name)
-            };
-            header.push_str(&api_generic_suffix(&declaration.type_parameters));
-            if let Some(base) = &declaration.extends {
-                header.push_str(" extends ");
-                header.push_str(base);
-            }
-            if !declaration.implements.is_empty() {
-                header.push_str(" implements ");
-                header.push_str(&declaration.implements.join(", "));
-            }
-            out.push_str(&format!("share {header} {{\n"));
-            for member in &declaration.members {
-                match member.kind.as_str() {
-                    "field" => {
-                        let is_promoted_constructor_field =
-                            declaration.members.iter().any(|candidate| {
-                                candidate.kind == "constructor"
-                                    && candidate.parameters.iter().any(|parameter| {
-                                        parameter.name == member.name
-                                            && parameter.promoted_visibility.is_some()
-                                    })
-                            });
-                        if is_promoted_constructor_field {
-                            continue;
-                        }
-                        let ty = api_type_syntax(member.returns.as_deref().unwrap_or("Dynamic"));
-                        let default = if member.has_default {
-                            let value = member.default_value.as_deref().ok_or_else(|| {
-                                ProjectError(format!(
-                                    "public API default for field `{}.{}` is not a portable literal",
-                                    declaration.name, member.name
-                                ))
-                            })?;
-                            format!(" = {value}")
-                        } else {
-                            String::new()
-                        };
-                        out.push_str(&format!(
-                            "    {}{}{}{}: {}{};\n",
-                            api_visibility(&member.visibility),
-                            if member.is_static { "static " } else { "" },
-                            api_mutability(member.mutability.as_deref()),
-                            member.name,
-                            ty,
-                            default,
-                        ));
-                    }
-                    "constructor" => {
-                        out.push_str(&format!(
-                            "    {}construct({}){} {}\n",
-                            api_visibility(&member.visibility),
-                            render_api_parameters(&member.parameters)?,
-                            api_throws_suffix(&member.throws),
-                            api_stub_body("Void"),
-                        ));
-                    }
-                    "method" => {
-                        let return_type =
-                            api_type_syntax(member.returns.as_deref().unwrap_or("Void"));
-                        if member.is_abstract {
-                            out.push_str(&format!(
-                                "    {}{}abstract {}{}{}({}): {}{};\n",
-                                api_visibility(&member.visibility),
-                                if member.is_static { "static " } else { "" },
-                                if member.is_final { "final " } else { "" },
-                                member.name,
-                                api_generic_suffix(&member.type_parameters),
-                                render_api_parameters(&member.parameters)?,
-                                return_type,
-                                api_throws_suffix(&member.throws),
-                            ));
-                            continue;
-                        }
-                        if member.is_override {
-                            out.push_str("    #override\n");
-                        }
-                        out.push_str(&format!(
-                            "    {}{}{}{}{}({}): {}{} {}\n",
-                            api_visibility(&member.visibility),
-                            if member.is_static { "static " } else { "" },
-                            if member.is_final { "final " } else { "" },
-                            member.name,
-                            api_generic_suffix(&member.type_parameters),
-                            render_api_parameters(&member.parameters)?,
-                            return_type,
-                            api_throws_suffix(&member.throws),
-                            api_stub_body(&return_type),
-                        ));
-                    }
-                    _ => {}
-                }
-            }
-            out.push_str("}\n");
-        }
-        "contract" | "trait" => {
-            let mut header = format!("{} {}", declaration.kind, declaration.name);
-            header.push_str(&api_generic_suffix(&declaration.type_parameters));
-            if !declaration.implements.is_empty() {
-                header.push_str(" implements ");
-                header.push_str(&declaration.implements.join(", "));
-            }
-            out.push_str(&format!("share {header} {{\n"));
-            for member in &declaration.members {
-                match member.kind.as_str() {
-                    "property" => out.push_str(&format!(
-                        "    {}{}{}: {};\n",
-                        api_visibility(&member.visibility),
-                        api_mutability(member.mutability.as_deref()),
-                        member.name,
-                        api_type_syntax(member.returns.as_deref().unwrap_or("Dynamic")),
-                    )),
-                    "method" => {
-                        let return_type =
-                            api_type_syntax(member.returns.as_deref().unwrap_or("Void"));
-                        out.push_str(&format!(
-                            "    {}{}{}({}): {}{};\n",
-                            api_visibility(&member.visibility),
-                            member.name,
-                            api_generic_suffix(&member.type_parameters),
-                            render_api_parameters(&member.parameters)?,
-                            return_type,
-                            api_throws_suffix(&member.throws),
-                        ));
-                    }
-                    _ => {}
-                }
-            }
-            out.push_str("}\n");
-        }
-        "enum" => {
-            out.push_str(&format!(
-                "share enum {}{} {{\n",
-                declaration.name,
-                api_generic_suffix(&declaration.type_parameters)
-            ));
-            for variant in &declaration.variants {
-                out.push_str(&format!("    {}", variant.name));
-                if !variant.fields.is_empty() {
-                    out.push_str(&format!("({})", render_api_parameters(&variant.fields)?));
-                }
-                out.push_str(",\n");
-            }
-            out.push_str("}\n");
-        }
-        "type" => {
-            let target = declaration.returns.as_deref().ok_or_else(|| {
-                ProjectError(format!(
-                    "API alias `{}` has no target type",
-                    declaration.name
-                ))
-            })?;
-            out.push_str(&format!(
-                "share type {}{} = {};\n",
-                declaration.name,
-                api_generic_suffix(&declaration.type_parameters),
-                target
-            ));
-        }
-        kind => {
-            return Err(ProjectError(format!(
-                "unsupported public API declaration kind `{kind}`"
-            )));
-        }
-    }
-    Ok(out)
-}
-
-fn render_api_parameters(parameters: &[TypedApiParameter]) -> Result<String, ProjectError> {
-    parameters
-        .iter()
-        .map(|parameter| {
-            let default = if parameter.has_default {
-                format!(
-                    " = {}",
-                    parameter.default_value.as_deref().ok_or_else(|| {
-                        ProjectError(format!(
-                            "public API default for parameter `{}` is not a portable literal",
-                            parameter.name
-                        ))
-                    })?
-                )
-            } else {
-                String::new()
-            };
-            Ok(format!(
-                "{}{}{}{}{}: {}{}",
-                parameter
-                    .promoted_visibility
-                    .as_deref()
-                    .map(api_visibility)
-                    .unwrap_or(""),
-                match parameter.promoted_mutability.as_deref() {
-                    Some("mutable") => "mut ",
-                    Some("strict") => "inmut::strict ",
-                    _ => "",
-                },
-                if parameter.variadic { "..." } else { "" },
-                parameter.name,
-                if parameter.optional { "?" } else { "" },
-                api_type_syntax(&parameter.ty),
-                default,
-            ))
-        })
-        .collect::<Result<Vec<_>, ProjectError>>()
-        .map(|parameters| parameters.join(", "))
-}
-
-fn api_type_syntax(ty: &str) -> String {
-    let trimmed = ty.trim();
-    if trimmed.starts_with('(') && trimmed.contains("=>") {
-        format!("Fn{trimmed}")
-    } else {
-        ty.to_owned()
-    }
-}
-
-fn api_stub_body(return_type: &str) -> &'static str {
-    if return_type == "Void" {
-        "{}"
-    } else {
-        "{ return fatalError(\"unlinked package API stub\"); }"
-    }
-}
-
-fn api_visibility(visibility: &str) -> &'static str {
-    match visibility {
-        "private" => "private ",
-        "protected" => "protected ",
-        _ => "",
-    }
-}
-
-fn api_mutability(mutability: Option<&str>) -> &'static str {
-    match mutability {
-        Some("immutable") => "inmut ",
-        Some("strict") => "inmut::strict ",
-        Some("mutable") => "mut ",
-        _ => "",
-    }
-}
-
 fn validate_index(index: &ArtifactIndex) -> Result<(), ProjectError> {
     if index.schema_version != FORMAT_VERSION {
         return Err(ProjectError(format!(
@@ -6063,6 +5770,7 @@ fn validate_entry_kind(kind: &str) -> Result<(), ProjectError> {
             | "source-map"
             | "provenance"
             | "framework-metadata"
+            | DECORATORS_KIND
             | "documentation"
             | "license"
     ) {

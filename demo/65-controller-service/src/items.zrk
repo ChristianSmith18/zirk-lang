@@ -1,0 +1,67 @@
+import { Body, Controller, Cookie, Get, Header, Path, Post, Provide, ProvideDepends, Query, no_strings } from demo.framework;
+import { HTTPResponse } from std.http;
+import { JSONCodec } from std.json;
+
+// The compiler generates the codec, because the class declares no methods for it.
+share class NewItem implements JSONCodec<NewItem> {
+    name: String;
+    amount: Int32 = 1;
+
+    construct(name: String) { this.name = name; }
+}
+
+share class ItemStore {
+    private mut names: List<String>;
+
+    construct() { this.names = List(); }
+
+    add(name: String): UInt64 {
+        this.names.add(name);
+        return this.names.length;
+    }
+
+    count(): UInt64 { return this.names.length; }
+}
+
+@Controller("/items")
+share class ItemsController {
+    private store: ItemStore;
+
+    construct(store: ItemStore) { this.store = store; }
+
+    @Get
+    list(
+        @Query("search", ["min_length:2"]) search: String?,
+        @Header("x-client", no_strings()) client: String?,
+        @Query("limit", ["min:1", "max:50"]) limit: Int32 = 10,
+        @Cookie("theme", no_strings()) theme: String = "light",
+    ): HTTPResponse {
+        return HTTPResponse.from_text(
+            200,
+            this.store.count().to_string() + " " + limit.to_string() + " " + (search ?? "-") + " "
+                + (client ?? "-") + " " + theme,
+        );
+    }
+
+    @Get("/:id")
+    show(@Path("id", ["min:1"]) id: Int64): HTTPResponse {
+        return HTTPResponse.from_text(200, "item " + id.to_string());
+    }
+
+    @Post
+    create(@Body item: NewItem): HTTPResponse {
+        inmut position = this.store.add(item.name);
+        return HTTPResponse.from_text(
+            201,
+            position.to_string() + " " + item.name + " " + item.amount.to_string(),
+        );
+    }
+}
+
+@Provide("ItemStore", "application")
+share fn make_item_store(): ItemStore { return ItemStore(); }
+
+@ProvideDepends("ItemsController", "request", ["ItemStore"])
+share fn make_items_controller(store: ItemStore): ItemsController {
+    return ItemsController(store);
+}

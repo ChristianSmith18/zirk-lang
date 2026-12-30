@@ -3,6 +3,7 @@
 //! process, or persistent-cache access.
 
 pub mod api;
+pub mod decorators;
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -543,6 +544,7 @@ fn validate_index(index: &ArtifactIndex) -> Result<(), String> {
                 | "source-map"
                 | "provenance"
                 | "framework-metadata"
+                | decorators::DECORATORS_KIND
                 | "documentation"
                 | "license"
         ) {
@@ -582,15 +584,14 @@ fn validate_required_entries(index: &ArtifactIndex) -> Result<(), String> {
             return Err(format!("`.zpkg` entry `{path}` must have kind `{kind}`"));
         }
     }
-    if let Some(entry) = index
-        .entries
-        .iter()
-        .find(|entry| entry.path == "framework-metadata.json")
-        && entry.kind != "framework-metadata"
-    {
-        return Err(
-            "`.zpkg` entry `framework-metadata.json` must have kind `framework-metadata`".into(),
-        );
+    for (path, kind) in [
+        ("framework-metadata.json", "framework-metadata"),
+        (decorators::DECORATORS_ENTRY, decorators::DECORATORS_KIND),
+    ] {
+        let entry = index.entries.iter().find(|entry| entry.path == path);
+        if entry.is_some_and(|entry| entry.kind != kind) {
+            return Err(format!("`.zpkg` entry `{path}` must have kind `{kind}`"));
+        }
     }
     Ok(())
 }

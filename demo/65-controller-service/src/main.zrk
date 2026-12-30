@@ -1,0 +1,20 @@
+import { HTTPRouter, HTTPServer } from std.http;
+import { stdout } from std.io;
+
+import { make_items_controller } from "./items";
+
+fn main(): Void {
+    mut router: HTTPRouter = HTTPRouter();
+    match router.register_route_table(_zirk_framework_routes_create()) {
+        Error(_) => stdout.println("route registration failed");
+        Ok(_) => match HTTPServer.bind("tcp://127.0.0.1:18765") {
+            Error(_) => stdout.println("server bind failed");
+            Ok(listener) => match router.serve(listener, 3) {
+                Error(_) => stdout.println("server failed");
+                Ok(_) => stdout.println("served");
+            }
+        }
+    }
+}
+
+main();

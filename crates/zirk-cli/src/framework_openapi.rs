@@ -2,16 +2,20 @@
 
 use std::collections::BTreeMap;
 
+use crate::framework_routes::{BodyCodec, body_codec};
 use crate::zpkg::{
     PortableFrameworkRecord, PortableFrameworkValue, PortableRouteParameterBinding,
     PortableSourceRange,
 };
 use zirk_decorators::RouteParameterBinding;
+use zirk_diagnostics::SourceMap;
+use zirk_sema::CheckedProgram;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenApiError {
     pub route: String,
     pub type_name: String,
+    pub package: String,
     pub source: PortableSourceRange,
 }
 
@@ -21,6 +25,31 @@ pub fn generate(
     records: &[PortableFrameworkRecord],
     bindings: &[PortableRouteParameterBinding],
     title: &str,
+) -> Result<String, OpenApiError> {
+    generate_document(records, bindings, title, Schemas::default())
+}
+
+/// Like [`generate`], and also describes the classes whose JSON form the
+/// compiler generates, since it knows that form exactly.
+pub fn generate_for_program(
+    records: &[PortableFrameworkRecord],
+    bindings: &[PortableRouteParameterBinding],
+    title: &str,
+    checked: &CheckedProgram,
+    sources: &SourceMap,
+) -> Result<String, OpenApiError> {
+    let schemas = Schemas {
+        program: Some((checked, sources)),
+        components: BTreeMap::new(),
+    };
+    generate_document(records, bindings, title, schemas)
+}
+
+fn generate_document(
+    records: &[PortableFrameworkRecord],
+    bindings: &[PortableRouteParameterBinding],
+    title: &str,
+    mut schemas: Schemas<'_>,
 ) -> Result<String, OpenApiError> {
     let mut routes = records
         .iter()
@@ -53,13 +82,17 @@ pub fn generate(
             if binding.is_variadic || binding.binding == RouteParameterBinding::Dependency {
                 continue;
             }
-            let schema = schema_for(&binding.type_name).ok_or_else(|| OpenApiError {
-                route: route.target.declaration.clone(),
-                type_name: binding.type_name.clone(),
-                source: route.target_source.clone(),
-            })?;
+            let schema = schemas
+                .schema_for(&binding.type_name)
+                .ok_or_else(|| OpenApiError {
+                    route: route.target.declaration.clone(),
+                    type_name: binding.type_name.clone(),
+                    package: route.target.package.clone(),
+                    source: route.target_source.clone(),
+                })?;
             let schema = apply_validators(schema, binding);
-            let required = !binding.is_optional && !binding.has_default;
+            let required =
+                !binding.is_optional && !binding.has_default && !binding.type_name.ends_with('?');
             match binding.binding {
                 RouteParameterBinding::Path
                 | RouteParameterBinding::Query
@@ -96,11 +129,16 @@ pub fn generate(
         let response_schema = if response_type == "Void" || response_type == "Unit" {
             None
         } else {
-            Some(schema_for(response_type).ok_or_else(|| OpenApiError {
-                route: route.target.declaration.clone(),
-                type_name: response_type.to_owned(),
-                source: route.target_source.clone(),
-            })?)
+            Some(
+                schemas
+                    .schema_for(response_type)
+                    .ok_or_else(|| OpenApiError {
+                        route: route.target.declaration.clone(),
+                        type_name: response_type.to_owned(),
+                        package: route.target.package.clone(),
+                        source: route.target_source.clone(),
+                    })?,
+            )
         };
         let mut response = serde_json::Map::new();
         response.insert(
@@ -142,18 +180,22 @@ pub fn generate(
             operation.insert("requestBody".into(), request_body);
         }
         paths
-            .entry(normalize_openapi_path(path))
+            .entry(openapi_path(path))
             .or_default()
             .insert(method, serde_json::Value::Object(operation));
     }
-    let document = serde_json::json!({
+    let mut document = serde_json::json!({
         "openapi": "3.1.0",
         "info": { "title": title, "version": "1.0.0" },
         "paths": paths,
     });
+    if !schemas.components.is_empty() {
+        document["components"] = serde_json::json!({ "schemas": schemas.components });
+    }
     serde_json::to_string_pretty(&document).map_err(|_| OpenApiError {
         route: "<document>".into(),
         type_name: "<serialization>".into(),
+        package: String::new(),
         source: PortableSourceRange {
             file: "<generated>".into(),
             start: 0,
@@ -197,63 +239,106 @@ fn route_integer_field(record: &PortableFrameworkRecord, name: &str) -> Option<i
     })
 }
 
-fn normalize_openapi_path(path: &str) -> String {
-    let mut normalized = String::new();
-    let mut rest = path;
-    while let Some(start) = rest.find(':') {
-        normalized.push_str(&rest[..start]);
-        let parameter = &rest[start + 1..];
-        let end = parameter.find('/').unwrap_or(parameter.len());
-        normalized.push('{');
-        normalized.push_str(&parameter[..end]);
-        normalized.push('}');
-        rest = &parameter[end..];
-    }
-    normalized.push_str(rest);
-    normalized
+/// Writes `/users/:id` as OpenAPI does, `/users/{id}`.
+fn openapi_path(path: &str) -> String {
+    let segments: Vec<_> = path
+        .split('/')
+        .map(
+            |segment| match zirk_decorators::framework_route_parameter(segment) {
+                Some(name) => format!("{{{name}}}"),
+                None => segment.to_owned(),
+            },
+        )
+        .collect();
+    segments.join("/")
 }
 
-fn schema_for(type_name: &str) -> Option<serde_json::Value> {
-    let (base, nullable) = type_name
-        .strip_suffix('?')
-        .map_or((type_name, false), |base| (base, true));
-    let mut schema = match base {
-        "String" | "Char" => serde_json::json!({ "type": "string" }),
-        "Boolean" => serde_json::json!({ "type": "boolean" }),
-        "Byte" | "UInt8" => {
-            serde_json::json!({ "type": "integer", "format": "int32", "minimum": 0, "maximum": 255 })
-        }
-        "Int8" => {
-            serde_json::json!({ "type": "integer", "format": "int32", "minimum": -128, "maximum": 127 })
-        }
-        "Int16" => serde_json::json!({ "type": "integer", "format": "int32" }),
-        "Int32" => serde_json::json!({ "type": "integer", "format": "int32" }),
-        "UInt16" | "UInt32" => {
-            serde_json::json!({ "type": "integer", "format": "int64", "minimum": 0 })
-        }
-        "Int64" => serde_json::json!({ "type": "integer", "format": "int64" }),
-        "UInt64" => serde_json::json!({ "type": "integer", "format": "int64", "minimum": 0 }),
-        "Float32" => serde_json::json!({ "type": "number", "format": "float" }),
-        "Float64" => serde_json::json!({ "type": "number", "format": "double" }),
-        "List" | "Array" => return None,
-        _ => {
-            for container in ["List<", "Array<"] {
-                if let Some(inner) = base
-                    .strip_prefix(container)
-                    .and_then(|value| value.strip_suffix('>'))
-                {
-                    return Some(
-                        serde_json::json!({ "type": "array", "items": schema_for(inner)? }),
-                    );
-                }
+/// The JSON schemas of the document, with those of classes kept apart so
+/// that several routes can share them.
+#[derive(Default)]
+struct Schemas<'a> {
+    program: Option<(&'a CheckedProgram, &'a SourceMap)>,
+    components: BTreeMap<String, serde_json::Value>,
+}
+
+impl Schemas<'_> {
+    fn schema_for(&mut self, type_name: &str) -> Option<serde_json::Value> {
+        let (base, nullable) = type_name
+            .strip_suffix('?')
+            .map_or((type_name, false), |base| (base, true));
+        let mut schema = match base {
+            "String" | "Char" => serde_json::json!({ "type": "string" }),
+            "Boolean" => serde_json::json!({ "type": "boolean" }),
+            "Byte" | "UInt8" => {
+                serde_json::json!({ "type": "integer", "format": "int32", "minimum": 0, "maximum": 255 })
             }
+            "Int8" => {
+                serde_json::json!({ "type": "integer", "format": "int32", "minimum": -128, "maximum": 127 })
+            }
+            "Int16" => serde_json::json!({ "type": "integer", "format": "int32" }),
+            "Int32" => serde_json::json!({ "type": "integer", "format": "int32" }),
+            "UInt16" | "UInt32" => {
+                serde_json::json!({ "type": "integer", "format": "int64", "minimum": 0 })
+            }
+            "Int64" => serde_json::json!({ "type": "integer", "format": "int64" }),
+            "UInt64" => serde_json::json!({ "type": "integer", "format": "int64", "minimum": 0 }),
+            "Float32" => serde_json::json!({ "type": "number", "format": "float" }),
+            "Float64" => serde_json::json!({ "type": "number", "format": "double" }),
+            "List" | "Array" => return None,
+            _ => {
+                for container in ["List<", "Array<"] {
+                    if let Some(inner) = base
+                        .strip_prefix(container)
+                        .and_then(|value| value.strip_suffix('>'))
+                    {
+                        return Some(
+                            serde_json::json!({ "type": "array", "items": self.schema_for(inner)? }),
+                        );
+                    }
+                }
+                self.class_schema(base)?
+            }
+        };
+        if nullable {
+            schema = serde_json::json!({ "anyOf": [schema, { "type": "null" }] });
+        }
+        Some(schema)
+    }
+
+    /// A reference to the schema of a class with a generated codec. A codec
+    /// written by hand can use any JSON form, so its class has no schema.
+    fn class_schema(&mut self, name: &str) -> Option<serde_json::Value> {
+        let (checked, sources) = self.program?;
+        let class = checked.classes.iter().find(|class| class.name == name)?;
+        if !matches!(body_codec(checked, sources, name), Ok(BodyCodec::Generated)) {
             return None;
         }
-    };
-    if nullable {
-        schema = serde_json::json!({ "anyOf": [schema, { "type": "null" }] });
+        let reference = serde_json::json!({ "$ref": format!("#/components/schemas/{name}") });
+        if self.components.contains_key(name) {
+            return Some(reference);
+        }
+        // Registered first, so a class that contains itself ends here.
+        self.components
+            .insert(name.to_owned(), serde_json::Value::Null);
+        let mut properties = serde_json::Map::new();
+        let mut required = Vec::new();
+        for field in class.fields.iter().filter(|field| !field.is_static) {
+            let schema = self.schema_for(&checked.describe_type(field.ty))?;
+            properties.insert(field.name.clone(), schema);
+            if field.default.is_none() {
+                required.push(field.name.clone());
+            }
+        }
+        self.components.insert(
+            name.to_owned(),
+            serde_json::json!({
+                "type": "object",
+                "properties": properties,
+                "required": required,
+            }),
+        );
+        Some(reference)
     }
-    Some(schema)
 }
 
 fn apply_validators(

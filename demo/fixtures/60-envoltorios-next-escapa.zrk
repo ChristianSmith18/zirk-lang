@@ -1,0 +1,36 @@
+import { stdout } from std.io;
+
+// Here `next` outlives the expression that names it, so it stays a value.
+
+fn dec Stored() {
+    function(target) { match target.transform { Wrap(wrapper) => { match target.wrap {
+        Around(next) => {
+            inmut stored: Fn(Int32) => Int32 = next;
+            return stored(value) + 1;
+        }
+        _ => {}
+    } } _ => {} } }
+}
+
+fn dec Captured() {
+    function(target) { match target.transform { Wrap(wrapper) => { match target.wrap {
+        Around(next) => {
+            inmut later = (): Int32 => next(value);
+            return later() * 10;
+        }
+        _ => {}
+    } } _ => {} } }
+}
+
+@Stored
+fn stored_twice(value: Int32): Int32 { return value * 2; }
+
+@Captured
+fn captured(value: Int32): Int32 { return value + 1; }
+
+fn main(): Void {
+    stdout.println(stored_twice(4));
+    stdout.println(captured(4));
+}
+
+main();

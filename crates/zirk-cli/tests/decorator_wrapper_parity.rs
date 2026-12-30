@@ -333,6 +333,65 @@ fn before_after_and_catch_values_match_both_engines_within_wrapper_cap() {
     assert_eq!(interpreter_payload(&interpreted), expected);
 }
 
+/// Callable values the compiled program creates, by static site.
+fn callable_allocations(fixture: &str) -> usize {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../demo/fixtures")
+        .join(fixture);
+    let mut diagnostics = zirk_diagnostics::DiagnosticSink::default();
+    let frontend = zirk_cli::frontend::run_frontend(&path, &mut diagnostics).unwrap_or_else(|| {
+        panic!(
+            "{}",
+            diagnostics.render(zirk_diagnostics::RenderStyle::Human)
+        )
+    });
+    zirk_ir::lower(&frontend.program, &frontend.checked)
+        .functions
+        .iter()
+        .flat_map(|function| &function.blocks)
+        .flat_map(|block| &block.instructions)
+        .filter(|instruction| matches!(instruction.kind, zirk_ir::InstKind::MakeCallable { .. }))
+        .count()
+}
+
+#[test]
+fn wrappers_that_only_call_next_create_no_callable_values() {
+    assert_successful_pair(
+        "direct_wrappers",
+        include_str!("../../../demo/fixtures/60-envoltorios-directos.zrk"),
+        "9\nenter layered\n9\n0\n15\nretry\n4\n7\ngeneric\n3\ngeneric\ntext\n5\n-1\n11\n",
+    );
+    assert_eq!(callable_allocations("60-envoltorios-directos.zrk"), 0);
+}
+
+#[test]
+fn one_wrapper_forwards_the_arguments_of_any_signature() {
+    assert_successful_pair(
+        "forwarded_arguments",
+        include_str!("../../../demo/fixtures/61-reenvio-argumentos.zrk"),
+        "enter answer\n42\nenter greet\nhello Ada\nenter greet\nbye Ada\nenter count\n6\nenter same\ntext\n3\n305\n11\nmethod add\n6\n",
+    );
+}
+
+#[test]
+fn a_catch_wrapper_keeps_its_place_beside_around() {
+    assert_successful_pair(
+        "catch_with_around",
+        include_str!("../../../demo/fixtures/61-catch-con-around.zrk"),
+        "enter outside\nrecovered outside: failed\n1\nenter outside\nleave outside\n10\nenter inside\nrecovered inside: failed\nleave inside\n2\nenter load\nrecovered load: failed\n3\n",
+    );
+}
+
+#[test]
+fn wrappers_that_use_next_as_a_value_keep_their_behavior() {
+    assert_successful_pair(
+        "escaping_wrappers",
+        include_str!("../../../demo/fixtures/60-envoltorios-next-escapa.zrk"),
+        "9\n50\n",
+    );
+    assert!(callable_allocations("60-envoltorios-next-escapa.zrk") > 0);
+}
+
 #[test]
 fn transparent_around_layers_do_not_emit_runtime_callable_allocations() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -352,4 +411,32 @@ fn transparent_around_layers_do_not_emit_runtime_callable_allocations() {
         callable_allocations, 0,
         "transparent generic/variadic Around wrappers must not allocate next callables per invocation"
     );
+}
+
+#[test]
+fn a_wrapper_that_only_forwards_leaves_the_function_as_it_was() {
+    let functions = |decorated: bool| {
+        let application = if decorated { "@Forward" } else { "" };
+        let source = format!(
+            "fn dec Forward() {{ function(target) {{ match target.transform {{ Wrap(wrapper) => {{ match target.wrap {{ Around(next) => {{ return next(...); }} _ => {{}} }} }} _ => {{}} }} }} }}\n{application} fn add(left: Int32, right: Int32): Int32 {{ inmut sum: Int32 = left + right; return sum; }}\nfn main(): Void {{ inmut total: Int32 = add(1, 2); }}\nmain();\n"
+        );
+        let path = std::env::temp_dir().join(format!(
+            "zirk-forwarding-{}-{decorated}.zrk",
+            std::process::id()
+        ));
+        std::fs::write(&path, source).expect("write the program");
+        let mut diagnostics = zirk_diagnostics::DiagnosticSink::default();
+        let frontend = zirk_cli::frontend::run_frontend(&path, &mut diagnostics)
+            .unwrap_or_else(|| panic!("{:?}", diagnostics.diagnostics()));
+        let _ = std::fs::remove_file(&path);
+        zirk_ir::lower(&frontend.program, &frontend.checked)
+            .functions
+            .iter()
+            .map(|function| {
+                let instructions = function.blocks.iter().map(|block| block.instructions.len());
+                (function.name.clone(), instructions.sum::<usize>())
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(functions(true), functions(false));
 }

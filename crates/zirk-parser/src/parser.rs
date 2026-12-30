@@ -114,6 +114,8 @@ struct Parser<'a> {
     /// dedicated syntax only inside decorator target blocks.
     decorator_scope: Option<DecoratorScope>,
     decorator_match: Option<DecoratorMatchKind>,
+    /// Names bound by the enclosing `Around(next)` arms.
+    around_bindings: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -145,6 +147,7 @@ impl<'a> Parser<'a> {
             conditional_constraint: 0,
             decorator_scope: None,
             decorator_match: None,
+            around_bindings: Vec::new(),
         }
     }
 
@@ -930,7 +933,7 @@ impl<'a> Parser<'a> {
                 continue;
             };
             let arguments = if matches!(self.peek(), TokenKind::LParen) {
-                let parsed = self.parse_args();
+                let parsed = self.parse_args(None);
                 if self.eat(&TokenKind::RParen) {
                     parsed.unwrap_or_default()
                 } else {
@@ -5089,11 +5092,27 @@ impl<'a> Parser<'a> {
 
         self.expect(&TokenKind::FatArrow, "after the pattern");
 
-        let body = if matches!(self.peek(), TokenKind::LBrace) {
-            ArmBody::Block(self.parse_block()?)
-        } else {
-            ArmBody::Expr(self.parse_expr()?)
+        let around = match &pattern {
+            Pattern::Variant(variant)
+                if variant.enum_name.name == "DecoratorWrapper"
+                    && variant.variant.name == "Around" =>
+            {
+                match variant.bindings.first() {
+                    Some(Pattern::Binding(next)) => Some(next.name.clone()),
+                    _ => None,
+                }
+            }
+            _ => None,
         };
+        let outer_bindings = self.around_bindings.len();
+        self.around_bindings.extend(around);
+        let body = if matches!(self.peek(), TokenKind::LBrace) {
+            self.parse_block().map(ArmBody::Block)
+        } else {
+            self.parse_expr().map(ArmBody::Expr)
+        };
+        self.around_bindings.truncate(outer_bindings);
+        let body = body?;
 
         Some(MatchArm {
             span: start.to(body.span()),
@@ -6342,7 +6361,7 @@ impl<'a> Parser<'a> {
         }
 
         if matches!(self.peek(), TokenKind::LParen) {
-            let args = self.parse_args()?;
+            let args = self.parse_args(Some(&ident.name))?;
             let end = self.peek_span();
             self.expect(&TokenKind::RParen, "to close the argument list");
 
@@ -6469,7 +6488,7 @@ impl<'a> Parser<'a> {
                             access: FieldAccess::Dot,
                         });
                     }
-                    let args = self.parse_args()?;
+                    let args = self.parse_args(None)?;
                     let end = self.peek_span();
                     self.expect(&TokenKind::RParen, "to close the argument list");
 
@@ -6481,7 +6500,7 @@ impl<'a> Parser<'a> {
                     });
                 }
                 TokenKind::LParen => {
-                    let args = self.parse_args()?;
+                    let args = self.parse_args(None)?;
                     let end = self.peek_span();
                     self.expect(&TokenKind::RParen, "to close the argument list");
 
@@ -6621,6 +6640,7 @@ impl<'a> Parser<'a> {
             conditional_constraint: self.conditional_constraint,
             decorator_scope: self.decorator_scope.clone(),
             decorator_match: self.decorator_match,
+            around_bindings: Vec::new(),
         };
         let listed = probe.parse_type_args().is_some();
         // A list that nests too deeply is still a list: reading it for real
@@ -6701,7 +6721,10 @@ impl<'a> Parser<'a> {
     ///
     /// Leaves the closing `)` for the caller to consume, so it can include it
     /// in the span of the call.
-    fn parse_args(&mut self) -> Option<Vec<Arg>> {
+    ///
+    /// `callee` is the plain name being called, when there is one. It decides
+    /// whether `...` may stand for every argument the target received.
+    fn parse_args(&mut self, callee: Option<&str>) -> Option<Vec<Arg>> {
         self.expect(&TokenKind::LParen, "to open the argument list");
         let mut args = Vec::new();
 
@@ -6710,6 +6733,19 @@ impl<'a> Parser<'a> {
 
             // `...expr` is an explicit spread argument and must be positional.
             let is_spread = self.eat(&TokenKind::DotDotDot);
+            if is_spread && args.is_empty() && matches!(self.peek(), TokenKind::RParen) {
+                if callee.is_none_or(|name| !self.around_bindings.iter().any(|next| next == name)) {
+                    self.error(
+                        codes::MALFORMED_DECORATOR,
+                        start,
+                        "`...` alone can only be passed to the binding of `Around`",
+                        "it stands for the arguments a decorated target received, which exist only inside an `Around` wrapper",
+                        Some("write `next(...)` in `Around(next)`, or spread a value with `...values`".into()),
+                    );
+                }
+                args.push(Arg::forwarded(start));
+                break;
+            }
 
             // `name: value` matches by name. A bare identifier followed by `:`
             // is unambiguous here: a type annotation cannot appear in a call.

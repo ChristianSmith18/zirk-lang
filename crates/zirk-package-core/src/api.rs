@@ -1,5 +1,6 @@
 //! Typed package API schema and source-free shim materialization.
 
+use crate::decorators::PortableDecorators;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -179,13 +180,16 @@ pub struct ApiShimOriginRange {
 pub fn generate_api_shims(
     api: &PortableApi,
     source_map: &PortableSourceMap,
+    decorators: Option<&PortableDecorators>,
 ) -> Result<BTreeMap<String, String>, PackageError> {
-    generate_api_shims_with_origins(api, source_map).map(|(modules, _)| modules)
+    generate_api_shims_with_origins(api, source_map, decorators).map(|(modules, _)| modules)
 }
 
+/// `decorators` adds the exported decorators to the module that declares them.
 pub fn generate_api_shims_with_origins(
     api: &PortableApi,
     source_map: &PortableSourceMap,
+    decorators: Option<&PortableDecorators>,
 ) -> Result<(BTreeMap<String, String>, Vec<ApiShimOriginRange>), PackageError> {
     if api.schema_version != 1 || source_map.schema_version != 1 {
         return Err(PackageError(
@@ -273,7 +277,10 @@ pub fn generate_api_shims_with_origins(
         {
             path.remove(0);
         }
-        let mut rendered = render_api_declaration(declaration)?;
+        let body = decorators
+            .filter(|_| declaration.kind == "function" && declaration.module_path.is_empty())
+            .and_then(|decorators| decorators.body_of(relative, &declaration.name));
+        let mut rendered = render_api_declaration(declaration, body)?;
         for name in path.iter().rev() {
             rendered = format!("share mod {name} {{\n{rendered}}}\n");
         }
@@ -299,6 +306,15 @@ pub fn generate_api_shims_with_origins(
             });
         }
     }
+    for item in decorators.iter().flat_map(|decorators| &decorators.modules) {
+        let module = modules.get_mut(&item.source_file).ok_or_else(|| {
+            PackageError(format!(
+                "decorators refer to missing source-map file `{}`",
+                item.source_file
+            ))
+        })?;
+        module.push_str(&item.declarations);
+    }
     Ok((modules, origin_ranges))
 }
 
@@ -323,7 +339,10 @@ fn reexport_target_file(item: &PortableModuleReexport) -> Option<String> {
     Some(parts.join("/"))
 }
 
-fn render_api_declaration(declaration: &TypedApiDeclaration) -> Result<String, PackageError> {
+fn render_api_declaration(
+    declaration: &TypedApiDeclaration,
+    function_body: Option<&str>,
+) -> Result<String, PackageError> {
     let mut out = String::new();
     if let Some(documentation) = &declaration.documentation {
         for line in documentation.lines() {
@@ -342,7 +361,7 @@ fn render_api_declaration(declaration: &TypedApiDeclaration) -> Result<String, P
                 render_api_parameters(&declaration.parameters)?,
                 return_type,
                 api_throws_suffix(&declaration.throws),
-                api_stub_body(&return_type),
+                function_body.unwrap_or_else(|| api_stub_body(&return_type)),
             ));
         }
         "class" | "abstract class" => {

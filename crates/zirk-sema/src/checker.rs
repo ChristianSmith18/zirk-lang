@@ -3101,7 +3101,6 @@ struct Checker<'a> {
     decorated_class_ids: HashSet<u32>,
     contracts: Vec<ContractType>,
     invalid_json_codec_implementations: HashSet<Span>,
-    generated_source_owners: HashMap<zirk_diagnostics::FileId, zirk_diagnostics::FileId>,
     fn_types: Vec<FnType>,
     /// Interned result types for `Job<T>`.
     job_types: Vec<Type>,
@@ -4427,7 +4426,6 @@ impl<'a> Checker<'a> {
             decorated_class_ids: HashSet::new(),
             contracts: Vec::new(),
             invalid_json_codec_implementations: HashSet::new(),
-            generated_source_owners: HashMap::new(),
             fn_types: Vec::new(),
             job_types: Vec::new(),
             lambdas: HashMap::new(),
@@ -6048,6 +6046,7 @@ impl<'a> Checker<'a> {
                         target_span: occurrence.span,
                         application_span: application.span,
                         arguments,
+                        member_decorators: Vec::new(),
                     });
                 resolved_indices.push(self.decorator_applications.len() - 1);
             }
@@ -7022,10 +7021,10 @@ impl<'a> Checker<'a> {
                 if let Some(identity) = checker.sources.file(class.span.file).identity() {
                     generated_file.set_identity(identity.clone());
                 }
+                // Recorded in the file, because the expanded program is
+                // checked again after decorators and providers add code.
+                generated_file.set_generated_for(class.span.file);
                 let generated_file_id = checker.sources.add(generated_file);
-                checker
-                    .generated_source_owners
-                    .insert(generated_file_id, class.span.file);
                 let generated_file = checker.sources.file(generated_file_id).clone();
                 let mut generated_sink = DiagnosticSink::new();
                 let tokens = zirk_lexer::tokenize(&generated_file, &mut generated_sink);
@@ -7128,8 +7127,8 @@ impl<'a> Checker<'a> {
                 if let Some(identity) = checker.sources.file(class.span.file).identity() {
                     file.set_identity(identity.clone());
                 }
+                file.set_generated_for(class.span.file);
                 let id = checker.sources.add(file);
-                checker.generated_source_owners.insert(id, class.span.file);
                 let file = checker.sources.file(id).clone();
                 let mut sink = DiagnosticSink::new();
                 let tokens = zirk_lexer::tokenize(&file, &mut sink);
@@ -8692,13 +8691,20 @@ impl<'a> Checker<'a> {
         );
     }
 
+    /// Whether `at` is in a codec the compiler wrote. The body of a decorator
+    /// wrapper is a generated file too, but a person wrote its code.
+    fn in_generated_codec(&self, at: Span) -> bool {
+        let file = self.sources.file(at.file);
+        file.generated_for().is_some() && file.name() == "<generated-json-codec>"
+    }
+
     /// Reports naming a declaration that another file keeps to itself.
     ///
     /// Visibility is binary in this phase: a declaration is private to its file
     /// unless marked `share`. The three levels of
     /// `ZIRK_LANGUAGE_SPEC.md` section 7 depend on classes and are Phase 3.
     fn require_visible(&mut self, owner: Span, shared: bool, used: &Ident, what: &str) {
-        let generated_owner = self.generated_source_owners.get(&used.span.file).copied();
+        let generated_owner = self.sources.file(used.span.file).generated_for();
         let used_file = generated_owner.unwrap_or(used.span.file);
         if owner.file == used_file {
             return;
@@ -32889,10 +32895,7 @@ impl<'a> Checker<'a> {
 
         // A generated codec reads the fields the class declares; that is not
         // the program using them.
-        if field.promoted
-            && !self.in_constructor
-            && !self.generated_source_owners.contains_key(&member.span.file)
-        {
+        if field.promoted && !self.in_constructor && !self.in_generated_codec(member.span) {
             self.warning(
                 codes::PROMOTED_FIELD_LEGIBILITY,
                 declared,
@@ -41215,8 +41218,7 @@ impl<'a> Checker<'a> {
                     // Only the codecs the compiler generates call these.
                     if is_bundled_json
                         && method.name.starts_with("__codec_")
-                        && !(self.generated_source_owners.contains_key(&expr.span.file)
-                            && self.sources.file(expr.span.file).name() == "<generated-json-codec>")
+                        && !self.in_generated_codec(expr.span)
                     {
                         self.error(
                             codes::UNKNOWN_MEMBER,
@@ -45311,9 +45313,7 @@ impl<'a> Checker<'a> {
             );
             return;
         }
-        if self.generated_source_owners.contains_key(&ident.span.file)
-            && self.refused_in_defaults.contains(&ident.name)
-        {
+        if self.in_generated_codec(ident.span) && self.refused_in_defaults.contains(&ident.name) {
             return;
         }
         self.error(

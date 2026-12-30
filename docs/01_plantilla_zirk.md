@@ -4345,7 +4345,7 @@ decorador de clase, y el acceso controlado usa métodos `get_`/`set_`.
 ```text
 @route("/users")
 class UserController {
-    @route("/{id}")
+    @route("/:id")
     fn find_user(id: UInt64): User {
         ...
     }

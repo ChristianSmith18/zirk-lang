@@ -1,0 +1,89 @@
+import { stdout } from std.io;
+
+// One wrapper for every signature: `next(...)` passes what the target received.
+
+fn dec Trace() {
+    function(target) { match target.transform { Wrap(wrapper) => { match target.wrap {
+        Around(next) => {
+            stdout.println("enter " + target.name);
+            inmut result = next(...);
+            return result;
+        }
+        _ => {}
+    } } _ => {} } }
+}
+
+fn dec Forward() {
+    function(target) { match target.transform { Wrap(wrapper) => { match target.wrap {
+        Around(next) => { return next(...); }
+        _ => {}
+    } } _ => {} } }
+}
+
+// `value` and `left` also name parameters of the targets below.
+fn dec Hidden(value: Int32) {
+    function(target) { match target.transform { Wrap(wrapper) => { match target.wrap {
+        Around(next) => {
+            inmut left: Int32 = value * 100;
+            return next(...) + left;
+        }
+        _ => {}
+    } } _ => {} } }
+}
+
+fn dec TraceMethod() {
+    method(target) { match target.transform { Wrap(wrapper) => { match target.wrap {
+        Around(call) => {
+            stdout.println("method " + target.name);
+            inmut result = call(...);
+            return result;
+        }
+        _ => {}
+    } } _ => {} } }
+}
+
+fn dec Later() {
+    function(target) { match target.transform { Wrap(wrapper) => { match target.wrap {
+        Around(next) => {
+            inmut later = (): Int32 => next(...);
+            return later() + 1;
+        }
+        _ => {}
+    } } _ => {} } }
+}
+
+@Trace fn answer(): Int32 { return 42; }
+@Trace fn greet(name: String, greeting: String = "hello"): String { return greeting + " " + name; }
+@Trace fn count(...values: Int32): Int32 {
+    mut total: Int32 = 0;
+    for value in values { total = total + value; }
+    return total;
+}
+@Trace fn same<T>(value: T): T { return value; }
+@Forward fn add(left: Int32, right: Int32): Int32 { return left + right; }
+@Hidden(3) fn subtract(left: Int32, value: Int32): Int32 { return left - value; }
+@Later fn twice(value: Int32): Int32 { return value * 2; }
+
+class Counter {
+    private mut total: Int32;
+    construct() { this.total = 0; }
+    @TraceMethod add(amount: Int32, times: Int32): Int32 {
+        this.total = this.total + amount * times;
+        return this.total;
+    }
+}
+
+fn main(): Void {
+    stdout.println(answer());
+    stdout.println(greet("Ada"));
+    stdout.println(greet("Ada", greeting: "bye"));
+    stdout.println(count(1, 2, 3));
+    stdout.println(same("text"));
+    stdout.println(add(1, 2));
+    stdout.println(subtract(9, 4));
+    stdout.println(twice(5));
+    inmut counter: Counter = Counter();
+    stdout.println(counter.add(2, 3));
+}
+
+main();

@@ -1,0 +1,142 @@
+import { stdout } from std.io;
+
+// Every wrapper here only calls `next`, so none of them needs a callable value.
+
+fn dec Announce() {
+    function(target) { match target.transform { Wrap(wrapper) => { match target.wrap {
+        Before() => { stdout.println("enter " + target.name); }
+        _ => {}
+    } } _ => {} } }
+}
+
+fn dec Stored() {
+    function(target) { match target.transform { Wrap(wrapper) => { match target.wrap {
+        Around(next) => {
+            inmut result: Int32 = next(value);
+            return result + 1;
+        }
+        _ => {}
+    } } _ => {} } }
+}
+
+fn dec Guard(limit: Int32) {
+    function(target) { match target.transform { Wrap(wrapper) => { match target.wrap {
+        Around(next) => {
+            if value > limit { return 0; }
+            return next(value);
+        }
+        _ => {}
+    } } _ => {} } }
+}
+
+fn dec Repeat(times: Int32) {
+    function(target) { match target.transform { Wrap(wrapper) => { match target.wrap {
+        Around(next) => {
+            mut attempt: Int32 = 0;
+            mut total: Int32 = 0;
+            while attempt < times {
+                total = total + next(value);
+                attempt = attempt + 1;
+            }
+            return total;
+        }
+        _ => {}
+    } } _ => {} } }
+}
+
+fn dec Retry() {
+    function(target) { match target.transform { Wrap(wrapper) => { match target.wrap {
+        Around(next) => {
+            try {
+                return next(value);
+            } catch InvalidArgumentError(_) {
+                stdout.println("retry");
+                return next(value + 1);
+            }
+        }
+        _ => {}
+    } } _ => {} } }
+}
+
+fn dec GuardMethod() {
+    method(target) { match target.transform { Wrap(wrapper) => { match target.wrap {
+        Around(next) => {
+            if amount < 0 { return -1; }
+            inmut result: Int32 = next(amount);
+            return result;
+        }
+        _ => {}
+    } } _ => {} } }
+}
+
+fn dec Echo() {
+    function(target) { match target.transform { Wrap(wrapper) => { match target.wrap {
+        Around(next) => {
+            stdout.println("generic");
+            inmut result = next(value);
+            return result;
+        }
+        _ => {}
+    } } _ => {} } }
+}
+
+@Stored
+fn stored(value: Int32): Int32 { return value * 2; }
+
+@Guard(10)
+@Stored
+@Announce
+fn layered(value: Int32): Int32 {
+    inmut doubled: Int32 = value * 2;
+    return doubled;
+}
+
+@Repeat(3)
+fn repeated(value: Int32): Int32 { return value; }
+
+@Retry
+fn retried(value: Int32): Int32 throws InvalidArgumentError {
+    if value % 2 == 1 { throw InvalidArgumentError("odd"); }
+    return value;
+}
+
+@Guard(100)
+fn countdown(value: Int32): Int32 {
+    if value == 0 { return 7; }
+    return countdown(value - 1);
+}
+
+@Echo
+fn echo<T>(value: T): T { return value; }
+
+class Account {
+    private mut total: Int32;
+    construct() { this.total = 0; }
+
+    @GuardMethod
+    deposit(amount: Int32): Int32 {
+        this.total = this.total + amount;
+        return this.total;
+    }
+}
+
+fn main(): Void {
+    stdout.println(stored(4));
+    stdout.println(layered(4));
+    stdout.println(layered(11));
+    stdout.println(repeated(5));
+    try {
+        stdout.println(retried(3));
+    } catch InvalidArgumentError(_) {
+        stdout.println("failed");
+    }
+    stdout.println(countdown(5));
+    stdout.println(echo(3));
+    stdout.println(echo("text"));
+    inmut account: Account = Account();
+    stdout.println(account.deposit(5));
+    stdout.println(account.deposit(-2));
+    stdout.println(account.deposit(6));
+}
+
+main();

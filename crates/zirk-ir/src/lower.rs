@@ -125,19 +125,19 @@ fn lower_reporting(program: &ast::Program, checked: &CheckedProgram, report: boo
     // instantiation. Materialize those layouts under each monomorphization
     // before the IR enum/class tables are frozen below.
     for (declaration, substitution) in &generic_function_specializations {
-        let types = types_within(&checked, declaration.span);
+        let types = types_of_body(&checked, declaration.span, Some(&declaration.body));
         for ty in types {
             materialize_specialized_type(&mut checked, ty, substitution);
         }
     }
     for (_, _, declaration, _, substitution) in &generic_static_method_specializations {
-        let types = types_within(&checked, declaration.span);
+        let types = types_of_body(&checked, declaration.span, declaration.body.as_ref());
         for ty in types {
             materialize_specialized_type(&mut checked, ty, substitution);
         }
     }
     for (_, _, declaration, _, substitution) in &generic_contract_method_specializations {
-        let types = types_within(&checked, declaration.span);
+        let types = types_of_body(&checked, declaration.span, declaration.body.as_ref());
         for ty in types {
             materialize_specialized_type(&mut checked, ty, substitution);
         }
@@ -3501,8 +3501,9 @@ fn materialize_generic_class_bodies(
             types.push(method.returns);
         }
         if let Some(declaration) = declarations.get(&instance.class) {
-            let span = declaration.span;
-            types.extend(types_within(checked, span));
+            for span in class_spans(declaration) {
+                types.extend(types_within(checked, span));
+            }
         }
         for ty in types {
             materialize_specialized_type(checked, ty, &substitution);
@@ -3528,17 +3529,15 @@ fn materialize_generic_class_bodies(
             let Some(declaration) = declarations.get(&instance.class) else {
                 continue;
             };
-            let span = declaration
+            let declared = declaration
                 .methods
                 .iter()
-                .find(|candidate| candidate.name.name == method.name)
-                .map(|candidate| candidate.span);
+                .find(|candidate| candidate.name.name == method.name);
             let mut types: Vec<Type> = method.params.iter().map(|p| p.ty).collect();
             types.push(method.returns);
-            types.extend(
-                span.into_iter()
-                    .flat_map(|span| types_within(checked, span)),
-            );
+            types.extend(declared.into_iter().flat_map(|declared| {
+                types_of_body(checked, declared.span, declared.body.as_ref())
+            }));
             for ty in types {
                 materialize_specialized_type(checked, ty, &substitution);
             }
@@ -3580,6 +3579,32 @@ fn materialize_generic_class_bodies(
             }
         }
     }
+}
+
+/// Where the code of one declaration is written. The body of a decorated
+/// function is in the file of the decorator's template, not in its own.
+fn body_spans(declared: Span, body: Option<&ast::Block>) -> impl Iterator<Item = Span> {
+    let elsewhere = body
+        .map(|body| body.span)
+        .filter(|body| body.file != declared.file);
+    std::iter::once(declared).chain(elsewhere)
+}
+
+/// Where the code of a class is written, see [`body_spans`].
+fn class_spans(class: &ast::ClassDecl) -> impl Iterator<Item = Span> + '_ {
+    let methods = class.methods.iter().filter_map(|m| m.body.as_ref());
+    let constructors = class.constructors.iter().map(|c| &c.body);
+    let elsewhere = methods
+        .chain(constructors)
+        .map(|body| body.span)
+        .filter(|body| body.file != class.span.file);
+    std::iter::once(class.span).chain(elsewhere)
+}
+
+fn types_of_body(checked: &CheckedProgram, declared: Span, body: Option<&ast::Block>) -> Vec<Type> {
+    body_spans(declared, body)
+        .flat_map(|span| types_within(checked, span))
+        .collect()
 }
 
 /// The types the checker recorded for what is written inside `span`, in the

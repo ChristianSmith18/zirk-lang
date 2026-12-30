@@ -52,12 +52,12 @@ fn collect_metadata(path: &Path) -> Vec<(String, String)> {
 #[test]
 fn reachable_module_metadata_is_aggregated_in_a_stable_order() {
     assert_eq!(
-        zirk_decorators::framework_route_pattern_key("/items/{id}"),
-        Some("/items/{}".to_owned())
+        zirk_decorators::framework_route_pattern_key("/items/:id"),
+        Some("/items/:".to_owned())
     );
     assert_eq!(
-        zirk_decorators::framework_route_pattern_key("/items/{slug}"),
-        Some("/items/{}".to_owned())
+        zirk_decorators::framework_route_pattern_key("/items/:slug"),
+        Some("/items/:".to_owned())
     );
     let project = TempProject::new();
     project.write(
@@ -216,11 +216,12 @@ fn dec Route() { class(target) { match target.transform { Augment(builder) => { 
     assert!(zirk_cli::frontend::run_frontend(&project.path("main.zrk"), &mut sink).is_none());
     assert!(
         sink.diagnostics().iter().any(|diagnostic| {
-            diagnostic.message.contains("framework metadata graph")
+            diagnostic.message == "route `Controller` cannot be served"
+                && diagnostic.location.is_some()
                 && diagnostic
                     .cause
                     .as_deref()
-                    .is_some_and(|cause| cause.contains("must decorate a function or method"))
+                    .is_some_and(|cause| cause.contains("is not a public method of `Controller`"))
         }),
         "{}",
         sink.render(zirk_diagnostics::RenderStyle::Human)
@@ -233,7 +234,7 @@ fn route_parameter_bindings_preserve_typed_target_positions_and_validate_path_co
     let source = r#"class RouteDescriptor { construct(public method: String, public path: String, public handler: String, public response_type: String, public media_types: String) {} }
 class RouteParameterDescriptor { construct(public parameter: String, public position: String, public label: String, public type_name: String, public binding: String, public key: String, public validators: Array<String>) {} }
 class ProviderDescriptor { construct(public token: String, public qualifier: String, public implementation: String, public factory: String, public scope: String, public dependencies: Array<String>) {} }
-fn dec Route() { function(target) { match target.transform { Augment(builder) => { builder.emit_metadata("route", RouteDescriptor("GET", "/users/\{id\}", target.name, target.type_name, "application/json")); } _ => {} } } }
+fn dec Route() { function(target) { match target.transform { Augment(builder) => { builder.emit_metadata("route", RouteDescriptor("GET", "/users/:id", target.name, target.type_name, "application/json")); } _ => {} } } }
 fn dec Bind(binding: String, key: String, validators: Array<String>) { parameter(target) { match target.transform { Augment(builder) => { builder.emit_metadata("route_parameter", RouteParameterDescriptor(target.name, target.position, target.name, target.type_name, binding, key, validators)); } _ => {} } } }
 fn dec Provide(token: String, scope: String, dependencies: Array<String>) { function(target) { match target.transform { Augment(builder) => { builder.emit_metadata("provider", ProviderDescriptor(token, "", target.name, "", scope, dependencies)); } _ => {} } } }
 fn no_dependencies(): Array<String> { return []; }
@@ -655,7 +656,7 @@ share class RequestService implements Resource<Error> {
 }
 @Provide("ApplicationService", "application") share fn make_application_service(): ApplicationService { return ApplicationService(); }
 @Provide("RequestService", "request") share fn make_request_service(): RequestService { return RequestService(); }
-@Route("/scope/\{id\}") share fn scoped(@Path("id", ["min:1"]) id: Int32, @Body(no_strings()) count: Int32, @Inject service: RequestService): HTTPResponse { return HTTPResponse.from_text(200, id.to_string() + ":" + count.to_string() + ":" + service.value()); }
+@Route("/scope/:id") share fn scoped(@Path("id", ["min:1"]) id: Int32, @Body(no_strings()) count: Int32, @Inject service: RequestService): HTTPResponse { return HTTPResponse.from_text(200, id.to_string() + ":" + count.to_string() + ":" + service.value()); }
 fn main(): Void {}
 "#,
     );

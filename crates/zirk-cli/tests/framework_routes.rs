@@ -1,0 +1,222 @@
+//! A program that asks for the generated route table serves every route it
+//! declares, or does not compile.
+
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_CASE: AtomicU64 = AtomicU64::new(0);
+
+const FRAMEWORK: &str = r#"import { HTTPResponse, HTTPRouteHandler } from std.http;
+class RouteDescriptor { construct(public method: String, public path: String, public handler: String, public response_type: String, public media_types: String) {} }
+class RouteParameterDescriptor { construct(public parameter: String, public position: String, public label: String, public type_name: String, public binding: String, public key: String, public validators: Array<String>) {} }
+class RouteErrorDescriptor { construct(public error_type: String, public status: Int32, public public_message: String) {} }
+fn no_strings(): Array<String> { return []; }
+fn dec Get(path: String) { function(target) { match target.transform { Augment(builder) => { builder.emit_metadata("route", RouteDescriptor("GET", path, target.name, target.type_name, "text/plain")); } _ => {} } } }
+fn dec GetMethod(path: String) { method(target) { match target.transform { Augment(builder) => { builder.emit_metadata("route", RouteDescriptor("GET", path, target.name, target.type_name, "text/plain")); } _ => {} } } }
+fn dec Listed(handler: String) { class(target) { match target.transform { Augment(builder) => { builder.emit_metadata("route", RouteDescriptor("GET", "/listed", handler, "String", "text/plain")); } _ => {} } } }
+fn dec Fails(message: String) { function(target) { match target.transform { Augment(builder) => { builder.emit_metadata("route_error", RouteErrorDescriptor("Failure", 409, message)); } _ => {} } } }
+fn dec Bind(source: String, key: String, validators: Array<String>) { parameter(target) { match target.transform { Augment(builder) => { builder.emit_metadata("route_parameter", RouteParameterDescriptor(target.name, target.position, target.name, target.type_name, source, key, validators)); } _ => {} } } }
+share class Failure implements Throwable {
+    construct() {}
+    message(): String { return "private detail"; }
+    code(): String { return "FAILURE"; }
+    cause(): Error? { return null; }
+    stack_trace(): StackTrace { return StackTrace(); }
+}
+"#;
+const SERVE: &str = r#"
+fn main(): Void { inmut routes: List<HTTPRouteHandler> = _zirk_framework_routes_create(); }
+main();
+"#;
+
+struct Case {
+    root: PathBuf,
+}
+
+impl Drop for Case {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+/// Runs the frontend and returns the generated source or the diagnostics.
+fn compile(routes: &str, main: &str) -> Result<String, Vec<zirk_diagnostics::Diagnostic>> {
+    let case = Case {
+        root: std::env::temp_dir().join(format!(
+            "zirk-framework-routes-{}-{}",
+            std::process::id(),
+            NEXT_CASE.fetch_add(1, Ordering::Relaxed)
+        )),
+    };
+    fs::create_dir_all(&case.root).expect("create route fixture");
+    let entry = case.root.join("main.zrk");
+    fs::write(&entry, format!("{FRAMEWORK}{routes}{main}")).expect("write route fixture");
+    let mut sink = zirk_diagnostics::DiagnosticSink::new();
+    match zirk_cli::frontend::run_frontend(&entry, &mut sink) {
+        Some(frontend) => {
+            let module = zirk_ir::lower(&frontend.program, &frontend.checked);
+            zirk_ir::verify(&module).expect("generated routes lower to valid IR");
+            Ok(frontend
+                .sources
+                .files()
+                .find(|(_, file)| file.name().ends_with(".zirk-framework-di.generated.zrk"))
+                .map(|(_, file)| file.text().to_owned())
+                .unwrap_or_default())
+        }
+        None => Err(sink.diagnostics().to_vec()),
+    }
+}
+
+fn assert_rejected(routes: &str, route: &str, cause: &str) {
+    let diagnostics = compile(routes, SERVE).expect_err("a route that cannot be served must fail");
+    let diagnostic = diagnostics
+        .iter()
+        .find(|diagnostic| diagnostic.message == format!("route `{route}` cannot be served"))
+        .unwrap_or_else(|| panic!("no diagnostic for `{route}`: {diagnostics:?}"));
+    assert_eq!(diagnostic.code.as_str(), "E0497");
+    assert!(
+        diagnostic
+            .cause
+            .as_deref()
+            .is_some_and(|text| text.contains(cause)),
+        "expected `{cause}` in {diagnostic:?}"
+    );
+    assert!(diagnostic.location.is_some(), "the route is located");
+    assert!(diagnostic.help.is_some(), "the diagnostic says what to do");
+}
+
+#[test]
+fn routes_without_providers_are_served() {
+    let generated = compile(
+        r#"@Get("/health") share fn health(): HTTPResponse { return HTTPResponse.from_text(200, "ok"); }"#,
+        SERVE,
+    )
+    .expect("a route without providers compiles");
+    assert!(
+        generated.contains("HTTPRouteHandler.create(\"GET\", \"/health\""),
+        "{generated}"
+    );
+}
+
+#[test]
+fn unmapped_errors_are_served_as_a_bounded_internal_error() {
+    let generated = compile(
+        r#"@Get("/fails") share fn fails(): HTTPResponse throws Failure { throw Failure(); }"#,
+        SERVE,
+    )
+    .expect("a route with an unmapped error compiles");
+    assert!(generated.contains("\"/fails\""), "{generated}");
+    assert!(
+        generated.contains("catch Throwable(_) { response = HTTPResponse.from_text(500"),
+        "{generated}"
+    );
+    assert!(!generated.contains("private detail"));
+}
+
+#[test]
+fn routes_that_cannot_be_served_are_diagnosed() {
+    let response = r#"return HTTPResponse.from_text(200, "ok");"#;
+    assert_rejected(
+        &format!(
+            r#"share class Items {{ @GetMethod("/items") list(): HTTPResponse {{ {response} }} }}"#
+        ),
+        "list",
+        "needs a provider of `Items`",
+    );
+    assert_rejected(
+        r#"@Get("/text") share fn text(): String { return "ok"; }"#,
+        "text",
+        "returns `String`",
+    );
+    assert_rejected(
+        &format!(r#"@Get("/open") share fn open(id: Int32): HTTPResponse {{ {response} }}"#),
+        "open",
+        "parameter `id` needs exactly one source",
+    );
+    assert_rejected(
+        &format!(
+            r#"@Get("/flag/:on") share fn flag(@Bind("path", "on", no_strings()) on: List<Boolean>): HTTPResponse {{ {response} }}"#
+        ),
+        "flag",
+        "parameter `on` has type `List<Boolean>`",
+    );
+}
+
+#[test]
+fn a_route_parameter_is_written_as_the_router_reads_it() {
+    let generated = compile(
+        r#"@Get("/items/:id") share fn show(@Bind("path", "id", no_strings()) id: Int32): HTTPResponse { return HTTPResponse.from_text(200, id.to_string()); }"#,
+        SERVE,
+    )
+    .expect("a route with a parameter compiles");
+    assert!(generated.contains("\"/items/:id\""), "{generated}");
+
+    let diagnostics = compile(
+        r#"@Get("/items/\{id\}") share fn show(): HTTPResponse { return HTTPResponse.from_text(200, "ok"); }"#,
+        SERVE,
+    )
+    .expect_err("braces do not name a parameter");
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    assert_eq!(diagnostics[0].code.as_str(), "E0497");
+    assert_eq!(diagnostics[0].help.as_deref(), Some("write `/items/:id`"));
+}
+
+#[test]
+fn a_route_declared_by_a_class_needs_one_of_its_public_methods() {
+    let class = |handler: &str| {
+        format!(
+            r#"@Listed("{handler}") share class Items {{
+    construct() {{}}
+    private hidden(): HTTPResponse {{ return HTTPResponse.from_text(200, "hidden"); }}
+    list(): HTTPResponse {{ return HTTPResponse.from_text(200, "ok"); }}
+}}"#
+        )
+    };
+    for handler in ["missing", "hidden"] {
+        assert_rejected(
+            &class(handler),
+            "Items",
+            "its handler is not a public method of `Items`",
+        );
+    }
+    // The method is found, and is treated as any other method.
+    assert_rejected(&class("list"), "list", "needs a provider of `Items`");
+}
+
+#[test]
+fn every_unserved_route_is_reported_in_one_run() {
+    let diagnostics = compile(
+        r#"@Get("/a") share fn first(): String { return "a"; }
+@Get("/b") share fn second(): String { return "b"; }"#,
+        SERVE,
+    )
+    .expect_err("both routes are rejected");
+    assert_eq!(diagnostics.len(), 2, "{diagnostics:?}");
+}
+
+#[test]
+fn routes_stay_metadata_when_the_program_does_not_serve_them() {
+    compile(
+        r#"@Get("/text") share fn text(): String { return "ok"; }"#,
+        "\nfn main(): Void {}\nmain();\n",
+    )
+    .expect("a program without a server may declare routes only as metadata");
+}
+
+#[test]
+fn metadata_text_cannot_add_code_to_the_generated_table() {
+    let generated = compile(
+        r#"@Get("/a\"b") @Fails("busy \{stolen()\} \"now\"") share fn quoted(): HTTPResponse throws Failure { throw Failure(); }"#,
+        SERVE,
+    )
+    .expect("quotes and braces are ordinary text");
+    assert!(
+        generated.contains(r#"create("GET", "/a\"b", -1"#),
+        "{generated}"
+    );
+    assert!(
+        generated.contains(r#"from_text(409, "busy \{stolen()\} \"now\"")"#),
+        "{generated}"
+    );
+}

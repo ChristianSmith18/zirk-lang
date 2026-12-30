@@ -133,6 +133,17 @@ impl Worklist<'_> {
         }
     }
 
+    /// Reads a declaration, and its body when a decorator wrote it elsewhere.
+    fn push_all(
+        &mut self,
+        spans: impl IntoIterator<Item = Span>,
+        substitution: &HashMap<u32, Type>,
+    ) {
+        for span in spans {
+            self.push(span, substitution.clone());
+        }
+    }
+
     /// Reads one body under `substitution`: its types and its calls.
     fn body(
         &mut self,
@@ -329,7 +340,8 @@ impl Worklist<'_> {
         };
         let mut substitution = call.substitutions.clone();
         substitution.extend(own);
-        self.push(declaration.span, substitution);
+        let spans = body_spans(declaration.span, Some(&declaration.body));
+        self.push_all(spans, &substitution);
     }
 
     /// A method written in a class, asked for with `arguments`.
@@ -357,17 +369,17 @@ impl Worklist<'_> {
             .zip(arguments.iter().copied())
             .collect();
         if let Some(declared) = self.declared(method.owner, &method.name) {
-            self.push(declared, substitution);
+            self.push_all(declared, &substitution);
         }
     }
 
-    fn declared(&self, class: u32, method: &str) -> Option<Span> {
+    fn declared(&self, class: u32, method: &str) -> Option<Vec<Span>> {
         self.classes
             .get(&class)?
             .methods
             .iter()
             .find(|candidate| candidate.name.name == method && candidate.body.is_some())
-            .map(|candidate| candidate.span)
+            .map(|candidate| body_spans(candidate.span, candidate.body.as_ref()).collect())
     }
 
     fn default_body(
@@ -390,7 +402,10 @@ impl Worklist<'_> {
                     .find(|candidate| candidate.name.name == method && candidate.body.is_some())
             });
         if let Some(declared) = declared {
-            self.push(declared.span, substitution);
+            self.push_all(
+                body_spans(declared.span, declared.body.as_ref()),
+                &substitution,
+            );
         }
     }
 
@@ -441,8 +456,8 @@ impl Worklist<'_> {
     ) {
         let substitution = class_instance_substitution(checked, instance);
         if let Some(declaration) = self.classes.get(&instance.class) {
-            let span = declaration.span;
-            self.push(span, substitution.clone());
+            let spans: Vec<Span> = class_spans(declaration).collect();
+            self.push_all(spans, &substitution);
         }
         self.adopted_defaults(checked, instance.class, &substitution);
         for index in 0..crossed {
@@ -469,7 +484,7 @@ impl Worklist<'_> {
             substitution.insert(parameter, *argument);
         }
         if let Some(declared) = self.declared(owner, name) {
-            self.push(declared, substitution);
+            self.push_all(declared, &substitution);
         }
     }
 }
