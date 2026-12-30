@@ -1,0 +1,7 @@
+forward 7 s 3 4 1
+backwards 7 s 3 4 1
+self 7 s
+echo 7 s
+contract 1 a 2
+pair c 4
+pair e 6

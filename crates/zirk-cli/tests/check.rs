@@ -509,6 +509,27 @@ fn growth_through_a_generic_method_is_rejected() {
 }
 
 #[test]
+fn growth_through_a_contract_call_is_rejected() {
+    let stderr = rejection_of(
+        "growth-through-a-contract",
+        "trait Show { show<T>(x: T, n: Int32): Int32; }\n\
+         class Plain implements Show {\n\
+         public construct() {}\n\
+         show<T>(x: T, n: Int32): Int32 {\n\
+         if n <= 0 { return 0; }\n\
+         inmut again: Show = Plain();\n\
+         mut list = List<T>(); list.add(x);\n\
+         return again.show<List<T>>(list, n - 1) + 1;\n\
+         }\n\
+         }\n\
+         inmut s: Show = Plain();\n\
+         inmut x = s.show<Int32>(1, 3);\n",
+    );
+
+    assert!(stderr.contains("type-growing specialization"), "{stderr}");
+}
+
+#[test]
 fn a_static_method_names_only_the_class_parameters_its_signature_does() {
     let stderr = rejection_of(
         "static-partial-signature",
