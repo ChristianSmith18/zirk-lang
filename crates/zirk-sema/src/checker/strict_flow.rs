@@ -101,6 +101,12 @@ fn is_synchronizer(base: Base) -> bool {
     matches!(base, Base::Channel(_) | Base::Mutex(_))
 }
 
+/// Whether a method of a built-in type changes its receiver. A `String` is
+/// written through an index, and a synchronizer changes by design.
+pub(super) fn builtin_method_writes(receiver: Base, name: &str) -> bool {
+    receiver != Base::String && !is_synchronizer(receiver) && WRITING.contains(&name)
+}
+
 /// A value whose class the walk does not know: any class may answer.
 const ANY: Type = Type::of(Base::Object);
 
@@ -209,9 +215,20 @@ struct Graph {
     nodes: Vec<Node>,
     keys: HashMap<Key, usize>,
     changed: bool,
+    /// The files of the bundled library.
+    library: HashSet<FileId>,
 }
 
 impl Graph {
+    /// Whether `new` says where the program causes what `old` only shows
+    /// inside the library.
+    fn closer(&self, new: &Written, old: &Written) -> bool {
+        self.library.contains(&old.at.file) && !self.library.contains(&new.at.file)
+    }
+
+    fn improves(&self, new: &Written, old: Option<&Written>) -> bool {
+        old.is_none_or(|old| self.closer(new, old))
+    }
     fn fresh(&mut self) -> usize {
         let id = self.nodes.len();
         self.nodes.push(Node {
@@ -272,11 +289,15 @@ impl Graph {
             if self.nodes[left].read_on_thread.is_none() {
                 self.nodes[left].read_on_thread = reader;
             }
-            if self.nodes[left].task_written.is_none() {
-                self.nodes[left].task_written = task_written;
+            if let Some(new) = task_written
+                && self.improves(&new, self.nodes[left].task_written.as_ref())
+            {
+                self.nodes[left].task_written = Some(new);
             }
-            if self.nodes[left].written.is_none() {
-                self.nodes[left].written = written;
+            if let Some(new) = written
+                && self.improves(&new, self.nodes[left].written.as_ref())
+            {
+                self.nodes[left].written = Some(new);
             }
             if self.nodes[left].frozen.is_none() {
                 self.nodes[left].frozen = frozen;
@@ -291,7 +312,10 @@ impl Graph {
 
     fn write(&mut self, id: usize, at: Span, how: impl FnOnce() -> String) {
         let id = self.find(id);
-        if self.nodes[id].written.is_none() {
+        let replaces = self.nodes[id].written.as_ref().is_none_or(|old| {
+            self.library.contains(&old.at.file) && !self.library.contains(&at.file)
+        });
+        if replaces {
             self.nodes[id].written = Some(Written { at, how: how() });
             self.changed = true;
         }
@@ -334,7 +358,7 @@ impl Graph {
 
     fn write_from_task(&mut self, id: usize, written: &Written) {
         let id = self.find(id);
-        if self.nodes[id].task_written.is_none() {
+        if self.improves(written, self.nodes[id].task_written.as_ref()) {
             self.nodes[id].task_written = Some(written.clone());
             self.changed = true;
         }
@@ -435,6 +459,10 @@ struct Walk<'a, 'p> {
     /// A thread starts inside a function value that a task may run, so what
     /// a call to an unknown function receives may be read by a thread.
     thread_in_function_value: Option<Reader>,
+    /// Where each `inmut::strict` name is declared.
+    held_at: HashMap<String, Span>,
+    /// The first call of the program whose body is not known.
+    unknown_call: Option<(Span, String)>,
 }
 
 /// One value a call gives to a body.
@@ -643,8 +671,9 @@ impl<'a, 'p> Walk<'a, 'p> {
         node
     }
 
-    fn hold_strict(&mut self, name: &str, node: usize) {
+    fn hold_strict(&mut self, name: &str, at: Span, node: usize) {
         self.strict = true;
+        self.held_at.entry(name.to_owned()).or_insert(at);
         self.graph.freeze(node, &Arc::from(name));
     }
 
@@ -670,7 +699,7 @@ impl<'a, 'p> Walk<'a, 'p> {
             local.lambda = lambda;
         }
         if mutability == Mutability::Strict && !plain {
-            self.hold_strict(&name.name, node);
+            self.hold_strict(&name.name, name.span, node);
         }
     }
 
@@ -762,7 +791,7 @@ impl<'a, 'p> Walk<'a, 'p> {
                     == Some(Mutability::Strict)
                     && let Some(value) = value
                 {
-                    self.hold_strict(&field.name.name, value);
+                    self.hold_strict(&field.name.name, field.name.span, value);
                 }
             }
             AssignTarget::Index(index) => {
@@ -832,7 +861,7 @@ impl<'a, 'p> Walk<'a, 'p> {
                     if s.mutability == Mutability::Strict
                         && let Some(value) = value
                     {
-                        self.hold_strict("this destructuring", value);
+                        self.hold_strict("this destructuring", s.span, value);
                     }
                 }
             },
@@ -1093,7 +1122,7 @@ impl<'a, 'p> Walk<'a, 'p> {
                     == Some(Mutability::Strict)
                 {
                     let node = self.temp(field.span);
-                    self.hold_strict(&field.name.name, node);
+                    self.hold_strict(&field.name.name, field.name.span, node);
                     return Some(node);
                 }
                 Some(self.part(object, field.span))
@@ -1720,7 +1749,7 @@ impl<'a, 'p> Walk<'a, 'p> {
             if let Some(value) = value
                 && field.mutability == Mutability::Strict
             {
-                self.hold_strict(&field.name.name, value);
+                self.hold_strict(&field.name.name, field.name.span, value);
             }
             if field.is_static {
                 let statics = self.graph.node(Key::Binding(class.name.span));
@@ -1753,6 +1782,9 @@ impl<'a, 'p> Walk<'a, 'p> {
         name: &str,
     ) {
         self.runs(None);
+        if self.unknown_call.is_none() && !self.graph.library.contains(&at.file) {
+            self.unknown_call = Some((at, name.to_owned()));
+        }
         if let Some(reader) = self.thread_in_function_value.clone() {
             for &value in arguments.iter().flatten() {
                 self.graph.read_on_thread(value, &reader);
@@ -2152,7 +2184,7 @@ impl<'a, 'p> Walk<'a, 'p> {
             && let Some(receiver) = receiver
         {
             let string = ty.base == Base::String;
-            if !string && !is_synchronizer(ty.base) && WRITING.contains(&name) {
+            if builtin_method_writes(ty.base, name) {
                 let shown = match receiver_expr {
                     Some(Expr::Path(path)) => format!("`{}`", path.name),
                     _ => "its receiver".to_owned(),
@@ -2234,7 +2266,7 @@ impl<'a, 'p> Walk<'a, 'p> {
             {
                 self.keep(this, Some(node));
                 if promoted.mutability == Mutability::Strict {
-                    self.hold_strict(&param.name.name, node);
+                    self.hold_strict(&param.name.name, param.name.span, node);
                 }
             }
         }
@@ -2462,7 +2494,15 @@ impl Checker<'_> {
         let mut walk = Walk {
             checker: self,
             index: &index,
-            graph: Graph::default(),
+            graph: Graph {
+                library: self
+                    .sources
+                    .files()
+                    .filter(|(_, file)| file.name().starts_with(crate::bundled::ROOT))
+                    .map(|(id, _)| id)
+                    .collect(),
+                ..Graph::default()
+            },
             scopes: Vec::new(),
             lambdas: HashMap::new(),
             strict: false,
@@ -2476,6 +2516,8 @@ impl Checker<'_> {
             flow: Flow::default(),
             guarded: HashSet::new(),
             thread_in_function_value: None,
+            held_at: HashMap::new(),
+            unknown_call: None,
         };
         loop {
             walk.graph.changed = false;
@@ -2533,8 +2575,42 @@ impl Checker<'_> {
                 held.push((written, name));
             }
         }
+        // What shows only inside the library has its cause in the program: it
+        // is told there, and not at all once the program's own site is.
+        let library = graph.library.clone();
+        let mut writes: Vec<(Written, Reader)> = inside.into_iter().chain(beside).collect();
+        writes.sort_by_key(|(written, _)| library.contains(&written.at.file));
+        let own = writes
+            .first()
+            .is_some_and(|(written, _)| !library.contains(&written.at.file));
+        writes.retain_mut(|(written, reader)| {
+            if !library.contains(&written.at.file) {
+                return true;
+            }
+            written.at = reader.at;
+            !own
+        });
+        held.sort_by_key(|(written, _)| library.contains(&written.at.file));
+        let mut told: HashSet<Arc<str>> = HashSet::new();
+        held.retain_mut(|(written, name)| {
+            if !library.contains(&written.at.file) {
+                told.insert(name.clone());
+                return true;
+            }
+            if !told.insert(name.clone()) {
+                return false;
+            }
+            if let Some((at, callee)) = &walk.unknown_call {
+                written.at = *at;
+                written.how = format!("what it protects reaches {callee}, which may modify it");
+            } else if let Some(&at) = walk.held_at.get(&**name) {
+                written.at = at;
+                written.how = "what it protects reaches code that may modify it".into();
+            }
+            true
+        });
         let mut reported = HashSet::new();
-        for (written, reader) in inside.into_iter().chain(beside) {
+        for (written, reader) in writes {
             if !reported.insert(written.at) {
                 continue;
             }
