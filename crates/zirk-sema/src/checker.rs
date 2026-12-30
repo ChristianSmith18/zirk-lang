@@ -22050,7 +22050,11 @@ impl<'a> Checker<'a> {
 
     fn check_let(&mut self, stmt: &LetStmt) {
         let annotated = stmt.ty.as_ref().map(|t| self.resolve_type(t));
-        let fixed_array = stmt.ty.as_ref().is_some_and(|t| t.fixed_size.is_some());
+        // `T[n]?` allocates nothing by itself: it starts absent or not at all.
+        let fixed_array = stmt
+            .ty
+            .as_ref()
+            .is_some_and(|t| t.fixed_size.is_some() && !t.nullable);
 
         if let Some(size) = stmt.ty.as_ref().and_then(|t| t.fixed_size.as_ref())
             && size.value < 0

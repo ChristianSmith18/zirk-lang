@@ -34,6 +34,13 @@ of a tuple, an enum payload, a type argument, and `as`.
 
 The source is not changed, and writes to the new array are not seen through it.
 
+`T[n]?` is an array of `n` elements that may be absent. The rule applies to one
+that is given; declared without a value, it has none to read until one is
+assigned.
+
+A question converts nothing: `contains`, `remove` and a map or set lookup compare
+an array as it is, so one of another length is simply not equal to any element.
+
 Where the compiler knows the length, as with a literal or another `T[m]`, a
 shorter array is reported with the warning `W0498` and a longer one does not
 compile. For an array of unknown length, such as an `Array<T>`, a shorter one is

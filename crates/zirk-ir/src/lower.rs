@@ -10146,7 +10146,12 @@ impl<'a> FunctionLowering<'a> {
                 // already rewritten it to `Array<T>` and the checker established
                 // that `n` is non-negative, so materialize the same
                 // zero-initialized array `Array<T>(n)` would produce.
-                let size = stmt.ty.as_ref()?.fixed_size.as_ref()?;
+                let size = stmt
+                    .ty
+                    .as_ref()
+                    .filter(|ty| !ty.nullable)?
+                    .fixed_size
+                    .as_ref()?;
                 let IrType::Array(element_id) = annotated? else {
                     unreachable!("a fixed-size type reference resolves to Array<T>");
                 };

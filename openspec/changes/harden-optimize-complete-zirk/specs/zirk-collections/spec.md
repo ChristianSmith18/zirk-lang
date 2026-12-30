@@ -3,7 +3,7 @@
 ### Requirement: Collection families and alias boundary
 Array and fixed `T[n]` SHALL be ordered fixed-size references, List an ordered dynamic reference, Map and Set insertion-ordered references, Deque an ordered double-ended sequence reference, PriorityQueue a priority-ordered reference with stable tie ordering, Queue a FIFO-restricted reference, Stack a LIFO-restricted reference, Range a lazy value, and Tuple a heterogeneous value. Whole reference assignment SHALL alias; extraction SHALL yield the stored value, copying a value type and sharing a reference. `String` map keys and set elements SHALL be stored and handed out as copies. Map and Set iteration SHALL preserve insertion order independently of their internal hash-table order.
 
-A declared `T[n]` SHALL know its length: a different `n` is a different type, and `T[n]` SHALL be usable as `Array<T>` sharing the same object. Where a value meets a declared `T[n]`, an array of `n` elements SHALL be shared, a shorter one SHALL be copied into a new array of `n` elements holding the default of `T` in the rest, and a longer one SHALL be refused. A length known at compile time SHALL be diagnosed (a warning for a shorter array, an error for a longer one); a length known only at run time SHALL fill silently or throw a catchable `IndexOutOfBoundsError` naming both lengths. A shorter array of a type without a default SHALL be refused. An invariant position SHALL NOT convert between lengths.
+A declared `T[n]` SHALL know its length: a different `n` is a different type, and `T[n]` SHALL be usable as `Array<T>` sharing the same object. Where a value meets a declared `T[n]`, an array of `n` elements SHALL be shared, a shorter one SHALL be copied into a new array of `n` elements holding the default of `T` in the rest, and a longer one SHALL be refused. A length known at compile time SHALL be diagnosed (a warning for a shorter array, an error for a longer one); a length known only at run time SHALL fill silently or throw a catchable `IndexOutOfBoundsError` naming both lengths. A shorter array of a type without a default SHALL be refused. An invariant position SHALL NOT convert between lengths. Only a value that is stored SHALL be converted: a value a collection is asked about SHALL be compared as it is.
 
 #### Scenario: Shorter array into a fixed length
 - **WHEN** `mut values: Int32[4] = [1, 2];` is checked and run
@@ -16,6 +16,10 @@ A declared `T[n]` SHALL know its length: a different `n` is a different type, an
 #### Scenario: Invariant position
 - **WHEN** a `List<Int32[3]>` is passed where `List<Int32[4]>` is declared
 - **THEN** compilation fails
+
+#### Scenario: A question about another length
+- **WHEN** a `List<Int32[2]>` is asked whether it contains an array of one element
+- **THEN** the answer is `false` and nothing is filled or thrown
 
 #### Scenario: List element extraction
 - **WHEN** `mut first = users[0]` extracts a User and first is mutated
