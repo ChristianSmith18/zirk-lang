@@ -58,6 +58,10 @@ pub const FRAME_HEAD_SLOT: u64 = CLASS_COUNT as u64 * RUN_STRIDE;
 /// A frame that generated code links into the chain itself: the previous head,
 /// then what `zirk_rt_push_frame` and `zirk_rt_push_union_roots` are given.
 /// Each field takes one word, in this order.
+///
+/// A negative count says that the roots are the references themselves, one after
+/// the other, instead of the addresses of the places that hold them. Such a
+/// frame has no unions, and nothing is written in its last two words.
 pub const LINKED_PREV: u64 = 0;
 pub const LINKED_ROOTS: u64 = 1;
 pub const LINKED_COUNT: u64 = 2;

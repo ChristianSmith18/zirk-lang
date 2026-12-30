@@ -96,14 +96,21 @@ fn link_frame<'ctx>(
     store(heap::LINKED_PREV, previous)?;
     store(heap::LINKED_ROOTS, argument(push, 0))?;
     store(heap::LINKED_COUNT, argument(push, 1))?;
-    store(
-        heap::LINKED_UNION_ROOTS,
-        union.map_or(pointer.const_null().into(), |union| argument(union, 0)),
-    )?;
-    store(
-        heap::LINKED_UNION_COUNT,
-        union.map_or(word.const_zero().into(), |union| argument(union, 1)),
-    )?;
+    // The runtime reads no unions in a frame that holds its roots itself.
+    let direct = argument(push, 1)
+        .into_int_value()
+        .get_sign_extended_constant()
+        .is_some_and(|count| count < 0);
+    if !direct || union.is_some() {
+        store(
+            heap::LINKED_UNION_ROOTS,
+            union.map_or(pointer.const_null().into(), |union| argument(union, 0)),
+        )?;
+        store(
+            heap::LINKED_UNION_COUNT,
+            union.map_or(word.const_zero().into(), |union| argument(union, 1)),
+        )?;
+    }
     builder.build_store(head, record)?;
 
     for pop in &pops {

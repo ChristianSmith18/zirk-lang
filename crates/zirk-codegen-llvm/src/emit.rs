@@ -747,6 +747,11 @@ fn emit_inner<'ctx>(
         }
     }
 
+    let unchecked = if optimized && debug.is_none() {
+        leaf::unchecked(context, module)
+    } else {
+        Default::default()
+    };
     for function in &module.functions {
         let subprogram = debug
             .as_ref()
@@ -766,9 +771,7 @@ fn emit_inner<'ctx>(
             strings: &strings,
             read_only_literals: Default::default(),
             optimized,
-            unchecked_leaf: optimized
-                && debug.is_none()
-                && leaf::needs_no_check(context, module, function),
+            unchecked_leaf: unchecked.contains(function.name.as_str()),
             places: Default::default(),
             guards: Default::default(),
             stack_strings: if optimized {

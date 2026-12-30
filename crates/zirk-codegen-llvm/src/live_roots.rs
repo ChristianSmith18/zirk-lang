@@ -77,7 +77,13 @@ use llvm_sys::{LLVMOpcode, LLVMTypeKind};
 use crate::roots::{Set, blocks_of, called_name, instructions_of, is_safepoint};
 use crate::runtime::symbols;
 
-pub(crate) fn root_live_values(module: &Module<'_>, machine: &TargetMachine) -> Result<(), String> {
+/// Roots every function of the module, the small ones in the frame of their
+/// callers if `share`.
+pub(crate) fn root_live_values(
+    module: &Module<'_>,
+    machine: &TargetMachine,
+    share: bool,
+) -> Result<(), String> {
     let functions = module
         .get_functions()
         .map(|function| function.as_value_ref())
@@ -94,13 +100,20 @@ pub(crate) fn root_live_values(module: &Module<'_>, machine: &TargetMachine) -> 
             unsafe { crate::roots::name_of(function).to_vec() }
         })
         .collect::<HashSet<_>>();
-    module
-        .run_passes(
-            "function(sroa,early-cse,simplifycfg)",
-            machine,
-            PassBuilderOptions::create(),
-        )
-        .map_err(|error| error.to_string())?;
+    let to_values = || {
+        module
+            .run_passes(
+                "function(sroa,early-cse,simplifycfg)",
+                machine,
+                PassBuilderOptions::create(),
+            )
+            .map_err(|error| error.to_string())
+    };
+    to_values()?;
+    if share {
+        crate::shared_frames::share_frames(module, machine)?;
+        to_values()?;
+    }
 
     let data = machine.get_target_data();
     let layout = data.as_mut_ptr();
@@ -144,7 +157,7 @@ pub(crate) fn root_live_values(module: &Module<'_>, machine: &TargetMachine) -> 
 /// The call that registers the frame of `function`, if it has one frame,
 /// registers it on entry and can only collect while it is registered. A function
 /// with frames of parts of its body keeps them as they were emitted.
-unsafe fn frame_push(function: LLVMValueRef) -> Option<LLVMValueRef> {
+pub(crate) unsafe fn frame_push(function: LLVMValueRef) -> Option<LLVMValueRef> {
     unsafe {
         let blocks = blocks_of(function);
         let entry = *blocks.first()?;
@@ -205,7 +218,7 @@ unsafe fn collects_after_pop(blocks: &[LLVMBasicBlockRef]) -> bool {
 
 /// Whether `function` keeps alive whatever it still needs of what it is passed:
 /// it has a body, and no call in it can collect outside its one frame.
-unsafe fn keeps_its_arguments(function: LLVMValueRef) -> bool {
+pub(crate) unsafe fn keeps_its_arguments(function: LLVMValueRef) -> bool {
     unsafe {
         let blocks = blocks_of(function);
         if blocks.is_empty() {
@@ -279,7 +292,7 @@ unsafe fn mark_quiet(functions: &[LLVMValueRef], context: LLVMContextRef) {
 
 /// The stores that fill the root table `table`, with the address each one
 /// registers.
-unsafe fn registrations(
+pub(crate) unsafe fn registrations(
     function: LLVMValueRef,
     table: LLVMValueRef,
 ) -> Vec<(LLVMValueRef, LLVMValueRef)> {
@@ -2022,9 +2035,37 @@ unsafe fn root_function(
         }
         LLVMPositionBuilderBefore(builder, first);
         LLVMSetCurrentDebugLocation2(builder, std::ptr::null_mut());
+        let has_union_roots =
+            blocks
+                .iter()
+                .flat_map(|&block| instructions_of(block))
+                .any(|instruction| {
+                    called_name(instruction) == Some(symbols::PUSH_UNION_ROOTS.as_bytes())
+                });
+        // When the cells are all there is, the frame holds them itself and
+        // needs no table of their addresses.
+        let direct = cells > 0 && kept.is_empty() && hidden.is_empty() && !has_union_roots;
+        let held = direct.then(|| {
+            let array = LLVMArrayType2(pointer, cells as u64);
+            (array, LLVMBuildAlloca(builder, array, c"gc_roots".as_ptr()))
+        });
         let slots = (0..cells)
-            .map(|_| {
-                let cell = LLVMBuildAlloca(builder, pointer, c"root_cell".as_ptr());
+            .map(|cell| {
+                let cell = match held {
+                    Some((array, all)) => {
+                        let mut indices =
+                            [LLVMConstInt(word, 0, 0), LLVMConstInt(word, cell as u64, 0)];
+                        LLVMBuildInBoundsGEP2(
+                            builder,
+                            array,
+                            all,
+                            indices.as_mut_ptr(),
+                            2,
+                            c"root_cell".as_ptr(),
+                        )
+                    }
+                    None => LLVMBuildAlloca(builder, pointer, c"root_cell".as_ptr()),
+                };
                 LLVMBuildStore(builder, LLVMConstNull(pointer), cell);
                 cell
             })
@@ -2053,14 +2094,9 @@ unsafe fn root_function(
             .copied()
             .chain(slots.iter().copied())
             .collect::<Vec<_>>();
-        let has_union_roots =
-            blocks
-                .iter()
-                .flat_map(|&block| instructions_of(block))
-                .any(|instruction| {
-                    called_name(instruction) == Some(symbols::PUSH_UNION_ROOTS.as_bytes())
-                });
-        let new_table = if roots.is_empty() {
+        let new_table = if let Some((_, all)) = held {
+            all
+        } else if roots.is_empty() {
             LLVMConstNull(pointer)
         } else {
             LLVMPositionBuilderBefore(builder, first);
@@ -2112,7 +2148,9 @@ unsafe fn root_function(
             crate::roots::drop_frame(&blocks);
         } else {
             LLVMSetOperand(push, 0, new_table);
-            LLVMSetOperand(push, 1, LLVMConstInt(word, roots.len() as u64, 0));
+            let count = roots.len() as i64;
+            let count = if direct { -count } else { count };
+            LLVMSetOperand(push, 1, LLVMConstInt(word, count as u64, 1));
         }
         Ok(true)
     }
@@ -2165,7 +2203,7 @@ mod tests {
         let machine = machine();
         module.set_data_layout(&machine.get_target_data().get_data_layout());
         module.verify().expect("valid before");
-        super::root_live_values(&module, &machine)?;
+        super::root_live_values(&module, &machine, true)?;
         module.verify().expect("still valid");
         Ok(module.print_to_string().to_string())
     }
@@ -2201,6 +2239,57 @@ mod tests {
 
     fn holds(set: &BTreeSet<String>, values: &[&str]) -> bool {
         values.iter().all(|value| set.contains(*value))
+    }
+
+    /// `pair` makes an object while it holds its argument.
+    const PAIR: &str = "define ptr @pair(ptr %left) {\n\
+         entry:\n\
+         %frame = alloca [1 x ptr]\n\
+         call void @zirk_rt_push_frame(ptr %frame, i64 1)\n\
+         %made = call ptr @make()\n\
+         store ptr %left, ptr %made\n\
+         call void @zirk_rt_pop_frame()\n\
+         ret ptr %made\n\
+         }\n";
+
+    #[test]
+    fn a_caller_roots_what_a_small_function_holds() {
+        let ir = rooted(&format!(
+            "{PAIR}define ptr @f(ptr %kept) {{\n\
+             entry:\n\
+             %frame = alloca [1 x ptr]\n\
+             call void @zirk_rt_push_frame(ptr %frame, i64 1)\n\
+             %inner = call ptr @pair(ptr %kept)\n\
+             %outer = call ptr @pair(ptr %inner)\n\
+             call void @zirk_rt_pop_frame()\n\
+             ret ptr %outer\n\
+             }}\n"
+        ));
+        let caller = &ir[ir.find("@f(").expect("the caller")..];
+        assert!(!caller.contains("@pair("), "{ir}");
+        assert_eq!(caller.matches("@zirk_rt_push_frame(").count(), 1, "{ir}");
+        assert_eq!(caller.matches("@zirk_rt_pop_frame(").count(), 1, "{ir}");
+        let at = held_at(&ir, "f", "make");
+        assert!(holds(&at[0], &["%kept"]), "{ir}");
+        assert_eq!(at[1].len(), 1, "{ir}");
+        assert!(!holds(&at[1], &["%kept"]), "{ir}");
+        // The function itself can still be called, with its own frame.
+        assert!(holds(&held_at(&ir, "pair", "make")[0], &["%left"]), "{ir}");
+        assert_eq!(ir.matches("call void @zirk_rt_push_frame(").count(), 2);
+        assert!(!ir.contains("zirk.frame."), "{ir}");
+    }
+
+    #[test]
+    fn a_function_called_without_a_frame_keeps_its_own() {
+        let ir = rooted(&format!(
+            "{PAIR}define ptr @f(ptr %kept) {{\n\
+             entry:\n\
+             %made = call ptr @pair(ptr %kept)\n\
+             ret ptr %made\n\
+             }}\n"
+        ));
+        assert!(ir.contains("call ptr @pair(ptr %kept)"), "{ir}");
+        assert!(holds(&held_at(&ir, "pair", "make")[0], &["%left"]), "{ir}");
     }
 
     #[test]
@@ -2247,7 +2336,7 @@ mod tests {
              }\n",
         );
         assert!(
-            ir.contains("@zirk_rt_push_frame(ptr %gc_roots, i64 1)"),
+            ir.contains("@zirk_rt_push_frame(ptr %gc_roots, i64 -1)"),
             "{ir}"
         );
         let work = held_at(&ir, "f", "work");
@@ -2258,7 +2347,7 @@ mod tests {
     #[test]
     fn an_argument_is_rooted_by_the_function_that_receives_it() {
         let ir = rooted(
-            "define void @callee(ptr %given) {\n\
+            "define void @callee(ptr %given) noinline {\n\
              entry:\n\
              %frame = alloca [4 x ptr]\n\
              call void @zirk_rt_push_frame(ptr %frame, i64 0)\n\
@@ -2298,7 +2387,7 @@ mod tests {
     #[test]
     fn a_reference_passed_inside_a_value_is_rooted_by_the_function_that_receives_it() {
         let ir = rooted(
-            "define void @callee({ i1, ptr } %given) {\n\
+            "define void @callee({ i1, ptr } %given) noinline {\n\
              entry:\n\
              %frame = alloca [4 x ptr]\n\
              call void @zirk_rt_push_frame(ptr %frame, i64 0)\n\

@@ -3459,10 +3459,7 @@ pub(crate) fn job_outcome_take_current(
         let mut value_rooted = false;
         let mut throwable_rooted = false;
         for frame in caller.roots.iter() {
-            for index in 0..frame.count {
-                // SAFETY: task frame root arrays are installed by
-                // zirk_rt_push_frame and remain live until their paired pop.
-                let root_slot = unsafe { *frame.roots.add(index) };
+            for root_slot in frame.slots() {
                 value_rooted |= root_slot == value_out.cast();
                 throwable_rooted |= root_slot == throwable_out.cast();
             }
@@ -3550,9 +3547,7 @@ pub(crate) fn job_outcome_wait_take_current(
             .expect("the current task remains registered");
         let (mut value_rooted, mut throwable_rooted) = (false, false);
         for frame in caller.roots.iter() {
-            for index in 0..frame.count {
-                // SAFETY: root arrays are installed by zirk_rt_push_frame.
-                let slot = unsafe { *frame.roots.add(index) };
+            for slot in frame.slots() {
                 value_rooted |= slot == value_out.cast();
                 throwable_rooted |= slot == throwable_out.cast();
             }
@@ -3699,10 +3694,7 @@ pub(crate) fn scope_outcome_wait_take_current(
                 .expect("the current task remains registered");
             let (mut value_rooted, mut throwable_rooted) = (false, false);
             for frame in caller.roots.iter() {
-                for index in 0..frame.count {
-                    // SAFETY: frames are installed by the generated root ABI
-                    // and remain live while this task is running or parked.
-                    let slot = unsafe { *frame.roots.add(index) };
+                for slot in frame.slots() {
                     value_rooted |= slot == value_out.cast();
                     throwable_rooted |= slot == throwable_out.cast();
                 }

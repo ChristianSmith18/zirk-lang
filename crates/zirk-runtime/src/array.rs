@@ -292,6 +292,15 @@ pub(crate) unsafe fn mark_union_entries(
     }
 }
 
+/// Whether objects with this descriptor are arrays whose elements hold unions.
+pub(crate) fn has_union_elements(descriptor: *mut c_void) -> bool {
+    ARRAY_UNION_LAYOUTS_LEN.load(Ordering::Relaxed) != 0
+        && array_union_layouts()
+            .lock()
+            .expect("array union-layout registry poisoned")
+            .contains_key(&(descriptor as usize))
+}
+
 /// The tagged unions held in the elements of `array`; empty for any object
 /// that is not an array with unions.
 ///

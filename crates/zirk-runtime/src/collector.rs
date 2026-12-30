@@ -292,14 +292,29 @@ pub(crate) struct Frame {
     /// the address of a reference-typed slot (or one of its own
     /// reference-typed fields) — not the reference's value, which is why
     /// [`mark`] dereferences each entry once more to reach the candidate
-    /// object.
+    /// object. With a negative `count`, `roots` holds that many references
+    /// itself, and the fields below were never written.
     pub(crate) roots: *mut *mut c_void,
-    pub(crate) count: usize,
+    pub(crate) count: isize,
     /// Union roots are inspected by tag so their inactive alternatives are
     /// never treated as managed pointers. The backing array lives in the
     /// generated stack frame just like `roots` above.
     pub(crate) union_roots: *mut UnionRoot,
     pub(crate) union_count: usize,
+}
+
+impl Frame {
+    /// The addresses of the places that hold its plain references.
+    pub(crate) fn slots(&self) -> impl Iterator<Item = *mut c_void> + '_ {
+        (0..self.count.unsigned_abs()).map(|index| {
+            // SAFETY: `count` is how many entries `roots` has, and a frame in a
+            // chain is that of a function that has not returned.
+            unsafe {
+                let entry = self.roots.add(index);
+                if self.count < 0 { entry.cast() } else { *entry }
+            }
+        })
+    }
 }
 
 /// A [`Frame`] in the stack of the generated function that links it, instead of
@@ -865,7 +880,7 @@ pub unsafe extern "C" fn zirk_rt_push_frame(roots: *mut *mut c_void, count: i64)
     with_active_frames(|frames| {
         frames.pushed.push(Frame {
             roots,
-            count: count as usize,
+            count: count as isize,
             union_roots: std::ptr::null_mut(),
             union_count: 0,
         });
@@ -1771,12 +1786,31 @@ fn mark(walk_mutator_chains: bool, allocations: &AllocationSet) -> Vec<*mut c_vo
         walker(&mut enqueue);
     }
 
+    let mark_references = |object: *mut c_void, offsets: &[usize]| {
+        for &offset in offsets {
+            // SAFETY: the offsets of an object's own class are inside it.
+            let child = unsafe { *((object as usize + offset) as *mut *mut c_void) };
+            if allocations.mark_field(child as usize) {
+                push_pending(&pending, child);
+            }
+        }
+    };
+    // The class traced last, when its reference fields are all it holds. Most
+    // objects are of the same class as the one before, and need no other
+    // question. Nothing is registered or added while the world is stopped.
+    let mut plain: (*mut c_void, &[usize]) = (std::ptr::null_mut(), &[]);
+    let added_properties = crate::object::any_class_properties();
+
     let mut visited_exception_edges = HashSet::new();
     loop {
         loop {
             let object = { pending.borrow_mut().pop() };
             let Some(object) = object else { break };
             let descriptor = unsafe { *(object as *mut *mut c_void) };
+            if descriptor == plain.0 && !descriptor.is_null() {
+                mark_references(object, plain.1);
+                continue;
+            }
             unsafe { crate::array::mark_union_entries(object, descriptor, &mut enqueue) };
 
             // WeakCell is a live object but its target is deliberately weak.
@@ -1828,12 +1862,13 @@ fn mark(walk_mutator_chains: bool, allocations: &AllocationSet) -> Vec<*mut c_vo
             // `Object` view. Trace that sidecar alongside the class fields.
             unsafe { crate::object::mark_properties(object, allocations, &mut enqueue) };
             let offsets = unsafe { gc_field_offsets(descriptor as *const c_void) };
-            for &offset in offsets {
-                let field_addr = (object as usize + offset) as *mut *mut c_void;
-                let child = unsafe { *field_addr };
-                if allocations.mark_field(child as usize) {
-                    push_pending(&pending, child);
-                }
+            mark_references(object, offsets);
+            if !added_properties
+                && unsafe { gc_union_fields(descriptor) }.is_empty()
+                && !crate::array::has_union_elements(descriptor)
+            {
+                plain = (descriptor, offsets);
+                continue;
             }
             for root in unsafe { object_union_roots(object, descriptor as *const c_void) } {
                 mark_union_root(&root, &mut enqueue);
@@ -1859,7 +1894,13 @@ fn mark(walk_mutator_chains: bool, allocations: &AllocationSet) -> Vec<*mut c_vo
 /// Marks everything one shadow-stack frame holds: its reference slots and the
 /// active alternative of each of its union slots.
 pub(crate) fn mark_frame_roots(frame: &Frame, enqueue: &mut dyn FnMut(*mut c_void)) {
-    for index in 0..frame.count {
+    if frame.count < 0 {
+        for index in 0..frame.count.unsigned_abs() {
+            enqueue(unsafe { *frame.roots.add(index) });
+        }
+        return;
+    }
+    for index in 0..frame.count as usize {
         let root_addr = unsafe { *frame.roots.add(index) };
         if !root_addr.is_null() {
             let object = unsafe { *(root_addr as *mut *mut c_void) };
@@ -3211,6 +3252,23 @@ mod tests {
             "a cycle with no root must be fully collected"
         );
         assert_eq!(live_bytes_total(), 0);
+    }
+
+    #[test]
+    fn a_frame_with_a_negative_count_holds_the_references_itself() {
+        let mut cells = [0x1000 as *mut c_void, std::ptr::null_mut()];
+        let frame = Frame {
+            roots: cells.as_mut_ptr(),
+            count: -2,
+            // Generated code leaves these unwritten.
+            union_roots: std::ptr::dangling_mut(),
+            union_count: usize::MAX,
+        };
+        let mut visited = Vec::new();
+        mark_frame_roots(&frame, &mut |candidate| visited.push(candidate as usize));
+        assert_eq!(visited, [0x1000, 0]);
+        let places = frame.slots().collect::<Vec<_>>();
+        assert_eq!(places[1], (&raw mut cells[1]).cast());
     }
 
     #[test]

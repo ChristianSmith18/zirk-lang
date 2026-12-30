@@ -23,6 +23,7 @@ mod live_roots;
 mod recursion;
 mod roots;
 mod runtime;
+mod shared_frames;
 
 pub use emit::{emit, emit_with_sources};
 pub use runtime::symbols;
@@ -313,7 +314,7 @@ pub fn emit_object_for_triple_with_optimization(
         .boxed());
     }
 
-    let kept_per_slot;
+    let (rooted_alone, rooted_per_slot);
     let mut module = module;
     if optimization.pipeline().is_some() {
         // A program that can see how long a reference is held keeps each one in
@@ -328,13 +329,21 @@ pub fn emit_object_for_triple_with_optimization(
             // What rooting by value cannot follow is rooted slot by slot, from
             // the module as it was.
             let untouched = module.clone();
-            if let Err(cause) = live_roots::root_live_values(module, &machine) {
+            let report = |what: &str, cause: &str| {
                 if std::env::var_os("ZIRK_ROOT_REPORT").is_some() {
-                    eprintln!("zirk: roots kept per slot: {cause}");
+                    eprintln!("zirk: {what}: {cause}");
                 }
-                kept_per_slot = untouched;
-                roots::write_roots_at_safepoints(&kept_per_slot);
-                module = &kept_per_slot;
+            };
+            if let Err(cause) = live_roots::root_live_values(module, &machine, true) {
+                report("frames not shared", &cause);
+                rooted_alone = untouched.clone();
+                module = &rooted_alone;
+                if let Err(cause) = live_roots::root_live_values(module, &machine, false) {
+                    report("roots kept per slot", &cause);
+                    rooted_per_slot = untouched;
+                    roots::write_roots_at_safepoints(&rooted_per_slot);
+                    module = &rooted_per_slot;
+                }
             }
         }
         // The layout is that of the native 64-bit runtime.

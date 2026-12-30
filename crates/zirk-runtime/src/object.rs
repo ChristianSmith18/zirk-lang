@@ -2300,6 +2300,11 @@ pub extern "C" fn zirk_rt_object_merge(destination: *mut c_void, source: *mut c_
     .unwrap_or(-1)
 }
 
+/// Whether any class instance has properties added through an `Object` view.
+pub(crate) fn any_class_properties() -> bool {
+    CLASS_PROPERTY_OWNERS.load(Ordering::Relaxed) != 0
+}
+
 pub(crate) unsafe fn mark_properties(
     object: *mut c_void,
     allocations: &crate::collector::AllocationSet,
