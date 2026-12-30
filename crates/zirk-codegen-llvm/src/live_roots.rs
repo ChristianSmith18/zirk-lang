@@ -840,7 +840,12 @@ unsafe fn values_of(
             }
             prime(&values);
         }
-        for (&merge, objects) in &values.merged {
+        // In program order: the order operands are set in is the order of the
+        // use lists, which reaches the object file.
+        for &merge in &merges {
+            let Some(objects) = values.merged.get(&merge) else {
+                continue;
+            };
             if gathering.contains(&merge) {
                 continue;
             }
