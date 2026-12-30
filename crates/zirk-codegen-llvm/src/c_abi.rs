@@ -149,6 +149,7 @@ const RUNTIME: &[(&str, &str)] = &[
     ("zirk_rt_process_output_is_text", "z.."),
     ("zirk_rt_process_send", "..z"),
     ("zirk_rt_render_path_contains", "z.."),
+    ("zirk_rt_scan_select", "z...."),
     ("zirk_rt_scope_exit", "z."),
     ("zirk_rt_scope_exit_collect_all", "z."),
     ("zirk_rt_set_new_with_layout", "....z"),
