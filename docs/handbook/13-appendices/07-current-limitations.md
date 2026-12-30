@@ -116,6 +116,7 @@ Current high-impact delivery limits include:
     patterns, or literal and variant patterns inside a variant's field;
   - a direct object pattern needs a `...rest` binding, and cannot rename with
     `->`;
+  - a default of a lambda parameter cannot be omitted at the call (`E0406`);
   - a lambda parameter cannot reuse a captured name, so `this.name` cannot select
     the capture;
   - a function value cannot be used as a function type with a wider result,
@@ -124,9 +125,8 @@ Current high-impact delivery limits include:
   - `unsafe {}` is accepted inside a function, not among the top-level statements
     of a file.
 
-- Generators (`fn gen`, `yield`), `std.crypto` with its `crypto { }` setting,
-  and parallel sums with checked overflow are planned, not available. `sum()`
-  does not report integer overflow today.
+- Generators (`fn gen`, `yield`) and `std.crypto` with its `crypto { }`
+  setting are planned, not available.
 
 - `export extern "C"` is not available: a Zirk function cannot be exported to C.
 

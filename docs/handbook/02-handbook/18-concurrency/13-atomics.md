@@ -1,7 +1,7 @@
 # Atomics
 
 > **Estado: API escalar disponible en el compilador y el runtime nativo.** La tabla
-> [Phase 5 — Concurrency and parallelism](../../../init/ZIRK_FEATURE_STATUS.md#phase-5-concurrency-and-parallelism)
+> [Phase 5 — Concurrency and parallelism](../../../init/ZIRK_FEATURE_STATUS.md#phase-5--concurrency-and-parallelism)
 > registra su implementación. `Atomic<T>` admite `Boolean` y enteros con signo
 > o sin signo de 8, 16, 32 y 64 bits, únicamente cuando el target ofrece
 > operaciones atómicas para ese ancho. La ejecución E2E se verificó en el host

@@ -1,7 +1,7 @@
 # Threads
 
 > **Estado: diseño futuro; no está disponible en el lenguaje actualmente.** La
-> tabla [Phase 5 — Concurrency and parallelism](../../../init/ZIRK_FEATURE_STATUS.md#phase-5-concurrency-and-parallelism)
+> tabla [Phase 5 — Concurrency and parallelism](../../../init/ZIRK_FEATURE_STATUS.md#phase-5--concurrency-and-parallelism)
 > marca `thread` como pendiente junto con `Sync`. El runtime sí cuenta con un
 > ejecutor cooperativo y un pool para `parallel`, pero ninguno implementa esta
 > API de threads del sistema operativo.

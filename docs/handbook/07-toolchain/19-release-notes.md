@@ -23,6 +23,9 @@ Classes and collections:
   subclasses can, and `clone()` returns its own type.
 - The default text and JSON of a class show only its public fields, and a cycle
   prints `<cycle>`.
+- `sum()` raises `ArithmeticOverflowError` when a total does not fit the element
+  type, where it gave a wrapped number. `.parallel.sum()` raises it when the final
+  total does not fit.
 - Sorts are stable and work on a copy, so a comparison that throws leaves the
   collection as it was.
 - Adjacent string literals are rejected; join them with `+`.
@@ -57,6 +60,8 @@ Concurrency:
 - An exception thrown by a statement of a `concurrent` block cancels its branches
   and waits for their cleanup before it leaves; `return`, `break` and `continue`
   wait for the branches.
+- A program whose tasks can never be woken ends with status 70 and a line that
+  says how many tasks wait and on what, instead of aborting.
 - An error a service or a detached task does not handle is always reported, with
   its class and message. A service that returns while nothing is stopping it
   counts as failed.

@@ -148,6 +148,12 @@ is the preferred representation when the cardinality is stable.
 Sequence pipelines execute eagerly and preserve the array result family for
 `map`/`filter`; `collect()` materializes the values as a `List<T>`.
 
+`sum()` gives what a loop adding the elements with `+` in order gives: an
+`ArithmeticOverflowError` as soon as a partial total does not fit the element
+type. `.parallel.sum()`, and `sum()` after other `.parallel` steps, promise no
+order, so they raise that error only when the total itself does not fit.
+Floating-point sums follow the rules of floating-point `+`.
+
 ## When to choose an array
 
 - Choose `Array<T>` or `T[n]` when the size is fixed and known.

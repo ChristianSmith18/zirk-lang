@@ -33,6 +33,7 @@ const EXCLUDED: &[(&str, &str)] = &[
         "managed background work",
     ),
     ("evaluated_once_channels", "type Channel"),
+    ("sequence_sum_overflow_parallel", "`parallel` regions"),
     ("std_system", "instruction FilesystemCall"),
     ("sync_barrier", "type Job"),
     ("sync_once", "type Mutex"),

@@ -11560,8 +11560,6 @@ impl<'a> Checker<'a> {
         }
     }
 
-    /// Whether `ty` names any of `ids` anywhere within it, including nested
-    /// inside another generic instantiation or a union.
     /// The types `ty` is written with: its type arguments, element, member,
     /// parameter and property types.
     fn type_parts(&self, ty: Type) -> Vec<Type> {
@@ -11636,6 +11634,8 @@ impl<'a> Checker<'a> {
         types
     }
 
+    /// Whether `ty` names any of `ids` anywhere within it, including nested
+    /// inside another generic instantiation or a union.
     fn type_references_any_param(&self, ty: Type, ids: &[u32]) -> bool {
         match ty.base {
             Base::Param(pid) => ids.contains(&pid),
@@ -17455,15 +17455,21 @@ impl<'a> Checker<'a> {
         let payload = self.mutex_types[id as usize].payload;
         self.sync_constructions.insert(expr.span);
         if expr.args.len() != arguments
-            || expr
-                .args
-                .iter()
-                .any(|arg| arg.name.is_some() || arg.is_spread)
+            || expr.args.iter().any(|arg| {
+                arg.is_spread
+                    || arg
+                        .name
+                        .as_ref()
+                        .is_some_and(|label| label.name != kind.parameter())
+            })
         {
             self.error(
                 codes::WRONG_ARGUMENT_COUNT,
                 expr.span,
-                format!("`{name}` takes {arguments} positional argument(s)"),
+                format!(
+                    "`{name}` takes {arguments} argument(s), positional or named `{}`",
+                    kind.parameter()
+                ),
                 format!("received {} argument(s)", expr.args.len()),
                 None,
             );
@@ -38698,11 +38704,17 @@ impl<'a> Checker<'a> {
     }
 
     fn check_atomic_construction(&mut self, expr: &CallExpr, expected: Option<Type>) -> Type {
-        if expr.args.len() != 1 || expr.args[0].name.is_some() || expr.args[0].is_spread {
+        if expr.args.len() != 1
+            || expr.args[0].is_spread
+            || expr.args[0]
+                .name
+                .as_ref()
+                .is_some_and(|label| label.name != "initial")
+        {
             self.error(
                 codes::WRONG_ARGUMENT_COUNT,
                 expr.span,
-                "`Atomic(initial)` takes one positional initial value",
+                "`Atomic(initial)` takes one initial value",
                 format!("received {} argument(s)", expr.args.len()),
                 Some("write `Atomic(initial)`".into()),
             );

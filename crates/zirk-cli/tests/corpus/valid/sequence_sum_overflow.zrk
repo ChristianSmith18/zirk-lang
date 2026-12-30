@@ -1,0 +1,468 @@
+// `sum` gives what a loop of `+` in order gives: an `ArithmeticOverflowError`
+// as soon as a partial total does not fit.
+import { println } from std.io::stdout;
+import { List, Set } from std.collections;
+
+fn case1(): Void {
+    inmut::strict l: List<Int8> = [126, 1];
+    try {
+        inmut total: Int8 = l.sum();
+        println("Int8 at max: {total}");
+    } catch ArithmeticOverflowError(e) {
+        println("Int8 at max: " + e.message());
+    }
+}
+
+fn case2(): Void {
+    inmut::strict l: List<Int8> = [127, 1];
+    try {
+        inmut total: Int8 = l.sum();
+        println("Int8 above max: {total}");
+    } catch ArithmeticOverflowError(e) {
+        println("Int8 above max: " + e.message());
+    }
+}
+
+fn case5(): Void {
+    inmut::strict l: List<Int8> = [-127, -1];
+    try {
+        inmut total: Int8 = l.sum();
+        println("Int8 at min: {total}");
+    } catch ArithmeticOverflowError(e) {
+        println("Int8 at min: " + e.message());
+    }
+}
+
+fn case6(): Void {
+    inmut::strict l: List<Int8> = [-127, -2];
+    try {
+        inmut total: Int8 = l.sum();
+        println("Int8 below min: {total}");
+    } catch ArithmeticOverflowError(e) {
+        println("Int8 below min: " + e.message());
+    }
+}
+
+fn case8(): Void {
+    inmut::strict l: List<Int8> = [127, 1, -1];
+    try {
+        inmut total: Int8 = l.sum();
+        println("Int8 out and back: {total}");
+    } catch ArithmeticOverflowError(e) {
+        println("Int8 out and back: " + e.message());
+    }
+}
+
+fn case10(): Void {
+    inmut::strict l: List<Int16> = [32766, 1];
+    try {
+        inmut total: Int16 = l.sum();
+        println("Int16 at max: {total}");
+    } catch ArithmeticOverflowError(e) {
+        println("Int16 at max: " + e.message());
+    }
+}
+
+fn case11(): Void {
+    inmut::strict l: List<Int16> = [32767, 1];
+    try {
+        inmut total: Int16 = l.sum();
+        println("Int16 above max: {total}");
+    } catch ArithmeticOverflowError(e) {
+        println("Int16 above max: " + e.message());
+    }
+}
+
+fn case14(): Void {
+    inmut::strict l: List<Int16> = [-32767, -1];
+    try {
+        inmut total: Int16 = l.sum();
+        println("Int16 at min: {total}");
+    } catch ArithmeticOverflowError(e) {
+        println("Int16 at min: " + e.message());
+    }
+}
+
+fn case15(): Void {
+    inmut::strict l: List<Int16> = [-32767, -2];
+    try {
+        inmut total: Int16 = l.sum();
+        println("Int16 below min: {total}");
+    } catch ArithmeticOverflowError(e) {
+        println("Int16 below min: " + e.message());
+    }
+}
+
+fn case17(): Void {
+    inmut::strict l: List<Int16> = [32767, 1, -1];
+    try {
+        inmut total: Int16 = l.sum();
+        println("Int16 out and back: {total}");
+    } catch ArithmeticOverflowError(e) {
+        println("Int16 out and back: " + e.message());
+    }
+}
+
+fn case19(): Void {
+    inmut::strict l: List<Int32> = [2147483646, 1];
+    try {
+        inmut total: Int32 = l.sum();
+        println("Int32 at max: {total}");
+    } catch ArithmeticOverflowError(e) {
+        println("Int32 at max: " + e.message());
+    }
+}
+
+fn case20(): Void {
+    inmut::strict l: List<Int32> = [2147483647, 1];
+    try {
+        inmut total: Int32 = l.sum();
+        println("Int32 above max: {total}");
+    } catch ArithmeticOverflowError(e) {
+        println("Int32 above max: " + e.message());
+    }
+}
+
+fn case23(): Void {
+    inmut::strict l: List<Int32> = [-2147483647, -1];
+    try {
+        inmut total: Int32 = l.sum();
+        println("Int32 at min: {total}");
+    } catch ArithmeticOverflowError(e) {
+        println("Int32 at min: " + e.message());
+    }
+}
+
+fn case24(): Void {
+    inmut::strict l: List<Int32> = [-2147483647, -2];
+    try {
+        inmut total: Int32 = l.sum();
+        println("Int32 below min: {total}");
+    } catch ArithmeticOverflowError(e) {
+        println("Int32 below min: " + e.message());
+    }
+}
+
+fn case26(): Void {
+    inmut::strict l: List<Int32> = [2147483647, 1, -1];
+    try {
+        inmut total: Int32 = l.sum();
+        println("Int32 out and back: {total}");
+    } catch ArithmeticOverflowError(e) {
+        println("Int32 out and back: " + e.message());
+    }
+}
+
+fn case28(): Void {
+    inmut::strict l: List<Int64> = [9223372036854775806, 1];
+    try {
+        inmut total: Int64 = l.sum();
+        println("Int64 at max: {total}");
+    } catch ArithmeticOverflowError(e) {
+        println("Int64 at max: " + e.message());
+    }
+}
+
+fn case29(): Void {
+    inmut::strict l: List<Int64> = [9223372036854775807, 1];
+    try {
+        inmut total: Int64 = l.sum();
+        println("Int64 above max: {total}");
+    } catch ArithmeticOverflowError(e) {
+        println("Int64 above max: " + e.message());
+    }
+}
+
+fn case32(): Void {
+    inmut::strict l: List<Int64> = [-9223372036854775807, -1];
+    try {
+        inmut total: Int64 = l.sum();
+        println("Int64 at min: {total}");
+    } catch ArithmeticOverflowError(e) {
+        println("Int64 at min: " + e.message());
+    }
+}
+
+fn case33(): Void {
+    inmut::strict l: List<Int64> = [-9223372036854775807, -2];
+    try {
+        inmut total: Int64 = l.sum();
+        println("Int64 below min: {total}");
+    } catch ArithmeticOverflowError(e) {
+        println("Int64 below min: " + e.message());
+    }
+}
+
+fn case35(): Void {
+    inmut::strict l: List<Int64> = [9223372036854775807, 1, -1];
+    try {
+        inmut total: Int64 = l.sum();
+        println("Int64 out and back: {total}");
+    } catch ArithmeticOverflowError(e) {
+        println("Int64 out and back: " + e.message());
+    }
+}
+
+fn case37(): Void {
+    inmut::strict l: List<UInt8> = [254, 1];
+    try {
+        inmut total: UInt8 = l.sum();
+        println("UInt8 at max: {total}");
+    } catch ArithmeticOverflowError(e) {
+        println("UInt8 at max: " + e.message());
+    }
+}
+
+fn case38(): Void {
+    inmut::strict l: List<UInt8> = [255, 1];
+    try {
+        inmut total: UInt8 = l.sum();
+        println("UInt8 above max: {total}");
+    } catch ArithmeticOverflowError(e) {
+        println("UInt8 above max: " + e.message());
+    }
+}
+
+fn case41(): Void {
+    inmut::strict l: List<UInt16> = [65534, 1];
+    try {
+        inmut total: UInt16 = l.sum();
+        println("UInt16 at max: {total}");
+    } catch ArithmeticOverflowError(e) {
+        println("UInt16 at max: " + e.message());
+    }
+}
+
+fn case42(): Void {
+    inmut::strict l: List<UInt16> = [65535, 1];
+    try {
+        inmut total: UInt16 = l.sum();
+        println("UInt16 above max: {total}");
+    } catch ArithmeticOverflowError(e) {
+        println("UInt16 above max: " + e.message());
+    }
+}
+
+fn case45(): Void {
+    inmut::strict l: List<UInt32> = [4294967294, 1];
+    try {
+        inmut total: UInt32 = l.sum();
+        println("UInt32 at max: {total}");
+    } catch ArithmeticOverflowError(e) {
+        println("UInt32 at max: " + e.message());
+    }
+}
+
+fn case46(): Void {
+    inmut::strict l: List<UInt32> = [4294967295, 1];
+    try {
+        inmut total: UInt32 = l.sum();
+        println("UInt32 above max: {total}");
+    } catch ArithmeticOverflowError(e) {
+        println("UInt32 above max: " + e.message());
+    }
+}
+
+fn case49(): Void {
+    inmut::strict l: List<UInt64> = [18446744073709551614, 1];
+    try {
+        inmut total: UInt64 = l.sum();
+        println("UInt64 at max: {total}");
+    } catch ArithmeticOverflowError(e) {
+        println("UInt64 at max: " + e.message());
+    }
+}
+
+fn case50(): Void {
+    inmut::strict l: List<UInt64> = [18446744073709551615, 1];
+    try {
+        inmut total: UInt64 = l.sum();
+        println("UInt64 above max: {total}");
+    } catch ArithmeticOverflowError(e) {
+        println("UInt64 above max: " + e.message());
+    }
+}
+
+fn case53(): Void {
+    inmut::strict l: List<Int32> = [];
+    try {
+        inmut total: Int32 = l.sum();
+        println("empty: {total}");
+    } catch ArithmeticOverflowError(e) {
+        println("empty: " + e.message());
+    }
+}
+
+fn case55(): Void {
+    inmut::strict l: List<UInt8> = [0, 0];
+    try {
+        inmut total: UInt8 = l.sum();
+        println("zeros: {total}");
+    } catch ArithmeticOverflowError(e) {
+        println("zeros: " + e.message());
+    }
+}
+
+fn case57(): Void {
+    inmut::strict l: List<Int8> = [100, 27];
+    try {
+        inmut total: Int8 = l.map((x: Int8): Int8 => x).sum();
+        println("mapped: {total}");
+    } catch ArithmeticOverflowError(e) {
+        println("mapped: " + e.message());
+    }
+}
+
+fn case58(): Void {
+    inmut::strict l: List<Int8> = [100, 28];
+    try {
+        inmut total: Int8 = l.map((x: Int8): Int8 => x).sum();
+        println("mapped above: {total}");
+    } catch ArithmeticOverflowError(e) {
+        println("mapped above: " + e.message());
+    }
+}
+
+fn case60(): Void {
+    inmut::strict l: List<Int8> = [100, 28, 1];
+    try {
+        inmut total: Int8 = l.take(2).sum();
+        println("taken above: {total}");
+    } catch ArithmeticOverflowError(e) {
+        println("taken above: " + e.message());
+    }
+}
+
+fn case61(): Void {
+    inmut::strict l: List<Int8> = [100, 27, 1];
+    try {
+        inmut total: Int8 = l.take(2).sum();
+        println("taken: {total}");
+    } catch ArithmeticOverflowError(e) {
+        println("taken: " + e.message());
+    }
+}
+
+fn case62(): Void {
+    inmut::strict l: List<Int64> = [9223372036854775807, 1];
+    try {
+        inmut total: Int64 = l.filter((x: Int64): Boolean => x > 0).sum();
+        println("filtered above: {total}");
+    } catch ArithmeticOverflowError(e) {
+        println("filtered above: " + e.message());
+    }
+}
+
+fn case63(): Void {
+    inmut::strict l: List<Float64> = [1.5, 2.25];
+    try {
+        inmut total: Float64 = l.sum();
+        println("float: {total}");
+    } catch ArithmeticOverflowError(e) {
+        println("float: " + e.message());
+    }
+}
+
+fn case65(): Void {
+    inmut::strict l: List<Float64> = [];
+    try {
+        inmut total: Float64 = l.sum();
+        println("float empty: {total}");
+    } catch ArithmeticOverflowError(e) {
+        println("float empty: " + e.message());
+    }
+}
+
+fn case66(): Void {
+    inmut::strict l: List<Decimal> = [1.5, 2.25];
+    try {
+        inmut total: Decimal = l.sum();
+        println("decimal: {total}");
+    } catch ArithmeticOverflowError(e) {
+        println("decimal: " + e.message());
+    }
+}
+
+fn case67(): Void {
+    inmut::strict l: List<Decimal> = [1.5, 2.25];
+    try {
+        inmut total: Decimal = l.take(2).sum();
+        println("decimal mapped: {total}");
+    } catch ArithmeticOverflowError(e) {
+        println("decimal mapped: " + e.message());
+    }
+}
+
+fn ranged(): Void {
+    try {
+        println((2147483000..2147483647).sum());
+    } catch ArithmeticOverflowError(e) {
+        println("range: " + e.message());
+    }
+    println((0..5).sum());
+}
+
+fn fixed(): Void {
+    mut a: Int32[3];
+    a[0] = 2147483647;
+    a[1] = 1;
+    try {
+        println(a.sum());
+    } catch ArithmeticOverflowError(e) {
+        println("fixed array: " + e.message());
+    }
+}
+
+fn set(): Void {
+    mut s: Set<Int8> = Set();
+    s.add(100);
+    s.add(101);
+    try {
+        println(s.map((x: Int8): Int8 => x).sum());
+    } catch ArithmeticOverflowError(e) {
+        println("set: " + e.message());
+    }
+}
+
+case1();
+case2();
+case5();
+case6();
+case8();
+case10();
+case11();
+case14();
+case15();
+case17();
+case19();
+case20();
+case23();
+case24();
+case26();
+case28();
+case29();
+case32();
+case33();
+case35();
+case37();
+case38();
+case41();
+case42();
+case45();
+case46();
+case49();
+case50();
+case53();
+case55();
+case57();
+case58();
+case60();
+case61();
+case62();
+case63();
+case65();
+case66();
+case67();
+ranged();
+fixed();
+set();
