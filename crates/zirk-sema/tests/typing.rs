@@ -15021,3 +15021,22 @@ fn a_union_means_the_same_wherever_it_is_first_written() {
         accepted(&program.join("\n"));
     }
 }
+
+/// A `Void` success has nothing to write; any other payload is still required.
+#[test]
+fn a_void_payload_may_be_left_out() {
+    let prelude = "enum Failure { Full }";
+    accepted(&format!(
+        "{prelude}
+         fn save(): Result<Void, Failure> {{ return Ok(); }}
+         fn main(): Void {{ match save() {{ Ok() => {{ }} Error(e) => {{ }} }} }}"
+    ));
+    for body in [
+        "fn count(): Result<Int32, Failure> { return Ok(); }",
+        "fn main(): Void { inmut unknown = Ok(); }",
+        "fn count(r: Result<Int32, Failure>): Void { match r { Ok() => { } Error(e) => { } } }",
+        "fn save(): Result<Void, Failure> { return Error(); }",
+    ] {
+        rejected(&format!("{prelude}\n{body}"));
+    }
+}

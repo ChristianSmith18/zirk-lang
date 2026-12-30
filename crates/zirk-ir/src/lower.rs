@@ -35863,9 +35863,12 @@ impl<'a> FunctionLowering<'a> {
             given[index] = Some(self.lower_expr_as(&arg.value, field_types[index]));
         }
 
+        // Only a `Void` payload may be left out, and it holds nothing.
         let fields: Vec<Operand> = given
             .into_iter()
-            .map(|value| value.expect("the checker required every associated field"))
+            .map(|value| {
+                value.unwrap_or_else(|| self.emit(InstKind::Undefined, IrType::Void, span))
+            })
             .collect();
 
         self.emit(

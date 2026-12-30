@@ -93,7 +93,7 @@ Every implementation task includes a regression test that fails without the chan
 - [x] 8.31 Describe tuple element access in the grammar summary as the language accepts it; verify with a compiled example.
 - [x] 8.32 Print the result of a generic function through an imported `println` as through `stdout.println`; verify with inferred and explicit type arguments, and with the result stored first in a typed variable.
 - [x] 8.33 Compile a list literal of function values in a typed context and a generic call through a `share mod` alias; verify both natively and interpreted.
-- [ ] 8.34 Accept `Ok()` for `Result<Void, E>`, as the tutorials and the decorator semantics write it; verify construction and matching natively and interpreted.
+- [x] 8.34 Accept `Ok()` for `Result<Void, E>`, as the tutorials and the decorator semantics write it; verify construction and matching natively and interpreted.
 - [x] 8.35 Treat a value narrowed to a literal as its base type when it is printed, combined, converted, passed, or used as a receiver; verify integers, strings, and booleans natively and interpreted, and that exhaustiveness still uses the literal.
 - [x] 8.36 Read `a < b` followed by a later `c > (d)` as two comparisons and not as type arguments; verify together with explicit type arguments on calls.
 - [x] 8.37 Reverse an empty list or array without failing; verify natively and interpreted.
