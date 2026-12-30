@@ -1,0 +1,44 @@
+import { stdout } from std.io;
+
+fn int(): Int32 { stdout.println("int"); return 7; }
+fn long(): Int64 { stdout.println("long"); return 9; }
+fn real(): Float64 { stdout.println("real"); return 2.5; }
+fn money(): Float { stdout.println("money"); return 2.25; }
+fn flag(): Boolean { stdout.println("flag"); return true; }
+fn text(): String { stdout.println("text"); return "a,b,c"; }
+fn letter(): Char { stdout.println("letter"); return 'x'; }
+fn span(): Duration { stdout.println("span"); return 90s; }
+fn arg(): Int32 { stdout.println("arg"); return 2; }
+fn needle(): String { stdout.println("needle"); return ","; }
+
+stdout.println(int().to_string());
+stdout.println(int().abs());
+stdout.println(int().pow(arg()));
+stdout.println(int().clamp(arg(), arg()));
+stdout.println(long().sign());
+stdout.println(real().to_string());
+stdout.println(real().floor());
+stdout.println(real().sqrt());
+stdout.println(money().to_string());
+stdout.println(money().abs());
+stdout.println(flag().to_string());
+stdout.println(text().length);
+stdout.println(text().byte_length);
+stdout.println(text().contains(needle()));
+stdout.println(text().starts_with(needle()));
+stdout.println(text().split(needle()).length);
+stdout.println(text().replace(needle(), needle()));
+stdout.println(text().to_uppercase());
+stdout.println(text().trim());
+stdout.println(text().to_string());
+stdout.println(letter().to_string());
+stdout.println(letter().byte_length);
+stdout.println(span().to_string());
+stdout.println(span().seconds);
+stdout.println(span().minutes);
+stdout.println("interpolated {int()} {text()} {span()}");
+stdout.println(int() < arg());
+stdout.println(text() == needle());
+stdout.println(real() >= real());
+stdout.println(int() + arg() * int());
+stdout.println(flag() ? int() : arg());

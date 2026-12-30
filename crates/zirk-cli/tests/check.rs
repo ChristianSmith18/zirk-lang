@@ -706,6 +706,19 @@ fn an_invalid_program_is_rejected_with_diagnostics() {
 }
 
 #[test]
+fn an_array_element_without_a_default_is_refused_where_nobody_writes_it() {
+    let path = corpus("invalid").join("array_elements_without_default.zrk");
+    let (success, _, stderr) = zirk_check(&path, "array_elements_without_default");
+
+    assert!(!success);
+    assert_eq!(
+        stderr.matches("there is nothing to fill with").count(),
+        14,
+        "got: {stderr}"
+    );
+}
+
+#[test]
 fn generated_json_codec_partial_implementation_has_a_focused_diagnostic() {
     let path = corpus("invalid").join("json_generated_codec_partial.zrk");
     let (success, stdout, stderr) = zirk_check(&path, "json_codec_partial");

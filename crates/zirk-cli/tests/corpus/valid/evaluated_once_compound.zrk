@@ -1,0 +1,32 @@
+import { stdout } from std.io;
+
+class Point {
+    public x: Int32 = 1;
+}
+
+class Holder {
+    public cells: List<Int32> = [10, 20];
+    public points: List<Point> = [Point()];
+    public text: String = "a";
+    public flag: Int32 = 2;
+}
+
+fn holder(): Holder { stdout.println("holder"); return Holder(); }
+fn index(): Int32 { stdout.println("index"); return 1; }
+fn value(): Int32 { stdout.println("value"); return 3; }
+
+mut h: Holder = Holder();
+h.cells[index()] += value();
+h.cells[index() - 1] *= value();
+h.flag **= value();
+h.cells[index()]++;
+h.cells[index()]--;
+h.text *= value();
+stdout.println("{h.cells[0]} {h.cells[1]} {h.flag} {h.text}");
+holder().cells[index()] += value();
+holder().flag **= value();
+h.points[index() - 1].x += value();
+stdout.println(h.points[0].x);
+mut i: Int32 = 0;
+h.cells[i++] += 100;
+stdout.println("{h.cells[0]} {h.cells[1]} {i}");

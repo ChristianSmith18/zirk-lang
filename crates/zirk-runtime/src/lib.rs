@@ -922,11 +922,7 @@ pub unsafe extern "C-unwind" fn zirk_rt_scope_exit(scope: u64) -> bool {
 pub unsafe extern "C-unwind" fn zirk_rt_scope_abandon(scope: u64, thrown: *const std::ffi::c_void) {
     for failure in executor::scope_abandon_current(task::ScopeId::from_bits(scope)) {
         if !thrown.is_null() {
-            // SAFETY: both are live Throwable objects: the caller's, and one
-            // a branch's outcome held until this call.
-            unsafe {
-                exceptions::zirk_rt_set_suppressed(thrown, failure as *const std::ffi::c_void);
-            }
+            executor::suppress(thrown as usize, failure);
         }
     }
 }

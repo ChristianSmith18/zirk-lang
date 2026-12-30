@@ -872,6 +872,12 @@ impl Executor {
 
     /// Advances the join-or-cancel-and-clean protocol for `scope`.
     pub fn scope_exit(&mut self, scope: ScopeId) -> ScopeExit {
+        self.scope_exit_with_branches(scope).0
+    }
+
+    /// `scope_exit`, handing over the branches of the scope it closed. They
+    /// are moved out of the closed scope, so asking for them costs nothing.
+    fn scope_exit_with_branches(&mut self, scope: ScopeId) -> (ScopeExit, Vec<TaskId>) {
         let (branches, ambient_timers, mode) = {
             let scope_tcb = self.scopes.get(scope).expect("unknown scope");
             (
@@ -914,6 +920,13 @@ impl Executor {
             if should_cancel {
                 for branch in &branches {
                     if *branch != primary {
+                        // A cleanup that throws while being cancelled is a
+                        // failure too.
+                        if let Some(tcb) = self.registry.get_mut(*branch)
+                            && !tcb.state.is_terminal()
+                        {
+                            tcb.promote_cancel_cleanup_failure = true;
+                        }
                         self.request_cancel(*branch);
                     }
                 }
@@ -929,14 +942,15 @@ impl Executor {
             })
         });
         if !all_clean {
-            return ScopeExit::Pending;
+            return (ScopeExit::Pending, Vec::new());
         }
 
         let scope_tcb = self.scopes.remove(scope).expect("scope exists");
-        ScopeExit::Complete {
+        let exit = ScopeExit::Complete {
             primary_failure: scope_tcb.primary_failure,
             suppressed: scope_tcb.suppressed,
-        }
+        };
+        (exit, scope_tcb.branches)
     }
 
     /// Spawns `body` as the root task, runs the loop until the root and every
@@ -1082,6 +1096,13 @@ impl Executor {
                 }
             };
         }
+        // A failure the close will not see is attached now to the one it will
+        // report, up to a bound that keeps a spawning loop's memory flat.
+        let holder = scope.primary_failure.or(scope.unheld_failure);
+        let attach = superseded.is_some() && scope.attached_early < SUPPRESSED_BEFORE_CLOSE;
+        if attach {
+            scope.attached_early += 1;
+        }
         scope.unfinished = scope.unfinished.saturating_sub(1);
         let failed = scope.mode == ScopeMode::FailFast && state == TaskState::Failed;
         if (failed || scope.unfinished == 0)
@@ -1090,7 +1111,27 @@ impl Executor {
             self.make_ready(owner);
         }
         if let Some(superseded) = superseded {
+            if attach && let Some(holder) = holder {
+                self.suppress_failure(holder, superseded);
+            }
             self.consume(superseded);
+        }
+    }
+
+    /// What the branch `task` threw, while its outcome still holds it.
+    fn thrown_by(&self, task: TaskId) -> Option<usize> {
+        match &self.registry.get(task)?.outcome {
+            Some(TaskOutcome::Panicked(payload)) => payload
+                .downcast_ref::<BranchFailure>()
+                .map(|failure| failure.0),
+            _ => None,
+        }
+    }
+
+    fn suppress_failure(&self, under: TaskId, suppressed: TaskId) {
+        if let (Some(under), Some(suppressed)) = (self.thrown_by(under), self.thrown_by(suppressed))
+        {
+            suppress(under, suppressed);
         }
     }
 
@@ -2520,12 +2561,16 @@ pub fn scope_exit_current(scope: ScopeId) -> bool {
 /// next does not mistake it for its own failure.
 pub struct BranchFailure(pub usize);
 
+/// How many failures of handle-less branches are kept as suppressed before
+/// their scope closes.
+const SUPPRESSED_BEFORE_CLOSE: usize = 32;
+
 /// One turn of the scope-close protocol. `None` means the scope is still
 /// waiting on a branch; `Some(exception)` means it is done, carrying the
 /// primary failure's exception pointer (as bits) to re-raise, or `None` inside
 /// the `Some` when every branch finished normally.
 pub fn scope_exit_poll(scope: ScopeId) -> Option<Option<usize>> {
-    match with_exec(|exec| {
+    let (exit, branches) = with_exec(|exec| {
         let scope_state = exec
             .scopes
             .get(scope)
@@ -2533,12 +2578,49 @@ pub fn scope_exit_poll(scope: ScopeId) -> Option<Option<usize>> {
         if scope_state.mode != ScopeMode::FailFast {
             fatal("fail-fast scope exit used with a collect-all scope");
         }
-        exec.scope_exit(scope)
-    }) {
+        exec.scope_exit_with_branches(scope)
+    });
+    match exit {
         ScopeExit::Pending => None,
         ScopeExit::Complete {
             primary_failure, ..
-        } => Some(primary_failure.and_then(take_branch_failure)),
+        } => Some(primary_failure.and_then(|primary| {
+            let thrown = take_branch_failure(primary)?;
+            for other in take_failures(&branches) {
+                suppress(thrown, other);
+            }
+            Some(thrown)
+        })),
+    }
+}
+
+/// Takes what the branches that failed had thrown, in the order they were
+/// started. A failure a `wait` already raised belongs to its waiter.
+fn take_failures(branches: &[TaskId]) -> Vec<usize> {
+    branches
+        .iter()
+        .copied()
+        .filter(|&branch| {
+            with_exec(|exec| {
+                exec.registry
+                    .get(branch)
+                    .is_some_and(|tcb| !tcb.failure_delivered)
+            })
+        })
+        .filter_map(take_branch_failure)
+        .collect()
+}
+
+/// Attaches `other` to `thrown` as suppressed. Both are the exception objects
+/// of failed branches or of the frame leaving their scope.
+pub(crate) fn suppress(thrown: usize, other: usize) {
+    // SAFETY: both are live Throwable objects, rooted by the outcome or the
+    // frame that holds them.
+    unsafe {
+        crate::exceptions::zirk_rt_set_suppressed(
+            thrown as *const std::ffi::c_void,
+            other as *const std::ffi::c_void,
+        );
     }
 }
 
@@ -2547,7 +2629,7 @@ pub fn scope_exit_poll(scope: ScopeId) -> Option<Option<usize>> {
 /// the order they were started.
 pub(crate) fn scope_abandon_current(scope: ScopeId) -> Vec<usize> {
     loop {
-        let branches = with_exec(|exec| {
+        with_exec(|exec| {
             let state = exec
                 .scopes
                 .get(scope)
@@ -2562,20 +2644,11 @@ pub(crate) fn scope_abandon_current(scope: ScopeId) -> Vec<usize> {
                 }
             }
             exec.request_scope_cancel(scope);
-            branches
         });
-        if let ScopeExit::Complete { .. } = with_exec(|exec| exec.scope_exit(scope)) {
-            return branches
-                .into_iter()
-                .filter(|&branch| {
-                    with_exec(|exec| {
-                        exec.registry
-                            .get(branch)
-                            .is_some_and(|tcb| !tcb.failure_delivered)
-                    })
-                })
-                .filter_map(take_branch_failure)
-                .collect();
+        if let (ScopeExit::Complete { .. }, branches) =
+            with_exec(|exec| exec.scope_exit_with_branches(scope))
+        {
+            return take_failures(&branches);
         }
         park_in_scope_exit(scope);
     }

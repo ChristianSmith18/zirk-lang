@@ -369,6 +369,8 @@ pub mod codes {
     /// Two names visible in the same scope that differ only by confusable
     /// characters.
     pub const CONFUSABLE_NAMES: Code = Code::new("W0497");
+    /// A shorter array taken as `T[n]`, the rest filled with defaults.
+    pub const ARRAY_FILLED_WITH_DEFAULTS: Code = Code::new("W0498");
     /// A package declares or calls native code without requiring `native.call`.
     pub const NATIVE_CALL_UNDECLARED: Code = Code::new("E0514");
     /// An `extern` declaration takes a name the Zirk runtime owns.

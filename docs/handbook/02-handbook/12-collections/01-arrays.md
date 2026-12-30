@@ -16,7 +16,9 @@ mut also: Array<String>(8); // supported alternative
 ```
 
 The literal `[...]` infers the fixed length. `T[n]` and `Array<T>(n)` allocate
-`n` default-initialized elements. All forms produce a fixed-size array.
+`n` default-initialized elements, so both need an element type that
+[has a default](02-fixed-arrays.md#elements-nobody-wrote). All forms produce a
+fixed-size array.
 
 Range elements expand before that length is fixed, preserving source order:
 
@@ -92,11 +94,12 @@ fn checksum(bytes: UInt8[16]): UInt32 { ... }
 
 inmut header: UInt8[16] = ...;
 checksum(header);         // valid
-checksum(some_array);     // wrong: the array size is not 16
+checksum(some_array);     // filled or refused by its length, see below
 ```
 
-The compiler does not yet check the length of an argument or an assigned array
-against `T[n]`; `T[n]` sizes the allocation of the declaration it is written in.
+A shorter array is copied into a new one of `n` elements, filled with the
+default of `T`, with a warning where the lengths are known; a longer one is an
+error. See [Fixed Arrays](02-fixed-arrays.md#taking-an-array-as-tn).
 
 ## Iteration
 
@@ -132,8 +135,8 @@ inmut evens = values.filter((n: Int32): Boolean => n.is_even()); // Array<Int32>
 inmut sum = values.reduce(0,(acc: Int32, n: Int32): Int32 => acc + n); // Int32
 ```
 
-`map` on a fixed-size `T[N]` produces a same-length array; `filter` produces
-an `Array<T>` whose length is determined at runtime. `reverse` mutates the
+`map` produces an array as long as its source, typed `Array<T>` like the result
+of `filter`, whose length is determined at runtime. `reverse` mutates the
 array in place. `take` and `skip` clamp to the length and raise
 `InvalidArgumentError` for a negative count. Use `to_list()` when you need a
 resizable collection.

@@ -6075,3 +6075,27 @@ fn loops_that_do_more_than_search_are_left_alone() {
         assert_eq!(block_scans(body), 0, "{body}");
     }
 }
+
+#[test]
+fn a_bound_instantiated_with_a_class_calls_it_directly() {
+    let module = compile(
+        "contract Root { id(): Int32; size: Int32; }\n\
+         contract Named implements Root { name(): Int32; }\n\
+         class C implements Named {\n\
+             public size: Int32 = 1;\n\
+             construct() {}\n\
+             id(): Int32 { return 2; }\n\
+             name(): Int32 { return 3; }\n\
+         }\n\
+         fn all<T from Named>(v: T): Int32 { return v.id() + v.name() + v.size; }\n\
+         fn main(): Void { _ = all(C()); }",
+    );
+    let through_the_contract = module
+        .functions
+        .iter()
+        .flat_map(|function| &function.blocks)
+        .flat_map(|block| &block.instructions)
+        .filter(|instruction| matches!(instruction.kind, InstKind::CallContract { .. }))
+        .count();
+    assert_eq!(through_the_contract, 0);
+}
