@@ -1599,6 +1599,9 @@ pub struct CheckedProgram {
     pub concurrent_each_plans: HashMap<Span, ConcurrentEachPlan>,
     /// Calls resolved as the compiler-provided `Thread.run` namespace API.
     pub thread_run_calls: HashSet<Span>,
+    /// A `spawn` or timer at the top level of the entry file needs the
+    /// implicit root scope.
+    pub starts_root_branch: bool,
 }
 
 /// Reserved marker contracts relevant to ownership proofs. `None` means the
@@ -2968,6 +2971,8 @@ struct Checker<'a> {
     /// Whether the function currently being checked is the implicit root
     /// concurrency scope (`main`).
     in_main_scope: bool,
+    /// Whether a `spawn` or a timer belongs to that implicit scope.
+    starts_root_branch: bool,
     /// How many `unsafe` boundaries (an `unsafe {}` block or an `unsafe fn`
     /// body) enclose the statement being checked (design D3, roadmap Phase
     /// 4e). Zero means a pointer operation or an extern call has nothing
@@ -4168,6 +4173,7 @@ impl<'a> Checker<'a> {
             lambda_depth: 0,
             concurrent_depth: 0,
             in_main_scope: false,
+            starts_root_branch: false,
             unsafe_depth: 0,
             commit_depth: 0,
             parallel_depth: 0,
@@ -5362,6 +5368,7 @@ impl<'a> Checker<'a> {
             first_plans: self.first_plans,
             concurrent_each_plans: self.concurrent_each_plans,
             thread_run_calls: self.thread_run_calls,
+            starts_root_branch: self.starts_root_branch,
             matches: self.matches,
             match_arm_types: self.match_arm_types,
             tuple_matches: self.tuple_matches,
@@ -19671,7 +19678,7 @@ impl<'a> Checker<'a> {
             .unwrap_or_default();
         let outer_pending = std::mem::take(&mut self.pending_throws);
         let outer_main_scope = self.in_main_scope;
-        self.in_main_scope = f.name.name == zirk_ast::GENERATED_ENTRYPOINT;
+        self.in_main_scope = zirk_ast::is_entry_body(&f.name.name);
 
         // A function body cannot see the locals of another: the barrier is what
         // makes a name from outside a capture rather than a plain read.
@@ -24890,15 +24897,7 @@ impl<'a> Checker<'a> {
         let enclosing_function = self.current_function.replace(expr.span);
         self.callable_spans.insert(expr.span);
         self.reject_in_parallel_region(expr.span, "`spawn`");
-        if self.concurrent_depth == 0 && !self.in_main_scope {
-            self.error(
-                codes::SPAWN_OUTSIDE_SCOPE,
-                expr.span,
-                "`spawn` requires a concurrent scope",
-                "a branch must belong to a `concurrent { ... }` block or the implicit scope of `main`",
-                Some("move it into `concurrent { ... }`, or start it from `main`".into()),
-            );
-        }
+        self.require_scope(expr.span, "`spawn`");
 
         let enclosing_return = self.current_return;
         let outer_flow = self.flow_state.checkpoint();
@@ -32001,6 +32000,10 @@ impl<'a> Checker<'a> {
     fn check_lambda(&mut self, expr: &LambdaExpr) -> Type {
         let enclosing_function = self.current_function.replace(expr.span);
         self.lambda_depth += 1;
+        // The body runs when it is called, not inside the block or the top
+        // level it is written in.
+        let outer_concurrent = std::mem::replace(&mut self.concurrent_depth, 0);
+        let outer_main = std::mem::replace(&mut self.in_main_scope, false);
         self.callable_spans.insert(expr.span);
         let contextual_params = self.expected_type.and_then(|expected| {
             let Base::Function(id) = expected.without_null().base else {
@@ -32216,6 +32219,8 @@ impl<'a> Checker<'a> {
 
         self.current_function = enclosing_function;
         self.lambda_depth -= 1;
+        self.concurrent_depth = outer_concurrent;
+        self.in_main_scope = outer_main;
         if let Some(parent) = enclosing_function {
             self.capability_function_calls
                 .entry(parent)
@@ -34747,6 +34752,25 @@ impl<'a> Checker<'a> {
     }
 
     /// Compiler-known `Timer` static operations.
+    /// A branch belongs to a `concurrent` block, or to the scope the
+    /// top-level statements of the entry file run in.
+    fn require_scope(&mut self, at: Span, what: &str) {
+        if self.concurrent_depth > 0 {
+            return;
+        }
+        if self.in_main_scope {
+            self.starts_root_branch = true;
+            return;
+        }
+        self.error(
+            codes::SPAWN_OUTSIDE_SCOPE,
+            at,
+            format!("{what} requires a concurrent scope"),
+            "a branch must belong to a `concurrent { ... }` block or to the top-level statements of the entry file",
+            Some("move it into `concurrent { ... }`, or write it at the top level of the entry file".into()),
+        );
+    }
+
     fn check_timer_call(&mut self, expr: &CallExpr, field: &FieldExpr) -> Type {
         if field.name.name == "sleep" {
             self.mark_may_suspend();
@@ -34756,6 +34780,7 @@ impl<'a> Checker<'a> {
         self.reject_in_parallel_region(expr.span, &format!("`Timer.{}`", field.name.name));
         if field.name.name != "sleep" {
             self.task_starts.insert(expr.span, true);
+            self.require_scope(expr.span, &format!("`Timer.{}`", field.name.name));
         }
 
         let expected_count = if field.name.name == "sleep" { 1 } else { 2 };

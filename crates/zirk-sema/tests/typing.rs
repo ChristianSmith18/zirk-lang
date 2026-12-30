@@ -543,7 +543,13 @@ fn suspension_summary(source_text: &str, function_name: &str) -> zirk_sema::Effe
     let source = sources.entry();
     let mut sink = DiagnosticSink::new();
     let tokens = tokenize(source, &mut sink);
-    let program = parse(source, &tokens, &mut sink);
+    let mut program = parse(source, &tokens, &mut sink);
+    let body = std::mem::take(&mut program.body);
+    if !body.is_empty() {
+        program
+            .functions
+            .push(zirk_ast::entry_point(body, program.span));
+    }
     let function = program
         .functions
         .iter()
@@ -606,20 +612,20 @@ fn suspension_summary_tracks_timer_callback_separately_from_registration() {
     let source_text = "extern \"C\" fn host_wait(): Void;\n\
                       fn pause(): Void { Timer.sleep(1s); }\n\
                       fn block(): Void { unsafe { commit { host_wait(); } } }\n\
-                      fn schedule(): Void { Timer.after(1s, (): Void => { }); }\n\
+                      fn schedule(): Void { concurrent { _ = Timer.after(1s, (): Void => { }); } }\n\
                       fn transitively_effectful(): Void { pause(); block(); schedule(); }\n\
-                      fn main(): Void { Timer.after(1s, (): Void => transitively_effectful()); }";
+                      Timer.after(1s, (): Void => transitively_effectful());";
     let mut sources = SourceMap::new();
     sources.add(SourceFile::new("suspension.zrk", source_text));
     let source = sources.entry();
     let mut sink = DiagnosticSink::new();
     let tokens = tokenize(source, &mut sink);
-    let program = parse(source, &tokens, &mut sink);
-    let main = program
+    let mut program = parse(source, &tokens, &mut sink);
+    let body = std::mem::take(&mut program.body);
+    program
         .functions
-        .iter()
-        .find(|function| function.name.name == "main")
-        .unwrap();
+        .push(zirk_ast::entry_point(body, program.span));
+    let main = program.functions.last().expect("pushed above");
     let main_span = main.name.span;
     let callback_span = main
         .body
@@ -650,8 +656,8 @@ fn suspension_summary_tracks_timer_callback_separately_from_registration() {
 
 #[test]
 fn suspension_summary_does_not_treat_timer_registration_as_a_wait() {
-    let source = "fn main(): Void { Timer.after(1s, (): Void => { }); }";
-    let main = suspension_summary(source, "main");
+    let source = "Timer.after(1s, (): Void => { });";
+    let main = suspension_summary(source, zirk_ast::GENERATED_ENTRYPOINT);
     assert!(!main.may_suspend);
     assert!(!main.may_block);
     assert!(main.complete);
@@ -1033,9 +1039,11 @@ fn valid_job_spawn_wait_and_timer_static_members() {
              inmut value: Int32 = h.wait();\n\
            }\n\
            Timer.sleep(1s);\n\
-           inmut later: Job<Int32> = Timer.after(1s, (): Int32 => 9);\n\
+           concurrent {\n\
+             inmut later: Job<Int32> = Timer.after(1s, (): Int32 => 9);\n\
+             _ = Timer.every(1s, (): Void => { });\n\
+           }\n\
            inmut answer: Int32 = later.wait();\n\
-           Timer.every(1s, (): Void => { });\n\
          }",
     );
 }
@@ -1488,6 +1496,21 @@ fn invalid_handle_consumed_on_a_path_that_arrives() {
          }",
         );
         assert!(output.contains(codes::SECOND_WAIT.as_str()), "{output}");
+    }
+}
+
+#[test]
+fn invalid_timer_outside_a_concurrent_scope() {
+    for program in [
+        "fn main(): Void { Timer.after(1ms, (): Void => {}); }",
+        "fn go(): Void { Timer.every(1ms, (): Void => {}); }",
+        "fn go(): Void { concurrent { inmut f = (): Void => { Timer.after(1ms, (): Void => {}); }; } }",
+    ] {
+        let output = rejected(program);
+        assert!(
+            output.contains(codes::SPAWN_OUTSIDE_SCOPE.as_str()),
+            "{output}"
+        );
     }
 }
 
@@ -3507,7 +3530,7 @@ fn union_flow_composes_with_result_resources_exceptions_cancellation_and_nullabl
          try {{ throw BoomError(); }}\n\
          catch BoomError(error) {{ output = error.message(); }}\n\
              finally {{ output = output + \"!\"; }}\n\
-         inmut job: Job<Int32> = Timer.after(1s, (): Int32 => 42);\n\
+         concurrent {{ inmut job: Job<Int32> = Timer.after(1s, (): Int32 => 42); }}\n\
          job.cancel();\n\
          }}"
     );
@@ -14505,7 +14528,7 @@ fn a_write_that_another_thread_could_see_is_named() {
         "mut values: List<Int32> = [1];
          concurrent { spawn { values.add(2); }; inmut n = parallel { values.length }; }",
         "mut values: List<Int32> = [1];
-         inmut timer = Timer.every(1ms, (): Void => { values.add(2); });
+         concurrent { _ = Timer.every(1ms, (): Void => { values.add(2); }); }
          inmut n = Thread.run((): Int32 => values.length as Int32);",
     ] {
         let output = rejected_body(body);
@@ -14532,11 +14555,11 @@ fn a_task_may_not_write_what_a_thread_reads() {
         "inmut::strict k: List<Int32> = [1];
          inmut r = Concurrent.each(k, (x: Int32): Int32 => { bump(); return x; });",
         "Concurrent.detach((): Void => { bump(); });",
-        "inmut t = Timer.every(1ms, (): Void => { Store.items.add(2); });",
-        "inmut t = Timer.after(1ms, (): Void => { bump(); });",
-        "inmut t = Timer.after(1ms, (): Void => { mut other = Store.items; other.add(2); });",
+        "concurrent { _ = Timer.every(1ms, (): Void => { Store.items.add(2); }); }",
+        "concurrent { _ = Timer.after(1ms, (): Void => { bump(); }); }",
+        "concurrent { _ = Timer.after(1ms, (): Void => { mut other = Store.items; other.add(2); }); }",
         "mut act: Fn() => Void = (): Void => { bump(); };
-         inmut t = Timer.after(1ms, (): Void => { act(); });",
+         concurrent { _ = Timer.after(1ms, (): Void => { act(); }); }",
         "application.spawn_service(serve);",
     ] {
         let program = format!("{prelude}\nfn main(): Void {{ {start} {read} }}");
@@ -14550,9 +14573,9 @@ fn a_task_may_not_write_what_a_thread_reads() {
 
     for body in [
         // through the parameter of the function that starts the thread
-        "inmut t = Timer.after(1ms, (): Void => { bump(); }); inmut n = count(Store.items);",
+        "concurrent { _ = Timer.after(1ms, (): Void => { bump(); }); } inmut n = count(Store.items);",
         // by a region
-        "inmut t = Timer.after(1ms, (): Void => { bump(); });
+        "concurrent { _ = Timer.after(1ms, (): Void => { bump(); }); }
          inmut n = parallel { Store.items.length };",
         // as the handler for background errors
         "App.on_background_error = report; inmut n = Thread.run((): Int32 => Store.items.length as Int32);",
@@ -14588,7 +14611,7 @@ fn writes_before_and_after_a_thread_are_accepted() {
              Store.items.add(4);
              inmut c = Thread.run((): Int32 => Store.items.length as Int32);
              Store.items.add(5);
-             inmut t = Timer.after(1ms, (): Void => { });
+             concurrent { _ = Timer.after(1ms, (): Void => { }); }
              list.add(6);
              concurrent {
                  spawn { work(); };
@@ -14610,7 +14633,7 @@ fn a_launcher_may_not_write_what_an_outliving_task_reads_on_a_thread() {
     for start in [
         "Concurrent.detach(look);",
         "Concurrent.detach((): Void => { look(); });",
-        "inmut t = Timer.after(1ms, (): Void => { look(); });",
+        "concurrent { _ = Timer.after(1ms, (): Void => { look(); }); }",
         "application.spawn_service(serve);",
     ] {
         let program = format!("{SHARED_STORE}\nfn main(): Void {{ {start} Store.items.add(2); }}");
@@ -14631,7 +14654,7 @@ fn a_launcher_may_not_write_what_an_outliving_task_reads_on_a_thread() {
 #[test]
 fn a_named_lambda_called_from_a_task_keeps_its_captures() {
     for start in [
-        "inmut t = Timer.after(1ms, (): Void => { act(); });",
+        "concurrent { _ = Timer.after(1ms, (): Void => { act(); }); }",
         "concurrent { spawn { act(); }; spawn { again(); }; }",
         "concurrent { act(); again(); }",
         "Concurrent.detach((): Void => { again(); });",
@@ -14668,8 +14691,8 @@ fn a_function_named_like_a_task_starter_does_not_hide_it() {
         "Concurrent.detach((): Void => { bump(); });",
         "inmut::strict k: List<Int32> = [1];
          inmut r = Concurrent.each(k, (x: Int32): Int32 => { bump(); return x; });",
-        "inmut t = Timer.after(1ms, (): Void => { bump(); });",
-        "inmut t = Timer.every(1ms, (): Void => { bump(); });",
+        "concurrent { _ = Timer.after(1ms, (): Void => { bump(); }); }",
+        "concurrent { _ = Timer.every(1ms, (): Void => { bump(); }); }",
         "application.spawn_service(serve);",
     ] {
         let program = format!(

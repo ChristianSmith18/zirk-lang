@@ -138,6 +138,7 @@ const EXCLUDED: &[(&str, &str)] = &[
     ),
     ("timer_every_stops", "structured concurrency"),
     ("timer_sleep_yields", "timers"),
+    ("top_level_branches", "structured concurrency"),
     ("thread_run_managed_result", "managed native threads"),
     ("thread_run_throwable", "managed native threads"),
     ("transfer_resource", "resource transfer"),
