@@ -341,6 +341,63 @@ fn zirk_check_with_arg(source: &Path, name: &str, arg: &str) -> (bool, String, S
 }
 
 #[test]
+fn a_generic_call_through_a_file_module_alias_runs() {
+    let dir = workspace("generic-call-through-module-alias");
+    for (file, text) in [
+        (
+            "helpers.zrk",
+            "share fn identity<T>(value: T): T {\n    return value;\n}\n",
+        ),
+        ("api.zrk", "share mod tools from \"./helpers\";\n"),
+        (
+            "main.zrk",
+            "import { stdout } from std.io;\nimport { tools } from \"./api\";\n\n\
+             stdout.println(tools.identity<Int32>(1));\nstdout.println(tools.identity(\"two\"));\n",
+        ),
+    ] {
+        std::fs::write(dir.join(file), text).expect("write the program");
+    }
+
+    let output = Command::new(compiler())
+        .args(["run", "main.zrk"])
+        .current_dir(&dir)
+        .output()
+        .expect("run the compiler");
+
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n"),
+        "1\ntwo\n"
+    );
+}
+
+#[test]
+fn a_method_on_an_intersection_that_cannot_be_compiled_is_a_diagnostic() {
+    let dir = workspace("method-on-uncompilable-intersection");
+    let source = dir.join("main.zrk");
+    std::fs::write(
+        &source,
+        "class A { public construct() {} public a(): Int32 { return 1; } }\n\
+         class B { public construct() {} }\n\
+         fn f(value: A & B): Int32 {\n    return value.a();\n}\n",
+    )
+    .expect("write the program");
+
+    let (success, _, stderr) = zirk_check(&source, "method-on-uncompilable-intersection-run");
+
+    assert!(!success, "{stderr}");
+    assert!(
+        stderr.contains("an intersection type is not compilable yet"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("panicked"), "{stderr}");
+}
+
+#[test]
 fn a_valid_program_passes_check() {
     let path = corpus("valid").join("hello.zrk");
     let (success, stdout, stderr) = zirk_check(&path, "valid_hello");

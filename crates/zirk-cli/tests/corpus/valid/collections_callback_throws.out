@@ -1,6 +1,10 @@
 1
 2
 3
-sort_with raised
+9
+sort_with raised, 4 kept
 any raised
-map raised
+declared map raised
+lazy map raised
+map_values raised
+set map raised

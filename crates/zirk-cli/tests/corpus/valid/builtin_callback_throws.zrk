@@ -1,0 +1,84 @@
+// A built-in that runs a function for its caller throws at that call, and a
+// lock it held is released.
+import { stdout } from std.io;
+import { Once, RwLock } from std.sync;
+
+fn check(value: Int32): Int32 throws DivisionByZeroError {
+    return 12 % value;
+}
+
+fn zero(): Int32 throws DivisionByZeroError {
+    return check(0);
+}
+
+fn main(): Void {
+    try {
+        Thread.run(zero);
+    } catch DivisionByZeroError(error) {
+        stdout.println("Thread.run by name raised");
+    }
+    try {
+        Thread.run((): Int32 => check(0));
+    } catch DivisionByZeroError(error) {
+        stdout.println("Thread.run raised");
+    }
+    try {
+        Concurrent.protect((): Void => {
+            check(0);
+        });
+    } catch DivisionByZeroError(error) {
+        stdout.println("protect raised");
+    }
+
+    inmut::strict mutex: Mutex<Int32> = Mutex(0);
+    try {
+        mutex.with((value: Int32): Void => {
+            check(value);
+        });
+    } catch DivisionByZeroError(error) {
+        stdout.println("mutex raised");
+    }
+    mutex.with((value: Int32): Void => {
+        value = value + 1;
+    });
+    stdout.println(mutex.with((value: Int32): Int32 => value));
+
+    inmut::strict lock: RwLock<Int32> = RwLock(0);
+    try {
+        lock.write((value: Int32): Void => {
+            check(value);
+        });
+    } catch DivisionByZeroError(error) {
+        stdout.println("write raised");
+    }
+    try {
+        lock.read((value: Int32): Void => {
+            check(value);
+        });
+    } catch DivisionByZeroError(error) {
+        stdout.println("read raised");
+    }
+    lock.write((value: Int32): Void => {
+        value = value + 2;
+    });
+    stdout.println(lock.read((value: Int32): Int32 => value));
+
+    inmut::strict once: Once<Int32> = Once();
+    try {
+        once.get_or_init(zero,(value: Int32): Void => { });
+    } catch DivisionByZeroError(error) {
+        stdout.println("initializer raised");
+    }
+    try {
+        once.get_or_init(
+            (): Int32 => 0,
+            (value: Int32): Void => {
+            check(value);
+        }
+        );
+    } catch DivisionByZeroError(error) {
+        stdout.println("reader raised");
+    }
+    stdout.println(once.get_or_init((): Int32 => 9,(value: Int32): Int32 => value));
+}
+main();

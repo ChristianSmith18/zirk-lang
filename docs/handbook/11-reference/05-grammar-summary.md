@@ -13,6 +13,10 @@ expression/declaration forms, braced or single-statement `if`, traditional
 `for`, `for ... in`, `while`, `do ... while`, control transfer, `try`, and unsafe
 or concurrent constructs.
 
+A pipe, `value |> step`, is left-associative and binds looser than every
+operator except assignment. A step is a call, which receives the value as its
+first argument, or a callable.
+
 Low-level syntax includes `unsafe { ... }`, `unsafe fn`, and irreversible
 `commit { ... }` regions inside unsafe. Delivered concurrency syntax includes
 `concurrent { ... }`, `spawn expression`, `parallel { ... }`, and
@@ -34,14 +38,36 @@ patterns may destructure nested enum payloads and tuples. This summary does not 
 machine-readable grammar or its complete precedence and recovery rules.
 
 Type expressions include names, generic application (`List<String>`), fixed
-arrays (`Decimal[4]`), tuples (`Tuple(String, Int)`), unions (`A | B`), nullable
+arrays (`Decimal[4]`), tuples (`Tuple<String, Int32>`), unions (`A | B`), nullable
 shorthand (`T?`), and callable types (`Function(P...) => R`, preferably
 `Fn(P...) => R`). Conversion uses type construction syntax. Concrete classes
 use `extends`; contracts, traits, and state-free abstract requirement classes
 use `implements`. Postfix assignment targets must be places; indexed or sliced
 assignment obeys permissions and equal-width replacement rules.
 
-Tuple values use `(a, b)` and constant `result.n` access. Match has no guards,
+A tuple value is written `(a, b)`, and its type `Tuple<A, B>`. An element is
+read as `result[0]`: the index is an integer literal within the tuple, so
+`result.0`, a computed index, and assigning to an element are errors.
+Destructuring `inmut (name, score) = result;` binds the elements in order.
+
+```zirk
+import { println } from std.io::stdout;
+
+fn main(): Void {
+    inmut result: Tuple<String, Int32, Boolean> = ("Ada", 37, true);
+    inmut nested = ((1, "one"), result);
+    println(result[0]);
+    println(result[1] + nested[0][0]);
+    println(nested[1][2]);
+    println(result.length);
+    inmut (name, score, _) = result;
+    println("{name} {score}");
+}
+
+main();
+```
+
+Match has no guards,
 is exhaustive over closed domains in both forms, and unpacks algebraic enums
 only inside match. Slice components may be omitted; explicit bounds remain
 strict and a slice is a new collection that holds the same elements.

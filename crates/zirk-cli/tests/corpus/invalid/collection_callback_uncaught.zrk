@@ -1,0 +1,17 @@
+// A collection operation throws what its callback declares, so the caller
+// handles or declares it at that call.
+import { List } from std.collections;
+
+fn inverse(value: Int32): Int32 throws DivisionByZeroError {
+    return 12 % value;
+}
+
+fn inverses(values: List<Int32>): List<Int32> {
+    return values.map(inverse);
+}
+
+fn main(): Void {
+    mut values: List<Int32> = [1];
+    inverses(values);
+}
+main();

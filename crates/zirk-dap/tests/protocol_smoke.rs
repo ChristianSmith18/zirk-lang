@@ -449,6 +449,33 @@ fn adapter_process_debugs_a_program_of_top_level_statements() {
 }
 
 #[test]
+fn adapter_process_runs_a_generic_call_through_a_module_alias() {
+    let (root, file) = fixture(
+        "import { stdout } from std.io;\nimport { tools } from \"./api\";\n\nstdout.println(tools.identity<Int32>(41));\n",
+    );
+    std::fs::write(
+        root.join("helpers.zrk"),
+        "share fn identity<T>(value: T): T {\n    return value;\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("api.zrk"),
+        "share mod tools from \"./helpers\";\n",
+    )
+    .unwrap();
+    let mut client = DapClient::spawn();
+    initialize(&mut client);
+    launch(&mut client, &root, &file, false);
+    client.request("configurationDone", json!({}));
+    client.response("configurationDone");
+    let output = client.event("output");
+    assert_eq!(output["body"]["output"], "41", "{output}");
+    client.event("terminated");
+    client.close();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn adapter_process_launches_and_ends_a_program_without_top_level_statements() {
     let (root, file) = fixture("fn main(): Void {\n    inmut value: Int32 = 7;\n}\n");
     let mut client = DapClient::spawn();

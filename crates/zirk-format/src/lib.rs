@@ -6,12 +6,13 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::HashSet;
 use std::ops::Range;
 use zirk_ast::{
     Block, ClassDecl, ContractDecl, EnumDecl, Expr, FieldDecl, MethodDecl, Program, Stmt,
 };
 use zirk_diagnostics::{DiagnosticSink, SourceFile};
-use zirk_lexer::{Token, TokenKind};
+use zirk_lexer::{Keyword, Token, TokenKind};
 
 /// The canonical maximum line width.
 pub const LINE_WIDTH: usize = 100;
@@ -95,6 +96,263 @@ fn render(doc: &Doc, indent: usize, broken: bool) -> String {
     }
 }
 
+/// The text a range format replaces, as byte offsets into the source, and what
+/// goes there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RangeEdit {
+    pub range: std::ops::Range<usize>,
+    pub text: String,
+}
+
+/// Formats the statements and declarations a range touches, leaving every byte
+/// outside them as it was.
+///
+/// The range grows to whole lines that hold whole statements or declarations.
+/// What goes there is what [`format`] writes for them, so indentation follows
+/// their nesting, not the text around them. `None` means there is nothing to
+/// change. Invalid source returns diagnostics, as in [`format`].
+pub fn format_range(
+    name: &str,
+    text: &str,
+    range: std::ops::Range<usize>,
+) -> Result<Option<RangeEdit>, String> {
+    let formatted = format(name, text)?;
+    let before = items(text);
+    let after = items(&formatted);
+    if before.len() != after.len() {
+        return Err("the formatter could not match the range in its output".into());
+    }
+    let start = range.start.min(text.len());
+    let end = range.end.clamp(start, text.len());
+    // A range that ends where a line starts does not take that line.
+    let last_byte = if end > start { end - 1 } else { start };
+    let from = line_start(text, start);
+    let to = line_end(text, last_byte);
+    let touches = |item: &Item| item.start < to && item.end > from;
+    let (Some(mut first), Some(mut last)) = (
+        before.iter().position(touches),
+        before.iter().rposition(touches),
+    ) else {
+        return Ok(None);
+    };
+    let enclosing = enclosing_delimiters(&before);
+    loop {
+        let region = (first, last);
+        // Whole lines.
+        while first > 0 && line_start(text, before[first].start) < before[first - 1].end {
+            first -= 1;
+        }
+        while last + 1 < before.len()
+            && before[last + 1].start < line_end(text, before[last].end - 1)
+        {
+            last += 1;
+        }
+        // Grow backwards to where a statement starts, in both texts, and only
+        // then forwards: the level to close is the one it starts on.
+        if first > 0
+            && (!starts_statement(&before, &enclosing, first)
+                || closes_outer(&before, &enclosing, first, last)
+                || line_start(&formatted, after[first].start) < after[first - 1].end)
+        {
+            first -= 1;
+        } else if !ends_statement(&before, &enclosing, first, last)
+            || after
+                .get(last + 1)
+                .is_some_and(|next| next.start < line_end(&formatted, after[last].end - 1))
+        {
+            last = (last + 1).min(before.len() - 1);
+        }
+        if region == (first, last) {
+            break;
+        }
+    }
+    let from = line_start(text, before[first].start);
+    let to = line_end(text, before[last].end - 1);
+    let new_from = line_start(&formatted, after[first].start);
+    let new_to = line_end(&formatted, after[last].end - 1);
+    let mut replacement = formatted[new_from..new_to].to_owned();
+    if text[from..to].ends_with('\n') != replacement.ends_with('\n') {
+        if replacement.ends_with('\n') {
+            replacement.pop();
+        } else {
+            replacement.push('\n');
+        }
+    }
+    if text[from..to].contains("\r\n") {
+        replacement = replacement.replace("\r\n", "\n").replace('\n', "\r\n");
+    }
+    Ok((replacement != text[from..to]).then_some(RangeEdit {
+        range: from..to,
+        text: replacement,
+    }))
+}
+
+/// A token or a comment.
+struct Item {
+    start: usize,
+    end: usize,
+    /// `None` for a comment.
+    kind: Option<TokenKind>,
+}
+
+/// Tokens and comments in source order, without the trailing commas the
+/// formatter adds and removes, so that the items of a source and of its
+/// formatted text correspond one to one.
+fn items(text: &str) -> Vec<Item> {
+    let file = SourceFile::new("<formatter>".to_owned(), text.to_owned());
+    let mut sink = DiagnosticSink::new();
+    let (tokens, comments) = zirk_lexer::tokenize_with_trivia(&file, &mut sink);
+    let mut items = tokens
+        .into_iter()
+        .filter(|token| token.kind != TokenKind::Eof)
+        .map(|token| Item {
+            start: token.span.start as usize,
+            end: token.span.end as usize,
+            kind: Some(token.kind),
+        })
+        .chain(comments.into_iter().map(|comment| {
+            Item {
+                start: comment.span.start as usize,
+                end: comment.span.start as usize
+                    + text[comment.span.start as usize..comment.span.end as usize]
+                        .trim_end()
+                        .len(),
+                kind: None,
+            }
+        }))
+        .collect::<Vec<_>>();
+    items.sort_by_key(|item| item.start);
+    let mut closer_follows = false;
+    for index in (0..items.len()).rev() {
+        match items[index].kind {
+            None => {}
+            Some(TokenKind::Comma) if closer_follows => {
+                items.remove(index);
+                closer_follows = false;
+            }
+            Some(TokenKind::RParen | TokenKind::RBracket | TokenKind::RBrace) => {
+                closer_follows = true;
+            }
+            Some(_) => closer_follows = false,
+        }
+    }
+    items
+}
+
+/// For each item, the index of the innermost delimiter open before it.
+fn enclosing_delimiters(items: &[Item]) -> Vec<Option<usize>> {
+    let mut open = Vec::new();
+    items
+        .iter()
+        .enumerate()
+        .map(|(index, item)| {
+            let enclosing = open.last().copied();
+            match item.kind {
+                Some(TokenKind::LParen | TokenKind::LBracket | TokenKind::LBrace) => {
+                    open.push(index);
+                }
+                Some(TokenKind::RParen | TokenKind::RBracket | TokenKind::RBrace) => {
+                    open.pop();
+                }
+                _ => {}
+            }
+            enclosing
+        })
+        .collect()
+}
+
+/// Whether `first..=last` closes a delimiter opened before it.
+fn closes_outer(items: &[Item], enclosing: &[Option<usize>], first: usize, last: usize) -> bool {
+    (first..=last).any(|index| {
+        matches!(
+            items[index].kind,
+            Some(TokenKind::RParen | TokenKind::RBracket | TokenKind::RBrace)
+        ) && enclosing[index].is_some_and(|open| open < first)
+    })
+}
+
+/// Whether the token at `index` carries on the statement the one before it
+/// left open.
+fn continues_statement(items: &[Item], enclosing: &[Option<usize>], index: usize) -> bool {
+    match items[index].kind {
+        Some(
+            TokenKind::Semicolon
+            | TokenKind::Dot
+            | TokenKind::QuestionDot
+            | TokenKind::PipeGt
+            | TokenKind::Keyword(Keyword::Else | Keyword::Catch | Keyword::Finally),
+        ) => true,
+        // The condition of a `do ... while`.
+        Some(TokenKind::Keyword(Keyword::While)) => items[..index]
+            .iter()
+            .rposition(|item| item.kind.is_some())
+            .filter(|&closer| items[closer].kind == Some(TokenKind::RBrace))
+            .and_then(|closer| enclosing[closer])
+            .and_then(|open| {
+                items[..open]
+                    .iter()
+                    .rev()
+                    .find_map(|item| item.kind.as_ref())
+            })
+            .is_some_and(|kind| *kind == TokenKind::Keyword(Keyword::Do)),
+        _ => false,
+    }
+}
+
+/// Whether the code from `first` on starts a statement or a declaration: it
+/// stands in a block or at file level, right after another one.
+fn starts_statement(items: &[Item], enclosing: &[Option<usize>], first: usize) -> bool {
+    let in_block = enclosing[first].is_none_or(|open| items[open].kind == Some(TokenKind::LBrace));
+    let carries_on = (first..items.len())
+        .find(|&index| items[index].kind.is_some())
+        .is_some_and(|index| continues_statement(items, enclosing, index));
+    in_block
+        && !carries_on
+        && items[..first]
+            .iter()
+            .rev()
+            .find_map(|item| item.kind.as_ref())
+            .is_none_or(|previous| {
+                matches!(
+                    previous,
+                    TokenKind::Semicolon | TokenKind::LBrace | TokenKind::RBrace
+                )
+            })
+}
+
+/// Whether `first..=last` closes everything it opens and ends a statement or a
+/// declaration.
+fn ends_statement(items: &[Item], enclosing: &[Option<usize>], first: usize, last: usize) -> bool {
+    let closed = items
+        .get(last + 1)
+        .is_none_or(|_| enclosing[last + 1] == enclosing[first]);
+    let ends = items[first..=last]
+        .iter()
+        .rev()
+        .find_map(|item| item.kind.as_ref())
+        // Comments alone take the statement they belong to.
+        .is_some_and(|kind| matches!(kind, TokenKind::Semicolon | TokenKind::RBrace));
+    let continues = (last + 1..items.len())
+        .find(|&index| items[index].kind.is_some())
+        .is_some_and(|index| continues_statement(items, enclosing, index));
+    closed && ends && !continues
+}
+
+fn line_start(text: &str, offset: usize) -> usize {
+    text.as_bytes()[..offset]
+        .iter()
+        .rposition(|&byte| byte == b'\n')
+        .map_or(0, |newline| newline + 1)
+}
+
+/// The offset after the line break that ends the line holding `offset`.
+fn line_end(text: &str, offset: usize) -> usize {
+    text.as_bytes()[offset.min(text.len())..]
+        .iter()
+        .position(|&byte| byte == b'\n')
+        .map_or(text.len(), |newline| offset + newline + 1)
+}
+
 /// Validates and formats source. Invalid source returns rendered diagnostics;
 /// no caller receives a partial output that could be written accidentally.
 pub fn format(name: &str, text: &str) -> Result<String, String> {
@@ -173,6 +431,10 @@ fn normalize_indentation(source: &str) -> String {
     // variants, record fields, and match arms keep their own level even
     // though their neighbours end in commas.
     let mut stack: Vec<u8> = Vec::new();
+    // A line that starts with `|>` sits one level under its statement, and so
+    // does everything it leaves open. Each entry is the delimiter height such
+    // a line started at.
+    let mut pipes: Vec<usize> = Vec::new();
     let mut triple_quoted = false;
     let mut output = Vec::new();
     for line in source.lines() {
@@ -196,13 +458,19 @@ fn normalize_indentation(source: &str) -> String {
                 .last()
                 .is_some_and(|previous| previous.trim_end().ends_with('='));
         let continuation = matches!(stack.last(), Some(b'(' | b'['));
+        let pipe = trimmed.starts_with("|>");
+        let shift = pipes.len() + usize::from(pipe);
         let indentation = if (continuation || triple_continuation) && !closing_delimiter {
-            " ".repeat((depth + 1) * INDENT_WIDTH)
+            " ".repeat((depth + 1 + shift) * INDENT_WIDTH)
         } else {
-            " ".repeat(depth.saturating_sub(usize::from(closing_brace)) * INDENT_WIDTH)
+            " ".repeat((depth + shift).saturating_sub(usize::from(closing_brace)) * INDENT_WIDTH)
         };
         output.push(format!("{indentation}{trimmed}"));
+        if pipe {
+            pipes.push(stack.len());
+        }
         let deltas = delimiter_deltas(trimmed, triple_quoted, &mut stack);
+        pipes.retain(|&height| height < stack.len());
         if deltas.toggles_triple {
             triple_quoted = !triple_quoted;
         }
@@ -339,19 +607,40 @@ fn normalize_token_spacing(source: &str, tokens: &[zirk_lexer::Token]) -> String
         .iter()
         .filter(|token| !matches!(token.kind, TokenKind::Eof))
         .collect::<Vec<_>>();
+    let generics = type_argument_delimiters(&tokens);
     let mut output = String::with_capacity(source.len());
     let mut cursor = 0;
-    // Tracks a `?` whose matching `:` is still ahead — that colon is the
-    // ternary separator and takes spaces on both sides, unlike a `:` type
-    // annotation or the optional marker `?:`. Boundaries and a consumed
-    // colon reset it.
-    let mut pending_ternary = false;
+    // The delimiter depth of each `?` whose matching `:` is still ahead — that
+    // colon is the ternary separator and takes spaces on both sides, unlike a
+    // `:` type annotation or the optional marker `?:`. Boundaries at the same
+    // depth and a consumed colon drop it.
+    let mut ternaries: Vec<usize> = Vec::new();
+    let mut depth = 0usize;
     for (index, pair) in tokens.windows(2).enumerate() {
         let previous = pair[0];
         let next = pair[1];
         let before_previous = index.checked_sub(1).map(|index| &tokens[index].kind);
         let previous_end = previous.span.end as usize;
         let next_start = next.span.start as usize;
+        match previous.kind {
+            TokenKind::Question if is_operand_start(&next.kind) => ternaries.push(depth),
+            TokenKind::LParen | TokenKind::LBracket | TokenKind::LBrace => depth += 1,
+            TokenKind::RParen | TokenKind::RBracket | TokenKind::RBrace => {
+                depth = depth.saturating_sub(1);
+                ternaries.retain(|&open| open <= depth);
+            }
+            TokenKind::Colon => {
+                if ternaries.last() == Some(&depth) {
+                    ternaries.pop();
+                }
+            }
+            TokenKind::Comma
+            | TokenKind::Semicolon
+            | TokenKind::Assign
+            | TokenKind::Arrow
+            | TokenKind::FatArrow => ternaries.retain(|&open| open < depth),
+            _ => {}
+        }
         output.push_str(&source[cursor..previous_end]);
         let gap = &source[previous_end..next_start];
         if gap.contains('\n') || gap.contains("//") || gap.contains("/*") {
@@ -364,7 +653,15 @@ fn normalize_token_spacing(source: &str, tokens: &[zirk_lexer::Token]) -> String
                 (_, TokenKind::Question) if after_next.is_some_and(is_operand_start) => " ",
                 (_, TokenKind::Question) => "",
                 (TokenKind::Question, TokenKind::Colon) => "",
-                (_, TokenKind::Colon) if pending_ternary => " ",
+                (_, TokenKind::Colon) if ternaries.last() == Some(&depth) => " ",
+                (TokenKind::Lt, _) if generics.contains(&index) => "",
+                (_, TokenKind::Gt | TokenKind::Shr) if generics.contains(&(index + 1)) => "",
+                (TokenKind::Identifier(_), TokenKind::Lt) if generics.contains(&(index + 1)) => "",
+                (TokenKind::Gt | TokenKind::Shr, TokenKind::LParen)
+                    if generics.contains(&index) =>
+                {
+                    ""
+                }
                 (TokenKind::Identifier(name), TokenKind::LBracket) if name == "decorators" => " ",
                 (
                     TokenKind::Identifier(_) | TokenKind::RParen | TokenKind::RBracket,
@@ -373,22 +670,6 @@ fn normalize_token_spacing(source: &str, tokens: &[zirk_lexer::Token]) -> String
                 _ => token_gap(&previous.kind, &next.kind, before_previous, gap),
             };
             output.push_str(replacement);
-        }
-        match previous.kind {
-            TokenKind::Question if is_operand_start(&next.kind) => pending_ternary = true,
-            TokenKind::Colon
-            | TokenKind::Comma
-            | TokenKind::Semicolon
-            | TokenKind::LParen
-            | TokenKind::RParen
-            | TokenKind::LBrace
-            | TokenKind::RBrace
-            | TokenKind::LBracket
-            | TokenKind::RBracket
-            | TokenKind::Assign
-            | TokenKind::Arrow
-            | TokenKind::FatArrow => pending_ternary = false,
-            _ => {}
         }
         cursor = next_start;
     }
@@ -402,6 +683,89 @@ fn normalize_token_spacing(source: &str, tokens: &[zirk_lexer::Token]) -> String
         output.push_str(source);
     }
     output
+}
+
+/// How many tokens a type argument list may span and still be read as one.
+const LONGEST_TYPE_ARGUMENT_LIST: usize = 512;
+
+/// The indices of the `<`, `>` and `>>` tokens that delimit type arguments or
+/// parameters, which stay closed up, unlike comparisons and shifts.
+fn type_argument_delimiters(tokens: &[&zirk_lexer::Token]) -> HashSet<usize> {
+    let mut delimiters = HashSet::new();
+    for open in 0..tokens.len() {
+        if tokens[open].kind == TokenKind::Lt
+            && !delimiters.contains(&open)
+            && let Some(found) = type_argument_list(tokens, open)
+        {
+            delimiters.extend(found);
+        }
+    }
+    delimiters
+}
+
+/// The delimiters of the type argument list `tokens[open]` starts, if what
+/// follows reads as one.
+fn type_argument_list(tokens: &[&zirk_lexer::Token], open: usize) -> Option<Vec<usize>> {
+    use TokenKind::*;
+    // After a name the list belongs to it; anywhere else it can only be the
+    // prefix of a conversion, `<T>value`.
+    let named = open
+        .checked_sub(1)
+        .is_some_and(|before| match &tokens[before].kind {
+            Identifier(_) => true,
+            Keyword(keyword) => !matches!(
+                keyword,
+                zirk_lexer::Keyword::Return | zirk_lexer::Keyword::Throw | zirk_lexer::Keyword::In
+            ),
+            _ => false,
+        });
+    let mut found = Vec::new();
+    let (mut angles, mut parens, mut brackets, mut braces) = (0usize, 0usize, 0usize, 0usize);
+    // Every `<` starts a scan, so one that reads on and on is given up: the
+    // whole stays linear in the length of the file.
+    for index in open..tokens.len().min(open + LONGEST_TYPE_ARGUMENT_LIST) {
+        match tokens[index].kind {
+            Lt => {
+                angles += 1;
+                found.push(index);
+            }
+            Gt | Shr => {
+                let closed = if tokens[index].kind == Gt { 1 } else { 2 };
+                angles = angles.checked_sub(closed)?;
+                found.push(index);
+                if angles == 0 {
+                    let follows = tokens.get(index + 1).map(|token| &token.kind);
+                    let type_like = !named
+                        || match follows {
+                            None
+                            | Some(
+                                LParen | RParen | Comma | Semicolon | Assign | LBrace | RBrace
+                                | LBracket | RBracket | Dot | ColonColon | Question | Pipe | Amp
+                                | Colon | FatArrow | Gt | Shr | Eof,
+                            ) => true,
+                            Some(Keyword(_)) => true,
+                            Some(Identifier(name)) => name == "satisfies",
+                            _ => false,
+                        };
+                    return (parens == 0 && braces == 0 && type_like).then_some(found);
+                }
+            }
+            LParen => parens += 1,
+            RParen => parens = parens.checked_sub(1)?,
+            // A structural type, `Box<{ name: String; }>`.
+            LBrace if matches!(tokens[index - 1].kind, Lt | Comma | Pipe | Amp | Colon) => {
+                braces += 1;
+            }
+            RBrace => braces = braces.checked_sub(1)?,
+            Colon | Semicolon if braces > 0 => {}
+            LBracket => brackets += 1,
+            RBracket => brackets = brackets.checked_sub(1)?,
+            Identifier(_) | Keyword(_) | Str(_) | InterpolatedStr(_) | Integer(_) | Comma | Dot
+            | ColonColon | Question | Pipe | Amp | FatArrow | Assign | DotDotDot => {}
+            _ => return None,
+        }
+    }
+    None
 }
 
 fn token_gap(
@@ -438,6 +802,42 @@ fn token_gap(
     {
         return "";
     }
+    // `++` and `--` stay with their operand, on either side of it.
+    let follows_operand = |token: Option<&TokenKind>| {
+        matches!(
+            token,
+            Some(Identifier(_) | RParen | RBracket | Keyword(zirk_lexer::Keyword::This))
+        )
+    };
+    if matches!(next, PlusPlus | MinusMinus) && follows_operand(Some(previous))
+        || matches!(previous, PlusPlus | MinusMinus) && !follows_operand(before_previous)
+    {
+        return "";
+    }
+    // Where an operator can only be a prefix one.
+    let prefix = before_previous.is_none_or(|before| {
+        is_binary_operator(before)
+            || is_compound_assignment(before)
+            || matches!(
+                before,
+                LParen
+                    | LBracket
+                    | LBrace
+                    | Comma
+                    | Colon
+                    | Semicolon
+                    | Question
+                    | FatArrow
+                    | Arrow
+                    | DotDot
+                    | DotDotEq
+                    | Keyword(
+                        zirk_lexer::Keyword::Return
+                            | zirk_lexer::Keyword::Throw
+                            | zirk_lexer::Keyword::In
+                    )
+            )
+    });
     if matches!(next, LParen) {
         return match previous {
             Keyword(
@@ -448,14 +848,21 @@ fn token_gap(
                 | zirk_lexer::Keyword::Class,
             ) => "",
             Keyword(_) => " ",
+            Minus | Plus | Star | Amp if prefix => "",
+            Comma | Colon | Semicolon | LBrace | FatArrow | Arrow | Question => " ",
+            DotDot | DotDotEq => " ",
+            _ if is_binary_operator(previous) || is_compound_assignment(previous) => " ",
             _ => "",
         };
+    }
+    if matches!(previous, Not | Tilde) {
+        return "";
     }
     // Generic type argument delimiters are already adjacent in canonical
     // source. Preserve that distinction from comparison operators, which are
     // separated by whitespace and are handled below.
     if original_gap.is_empty() && matches!(previous, Lt | Gt | Shr)
-        || original_gap.is_empty() && matches!(next, Lt | Gt)
+        || original_gap.is_empty() && matches!(next, Lt | Gt | Shr)
     {
         return "";
     }
@@ -483,20 +890,8 @@ fn token_gap(
         return " ";
     }
     if is_binary_operator(previous) || is_binary_operator(next) {
-        if matches!(previous, Minus | Plus | Not | Tilde)
-            && before_previous.is_none_or(|before| {
-                matches!(
-                    before,
-                    Assign
-                        | LParen
-                        | LBracket
-                        | Comma
-                        | Colon
-                        | FatArrow
-                        | Arrow
-                        | Keyword(zirk_lexer::Keyword::Return)
-                )
-            })
+        if matches!(previous, Minus | Plus)
+            && prefix
             && matches!(
                 next,
                 Identifier(_) | Keyword(_) | Integer(_) | Float(_) | Duration(_, _)
@@ -565,6 +960,24 @@ fn is_binary_operator(token: &TokenKind) -> bool {
             | TokenKind::Shr
             | TokenKind::PipeGt
             | TokenKind::StarStar
+    )
+}
+
+fn is_compound_assignment(token: &TokenKind) -> bool {
+    use TokenKind::*;
+    matches!(
+        token,
+        PlusEq
+            | MinusEq
+            | StarEq
+            | SlashEq
+            | PercentEq
+            | StarStarEq
+            | AmpEq
+            | PipeEq
+            | CaretEq
+            | ShlEq
+            | ShrEq
     )
 }
 
@@ -1278,6 +1691,155 @@ fn canonical_literal(text: &str, start: usize, end: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Formats the range of `source` from the first occurrence of `from` to the
+    /// end of the first occurrence of `to`, and applies the edit.
+    fn ranged(source: &str, from: &str, to: &str) -> String {
+        let start = source.find(from).unwrap();
+        let end = start + source[start..].find(to).unwrap() + to.len();
+        let Some(edit) = format_range("range.zrk", source, start..end).unwrap() else {
+            return source.to_owned();
+        };
+        let mut result = source.to_owned();
+        result.replace_range(edit.range, &edit.text);
+        result
+    }
+
+    #[test]
+    fn a_range_changes_only_the_statements_it_touches() {
+        let source = "fn  a( ): Void {\n  one( );\n      two( );\n  three( );\n}\n";
+        assert_eq!(
+            ranged(source, "two", "two"),
+            "fn  a( ): Void {\n  one( );\n    two();\n  three( );\n}\n"
+        );
+        assert_eq!(
+            ranged(source, "one", "two"),
+            "fn  a( ): Void {\n    one();\n    two();\n  three( );\n}\n"
+        );
+    }
+
+    #[test]
+    fn a_range_that_cuts_a_construct_takes_the_whole_of_it() {
+        let source = "fn a(): Void {\n  keep( );\n  if ready {\n  go( 1,\n 2 );\n  } else {\n  stop( );\n  }\n  keep( );\n}\n";
+        let whole = "fn a(): Void {\n  keep( );\n    if ready {\n        go(1,\n            2);\n    } else {\n        stop();\n    }\n  keep( );\n}\n";
+        for (from, to) in [("if", "ready"), ("} else", "else"), ("if", "stop")] {
+            let result = ranged(source, from, to);
+            assert_eq!(result, whole, "{from}");
+        }
+        // A statement inside the construct stays by itself.
+        let inner = ranged(source, "stop", "stop");
+        assert!(inner.contains("        stop();\n"), "{inner}");
+        assert!(inner.contains("go( 1,"), "{inner}");
+        // An argument line is part of its statement.
+        let argument = ranged(source, " 2 )", "2");
+        assert!(argument.contains("go(1,"), "{argument}");
+        assert!(argument.contains("stop( );"), "{argument}");
+    }
+
+    #[test]
+    fn a_range_takes_declarations_with_their_decorators_and_comments() {
+        let source =
+            "fn  a(): Void {}\n\nfn  b(  ): Void {\n// why\n      one( );\n}\n\nfn  c(): Void {}\n";
+        assert_eq!(
+            ranged(source, "// why", "why"),
+            "fn  a(): Void {}\n\nfn  b(  ): Void {\n    // why\n    one();\n}\n\nfn  c(): Void {}\n"
+        );
+        assert_eq!(
+            ranged(source, "fn  b", "fn  b"),
+            "fn  a(): Void {}\n\nfn b(): Void {\n    // why\n    one();\n}\n\nfn  c(): Void {}\n"
+        );
+    }
+
+    #[test]
+    fn a_range_keeps_line_endings_and_leaves_invalid_sources_alone() {
+        let source = "fn a(): Void {\r\n  one( );\r\n  two( );\r\n}\r\n";
+        assert_eq!(
+            ranged(source, "one", "one"),
+            "fn a(): Void {\r\n    one();\r\n  two( );\r\n}\r\n"
+        );
+        assert!(format_range("broken.zrk", "fn a(: Void {\n  one( );\n}\n", 16..19).is_err());
+        assert_eq!(
+            format_range("empty.zrk", "fn a(): Void {}\n\n", 16..16),
+            Ok(None)
+        );
+    }
+
+    #[test]
+    fn every_range_of_a_program_formats_to_the_same_program() {
+        let source = "import { stdout } from std.io;\n\nfn main(): Void {\n  inmut  p = { a: 1,\n b: 2 };\n  inmut q = 1\n |> add( 2 );\n  match q {\n 3 => stdout.println( \"x\" ),\n _ => {\n  one( ); }\n  }\n  for (mut i = 0; i < 2; i++) { go(i); }\n  run((): Void => {\n   a( );\n  });\n}\n";
+        let formatted = format("range.zrk", source).unwrap();
+        let offsets = (0..source.len()).filter(|&offset| source.is_char_boundary(offset));
+        for start in offsets {
+            let Some(edit) = format_range("range.zrk", source, start..start).unwrap() else {
+                continue;
+            };
+            let mut result = source.to_owned();
+            result.replace_range(edit.range, &edit.text);
+            assert_eq!(
+                format("range.zrk", &result).unwrap_or_else(|error| panic!("{error}{result}")),
+                formatted,
+                "from offset {start}: {result}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_broken_pipeline_is_indented_under_its_statement() {
+        let source = "fn main(): Void {\n    inmut x = items\n        |> map((v: Int32): Int32 => {\n            return v;\n        })\n        |> add(\n            2,\n        );\n    x |> (identity);\n}\n";
+        assert_eq!(format("pipe.zrk", source).unwrap(), source);
+        let ragged = source
+            .replace("        |>", "|>")
+            .replace("            return", "return")
+            .replace("x |> (identity)", "x|>(identity)");
+        assert_eq!(format("pipe.zrk", &ragged).unwrap(), source);
+    }
+
+    #[test]
+    fn an_operator_or_a_comma_keeps_its_space_before_a_parenthesis() {
+        let source = "fn main(): Void {\n    stdout.println(12 % (b - 1));\n    x = a + (b) - (a) * (b) / (a);\n    x += (b);\n    x -= -(b);\n    inmut c = -(a) + !(true) && !done && a == -1;\n    inmut e = a == (b) && (a < (b)) || (a >= (b));\n    inmut f = a > 0 ? (a) : (b);\n    inmut g = { x: (a), y: [(b), (a)] };\n    inmut i = a ?? (b);\n    inmut r = 0 .. (a);\n    inmut j = a * -b;\n    match a { 1 => (b), _ => (a) };\n    Parallel.each(shared, (value: Int32): Int32 => value);\n    inmut n = a & (b) | (a) ^ (b) << (1) >> (1) ** (2);\n    identity<Int32>(n);\n    return (a);\n}\n";
+        assert_eq!(format("operators.zrk", source).unwrap(), source);
+        let tight = source
+            .replace("% (", "%(")
+            .replace("+ (", "+(")
+            .replace(", (", ",(")
+            .replace("=> (", "=>(");
+        assert_eq!(format("operators.zrk", &tight).unwrap(), source);
+    }
+
+    #[test]
+    fn nested_generics_and_increments_stay_closed_up() {
+        let source = "fn main(): Void {\n    inmut a: List<List<Int32>> = List();\n    inmut b: List<List<List<Int32>>> = List();\n    g<List<List<Int32>>>(x);\n    inmut c = <List<Int32>>y;\n    for (mut j = 0; j < 2; j++) { j--; ++j; --j; }\n}\n";
+        assert_eq!(format("closers.zrk", source).unwrap(), source);
+        let spaced = source.replace("Int32>", "Int32 >");
+        assert_eq!(format("closers.zrk", &spaced).unwrap(), source);
+    }
+
+    #[test]
+    fn a_comparison_is_spaced_and_not_taken_for_type_arguments() {
+        let source = "fn main(): Void {\n    inmut a = c > (d);\n    inmut b = e > (f) || c < 1;\n    f(i < n, j > 0);\n    if c >= (d) && c <= (d) { stop(); }\n    inmut e = c >> (d);\n    inmut g = c < (d);\n}\n";
+        assert_eq!(format("compare.zrk", source).unwrap(), source);
+        let tight = source
+            .replace("c > (d)", "c >(d)")
+            .replace("e > (f)", "e >(f)");
+        assert_eq!(format("compare.zrk", &tight).unwrap(), source);
+    }
+
+    #[test]
+    fn many_comparisons_in_one_list_format_in_linear_time() {
+        let time = |elements: usize| {
+            let source = format!(
+                "fn main(): Void {{\n    inmut x = [{}];\n}}\n",
+                vec!["a < b"; elements].join(", ")
+            );
+            let start = std::time::Instant::now();
+            format("long.zrk", &source).unwrap();
+            start.elapsed()
+        };
+        // A scan per `<` that ran to the end of the file would take four
+        // times as long for twice the elements, and seconds here.
+        let (short, long) = (time(10_000), time(20_000));
+        assert!(long < short * 3, "{short:?} then {long:?}");
+    }
 
     #[test]
     fn a_keyword_naming_a_member_keeps_its_parentheses() {

@@ -928,11 +928,6 @@ fn invalid_constructs_from_other_phases_say_which() {
         // Generators belong to the functional style, not to the objects of
         // Phase 3 they used to be filed under.
         ("fn gen numbers(): Int32 { }", "gen", "Phase 7b"),
-        (
-            "fn main(): Void { mut a = 1; mut x = a |> f; }",
-            "|>",
-            "Phase 7b",
-        ),
         // `default` labels the catch-all arm of a `try`.
         ("fn main(): Void { default { } }", "default", "Phase 4"),
     ] {
@@ -1452,6 +1447,47 @@ fn less_than_expression_is_not_misparsed_as_generic_call() {
         panic!("expected a comparison expression");
     };
     assert_eq!(binary.op, BinaryOp::Lt);
+}
+
+#[test]
+fn a_later_parenthesized_comparison_does_not_make_an_earlier_one_a_generic_call() {
+    for source in ["a < b && c > (d)", "a < b || c > (d)", "a < b == c > (d)"] {
+        assert!(
+            matches!(expression(source), Expr::Binary(_)),
+            "`{source}` compares"
+        );
+    }
+    program("fn f(): Void { inmut x = a < b; inmut y = c > (d); }");
+}
+
+#[test]
+fn very_long_type_argument_chains_report_the_nesting_limit_once() {
+    let comparisons = "a < ".repeat(10_000);
+    let lists = "List<".repeat(10_000);
+    for source in [
+        format!("mut x: {comparisons}a;"),
+        format!("mut x = {comparisons}a;"),
+        format!("mut x: {lists}Int32;"),
+        format!("mut x = {lists}Int32;"),
+    ] {
+        let rendered = errors(&format!("fn f(): Void {{ {source} }}"));
+        assert_eq!(
+            rendered.matches("nests too deeply").count(),
+            1,
+            "{}: {rendered:.2000}",
+            &source[..24]
+        );
+        // The limit and the ordinary recovery at the end of the statement.
+        assert!(rendered.matches("error[").count() <= 2, "{}", &source[..24]);
+    }
+}
+
+#[test]
+fn forty_nested_type_arguments_parse() {
+    let ty = format!("{}Int32{}", "List<".repeat(40), ">".repeat(40));
+    program(&format!(
+        "fn f(): Void {{ mut x: {ty}; mut y = g<{ty}>(); }}"
+    ));
 }
 
 #[test]
@@ -3582,4 +3618,81 @@ fn standard_io_sources_are_ordinary_package_and_module_declarations() {
         ]
     );
     assert_eq!(stdout.functions[1].name.name, "println");
+}
+
+/// The initializer of the only binding in `main`.
+fn initializer(source: &str) -> Expr {
+    let parsed = program(&format!("fn main(): Void {{ inmut x = {source}; }}"));
+    let Stmt::Let(binding) = &parsed.functions[0].body.statements[0] else {
+        panic!("local declaration expected");
+    };
+    binding.init.clone().expect("an initializer")
+}
+
+fn call(expr: &Expr) -> &CallExpr {
+    let Expr::Call(call) = expr else {
+        panic!("a call was expected, found {expr:?}");
+    };
+    call
+}
+
+#[test]
+fn a_pipe_is_an_ordinary_call_with_the_left_side_first() {
+    let expr = initializer("2 + 3 |> double |> add(1)");
+    let add = call(&expr);
+    assert_eq!(add.args.len(), 2);
+    let double = call(&add.args[0].value);
+    assert!(matches!(double.args[0].value, Expr::Binary(_)));
+
+    // Every operator but assignment binds tighter.
+    let expr = initializer("a ?? b == c |> f");
+    assert!(matches!(call(&expr).args[0].value, Expr::Binary(_)));
+    let expr = initializer("a ? b : c |> f");
+    assert!(matches!(call(&expr).args[0].value, Expr::Ternary(_)));
+}
+
+#[test]
+fn a_parenthesized_step_is_called_with_the_value() {
+    let expr = initializer("1 |> (make(2))");
+    let outer = call(&expr);
+    assert_eq!(outer.args.len(), 1);
+    assert_eq!(call(&outer.callee).args.len(), 1);
+}
+
+#[test]
+fn a_step_of_a_pipe_must_take_the_value() {
+    for (source, expected) in [
+        ("1 |> 5", "must be a call or a callable"),
+        ("1 |> f + 1", "must be a call or a callable"),
+        ("1 |> (v: Int32): Int32 => v", "needs parentheses"),
+        ("1 |> a?.m()", "cannot be reached through `?.`"),
+    ] {
+        let output = errors(&format!("fn main(): Void {{ inmut x = {source}; }}"));
+        assert!(output.contains(expected), "{source}:\n{output}");
+        assert_eq!(output.matches("error[").count(), 1, "{source}:\n{output}");
+    }
+}
+
+#[test]
+fn a_long_chain_is_read_up_to_its_limit_and_reported_once_past_it() {
+    let binding = |step: &str, links: usize| {
+        format!("fn main(): Void {{ inmut x = 0{}; }}", step.repeat(links))
+    };
+    for step in [" + 1", " |> f"] {
+        program(&binding(step, 1_000));
+        for links in [1_001, 5_000, 20_000] {
+            let output = errors(&binding(step, links));
+            assert!(
+                output.contains("chains more than 1000 operators"),
+                "{step} x {links}:\n{output}"
+            );
+            assert_eq!(output.matches("error[").count(), 1, "{step} x {links}");
+        }
+    }
+}
+
+#[test]
+fn many_comparisons_in_one_list_are_not_read_as_nested_type_arguments() {
+    let list = vec!["a < b"; 200].join(", ");
+    program(&format!("fn main(): Void {{ inmut x = [{list}]; }}"));
 }

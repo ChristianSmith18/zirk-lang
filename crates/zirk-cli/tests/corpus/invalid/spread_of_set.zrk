@@ -1,0 +1,6 @@
+// A spread of this source is refused rather than compiled wrong.
+fn main(): Void {
+    inmut source = Set<Int64>(1, 2);
+    inmut copied = [... source];
+}
+main();
