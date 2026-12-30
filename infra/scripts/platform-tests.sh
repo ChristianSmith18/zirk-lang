@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Tests a local commit on temporary Linux and Windows machines in Google Cloud.
+# Tests a local commit on temporary Linux (x86 and ARM) and Windows machines in Google Cloud.
 #
 #   platform-tests.sh setup                     creates what stays between runs; no machines
 #   platform-tests.sh run COMMIT [options]      tests a commit, brings the results, cleans up
-#       --only linux|windows    one system
+#       --only SYSTEM           linux, linux-arm, or windows
 #       --filter EXPRESSION     only the tests that match a nextest filter
 #       --yes                   does not ask about the cost
 #       --dry-run               shows what it would do and changes nothing
@@ -97,7 +97,7 @@ fetch() { # RUN
     [[ -n "$names" ]] || die "there are no results for $1"
     # The names come from the machines, so they must not lead outside the results folder.
     while IFS= read -r name; do
-        [[ "$name" =~ ^results/$1/(linux|windows)(/[A-Za-z0-9_-][A-Za-z0-9._-]*)+$ ]] ||
+        [[ "$name" =~ ^results/$1/(linux|linux-arm|windows)(/[A-Za-z0-9_-][A-Za-z0-9._-]*)+$ ]] ||
             die "unexpected name in the bucket: $(printf '%q' "$name"); nothing was downloaded"
     done <<<"$names"
     while IFS= read -r name; do
@@ -155,7 +155,7 @@ run() {
     local commit="" only="" filter="" yes=false dry=false
     while [[ $# -gt 0 ]]; do
         case "$1" in
-        --only) only="${2:-}"; [[ "$only" == linux || "$only" == windows ]] || usage; shift 2 ;;
+        --only) only="${2:-}"; [[ "$only" =~ ^(linux|linux-arm|windows)$ ]] || usage; shift 2 ;;
         --filter) filter="${2:?}"; shift 2 ;;
         --yes) yes=true; shift ;;
         --dry-run) dry=true; shift ;;
@@ -166,10 +166,10 @@ run() {
     [[ -n "$commit" ]] || usage
     local sha systems run system json existing answer cost
     sha="$(git -C "$INFRA" rev-parse --verify --quiet "$commit^{commit}")" || die "$commit is not a commit of this repository"
-    systems=(linux windows)
+    systems=(linux linux-arm windows)
     [[ -z "$only" ]] || systems=("$only")
     run="$(date -u +%Y%m%d-%H%M%S)-${sha:0:8}"
-    case "$only" in linux) cost=1.00 ;; windows) cost=1.90 ;; *) cost=2.90 ;; esac
+    case "$only" in linux | linux-arm) cost=1.00 ;; windows) cost=1.90 ;; *) cost=3.90 ;; esac
 
     echo "Commit   $sha $(git -C "$INFRA" log -1 --format=%s "$sha")"
     echo "Systems  ${systems[*]}"
@@ -205,7 +205,8 @@ $existing"
     mkdir -p "$RESULTS/$run"
     echo "$sha" >"$RESULTS/$run/commit.txt"
 
-    json="[\"${systems[0]}\"${systems[1]:+,\"${systems[1]}\"}]"
+    json="$(printf ',"%s"' "${systems[@]}")"
+    json="[${json:1}]"
     if ! "$TERRAFORM" apply -input=false -auto-approve -no-color \
         -var "systems=$json" -var "run_id=$run" -var "test_filter=$filter" -var "max_minutes=$MAX_MINUTES"; then
         echo "The machines could not be created; removing what was." >&2
@@ -263,7 +264,7 @@ follow)
     [[ $# -eq 1 && "$1" =~ ^[a-z0-9-]+$ ]] || usage
     found="$(objects "results/$1/" && machines)" || die "could not look up the run"
     systems=()
-    for system in linux windows; do
+    for system in linux linux-arm windows; do
         ! grep -qE "^results/$1/$system/|^zirk-test-$system-$1" <<<"$found" || systems+=("$system")
     done
     [[ ${#systems[@]} -gt 0 ]] || die "nothing is left of $1; look in $RESULTS/$1"

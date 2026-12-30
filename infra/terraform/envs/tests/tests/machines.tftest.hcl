@@ -17,16 +17,16 @@ run "no_machine_by_default" {
   }
 }
 
-run "both_machines_are_bounded" {
+run "every_machine_is_bounded" {
   command = plan
 
   variables {
-    systems = ["linux", "windows"]
+    systems = ["linux", "linux-arm", "windows"]
     run_id  = "20260101-000000-abcdef0"
   }
 
   assert {
-    condition     = length(module.vm) == 2
+    condition     = length(module.vm) == 3
     error_message = "Expected one machine for each system."
   }
   assert {

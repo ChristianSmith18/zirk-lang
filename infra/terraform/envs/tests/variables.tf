@@ -19,8 +19,8 @@ variable "systems" {
   default     = []
 
   validation {
-    condition     = length(setsubtract(var.systems, ["linux", "windows"])) == 0
-    error_message = "systems accepts only \"linux\" and \"windows\"."
+    condition     = length(setsubtract(var.systems, ["linux", "linux-arm", "windows"])) == 0
+    error_message = "systems accepts only \"linux\", \"linux-arm\", and \"windows\"."
   }
 }
 
@@ -38,11 +38,6 @@ variable "test_filter" {
   description = "Optional nextest filter expression, for a short run."
   type        = string
   default     = ""
-}
-
-variable "machine_type" {
-  type    = string
-  default = "c3d-standard-8"
 }
 
 variable "disk_size_gb" {

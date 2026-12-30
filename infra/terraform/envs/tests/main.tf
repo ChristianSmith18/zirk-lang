@@ -2,14 +2,16 @@ locals {
   labels = { purpose = "zirk-platform-tests" }
   guest  = "${path.module}/../../../guest"
 
-  images = {
-    linux   = "ubuntu-os-cloud/ubuntu-2404-lts-amd64"
-    windows = "windows-cloud/windows-2025"
+  systems = {
+    linux     = { image = "ubuntu-os-cloud/ubuntu-2404-lts-amd64", machine = "c3d-standard-8", disk = "pd-balanced", account = "linux" }
+    linux-arm = { image = "ubuntu-os-cloud/ubuntu-2404-lts-arm64", machine = "c4a-standard-8", disk = "hyperdisk-balanced", account = "linux" }
+    windows   = { image = "windows-cloud/windows-2025", machine = "c3d-standard-8", disk = "pd-balanced", account = "windows" }
   }
 
   startup = {
-    linux   = { startup-script = file("${local.guest}/linux.sh") }
-    windows = { windows-startup-script-ps1 = file("${local.guest}/windows.ps1") }
+    linux     = { startup-script = file("${local.guest}/linux.sh") }
+    linux-arm = { startup-script = file("${local.guest}/linux.sh") }
+    windows   = { windows-startup-script-ps1 = file("${local.guest}/windows.ps1") }
   }
 }
 
@@ -25,9 +27,10 @@ module "network" {
   depends_on = [module.project_services]
 }
 
-# One account for each system, so one machine cannot change the results or the life of the other.
+# Linux and Windows have an account each, so one cannot change the results or the life of the
+# other. Both Linux machines share theirs.
 resource "google_service_account" "machine" {
-  for_each = local.images
+  for_each = toset([for system in local.systems : system.account])
 
   account_id   = "zirk-test-${each.key}"
   display_name = "Zirk temporary test machine, ${each.key}"
@@ -40,7 +43,7 @@ module "results_bucket" {
   name            = "${var.project_id}-zirk-platform-tests"
   location        = var.region
   labels          = local.labels
-  machine_members = { for system, account in google_service_account.machine : system => account.member }
+  machine_members = { for name, system in local.systems : name => google_service_account.machine[system.account].member }
 }
 
 module "vm" {
@@ -49,15 +52,17 @@ module "vm" {
 
   name                  = "zirk-test-${each.key}-${var.run_id}"
   zone                  = var.zone
-  machine_type          = var.machine_type
+  machine_type          = local.systems[each.key].machine
+  disk_type             = local.systems[each.key].disk
   disk_size_gb          = var.disk_size_gb
-  image                 = local.images[each.key]
+  image                 = local.systems[each.key].image
   subnetwork            = module.network.subnetwork
-  service_account_email = google_service_account.machine[each.key].email
+  service_account_email = google_service_account.machine[local.systems[each.key].account].email
   labels                = merge(local.labels, { system = each.key, run = var.run_id })
   max_minutes           = var.max_minutes
 
   metadata = merge(local.startup[each.key], {
+    zirk-system  = each.key
     zirk-bucket  = module.results_bucket.name
     zirk-run     = var.run_id
     zirk-minutes = tostring(var.max_minutes)

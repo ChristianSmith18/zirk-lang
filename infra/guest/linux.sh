@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Startup script of the temporary Linux machine. Runs as root, once, and always ends by
+# Startup script of the temporary Linux machines. Runs as root, once, and always ends by
 # uploading what there is and deleting the machine.
 set -uo pipefail
 
@@ -12,10 +12,10 @@ meta() { curl -sf --retry 5 --retry-all-errors -H "Metadata-Flavor: Google" "$ME
 token() { meta instance/service-accounts/default/token | sed -E 's/.*"access_token" *: *"([^"]+)".*/\1/'; }
 
 ZIRK_WORK=/srv/zirk
-ZIRK_SYSTEM=linux
+ZIRK_SYSTEM="$(meta instance/attributes/zirk-system)"
 ZIRK_BUCKET="$(meta instance/attributes/zirk-bucket)"
 RUN="$(meta instance/attributes/zirk-run)"
-ZIRK_PREFIX="results/$RUN/linux"
+ZIRK_PREFIX="results/$RUN/$ZIRK_SYSTEM"
 ZIRK_FILTER="$(meta instance/attributes/zirk-filter)"
 LLVM_SYS_201_PREFIX=/usr/lib/llvm-$LLVM
 MINUTES="$(meta instance/attributes/zirk-minutes)"
@@ -48,7 +48,7 @@ meta instance/attributes/zirk-suite >"$ZIRK_WORK/suite.sh"
 meta instance/attributes/zirk-nextest >"$ZIRK_WORK/nextest.toml"
 
 set -e
-source_url="$GCS/$ZIRK_BUCKET/source/$RUN/linux/source.tar.gz"
+source_url="$GCS/$ZIRK_BUCKET/source/$RUN/$ZIRK_SYSTEM/source.tar.gz"
 curl -sSf --retry 10 --retry-all-errors --retry-delay 6 -H "Authorization: Bearer $(token)" -o "$ZIRK_WORK/source.tar.gz" "$source_url"
 # The code leaves the bucket as soon as it is here.
 curl -sSf --retry 5 --retry-all-errors -X DELETE -H "Authorization: Bearer $(token)" "$source_url"

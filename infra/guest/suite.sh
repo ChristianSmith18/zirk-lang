@@ -17,6 +17,11 @@ if [[ "$ZIRK_SYSTEM" == windows ]]; then
     RUSTUP_SHA=0dc87b5146cae6cc2f7dd73ba0c44d5937cdbb50b3937d6a5bb3b9a8f303876b
     NEXTEST_SHA=f87b8ed439cdcee1a9d623a9535babf964ab02854904c8a25380d8bded267b40
     UV_FILE=uv-$TRIPLE.zip UV_SHA=4599e5fcab7f4eb1c1524c2ead0a95f825971b5d32015cdc22477193b4b7e27f
+elif [[ "$(uname -m)" == aarch64 ]]; then
+    TRIPLE=aarch64-unknown-linux-gnu EXE="" RUNTIME_LIB=libzirk_runtime.a
+    RUSTUP_SHA=62688ed6e38d7331725d3d7d6029811188350be85d74f07f6edf22929a8a9125
+    NEXTEST_SHA=991bd6d0abb41769429936b95e3ae3f925e61a6098cc205d73aca3b1bffabe80
+    UV_FILE=uv-$TRIPLE.tar.gz UV_SHA=8c02faed8eca1fba99194a9ee56c4795ff78d894bb28559cc2898257d7a88fef
 else
     TRIPLE=x86_64-unknown-linux-gnu EXE="" RUNTIME_LIB=libzirk_runtime.a
     RUSTUP_SHA=dd881cd289f588cae10e098b675fe77e2dc66cba7246a2ef2381f33a0f363c13
@@ -138,7 +143,7 @@ link_check() {
 optimized_build() {
     set -e
     cargo build --release -p zirk-cli -p zirk-runtime
-    local name="zirk-$ZIRK_SYSTEM-x86_64" bin
+    local name="zirk-$TRIPLE" bin
     bin="$ZIRK_WORK/$name/bin"
     mkdir -p "$bin" "$OUT/build"
     cp "target/release/zirk$EXE" "target/release/$RUNTIME_LIB" "$bin/"

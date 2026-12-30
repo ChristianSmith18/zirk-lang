@@ -10,7 +10,7 @@ resource "google_compute_instance" "this" {
     initialize_params {
       image  = var.image
       size   = var.disk_size_gb
-      type   = "pd-balanced"
+      type   = var.disk_type
       labels = var.labels
     }
   }
