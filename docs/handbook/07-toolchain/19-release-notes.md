@@ -26,6 +26,9 @@ Classes and collections:
 - Sorts are stable and work on a copy, so a comparison that throws leaves the
   collection as it was.
 - Adjacent string literals are rejected; join them with `+`.
+- A write to a static field, or a change to a collection held in one, is an
+  error: the field held no state, so the write was lost.
+- A default value cannot name a parameter of its own callable.
 
 Concurrency:
 
@@ -34,6 +37,11 @@ Concurrency:
   annotation: only a write that another task could observe is an error.
 - `parallel` and `concurrent` are accepted as file-level statements.
 - `Mutex` and `RwLock` may cross `spawn`, not `Thread.run` or `parallel`.
+- `Timer.after` and `Timer.every`, like `spawn`, are written inside a
+  `concurrent` block or in the top-level statements of the entry file.
+- A handle that a `concurrent` block binds can be waited for or cancelled after
+  the block. Waiting for it, or transferring a resource, in a loop turn that may
+  run again is an error.
 
 Commands and permissions:
 
@@ -58,6 +66,8 @@ Commands and permissions:
   a generic class may hold `Array`, `List`, `Set`, and `Map` fields of its type
   parameters.
 - The pipe operator: `value |> step(argument)`.
+- A lambda may omit the types that its context gives:
+  `list.map((x) => x * 2)`.
 - The formatter and the language server format a range of a file.
 - `spawn` names a method where a member name is expected.
 - An installable folder for macOS with the compiler and its library.
