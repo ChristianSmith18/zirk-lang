@@ -3003,6 +3003,10 @@ struct Checker<'a> {
     /// *something* in this stretch of code throw a type nothing here
     /// catches" is answerable without tracking exactly which statement.
     pending_throws: Vec<Type>,
+    /// What each collection operation throws because of the function it was
+    /// given: the type, the argument, the operation and the function's name.
+    /// Only the diagnostic of an uncovered one reads it.
+    callback_throws: Vec<(Type, Span, String, String)>,
     /// The declared type of the innermost active `catch`, if the statement
     /// being checked is (transitively) inside one — what a bare `throw;`
     /// rethrows (roadmap Phase 4b). `None` outside any `catch`, which is
@@ -4161,6 +4165,7 @@ impl<'a> Checker<'a> {
             recursive_binding: None,
             current_throws: Vec::new(),
             pending_throws: Vec::new(),
+            callback_throws: Vec::new(),
             catch_type: None,
             type_params: Vec::new(),
             allow_generic_function_params: false,
@@ -24290,6 +24295,26 @@ impl<'a> Checker<'a> {
                 continue;
             }
             let type_name = self.name(thrown);
+            let from_callback = self.callback_throws.iter().find(|(ty, argument, ..)| {
+                *ty == thrown
+                    && argument.file == at.file
+                    && at.start <= argument.start
+                    && argument.end <= at.end
+            });
+            if let Some((_, argument, operation, callback)) = from_callback.cloned() {
+                self.error(
+                    codes::UNCAUGHT_THROW,
+                    argument,
+                    format!("`{type_name}` escapes `{name}` uncaught"),
+                    format!(
+                        "`{operation}` runs {callback}, which throws `{type_name}`, and it throws what its callback throws"
+                    ),
+                    Some(format!(
+                        "catch it in a `try` around the `{operation}` call, or add `throws {type_name}` to `{name}`"
+                    )),
+                );
+                continue;
+            }
             self.error(
                 codes::UNCAUGHT_THROW,
                 at,
@@ -24297,6 +24322,36 @@ impl<'a> Checker<'a> {
                 "an explicit exception must be caught or declared",
                 Some(format!("catch it in a `try`, or add `throws {type_name}`")),
             );
+        }
+    }
+
+    /// A collection operation throws what the function it is given declares,
+    /// at the call that receives the function.
+    fn throw_from_callback(&mut self, callback: Type, argument: &Expr, operation: &str) {
+        let Base::Function(id) = callback.base else {
+            return;
+        };
+        let Some(throws) = self
+            .fn_types
+            .get(id as usize)
+            .map(|shape| shape.throws.clone())
+        else {
+            return;
+        };
+        let callback = match argument {
+            Expr::Path(path) => format!("`{}`", path.name),
+            Expr::Field(field) => format!("`{}`", field.name.name),
+            Expr::Lambda(_) => "this lambda".to_string(),
+            _ => "this function".to_string(),
+        };
+        for thrown in throws {
+            self.pending_throws.push(thrown);
+            self.callback_throws.push((
+                thrown,
+                argument.span(),
+                operation.to_string(),
+                callback.clone(),
+            ));
         }
     }
 
@@ -34833,6 +34888,7 @@ impl<'a> Checker<'a> {
             shape.returns,
             false,
         );
+        self.throw_from_callback(thunk, &expr.args[1].value, "Parallel.each");
 
         // `Parallel.each` is pure CPU work: legal even nested inside a
         // `parallel` region (design D5's "Nested `parallel` regions" —
@@ -35007,6 +35063,11 @@ impl<'a> Checker<'a> {
         } else {
             Type::of(Base::List(self.intern_list_type(shape.returns)))
         };
+
+        // A settled collection keeps each failure in its own outcome.
+        if !settled {
+            self.throw_from_callback(callback, &expr.args[1].value, "Concurrent.each");
+        }
 
         self.concurrent_each_plans.insert(
             expr.span,
@@ -35641,12 +35702,9 @@ impl<'a> Checker<'a> {
                     return Some(Type::UNKNOWN);
                 }
                 let callback = self.check_expr(&expr.args[0].value);
-                let Some(result) = self.check_sequence_callback(
-                    callback,
-                    &[element],
-                    expr.args[0].value.span(),
-                    "map",
-                ) else {
+                let Some(result) =
+                    self.check_sequence_callback(callback, &[element], &expr.args[0].value, "map")
+                else {
                     return Some(Type::UNKNOWN);
                 };
                 // Array results use a temporary growable list during
@@ -35678,7 +35736,7 @@ impl<'a> Checker<'a> {
                 let result = self.check_sequence_callback(
                     callback,
                     &[element],
-                    expr.args[0].value.span(),
+                    &expr.args[0].value,
                     "filter",
                 );
                 self.require_sequence_return(
@@ -35701,7 +35759,7 @@ impl<'a> Checker<'a> {
                 let result = self.check_sequence_callback(
                     callback,
                     &[element],
-                    expr.args[0].value.span(),
+                    &expr.args[0].value,
                     "for_each",
                 );
                 self.require_sequence_return(
@@ -35722,7 +35780,7 @@ impl<'a> Checker<'a> {
                 let result = self.check_sequence_callback(
                     callback,
                     &[identity, element],
-                    expr.args[1].value.span(),
+                    &expr.args[1].value,
                     "reduce",
                 );
                 if let Some(result) = result
@@ -36021,9 +36079,10 @@ impl<'a> Checker<'a> {
         &mut self,
         callback: Type,
         params: &[Type],
-        span: Span,
+        argument: &Expr,
         method: &str,
     ) -> Option<Type> {
+        let span = argument.span();
         let Base::Function(id) = callback.base else {
             if !callback.is_unknown() {
                 self.error(
@@ -36053,6 +36112,7 @@ impl<'a> Checker<'a> {
             );
             return None;
         }
+        self.throw_from_callback(callback, argument, method);
         Some(shape.returns)
     }
 
@@ -36195,12 +36255,8 @@ impl<'a> Checker<'a> {
                     return Some(Type::UNKNOWN);
                 }
                 let callback = self.check_expr(&expr.args[0].value);
-                let result = self.check_sequence_callback(
-                    callback,
-                    &[element],
-                    expr.args[0].value.span(),
-                    "map",
-                )?;
+                let result =
+                    self.check_sequence_callback(callback, &[element], &expr.args[0].value, "map")?;
                 self.intern_array_type(result);
                 Some(Type::of(Base::List(self.intern_list_type(result))))
             }
@@ -36213,7 +36269,7 @@ impl<'a> Checker<'a> {
                 let result = self.check_sequence_callback(
                     callback,
                     &[element],
-                    expr.args[0].value.span(),
+                    &expr.args[0].value,
                     "filter",
                 );
                 self.require_sequence_return(
@@ -36233,7 +36289,7 @@ impl<'a> Checker<'a> {
                 let result = self.check_sequence_callback(
                     callback,
                     &[element],
-                    expr.args[0].value.span(),
+                    &expr.args[0].value,
                     "for_each",
                 );
                 self.require_sequence_return(
@@ -36254,7 +36310,7 @@ impl<'a> Checker<'a> {
                 self.check_sequence_callback(
                     callback,
                     &[identity, element],
-                    expr.args[1].value.span(),
+                    &expr.args[1].value,
                     "reduce",
                 );
                 self.require_associative_parallel_reduce(expr, field);

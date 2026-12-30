@@ -115,6 +115,7 @@ const EXCLUDED: &[(&str, &str)] = &[
     ("parallel_errors", "`parallel` regions"),
     ("parallel_for", "`parallel` regions"),
     ("parallel_plain_captures", "`parallel` regions"),
+    ("collections_callback_throws_parallel", "`parallel` regions"),
     ("application_spawn_service_capacity_catch", "ServiceReady"),
     ("application_spawn_service_lambda", "ServiceStart"),
     ("application_spawn_service_named", "ServiceReady"),

@@ -653,6 +653,7 @@ impl Checker<'_> {
         for (index, argument) in expr.args.iter().enumerate() {
             let expected = parameters[index + 1];
             let actual = arguments[index];
+            self.throw_from_callback(actual, &argument.value, written);
             let callback = matches!(
                 (expected.base, actual.base),
                 (Base::Function(_), Base::Function(_))

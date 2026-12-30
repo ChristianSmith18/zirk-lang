@@ -163,6 +163,9 @@ inmut squares: List<Int32> =(1 ..= 3)
 .collect();
 ```
 
+A transformation throws what its function declares, at that call: see
+[exceptions](../15-errors/04-exceptions.md#callbacks-of-collection-operations).
+
 ## When to choose a list
 
 - Choose `List<T>` when the number of elements changes at runtime.
