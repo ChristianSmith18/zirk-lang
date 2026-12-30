@@ -8731,6 +8731,21 @@ impl<'a> FunctionLowering<'a> {
                 return value;
             }
 
+            // A reference read as a wider type keeps its object, but absence
+            // has to be carried over rather than wrapped as a value.
+            if let IrType::Nullable(from) = actual
+                && matches!(
+                    from,
+                    Nullable::Object(_) | Nullable::Contract(_) | Nullable::ObjectAny
+                )
+                && matches!(
+                    base,
+                    Nullable::Object(_) | Nullable::Contract(_) | Nullable::ObjectAny
+                )
+            {
+                return self.widen_nullable_reference(value, from, base, expr.span());
+            }
+
             // A bare `T` widens to `T?` by wrapping; a subclass or contract
             // implementation additionally needs its declared type retagged
             // first, and a narrower integer needs its bits actually
@@ -8849,11 +8864,71 @@ impl<'a> FunctionLowering<'a> {
         value
     }
 
+    /// `value`, a reference that may be absent, as one of the wider type
+    /// `base` may be.
+    fn widen_nullable_reference(
+        &mut self,
+        value: Operand,
+        from: Nullable,
+        base: Nullable,
+        span: Span,
+    ) -> Operand {
+        let source = IrType::Nullable(from);
+        let expected = IrType::Nullable(base);
+        let slot = self.spill(value, source, span);
+        let result = self.declare_slot("<widened>", expected, span);
+        let held = self.emit(InstKind::Load(slot), source, span);
+        let absent = self.emit(InstKind::IsNull(held), IrType::Boolean, span);
+        let empty = self.new_block();
+        let full = self.new_block();
+        let join = self.new_block();
+        self.terminate(Terminator::Branch {
+            condition: absent,
+            then_block: empty,
+            else_block: full,
+        });
+        self.current = empty;
+        let null = self.emit(InstKind::NullValue(base), expected, span);
+        self.emit_effect(InstKind::Store(result, null), span);
+        self.terminate(Terminator::Jump(join));
+        self.current = full;
+        let held = self.emit(InstKind::Load(slot), source, span);
+        let present = self.emit(InstKind::Unwrap(held), from.inner(), span);
+        if matches!(base, Nullable::Contract(_)) && matches!(from, Nullable::Object(_)) {
+            // As for a class value that cannot be absent.
+            let open = self.emit(InstKind::Retype(present), IrType::ObjectAny, span);
+            self.emit(
+                InstKind::ObjectSeal { object: open },
+                IrType::Int(IntWidth::I32),
+                span,
+            );
+        }
+        let value = self.emit(InstKind::Retype(present), base.inner(), span);
+        let value = self.emit(InstKind::Wrap { base, value }, expected, span);
+        self.emit_effect(InstKind::Store(result, value), span);
+        self.terminate(Terminator::Jump(join));
+        self.current = join;
+        self.emit(InstKind::Load(result), expected, span)
+    }
+
     fn contract_object_requirements(&self, contract: u32) -> Vec<ObjectConformanceRequirement> {
-        let contract = &self.checked.contracts[contract as usize];
-        let mut requirements: Vec<_> = contract
-            .properties
-            .iter()
+        // What the contract extends is part of it.
+        let mut contracts = vec![contract];
+        let mut next = 0;
+        while next < contracts.len() {
+            for link in &self.checked.contracts[contracts[next] as usize].implements {
+                if !contracts.contains(&link.contract) {
+                    contracts.push(link.contract);
+                }
+            }
+            next += 1;
+        }
+        let contracts = contracts
+            .into_iter()
+            .map(|id| &self.checked.contracts[id as usize]);
+        let mut requirements: Vec<_> = contracts
+            .clone()
+            .flat_map(|contract| &contract.properties)
             .map(|property| {
                 let tag = self.ir_type(property.ty).dynamic_tag().unwrap_or(0);
                 ObjectConformanceRequirement {
@@ -8863,9 +8938,8 @@ impl<'a> FunctionLowering<'a> {
             })
             .collect();
         requirements.extend(
-            contract
-                .methods
-                .iter()
+            contracts
+                .flat_map(|contract| &contract.methods)
                 .filter(|method| !method.is_static)
                 .map(|method| ObjectConformanceRequirement {
                     key: method.name.clone(),
