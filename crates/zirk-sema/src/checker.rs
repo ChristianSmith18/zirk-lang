@@ -26666,7 +26666,10 @@ impl<'a> Checker<'a> {
                 CollectionElement::Spread(s) => {
                     let item_ty = self.check_expr(&s.expr);
                     match self.element_type_of(item_ty) {
-                        Some(spread_element) => spread_element,
+                        Some(spread_element) => {
+                            self.prepare_spread(item_ty, spread_element, s.expr.span());
+                            spread_element
+                        }
                         None => {
                             let found = self.name(item_ty);
                             self.error(
@@ -33688,7 +33691,11 @@ impl<'a> Checker<'a> {
         if !arg.is_spread {
             return self.range_element_type(checked).unwrap_or(checked);
         }
-        self.element_type_of(checked).unwrap_or_else(|| {
+        if let Some(element) = self.element_type_of(checked) {
+            self.prepare_spread(checked, element, arg.value.span());
+            return element;
+        }
+        {
             let found = self.name(checked);
             self.error(
                 codes::NOT_ITERABLE,
@@ -33698,7 +33705,7 @@ impl<'a> Checker<'a> {
                 None,
             );
             Type::UNKNOWN
-        })
+        }
     }
 
     /// `Array<T>(capacity)` — the element type is taken from the expected
@@ -40472,6 +40479,7 @@ impl<'a> Checker<'a> {
                 };
                 match self.element_type_of(*actual) {
                     Some(element) => {
+                        self.prepare_spread(*actual, element, arg.value.span());
                         let expected = fn_type.params[variadic_index];
                         self.expect_assignable(
                             expected,
@@ -42264,6 +42272,7 @@ impl<'a> Checker<'a> {
                     );
                     continue;
                 };
+                self.prepare_spread(ty, element, arg.value.span());
                 if arg.name.is_some() {
                     self.error(
                         codes::WRONG_ARGUMENT_COUNT,

@@ -216,9 +216,7 @@ impl Checker<'_> {
 
     /// Accepts an `Array`, `List`, `Range` or `Iterator` where `Iterable<T>`
     /// is expected: the value is held, not copied, by a small object of the
-    /// pipeline whose `iterator()` reads it as `for` does. Recorded as a call
-    /// of the pipeline function that builds that object, at an empty span of
-    /// its own, so it is specialized like any other.
+    /// pipeline whose `iterator()` reads it as `for` does.
     pub(super) fn adapt_to_iterable(&mut self, expected: Type, actual: Type, span: Span) -> bool {
         let Some(element) = self.iterable_element(expected) else {
             return false;
@@ -226,14 +224,41 @@ impl Checker<'_> {
         let Some((family, found)) = self.iterable_source(actual) else {
             return false;
         };
-        if found != element {
+        found == element
+            && self.record_adapter(&format!("__zirk_iterable_of_{family}"), element, span)
+    }
+
+    /// Makes the source of a spread one that lowering can copy from. An
+    /// `Iterable<T>` has no length, so it is first read into a `List<T>`
+    /// through its iterator, when the spread is evaluated.
+    pub(super) fn prepare_spread(&mut self, source: Type, element: Type, span: Span) {
+        let unsupported = match source.base {
+            Base::Class(_) | Base::ContractInstance(_) => {
+                !self.record_adapter("__zirk_list_of_iterable", element, span)
+            }
+            Base::String | Base::Set(_) | Base::Map(_) => true,
+            _ => false,
+        };
+        if unsupported {
+            let found = self.name(source);
+            self.error(
+                codes::NOT_LOWERED,
+                span,
+                format!("spreading a `{found}` is not compilable yet"),
+                "its values cannot be copied into another collection",
+                Some("add them one by one in a `for` loop".into()),
+            );
+        }
+    }
+
+    /// Records that the value of the expression at `span` goes through the
+    /// pipeline function `function`, as a generic call so it is specialized
+    /// like any other. `false` when the program does not carry that function.
+    fn record_adapter(&mut self, function: &str, element: Type, span: Span) -> bool {
+        if !self.pipeline_declares(function) {
             return false;
         }
-        let function = format!("__zirk_iterable_of_{family}");
-        if !self.pipeline_declares(&function) {
-            return false;
-        }
-        let signature = self.functions[&function].clone();
+        let signature = self.functions[function].clone();
         let substitution: HashMap<u32, Type> = signature
             .type_params
             .iter()
@@ -244,6 +269,7 @@ impl Checker<'_> {
             .iter()
             .map(|parameter| self.substitute(parameter.ty, &substitution))
             .collect();
+        // At an empty span of its own, where the source has no call.
         let call = Span::in_file(span.file, span.start, span.start);
         self.generic_call_substitutions.insert(
             call,
