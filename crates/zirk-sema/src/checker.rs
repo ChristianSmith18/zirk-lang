@@ -1350,8 +1350,8 @@ pub struct CheckedProgram {
     /// program lays out alike.
     pub has_fixed_lengths: bool,
     /// Arrays taken into a position declared `T[n]`, by the span of the
-    /// expression: the value is `n`.
-    pub array_fits: HashMap<Span, u32>,
+    /// expression: `n`, and whether `T` has a default to fill with.
+    pub array_fits: HashMap<Span, (u32, bool)>,
     /// Calls inside the bundled pipeline that lowering replaces.
     pub pipeline_intrinsics: HashSet<Span>,
     /// The resolved type of each `match` scrutinee, keyed by the match's span.
@@ -3006,7 +3006,7 @@ struct Checker<'a> {
     /// See [`CheckedProgram::pipeline_calls`].
     pipeline_calls: HashMap<Span, String>,
     iterable_adapters: HashMap<Span, Span>,
-    array_fits: HashMap<Span, u32>,
+    array_fits: HashMap<Span, (u32, bool)>,
     has_fixed_lengths: bool,
     /// How many elements each array literal writes, where those are all of
     /// its elements.
@@ -27438,7 +27438,8 @@ impl<'a> Checker<'a> {
                 Some(format!("give all {length} elements")),
             );
         }
-        self.array_fits.insert(span, length);
+        let fillable = self.array_types[id as usize].has_default();
+        self.array_fits.insert(span, (length, fillable));
     }
 
     /// `(a, b, ...)` — a tuple literal (roadmap Phase 3b).

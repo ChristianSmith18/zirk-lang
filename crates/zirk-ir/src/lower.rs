@@ -12766,8 +12766,8 @@ impl<'a> FunctionLowering<'a> {
 
     fn lower_expr(&mut self, expr: &ast::Expr) -> Operand {
         let value = self.lower_expr_as_written(expr);
-        if let Some(&length) = self.checked.array_fits.get(&expr.span()) {
-            return self.lower_array_fit(value, length, expr.span());
+        if let Some(&fit) = self.checked.array_fits.get(&expr.span()) {
+            return self.lower_array_fit(value, fit, expr.span());
         }
         match self.checked.iterable_adapters.get(&expr.span()) {
             Some(&call) => self.lower_iterable_adapter(value, call, expr.span()),
@@ -12777,9 +12777,9 @@ impl<'a> FunctionLowering<'a> {
 
     /// Takes `value`, an array or a nullable one, into a position declared
     /// `T[length]`.
-    fn lower_array_fit(&mut self, value: Operand, length: u32, span: Span) -> Operand {
+    fn lower_array_fit(&mut self, value: Operand, declared: (u32, bool), span: Span) -> Operand {
         match self.type_of_operand(value) {
-            ty @ IrType::Array(id) => self.lower_present_array_fit(value, id, length, ty, span),
+            ty @ IrType::Array(id) => self.lower_present_array_fit(value, id, declared, ty, span),
             ty @ IrType::Nullable(Nullable::Array(id)) => {
                 let held = self.spill(value, ty, span);
                 let value = self.emit(InstKind::Load(held), ty, span);
@@ -12795,7 +12795,7 @@ impl<'a> FunctionLowering<'a> {
                 let value = self.emit(InstKind::Load(held), ty, span);
                 let present = self.emit(InstKind::Unwrap(value), IrType::Array(id), span);
                 let fitted =
-                    self.lower_present_array_fit(present, id, length, IrType::Array(id), span);
+                    self.lower_present_array_fit(present, id, declared, IrType::Array(id), span);
                 let wrapped = self.emit(
                     InstKind::Wrap {
                         base: Nullable::Array(id),
@@ -12820,21 +12820,12 @@ impl<'a> FunctionLowering<'a> {
         &mut self,
         value: Operand,
         id: u32,
-        length: u32,
+        (length, fillable): (u32, bool),
         ty: IrType,
         span: Span,
     ) -> Operand {
         let index_ty = IrType::Int(IntWidth::U64);
         let element = self.module.array_types[id as usize];
-        let fillable = matches!(
-            element,
-            IrType::Int(_)
-                | IrType::Float(_)
-                | IrType::Decimal
-                | IrType::Boolean
-                | IrType::String
-                | IrType::Nullable(_)
-        );
         let held = self.spill(value, ty, span);
         let value = self.emit(InstKind::Load(held), ty, span);
         let found = self.emit(InstKind::ArrayLength(value), index_ty, span);
