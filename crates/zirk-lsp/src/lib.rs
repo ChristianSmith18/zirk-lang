@@ -5632,6 +5632,47 @@ mod tests {
     }
 
     #[test]
+    fn a_piped_value_takes_the_first_parameter_in_hints_and_signature_help() {
+        let path = scratch("piped-call-signature").join("main.zrk");
+        let source = "fn add(value: Int32, extra: Int32): Int32 { return value + extra; }\n\
+                      fn main(): Void { inmut total = 1 |> add(2); }\n";
+        fs::write(&path, source).unwrap();
+        let analysis = analyze(&path, source);
+        let frontend = analysis
+            .frontend
+            .as_ref()
+            .expect("a piped call checks like any call");
+        let query = IdeSnapshot::new(1, &frontend.sources, &frontend.checked.semantic_index);
+        let offset = source.find("add(2)").unwrap() as u32 + "add(".len() as u32;
+        let (line, character) = frontend.sources.entry().line_column_utf16(offset);
+        let position = IdePosition { line, character };
+
+        let help = query
+            .signature_help(FileId::ENTRY, position)
+            .expect("signature help inside a piped call");
+        assert_eq!(help.active_parameter, 1);
+
+        let hints = query.parameter_hints(
+            FileId::ENTRY,
+            zirk_ide::TextRange {
+                start: IdePosition {
+                    line: 0,
+                    character: 0,
+                },
+                end: IdePosition {
+                    line: 2,
+                    character: 0,
+                },
+            },
+        );
+        let labels = hints
+            .iter()
+            .map(|hint| hint.label.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(labels, ["extra:"]);
+    }
+
+    #[test]
     fn signature_help_survives_nested_and_incomplete_argument_lists() {
         let fixture =
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/semantic-workspace");

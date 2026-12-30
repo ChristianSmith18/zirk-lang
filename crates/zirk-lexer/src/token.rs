@@ -538,19 +538,9 @@ pub enum TokenKind {
 impl TokenKind {
     /// Roadmap phase in which the operator arrives, used by the diagnostic.
     ///
-    /// Returns `None` for operators the subset already implements.
+    /// Every operator the lexer produces is implemented, so there is none.
     pub const fn phase(&self) -> Option<Phase> {
-        use TokenKind::*;
-        Some(match self {
-            // The pipe belongs to the functional style, not to the objects of
-            // Phase 3 it used to be filed under.
-            PipeGt => Phase::SEVEN_B,
-            // `**` / `**=` are part of the implemented subset (Phase 3b,
-            // `exponentiation-operator`): the parser desugars `a ** b` to
-            // `a.pow(b)` over the numeric families, and a negative literal
-            // exponent widens an integer base to exact `Float`.
-            _ => return None,
-        })
+        None
     }
 
     /// Description used in diagnostics.

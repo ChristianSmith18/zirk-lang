@@ -173,6 +173,10 @@ fn normalize_indentation(source: &str) -> String {
     // variants, record fields, and match arms keep their own level even
     // though their neighbours end in commas.
     let mut stack: Vec<u8> = Vec::new();
+    // A line that starts with `|>` sits one level under its statement, and so
+    // does everything it leaves open. Each entry is the delimiter height such
+    // a line started at.
+    let mut pipes: Vec<usize> = Vec::new();
     let mut triple_quoted = false;
     let mut output = Vec::new();
     for line in source.lines() {
@@ -196,13 +200,19 @@ fn normalize_indentation(source: &str) -> String {
                 .last()
                 .is_some_and(|previous| previous.trim_end().ends_with('='));
         let continuation = matches!(stack.last(), Some(b'(' | b'['));
+        let pipe = trimmed.starts_with("|>");
+        let shift = pipes.len() + usize::from(pipe);
         let indentation = if (continuation || triple_continuation) && !closing_delimiter {
-            " ".repeat((depth + 1) * INDENT_WIDTH)
+            " ".repeat((depth + 1 + shift) * INDENT_WIDTH)
         } else {
-            " ".repeat(depth.saturating_sub(usize::from(closing_brace)) * INDENT_WIDTH)
+            " ".repeat((depth + shift).saturating_sub(usize::from(closing_brace)) * INDENT_WIDTH)
         };
         output.push(format!("{indentation}{trimmed}"));
+        if pipe {
+            pipes.push(stack.len());
+        }
         let deltas = delimiter_deltas(trimmed, triple_quoted, &mut stack);
+        pipes.retain(|&height| height < stack.len());
         if deltas.toggles_triple {
             triple_quoted = !triple_quoted;
         }
@@ -440,6 +450,7 @@ fn token_gap(
     }
     if matches!(next, LParen) {
         return match previous {
+            PipeGt => " ",
             Keyword(
                 zirk_lexer::Keyword::This
                 | zirk_lexer::Keyword::Super
@@ -1278,6 +1289,17 @@ fn canonical_literal(text: &str, start: usize, end: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_broken_pipeline_is_indented_under_its_statement() {
+        let source = "fn main(): Void {\n    inmut x = items\n        |> map((v: Int32): Int32 => {\n            return v;\n        })\n        |> add(\n            2,\n        );\n    x |> (identity);\n}\n";
+        assert_eq!(format("pipe.zrk", source).unwrap(), source);
+        let ragged = source
+            .replace("        |>", "|>")
+            .replace("            return", "return")
+            .replace("x |> (identity)", "x|>(identity)");
+        assert_eq!(format("pipe.zrk", &ragged).unwrap(), source);
+    }
 
     #[test]
     fn a_keyword_naming_a_member_keeps_its_parentheses() {

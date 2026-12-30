@@ -20,7 +20,7 @@ const DEBUG_MAX_DEPTH: usize = 4;
 const EXECUTION_SLICE: u64 = 1;
 
 fn main() {
-    if let Err(error) = serve(io::stdin(), io::stdout()) {
+    if let Err(error) = zirk_cli::on_compiler_stack(|| serve(io::stdin(), io::stdout())) {
         eprintln!("zirk-dap: {error}");
         std::process::exit(1);
     }
