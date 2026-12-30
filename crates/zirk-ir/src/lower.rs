@@ -12732,7 +12732,6 @@ impl<'a> FunctionLowering<'a> {
             watch_scope_depth: self.watch_scopes.len(),
             releases_shutdown: false,
             closes: Some(slot),
-            names: self.scopes.clone(),
             pushed_at,
         });
     }
