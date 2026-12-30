@@ -67,6 +67,8 @@ Commands and permissions:
   them from `std.io::stdout`.
 - A second interrupt ends a program that is still shutting down.
 - Programs for macOS on ARM need an M1 or later.
+- `zirk package create` and `zirk publish` warn about a dependency named by a
+  path, which does not travel with the package.
 - A `.zpkg` built by an earlier version is refused; build the package again.
 
 ### Added
