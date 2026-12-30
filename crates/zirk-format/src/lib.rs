@@ -685,6 +685,9 @@ fn normalize_token_spacing(source: &str, tokens: &[zirk_lexer::Token]) -> String
     output
 }
 
+/// How many tokens a type argument list may span and still be read as one.
+const LONGEST_TYPE_ARGUMENT_LIST: usize = 512;
+
 /// The indices of the `<`, `>` and `>>` tokens that delimit type arguments or
 /// parameters, which stay closed up, unlike comparisons and shifts.
 fn type_argument_delimiters(tokens: &[&zirk_lexer::Token]) -> HashSet<usize> {
@@ -717,8 +720,10 @@ fn type_argument_list(tokens: &[&zirk_lexer::Token], open: usize) -> Option<Vec<
             _ => false,
         });
     let mut found = Vec::new();
-    let (mut angles, mut parens, mut braces) = (0usize, 0usize, 0usize);
-    for index in open..tokens.len() {
+    let (mut angles, mut parens, mut brackets, mut braces) = (0usize, 0usize, 0usize, 0usize);
+    // Every `<` starts a scan, so one that reads on and on is given up: the
+    // whole stays linear in the length of the file.
+    for index in open..tokens.len().min(open + LONGEST_TYPE_ARGUMENT_LIST) {
         match tokens[index].kind {
             Lt => {
                 angles += 1;
@@ -753,9 +758,10 @@ fn type_argument_list(tokens: &[&zirk_lexer::Token], open: usize) -> Option<Vec<
             }
             RBrace => braces = braces.checked_sub(1)?,
             Colon | Semicolon if braces > 0 => {}
+            LBracket => brackets += 1,
+            RBracket => brackets = brackets.checked_sub(1)?,
             Identifier(_) | Keyword(_) | Str(_) | InterpolatedStr(_) | Integer(_) | Comma | Dot
-            | ColonColon | Question | Pipe | Amp | LBracket | RBracket | FatArrow | Assign
-            | DotDotDot => {}
+            | ColonColon | Question | Pipe | Amp | FatArrow | Assign | DotDotDot => {}
             _ => return None,
         }
     }
@@ -1816,6 +1822,23 @@ mod tests {
             .replace("c > (d)", "c >(d)")
             .replace("e > (f)", "e >(f)");
         assert_eq!(format("compare.zrk", &tight).unwrap(), source);
+    }
+
+    #[test]
+    fn many_comparisons_in_one_list_format_in_linear_time() {
+        let time = |elements: usize| {
+            let source = format!(
+                "fn main(): Void {{\n    inmut x = [{}];\n}}\n",
+                vec!["a < b"; elements].join(", ")
+            );
+            let start = std::time::Instant::now();
+            format("long.zrk", &source).unwrap();
+            start.elapsed()
+        };
+        // A scan per `<` that ran to the end of the file would take four
+        // times as long for twice the elements, and seconds here.
+        let (short, long) = (time(10_000), time(20_000));
+        assert!(long < short * 3, "{short:?} then {long:?}");
     }
 
     #[test]
