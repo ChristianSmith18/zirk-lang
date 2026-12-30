@@ -595,6 +595,16 @@ pub unsafe extern "C" fn zirk_rt_list_add(
     unsafe { bump_version(list) };
 }
 
+/// Makes room for `capacity` elements at once, so that adding them does not
+/// allocate.
+///
+/// # Safety
+///
+/// `list` must be a rooted, live list of references.
+pub(crate) unsafe fn reserve_references(list: *mut c_void, capacity: usize) {
+    unsafe { grow_buffer(list, capacity, WORD, WORD, true) };
+}
+
 /// The elements of a list of references.
 ///
 /// # Safety

@@ -7481,6 +7481,10 @@ async fn parse_incoming_request(
     if refused_before_sending {
         return Err(HttpRuntimeError::BodyTooLarge);
     }
+    // Nothing is left to wait for, so no limit has to be watched.
+    if body.is_end_stream() && parsed.headers.get("content-encoding").is_none() {
+        return Ok(parsed);
+    }
     // A body over the limit is still read, and thrown away, up to the fixed
     // bound: closing with unread data could lose the 413.
     let mut received = 0_usize;

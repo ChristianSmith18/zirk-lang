@@ -1865,6 +1865,11 @@ impl Executor {
     }
 
     fn wake_expired_timers(&mut self) {
+        // Every turn comes here, and most programs have no timer to compare
+        // the clock with.
+        if self.timers.peek_deadline().is_none() {
+            return;
+        }
         for (_timer, payload) in self.timers.poll_expired(Instant::now()) {
             let waiter = TaskId::from_bits(payload);
             self.make_ready(waiter);

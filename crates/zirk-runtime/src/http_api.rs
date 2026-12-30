@@ -217,6 +217,9 @@ pub unsafe extern "C" fn zirk_http_route_match(
         (&mut current as *mut *mut c_void).cast(),
     ];
     unsafe { crate::zirk_rt_push_frame(roots.as_mut_ptr(), roots.len() as i64) };
+    if !values.is_empty() {
+        unsafe { crate::list::reserve_references(list, values.len()) };
+    }
     for value in values {
         current = crate::string::alloc_owned(&value);
         unsafe {
@@ -2259,6 +2262,19 @@ fn decode_response_headers(encoded: &[u8]) -> Result<Headers, i32> {
     decode_headers(encoded, false)
 }
 
+/// The fields that the server or the client writes itself.
+const FRAMING_FIELDS: [&str; 9] = [
+    "content-length",
+    "transfer-encoding",
+    "connection",
+    "keep-alive",
+    "proxy-connection",
+    "upgrade",
+    "trailer",
+    "te",
+    "host",
+];
+
 fn decode_headers(encoded: &[u8], reject_framing: bool) -> Result<Headers, i32> {
     if encoded.len() < 4 {
         return Err(3);
@@ -2281,18 +2297,9 @@ fn decode_headers(encoded: &[u8], reject_framing: bool) -> Result<Headers, i32> 
         let name = std::str::from_utf8(encoded.get(cursor..name_end).ok_or(3)?).map_err(|_| 3)?;
         let value = encoded.get(name_end..value_end).ok_or(3)?;
         if reject_framing
-            && matches!(
-                name.to_ascii_lowercase().as_str(),
-                "content-length"
-                    | "transfer-encoding"
-                    | "connection"
-                    | "keep-alive"
-                    | "proxy-connection"
-                    | "upgrade"
-                    | "trailer"
-                    | "te"
-                    | "host"
-            )
+            && FRAMING_FIELDS
+                .iter()
+                .any(|field| name.eq_ignore_ascii_case(field))
         {
             return Err(3);
         }
