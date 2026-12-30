@@ -439,6 +439,7 @@ mod tests {
     /// that are not externs: code generation calls them itself. The native-call
     /// check is here because only the consumer may add it.
     const NOT_DECLARED_BY_LOWERING: &[&str] = &[
+        "zirk_rt_json_tape_value",
         "zirk_rt_json_write_value",
         "zirk_rt_list_remove_value",
         "zirk_rt_native_call_check",

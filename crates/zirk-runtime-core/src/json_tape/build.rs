@@ -1,6 +1,6 @@
 //! Indexing a value that already is in memory, part by part.
 
-use super::{HEADER, Kind, LINEAR_KEYS, MAX_NODES, Record, Records};
+use super::{Kind, LINEAR_KEYS, MAX_NODES, Record, Records};
 
 /// What a value left behind for the next one is dropped above this size.
 const KEPT_BYTES: usize = 64 * 1024;
@@ -8,7 +8,6 @@ const KEPT_BYTES: usize = 64 * 1024;
 /// Makes the block of a value from its parts, in document order. It can be
 /// used again after [`Builder::finish`], which saves asking for memory for
 /// each of many small values.
-#[derive(Default)]
 pub struct Builder {
     records: Records,
     text: String,
@@ -16,6 +15,18 @@ pub struct Builder {
     open: Vec<(usize, usize)>,
     key: (u32, u32),
     failed: bool,
+}
+
+impl Default for Builder {
+    fn default() -> Self {
+        Self {
+            records: Records::together(),
+            text: String::new(),
+            open: Vec::new(),
+            key: (0, 0),
+            failed: false,
+        }
+    }
 }
 
 impl Builder {
@@ -117,20 +128,21 @@ impl Builder {
     /// missing, and gets ready for another value.
     pub fn finish<R>(&mut self, take: impl FnOnce(&[u8]) -> R) -> Option<R> {
         let good = !self.failed && self.open.is_empty() && self.records.len() > 0;
-        let result = good
-            .then(|| self.records.finish(0, &self.text))
-            .flatten()
-            .map(|()| take(&self.records.0));
+        let result = good.then(|| self.records.finish(0)).flatten().map(|()| {
+            let block = &mut self.records.pages[0];
+            block.extend_from_slice(self.text.as_bytes());
+            take(block)
+        });
         self.clear();
         result
     }
 
     /// Forgets an unfinished value.
     pub fn clear(&mut self) {
-        if self.records.0.capacity() > KEPT_BYTES || self.text.capacity() > KEPT_BYTES {
+        if self.records.pages[0].capacity() > KEPT_BYTES || self.text.capacity() > KEPT_BYTES {
             *self = Self::default();
         }
-        self.records.0.truncate(HEADER);
+        self.records.clear();
         self.text.clear();
         self.open.clear();
         self.key = (0, 0);

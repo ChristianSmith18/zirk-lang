@@ -3774,9 +3774,10 @@ fn encode_text(text: &str, encoding: u64) -> Result<Vec<u8>, FsError> {
     }
 }
 
-fn decode_text(bytes: &[u8], encoding: u64) -> Result<String, FsError> {
+fn decode_text(bytes: impl Into<Vec<u8>>, encoding: u64) -> Result<String, FsError> {
+    let bytes = bytes.into();
     match encoding {
-        0 => String::from_utf8(bytes.to_vec()).map_err(|_| FsError::Decoding),
+        0 => String::from_utf8(bytes).map_err(|_| FsError::Decoding),
         1 => Ok(bytes.iter().map(|byte| char::from(*byte)).collect()),
         2 | 3 => {
             if !bytes.len().is_multiple_of(2) {
@@ -4402,7 +4403,7 @@ unsafe fn execute(operation: i32, args: &[i64]) -> Result<FilesystemOut, FsError
                 if operation == FILE_READ_BYTES_ASYNC {
                     Ok(AsyncFileValue::Bytes(bytes))
                 } else {
-                    Ok(AsyncFileValue::Text(decode_text(&bytes, encoding)?))
+                    Ok(AsyncFileValue::Text(decode_text(bytes, encoding)?))
                 }
             })?;
             match output {
@@ -4559,7 +4560,7 @@ unsafe fn execute(operation: i32, args: &[i64]) -> Result<FilesystemOut, FsError
             if operation == FILE_READ_BYTES {
                 Ok(output_bytes(&bytes))
             } else {
-                Ok(output_string(&decode_text(&bytes, encoding)?))
+                Ok(output_string(&decode_text(bytes, encoding)?))
             }
         }
         FILE_WRITE_BYTES | FILE_WRITE_TEXT => {
@@ -5404,7 +5405,7 @@ mod tests {
         assert_eq!(decode_text(b"\xff", 1).unwrap(), "ÿ");
         assert_eq!(encode_text("é", 1).unwrap(), vec![0xe9]);
         assert_eq!(
-            decode_text(&encode_text("snowman ☃", 2).unwrap(), 2).unwrap(),
+            decode_text(encode_text("snowman ☃", 2).unwrap(), 2).unwrap(),
             "snowman ☃"
         );
     }

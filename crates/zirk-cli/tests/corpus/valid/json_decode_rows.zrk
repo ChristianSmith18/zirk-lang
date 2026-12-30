@@ -1,0 +1,94 @@
+// A list of objects of a class with only plain fields is read as rows of
+// values. It must give what the ordinary way gives, errors included.
+import { JSON, JSONCodec, JSONLimits } from std.json;
+import { stdout } from std.io;
+
+class Reading implements JSONCodec<Reading> {
+    id: Int8;
+    count: UInt64;
+    label: String;
+    unit: Char;
+    good: Boolean;
+    value: Float64;
+    price: Decimal;
+    note: String?;
+    extra: Int32?;
+
+    construct(
+        id: Int8,
+        count: UInt64,
+        label: String,
+        unit: Char,
+        good: Boolean,
+        value: Float64,
+        price: Decimal,
+        note: String?,
+        extra: Int32?,
+    ) {
+        stdout.println("made", id);
+        this.id = id;
+        this.count = count;
+        this.label = label;
+        this.unit = unit;
+        this.good = good;
+        this.value = value;
+        this.price = price;
+        this.note = note;
+        this.extra = extra;
+    }
+}
+
+class Loud extends Reading {
+    construct() { super(0, 0, "", 'x', false, 0.0, 0.0, null, null); }
+
+    #override decode(value: Dynamic): Reading throws JsonConversionError {
+        inmut object = value as Object;
+        return Reading(1, 2, object.label as String + "!", 'y', true, 1.0, 1.0, null, null);
+    }
+}
+
+fn row(id: String, rest: String): String {
+    return "\{\"id\":{id},\"count\":7,\"label\":\"a\\n{id}\",\"unit\":\"ñ\",\"good\":true,"
+        + "\"value\":-1.5e2,\"price\":0.10,\"note\":null,\"extra\":null{rest}\}";
+}
+
+fn show(document: String, codec: JSONCodec<Reading>): Void {
+    inmut limits = JSONLimits(4096, 4, 64, 50, 24);
+    for limited in [false, true] {
+        try {
+            inmut readings = if limited {
+                JSON.decode_list_with_limits<Reading>(document, codec, limits)
+            } else {
+                JSON.decode_list<Reading>(document, codec)
+            };
+            for one in readings {
+                stdout.println(
+                    "{one.id} {one.count} {one.label} {one.unit} {one.good} {one.value}",
+                    "{one.price} {one.note ?? "-"} {one.extra ?? 0}",
+                );
+            }
+        } catch JsonConversionError(error) { stdout.println(error.message()); }
+    }
+}
+
+fn check(): Void throws JsonConversionError {
+    inmut codec = Reading(0, 0, "", 'x', false, 0.0, 0.0, null, null);
+    show("[" + row("1", "") + "," + row("-128", "") + "]", codec);
+    // Another order, and members that the class does not have.
+    show(
+        "[\{\"extra\":-5,\"note\":\"\\u00e9\",\"price\":2,\"value\":0,\"good\":false,\"unit\":\"u\","
+            + "\"other\":[1,\{\}],\"label\":\"\",\"count\":18446744073709551615,\"id\":3\}]",
+        codec,
+    );
+    show("[" + row("4", ",\"other\":[\"\\t\"]") + "," + row("5", ",\"other\":\"\\t\"") + "]", codec);
+    // The first is made before the second is refused, but not when the document
+    // is not valid or an object has another shape.
+    show("[" + row("6", "") + "," + row("128", "") + "]", codec);
+    show("[" + row("7", "") + "," + row("1.0", "") + "]", codec);
+    show("[" + row("8", "") + "," + "\{\"id\":9\}]", codec);
+    show("[" + row("8", "") + "," + row("9", ",\"id\":1") + "]", codec);
+    show("[" + row("8", "") + "," + row("9", "") + ",]", codec);
+    show("[" + row("10", "") + "]", Loud());
+}
+
+try { check(); } catch JsonConversionError(error) { stdout.println(error.message()); }

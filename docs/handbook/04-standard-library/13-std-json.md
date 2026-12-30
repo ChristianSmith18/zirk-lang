@@ -211,6 +211,42 @@ declare is checked as JSON and then ignored. `Person.decode_json(value)` does th
 same from a value that is already parsed, so prefer `JSON.decode` when you have
 the text.
 
+| Member | Use |
+| --- | --- |
+| `JSON.decode(text, codec)` | one value, under the default limits |
+| `JSON.decode_with_limits(text, codec, limits)` | one value, under your own `JSONLimits` |
+| `JSON.decode_list(text, codec)` | a document that is an array, as `List<T>` |
+| `JSON.decode_list_with_limits(text, codec, limits)` | the same, under your own `JSONLimits` |
+
+`decode_list` decodes each item with the codec, which may be generated or
+manual, and throws `JsonConversionError` when the document is not an array. With
+your own limits, the size of the document bounds how many values it may hold,
+so a large file only needs limits that admit it:
+
+```zirk
+import { JSON, JSONCodec, JSONLimits } from std.json;
+import { println } from std.io::stdout;
+
+class Sale implements JSONCodec<Sale> {
+    id: Int64;
+    city: String;
+
+    construct(id: Int64, city: String) {
+        this.id = id;
+        this.city = city;
+    }
+}
+
+fn main(): Void throws JsonConversionError {
+    inmut limits = JSONLimits(16777216, 8, 65536, 1000000, 64);
+    inmut text = "[\{\"id\":1,\"city\":\"Lota\"\},\{\"id\":2,\"city\":\"Arica\"\}]";
+    for sale in JSON.decode_list_with_limits<Sale>(text, Sale(0, ""), limits) {
+        println("{sale.id} {sale.city}");
+    }
+}
+try { main(); } catch JsonConversionError(error) { println(error.message()); }
+```
+
 A value that does not fit its field throws `JsonConversionError`: the declared
 shape is checked first, and then each field in order. An integer field accepts
 only a number written without a fraction or exponent, and a `Char` field accepts

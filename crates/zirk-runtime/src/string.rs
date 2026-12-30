@@ -413,13 +413,25 @@ pub(crate) fn alloc_owned_in_run(text: &str) -> Option<*mut c_void> {
 /// Keeps bytes that need not be text in a string object, so the collector
 /// counts them. Only [`raw_bytes`] may read the result: it is not a String.
 pub(crate) fn alloc_raw(bytes: &[u8]) -> *mut c_void {
-    let object = unsafe { alloc_string(bytes.len()) };
-    unsafe {
-        if !bytes.is_empty() {
-            copy_bytes(bytes.as_ptr(), data_ptr(object), bytes.len());
+    alloc_raw_parts(bytes.len(), |write| write(bytes))
+}
+
+/// [`alloc_raw`] for `length` bytes that `fill` hands over in parts.
+pub(crate) fn alloc_raw_parts(
+    length: usize,
+    fill: impl FnOnce(&mut dyn FnMut(&[u8])),
+) -> *mut c_void {
+    let object = unsafe { alloc_string(length) };
+    let mut written = 0;
+    fill(&mut |part| {
+        assert!(part.len() <= length - written);
+        if !part.is_empty() {
+            unsafe { copy_bytes(part.as_ptr(), data_ptr(object).add(written), part.len()) };
         }
-        (*payload_ptr(object)).is_ascii = false;
-    }
+        written += part.len();
+    });
+    assert_eq!(written, length);
+    unsafe { (*payload_ptr(object)).is_ascii = false };
     object
 }
 

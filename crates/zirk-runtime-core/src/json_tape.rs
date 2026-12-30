@@ -18,9 +18,11 @@ use crate::json::JsonLimits;
 
 mod build;
 mod events;
+mod rows;
 
 pub use build::{Builder, from_value};
 pub use events::{Events, events};
+pub use rows::{Rows, RowsBlock, read_rows};
 
 /// Values a document may hold, as in `JSON.parse`.
 const MAX_NODES: usize = 100_000;
@@ -96,34 +98,67 @@ impl Record {
     }
 }
 
-/// The records of a block that is being made, behind room for its header, so
-/// that a large document does not have them twice.
-struct Records(Vec<u8>);
+/// The records of a block that is being made, in pages: a large document then
+/// has them once, with no copies left behind by growth, and hands them over
+/// page by page. Each page starts with room for a header, which the first uses.
+struct Records {
+    pages: Vec<Vec<u8>>,
+    /// A page holds two to this many records.
+    shift: u32,
+    length: usize,
+}
 
 impl Default for Records {
     fn default() -> Self {
-        Self(vec![0; HEADER])
+        Self::with_pages(15)
     }
 }
 
 impl Records {
+    fn with_pages(shift: u32) -> Self {
+        Self {
+            pages: vec![vec![0; HEADER]],
+            shift,
+            length: 0,
+        }
+    }
+
+    /// Keeps every record in one page.
+    fn together() -> Self {
+        Self::with_pages(usize::BITS - 1)
+    }
+
     fn len(&self) -> usize {
-        (self.0.len() - HEADER) / RECORD
+        self.length
     }
 
     fn push(&mut self, record: Record) {
-        self.0.extend_from_slice(&record.bytes());
+        let page = self.length >> self.shift;
+        if page == self.pages.len() {
+            let mut bytes = Vec::with_capacity(HEADER + (RECORD << self.shift));
+            bytes.resize(HEADER, 0);
+            self.pages.push(bytes);
+        }
+        self.pages[page].extend_from_slice(&record.bytes());
+        self.length += 1;
+    }
+
+    /// The page of a record and where it starts there.
+    fn place(&self, node: usize) -> (usize, usize) {
+        let within = node & ((1 << self.shift) - 1);
+        (node >> self.shift, HEADER + within * RECORD)
     }
 
     fn get(&self, node: usize) -> Record {
-        let at = HEADER + node * RECORD;
-        let bytes = self.0[at..at + RECORD].try_into();
+        let (page, at) = self.place(node);
+        let bytes = self.pages[page][at..at + RECORD].try_into();
         Record::read(bytes.expect("a whole record")).expect("only records were pushed")
     }
 
     fn set(&mut self, node: usize, word: usize, value: u32) {
-        let at = HEADER + node * RECORD + word * 4;
-        self.0[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        let (page, at) = self.place(node);
+        let at = at + word * 4;
+        self.pages[page][at..at + 4].copy_from_slice(&value.to_le_bytes());
     }
 
     fn set_key(&mut self, node: usize, key: (u32, u32)) {
@@ -140,14 +175,46 @@ impl Records {
         self.set(node, 5, next as u32);
     }
 
-    /// Ends the block of a document of `length` bytes.
-    fn finish(&mut self, length: usize, decoded: &str) -> Option<()> {
-        let count = u32::try_from(self.len()).ok()?;
-        self.0[..4].copy_from_slice(&count.to_le_bytes());
-        self.0[4..HEADER].copy_from_slice(&u32::try_from(length).ok()?.to_le_bytes());
-        self.0.reserve_exact(decoded.len());
-        self.0.extend_from_slice(decoded.as_bytes());
+    /// Writes the header of the block of a document of `length` bytes.
+    fn finish(&mut self, length: usize) -> Option<()> {
+        let count = u32::try_from(self.length).ok()?;
+        let header = &mut self.pages[0][..HEADER];
+        header[..4].copy_from_slice(&count.to_le_bytes());
+        header[4..].copy_from_slice(&u32::try_from(length).ok()?.to_le_bytes());
         Some(())
+    }
+
+    fn clear(&mut self) {
+        self.pages.truncate(1);
+        self.pages[0].truncate(HEADER);
+        self.length = 0;
+    }
+}
+
+/// An indexed document, still in the parts it was made in.
+pub struct Block {
+    records: Records,
+    decoded: String,
+}
+
+impl Block {
+    #[allow(clippy::len_without_is_empty)] // it always has a header
+    pub fn len(&self) -> usize {
+        HEADER + self.records.len() * RECORD + self.decoded.len()
+    }
+
+    /// Hands over the bytes in order, and releases each part after it.
+    pub fn write(self, mut write: impl FnMut(&[u8])) {
+        for (index, page) in self.records.pages.into_iter().enumerate() {
+            write(if index == 0 { &page } else { &page[HEADER..] });
+        }
+        write(self.decoded.as_bytes());
+    }
+
+    pub fn into_bytes(self) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(self.len());
+        self.write(|part| bytes.extend_from_slice(part));
+        bytes
     }
 }
 
@@ -510,17 +577,20 @@ impl<'a> Tape<'a> {
     /// `1e400` would become an infinity. An integer type refuses `1.0` later,
     /// when it is converted.
     fn is_number(&self, node: u64, integer: bool) -> bool {
-        let Some(token) = self.text(node) else {
-            return false;
-        };
-        // A shorter number without an exponent is below 1e308.
-        if token.len() <= 308 && !token.contains(['.', 'e', 'E']) {
-            return true;
-        }
-        token
-            .parse::<f64>()
-            .is_ok_and(|value| value.is_finite() && (!integer || value.fract() == 0.0))
+        self.text(node)
+            .is_some_and(|token| number_fits(token, integer))
     }
+}
+
+/// Whether a JSON number is finite and, if asked, has no fraction.
+fn number_fits(token: &str, integer: bool) -> bool {
+    // A shorter number without an exponent is below 1e308.
+    if token.len() <= 308 && !token.contains(['.', 'e', 'E']) {
+        return true;
+    }
+    token
+        .parse::<f64>()
+        .is_ok_and(|value| value.is_finite() && (!integer || value.fract() == 0.0))
 }
 
 struct Shape<'a> {
@@ -561,14 +631,14 @@ impl<'a> Shape<'a> {
 
 /// Checks and indexes a document under the default limits. `None` when
 /// `JSON.parse` would refuse it.
-pub fn read(document: &str) -> Option<Vec<u8>> {
+pub fn read(document: &str) -> Option<Block> {
     read_from(Reader::new(document, JsonLimits::default())?)
 }
 
 /// Checks and indexes a document under the given limits. `None` when
 /// `JSON.parse_with_limits` would refuse it. The size of the document bounds
 /// how many values it has.
-pub fn read_with_limits(document: &str, limits: JsonLimits) -> Option<Vec<u8>> {
+pub fn read_with_limits(document: &str, limits: JsonLimits) -> Option<Block> {
     crate::json::validate_limits(limits).ok()?;
     let mut reader = Reader::new(document, limits)?;
     reader.most_nodes = usize::MAX;
@@ -576,7 +646,7 @@ pub fn read_with_limits(document: &str, limits: JsonLimits) -> Option<Vec<u8>> {
     read_from(reader)
 }
 
-fn read_from(mut reader: Reader<'_>) -> Option<Vec<u8>> {
+fn read_from(mut reader: Reader<'_>) -> Option<Block> {
     reader.value((0, 0), 0)?;
     reader.whitespace();
     if reader.at != reader.bytes.len() {
@@ -588,8 +658,8 @@ fn read_from(mut reader: Reader<'_>) -> Option<Vec<u8>> {
         decoded,
         ..
     } = reader;
-    records.finish(document.len(), &decoded)?;
-    Some(records.0)
+    records.finish(document.len())?;
+    Some(Block { records, decoded })
 }
 
 struct Reader<'a> {
@@ -607,6 +677,8 @@ struct Reader<'a> {
     /// normalized. The objects of a list usually have the same ones, and then
     /// they need not be compared with each other again.
     names: Vec<Vec<(u32, u32)>>,
+    /// How many values were read and not kept as records.
+    released: usize,
 }
 
 impl<'a> Reader<'a> {
@@ -625,6 +697,7 @@ impl<'a> Reader<'a> {
             records: Records::default(),
             decoded: String::new(),
             names: Vec::new(),
+            released: 0,
         })
     }
 
@@ -1066,7 +1139,7 @@ mod tests {
     }
 
     fn check(document: &str) {
-        let block = read(document);
+        let block = read(document).map(Block::into_bytes);
         let value = block
             .as_deref()
             .map(|block| Tape::new(block, document).unwrap().value(0).unwrap());
@@ -1264,7 +1337,7 @@ mod tests {
             let more = format!("\"30\":0,{last}");
             check(&format!("[{},{}]", many("\"30\":0"), many(&more)));
         }
-        for count in [126, 127, 128, 129, 5_000] {
+        for count in [126, 127, 128, 129, 5_000, 32_766, 32_767, 32_768, 70_000] {
             check(&nested("[", "]", count));
             check(&nested("{\"a\":[", "]}", count / 2));
         }
@@ -1306,7 +1379,7 @@ mod tests {
     #[test]
     fn damaged_blocks_are_refused_or_read_without_panicking() {
         let document = r#"{"a":[1,"tw\u00f6",{"b":null}],"$variant":"ñ","$payload":{"n":1}}"#;
-        let block = read(document).unwrap();
+        let block = read(document).unwrap().into_bytes();
         let mut random = Random(77);
         for _ in 0..20_000 {
             let mut damaged = block.clone();
@@ -1339,7 +1412,7 @@ mod tests {
             ("\"1\"", None),
             ("true", None),
         ] {
-            let block = read(document).unwrap();
+            let block = read(document).unwrap().into_bytes();
             assert_eq!(
                 Tape::new(&block, document).unwrap().integer(0),
                 expected,
@@ -1358,7 +1431,7 @@ mod tests {
             ("9".repeat(308), true),
             ("9".repeat(309), false),
         ] {
-            let block = read(&document).unwrap();
+            let block = read(&document).unwrap().into_bytes();
             let tape = Tape::new(&block, &document).unwrap();
             assert_eq!(tape.matches(0, "n"), fits, "{document}");
         }
@@ -1429,7 +1502,7 @@ mod tests {
                     random.pick(&["", ",\"x\":1"])
                 ),
             };
-            let Some(block) = read(&document) else {
+            let Some(block) = read(&document).map(Block::into_bytes) else {
                 continue;
             };
             let tape = Tape::new(&block, &document).unwrap();

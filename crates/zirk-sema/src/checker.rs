@@ -6748,6 +6748,30 @@ impl<'a> Checker<'a> {
                     );
                 }
                 let shape = shape.replace('{', "\\{");
+                // A class that can be read as rows: every field is one value,
+                // which every object must have.
+                let flat = !fields.is_empty()
+                    && fields.iter().all(|(_, _, ty, has_default)| {
+                        !has_default
+                            && matches!(
+                                ty.name.as_str(),
+                                "String"
+                                    | "Char"
+                                    | "Boolean"
+                                    | "Int8"
+                                    | "Int16"
+                                    | "Int32"
+                                    | "Int64"
+                                    | "UInt8"
+                                    | "UInt16"
+                                    | "UInt32"
+                                    | "UInt64"
+                                    | "Float32"
+                                    | "Float64"
+                                    | "Float128"
+                                    | "Decimal"
+                            )
+                    });
 
                 let decode_argument_names = fields
                     .iter()
@@ -6933,6 +6957,25 @@ impl<'a> Checker<'a> {
                         name = class.name.name,
                     )
                 };
+                // The same statements, with each field in the cell of its column.
+                let decode_row = if flat {
+                    let mut code = decode_field_bindings.clone();
+                    for (index, (name, ..)) in fields.iter().enumerate() {
+                        code = code.replace(
+                            &format!(
+                                "JSON.__codec_field(__json_document, __json_node, \"{name}\")"
+                            ),
+                            &format!("__json_node + {index}"),
+                        );
+                    }
+                    format!("{code}\n{construct_instance}\nreturn __json_instance;")
+                } else {
+                    format!(
+                        "return {}.__decode_node(__json_document, __json_node);",
+                        class.name.name
+                    )
+                };
+                let row_shape = if flat { shape.as_str() } else { "" };
                 let mut next_encode_id = fields.len() as u32;
                 let mut encode_bindings = Vec::new();
                 let encode_fields = fields
@@ -6992,6 +7035,12 @@ impl<'a> Checker<'a> {
                          {construct_instance}\n\
                          return __json_instance;\n\
                      }}\n\
+                     #override\n\
+                     __row_shape(): String {{ return \"{row_shape}\"; }}\n\
+                     #override\n\
+                     __decode_row(__json_document: Dynamic, __json_node: UInt64): {name} throws JsonConversionError {{\n\
+                         {decode_row}\n\
+                     }}\n\
                      encode(value: {name}): Dynamic {{\n\
                          return {name}.encode_json(value);\n\
                      }}\n\
@@ -7046,7 +7095,7 @@ impl<'a> Checker<'a> {
                     );
                     continue;
                 };
-                if generated_sink.has_errors() || generated_class.methods.len() != 9 {
+                if generated_sink.has_errors() || generated_class.methods.len() != 11 {
                     checker.error(
                         codes::NOT_LOWERED,
                         class.span,
@@ -7114,7 +7163,8 @@ impl<'a> Checker<'a> {
                         "#override\n__decode_document(document: String): {value} throws JsonConversionError {{\n\
                          return this.decode(JSON.parse(document));\n}}\n\
                          #override\n__decode_part(document: Dynamic, node: UInt64): {value} throws JsonConversionError {{\n\
-                         return this.decode(JSON.__codec_value(document, node));\n}}\n"
+                         return this.decode(JSON.__codec_value(document, node));\n}}\n\
+                         #override\n__row_shape(): String {{ return \"\"; }}\n"
                     ));
                 }
                 if overrides("encode") {

@@ -38,6 +38,13 @@ class TextCodec implements JSONCodec<Text> {
     encode(value: Text): Dynamic { return value.text; }
 }
 
+class CountCodec implements JSONCodec<Text> {
+    decode(value: Dynamic): Text throws JsonConversionError {
+        return Text("{(value as List<Dynamic>).length} items");
+    }
+    encode(value: Text): Dynamic { return value.text; }
+}
+
 fn show(document: String, codec: JSONCodec<Sale>): Void {
     try {
         for sale in JSON.decode_list<Sale>(document, codec) {
@@ -48,7 +55,7 @@ fn show(document: String, codec: JSONCodec<Sale>): Void {
     }
 }
 
-fn main(): Void throws JsonConversionError {
+fn check(): Void throws JsonConversionError {
     inmut codec = Sale(0, "", untagged(), null);
     inmut document = "[\{\"id\":1,\"city\":\"Ñuñoa\",\"tags\":[\"a\\n\",\"b\"],\"note\":null\},"
         + " \{\"note\":\"tw\\u00f6\",\"other\":[1,\{\}],\"tags\":[],\"city\":\"\",\"id\":-2\}]";
@@ -65,14 +72,14 @@ fn main(): Void throws JsonConversionError {
     );
     for item in written { stdout.println(item.text); }
 
-    // 150,002 values are too many for the ordinary limits.
-    inmut long = "[1" + ",1" * 150000;
+    // 150,004 values are too many for the ordinary limits.
+    inmut long = "[[1" + ",1" * 150000 + "], [2]]";
     try {
-        stdout.println(JSON.decode_list<Text>(long + "]", TextCodec()).length);
+        stdout.println(JSON.decode_list<Text>(long, CountCodec()).length);
     } catch JsonConversionError(error) { stdout.println(error.message()); }
     inmut wide = JSONLimits(1000000, 8, 100, 200000, 20);
-    inmut many = JSON.decode_list_with_limits<Text>(long + "]", TextCodec(), wide);
-    stdout.println(many.length, many[many.length - 1].text);
+    inmut many = JSON.decode_list_with_limits<Text>(long, CountCodec(), wide);
+    stdout.println(many.length, many[0].text, many[1].text);
 
     inmut one = "\{\"id\":7,\"city\":\"Lota\",\"tags\":[\"x\"],\"note\":\"n\"\}";
     stdout.println(JSON.decode_with_limits<Sale>(one, codec, wide).city);
@@ -90,4 +97,4 @@ fn main(): Void throws JsonConversionError {
     }
 }
 
-try { main(); } catch JsonConversionError(error) { stdout.println(error.message()); }
+try { check(); } catch JsonConversionError(error) { stdout.println(error.message()); }

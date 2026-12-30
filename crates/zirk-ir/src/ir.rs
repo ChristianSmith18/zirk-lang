@@ -44,6 +44,10 @@ pub enum JsonTapeOp {
     Read,
     /// `(String, limits)`: the same, under the five limits of the program.
     ReadWithLimits,
+    /// `(String, String, limited, limits)`: the rows of an array of objects with
+    /// the shape of a flat class. It has none when the document is not one. The
+    /// operations on a document's nodes take their cells instead.
+    ReadRows,
     /// `(Dynamic)`: indexes a value, or gives absence when it is not JSON.
     Index,
     /// `(document, node, String)`: whether the node has the given shape.
@@ -93,7 +97,7 @@ impl JsonTapeOp {
     pub const fn result(self) -> IrType {
         match self {
             Self::Read | Self::ReadWithLimits | Self::Index => IrType::Nullable(Nullable::Dynamic),
-            Self::WriteNew | Self::Value(_) => IrType::Dynamic,
+            Self::WriteNew | Self::Value(_) | Self::ReadRows => IrType::Dynamic,
             Self::WriteFinish => IrType::Nullable(Nullable::String),
             Self::Matches | Self::Fits(_) => IrType::Boolean,
             Self::Field | Self::Child | Self::Next | Self::Length => IrType::Int(IntWidth::U64),
@@ -118,6 +122,16 @@ impl JsonTapeOp {
         match self {
             Self::Read => &[IrType::String],
             Self::ReadWithLimits => &[IrType::String, NODE, NODE, NODE, NODE, NODE],
+            Self::ReadRows => &[
+                IrType::String,
+                IrType::String,
+                NODE,
+                NODE,
+                NODE,
+                NODE,
+                NODE,
+                NODE,
+            ],
             Self::Index => &[IrType::Dynamic],
             Self::Matches | Self::Field => &[IrType::Dynamic, NODE, IrType::String],
             Self::WriteNew => &[],

@@ -22,6 +22,15 @@ share trait JSONCodec<T> {
         return this.decode(JSON.__codec_value(document, node));
     }
 
+    // The shape of a class with only plain fields, whose objects can be read as
+    // rows of values, or an empty text. Generated codecs of such classes replace
+    // it, and take their fields from the cells of a row.
+    __row_shape(): String { return ""; }
+
+    __decode_row(rows: Dynamic, cell: UInt64): T throws JsonConversionError {
+        return this.__decode_part(rows, cell);
+    }
+
     // Encodes a whole document. Generated codecs replace it, so that they write
     // their fields without building the value tree first.
     __encode_document(value: T): String throws JsonConversionError {
@@ -397,6 +406,8 @@ share class JSON {
         document: String,
         codec: JSONCodec<T>,
     ): List<T> throws JsonConversionError {
+        inmut rows = JSON.__codec_read_rows(document, codec.__row_shape(), 0, 0, 0, 0, 0, 0);
+        if JSON.__codec_length(rows, 0) != 0 { return JSON.decode_rows(rows, codec); }
         return JSON.decode_items(JSON.__codec_read(document), codec);
     }
 
@@ -405,6 +416,17 @@ share class JSON {
         codec: JSONCodec<T>,
         limits: JSONLimits,
     ): List<T> throws JsonConversionError {
+        inmut rows = JSON.__codec_read_rows(
+            document,
+            codec.__row_shape(),
+            1,
+            limits.maxDocumentBytes,
+            limits.maxNestingDepth,
+            limits.maxStringBytes,
+            limits.maxContainerItems,
+            limits.maxNumberBytes,
+        );
+        if JSON.__codec_length(rows, 0) != 0 { return JSON.decode_rows(rows, codec); }
         return JSON.decode_items(JSON.index_with_limits(document, limits), codec);
     }
 
@@ -420,6 +442,19 @@ share class JSON {
             limits.maxContainerItems,
             limits.maxNumberBytes,
         );
+    }
+
+    private static decode_rows<T>(
+        rows: Dynamic,
+        codec: JSONCodec<T>,
+    ): List<T> throws JsonConversionError {
+        mut items: List<T> = List();
+        mut cell: UInt64 = 0;
+        for mut left = JSON.__codec_length(rows, 0); left > 0; left-- {
+            items.add(codec.__decode_row(rows, cell));
+            cell = JSON.__codec_next(rows, cell);
+        }
+        return items;
     }
 
     private static decode_items<T>(
@@ -588,6 +623,19 @@ share class JSON {
         maxContainerItems: UInt64,
         maxNumberBytes: UInt64,
     ): Dynamic throws JsonConversionError {
+        return document;
+    }
+
+    static __codec_read_rows(
+        document: String,
+        shape: String,
+        limited: UInt64,
+        maxDocumentBytes: UInt64,
+        maxNestingDepth: UInt64,
+        maxStringBytes: UInt64,
+        maxContainerItems: UInt64,
+        maxNumberBytes: UInt64,
+    ): Dynamic {
         return document;
     }
 

@@ -10532,7 +10532,7 @@ impl<'module> Interpreter<'module> {
             let block = if op != Op::Index {
                 document = self.string_operand(frame_index, operands[0])?;
                 if op == Op::Read {
-                    json_tape::read(&document)
+                    json_tape::read(&document).map(json_tape::Block::into_bytes)
                 } else {
                     let mut given = [0; 5];
                     for (limit, operand) in given.iter_mut().zip(&operands[1..]) {
@@ -10564,6 +10564,7 @@ impl<'module> Interpreter<'module> {
                                     ..limits
                                 },
                             )
+                            .map(json_tape::Block::into_bytes)
                         })
                 }
             } else {
@@ -10583,6 +10584,16 @@ impl<'module> Interpreter<'module> {
                 .allocate(HeapEntry::JsonTape(block, document), bytes, self.limits)
                 .map_err(ExecutionFault::Limit)?;
             return Ok(Value::Nullable(Some(Box::new(Value::Heap(id)))));
+        }
+        if op == Op::ReadRows {
+            // It has none here: the document is read the ordinary way.
+            return self.json_dynamic_value(
+                serde_json::Value::Null,
+                0,
+                zirk_runtime_core::json::MAX_NESTING_DEPTH,
+                0,
+                &mut usize::MAX.clone(),
+            );
         }
         if op == Op::WriteNew {
             let writer = Writer::new(zirk_runtime_core::json::HARD_MAX_DOCUMENT_BYTES);
@@ -10629,6 +10640,7 @@ impl<'module> Interpreter<'module> {
             }
             Op::Read
             | Op::ReadWithLimits
+            | Op::ReadRows
             | Op::Index
             | Op::WriteNew
             | Op::WriteOpen

@@ -46629,6 +46629,7 @@ fn json_tape_op(binding: &str) -> JsonTapeOp {
     match name {
         "read" => JsonTapeOp::Read,
         "read_with_limits" => JsonTapeOp::ReadWithLimits,
+        "read_rows" => JsonTapeOp::ReadRows,
         "value" => JsonTapeOp::Value(0),
         "index" => JsonTapeOp::Index,
         "matches" => JsonTapeOp::Matches,

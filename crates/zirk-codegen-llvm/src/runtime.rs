@@ -746,7 +746,7 @@ pub mod symbols {
     pub const JSON_POINTER_ERROR_KIND_DYNAMIC: &str = "zirk_rt_json_pointer_error_kind_dynamic";
     pub const JSONPATH_DYNAMIC: &str = "zirk_rt_jsonpath_dynamic";
     pub const JSONPATH_ERROR_KIND_DYNAMIC: &str = "zirk_rt_jsonpath_error_kind_dynamic";
-    pub const JSON_TAPE: [&str; 25] = [
+    pub const JSON_TAPE: [&str; 26] = [
         "zirk_rt_json_tape_read",
         "zirk_rt_json_tape_index",
         "zirk_rt_json_tape_matches",
@@ -772,6 +772,7 @@ pub mod symbols {
         "zirk_rt_json_write_finish",
         "zirk_rt_json_tape_read_with_limits",
         "zirk_rt_json_tape_value",
+        "zirk_rt_json_tape_read_rows",
     ];
     pub const JSON_SCHEMA_VALIDATE_DYNAMIC: &str = "zirk_rt_json_schema_validate_dynamic";
     /// `zirk_rt_set_new_with_layout(element_offsets, count, element_size,
@@ -1291,7 +1292,7 @@ pub struct Runtime<'ctx> {
     pub jsonpath_dynamic: FunctionValue<'ctx>,
     pub jsonpath_error_kind_dynamic: FunctionValue<'ctx>,
     /// In the order of `symbols::JSON_TAPE`.
-    pub json_tape: [FunctionValue<'ctx>; 25],
+    pub json_tape: [FunctionValue<'ctx>; symbols::JSON_TAPE.len()],
     pub json_schema_validate_dynamic: FunctionValue<'ctx>,
     pub set_new: FunctionValue<'ctx>,
     pub set_new_with_text_fields: FunctionValue<'ctx>,
@@ -3934,6 +3935,19 @@ pub fn declare<'ctx>(context: &'ctx Context, module: &Module<'ctx>) -> Runtime<'
                 false,
             ),
             ptr.fn_type(&[ptr.into(), i64.into(), i32.into()], false),
+            ptr.fn_type(
+                &[
+                    ptr.into(),
+                    ptr.into(),
+                    i64.into(),
+                    i64.into(),
+                    i64.into(),
+                    i64.into(),
+                    i64.into(),
+                    i64.into(),
+                ],
+                false,
+            ),
         ];
         std::array::from_fn(|index| {
             module.add_function(symbols::JSON_TAPE[index], types[index], external)

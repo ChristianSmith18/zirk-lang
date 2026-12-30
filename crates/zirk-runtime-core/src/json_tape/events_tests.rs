@@ -1,5 +1,5 @@
 use super::super::tests::Random;
-use super::super::{Tape, read_with_limits};
+use super::super::{Block, Tape, read_with_limits};
 use super::*;
 use crate::json::{parse_validated_document, validate_document_with_limits};
 use serde_json::Value;
@@ -58,7 +58,7 @@ fn check(document: &str, limits: JsonLimits) {
         expected.is_some(),
         "{document:?} {limits:?}"
     );
-    let block = read_with_limits(document, limits);
+    let block = read_with_limits(document, limits).map(Block::into_bytes);
     assert_eq!(
         block.is_some(),
         expected.is_some(),

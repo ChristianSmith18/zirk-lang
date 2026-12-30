@@ -1,0 +1,52 @@
+made 0
+made 1
+made -128
+1 7 a
+1 ñ true -150 0.1 - 0
+-128 7 a
+-128 ñ true -150 0.1 - 0
+made 1
+made -128
+1 7 a
+1 ñ true -150 0.1 - 0
+-128 7 a
+-128 ñ true -150 0.1 - 0
+made 3
+3 18446744073709551615  u false 0 2 é -5
+made 3
+3 18446744073709551615  u false 0 2 é -5
+made 4
+made 5
+4 7 a
+4 ñ true -150 0.1 - 0
+5 7 a
+5 ñ true -150 0.1 - 0
+made 4
+made 5
+4 7 a
+4 ñ true -150 0.1 - 0
+5 7 a
+5 ñ true -150 0.1 - 0
+made 6
+field `id` has an invalid numeric value
+made 6
+field `id` has an invalid numeric value
+made 7
+field `id` has an invalid numeric value
+made 7
+field `id` has an invalid numeric value
+made 8
+JSON value does not match the declared `Reading` fields
+made 8
+JSON value does not match the declared `Reading` fields
+JSON document is invalid or exceeds conversion limits
+JSON document is invalid or exceeds the supplied limits
+JSON document is invalid or exceeds conversion limits
+JSON document is invalid or exceeds the supplied limits
+made 0
+made 1
+1 2 a
+10! y true 1 1 - 0
+made 1
+1 2 a
+10! y true 1 1 - 0
