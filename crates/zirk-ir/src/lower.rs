@@ -3535,7 +3535,23 @@ fn types_within(checked: &CheckedProgram, span: Span) -> Vec<Type> {
         .filter(|(at, _)| at.file == span.file && at.start >= span.start && at.end <= span.end)
         .collect();
     types.sort_unstable_by_key(|(at, _)| (at.start, at.end));
-    types.into_iter().map(|(_, ty)| *ty).collect()
+    // A `for` over an `Iterable<T>` also needs `Iteration<T>`, which no
+    // expression of the body has.
+    let mut loops: Vec<_> = checked
+        .for_in_iteration
+        .iter()
+        .filter(|(at, _)| at.file == span.file && at.start >= span.start && at.end <= span.end)
+        .collect();
+    loops.sort_unstable_by_key(|(at, _)| (at.start, at.end));
+    types
+        .into_iter()
+        .map(|(_, ty)| *ty)
+        .chain(
+            loops
+                .into_iter()
+                .map(|(_, &instance)| Type::of(Base::EnumInstance(instance))),
+        )
+        .collect()
 }
 
 /// The calls that instantiate something generic, in the order of the source.
@@ -7660,7 +7676,7 @@ impl<'a> FunctionLowering<'a> {
     /// arguments when it is generic.
     fn lower_function_call(&mut self, call: &ast::CallExpr, span: Span) -> Operand {
         let name = self.callee_name(call);
-        let (callee, args, returns) = match self.generic_function_specialization(call, &name) {
+        let (callee, args, returns) = match self.generic_function_specialization(call.span, &name) {
             Some((specialized_name, signature)) => {
                 let args = self.lower_args_for_params(call, &signature.params);
                 let returns = self.ir_type(signature.returns);
@@ -7678,10 +7694,10 @@ impl<'a> FunctionLowering<'a> {
 
     fn generic_function_specialization(
         &self,
-        call: &ast::CallExpr,
+        call: Span,
         name: &str,
     ) -> Option<(String, Signature)> {
-        let info = self.checked.generic_call_substitutions.get(&call.span)?;
+        let info = self.checked.generic_call_substitutions.get(&call)?;
         if info.callable != name {
             return None;
         }
@@ -12434,7 +12450,12 @@ impl<'a> FunctionLowering<'a> {
         let &instance = self.checked.for_in_iteration.get(&stmt.iterable.span()).expect(
             "the checker records which `Iteration<T>` a loop over a type's own `Iterable<T>` needs",
         );
-        let iteration_id = self.enum_instance_base + instance;
+        // Inside a specialized generic body the recorded instance still names
+        // the type parameter.
+        let IrType::Enum(iteration_id) = self.ir_type(Type::of(Base::EnumInstance(instance)))
+        else {
+            unreachable!("`Iteration<T>` is an enum")
+        };
         let item = self.checked.enums[iteration_id as usize]
             .discriminant("Item")
             .expect("the native `Iteration<T>` always has an `Item` variant");
@@ -12735,6 +12756,26 @@ impl<'a> FunctionLowering<'a> {
     // --- Expressions ------------------------------------------------------
 
     fn lower_expr(&mut self, expr: &ast::Expr) -> Operand {
+        let value = self.lower_expr_as_written(expr);
+        match self.checked.iterable_adapters.get(&expr.span()) {
+            Some(&call) => self.lower_iterable_adapter(value, call, expr.span()),
+            None => value,
+        }
+    }
+
+    /// Holds `value` in the pipeline object that makes it an `Iterable<T>`.
+    fn lower_iterable_adapter(&mut self, value: Operand, call: Span, span: Span) -> Operand {
+        let info = &self.checked.generic_call_substitutions[&call];
+        let callable = info.callable.clone();
+        let (name, signature) = self
+            .generic_function_specialization(call, &callable)
+            .unwrap_or_else(|| panic!("`{callable}` has no concrete type arguments at {span:?}"));
+        let returns = self.ir_type(signature.returns);
+        let args = vec![value];
+        self.emit(InstKind::Call { callee: name, args }, returns, span)
+    }
+
+    fn lower_expr_as_written(&mut self, expr: &ast::Expr) -> Operand {
         if let Some(&slot) = self.present_receivers.get(&expr.span()) {
             return self.emit(InstKind::Load(slot), self.slot_type(slot), expr.span());
         }
@@ -41196,7 +41237,7 @@ impl<'a> FunctionLowering<'a> {
                 let span = expr.span();
                 let name = self.callee_name(e).to_string();
                 if let Some((specialized_name, signature)) =
-                    self.generic_function_specialization(e, &name)
+                    self.generic_function_specialization(e.span, &name)
                 {
                     let args = self.lower_args_for_params(e, &signature.params);
                     let result = self.emit(

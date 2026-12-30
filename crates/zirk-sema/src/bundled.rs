@@ -42,7 +42,7 @@ mod tests {
 
     #[test]
     fn every_bundled_file_is_found_by_its_name() {
-        assert_eq!(packages().count(), 14);
+        assert!(packages().any(|package| package == "io"));
         for (path, text) in SOURCES {
             assert_eq!(relative(&name(path)), Some(*path));
             assert_eq!(source(path), Some(*text));

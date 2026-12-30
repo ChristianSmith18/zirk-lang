@@ -335,6 +335,52 @@ fn __zirk_range_iterator<T>(source: Range<T>): Iterator<T> {
     return __ZirkRangeSource<T>(source);
 }
 
+// An `Array`, `List`, `Range` or `Iterator` held where an `Iterable<T>` is
+// expected. The source is shared, and read as `for` reads it.
+
+class __ZirkListIterable<T> implements Iterable<T> {
+    private mut source: List<T>;
+    public construct(source: List<T>) { this.source = source; }
+    public iterator(): Iterator<T> {
+        return __ZirkListSource<T>(this.source, __zirk_version<List<T>>(this.source));
+    }
+}
+
+class __ZirkArrayIterable<T> implements Iterable<T> {
+    private mut source: Array<T>;
+    public construct(source: Array<T>) { this.source = source; }
+    public iterator(): Iterator<T> { return __ZirkArraySource<T>(this.source); }
+}
+
+class __ZirkRangeIterable<T> implements Iterable<T> {
+    private mut source: Range<T>;
+    public construct(source: Range<T>) { this.source = source; }
+    public iterator(): Iterator<T> { return __ZirkRangeSource<T>(this.source); }
+}
+
+// An iterator goes on from where it is, as `for` over it does.
+class __ZirkIteratorIterable<T> implements Iterable<T> {
+    private mut source: Iterator<T>;
+    public construct(source: Iterator<T>) { this.source = source; }
+    public iterator(): Iterator<T> { return this.source; }
+}
+
+fn __zirk_iterable_of_list<T>(source: List<T>): Iterable<T> {
+    return __ZirkListIterable<T>(source);
+}
+
+fn __zirk_iterable_of_array<T>(source: Array<T>): Iterable<T> {
+    return __ZirkArrayIterable<T>(source);
+}
+
+fn __zirk_iterable_of_range<T>(source: Range<T>): Iterable<T> {
+    return __ZirkRangeIterable<T>(source);
+}
+
+fn __zirk_iterable_of_iterator<T>(source: Iterator<T>): Iterable<T> {
+    return __ZirkIteratorIterable<T>(source);
+}
+
 class __ZirkMap<T, U> implements Iterator<U> {
     private mut source: Iterator<T>;
     private mut transform: Fn(T) => U;

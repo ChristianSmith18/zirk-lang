@@ -29,7 +29,7 @@ pub struct StandardModule {
 /// The type and method names that reach the bundled collection pipeline
 /// (`std/collections/pipeline.zrk`). Every adapter not listed as a member is
 /// only reachable through an iterator, whose type or constructor names it.
-const PIPELINE_TYPES: &[&str] = &["Iterator", "iterator"];
+const PIPELINE_TYPES: &[&str] = &["Iterable", "Iterator", "iterator"];
 const PIPELINE_MEMBERS: &[&str] = &[
     "flat_map",
     "take",

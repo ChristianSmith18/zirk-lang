@@ -1,0 +1,19 @@
+// The same requirement, reached through a generic function that builds the
+// class with its own parameter.
+class Index<K> {
+    private mut entries: Map<K, Int64>;
+
+    public construct() {
+        this.entries = Map<K, Int64>();
+    }
+}
+
+fn indexed<T>(value: T): Index<T> {
+    return Index<T>();
+}
+
+fn main(): Void {
+    inmut key: List<Int64> = List<Int64>(1);
+    indexed(key);
+}
+main();

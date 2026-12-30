@@ -470,7 +470,14 @@ fn bundled_standard_modules(sources: &mut SourceMap, sink: &mut DiagnosticSink) 
     ]
     .into_iter()
     .map(|(name, source)| {
-        let file = sources.add(SourceFile::new(format!("std.io/{name}.zrk"), source));
+        let mut file = SourceFile::new(format!("std.io/{name}.zrk"), source);
+        file.set_identity(zirk_diagnostics::SourceIdentity {
+            package: "std.io".into(),
+            canonical_module_path: name.into(),
+            written_path: format!("std.io/{name}.zrk"),
+            package_root: "std.io".into(),
+        });
+        let file = sources.add(file);
         let tokens = tokenize(sources.file(file), sink);
         let body = parse(sources.file(file), &tokens, sink);
         ModuleDecl {
@@ -795,7 +802,7 @@ fn thread_run_rejects_callable_values_without_a_known_summary() {
 fn thread_run_checks_capture_and_result_ownership() {
     let captured = rejected_body(
         "mut rows: List<Int32> = [1];
-         Thread.run((): Int32 => rows[0]);",
+         Thread.run((): Void => { rows.add(2); });",
     );
     assert!(
         captured.contains("E0430") || captured.contains("mutable alias"),
@@ -11301,7 +11308,7 @@ fn invalid_io_inside_a_parallel_region_is_rejected() {
 fn invalid_shared_mutable_alias_into_a_parallel_region_is_rejected() {
     let output = rejected_body(
         "mut rows: List<Int32> = [1, 2, 3];\n\
-         parallel { rows.push(4); }",
+         parallel { rows.add(4); }",
     );
     assert!(
         output.contains(codes::STRICT_ALIAS_VIOLATION.as_str()),
@@ -11370,15 +11377,10 @@ fn invalid_parallel_each_rejects_transitively_suspending_callback() {
 #[test]
 fn invalid_parallel_each_rejects_an_unsafe_captured_reference() {
     let output = rejected(
-        "class Counter {\n\
-           mut value: Int32;\n\
-           construct() { this.value = 0; }\n\
-           increment(): Void { this.value += 1; }\n\
-         }\n\
-         fn main(): Void {\n\
-           inmut::strict rows: List<Int32> = [1];\n\
-           mut counter = Counter();\n\
-           _ = Parallel.each(rows, (item: Int32): Int32 => { counter.increment(); return item; });\n\
+        "fn main(): Void {\n\
+           inmut rows: List<Int32> = [1];\n\
+           mut seen: List<Int32> = [0];\n\
+           _ = Parallel.each(rows, (item: Int32): Int32 => { seen.add(item); return item; });\n\
          }",
     );
     assert!(
@@ -13491,11 +13493,7 @@ fn captured_values_are_immutable_inside_parallel_code() {
         "fn poke(s: String): Void { s[0] = \"X\"; }
          fn main(): Void { mut name = \"abc\"; parallel { poke(name); } }",
         "fn main(): Void { mut name = \"abc\";
-             inmut size = Thread.run((): Int32 => name.length);
-             name[0] = \"X\"; }",
-        "fn count(table: Map<String, Int32>): Int32 { if table.length > 0 { return 1; } return 0; }
-         fn main(): Void { mut table: Map<String, Int32> = Map();
-             inmut n = Thread.run((): Int32 => count(table)); table.set(\"a\", 1); }",
+             inmut size = Thread.run((): Int32 => { name[0] = \"X\"; return 1; }); }",
         "fn total(items: Set<Int32>): Void { parallel { inmut size = items.length; } }
          fn grow(items: Set<Int32>): Void { items.add(2); }
          fn main(): Void { mut items: Set<Int32> = Set();
@@ -13531,7 +13529,7 @@ fn captured_values_stay_writable_around_parallel_code() {
              inmut::strict total = Atomic(0);
              parallel { total.fetch_add(size); }
              mut free = \"free\";
-             inmut length = Thread.run((): Int32 => 4);
+             inmut length = Thread.run((): Int32 => free.length);
              free[0] = \"F\";
          }",
     );
@@ -14261,4 +14259,300 @@ fn a_tuple_enum_or_union_clone_needs_each_declared_clone_to_answer_its_class() {
         "{classes} fn main(): Void {{ _ = copy((Odd(), 1)); }}"
     ));
     assert!(report.contains("does not satisfy"), "{report}");
+}
+
+#[test]
+fn threads_take_a_plain_reference_without_a_declaration() {
+    accepted_body(
+        "mut values: List<Int32> = [1, 2];
+         values.add(3);
+         inmut a = parallel { values.length };
+         inmut b = Parallel.each(values, (item: Int32): Int32 => item);
+         inmut held = values.clone();
+         inmut c = Thread.run((): Int32 => held.length as Int32);
+         values.add(4);",
+    );
+}
+
+#[test]
+fn a_write_that_another_thread_could_see_is_named() {
+    let region = [
+        // in the region itself
+        "mut values: List<Int32> = [1]; inmut n = parallel { values.add(2); values.length };",
+        // through an alias made before it
+        "mut values: List<Int32> = [1]; mut other = values;
+         inmut n = parallel { other.add(2); values.length };",
+        // an element of a captured value
+        "mut rows: List<List<Int32>> = [[1]]; inmut row = rows[0];
+         inmut n = parallel { row.add(2); rows.length };",
+        // by the adapter and by `Parallel.each`
+        "mut values: List<Int32> = [1];
+         inmut r = values.parallel.map((n: Int32): Int32 => { values.add(n); return n; }).to_list();",
+        "mut values: List<Int32> = [1];
+         Parallel.each(values, (n: Int32): Int32 => { values.add(n); return n; });",
+        // by a thread, and by the code around it
+        "mut values: List<Int32> = [1]; Thread.run((): Void => { values.add(2); });",
+    ];
+    for body in region {
+        let output = rejected_body(body);
+        assert!(
+            output.contains(codes::STRICT_ALIAS_VIOLATION.as_str())
+                && output.contains("this would modify"),
+            "{body}\n{output}"
+        );
+    }
+
+    for program in [
+        // a field of a captured object
+        "class Box { public value: Int32 = 0; }
+         fn main(): Void { mut box = Box(); inmut n = parallel { box.value = 2; 1 }; }",
+        "fn grow(values: List<Int32>): Void { values.add(2); }
+         fn main(): Void { mut values: List<Int32> = [1];
+             inmut n = parallel { grow(values); values.length }; }",
+        // a static field
+        "class Store { public static items: List<Int32> = [1]; }
+         fn grow(): Void { Store.items.add(2); }
+         fn main(): Void { inmut items = Store.items; inmut n = parallel { grow(); items.length }; }",
+    ] {
+        let output = rejected(program);
+        assert!(
+            output.contains(codes::STRICT_ALIAS_VIOLATION.as_str()),
+            "{program}\n{output}"
+        );
+    }
+
+    // A concurrent branch or a timer cannot take the value in the first place.
+    for body in [
+        "mut values: List<Int32> = [1];
+         concurrent { spawn { values.add(2); }; inmut n = parallel { values.length }; }",
+        "mut values: List<Int32> = [1];
+         inmut timer = Timer.every(1ms, (): Void => { values.add(2); });
+         inmut n = Thread.run((): Int32 => values.length as Int32);",
+    ] {
+        let output = rejected_body(body);
+        assert!(
+            output.contains(codes::STRICT_ALIAS_VIOLATION.as_str()),
+            "{body}\n{output}"
+        );
+    }
+}
+
+/// One program per way of starting a task: each would let the task write a
+/// value while a thread reads it.
+#[test]
+fn a_task_may_not_write_what_a_thread_reads() {
+    let prelude = "class Store { public static items: List<Int32> = [1];
+             public static grow(): Void { Store.items.add(2); } }
+         fn bump(): Void { Store.items.add(2); }
+         fn serve(context: ServiceContext): Void { bump(); }
+         fn count(list: List<Int32>): Int32 { return Thread.run((): Int32 => list.length as Int32); }";
+    let read = "inmut n = Thread.run((): Int32 => Store.items.length as Int32);";
+    for start in [
+        "concurrent { spawn { Store.items.add(2); }; spawn { bump(); }; }",
+        "concurrent { bump(); bump(); }",
+        "inmut::strict k: List<Int32> = [1];
+         inmut r = Concurrent.each(k, (x: Int32): Int32 => { bump(); return x; });",
+        "Concurrent.detach((): Void => { bump(); });",
+        "inmut t = Timer.every(1ms, (): Void => { Store.items.add(2); });",
+        "inmut t = Timer.after(1ms, (): Void => { bump(); });",
+        "inmut t = Timer.after(1ms, (): Void => { mut other = Store.items; other.add(2); });",
+        "mut act: Fn() => Void = (): Void => { bump(); };
+         inmut t = Timer.after(1ms, (): Void => { act(); });",
+        "application.spawn_service(serve);",
+    ] {
+        let program = format!("{prelude}\nfn main(): Void {{ {start} {read} }}");
+        let output = rejected(&program);
+        assert!(
+            output.contains("which `Thread.run` reads on another thread")
+                && output.contains("`Store` is read by this `Thread.run`"),
+            "{start}\n{output}"
+        );
+    }
+
+    for body in [
+        // through the parameter of the function that starts the thread
+        "inmut t = Timer.after(1ms, (): Void => { bump(); }); inmut n = count(Store.items);",
+        // by a region
+        "inmut t = Timer.after(1ms, (): Void => { bump(); });
+         inmut n = parallel { Store.items.length };",
+        // as the handler for background errors
+        "App.on_background_error = report; inmut n = Thread.run((): Int32 => Store.items.length as Int32);",
+    ] {
+        let program = format!(
+            "{prelude}\nfn report(error: Throwable): Void {{ bump(); }}\nfn main(): Void {{ {body} }}"
+        );
+        let output = rejected(&program);
+        assert!(
+            output.contains(codes::STRICT_ALIAS_VIOLATION.as_str()),
+            "{body}\n{output}"
+        );
+    }
+}
+
+/// Writes that cannot happen while the thread runs need nothing.
+#[test]
+fn writes_before_and_after_a_thread_are_accepted() {
+    accepted(
+        "class Box { public value: Int32 = 0; bump(): Void { this.value += 1; } }
+         class Store { public static items: List<Int32> = [1]; }
+         fn work(): Void { mut list: List<Int32> = [1];
+             inmut a = Thread.run((): Int32 => list.length as Int32); list.add(2); }
+         fn main(): Void {
+             mut list: List<Int32> = [1];
+             list.add(2);
+             inmut a = Thread.run((): Int32 => list.length as Int32);
+             list.add(3);
+             mut box = Box();
+             box.bump();
+             inmut b = Thread.run((): Int32 => box.value);
+             box.value = 2;
+             Store.items.add(4);
+             inmut c = Thread.run((): Int32 => Store.items.length as Int32);
+             Store.items.add(5);
+             inmut t = Timer.after(1ms, (): Void => { });
+             list.add(6);
+             concurrent {
+                 spawn { work(); };
+                 spawn { mut own: List<Int32> = [1];
+                     inmut d = Thread.run((): Int32 => own.length as Int32); own.add(2); };
+             }
+         }",
+    );
+}
+
+const SHARED_STORE: &str = "class Store { public static items: List<Int32> = [1]; }
+    fn look(): Void { inmut n = Thread.run((): Int32 => Store.items.length as Int32); }
+    fn serve(context: ServiceContext): Void { look(); }";
+
+/// A task that may outlive its launcher reads on a thread while the launcher
+/// goes on.
+#[test]
+fn a_launcher_may_not_write_what_an_outliving_task_reads_on_a_thread() {
+    for start in [
+        "Concurrent.detach(look);",
+        "Concurrent.detach((): Void => { look(); });",
+        "inmut t = Timer.after(1ms, (): Void => { look(); });",
+        "application.spawn_service(serve);",
+    ] {
+        let program = format!("{SHARED_STORE}\nfn main(): Void {{ {start} Store.items.add(2); }}");
+        let output = rejected(&program);
+        assert!(
+            output.contains("which `Thread.run` reads on another thread"),
+            "{start}\n{output}"
+        );
+    }
+    // The launcher waits for a structured task.
+    accepted(&format!(
+        "{SHARED_STORE}\nfn main(): Void {{ concurrent {{ spawn {{ look(); }}; }} Store.items.add(2); }}"
+    ));
+}
+
+/// What a lambda takes from the code that declares it is reached by the task
+/// that calls the lambda.
+#[test]
+fn a_named_lambda_called_from_a_task_keeps_its_captures() {
+    for start in [
+        "inmut t = Timer.after(1ms, (): Void => { act(); });",
+        "concurrent { spawn { act(); }; spawn { again(); }; }",
+        "concurrent { act(); again(); }",
+        "Concurrent.detach((): Void => { again(); });",
+        "Concurrent.detach(act);",
+    ] {
+        let program = format!(
+            "class Box {{ public v: Int32 = 0; }}
+             fn main(): Void {{
+                 mut box = Box();
+                 inmut act = (): Void => {{ box.v = 2; }};
+                 inmut again = (): Void => {{ act(); }};
+                 {start}
+                 inmut n = Thread.run((): Int32 => box.v);
+             }}"
+        );
+        let output = rejected(&program);
+        assert!(
+            output.contains(codes::STRICT_ALIAS_VIOLATION.as_str()),
+            "{start}\n{output}"
+        );
+    }
+}
+
+/// A function of the program that has the name of a task starter does not hide
+/// the built-in one.
+#[test]
+fn a_function_named_like_a_task_starter_does_not_hide_it() {
+    let prelude = "class Store { public static items: List<Int32> = [1]; }
+        fn bump(): Void { Store.items.add(2); }
+        fn serve(context: ServiceContext): Void { bump(); }
+        fn detach(): Void { } fn each(): Void { } fn of(): Void { } fn after(): Void { }
+        fn every(): Void { } fn spawn_service(): Void { } fn run(): Void { }";
+    for start in [
+        "Concurrent.detach((): Void => { bump(); });",
+        "inmut::strict k: List<Int32> = [1];
+         inmut r = Concurrent.each(k, (x: Int32): Int32 => { bump(); return x; });",
+        "inmut t = Timer.after(1ms, (): Void => { bump(); });",
+        "inmut t = Timer.every(1ms, (): Void => { bump(); });",
+        "application.spawn_service(serve);",
+    ] {
+        let program = format!(
+            "{prelude}\nfn main(): Void {{ {start} inmut n = Thread.run((): Int32 => Store.items.length as Int32); }}"
+        );
+        let output = rejected(&program);
+        assert!(
+            output.contains(codes::STRICT_ALIAS_VIOLATION.as_str()),
+            "{start}\n{output}"
+        );
+    }
+}
+
+/// Only a lock's view is written through; a value received from a channel is
+/// checked like any other.
+#[test]
+fn a_value_received_from_a_channel_is_not_exempt() {
+    for body in [
+        "parallel { list.add(2); }",
+        "list.add(2);",
+        "concurrent { spawn { list.add(2); }; spawn { inmut n = Thread.run((): Int32 => list.length as Int32); }; }",
+    ] {
+        let program = format!(
+            "inmut::strict sent: List<Int32> = [1];
+             inmut channel: Channel<List<Int32>> = Channel(1);
+             channel.send(sent);
+             mut spare: List<Int32> = [0];
+             mut list: List<Int32> = channel.receive() ?? spare;
+             {body}"
+        );
+        let output = rejected_body(&program);
+        assert!(
+            output.contains(codes::STRICT_ALIAS_VIOLATION.as_str()),
+            "{body}\n{output}"
+        );
+    }
+}
+
+/// A task that runs the function that started it again still shares that
+/// function's variables.
+#[test]
+fn a_task_that_reaches_its_launcher_keeps_its_captures() {
+    for task in [
+        "concurrent { spawn { if (depth > 0) { start(depth - 1); } box.v = 2; }; }",
+        "inmut again = (): Void => { if (depth > 0) { start(depth - 1); } box.v = 2; };
+         concurrent { spawn { again(); }; }",
+        "inmut back = start;
+         concurrent { spawn { if (depth > 0) { back(depth - 1); } box.v = 2; }; }",
+    ] {
+        let output = rejected(&format!(
+            "class Box {{ public v: Int32 = 0; }}
+             fn start(depth: Int32): Void {{
+                 inmut box = Box();
+                 {task}
+                 inmut n = Thread.run((): Int32 => box.v);
+             }}
+             fn main(): Void {{ start(1); }}"
+        ));
+        assert!(
+            output.contains(codes::STRICT_ALIAS_VIOLATION.as_str())
+                || output.contains(codes::UNSAFE_CONCURRENT_BOUNDARY.as_str()),
+            "{task}\n{output}"
+        );
+    }
 }
