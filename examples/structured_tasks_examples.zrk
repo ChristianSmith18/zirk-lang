@@ -145,7 +145,7 @@ fn section_combinators(): Void {
 
     );
     stdout.println("  first {winner}");
-    inmut outcomes = Concurrent.of((): Int32 => 3,(): Int32 => 4).settled();
+    inmut outcomes = Concurrent.of((): Int32 => 3, (): Int32 => 4).settled();
     for outcome in outcomes {
         match outcome {
             Outcome.Fulfilled(value) => stdout.println("  fulfilled {value}"),
@@ -162,7 +162,7 @@ fn section_combinators(): Void {
 fn section_timers(): Void {
     stdout.println("6. timers");
     concurrent {
-        Timer.every(1ms,(): Void => { });
+        Timer.every(1ms, (): Void => { });
         Timer.sleep(5ms);
     }
     stdout.println("  scope closed");

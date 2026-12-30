@@ -1,7 +1,7 @@
 package demo.components;
 
 class ComponentBinding {
-    construct(public template_name: String, public member: String, public kind: String) {}
+    construct(public template_name: String, public member: String, public kind: String) { }
 }
 
 class ComponentDescriptor {
@@ -9,7 +9,7 @@ class ComponentDescriptor {
         public component: String,
         public template_input: String,
         public bindings: List<ComponentBinding>,
-    ) {}
+    ) { }
 }
 
 fn component_bindings(): List<ComponentBinding> {
@@ -26,18 +26,18 @@ fn dec Component() {
                 builder.emit_metadata(
                     "component",
                     ComponentDescriptor(
-                        target.name,
-                        "templates/card.html",
-                        component_bindings(),
-                    ),
+                    target.name,
+                    "templates/card.html",
+                    component_bindings(),
+                ),
                 );
             }
-            _ => {}
+            _ => { }
         }
     }
 }
 
 @Component share class Card {
     public inmut title: String = "Zirk";
-    save(): Void {}
+    save(): Void { }
 }

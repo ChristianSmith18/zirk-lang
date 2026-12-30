@@ -7,7 +7,7 @@ fn dec Range(minimum: Int32, maximum: Int32) {
                 builder.require_at_least(minimum);
                 builder.require_at_most(maximum);
             }
-            _ => {}
+            _ => { }
         }
     }
 }

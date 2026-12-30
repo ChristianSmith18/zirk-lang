@@ -8,10 +8,10 @@ fn dec GenericBefore() {
                     Before() => {
                         stdout.println("before " + target.name);
                     }
-                    _ => {}
+                    _ => { }
                 }
             }
-            _ => {}
+            _ => { }
         }
     }
 }
@@ -24,10 +24,10 @@ fn dec AroundArgs() {
                     Around(next) => {
                         return next(name);
                     }
-                    _ => {}
+                    _ => { }
                 }
             }
-            _ => {}
+            _ => { }
         }
     }
 }
@@ -40,10 +40,10 @@ fn dec BeforeVariadic() {
                     Before() => {
                         stdout.println("before " + target.name);
                     }
-                    _ => {}
+                    _ => { }
                 }
             }
-            _ => {}
+            _ => { }
         }
     }
 }

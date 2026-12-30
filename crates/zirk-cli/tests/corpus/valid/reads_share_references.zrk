@@ -73,7 +73,7 @@ fn main(): Void {
     }
     stdout.println("iterated {team.users[1].name}");
 
-    mut (one, two) =(team.lead, 2);
+    mut (one, two) = (team.lead, 2);
     one.name = "tuple {two}";
     stdout.println(team.lead.name);
 
@@ -104,14 +104,14 @@ fn main(): Void {
     part[1] = User("replaced");
     stdout.println("slice {list[1].name}, {list[2].name}");
 
-    mut [first, ... rest] = list;
+    mut [first, ...rest] = list;
     first.name = "rest head";
     mut second = rest[0];
     second.name = "rest tail";
     stdout.println("{list[0].name}, {list[1].name}");
 
     // A closure captures the binding; the member is read when it runs.
-    inmut current =(): String => team.lead.name;
+    inmut current = (): String => team.lead.name;
     team.lead = User("new lead");
     stdout.println("closure {current()}");
 }

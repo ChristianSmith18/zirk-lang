@@ -6,8 +6,8 @@ class RouteDescriptor {
         public path: String,
         public handler: String,
         public response_type: String,
-        public media_types: String
-    ) {}
+        public media_types: String,
+    ) { }
 }
 
 fn dec Route() {
@@ -19,7 +19,7 @@ fn dec Route() {
                     RouteDescriptor("GET", "/items", "list_items", "String", "text/plain")
                 );
             }
-            _ => {}
+            _ => { }
         }
     }
 }

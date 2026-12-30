@@ -15,17 +15,17 @@ repeatable fn dec Summary(values: SummaryOptions) {
                         stdout.println(values.label);
                         stdout.println(values.count.to_string());
                     }
-                    _ => {}
+                    _ => { }
                 }
             }
-            _ => {}
+            _ => { }
         }
     }
 }
 
 @Summary(make_summary("outer", 2))
 @Summary(make_summary("inner", 1))
-fn target(): Void {}
+fn target(): Void { }
 
 fn main(): Void { target(); }
 main();

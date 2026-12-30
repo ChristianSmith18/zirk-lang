@@ -45,7 +45,7 @@ fn convert<T, U>(value: T, change: Fn(T) => U): U {
     return change(value);
 }
 
-fn each(... changes: Fn(Int64) => Int64): Int64 {
+fn each(...changes: Fn(Int64) => Int64): Int64 {
     mut total: Int64 = 0;
     for change in changes {
         total = total + change(1);

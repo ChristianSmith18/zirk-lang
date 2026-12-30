@@ -148,7 +148,7 @@ fn main(): Void {
         stdout.println("string step");
     }
 
-    mut ages: Map<String, Int32> = Map(("ann", 30),("eve", 41));
+    mut ages: Map<String, Int32> = Map(("ann", 30), ("eve", 41));
     stdout.println(ages["ann"]);
     try {
         stdout.println(ages["bob"]);

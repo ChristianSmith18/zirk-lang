@@ -3,7 +3,7 @@ import { stdout } from std.io;
 // A default means what it says where it is declared, whatever the names of the
 // place that evaluates it.
 class Missing implements Throwable {
-    construct() {}
+    construct() { }
 
     message(): String {
         return "missing";

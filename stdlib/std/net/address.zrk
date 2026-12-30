@@ -385,7 +385,7 @@ share class SocketAddress {
     // The host and port, without the transport's scheme.
     #override to_string(): String {
         inmut origin = this.as_tcp_origin();
-        return origin[6 : origin.length as Int32];
+        return origin[6: origin.length as Int32];
     }
 }
 
@@ -414,18 +414,15 @@ share class HostPortAddress {
         inmut length = this.origin_value.length as Int32;
         inmut tail = this.port_value.to_string().length as Int32 + 1;
         if this.origin_value.contains("[") {
-            return this.origin_value[7 : length - tail - 1];
+            return this.origin_value[7: length - tail - 1];
         }
-        return this.origin_value[6 : length - tail];
+        return this.origin_value[6: length - tail];
     }
 
     as_tcp_origin(): String { return this.origin_value; }
     port(): UInt16 { return this.port_value; }
 
-    private static origin_parse_native(
-        host: String,
-        port: UInt16,
-    ): Result<String, AddressError> {
+    private static origin_parse_native(host: String, port: UInt16): Result<String, AddressError> {
         return Error(AddressError.InvalidAddress);
     }
 
@@ -440,6 +437,6 @@ share class HostPortAddress {
     // The host and port, without the transport's scheme.
     #override to_string(): String {
         inmut origin = this.as_tcp_origin();
-        return origin[6 : origin.length as Int32];
+        return origin[6: origin.length as Int32];
     }
 }

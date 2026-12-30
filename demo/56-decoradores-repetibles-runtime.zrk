@@ -15,10 +15,10 @@ repeatable fn dec Layer(label: String, enabled: Boolean, minimum: Int32) {
                         }
                         return next();
                     }
-                    _ => {}
+                    _ => { }
                 }
             }
-            _ => {}
+            _ => { }
         }
     }
 }

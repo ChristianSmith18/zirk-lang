@@ -4,7 +4,7 @@ import { List, Map, Set } from std.collections;
 import { stdout } from std.io;
 
 fn checked(left: Int32, right: Int32): Int32 throws DivisionByZeroError {
-    if left == 0 { return 1 %(right - right); }
+    if left == 0 { return 1 % (right - right); }
     return left - right;
 }
 

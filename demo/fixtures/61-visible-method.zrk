@@ -1,7 +1,7 @@
 import { stdout } from std.io;
 
 class VisibleMethodDescriptor {
-    construct(public name: String, public function_name: String, public visibility: String) {}
+    construct(public name: String, public function_name: String, public visibility: String) { }
 }
 
 contract Sizeable {
@@ -21,13 +21,17 @@ fn size_of<T from Sizeable>(value: T): Int32 {
 fn dec AddVisible() {
     class(target) {
         match target.transform {
-            Augment(builder) => { builder.add_method(VisibleMethodDescriptor("size_of", "size_of", "public")); }
-            _ => {}
+            Augment(builder) => { builder.add_method(VisibleMethodDescriptor(
+                    "size_of",
+                    "size_of",
+                    "public",
+                )); }
+            _ => { }
         }
     }
 }
 
-@AddVisible class Echo {}
+@AddVisible class Echo { }
 
 fn main(): Void {
     inmut echo: Echo = Echo();

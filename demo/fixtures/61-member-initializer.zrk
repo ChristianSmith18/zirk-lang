@@ -8,7 +8,7 @@ class InitializedMemberDescriptor {
         public mutability: String,
         public is_static: Boolean,
         public initializer: Int32,
-    ) {}
+    ) { }
 }
 
 fn dec AddDefaultId() {
@@ -22,12 +22,12 @@ fn dec AddDefaultId() {
                     InitializedMemberDescriptor("version", "Int32", "public", "immutable", true, 2),
                 );
             }
-            _ => {}
+            _ => { }
         }
     }
 }
 
-@AddDefaultId class Widget {}
+@AddDefaultId class Widget { }
 
 fn main(): Void {
     inmut widget: Widget = Widget();

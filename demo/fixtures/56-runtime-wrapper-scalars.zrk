@@ -20,16 +20,16 @@ repeatable fn dec Describe(
                         stdout.println(delay.to_string());
                         if note == null { stdout.println("null"); }
                     }
-                    _ => {}
+                    _ => { }
                 }
             }
-            _ => {}
+            _ => { }
         }
     }
 }
 
 @Describe(true, 4, "ready", 'Q', 2s, null)
-fn target(): Void {}
+fn target(): Void { }
 
 fn main(): Void {
     target();

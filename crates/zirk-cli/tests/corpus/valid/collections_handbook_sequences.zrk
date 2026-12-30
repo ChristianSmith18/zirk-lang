@@ -11,7 +11,7 @@ fn uint64(value: UInt64): UInt64 {
 }
 
 fn check(label: String, ok: Boolean): Void {
-    if ! ok { stdout.println("FAIL " + label); }
+    if !ok { stdout.println("FAIL " + label); }
 }
 
 fn text(values: List<Int32>): String {
@@ -25,7 +25,7 @@ fn text(values: List<Int32>): String {
 fn checksum(bytes: UInt8[4]): UInt32 {
     mut total: UInt32 = 0;
     for byte in bytes {
-        total = total +(byte as UInt32);
+        total = total + (byte as UInt32);
     }
     return total;
 }
@@ -35,7 +35,7 @@ fn arrays(): Void {
     inmut explicit: Array<Int32> = Array(1, 2, 3, 4);
     check("literal eq ctor", a == explicit);
     check("length", a.length == uint64(4));
-    check("is_empty", ! a.is_empty);
+    check("is_empty", !a.is_empty);
     mut sized: Int32[3];
     check("sized default", text((sized).to_list()) == "0 0 0 ");
     mut by_n: Array<Int32> = Array(3);
@@ -50,7 +50,7 @@ fn arrays(): Void {
     check("get ok", match a.get(0) { Result.Ok(v) => v == 1, Result.Error(e) => false, });
     check("get err", match a.get(9) { Result.Ok(v) => false, Result.Error(e) => true, });
     inmut maybe: Int32? = a.get(9);
-    check("get nullable",(maybe ?? -7) == -7);
+    check("get nullable", (maybe ?? -7) == -7);
     inmut alias: Array<Int32> = a;
     mut copy: Array<Int32> = a.clone();
     alias[0] = 100;
@@ -77,15 +77,15 @@ fn arrays(): Void {
     } catch InvalidArgumentError(error) { }
     a.sort_unstable();
     check("sort_unstable", text((a).to_list()) == "1 2 8 9 ");
-    check("contains", a.contains(8) && ! a.contains(7));
-    check("find",(a.find((n: Int32): Boolean => n > 1) ?? -1) == 2);
-    check("find none",(a.find((n: Int32): Boolean => n > 100) ?? -1) == -1);
-    check("position",(a.position((n: Int32): Boolean => n == 8) ?? uint64(99)) == uint64(2));
+    check("contains", a.contains(8) && !a.contains(7));
+    check("find", (a.find((n: Int32): Boolean => n > 1) ?? -1) == 2);
+    check("find none", (a.find((n: Int32): Boolean => n > 100) ?? -1) == -1);
+    check("position", (a.position((n: Int32): Boolean => n == 8) ?? uint64(99)) == uint64(2));
     check(
         "any all",
-        a.any((n: Int32): Boolean => n == 9) && a.all((n: Int32): Boolean => n > 0) && ! a.all((n: Int32): Boolean => n > 1),
+        a.any((n: Int32): Boolean => n == 9) && a.all((n: Int32): Boolean => n > 0) && !a.all((n: Int32): Boolean => n > 1),
     );
-    inmut zipped: Array<Tuple<Int32, String >> = a.zip(["x", "y"]);
+    inmut zipped: Array<Tuple<Int32, String>> = a.zip(["x", "y"]);
     check("zip", zipped.length == uint64(2) && zipped[1][0] == 2 && zipped[1][1] == "y");
     inmut mapped: Array<String> = a.map((n: Int32): String => n.to_string());
     check("map", mapped.length == uint64(4) && mapped[3] == "9");
@@ -96,7 +96,7 @@ fn arrays(): Void {
     check("for_each", text((seen).to_list()) == "1 2 8 9 ");
     inmut flat: Array<Int32> = a.flat_map((n: Int32): Array<Int32> => [n, n]);
     check("flat_map", text((flat).to_list()) == "1 1 2 2 8 8 9 9 ");
-    check("reduce", a.reduce(0,(acc: Int32, n: Int32): Int32 => acc + n) == 20);
+    check("reduce", a.reduce(0, (acc: Int32, n: Int32): Int32 => acc + n) == 20);
     check("sum count", a.sum() == 20 && a.count() == 4);
     check(
         "take skip",
@@ -112,9 +112,9 @@ fn arrays(): Void {
     } catch InvalidArgumentError(error) { }
     a.reverse();
     check("reverse", text((a).to_list()) == "9 8 2 1 ");
-    check("first last",(a.first() ?? -1) == 9 &&(a.last() ?? -1) == 1);
+    check("first last", (a.first() ?? -1) == 9 && (a.last() ?? -1) == 1);
     inmut none: Array<Int32> = [];
-    check("first empty",(none.first() ?? -1) == -1 &&(none.last() ?? -1) == -1 && none.is_empty);
+    check("first empty", (none.first() ?? -1) == -1 && (none.last() ?? -1) == -1 && none.is_empty);
     a.sort();
     check("sort", text((a).to_list()) == "1 2 8 9 ");
     a.sort_by((x: Int32, y: Int32): Int32 => y - x);
@@ -130,7 +130,7 @@ fn arrays(): Void {
     mut arr2: Array<Int32> = a.to_array();
     arr2[0] = 77;
     check("to_array", a[0] == 1);
-    inmut pairs: Array<Tuple<String, Int32 >> = [("a", 1),("b", 2),("a", 3)];
+    inmut pairs: Array<Tuple<String, Int32>> = [("a", 1), ("b", 2), ("a", 3)];
     inmut m: Map<String, Int32> = pairs.to_map();
     check("to_map", m.length == uint64(2) && m["a"] == 3);
     mut it: Iterator<Int32> = a.iterator();
@@ -154,7 +154,7 @@ fn lists(): Void {
     check("add insert", text((numbers).to_list()) == "5 10 20 30 ");
     check("remove_at returns", numbers.remove_at(1) == 10);
     check("after remove_at", text((numbers).to_list()) == "5 20 30 ");
-    check("remove value", numbers.remove(20) && ! numbers.remove(99));
+    check("remove value", numbers.remove(20) && !numbers.remove(99));
     check("after remove", text((numbers).to_list()) == "5 30 ");
     inmut second: String = names.remove(1);
     check("remove index of strings", second == "Grace");
@@ -162,7 +162,7 @@ fn lists(): Void {
     check("remove value string", removed && names.length == uint64(1));
     mut wide: List<Int64> = [5 as Int64, 6 as Int64, 7 as Int64];
     inmut at: Int64 = wide.remove(1);
-    check("Int64 list remove(1) is position", at ==(6 as Int64));
+    check("Int64 list remove(1) is position", at == (6 as Int64));
     mut range_lit: List<Int32> = [0 .. 3];
     check("range literal", text((range_lit).to_list()) == "0 1 2 ");
     mut more: List<Int32> = List(-1, 3 .. 6, 6);
@@ -173,7 +173,7 @@ fn lists(): Void {
     check("get", match more.get(1) { Result.Ok(v) => v == 3, Result.Error(e) => false, });
     check("get err", match more.get(10) { Result.Ok(v) => false, Result.Error(e) => true, });
     inmut maybe: Int32? = more.get(-10);
-    check("get nullable",(maybe ?? 42) == 42);
+    check("get nullable", (maybe ?? 42) == 42);
     inmut shared: List<Int32> = range_lit;
     shared.add(3);
     check("alias", range_lit.length == uint64(4));
@@ -198,11 +198,11 @@ fn lists(): Void {
     spliced.clear();
     check("clear", spliced.is_empty);
     mut l: List<Int32> = [3, 1, 2];
-    check("contains", l.contains(1) && ! l.contains(9));
-    check("find",(l.find((n: Int32): Boolean => n < 3) ?? -1) == 1);
-    check("position",(l.position((n: Int32): Boolean => n == 2) ?? uint64(99)) == uint64(2));
+    check("contains", l.contains(1) && !l.contains(9));
+    check("find", (l.find((n: Int32): Boolean => n < 3) ?? -1) == 1);
+    check("position", (l.position((n: Int32): Boolean => n == 2) ?? uint64(99)) == uint64(2));
     check("any all", l.any((n: Int32): Boolean => n == 3) && l.all((n: Int32): Boolean => n > 0));
-    inmut zipped: List<Tuple<Int32, Int32 >> = l.zip([10, 20, 30, 40]);
+    inmut zipped: List<Tuple<Int32, Int32>> = l.zip([10, 20, 30, 40]);
     check("zip", zipped.length == uint64(3) && zipped[2][1] == 30);
     inmut mapped: List<String> = l.map((n: Int32): String => "n" + n.to_string());
     check("map", mapped[0] == "n3");
@@ -214,7 +214,7 @@ fn lists(): Void {
         "flat_map",
         text((l.flat_map((n: Int32): List<Int32> => [n, 0])).to_list()) == "3 0 1 0 2 0 ",
     );
-    check("reduce", l.reduce("",(s: String, n: Int32): String => s + n.to_string()) == "312");
+    check("reduce", l.reduce("", (s: String, n: Int32): String => s + n.to_string()) == "312");
     check("sum count", l.sum() == 6 && l.count() == 3);
     check(
         "take skip",
@@ -232,9 +232,9 @@ fn lists(): Void {
     check("reverse", text((l).to_list()) == "2 1 3 ");
     check(
         "first last pop",
-        (l.first() ?? -1) == 2 &&(l.last() ?? -1) == 3 &&(l.pop() ?? -1) == 3 && text((l).to_list()) == "2 1 ",
+        (l.first() ?? -1) == 2 && (l.last() ?? -1) == 3 && (l.pop() ?? -1) == 3 && text((l).to_list()) == "2 1 ",
     );
-    check("pop empty",(empty.pop() ?? -1) == -1 &&(empty.first() ?? -1) == -1);
+    check("pop empty", (empty.pop() ?? -1) == -1 && (empty.first() ?? -1) == -1);
     l.sort();
     check("sort", text((l).to_list()) == "1 2 ");
     l.sort_by((x: Int32, y: Int32): Int32 => y - x);
@@ -248,7 +248,7 @@ fn lists(): Void {
     mut copy: List<Int32> = l.to_list();
     copy.add(1);
     check("to_list", l.length == uint64(3));
-    inmut pairs: List<Tuple<Int32, String >> = [(1, "one"),(2, "two")];
+    inmut pairs: List<Tuple<Int32, String>> = [(1, "one"), (2, "two")];
     check("to_map", pairs.to_map()[2] == "two");
     check("collect", text((l.collect()).to_list()) == "1 2 3 ");
     check("iterator", text((l.iterator()).to_list()) == "1 2 3 ");
@@ -265,7 +265,7 @@ fn lists(): Void {
         }
         check("mutate while iterating", false);
     } catch IteratorInvalidatedError(error) { }
-    inmut squares: List<Int32> =(1 ..= 3).map((n: Int32): Int32 => n * n).collect();
+    inmut squares: List<Int32> = (1 ..= 3).map((n: Int32): Int32 => n * n).collect();
     check("range collect", text((squares).to_list()) == "1 4 9 ");
 }
 

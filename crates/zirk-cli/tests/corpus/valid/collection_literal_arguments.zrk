@@ -25,5 +25,5 @@ Names(["a"]).also([1, 2]);
 Names([]).also();
 pair([1], [7]);
 
-inmut call: Fn(List<Int32>) => Void =(xs: List<Int32>): Void => stdout.println("{xs.length}");
+inmut call: Fn(List<Int32>) => Void = (xs: List<Int32>): Void => stdout.println("{xs.length}");
 call([4, 5]);

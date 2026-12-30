@@ -6,7 +6,7 @@ share class ProviderDescriptor {
         public factory: String,
         public scope: String,
         public dependencies: Array<String>,
-    ) {}
+    ) { }
 }
 share class RouteDescriptor {
     construct(
@@ -15,10 +15,10 @@ share class RouteDescriptor {
         public handler: String,
         public response_type: String,
         public media_types: String,
-    ) {}
+    ) { }
 }
 share class RouteErrorDescriptor {
-    construct(public error_type: String, public status: Int32, public public_message: String) {}
+    construct(public error_type: String, public status: Int32, public public_message: String) { }
 }
 share class RouteParameterDescriptor {
     construct(
@@ -29,7 +29,7 @@ share class RouteParameterDescriptor {
         public binding: String,
         public key: String,
         public validators: Array<String>,
-    ) {}
+    ) { }
 }
 
 share fn no_strings(): Array<String> { return []; }
@@ -43,7 +43,7 @@ share fn dec Provide(token: String, scope: String) {
                     ProviderDescriptor(token, "", target.name, "", scope, no_strings()),
                 );
             }
-            _ => {}
+            _ => { }
         }
     }
 }
@@ -57,7 +57,7 @@ share fn dec ProvideDepends(token: String, scope: String, dependencies: Array<St
                     ProviderDescriptor(token, "", target.name, "", scope, dependencies),
                 );
             }
-            _ => {}
+            _ => { }
         }
     }
 }
@@ -71,7 +71,7 @@ share fn dec Route(path: String) {
                     RouteDescriptor("POST", path, target.name, "String", "text/plain"),
                 );
             }
-            _ => {}
+            _ => { }
         }
     }
 }
@@ -85,7 +85,7 @@ share fn dec MapError(error_type: String, status: Int32, public_message: String)
                     RouteErrorDescriptor(error_type, status, public_message),
                 );
             }
-            _ => {}
+            _ => { }
         }
     }
 }
@@ -97,17 +97,17 @@ share fn dec Inject() {
                 builder.emit_metadata(
                     "route_parameter",
                     RouteParameterDescriptor(
-                        target.name,
-                        target.position,
-                        target.name,
-                        target.type_name,
-                        "dependency",
-                        "",
-                        no_strings(),
-                    ),
+                    target.name,
+                    target.position,
+                    target.name,
+                    target.type_name,
+                    "dependency",
+                    "",
+                    no_strings(),
+                ),
                 );
             }
-            _ => {}
+            _ => { }
         }
     }
 }
@@ -119,17 +119,17 @@ share fn dec Path(key: String, validators: Array<String>) {
                 builder.emit_metadata(
                     "route_parameter",
                     RouteParameterDescriptor(
-                        target.name,
-                        target.position,
-                        target.name,
-                        target.type_name,
-                        "path",
-                        key,
-                        validators,
-                    ),
+                    target.name,
+                    target.position,
+                    target.name,
+                    target.type_name,
+                    "path",
+                    key,
+                    validators,
+                ),
                 );
             }
-            _ => {}
+            _ => { }
         }
     }
 }
@@ -141,17 +141,17 @@ share fn dec Body(validators: Array<String>) {
                 builder.emit_metadata(
                     "route_parameter",
                     RouteParameterDescriptor(
-                        target.name,
-                        target.position,
-                        target.name,
-                        target.type_name,
-                        "json_body",
-                        "",
-                        validators,
-                    ),
+                    target.name,
+                    target.position,
+                    target.name,
+                    target.type_name,
+                    "json_body",
+                    "",
+                    validators,
+                ),
                 );
             }
-            _ => {}
+            _ => { }
         }
     }
 }

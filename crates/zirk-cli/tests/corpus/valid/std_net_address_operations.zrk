@@ -13,7 +13,7 @@ fn uint8(value: UInt8): UInt8 {
 }
 
 fn check(label: String, ok: Boolean): Void {
-    if ! ok { stdout.println("FAIL " + label); }
+    if !ok { stdout.println("FAIL " + label); }
 }
 
 fn four(address: IPv4Address): Void {
@@ -39,7 +39,7 @@ fn six(address: IPv6Address): Void {
 }
 
 fn ip(address: IPAddress): Void {
-    check("is_ipv4", address.is_ipv4() && ! address.is_ipv6());
+    check("is_ipv4", address.is_ipv4() && !address.is_ipv6());
     match address.as_ipv4() {
         null => check("as_ipv4", false);
         narrow => four(narrow);
@@ -50,7 +50,7 @@ fn ip(address: IPAddress): Void {
     };
     match IPAddress.parse("::1") {
         Ok(other) => {
-            check("not equals", ! address.equals(other));
+            check("not equals", !address.equals(other));
             match other.as_ipv6() {
                 null => check("as_ipv6", false);
                 narrow => six(narrow);

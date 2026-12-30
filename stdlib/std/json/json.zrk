@@ -35,7 +35,7 @@ share class JSONLimits {
         maxNestingDepth: UInt64,
         maxStringBytes: UInt64,
         maxContainerItems: UInt64,
-        maxNumberBytes: UInt64
+        maxNumberBytes: UInt64,
     ) {
         this.maxDocumentBytes = maxDocumentBytes;
         this.maxNestingDepth = maxNestingDepth;
@@ -90,7 +90,7 @@ share class JSONStreamReader {
             limits.maxNestingDepth,
             limits.maxStringBytes,
             limits.maxContainerItems,
-            limits.maxNumberBytes
+            limits.maxNumberBytes,
         );
         if handle == 0 { return JSONStreamReader(limits, 0); }
         return JSONStreamReader(limits, handle);
@@ -104,7 +104,7 @@ share class JSONStreamReader {
         inmut chunk_bytes = chunk.bytes().length as UInt64;
         if chunk_bytes > 65536 { return Error(JSONStreamError.ChunkTooLarge); }
         if chunk_bytes > this.limits.maxDocumentBytes
-            || this.bufferedBytes > this.limits.maxDocumentBytes - chunk_bytes {
+        || this.bufferedBytes > this.limits.maxDocumentBytes - chunk_bytes {
             return Error(JSONStreamError.DocumentTooLarge);
         }
 
@@ -123,7 +123,7 @@ share class JSONStreamReader {
         inmut chunk_bytes = chunk.length as UInt64;
         if chunk_bytes > 65536 { return Error(JSONStreamError.ChunkTooLarge); }
         if chunk_bytes > this.limits.maxDocumentBytes
-            || this.bufferedBytes > this.limits.maxDocumentBytes - chunk_bytes {
+        || this.bufferedBytes > this.limits.maxDocumentBytes - chunk_bytes {
             return Error(JSONStreamError.DocumentTooLarge);
         }
 
@@ -162,7 +162,7 @@ share class JSONStreamReader {
         maxNestingDepth: UInt64,
         maxStringBytes: UInt64,
         maxContainerItems: UInt64,
-        maxNumberBytes: UInt64
+        maxNumberBytes: UInt64,
     ): UInt64 {
         return 0;
     }
@@ -200,7 +200,7 @@ share class JSONStreamWriter {
     static create(
         value: Dynamic,
         max_chunk_bytes: UInt64,
-        limits: JSONLimits
+        limits: JSONLimits,
     ): Result<JSONStreamWriter, JSONStreamError> {
         if max_chunk_bytes == 0 || max_chunk_bytes > 65536 {
             return Error(JSONStreamError.InvalidChunkSize);
@@ -212,7 +212,7 @@ share class JSONStreamWriter {
             limits.maxNestingDepth,
             limits.maxStringBytes,
             limits.maxContainerItems,
-            limits.maxNumberBytes
+            limits.maxNumberBytes,
         );
         if handle == 0 {
             return Error(JSONStreamError.InvalidLimits);
@@ -230,7 +230,7 @@ share class JSONStreamWriter {
         if this.finished { return JSONStreamChunk.End; }
         inmut status = JSONStreamWriter.stream_writer_next_status_native(
             this.handle,
-            this.maxChunkBytes
+            this.maxChunkBytes,
         );
         if status == 1 {
             this.finished = true;
@@ -273,7 +273,7 @@ share class JSONStreamWriter {
         maxNestingDepth: UInt64,
         maxStringBytes: UInt64,
         maxContainerItems: UInt64,
-        maxNumberBytes: UInt64
+        maxNumberBytes: UInt64,
     ): UInt64 {
         return 0;
     }
@@ -308,14 +308,17 @@ share class JSON {
         return JSON.parse5_dynamic_native(document);
     }
 
-    static parse_with_limits(document: String, limits: JSONLimits): Dynamic throws JsonConversionError {
+    static parse_with_limits(
+        document: String,
+        limits: JSONLimits,
+    ): Dynamic throws JsonConversionError {
         return JSON.parse_dynamic_with_limits_native(
             document,
             limits.maxDocumentBytes,
             limits.maxNestingDepth,
             limits.maxStringBytes,
             limits.maxContainerItems,
-            limits.maxNumberBytes
+            limits.maxNumberBytes,
         );
     }
 
@@ -331,14 +334,17 @@ share class JSON {
         return JSON.canonicalize_dynamic_native(value);
     }
 
-    static stringify_with_limits(value: Dynamic, limits: JSONLimits): String throws JsonConversionError {
+    static stringify_with_limits(
+        value: Dynamic,
+        limits: JSONLimits,
+    ): String throws JsonConversionError {
         return JSON.stringify_dynamic_with_limits_native(
             value,
             limits.maxDocumentBytes,
             limits.maxNestingDepth,
             limits.maxStringBytes,
             limits.maxContainerItems,
-            limits.maxNumberBytes
+            limits.maxNumberBytes,
         );
     }
 
@@ -361,7 +367,7 @@ share class JSON {
     static validate_with_resolver(
         value: Dynamic,
         schema: String,
-        resources: Dynamic
+        resources: Dynamic,
     ): List<Dynamic> throws JsonConversionError {
         return JSON.schema_validate_with_resolver_dynamic_native(value, schema, resources);
     }
@@ -382,7 +388,6 @@ share class JSON {
         return "";
     }
 
-
     private static parse5_dynamic_native(document: String): Dynamic throws JsonConversionError {
         return document;
     }
@@ -393,7 +398,7 @@ share class JSON {
         maxNestingDepth: UInt64,
         maxStringBytes: UInt64,
         maxContainerItems: UInt64,
-        maxNumberBytes: UInt64
+        maxNumberBytes: UInt64,
     ): Dynamic throws JsonConversionError {
         return document;
     }
@@ -402,7 +407,9 @@ share class JSON {
         return "";
     }
 
-    private static stringify_pretty_dynamic_native(value: Dynamic): String throws JsonConversionError {
+    private static stringify_pretty_dynamic_native(
+        value: Dynamic,
+    ): String throws JsonConversionError {
         return "";
     }
 
@@ -416,12 +423,15 @@ share class JSON {
         maxNestingDepth: UInt64,
         maxStringBytes: UInt64,
         maxContainerItems: UInt64,
-        maxNumberBytes: UInt64
+        maxNumberBytes: UInt64,
     ): String throws JsonConversionError {
         return "";
     }
 
-    private static pointer_dynamic_native(value: Dynamic, pointer: String): Dynamic throws JsonConversionError {
+    private static pointer_dynamic_native(
+        value: Dynamic,
+        pointer: String,
+    ): Dynamic throws JsonConversionError {
         return value;
     }
 
@@ -429,18 +439,24 @@ share class JSON {
         return 0;
     }
 
-    private static jsonpath_dynamic_native(value: Dynamic, expression: String): List<Dynamic> throws JsonConversionError {
+    private static jsonpath_dynamic_native(
+        value: Dynamic,
+        expression: String,
+    ): List<Dynamic> throws JsonConversionError {
         return [];
     }
 
-    private static schema_validate_dynamic_native(value: Dynamic, schema: String): List<Dynamic> throws JsonConversionError {
+    private static schema_validate_dynamic_native(
+        value: Dynamic,
+        schema: String,
+    ): List<Dynamic> throws JsonConversionError {
         return [];
     }
 
     private static schema_validate_with_resolver_dynamic_native(
         value: Dynamic,
         schema: String,
-        resources: Dynamic
+        resources: Dynamic,
     ): List<Dynamic> throws JsonConversionError {
         return [];
     }

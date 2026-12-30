@@ -1,5 +1,5 @@
 class Item {
-    construct(public name: String) {}
+    construct(public name: String) { }
 }
 
 repeatable fn dec Register(name: String) {
@@ -10,13 +10,13 @@ repeatable fn dec Register(name: String) {
                     builder.add_registry_entry("items", Item(application.arguments.name));
                 }
             }
-            _ => {}
+            _ => { }
         }
     }
 }
 
 @Register("first")
 @Register("second")
-class Catalog {}
-fn main(): Void {}
+class Catalog { }
+fn main(): Void { }
 main();

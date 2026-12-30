@@ -4,14 +4,13 @@ fn dec NonEmptyAttribute() {
     attribute(target) {
         match target.transform {
             Augment(builder) => { builder.require_nonempty(); }
-            _ => {}
+            _ => { }
         }
     }
 }
 
 class Profile {
-    @NonEmptyAttribute
-    name: String;
+    @NonEmptyAttribute name: String;
 
     construct(name: String) {
         this.name = name;

@@ -11,15 +11,15 @@ class MemberDescriptor {
         public visibility: String,
         public mutability: String,
         public is_static: Boolean,
-    ) {}
+    ) { }
 }
 
 class ContractDescriptor {
-    construct(public name: String) {}
+    construct(public name: String) { }
 }
 
 class MethodDescriptor {
-    construct(public name: String, public function_name: String) {}
+    construct(public name: String, public function_name: String) { }
 }
 
 class RouteDescriptor {
@@ -56,7 +56,7 @@ fn dec CompleteClass() {
                 builder.add_method(MethodDescriptor("status", "status_helper"));
                 builder.add_descriptor("route", RouteDescriptor("GET", "/users"));
             }
-            _ => {}
+            _ => { }
         }
     }
 }

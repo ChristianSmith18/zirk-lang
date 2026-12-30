@@ -395,11 +395,11 @@ fn case67(): Void {
 
 fn ranged(): Void {
     try {
-        println((2147483000..2147483647).sum());
+        println((2147483000 .. 2147483647).sum());
     } catch ArithmeticOverflowError(e) {
         println("range: " + e.message());
     }
-    println((0..5).sum());
+    println((0 .. 5).sum());
 }
 
 fn fixed(): Void {

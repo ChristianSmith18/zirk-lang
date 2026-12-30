@@ -41,12 +41,12 @@ fn copy<T from Clone>(value: T): T {
 
 fn main(): Void {
     inmut plain = Plain(2);
-    inmut pair =(Tag(1), plain);
+    inmut pair = (Tag(1), plain);
     inmut pairCopy = pair.clone();
     plain.n = 9;
     stdout.println("{pairCopy[0].n} {pairCopy[1].n}");
 
-    inmut nested =((Tag(3), 4), Holder.One(Tag(5))).clone();
+    inmut nested = ((Tag(3), 4), Holder.One(Tag(5))).clone();
     stdout.println("{nested[0][0].n}");
     show(nested[1]);
 

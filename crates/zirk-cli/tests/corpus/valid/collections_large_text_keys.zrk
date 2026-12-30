@@ -6,9 +6,9 @@ import { Map, Set } from std.collections;
 type Id = String | Int32;
 
 fn main(): Void {
-    mut pairs: Set<Tuple<Int32, String >> = Set();
+    mut pairs: Set<Tuple<Int32, String>> = Set();
     mut mixed: Set<Id> = Set();
-    mut scores: Map<Tuple<String, Int32 >, Int32> = Map();
+    mut scores: Map<Tuple<String, Int32>, Int32> = Map();
     mut index: Int32 = 0;
     while index < 4500 {
         inmut label: String = "item " + index.to_string();

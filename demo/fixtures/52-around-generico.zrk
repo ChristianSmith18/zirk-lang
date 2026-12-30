@@ -8,10 +8,10 @@ fn dec GenericAround() {
                     Around(next) => {
                         return next(value);
                     }
-                    _ => {}
+                    _ => { }
                 }
             }
-            _ => {}
+            _ => { }
         }
     }
 }

@@ -37,7 +37,7 @@ fn show_mixed(label: String, values: List<Scalar>): Void {
 fn show_maybe(label: String, values: List<String?>): Void {
     mut text: String = label + ":";
     for value in values {
-        text = text + " " +(value ?? "null");
+        text = text + " " + (value ?? "null");
     }
     stdout.println(text);
 }

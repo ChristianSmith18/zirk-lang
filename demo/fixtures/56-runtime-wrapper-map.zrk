@@ -22,10 +22,10 @@ repeatable fn dec Config(entries: Map<String, Int32>) {
                         stdout.println(entries.contains_key("first").to_string());
                         stdout.println((entries.get("first") ?? 0).to_string());
                     }
-                    _ => {}
+                    _ => { }
                 }
             }
-            _ => {}
+            _ => { }
         }
     }
 }
@@ -33,7 +33,7 @@ repeatable fn dec Config(entries: Map<String, Int32>) {
 @Config(retain_entries(primary_entries(10)))
 @Config(empty_entries())
 @Config(Map(("direct", 30)))
-fn target(): Void {}
+fn target(): Void { }
 
 fn main(): Void { target(); }
 main();

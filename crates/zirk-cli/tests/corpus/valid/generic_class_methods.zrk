@@ -28,7 +28,7 @@ class Box<T> {
     }
 
     public listed<U>(given: U): List<U> {
-        inmut same: Fn(U) => U =(one: U): U => this.other<U>(one);
+        inmut same: Fn(U) => U = (one: U): U => this.other<U>(one);
         return [given, same(given)];
     }
 

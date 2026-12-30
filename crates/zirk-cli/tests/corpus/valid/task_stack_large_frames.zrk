@@ -1509,5 +1509,5 @@ fn guarded(): String {
 }
 
 inmut::strict items: List<Int32> = [1];
-mut tasks = Concurrent.each(items,(item: Int32): String => guarded());
+mut tasks = Concurrent.each(items, (item: Int32): String => guarded());
 for code in tasks { stdout.println("task {code}"); }

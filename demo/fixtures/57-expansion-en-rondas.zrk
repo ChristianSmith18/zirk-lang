@@ -7,7 +7,7 @@ class MemberDescriptor {
         public visibility: String,
         public mutability: String,
         public is_static: Boolean,
-    ) {}
+    ) { }
 }
 
 fn dec AddGeneratedId() {
@@ -18,7 +18,7 @@ fn dec AddGeneratedId() {
                     MemberDescriptor("generatedId", "Int32", "public", "immutable", false),
                 );
             }
-            _ => {}
+            _ => { }
         }
     }
 }
@@ -29,13 +29,13 @@ fn dec ScheduleGeneratedId() {
             Augment(builder) => {
                 builder.apply_to_target("AddGeneratedId");
             }
-            _ => {}
+            _ => { }
         }
     }
 }
 
 @ScheduleGeneratedId
-class User {}
+class User { }
 
 fn main(): Void {
     inmut user: User = User();
