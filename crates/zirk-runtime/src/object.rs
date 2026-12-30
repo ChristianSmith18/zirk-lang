@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use zirk_runtime_core::display::{
     CONCEALED_FIELD_TAG, DYNAMIC_FIELD_TAG, LIST_ELEMENT_BOXED, LIST_ELEMENT_UNKNOWN, REDACTED,
-    UNLISTED_FIELD_BIT,
+    NULLABLE_POINTER_FIELD_BIT, UNLISTED_FIELD_BIT,
 };
 
 use zirk_runtime_core::json_text::MAX_VALUES as JSON_VALUES;
@@ -363,6 +363,46 @@ struct DescriptorField {
     reference_count: usize,
     /// Whether the JSON of the object writes it.
     listed: bool,
+    /// Whether the object keeps it as [`NULLABLE_POINTER_FIELD_BIT`] says.
+    nullable_pointer: bool,
+}
+
+impl DescriptorField {
+    /// Calls `read` with the bytes of the field's value.
+    ///
+    /// # Safety
+    /// `object` must be a live instance of the class that lists the field.
+    unsafe fn with_value<R>(self, object: *mut c_void, read: impl FnOnce(&[u8]) -> R) -> R {
+        let held = unsafe { object.cast::<u8>().add(self.offset) };
+        if !self.nullable_pointer {
+            return read(unsafe { std::slice::from_raw_parts(held, self.size) });
+        }
+        debug_assert_eq!(self.size, 2 * WORD);
+        let reference = unsafe { held.cast::<usize>().read() };
+        let mut value = [0u8; 2 * WORD];
+        value[0] = (reference != 0).into();
+        value[WORD..].copy_from_slice(&reference.to_ne_bytes());
+        read(&value)
+    }
+
+    /// Replaces the field's value with `value`, which has its type.
+    ///
+    /// # Safety
+    /// As in [`Self::with_value`].
+    unsafe fn set_value(self, object: *mut c_void, value: &[u8]) {
+        assert_eq!(value.len(), self.size);
+        let held = unsafe { object.cast::<u8>().add(self.offset) };
+        if self.nullable_pointer {
+            let reference = if value[0] == 0 {
+                0
+            } else {
+                unsafe { value[WORD..].as_ptr().cast::<usize>().read_unaligned() }
+            };
+            unsafe { held.cast::<usize>().write(reference) };
+        } else {
+            unsafe { std::ptr::copy_nonoverlapping(value.as_ptr(), held, self.size) };
+        }
+    }
 }
 
 /// The fields a class descriptor lists, with their normalized UTF-8 source
@@ -399,6 +439,7 @@ impl Iterator for DeclaredFields {
                     reference_offsets: entry.add(6),
                     reference_count,
                     listed: word & UNLISTED_FIELD_BIT == 0,
+                    nullable_pointer: word & NULLABLE_POINTER_FIELD_BIT != 0,
                 },
             ))
         }
@@ -1925,13 +1966,7 @@ pub unsafe extern "C" fn zirk_rt_object_set(
         if dynamic.tag != field.tag || dynamic.bytes().len() != field.size {
             return 2;
         }
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                dynamic.bytes().as_ptr(),
-                (object as *mut u8).add(field.offset),
-                field.size,
-            );
-        }
+        unsafe { field.set_value(object, dynamic.bytes()) };
         return 0;
     }
     with_body_of(descriptor, object, true, |body| {
@@ -1979,13 +2014,15 @@ pub unsafe extern "C" fn zirk_rt_object_get(
             return 1;
         }
         let dynamic = unsafe {
-            zirk_rt_dynamic_value_new(
-                field.tag,
-                (object as *const u8).add(field.offset),
-                field.size,
-                field.reference_offsets,
-                field.reference_count,
-            )
+            field.with_value(object, |value| {
+                zirk_rt_dynamic_value_new(
+                    field.tag,
+                    value.as_ptr(),
+                    value.len(),
+                    field.reference_offsets,
+                    field.reference_count,
+                )
+            })
         };
         if dynamic.is_null() {
             return -1;
@@ -2032,13 +2069,15 @@ pub unsafe extern "C" fn zirk_rt_object_get_bytes(
             return 1;
         }
         let dynamic = unsafe {
-            zirk_rt_dynamic_value_new(
-                field.tag,
-                (object as *const u8).add(field.offset),
-                field.size,
-                field.reference_offsets,
-                field.reference_count,
-            )
+            field.with_value(object, |value| {
+                zirk_rt_dynamic_value_new(
+                    field.tag,
+                    value.as_ptr(),
+                    value.len(),
+                    field.reference_offsets,
+                    field.reference_count,
+                )
+            })
         };
         if dynamic.is_null() {
             return -1;

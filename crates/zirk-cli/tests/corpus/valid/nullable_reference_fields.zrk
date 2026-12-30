@@ -1,0 +1,113 @@
+import { stdout } from std.io;
+import { JSON } from std.json;
+
+// An object keeps a nullable reference as one pointer. Every way to read or
+// write such a field has to agree on that.
+contract Named {
+    name(): String;
+}
+
+class Tag implements Named {
+    public label: String;
+
+    construct(label: String) {
+        this.label = label;
+    }
+
+    name(): String {
+        return this.label;
+    }
+}
+
+class Node {
+    public before: Int32;
+    public text: String?;
+    public next: Node?;
+    public after: Int32;
+    public items: List<Int32>?;
+    public named: Named?;
+
+    construct() {
+        this.before = 1;
+        this.text = null;
+        this.next = null;
+        this.after = 2;
+        this.items = null;
+        this.named = null;
+    }
+}
+
+class Pair {
+    public first: Tag?;
+    public second: Tag?;
+    public text: String?;
+
+    construct(first: Tag?, second: Tag?, text: String?) {
+        this.first = first;
+        this.second = second;
+        this.text = text;
+    }
+}
+
+class Leaf extends Node {
+    public last: String?;
+
+    construct() {
+        super();
+        this.last = null;
+    }
+}
+
+fn show(node: Node): Void {
+    stdout.println(node.before, node.after, node.text ?? "none", node.next == null, node.items == null);
+    stdout.println(node.named?.name() ?? "unnamed");
+}
+
+fn fail_after_writes(node: Node): Void {
+    try {
+        unsafe {
+            node.text = "discarded";
+            node.next = null;
+            throw InvalidArgumentError("undo");
+        }
+    } catch InvalidArgumentError(error) {
+        stdout.println(error.message());
+    }
+}
+
+fn main(): Void {
+    mut node = Leaf();
+    show(node);
+    node.text = "";
+    node.last = "last";
+    node.next = Node();
+    node.items = [1, 2, 3];
+    node.named = Tag("tag");
+    show(node);
+    fail_after_writes(node);
+    show(node);
+
+    inmut pair = Pair(Tag("one"), null, "text");
+    mut copy = pair.clone();
+    stdout.println(copy.first is pair.first, copy.second == null, copy.text ?? "none");
+    copy.first = null;
+    copy.second = pair.first;
+    stdout.println(copy.first == null, copy.second is pair.first, pair.first?.label ?? "none");
+
+    inmut open: Object = node;
+    inmut absent: String? = null;
+    inmut present: String? = "again";
+    open.last = absent;
+    stdout.println(node.last ?? "none");
+    open.last = present;
+    stdout.println(node.last ?? "none");
+    open.last = open.text;
+    stdout.println((node.last ?? "none") == "");
+    try {
+        stdout.println(JSON.stringify(pair), JSON.stringify(copy));
+    } catch JsonConversionError(error) {
+        stdout.println(error.message());
+    }
+}
+
+main();

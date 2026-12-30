@@ -548,14 +548,15 @@ impl<S: Sink> Walk<S> {
         } in &shape.fields
         {
             self.sink.known_key(name, quoted);
-            let held = unsafe { object.cast::<u8>().add(field.offset) };
             if field.tag == DYNAMIC_FIELD_TAG {
                 debug_assert_eq!(field.size, WORD);
+                let held = unsafe { object.cast::<u8>().add(field.offset) };
                 let held = unsafe { held.cast::<*mut c_void>().read_unaligned() };
                 unsafe { self.dynamic(held, depth + 1) }?;
             } else {
-                let bytes = unsafe { std::slice::from_raw_parts(held, field.size) };
-                unsafe { self.tagged(field.tag, bytes, depth + 1) }?;
+                unsafe {
+                    field.with_value(object, |value| self.tagged(field.tag, value, depth + 1))
+                }?;
             }
         }
         for property in properties {

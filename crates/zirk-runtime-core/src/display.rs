@@ -20,6 +20,12 @@ pub const CONCEALED_FIELD_TAG: u32 = u32::MAX;
 /// is the low half of the word.
 pub const UNLISTED_FIELD_BIT: u64 = 1 << 32;
 
+/// Set beside the tag of a declared field that is a nullable reference, which
+/// an object keeps as one pointer, null when absent. The size and the reference
+/// offsets of its record are those of the flag and pointer that such a value is
+/// everywhere else.
+pub const NULLABLE_POINTER_FIELD_BIT: u64 = 1 << 33;
+
 /// The type tag a class descriptor gives a `Dynamic` field: the field holds a
 /// `Dynamic` box.
 pub const DYNAMIC_FIELD_TAG: u32 = u32::MAX - 2;

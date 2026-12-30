@@ -514,7 +514,11 @@ fn emit_inner<'ctx>(
             for (index, field) in layout.fields.iter().enumerate() {
                 if field.ty.is_managed_reference(module) && direct_union_type(field.ty).is_none() {
                     let mut prefix = vec![index as u32 + OBJECT_HEADER_FIELDS];
-                    gc_reference_paths(module, field.ty, &mut prefix, &mut gc_paths);
+                    if is_nullable_pointer(field.ty) {
+                        gc_paths.push(prefix);
+                    } else {
+                        gc_reference_paths(module, field.ty, &mut prefix, &mut gc_paths);
+                    }
                 }
             }
             fields.push(word.const_int(gc_paths.len() as u64, false).into());
@@ -553,13 +557,26 @@ fn emit_inner<'ctx>(
                 .expect("class instance fields have sized LLVM types");
                 let field_path = vec![field_index as u32 + OBJECT_HEADER_FIELDS];
                 let field_offset = const_field_offset(context, struct_type, &field_path);
-                let mut reference_paths = Vec::new();
-                gc_reference_paths(
-                    module,
-                    field.ty,
-                    &mut field_path.clone(),
-                    &mut reference_paths,
-                );
+                // Relative to the field's value, as a program holds it. For a
+                // nullable pointer that is not how the object keeps it, which
+                // `NULLABLE_POINTER_FIELD_BIT` tells the runtime.
+                let reference_offsets: Vec<_> = if is_nullable_pointer(field.ty) {
+                    gc_reference_paths_of(module, field.ty)
+                        .iter()
+                        .map(|path| {
+                            const_field_offset(context, field_type.into_struct_type(), path)
+                        })
+                        .collect()
+                } else {
+                    let mut paths = Vec::new();
+                    gc_reference_paths(module, field.ty, &mut field_path.clone(), &mut paths);
+                    paths
+                        .iter()
+                        .map(|path| {
+                            const_field_offset(context, struct_type, path).const_sub(field_offset)
+                        })
+                        .collect()
+                };
 
                 fields.push(key_global.as_pointer_value().into());
                 fields.push(word.const_int(field.name.len() as u64, false).into());
@@ -582,11 +599,18 @@ fn emit_inner<'ctx>(
                 } else {
                     0
                 };
-                fields.push(word.const_int(u64::from(tag) | unlisted, false).into());
-                fields.push(word.const_int(reference_paths.len() as u64, false).into());
-                for path in &reference_paths {
-                    let reference_offset = const_field_offset(context, struct_type, path);
-                    fields.push(reference_offset.const_sub(field_offset).into());
+                let nullable_pointer = if is_nullable_pointer(field.ty) {
+                    zirk_runtime_core::display::NULLABLE_POINTER_FIELD_BIT
+                } else {
+                    0
+                };
+                fields.push(
+                    word.const_int(u64::from(tag) | unlisted | nullable_pointer, false)
+                        .into(),
+                );
+                fields.push(word.const_int(reference_offsets.len() as u64, false).into());
+                for offset in reference_offsets {
+                    fields.push(offset.into());
                 }
 
                 union_fields.extend(union_field_records(
@@ -1864,12 +1888,38 @@ fn object_struct<'ctx>(
     let ptr = context.ptr_type(AddressSpace::default());
     let mut fields: Vec<BasicTypeEnum> = vec![ptr.into(), ptr.into(), context.i64_type().into()];
     for field in &layout.fields {
-        fields.push(
+        fields.push(if is_nullable_pointer(field.ty) {
+            ptr.into()
+        } else {
             llvm_type_in(context, field.ty, closures, values, enums)
-                .expect("an object field is not Void"),
-        );
+                .expect("an object field is not Void")
+        });
     }
     context.struct_type(&fields, false)
+}
+
+/// Whether an object keeps a field of this type as one pointer, null when the
+/// value is absent, and not as the flag and pointer that the same type takes
+/// anywhere else. A present reference is never null, so nothing is lost.
+///
+/// Only [`FunctionEmitter::load_field`], [`FunctionEmitter::store_field`], the
+/// journal and the class descriptor know of it.
+fn is_nullable_pointer(ty: ir::IrType) -> bool {
+    use ir::Nullable as N;
+    matches!(
+        ty,
+        ir::IrType::Nullable(
+            N::Object(_)
+                | N::Contract(_)
+                | N::ObjectAny
+                | N::String
+                | N::Char
+                | N::Array(_)
+                | N::List(_)
+                | N::Map(_)
+                | N::Set(_)
+        )
+    )
 }
 
 /// Where a field sits inside the struct, header included (design D1: three
@@ -4509,9 +4559,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     "project.global.previous",
                 )
                 .expect("read project-global previous value");
-            self.builder
-                .build_store(previous_pointer, previous)
-                .expect("store project-global event previous value");
+            self.store_field(previous_pointer, payload_ty, previous, true);
             let changed =
                 self.emit_project_global_values_equal(previous, self.operand(value), payload_ty);
             let changed = self
@@ -6834,6 +6882,87 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 other.as_str()
             ),
         }
+    }
+
+    /// Whether the fields [`Self::field_pointer`] gives for `operand` are an
+    /// object's, and not those of a value held inline.
+    fn in_object(&self, operand: ir::Operand) -> bool {
+        let referent = match self.value_types[&operand.0] {
+            ir::IrType::Pointer(id) => self.module.pointer_types[id as usize],
+            ir::IrType::Pin(id) => self.module.pin_types[id as usize],
+            other => other,
+        };
+        matches!(referent, ir::IrType::Object(_))
+    }
+
+    /// Reads a field, as the value of type `ty` that a program holds.
+    fn load_field(
+        &self,
+        pointer: PointerValue<'ctx>,
+        ty: ir::IrType,
+        in_object: bool,
+    ) -> BasicValueEnum<'ctx> {
+        let value_type = self.llvm_type(ty).expect("a field is not Void");
+        if !in_object || !is_nullable_pointer(ty) {
+            return self
+                .builder
+                .build_load(value_type, pointer, "field")
+                .expect("load a field");
+        }
+        let reference = self
+            .builder
+            .build_load(
+                self.context.ptr_type(AddressSpace::default()),
+                pointer,
+                "field",
+            )
+            .expect("load a nullable reference")
+            .into_pointer_value();
+        let present = self
+            .builder
+            .build_is_not_null(reference, "field.present")
+            .expect("compare a nullable reference");
+        let absent = value_type.into_struct_type().const_zero();
+        let flagged = self
+            .builder
+            .build_insert_value(absent, present, 0, "field.flag")
+            .expect("insert the present flag");
+        self.builder
+            .build_insert_value(flagged, reference, NULLABLE_HEADER_FIELDS, "field.value")
+            .expect("insert the reference")
+            .as_basic_value_enum()
+    }
+
+    /// Writes a field with `value`, which has type `ty`.
+    fn store_field(
+        &self,
+        pointer: PointerValue<'ctx>,
+        ty: ir::IrType,
+        value: BasicValueEnum<'ctx>,
+        in_object: bool,
+    ) {
+        let stored = if in_object && is_nullable_pointer(ty) {
+            let value = value.into_struct_value();
+            let present = self
+                .builder
+                .build_extract_value(value, 0, "field.present")
+                .expect("extract the present flag")
+                .into_int_value();
+            let reference = self
+                .builder
+                .build_extract_value(value, NULLABLE_HEADER_FIELDS, "field.value")
+                .expect("extract the reference")
+                .into_pointer_value();
+            let absent = reference.get_type().const_null();
+            self.builder
+                .build_select(present, reference, absent, "field.reference")
+                .expect("select the stored reference")
+        } else {
+            value
+        };
+        self.builder
+            .build_store(pointer, stored)
+            .expect("store a field");
     }
 
     fn borrowed_value_field_pointer(&self, view: ir::Operand, path: &[u32]) -> PointerValue<'ctx> {
@@ -10060,19 +10189,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     }
                     _ => {
                         let pointer = self.field_pointer(*object, *index);
-                        let ty = llvm_type_in(
-                            self.context,
-                            instruction.ty,
-                            &self.module.closures,
-                            &self.module.values,
-                            &self.module.enums,
-                        )
-                        .expect("a field is not Void");
-                        Some(
-                            self.builder
-                                .build_load(ty, pointer, "field")
-                                .expect("load a field"),
-                        )
+                        Some(self.load_field(pointer, instruction.ty, self.in_object(*object)))
                     }
                 }
             }
@@ -10294,9 +10411,12 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 value,
             } => {
                 let pointer = self.field_pointer(*object, *index);
-                self.builder
-                    .build_store(pointer, self.operand(*value))
-                    .expect("store a field");
+                self.store_field(
+                    pointer,
+                    self.value_types[&value.0],
+                    self.operand(*value),
+                    self.in_object(*object),
+                );
                 None
             }
 
@@ -17177,7 +17297,11 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 let address = self.field_pointer(*object, *index);
                 let id = self.object_layout_of(*object);
                 let field_ty = self.module.objects[id as usize].fields[*index as usize].ty;
-                let len = self.byte_size_of(field_ty);
+                let len = if is_nullable_pointer(field_ty) {
+                    self.context.ptr_type(AddressSpace::default()).size_of()
+                } else {
+                    self.byte_size_of(field_ty)
+                };
                 self.builder
                     .build_call(
                         self.runtime.journal_record,
