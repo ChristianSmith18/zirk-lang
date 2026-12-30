@@ -139,21 +139,69 @@ mod imp {
     /// and unmapping a stack costs more than a short task does, and a server
     /// runs two tasks for each request.
     #[cfg(unix)]
-    pub(super) mod reused {
+    pub(crate) mod reused {
         use super::DEFAULT_TASK_STACK_BYTES;
         use corosensei::stack::{DefaultStack, Stack, StackPointer};
         use std::cell::RefCell;
+        use std::time::{Duration, Instant};
 
-        /// How many free stacks a thread keeps.
-        pub const MOST: usize = 64;
+        /// How many free stacks a thread keeps while they are in demand.
+        pub const MOST: usize = 1024;
+        /// How many it keeps once the others have gone unused.
+        pub const KEPT: usize = 64;
+        /// How long stacks above [`KEPT`] stay unused before they are freed.
+        pub const UNUSED_FOR: Duration = Duration::from_secs(1);
         /// A stack used deeper than this is given back, so that the free ones
         /// hold little memory.
         pub const SHALLOW_BYTES: usize = 64 * 1024;
         /// The bytes at that depth that are looked at for traces of use.
         const TRACE_BYTES: usize = 1024;
 
+        struct Pool {
+            free: Vec<DefaultStack>,
+            /// The fewest free stacks since `since`: those nothing asked for.
+            unused: usize,
+            /// When the present observation started, while there is one.
+            since: Option<Instant>,
+        }
+
         thread_local! {
-            static FREE: RefCell<Vec<DefaultStack>> = const { RefCell::new(Vec::new()) };
+            static POOL: RefCell<Pool> = const {
+                RefCell::new(Pool { free: Vec::new(), unused: 0, since: None })
+            };
+        }
+
+        /// Frees stacks above [`KEPT`] that went unused for [`UNUSED_FOR`]:
+        /// all of them when the thread has had nothing to run since
+        /// `idle_since` for that long. Returns when an idle thread has to call
+        /// again, if it has to.
+        pub fn trim(now: Instant, idle_since: Option<Instant>) -> Option<Instant> {
+            POOL.with_borrow_mut(|pool| {
+                let spare = pool.free.len().saturating_sub(KEPT);
+                if spare == 0 {
+                    pool.since = None;
+                    return None;
+                }
+                if idle_since.is_some_and(|idle| now.duration_since(idle) >= UNUSED_FOR) {
+                    pool.free.truncate(KEPT);
+                    pool.since = None;
+                    return None;
+                }
+                match pool.since {
+                    Some(since) if now.duration_since(since) < UNUSED_FOR => {}
+                    since => {
+                        if since.is_some() {
+                            let keep = pool.free.len() - spare.min(pool.unused);
+                            pool.free.truncate(keep);
+                        }
+                        pool.since = Some(now);
+                        pool.unused = pool.free.len();
+                    }
+                }
+                (pool.free.len() > KEPT)
+                    .then(|| idle_since.map(|idle| idle + UNUSED_FOR))
+                    .flatten()
+            })
         }
 
         pub struct TaskStack(Option<DefaultStack>);
@@ -161,7 +209,13 @@ mod imp {
         impl TaskStack {
             pub fn new(size: usize) -> std::io::Result<Self> {
                 let free = (size == DEFAULT_TASK_STACK_BYTES)
-                    .then(|| FREE.with_borrow_mut(Vec::pop))
+                    .then(|| {
+                        POOL.with_borrow_mut(|pool| {
+                            let stack = pool.free.pop();
+                            pool.unused = pool.unused.min(pool.free.len());
+                            stack
+                        })
+                    })
                     .flatten();
                 free.map_or_else(|| DefaultStack::new(size), Ok)
                     .map(|stack| Self(Some(stack)))
@@ -197,10 +251,10 @@ mod imp {
                     (DEFAULT_TASK_STACK_BYTES..DEFAULT_TASK_STACK_BYTES * 2).contains(&size);
                 if is_default && is_shallow(&stack) {
                     // Without the thread's list, the stack is unmapped here.
-                    let _ = FREE.try_with(|free| {
-                        let mut free = free.borrow_mut();
-                        if free.len() < MOST {
-                            free.push(stack);
+                    let _ = POOL.try_with(|pool| {
+                        let mut pool = pool.borrow_mut();
+                        if pool.free.len() < MOST {
+                            pool.free.push(stack);
                         }
                     });
                 }
@@ -222,8 +276,20 @@ mod imp {
 
         #[cfg(test)]
         pub fn free() -> usize {
-            FREE.with_borrow(Vec::len)
+            POOL.with_borrow(|pool| pool.free.len())
         }
+    }
+
+    #[cfg(unix)]
+    pub use reused::trim as trim_stacks;
+
+    /// No free stacks are kept here.
+    #[cfg(not(unix))]
+    pub fn trim_stacks(
+        _now: std::time::Instant,
+        _idle_since: Option<std::time::Instant>,
+    ) -> Option<std::time::Instant> {
+        None
     }
 
     /// The handle a running task uses to switch back to the executor.
@@ -371,6 +437,14 @@ mod imp {
     use std::cell::Cell;
     use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
     use std::thread::JoinHandle;
+
+    /// This backend keeps no free stacks.
+    pub fn trim_stacks(
+        _now: std::time::Instant,
+        _idle_since: Option<std::time::Instant>,
+    ) -> Option<std::time::Instant> {
+        None
+    }
 
     /// Sent from the executor thread into the task thread on every resume.
     struct Resume;
@@ -523,7 +597,10 @@ mod imp {
     }
 }
 
-pub use imp::{Suspender, TaskContext, spawn_default, suspend_current};
+pub use imp::{Suspender, TaskContext, spawn_default, suspend_current, trim_stacks};
+
+#[cfg(all(test, task_context_native, unix))]
+pub(crate) use imp::reused;
 
 #[cfg(test)]
 mod tests {
@@ -596,6 +673,46 @@ mod tests {
             assert_eq!(free(), 0);
             drop(many);
             assert_eq!(free(), MOST);
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[cfg(all(task_context_native, unix))]
+    #[test]
+    fn unused_stacks_above_the_kept_ones_are_freed() {
+        use imp::reused::{KEPT, UNUSED_FOR, free, trim};
+        use std::time::Instant;
+
+        std::thread::spawn(|| {
+            // Leaves at least `count` stacks free.
+            let use_at_once = |count| {
+                let contexts: Vec<_> = (0..count)
+                    .map(|_| {
+                        let mut context = spawn_default(|_| 0);
+                        assert_eq!(context.resume(), Run::Finished(0));
+                        context
+                    })
+                    .collect();
+                drop(contexts);
+            };
+            let start = Instant::now();
+
+            // Idle: one later call, which frees all above the kept ones.
+            use_at_once(KEPT + 100);
+            assert_eq!(trim(start, Some(start)), Some(start + UNUSED_FOR));
+            assert_eq!(free(), KEPT + 100);
+            assert_eq!(trim(start + UNUSED_FOR, Some(start)), None);
+            assert_eq!(free(), KEPT);
+
+            // Busy: only those that nothing asked for.
+            use_at_once(KEPT + 100);
+            assert_eq!(trim(start, None), None);
+            use_at_once(100);
+            trim(start + UNUSED_FOR, None);
+            assert_eq!(free(), 100);
+            trim(start + UNUSED_FOR * 2, None);
+            assert_eq!(free(), KEPT);
         })
         .join()
         .unwrap();

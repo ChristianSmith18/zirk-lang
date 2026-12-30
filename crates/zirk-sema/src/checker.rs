@@ -29,6 +29,7 @@ mod contract_defaults;
 mod equality;
 mod explicit_type_args;
 mod failure_text;
+mod lambda_context;
 mod loop_flow;
 mod native_memory;
 mod strict_flow;
@@ -2840,6 +2841,12 @@ struct HeldWalk {
 type KeyofMemo = RefCell<HashMap<(Type, Option<Type>, Option<u32>), Type>>;
 
 struct Checker<'a> {
+    /// The parameter and result types the context gives the lambda at a span,
+    /// where no callable type of its own says them.
+    lambda_contexts: HashMap<Span, (Vec<Type>, Type)>,
+    /// The argument types of a lambda written where it is called, by its span,
+    /// between typing its parameters and checking the call.
+    called_lambda_arguments: HashMap<Span, Vec<Type>>,
     sources: &'a mut SourceMap,
     sink: &'a mut DiagnosticSink,
     project_global_specs: Vec<ProjectGlobalSpec>,
@@ -3107,6 +3114,11 @@ struct Checker<'a> {
     /// given: the type, the argument, the operation and the function's name.
     /// Only the diagnostic of an uncovered one reads it.
     callback_throws: Vec<(Type, Span, String, String)>,
+    /// Handles bound by a `concurrent` block and not yet reported: the name
+    /// outlives the block, so `wait()` or `cancel()` may follow it.
+    pending_jobs: Vec<(String, Span)>,
+    /// Declarations of the handles a `wait()`, `cancel()` or `_ =` reached.
+    discharged_jobs: HashSet<Span>,
     /// The declared type of the innermost active `catch`, if the statement
     /// being checked is (transitively) inside one — what a bare `throw;`
     /// rethrows (roadmap Phase 4b). `None` outside any `catch`, which is
@@ -3246,6 +3258,14 @@ struct Checker<'a> {
     /// The view the next checked lambda receives, and whether it is read-only.
     pending_mutex_view: Option<(Type, bool)>,
     mutex_callbacks: Vec<(Span, String)>,
+    /// Callables whose own body writes to a standard output stream.
+    output_callables: HashSet<Span>,
+    /// Parameter names of the callable whose default is being checked: a
+    /// default is evaluated by the caller, which has none of them.
+    default_siblings: Vec<String>,
+    /// Names already refused in a default, so that the code generated from that
+    /// default does not report them again.
+    refused_in_defaults: HashSet<String>,
     /// Interned `Tuple(T...)` element types, indexed by the id their
     /// [`Base::Tuple`] carries (roadmap Phase 3b).
     tuple_types: Vec<TupleType>,
@@ -4246,6 +4266,8 @@ impl<'a> Checker<'a> {
             array_fits: HashMap::new(),
             has_fixed_lengths: false,
             counted_literals: HashMap::new(),
+            lambda_contexts: HashMap::new(),
+            called_lambda_arguments: HashMap::new(),
             pipeline_intrinsics: HashSet::new(),
             generic_call_owners: HashMap::new(),
             ambiguous_imports: HashMap::new(),
@@ -4271,6 +4293,8 @@ impl<'a> Checker<'a> {
             current_throws: Vec::new(),
             pending_throws: Vec::new(),
             callback_throws: Vec::new(),
+            pending_jobs: Vec::new(),
+            discharged_jobs: HashSet::new(),
             catch_type: None,
             type_params: Vec::new(),
             allow_generic_function_params: false,
@@ -4326,6 +4350,9 @@ impl<'a> Checker<'a> {
             inferred_literal_bindings: HashSet::new(),
             pending_mutex_view: None,
             mutex_callbacks: Vec::new(),
+            output_callables: HashSet::new(),
+            default_siblings: Vec::new(),
+            refused_in_defaults: HashSet::new(),
             tuple_types: Vec::new(),
             array_types: Vec::new(),
             range_types: Vec::new(),
@@ -5300,6 +5327,7 @@ impl<'a> Checker<'a> {
             }
             self.check_function(f);
         }
+        self.report_unused_jobs(0);
         self.scopes.pop();
         // Keys are matched by their own capability, but a `_equals` that `==`
         // could not call is rejected here as everywhere else.
@@ -6323,9 +6351,51 @@ impl<'a> Checker<'a> {
                     continue;
                 }
 
-                let mut fields = Vec::new();
+                // A class may declare its fields as promoted `construct`
+                // parameters; the codec then builds it from all of them.
+                let parameters = class
+                    .constructors
+                    .first()
+                    .map_or(&[][..], |constructor| &constructor.params[..]);
+                let promotes = parameters.iter().any(|param| param.promoted.is_some());
+                let mut declared = class.fields.clone();
                 let mut unsupported = None;
-                for field in &class.fields {
+                if promotes {
+                    if class.constructors.len() != 1
+                        || declared.iter().any(|field| !field.is_static)
+                        || parameters
+                            .iter()
+                            .any(|param| param.promoted.is_none() || param.optional)
+                    {
+                        unsupported = Some((
+                            parameters[0].name.name.clone(),
+                            "a generated codec needs every field to be a promoted parameter of the only `construct`, none of them optional",
+                        ));
+                    }
+                    declared = parameters
+                        .iter()
+                        .filter_map(|param| {
+                            let promoted = param.promoted?;
+                            Some(FieldDecl {
+                                name: param.name.clone(),
+                                decorators: Vec::new(),
+                                ty: param.ty.clone(),
+                                visibility: promoted.visibility,
+                                mutability: promoted.mutability,
+                                explicit_modifiers: false,
+                                default: param.default.clone(),
+                                is_static: false,
+                                span: param.span,
+                            })
+                        })
+                        .collect();
+                }
+
+                let mut fields = Vec::new();
+                for field in &declared {
+                    if unsupported.is_some() {
+                        break;
+                    }
                     if field.is_static {
                         continue;
                     }
@@ -6386,18 +6456,18 @@ impl<'a> Checker<'a> {
                 // overload that receives the document and where each value is,
                 // decodes supplied values inside the constructor, and evaluates
                 // the original initializer only when the property is absent.
-                let immutable_default_fields = class
-                    .fields
+                let immutable_default_fields = declared
                     .iter()
                     .filter(|field| {
-                        !field.is_static
+                        !promotes
+                            && !field.is_static
                             && field.default.is_some()
                             && field.mutability != Mutability::Mutable
                     })
                     .collect::<Vec<_>>();
                 let uses_immutable_default_constructor = !immutable_default_fields.is_empty();
 
-                let instance_fields = || class.fields.iter().filter(|field| !field.is_static);
+                let instance_fields = || declared.iter().filter(|field| !field.is_static);
                 let mut shape = format!("{{{};", instance_fields().count());
                 for field in instance_fields() {
                     shape.push(if field.default.is_none() { '!' } else { '~' });
@@ -6446,10 +6516,11 @@ impl<'a> Checker<'a> {
                     .enumerate()
                     .filter(|(_, (_, _, _, has_default))| *has_default)
                     .map(|(index, (name, _, field_type, _))| {
-                        if uses_immutable_default_constructor
-                            && immutable_default_fields
-                                .iter()
-                                .any(|field| field.name.name == *name)
+                        if promotes
+                            || uses_immutable_default_constructor
+                                && immutable_default_fields
+                                    .iter()
+                                    .any(|field| field.name.name == *name)
                         {
                             return String::new();
                         }
@@ -6474,7 +6545,46 @@ impl<'a> Checker<'a> {
                     .collect::<Vec<_>>()
                     .join("\n");
                 let mut generated_constructor = String::new();
-                let construct_instance = if uses_immutable_default_constructor {
+                let construct_instance = if promotes {
+                    // Every field is a parameter, so each one is settled
+                    // first: from the document, or from its default.
+                    let mut decode_id = next_optional_decode_id;
+                    let mut code = String::new();
+                    for (index, field) in declared.iter().enumerate() {
+                        let Some(default) = &field.default else {
+                            continue;
+                        };
+                        let default = default.span();
+                        let default = checker.sources.file(default.file).slice(default);
+                        let node = format!("__json_node_{index}");
+                        let decoded = format!("__json_decoded_{index}");
+                        let target = format!("__json_field_{index}");
+                        let mut decode_body = String::new();
+                        json_codec_decode_code(
+                            &field.ty,
+                            &node,
+                            &decoded,
+                            generated_types,
+                            generated_enums,
+                            &mut decode_body,
+                            &mut decode_id,
+                            &field.name.name,
+                        );
+                        code.push_str(&format!(
+                            "mut {target}: {field_type};\ninmut {node}: UInt64 = JSON.__codec_field(__json_document, __json_node, \"{name}\");\nif {node} != 0 {{\n{decode_body}{target} = {decoded};\n}} else {{\n{target} = {default};\n}}\n",
+                            field_type = fields[index].1,
+                            name = field.name.name,
+                        ));
+                    }
+                    let arguments = (0..fields.len())
+                        .map(|index| format!("__json_field_{index}"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    format!(
+                        "{code}mut __json_instance: {name} = {name}({arguments});",
+                        name = class.name.name
+                    )
+                } else if uses_immutable_default_constructor {
                     // More marker parameters than any user constructor can
                     // declare make this generated overload unambiguous while
                     // keeping the generated static decode_json API unchanged.
@@ -10378,7 +10488,10 @@ impl<'a> Checker<'a> {
                 .iter()
                 .find(|m| m.name.name == method.name)
                 .is_some_and(|m| m.is_override);
-            if written_override {
+            // `to_string` also replaces the text every value has, which does
+            // need the marker.
+            let replaces_text = method.name == "to_string" && self.native_stringifiable.is_some();
+            if written_override && !replaces_text {
                 self.warning(
                     codes::UNNECESSARY_OVERRIDE,
                     supplied.span,
@@ -10449,7 +10562,8 @@ impl<'a> Checker<'a> {
                     continue;
                 };
                 claimed = true;
-                if !has_default {
+                let replaces_text = name == "to_string" && self.native_stringifiable.is_some();
+                if !has_default && !replaces_text {
                     let contract_name = self.contracts[contract as usize].name.clone();
                     self.warning(
                         codes::UNNECESSARY_OVERRIDE,
@@ -14030,6 +14144,18 @@ impl<'a> Checker<'a> {
     }
 
     /// Runs a member body with `this` and the parameters in scope.
+    fn check_param_default(&mut self, params: &[Param], default: &Expr, declared: Type) {
+        let previous_expected = self.expected_type.replace(declared);
+        let previous_siblings = std::mem::replace(
+            &mut self.default_siblings,
+            params.iter().map(|p| p.name.name.clone()).collect(),
+        );
+        let actual = self.check_expr(default);
+        self.default_siblings = previous_siblings;
+        self.expected_type = previous_expected;
+        self.expect_assignable(declared, actual, default.span(), "the default value");
+    }
+
     fn check_member_body(
         &mut self,
         class_type: Type,
@@ -14062,11 +14188,7 @@ impl<'a> Checker<'a> {
         for param in params {
             if let Some(default) = &param.default {
                 let info = self.resolve_param(param);
-                let previous_expected = self.expected_type;
-                self.expected_type = Some(info.ty);
-                let actual = self.check_expr(default);
-                self.expected_type = previous_expected;
-                self.expect_assignable(info.ty, actual, default.span(), "the default value");
+                self.check_param_default(params, default, info.ty);
             }
         }
         self.this_type = body_this;
@@ -16732,7 +16854,38 @@ impl<'a> Checker<'a> {
         }
         self.throw_from_callback(callback, callback_argument, &api);
         self.mutex_callbacks.push((lambda.span, api));
+        if signature.returns.borrowed_scope().is_some() {
+            self.borrowed_view_escape(lambda.span, "returned by the operation that lends it");
+            return Some(Type::UNKNOWN);
+        }
         Some(signature.returns)
+    }
+
+    fn record_output_write(&mut self) {
+        if let Some(function) = self.current_function {
+            self.output_callables.insert(function);
+        }
+    }
+
+    /// Whether `callable` writes output, itself or through a direct call.
+    fn writes_output(&self, callable: Span) -> bool {
+        let mut pending = vec![callable];
+        let mut seen = HashSet::new();
+        while let Some(current) = pending.pop() {
+            if !seen.insert(current) {
+                continue;
+            }
+            if self.output_callables.contains(&current) {
+                return true;
+            }
+            pending.extend(
+                self.direct_function_calls
+                    .get(&current)
+                    .into_iter()
+                    .flatten(),
+            );
+        }
+        false
     }
 
     fn validate_mutex_callback_effects(&mut self, summaries: &HashMap<Span, EffectSummary>) {
@@ -16746,6 +16899,14 @@ impl<'a> Checker<'a> {
             });
             if !effects.complete || effects.may_suspend || effects.may_block || effects.may_spawn {
                 self.error(codes::TYPE_MISMATCH, span, format!("`{api}` callback may suspend, block, spawn work, or has unknown effects"), "a lock view cannot be held across a safe point or an unproven call", Some("remove the effectful call or use `RwLock<T>`/redesign the critical section".into()));
+            } else if self.writes_output(span) {
+                self.error(
+                    codes::TYPE_MISMATCH,
+                    span,
+                    format!("`{api}` callback writes to a standard output stream"),
+                    "a lock view cannot be held while the host performs output",
+                    Some("return the value from the callback and print it outside".into()),
+                );
             }
         }
     }
@@ -19259,7 +19420,57 @@ impl<'a> Checker<'a> {
             }
             return holds;
         }
-        arg == constraint || self.is_subclass_of(arg, constraint)
+        arg == constraint
+            || self.is_subclass_of(arg, constraint)
+            || self.bounds_satisfy(arg, constraint)
+    }
+
+    /// Whether `arg` is a type parameter whose own `from` bounds promise
+    /// `constraint`, directly or through another parameter.
+    fn bounds_satisfy(&self, arg: Type, constraint: Type) -> bool {
+        let Base::Param(first) = arg.base else {
+            return false;
+        };
+        if arg.nullable {
+            return false;
+        }
+        let mut pending = vec![first];
+        let mut seen = HashSet::new();
+        while let Some(param) = pending.pop() {
+            if !seen.insert(param) {
+                continue;
+            }
+            for &bound in &self.type_params[param as usize].constraints {
+                if bound == constraint
+                    || self.is_subclass_of(bound, constraint)
+                    || self.contract_inherits(bound, constraint)
+                {
+                    return true;
+                }
+                if let Base::Param(next) = bound.base
+                    && !bound.nullable
+                {
+                    pending.push(next);
+                }
+            }
+        }
+        false
+    }
+
+    /// Whether the contract `bound` names adopts the contract `target`
+    /// names, so that whatever satisfies the first satisfies the second.
+    fn contract_inherits(&self, bound: Type, target: Type) -> bool {
+        let Base::Contract(target) = target.base else {
+            return false;
+        };
+        let bound = match bound.base {
+            Base::Contract(id) => id,
+            Base::ContractInstance(id) => self.contract_instances[id as usize].contract,
+            _ => return false,
+        };
+        let mut adopted = Vec::new();
+        self.collect_contracts(bound, &mut adopted, &mut std::collections::HashSet::new());
+        adopted.contains(&target)
     }
 
     /// Interns a generic instantiation, returning the id its
@@ -19809,17 +20020,14 @@ impl<'a> Checker<'a> {
 
         let params = signature.map(|s| s.params).unwrap_or_default();
         let is_service_callback = self.service_callback_functions.contains(&f.name.name);
-        for (index, (param, info)) in f.params.iter().zip(&params).enumerate() {
-            // The default is evaluated at the call site, but it is checked here
-            // where the declared type is known.
+        // Defaults are evaluated at the call site, but checked here where the
+        // declared types are known, and before any parameter is in scope.
+        for (param, info) in f.params.iter().zip(&params) {
             if let Some(default) = &param.default {
-                let previous_expected = self.expected_type;
-                self.expected_type = Some(info.ty);
-                let actual = self.check_expr(default);
-                self.expected_type = previous_expected;
-                self.expect_assignable(info.ty, actual, default.span(), "the default value");
+                self.check_param_default(&f.params, default, info.ty);
             }
-
+        }
+        for (index, (param, info)) in f.params.iter().zip(&params).enumerate() {
             let binding_ty = if info.variadic {
                 let list_id = self.intern_list_type(info.ty);
                 Type::of(Base::List(list_id))
@@ -19918,6 +20126,7 @@ impl<'a> Checker<'a> {
         // this statement list — nested lists see them, outer ones do not.
         let locals_at_entry = self.local_class_names.len();
         self.local_class_marks.push(locals_at_entry);
+        let jobs_at_entry = self.pending_jobs.len();
         let mut always_returns = false;
         for stmt in statements {
             if self.is_cancelled() {
@@ -19929,7 +20138,33 @@ impl<'a> Checker<'a> {
         }
         self.local_class_names.truncate(locals_at_entry);
         self.local_class_marks.pop();
+        self.report_unused_jobs(jobs_at_entry);
         always_returns
+    }
+
+    fn discharge_job(&mut self, name: &str) {
+        if let Some(declared) = self.scopes.lookup(name).map(|binding| binding.span) {
+            self.discharged_jobs.insert(declared);
+        }
+        self.scopes.mark_moved(name, true);
+    }
+
+    /// Reports the handles registered since `from` that nothing reached.
+    fn report_unused_jobs(&mut self, from: usize) {
+        for (name, declared) in self.pending_jobs.split_off(from) {
+            if !self.discharged_jobs.contains(&declared) {
+                self.error(
+                    codes::UNUSED_JOB,
+                    declared,
+                    format!("Job `{name}` is never waited or cancelled"),
+                    "the scope still joins the branch, but an unused handle is usually a mistake",
+                    Some(
+                        "call `.wait()` / `.cancel()`, or write `_ = job;` to discard it deliberately"
+                            .into(),
+                    ),
+                );
+            }
+        }
     }
 
     // --- Statements -------------------------------------------------------
@@ -20160,19 +20395,13 @@ impl<'a> Checker<'a> {
         self.local_class_marks.pop();
         self.pending_throws = outer_pending;
 
-        // --- Must-use: a Job that never joined explicitly ----------------
+        // --- Must-use: collected here, reported where the name ends -------
         for binding in &scope.bindings {
             if let Some(found) = self.scopes.lookup(&binding.name.name)
                 && matches!(found.ty.base, Base::Job(_))
-                && !found.moved
             {
-                self.error(
-                    codes::UNUSED_JOB,
-                    binding.name.span,
-                    format!("Job `{}` is never waited or cancelled", binding.name.name),
-                    "the scope still joins the branch, but an unused handle is usually a mistake",
-                    Some("call `.wait()` / `.cancel()`, or write `_ = job;` to discard it deliberately".into()),
-                );
+                let handle = (binding.name.name.clone(), found.span);
+                self.pending_jobs.push(handle);
             }
         }
 
@@ -22746,7 +22975,7 @@ impl<'a> Checker<'a> {
             if let Expr::Path(handle) = &stmt.value
                 && matches!(value.base, Base::Job(_))
             {
-                self.scopes.mark_moved(&handle.name, true);
+                self.discharge_job(&handle.name);
             }
             return;
         }
@@ -22851,6 +23080,9 @@ impl<'a> Checker<'a> {
                 // writable (today, `NativeSliceMut<T>`; `NativeSlice<T>` is
                 // read-only, spec scenario exercised by task 5.5).
                 AssignTarget::Index(index) => {
+                    if let Some((name, _)) = self.static_field_in(&index.receiver) {
+                        self.reject_static_write(index.span, "write to", &name);
+                    }
                     let (receiver_ty, element, writable) = self.check_index(index);
                     if element.is_unknown() {
                         return;
@@ -22936,6 +23168,9 @@ impl<'a> Checker<'a> {
                     element
                 }
                 AssignTarget::Slice(slice) => {
+                    if let Some((name, _)) = self.static_field_in(&slice.receiver) {
+                        self.reject_static_write(slice.span, "write to", &name);
+                    }
                     let receiver = target_type.unwrap_or_else(|| self.check_slice(slice));
                     self.check_slice_replacement(slice, receiver, value, value_span);
                     return;
@@ -23064,6 +23299,48 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// Only a tuple's members can be reached through a lock view so far.
+    fn reject_class_view_field(&mut self, object: Type, span: Span) {
+        if object.borrowed_scope().is_some() && matches!(object.base, Base::Class(_)) {
+            self.not_lowered(
+                span,
+                "a field of a class held by a lock, reached through its view",
+                "protect the value itself, or a tuple",
+            );
+        }
+    }
+
+    /// The static field that `place` is, or is reached through.
+    fn static_field_in(&mut self, place: &Expr) -> Option<(String, Type)> {
+        match place {
+            Expr::Field(field) => {
+                if let Expr::Path(base) = &*field.object
+                    && self.scopes.lookup(&base.name).is_none()
+                    && let Some(class) = self.static_class_id(&base.name, base.span)
+                    && let Some(member) = self.classes[class as usize].field(&field.name.name)
+                    && member.is_static
+                {
+                    return Some((format!("{}.{}", base.name, field.name.name), member.ty));
+                }
+                self.static_field_in(&field.object)
+            }
+            Expr::Index(index) => self.static_field_in(&index.receiver),
+            Expr::Slice(slice) => self.static_field_in(&slice.receiver),
+            _ => None,
+        }
+    }
+
+    /// Reports a write that would be lost: a static field has no storage.
+    fn reject_static_write(&mut self, span: Span, write: &str, static_field: &str) {
+        self.error(
+            codes::ASSIGN_TO_IMMUTABLE,
+            span,
+            format!("cannot {write} static field `{static_field}`"),
+            "a static field is evaluated at each read and holds no state",
+            Some("keep the changing value in an object that is passed where it is needed".into()),
+        );
+    }
+
     /// The type of a field being written to, reporting why it cannot be.
     ///
     /// A field is writable when its own `inmut` allows it, and when the
@@ -23072,7 +23349,16 @@ impl<'a> Checker<'a> {
     /// mutation is the `mut`/`inmut`/`inmut::strict` matrix, checked here via
     /// `Self::root_binding_mutability`).
     fn check_writable_field(&mut self, field: &FieldExpr) -> Type {
+        if let Some((name, ty)) = self.static_field_in(&Expr::Field(field.clone())) {
+            self.reject_static_write(field.name.span, "write to", &name);
+            // A write further down the path still has the type of its own
+            // last field, which the ordinary rules below work out.
+            if matches!(&*field.object, Expr::Path(_)) {
+                return ty;
+            }
+        }
         let object = self.check_expr(&field.object);
+        self.reject_class_view_field(object, field.name.span);
         if let Base::Union(id) = object.base {
             let alternatives = self.unions.get(id as usize).cloned().unwrap_or_default();
             let mut destination_types = Vec::new();
@@ -23242,7 +23528,11 @@ impl<'a> Checker<'a> {
                 field.name.span,
                 format!("cannot assign to `{}`", field.name.name),
                 format!("the field is declared `inmut::strict` on line {line}"),
-                Some("an `inmut::strict` field is never writable through a projection".into()),
+                Some(
+                    "an `inmut::strict` field takes its value only from its declaration or \
+                     a promoted constructor parameter"
+                        .into(),
+                ),
             );
         }
 
@@ -23345,6 +23635,7 @@ impl<'a> Checker<'a> {
         let incoming_flow = self.flow_state.checkpoint();
         self.apply_condition_refinement(&stmt.condition, true);
         let then_returns = self.check_block(&stmt.then_branch);
+        let then_exit = self.branch_exit(then_returns);
         let then_moves = self.scopes.move_snapshot();
         let then_flow = self.flow_state.checkpoint();
         self.scopes.restore_moves(&incoming);
@@ -23380,7 +23671,15 @@ impl<'a> Checker<'a> {
                 (false, incoming.clone(), false, else_flow)
             }
         };
-        self.scopes.join_moves(&[then_moves, else_moves]);
+        // `else_flow` was taken from the state the `else` branch ended with.
+        let else_exit = if else_returns {
+            loop_flow::Exit::Returns
+        } else if else_flow.is_dead() {
+            loop_flow::Exit::Jumps
+        } else {
+            loop_flow::Exit::Falls
+        };
+        self.join_branch_moves(&[(then_moves, then_exit), (else_moves, else_exit)]);
         // Preserve facts from the sole reachable successor when the other
         // branch always returns, throws, or diverges. When both successors
         // continue, the general type join is handled by the next flow task.
@@ -24294,7 +24593,8 @@ impl<'a> Checker<'a> {
         }
         let body_moves = self.scopes.move_snapshot();
         let body_escapees = std::mem::replace(&mut self.pending_throws, outer_pending);
-        let mut exit_moves = vec![body_moves.clone()];
+        let body_exit = self.branch_exit(body_always_returns);
+        let mut exit_moves = vec![(body_moves.clone(), body_exit)];
         let mut exit_flows = Vec::new();
         if !body_always_returns {
             exit_flows.push(body_flow.clone());
@@ -24344,8 +24644,9 @@ impl<'a> Checker<'a> {
                 pinned: false,
             });
             self.scopes.restore_moves(&incoming_moves);
-            self.scopes
-                .join_moves(&[incoming_moves.clone(), body_moves.clone()]);
+            let mut entries = vec![incoming_moves.clone(), body_moves.clone()];
+            entries.extend_from_slice(self.tries.last().expect("pushed above").left_moves());
+            self.scopes.join_moves(&entries);
             self.join_flow_states(
                 &entry_flow,
                 &[entry_flow.clone(), thrown_flow.clone()],
@@ -24353,10 +24654,11 @@ impl<'a> Checker<'a> {
             );
             let previous_catch = self.catch_type.replace(ty);
             let catch_always_returns = self.check_block(&catch.body);
+            let catch_exit = self.branch_exit(catch_always_returns);
             let catch_flow = self.flow_state.checkpoint();
             self.catch_type = previous_catch;
             self.scopes.pop();
-            exit_moves.push(self.scopes.move_snapshot());
+            exit_moves.push((self.scopes.move_snapshot(), catch_exit));
             if !catch_always_returns {
                 exit_flows.push(catch_flow);
             }
@@ -24367,7 +24669,7 @@ impl<'a> Checker<'a> {
             catch_types.push(ty);
         }
 
-        self.scopes.join_moves(&exit_moves);
+        self.join_branch_moves(&exit_moves);
         if exit_flows.is_empty() {
             self.flow_state.restore(incoming_flow.clone());
         } else {
@@ -24385,6 +24687,12 @@ impl<'a> Checker<'a> {
 
         let left_early = self.tries.pop().expect("the frame pushed above");
         if let Some(finally) = &stmt.finally {
+            // It also follows the paths that left.
+            let before = self.scopes.move_snapshot();
+            let mut entries = vec![before.clone()];
+            entries.extend_from_slice(left_early.left_moves());
+            self.scopes.join_moves(&entries);
+            let entry = self.scopes.move_snapshot();
             self.reject_outcome_in_finally(finally);
             // A `finally` also runs while an exception leaves the body or a
             // handler, so it starts with only what holds on those paths too.
@@ -24398,6 +24706,7 @@ impl<'a> Checker<'a> {
             self.flow_state.set_dead(after.is_dead());
             self.tries.push(loop_flow::TryFrame::new(&after));
             self.check_block(finally);
+            self.scopes.keep_moves_since(&before, &entry);
             let ran = self.tries.pop().expect("the frame pushed above");
             // Past it only the paths that did not throw go on, so what held
             // there and was not written still holds.
@@ -24753,6 +25062,7 @@ impl<'a> Checker<'a> {
                     self.error(codes::UNDECLARED_NAME, e.span, format!("`{}` is not available in this file", e.stream.as_deref().unwrap_or(if e.newline { "println" } else { "print" })), "stream modules must be imported before their members can be called", Some("import `{ stdout }` from `std.io`, then call `stdout.println(...)` or `println(...)`".into()));
                 }
                 self.reject_in_parallel_region(e.span, "`println`");
+                self.record_output_write();
                 for arg in &e.args {
                     let ty = self.check_expr(arg);
                     self.require_printable(ty, arg.span());
@@ -27019,15 +27329,30 @@ impl<'a> Checker<'a> {
                 }
             } else if !item_element.is_unknown() && !union_member && !element.accepts(item_element)
             {
-                let found = self.name(item_element);
-                let wanted = self.name(element);
-                self.error(
-                    codes::TYPE_MISMATCH,
-                    item.span(),
-                    format!("collection element has type `{found}`, expected `{wanted}`"),
-                    "scalar elements and expanded ranges must share one element type",
-                    None,
-                );
+                if self.clashes_over_captures(element, item_element) {
+                    self.error(
+                        codes::TYPE_MISMATCH,
+                        item.span(),
+                        "a closure that captures cannot be an element here",
+                        "each closure that captures has a type of its own, and the elements \
+                         of a collection share one",
+                        Some(
+                            "use closures that capture nothing and pass the value as a \
+                             parameter, or store objects that hold it"
+                                .into(),
+                        ),
+                    );
+                } else {
+                    let found = self.name(item_element);
+                    let wanted = self.name(element);
+                    self.error(
+                        codes::TYPE_MISMATCH,
+                        item.span(),
+                        format!("collection element has type `{found}`, expected `{wanted}`"),
+                        "scalar elements and expanded ranges must share one element type",
+                        None,
+                    );
+                }
             }
         }
         if list {
@@ -27044,6 +27369,15 @@ impl<'a> Checker<'a> {
                 ..Type::of(Base::Array(self.intern_array_type(element)))
             }
         }
+    }
+
+    /// Whether two function types differ because one of them belongs to a
+    /// closure that captures: written out they can look the same.
+    fn clashes_over_captures(&self, left: Type, right: Type) -> bool {
+        let (Base::Function(left), Base::Function(right)) = (left.base, right.base) else {
+            return false;
+        };
+        self.capturing_lambda_span(left).is_some() || self.capturing_lambda_span(right).is_some()
     }
 
     fn range_element_type(&self, ty: Type) -> Option<Type> {
@@ -27109,6 +27443,24 @@ impl<'a> Checker<'a> {
 
     /// `(a, b, ...)` — a tuple literal (roadmap Phase 3b).
     fn check_tuple_literal(&mut self, tuple: &TupleExpr, expected: Option<Type>) -> Type {
+        // A union with one tuple member of this length gives the elements
+        // that member's types, and accepts what that member accepts.
+        let expected = expected.map(|ty| match ty.base {
+            Base::Union(union) => {
+                let mut members = self.unions[union as usize]
+                    .iter()
+                    .copied()
+                    .filter(|member| {
+                        matches!(member, Base::Tuple(id)
+                        if self.tuple_types[*id as usize].elements.len() == tuple.elements.len())
+                    });
+                match (members.next(), members.next()) {
+                    (Some(member), None) => Type::of(member),
+                    _ => ty,
+                }
+            }
+            _ => ty,
+        });
         let expected_elements = expected.and_then(|ty| match ty.base {
             Base::Tuple(id) => Some(self.tuple_types.get(id as usize)?.elements.clone()),
             _ => None,
@@ -27143,20 +27495,31 @@ impl<'a> Checker<'a> {
         if let Some(expected) = expected
             && let Base::Tuple(_) = expected.base
         {
+            // Each element is assigned to its declared type, and the literal
+            // is then a value of the declared tuple.
+            if let Some(declared) = expected_elements
+                .as_ref()
+                .filter(|declared| declared.len() == elements.len())
+            {
+                for ((&target, &actual), element) in
+                    declared.iter().zip(&elements).zip(&tuple.elements)
+                {
+                    self.expect_assignable(target, actual, element.span(), "the tuple element");
+                }
+                return expected.without_null();
+            }
             let actual = Type::of(Base::Tuple(self.intern_tuple_type(TupleType {
                 elements: elements.clone(),
             })));
-            if !actual.without_null().accepts(expected.without_null()) {
-                let found = self.name(actual);
-                let exp_name = self.name(expected);
-                self.error(
-                    codes::TYPE_MISMATCH,
-                    tuple.span,
-                    format!("expected `{exp_name}`, found `{found}`"),
-                    "the tuple's elements do not match the declared type",
-                    None,
-                );
-            }
+            let found = self.name(actual);
+            let exp_name = self.name(expected);
+            self.error(
+                codes::TYPE_MISMATCH,
+                tuple.span,
+                format!("expected `{exp_name}`, found `{found}`"),
+                "the tuple's elements do not match the declared type",
+                None,
+            );
         }
 
         let id = self.intern_tuple_type(TupleType { elements });
@@ -28208,6 +28571,7 @@ impl<'a> Checker<'a> {
         self.expected_type = expected.filter(|ty| self.result_type_arguments(*ty).is_some());
         let then_type = self.check_block_value(&stmt.then_branch);
         self.expected_type = saved_expected;
+        let then_exit = self.branch_exit(then_type.base == Base::Never);
         let then_moves = self.scopes.move_snapshot();
         self.scopes.restore_moves(&incoming);
 
@@ -28238,7 +28602,8 @@ impl<'a> Checker<'a> {
             }
         };
 
-        self.scopes.join_moves(&[then_moves, else_moves]);
+        let else_exit = self.branch_exit(else_type.base == Base::Never);
+        self.join_branch_moves(&[(then_moves, then_exit), (else_moves, else_exit)]);
 
         match then_type.unify(else_type) {
             Some(ty) => ty,
@@ -28646,7 +29011,7 @@ impl<'a> Checker<'a> {
         // If exhaustiveness is not proven below, the unmatched path retains
         // the incoming state. Including it unconditionally is conservative
         // and also handles unknown/open scrutinee types safely.
-        arm_moves.push(incoming_moves);
+        arm_moves.push((incoming_moves.clone(), loop_flow::Exit::Falls));
 
         if let Some(with_binding) = &expr.with_binding {
             self.check_resource_match_scrutinee(with_binding, scrutinee);
@@ -28701,6 +29066,8 @@ impl<'a> Checker<'a> {
                 );
             }
             self.flow_state.restore(incoming_flow.clone());
+            // Each arm starts where the `match` does, not where the last ended.
+            self.scopes.restore_moves(&incoming_moves);
             let arm_scrutinee = self.match_arm_scrutinee(&arm.pattern, remaining, scrutinee);
             self.match_arm_types
                 .insert(arm.pattern.span(), arm_scrutinee);
@@ -28788,6 +29155,7 @@ impl<'a> Checker<'a> {
                     self.expected_type = expected.filter(|ty| {
                         self.result_type_arguments(*ty).is_some()
                             || matches!(ty.without_null().base, Base::EnumInstance(_))
+                            || lambda_context::needs_context(e)
                     });
                     let ty = self.check_expr(e);
                     self.expected_type = saved_expected;
@@ -28811,8 +29179,9 @@ impl<'a> Checker<'a> {
                     (Type::VOID, returns)
                 }
             };
+            let exit = self.branch_exit(arm_returns);
             self.scopes.pop();
-            arm_moves.push(self.scopes.move_snapshot());
+            arm_moves.push((self.scopes.move_snapshot(), exit));
             if !arm_returns {
                 arm_flows.push(self.flow_state.checkpoint());
             }
@@ -28820,7 +29189,7 @@ impl<'a> Checker<'a> {
             arm_types.push((ty, arm.body.span()));
         }
 
-        self.scopes.join_moves(&arm_moves);
+        self.join_branch_moves(&arm_moves);
 
         let exhaustive = if tuple_shaped {
             let exhaustive = self.check_tuple_match(expr, scrutinee);
@@ -30466,6 +30835,7 @@ impl<'a> Checker<'a> {
             .map(|path| path.project(expr.name.name.clone()));
         self.preserve_result_exprs.insert(expr.object.span());
         let object = self.check_expr(&expr.object);
+        self.reject_class_view_field(object, expr.name.span);
 
         // `collection.parallel` (design D2/D3 of `parallel-cpu-regions`):
         // typed identically to `collection` itself (spec `zirk-type-system`,
@@ -31102,7 +31472,12 @@ impl<'a> Checker<'a> {
         let owner = field.owner;
         self.record_semantic_reference(member.span, declared, ReferenceRole::MemberRead);
 
-        if field.promoted && !self.in_constructor {
+        // A generated codec reads the fields the class declares; that is not
+        // the program using them.
+        if field.promoted
+            && !self.in_constructor
+            && !self.generated_source_owners.contains_key(&member.span.file)
+        {
             self.warning(
                 codes::PROMOTED_FIELD_LEGIBILITY,
                 declared,
@@ -32228,23 +32603,20 @@ impl<'a> Checker<'a> {
         let enclosing_function = self.current_function.replace(expr.span);
         self.lambda_depth += 1;
         self.callable_spans.insert(expr.span);
-        let contextual_params = self.expected_type.and_then(|expected| {
-            let Base::Function(id) = expected.without_null().base else {
+        let context = self.lambda_contexts.remove(&expr.span).or_else(|| {
+            let Base::Function(id) = self.expected_type?.without_null().base else {
                 return None;
             };
-            self.fn_types
-                .get(id as usize)
-                .map(|function| function.params.clone())
+            let function = self.fn_types.get(id as usize)?;
+            Some((function.params.clone(), function.returns))
         });
+        let contextual_returns = context.as_ref().map(|(_, returns)| *returns);
+        let contextual_params = context.map(|(params, _)| params);
         let mut params: Vec<ParamInfo> = expr
             .params
             .iter()
             .map(|parameter| {
-                let contextually_typed = parameter.ty.name == "Unknown"
-                    && parameter.ty.arguments.is_empty()
-                    && parameter.ty.union_with.is_empty()
-                    && parameter.ty.intersection_with.is_empty();
-                if contextually_typed {
+                if parameter.ty.omitted {
                     ParamInfo {
                         name: parameter.name.name.clone(),
                         ty: Type::UNKNOWN,
@@ -32263,16 +32635,17 @@ impl<'a> Checker<'a> {
             for ((parameter, info), contextual) in
                 expr.params.iter().zip(&mut params).zip(contextual_params)
             {
-                if parameter.ty.name == "Unknown"
-                    && parameter.ty.arguments.is_empty()
-                    && parameter.ty.union_with.is_empty()
-                    && parameter.ty.intersection_with.is_empty()
-                {
+                if parameter.ty.omitted {
                     info.ty = contextual;
                 }
             }
         }
-        let returns = self.resolve_type(&expr.return_type);
+        let return_omitted = expr.return_type.omitted;
+        let mut returns = if return_omitted {
+            contextual_returns.unwrap_or(Type::UNKNOWN)
+        } else {
+            self.resolve_type(&expr.return_type)
+        };
         let is_service_callback = std::mem::take(&mut self.pending_service_callback)
             && params.len() == 1
             && params[0].ty == Type::SERVICE_CONTEXT
@@ -32313,14 +32686,14 @@ impl<'a> Checker<'a> {
         // this.
         let own_recursive_binding = self.recursive_binding.take();
 
-        for (index, (param, info)) in expr.params.iter().zip(&params).enumerate() {
+        self.require_lambda_types(expr, &mut params, usize::from(is_mutex_view));
+
+        for (param, info) in expr.params.iter().zip(&params) {
             if let Some(default) = &param.default {
-                let previous_expected = self.expected_type;
-                self.expected_type = Some(info.ty);
-                let actual = self.check_expr(default);
-                self.expected_type = previous_expected;
-                self.expect_assignable(info.ty, actual, default.span(), "the default value");
+                self.check_param_default(&expr.params, default, info.ty);
             }
+        }
+        for (index, (param, info)) in expr.params.iter().zip(&params).enumerate() {
             let binding_ty = if info.variadic {
                 Type::of(Base::List(self.intern_list_type(info.ty)))
             } else {
@@ -32360,6 +32733,10 @@ impl<'a> Checker<'a> {
         let enclosing_pending_throws = std::mem::take(&mut self.pending_throws);
         let enclosing_catch_type = self.catch_type.take();
         match &*expr.body {
+            // Nothing around it fixes the result: it is the body's own type.
+            LambdaBody::Expr(e) if return_omitted && returns.is_unknown() => {
+                returns = self.infer_lambda_result(expr, e);
+            }
             LambdaBody::Expr(e) => {
                 let saved_expected = self.expected_type;
                 self.expected_type = Some(returns);
@@ -32368,6 +32745,9 @@ impl<'a> Checker<'a> {
                 self.expect_assignable(returns, actual, e.span(), "the lambda body");
             }
             LambdaBody::Block(b) => {
+                if return_omitted && returns.is_unknown() {
+                    self.require_written_result(expr);
+                }
                 let always_returns = self.check_block(b);
                 if returns != Type::VOID && !returns.is_unknown() && !always_returns {
                     let name = self.name(returns);
@@ -33023,7 +33403,7 @@ impl<'a> Checker<'a> {
                         }
                     }
                     if let Expr::Path(handle) = &*field.object {
-                        self.scopes.mark_moved(&handle.name, true);
+                        self.discharge_job(&handle.name);
                     }
                     return result;
                 }
@@ -33045,7 +33425,7 @@ impl<'a> Checker<'a> {
                     // way `wait()` does: once cancelled the handle has served
                     // its purpose and the scope joins the branch on exit.
                     if let Expr::Path(handle) = &*field.object {
-                        self.scopes.mark_moved(&handle.name, true);
+                        self.discharge_job(&handle.name);
                     }
                     return Type::VOID;
                 }
@@ -33670,6 +34050,12 @@ impl<'a> Checker<'a> {
                 self.check_expr(&arg.value);
             }
             return Type::UNKNOWN;
+        }
+
+        if method.mutates_receiver
+            && let Some((name, _)) = self.static_field_in(&field.object)
+        {
+            self.reject_static_write(field.name.span, "call a mutating method on", &name);
         }
 
         // A receiver-mutating method on an `inmut::strict` reference would
@@ -36010,7 +36396,7 @@ impl<'a> Checker<'a> {
                     self.sequence_wrong_arity(expr, "map", 1);
                     return Some(Type::UNKNOWN);
                 }
-                let callback = self.check_expr(&expr.args[0].value);
+                let callback = self.check_callback(&expr.args[0].value, &[element], Type::UNKNOWN);
                 let Some(result) =
                     self.check_sequence_callback(callback, &[element], &expr.args[0].value, "map")
                 else {
@@ -36041,7 +36427,7 @@ impl<'a> Checker<'a> {
                     self.sequence_wrong_arity(expr, "filter", 1);
                     return Some(Type::UNKNOWN);
                 }
-                let callback = self.check_expr(&expr.args[0].value);
+                let callback = self.check_callback(&expr.args[0].value, &[element], Type::BOOLEAN);
                 let result = self.check_sequence_callback(
                     callback,
                     &[element],
@@ -36064,7 +36450,7 @@ impl<'a> Checker<'a> {
                     self.sequence_wrong_arity(expr, "for_each", 1);
                     return Some(Type::VOID);
                 }
-                let callback = self.check_expr(&expr.args[0].value);
+                let callback = self.check_callback(&expr.args[0].value, &[element], Type::VOID);
                 let result = self.check_sequence_callback(
                     callback,
                     &[element],
@@ -36085,7 +36471,8 @@ impl<'a> Checker<'a> {
                     return Some(Type::UNKNOWN);
                 }
                 let identity = self.check_expr(&expr.args[0].value);
-                let callback = self.check_expr(&expr.args[1].value);
+                let callback =
+                    self.check_callback(&expr.args[1].value, &[identity, element], identity);
                 let result = self.check_sequence_callback(
                     callback,
                     &[identity, element],
@@ -36193,6 +36580,7 @@ impl<'a> Checker<'a> {
                     }
                     return Some(Type::VOID);
                 }
+                self.expected_type = Some(element);
                 let arg = self.check_expr(&expr.args[0].value);
                 if !arg.is_unknown() && !element.accepts(arg) {
                     self.expect_assignable(element, arg, expr.args[0].value.span(), "the argument");
@@ -36223,6 +36611,7 @@ impl<'a> Checker<'a> {
                         None,
                     );
                 }
+                self.expected_type = Some(element);
                 let arg = self.check_expr(&expr.args[1].value);
                 if !arg.is_unknown() && !element.accepts(arg) {
                     self.expect_assignable(element, arg, expr.args[1].value.span(), "the argument");
@@ -36563,7 +36952,7 @@ impl<'a> Checker<'a> {
                     self.sequence_wrong_arity(expr, "map", 1);
                     return Some(Type::UNKNOWN);
                 }
-                let callback = self.check_expr(&expr.args[0].value);
+                let callback = self.check_callback(&expr.args[0].value, &[element], Type::UNKNOWN);
                 let result =
                     self.check_sequence_callback(callback, &[element], &expr.args[0].value, "map")?;
                 self.intern_array_type(result);
@@ -36810,10 +37199,12 @@ impl<'a> Checker<'a> {
                     }
                     return Some(Type::VOID);
                 }
+                self.expected_type = Some(key);
                 let k = self.check_expr(&expr.args[0].value);
                 if !k.is_unknown() && !key.accepts(k) {
                     self.expect_assignable(key, k, expr.args[0].value.span(), "the key");
                 }
+                self.expected_type = Some(value);
                 let v = self.check_expr(&expr.args[1].value);
                 if !v.is_unknown() && !value.accepts(v) {
                     self.expect_assignable(value, v, expr.args[1].value.span(), "the value");
@@ -36834,6 +37225,7 @@ impl<'a> Checker<'a> {
                     }
                     return Some(Type::BOOLEAN);
                 }
+                self.expected_type = Some(key);
                 let k = self.check_expr(&expr.args[0].value);
                 if !k.is_unknown() && !key.accepts(k) {
                     self.expect_assignable(key, k, expr.args[0].value.span(), "the key");
@@ -36854,6 +37246,7 @@ impl<'a> Checker<'a> {
                     }
                     return Some(Type::BOOLEAN);
                 }
+                self.expected_type = Some(element);
                 let v = self.check_expr(&expr.args[0].value);
                 if !v.is_unknown() && !element.accepts(v) {
                     self.expect_assignable(element, v, expr.args[0].value.span(), "the argument");
@@ -36874,6 +37267,7 @@ impl<'a> Checker<'a> {
                     }
                     return Some(Type::BOOLEAN);
                 }
+                self.expected_type = Some(element);
                 let v = self.check_expr(&expr.args[0].value);
                 if !v.is_unknown() && !element.accepts(v) {
                     self.expect_assignable(element, v, expr.args[0].value.span(), "the argument");
@@ -36901,6 +37295,7 @@ impl<'a> Checker<'a> {
                         ),
                     );
                 }
+                self.expected_type = Some(key);
                 let k = self.check_expr(&expr.args[0].value);
                 if !k.is_unknown() && !key.accepts(k) {
                     self.expect_assignable(key, k, expr.args[0].value.span(), "the key");
@@ -36941,6 +37336,7 @@ impl<'a> Checker<'a> {
                     }
                     return Some(Type::BOOLEAN);
                 }
+                self.expected_type = Some(key);
                 let k = self.check_expr(&expr.args[0].value);
                 if !k.is_unknown() && !key.accepts(k) {
                     self.expect_assignable(key, k, expr.args[0].value.span(), "the key");
@@ -36961,6 +37357,7 @@ impl<'a> Checker<'a> {
                     }
                     return Some(Type::BOOLEAN);
                 }
+                self.expected_type = Some(element);
                 let v = self.check_expr(&expr.args[0].value);
                 if !v.is_unknown() && !element.accepts(v) {
                     self.expect_assignable(element, v, expr.args[0].value.span(), "the argument");
@@ -37843,6 +38240,7 @@ impl<'a> Checker<'a> {
     fn check_written_call(&mut self, expr: &CallExpr, expected: Option<Type>) -> Type {
         self.record_pipeline_intrinsic(expr);
         let expected = self.written_construction_type(expr).or(expected);
+        self.type_called_lambda(expr);
         if let Some(ty) = self.check_testing_call(expr) {
             return ty;
         }
@@ -38001,6 +38399,7 @@ impl<'a> Checker<'a> {
                 self.aliases.insert(field.name.span, binding);
             }
             self.reject_in_parallel_region(expr.span, "standard stream output");
+            self.record_output_write();
             for arg in &expr.args {
                 if arg.is_spread {
                     self.error(
@@ -39286,6 +39685,30 @@ impl<'a> Checker<'a> {
             let object = self.check_expr(&field.object);
             let object = self.unpin_type(object);
 
+            // A method that changes a static field's value would change one that
+            // is discarded at once.
+            let mutates = match object.base {
+                Base::Contract(id) => self
+                    .contract_method_mutates
+                    .get(&(id, field.name.name.clone()))
+                    .copied()
+                    .unwrap_or(false),
+                base @ (Base::Array(_)
+                | Base::List(_)
+                | Base::Map(_)
+                | Base::Set(_)
+                | Base::Deque(_)
+                | Base::Queue(_)
+                | Base::Stack(_)
+                | Base::PriorityQueue(_)
+                | Base::Atomic(_)) => strict_flow::builtin_method_writes(base, &field.name.name),
+                // A class answers for its own methods, further down, and no
+                // other built-in type changes through one.
+                _ => false,
+            };
+            if mutates && let Some((name, _)) = self.static_field_in(&field.object) {
+                self.reject_static_write(field.name.span, "call a mutating method on", &name);
+            }
             if let Some(ty) = self.check_pipeline_call(expr, field, object) {
                 return ty;
             }
@@ -40844,14 +41267,20 @@ impl<'a> Checker<'a> {
 
         let fn_type = self.fn_types[id as usize].clone();
         let fixed = fn_type.variadic.unwrap_or(fn_type.params.len());
-        let mut arguments = Vec::with_capacity(expr.args.len());
-        for (index, arg) in expr.args.iter().enumerate() {
+        let checked = match &*expr.callee {
+            Expr::Lambda(lambda) => self.called_lambda_arguments.remove(&lambda.span),
+            _ => None,
+        };
+        let mut arguments = checked.unwrap_or_else(|| Vec::with_capacity(expr.args.len()));
+        for (index, arg) in expr.args.iter().enumerate().skip(arguments.len()) {
             // A collection literal takes the collection the parameter names.
             let collection = (index < fixed && matches!(arg.value, Expr::Collection(_)))
                 .then(|| fn_type.params[index])
                 .filter(|ty| matches!(ty.base, Base::Array(_) | Base::List(_)));
+            let lambda = (index < fixed && lambda_context::needs_context(&arg.value))
+                .then(|| fn_type.params[index]);
             let previous_expected = self.expected_type;
-            self.expected_type = collection.or(previous_expected);
+            self.expected_type = collection.or(lambda).or(previous_expected);
             arguments.push(self.check_expr(&arg.value));
             self.expected_type = previous_expected;
         }
@@ -41437,8 +41866,8 @@ impl<'a> Checker<'a> {
         // arguments. In particular, an `Ok<T>(value)` constructor seeded by
         // an expected `Result<Result<U,E>, F>` must preserve its `Result<U,E>`
         // payload instead of projecting it before generic inference begins.
-        let slots = self.match_arguments(expr, signature, &seed);
-        let substitution = self.infer_type_params(expr.span, &name, signature, &slots, seed, None);
+        let mut slots = self.match_arguments(expr, signature, &seed);
+        let substitution = self.infer_type_params(expr, &name, signature, &mut slots, seed, None);
         if !signature.type_params.is_empty()
             && !self.failed_open_template_calls.contains(&expr.span)
         {
@@ -41809,10 +42238,10 @@ impl<'a> Checker<'a> {
     /// than choose an arbitrary solution".
     fn infer_type_params(
         &mut self,
-        call_span: Span,
+        expr: &CallExpr,
         name: &str,
         signature: &Signature,
-        slots: &[ArgSlot],
+        slots: &mut [ArgSlot],
         seed: HashMap<u32, Type>,
         expected: Option<Type>,
     ) -> HashMap<u32, Type> {
@@ -41820,6 +42249,7 @@ impl<'a> Checker<'a> {
             return HashMap::new();
         }
 
+        let call_span = expr.span;
         let mut substitution: HashMap<u32, Type> = seed;
         let mut open_template_argument_spans: HashMap<u32, Span> = HashMap::new();
         if let Some(expected) = expected.filter(|expected| !expected.is_unknown()) {
@@ -41891,6 +42321,8 @@ impl<'a> Checker<'a> {
                 );
             }
         }
+
+        self.type_deferred_lambdas(expr, signature, slots, &mut substitution);
 
         let invalid_open_keys = self.resolve_deferred_indexed_accesses(
             signature,
@@ -42611,10 +43043,17 @@ impl<'a> Checker<'a> {
                     && matches!(&arg.value, Expr::Collection(_))
                     && !self.type_contains_symbolic_param(t, &mut HashSet::new())
             });
+            // A tuple literal types its elements by the tuple it becomes.
+            let tuple_hint = hint.is_some_and(|t| {
+                matches!(t.base, Base::Tuple(_) | Base::Union(_))
+                    && matches!(&arg.value, Expr::Tuple(_))
+                    && !self.type_contains_symbolic_param(t, &mut HashSet::new())
+            });
             self.expected_type = hint.filter(|t| {
                 !defer_symbolic_enum_hint && {
-                    arg_is_numeric_literal
-                        && matches!(t.base, Base::Int(_) | Base::Float(_) | Base::Decimal)
+                    tuple_hint
+                        || arg_is_numeric_literal
+                            && matches!(t.base, Base::Int(_) | Base::Float(_) | Base::Decimal)
                         || (matches!(t.base, Base::Union(_))
                             && matches!(
                                 &arg.value,
@@ -42667,12 +43106,24 @@ impl<'a> Checker<'a> {
             // An unannotated callback that mentions a deferred `T[K]` cannot
             // be checked until ordinary and event-key inference have solved
             // that indexed type. Its slot is checked after substitution.
+            // A lambda with types left out waits for the parameter's type too.
             let deferred_indexed_lambda = matches!(arg.value, Expr::Lambda(_))
                 && parameter_index
                     .and_then(|index| signature.params.get(index))
-                    .is_some_and(|parameter| self.has_deferred_indexed_callback_type(parameter.ty));
+                    .is_some_and(|parameter| {
+                        self.has_deferred_indexed_callback_type(parameter.ty)
+                            || (lambda_context::needs_context(&arg.value)
+                                && !parameter.variadic
+                                && matches!(parameter.ty.base, Base::Function(_)))
+                    });
             let mut ty = if deferred_indexed_lambda {
                 Type::UNKNOWN
+            } else if let Some(element) = parameter_index
+                .and_then(|index| signature.params.get(index))
+                .filter(|parameter| parameter.variadic)
+                .map(|parameter| parameter.ty)
+            {
+                self.check_expecting(&arg.value, element)
             } else {
                 self.check_expr(&arg.value)
             };
@@ -43123,6 +43574,22 @@ impl<'a> Checker<'a> {
     }
 
     fn undeclared(&mut self, ident: &Ident) {
+        if self.default_siblings.contains(&ident.name) {
+            self.refused_in_defaults.insert(ident.name.clone());
+            self.error(
+                codes::UNDECLARED_NAME,
+                ident.span,
+                format!("a default value cannot use the parameter `{}`", ident.name),
+                "a default is evaluated by the caller, before the parameters exist",
+                Some("give the parameter a value that stands on its own".into()),
+            );
+            return;
+        }
+        if self.generated_source_owners.contains_key(&ident.span.file)
+            && self.refused_in_defaults.contains(&ident.name)
+        {
+            return;
+        }
         self.error(
             codes::UNDECLARED_NAME,
             ident.span,

@@ -235,6 +235,12 @@ Current high-impact delivery limits include:
   does not forcibly terminate arbitrary running native work. `Thread<T>` and
   `ConditionVariable` remain unavailable as source APIs. Windows execution evidence covers x86_64 CI only; other
   non-host target builds remain compile-only unless separately recorded.
+- The callback of `Mutex.with`, `RwLock.read` and `RwLock.write` cannot call
+  the runtime or the host. Printing is reported by `zirk check`; other such
+  operations, among them `Decimal` arithmetic, ranges, string slicing,
+  `Instant.now()` and `Weak.from`, are refused by `zirk build` and `zirk run`
+  but not by `zirk check`. The fields of a class payload cannot be read or
+  written through the view yet.
 - Other standard-library, packaging, developer-tooling, decorator, and public
   documentation surfaces are specified ahead of full compiler/runtime
   delivery.

@@ -66,8 +66,8 @@ Unique key/value associations; insertion-order iteration; `K` requires coherent
 | `m.keys()` | `Array<K>` | Insertion-order snapshot | implemented |
 | `m.values()` | `Array<V>` | Insertion-order snapshot | implemented |
 | `m.entries()` | `Array<(K, V)>` | Insertion-order snapshot | implemented |
-| `m.to_list()` | `List<Tuple(K, V)>` | Materializes all entries | implemented |
-| `m.to_array()` | `Array<Tuple(K, V)>` | Materializes all entries | implemented |
+| `m.to_list()` | `List<Tuple<K, V>>` | Materializes all entries | implemented |
+| `m.to_array()` | `Array<Tuple<K, V>>` | Materializes all entries | implemented |
 | `m.clear()` | `Void` | Logical emptying | implemented |
 | `m.clone()` | `Map<K,V>` | New map with the same keys and copies of the values | implemented |
 | `m.to_string()` | `String` | Rendering, with entries sorted by key | implemented |

@@ -55,7 +55,7 @@
 - **Controlled error:** specified failure that cannot become undefined behavior or silent corruption.
 - **Instant:** an absolute timeline position independent of presentation zone.
 - **Duration:** signed exact elapsed nanoseconds; unlike a `Period`, it has context-free magnitude and ordering. Written with literal suffixes such as `250ms` or `1.5s`.
-- **Tuple:** fixed-size heterogeneous value product type `Tuple(A, B, ...)`, built with `(a, b, ...)`, indexed only by a compile-time constant, and destructureable at binding sites and in `match`.
+- **Tuple:** fixed-size heterogeneous value product type `Tuple<A, B, ...>`, built with `(a, b, ...)`, indexed only by a compile-time constant, and destructureable at binding sites and in `match`.
 - **Array:** `Array<T>`, a contiguous fixed-capacity native reference collection with bounds-checked indexed read/write and `for ... in` iteration.
 - **List:** `List<T>`, a resizable native reference collection with `add`/`insert`/`remove`, indexed access, and `for ... in` iteration.
 - **Range:** `Range<T>`, a finite arithmetic value sequence with `start`, `end`, `step`, `reverse()`, and slicing.

@@ -3036,6 +3036,11 @@ pub enum InstKind {
     ScopeCancel {
         scope: Operand,
     },
+    /// Drops the handle of the branch just started, which the program never
+    /// receives: the runtime frees its record when it ends.
+    JobDiscard {
+        job: Operand,
+    },
     /// Waits for the earliest terminal branch in a collect-all scope and
     /// transfers its managed payload and Throwable into caller-provided GC
     /// root slots. `ordinal_slot` receives the registration ordinal; the
@@ -4003,6 +4008,7 @@ impl InstKind {
             | InstKind::ScopeExit { .. }
             | InstKind::ScopeExitCollectAll { .. }
             | InstKind::ScopeCancel { .. }
+            | InstKind::JobDiscard { .. }
             | InstKind::ParallelForStart { .. }
             | InstKind::JobWait { .. }
             | InstKind::JobWaitAny { .. }
@@ -4978,6 +4984,7 @@ impl InstKind {
             InstKind::ScopeExit { scope }
             | InstKind::ScopeExitCollectAll { scope }
             | InstKind::ScopeCancel { scope } => vec![scope],
+            InstKind::JobDiscard { job } => vec![job],
             InstKind::ScopeOutcomeWaitTake { scope, .. } => vec![scope],
             InstKind::BranchStart {
                 body, scope, delay, ..

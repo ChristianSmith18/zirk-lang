@@ -251,7 +251,7 @@ The parser SHALL recognize optional parameters, default values, and a final vari
 
 ### Requirement: Closures and lambdas
 
-The parser SHALL recognize lambda expressions with the form `(parameters): ReturnType => expression` or `(parameters): ReturnType => { ... }`, per `ZIRK_LANGUAGE_SPEC.md` section 6.
+The parser SHALL recognize lambda expressions with the form `(parameters): ReturnType => expression` or `(parameters): ReturnType => { ... }`, per `ZIRK_LANGUAGE_SPEC.md` section 6. A parameter type and `: ReturnType` MAY be omitted. An omitted type SHALL be taken from the callable type the context expects (a typed binding, assignment, argument, field, element, return or match arm); the result of an expression body SHALL otherwise be the type of the expression. A parameter type or block result that nothing determines SHALL be rejected.
 
 #### Scenario: Expression lambda
 
@@ -262,6 +262,16 @@ The parser SHALL recognize lambda expressions with the form `(parameters): Retur
 
 - **WHEN** `(): Void => { stdout.println("ok"); }` is parsed
 - **THEN** a lambda whose body is a block of statements is produced
+
+#### Scenario: Types taken from the context
+
+- **WHEN** `values.map((value) => value + 1)` is checked against a `List<Int64>`
+- **THEN** `value` and the result of the lambda are `Int64`
+
+#### Scenario: No context
+
+- **WHEN** `inmut identity = (value) => value;` is checked
+- **THEN** compilation fails naming the parameter whose type cannot be inferred
 
 ### Requirement: `match`
 

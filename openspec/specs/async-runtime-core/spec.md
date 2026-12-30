@@ -246,13 +246,32 @@ timer, scope registration, or retained capture root. A task releases its
 active-task permit when it reaches any
 terminal state (success, failure, or cancellation), even when its joinable
 outcome remains retained for a later join. Thus this task limit bounds active
-work, not retained terminal task records or total result memory. A timer releases
+work, not retained terminal task records or total result memory.
+
+A terminal task record SHALL be freed once nothing can ask for its outcome: the
+outcome was consumed by a join, the task was detached, or the program dropped
+the handle in the expression that created it (a statement `spawn`, `Timer.after`
+or `Timer.every`, or an assignment to `_`). For a dropped handle in a fail-fast
+scope, a successful or cancelled task SHALL leave no record when it ends, and of
+the failed ones the scope SHALL keep only what it needs to report its failure.
+A record whose handle the program kept and never joined MAY be retained until
+the executor stops, including after its scope closed, because the handle can
+leave the scope. Freeing a record SHALL NOT change what a kept handle reports:
+`done` stays true and a second join stays a fatal error.
+
+A timer releases
 its active-timer permit when it expires or is cancelled/disarmed. A timer-backed
 callback reserves both a task permit and one timer permit before publication;
 its timer permit remains occupied between periodic arms and is released at
 terminal cleanup. Ordinary waits occupy timer permits only while armed. The
 limits are per executor, not process-wide, and do not limit OS threads managed
 outside that executor.
+
+#### Scenario: a long-lived scope starts a task per request
+
+- **WHEN** a `concurrent` block that does not close starts tasks with statement
+  `spawn` one after another
+- **THEN** the memory held for tasks stays bounded by the tasks still running
 
 #### Scenario: task admission reaches the executor ceiling
 

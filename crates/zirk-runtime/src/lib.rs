@@ -944,6 +944,17 @@ pub unsafe extern "C" fn zirk_rt_branch_register(scope: u64, branch: u64) {
     );
 }
 
+/// Records that the program dropped the handle of `job` where it created it.
+///
+/// # Safety
+///
+/// Must be called from inside a running task, after the branch was registered,
+/// and `job` must not be used again.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zirk_rt_job_discard(job: u64) {
+    executor::job_discard_current(task::TaskId::from_bits(job));
+}
+
 /// Requests cooperative cancellation of `job`, idempotently.
 ///
 /// # Safety
