@@ -19124,7 +19124,57 @@ impl<'a> Checker<'a> {
             }
             return holds;
         }
-        arg == constraint || self.is_subclass_of(arg, constraint)
+        arg == constraint
+            || self.is_subclass_of(arg, constraint)
+            || self.bounds_satisfy(arg, constraint)
+    }
+
+    /// Whether `arg` is a type parameter whose own `from` bounds promise
+    /// `constraint`, directly or through another parameter.
+    fn bounds_satisfy(&self, arg: Type, constraint: Type) -> bool {
+        let Base::Param(first) = arg.base else {
+            return false;
+        };
+        if arg.nullable {
+            return false;
+        }
+        let mut pending = vec![first];
+        let mut seen = HashSet::new();
+        while let Some(param) = pending.pop() {
+            if !seen.insert(param) {
+                continue;
+            }
+            for &bound in &self.type_params[param as usize].constraints {
+                if bound == constraint
+                    || self.is_subclass_of(bound, constraint)
+                    || self.contract_inherits(bound, constraint)
+                {
+                    return true;
+                }
+                if let Base::Param(next) = bound.base
+                    && !bound.nullable
+                {
+                    pending.push(next);
+                }
+            }
+        }
+        false
+    }
+
+    /// Whether the contract `bound` names adopts the contract `target`
+    /// names, so that whatever satisfies the first satisfies the second.
+    fn contract_inherits(&self, bound: Type, target: Type) -> bool {
+        let Base::Contract(target) = target.base else {
+            return false;
+        };
+        let bound = match bound.base {
+            Base::Contract(id) => id,
+            Base::ContractInstance(id) => self.contract_instances[id as usize].contract,
+            _ => return false,
+        };
+        let mut adopted = Vec::new();
+        self.collect_contracts(bound, &mut adopted, &mut std::collections::HashSet::new());
+        adopted.contains(&target)
     }
 
     /// Interns a generic instantiation, returning the id its
@@ -26854,6 +26904,15 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// Whether two function types differ because one of them belongs to a
+    /// closure that captures: written out they can look the same.
+    fn clashes_over_captures(&self, left: Type, right: Type) -> bool {
+        let (Base::Function(left), Base::Function(right)) = (left.base, right.base) else {
+            return false;
+        };
+        self.capturing_lambda_span(left).is_some() || self.capturing_lambda_span(right).is_some()
+    }
+
     fn range_element_type(&self, ty: Type) -> Option<Type> {
         let Base::Range(id) = ty.base else {
             return None;
@@ -26904,15 +26963,6 @@ impl<'a> Checker<'a> {
     }
 
     /// Checks an open object literal or its statically visible contract shape.
-    /// Whether two function types differ because one of them belongs to a
-    /// closure that captures: written out they can look the same.
-    fn clashes_over_captures(&self, left: Type, right: Type) -> bool {
-        let (Base::Function(left), Base::Function(right)) = (left.base, right.base) else {
-            return false;
-        };
-        self.capturing_lambda_span(left).is_some() || self.capturing_lambda_span(right).is_some()
-    }
-
     fn check_object_literal(
         &mut self,
         literal: &ObjectLiteralExpr,

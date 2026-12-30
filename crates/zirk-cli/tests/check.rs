@@ -410,6 +410,21 @@ fn rejection_of(name: &str, source: &str) -> String {
 }
 
 #[test]
+fn a_type_parameter_satisfies_only_what_its_bounds_promise() {
+    let stderr = rejection_of(
+        "bounds-not-promised",
+        "contract Named { name(): String; }\n\
+         contract Other { other(): String; }\n\
+         fn label<T from Named>(value: T): String { return value.name(); }\n\
+         fn unbounded<U>(value: U): String { return label(value); }\n\
+         fn unrelated<V from Other>(value: V): String { return label<V>(value); }\n",
+    );
+
+    assert!(stderr.contains("`U` does not satisfy `T`"), "{stderr}");
+    assert!(stderr.contains("`V` does not satisfy `T`"), "{stderr}");
+}
+
+#[test]
 fn a_constructor_cannot_assign_its_strict_field() {
     let stderr = rejection_of(
         "strict-field-in-constructor",
