@@ -17803,6 +17803,20 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                         .expect("wait-any returns a u64 index"),
                 )
             }
+            ir::InstKind::ScopeAbandon { scope, thrown } => {
+                let thrown = match thrown {
+                    Some(value) => self.operand(*value).into_pointer_value(),
+                    None => self.context.ptr_type(AddressSpace::default()).const_null(),
+                };
+                self.builder
+                    .build_call(
+                        self.runtime.scope_abandon,
+                        &[self.operand(*scope).into(), thrown.into()],
+                        "",
+                    )
+                    .expect("zirk_rt_scope_abandon");
+                None
+            }
             ir::InstKind::BranchJoin { scope, job } => Some(
                 self.builder
                     .build_call(

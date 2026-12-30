@@ -1,0 +1,212 @@
+import { stdout } from std.io;
+
+class Boom implements Throwable {
+    public text: String;
+
+    construct(text: String) { this.text = text; }
+
+    message(): String { return this.text; }
+
+    code(): String { return "BOOM"; }
+
+    cause(): Error? { return null; }
+
+    stack_trace(): StackTrace { return StackTrace(); }
+}
+
+class Held {
+    public name: String;
+
+    construct(name: String) { this.name = name; }
+}
+
+fn fail(text: String): Int64 throws Boom {
+    throw Boom(text);
+}
+
+// Runs until cancelled, and suspends again while it cleans up.
+fn slow(name: String): Int64 {
+    inmut kept = Held("released " + name);
+    try {
+        Timer.sleep(10s);
+    } finally {
+        Timer.sleep(2ms);
+        stdout.println(kept.name);
+    }
+    return 1;
+}
+
+fn short(name: String): Int64 {
+    Timer.sleep(5ms);
+    stdout.println("finished " + name);
+    return 1;
+}
+
+fn fails_when_cancelled(name: String): Int64 throws Boom {
+    try {
+        Timer.sleep(10s);
+    } finally {
+        stdout.println("cleanup of " + name);
+        _ = fail(name + " failed too");
+    }
+    return 1;
+}
+
+fn in_its_cleanup(name: String): Int64 {
+    try {
+        Timer.sleep(10s);
+    } finally {
+        Timer.sleep(20ms);
+        stdout.println("shielded " + name);
+    }
+    return 1;
+}
+
+fn a_statement_throws(): Void {
+    try {
+        concurrent {
+            inmut kept = slow("binding");
+            _ = spawn slow("job");
+            Timer.sleep(1ms);
+            _ = fail("body");
+            stdout.println("not reached");
+        }
+    } catch Boom(e) {
+        stdout.println("caught " + e.message());
+    }
+}
+
+fn a_throw_statement(flag: Boolean): Void {
+    try {
+        concurrent {
+            _ = spawn slow("job");
+            Timer.sleep(1ms);
+            if flag {
+                try {
+                    throw Boom("thrown");
+                } finally {
+                    stdout.println("inner finally");
+                }
+            }
+        }
+    } catch Boom(e) {
+        stdout.println("caught " + e.message());
+    }
+}
+
+fn returns_from_the_body(): String {
+    concurrent {
+        _ = spawn short("before return");
+        if true {
+            return "returned";
+        }
+    }
+    return "after";
+}
+
+fn leaves_the_loop(): Void {
+    for round in 0 .. 3 {
+        concurrent {
+            _ = spawn short("round " + round.to_string());
+            if round == 0 { continue; }
+            if round == 1 { break; }
+        }
+        stdout.println("not reached");
+    }
+    stdout.println("out of the loop");
+}
+
+fn a_return_meets_a_failed_branch(): Void {
+    try {
+        concurrent {
+            _ = spawn fail("branch");
+            Timer.sleep(1ms);
+            return;
+        }
+    } catch Boom(e) {
+        stdout.println("caught " + e.message());
+    }
+}
+
+fn a_branch_fails_too(): Void {
+    try {
+        concurrent {
+            _ = spawn fails_when_cancelled("job");
+            Timer.sleep(1ms);
+            _ = fail("body");
+        }
+    } catch Boom(e) {
+        stdout.println("caught " + e.message());
+        inmut other = e.suppressed();
+        if other != null { stdout.println("suppressed " + other.message()); }
+    }
+}
+
+// The job is already cancelled and suspended in its cleanup when the body
+// throws: the block waits for that cleanup to end.
+fn a_branch_is_under_its_shield(): Void {
+    try {
+        concurrent {
+            if true {
+                inmut job = spawn in_its_cleanup("job");
+                Timer.sleep(1ms);
+                job.cancel();
+                Timer.sleep(2ms);
+                _ = fail("body");
+            }
+        }
+    } catch Boom(e) {
+        stdout.println("caught " + e.message());
+    }
+}
+
+fn nested(): Void {
+    try {
+        concurrent {
+            _ = spawn slow("outer job");
+            concurrent {
+                _ = spawn slow("inner job");
+                Timer.sleep(1ms);
+                _ = fail("inner body");
+            }
+        }
+    } catch Boom(e) {
+        stdout.println("caught " + e.message());
+    }
+}
+
+fn body_of_the_cancelled(): Int64 {
+    concurrent {
+        _ = spawn slow("job of the cancelled");
+        Timer.sleep(10s);
+    }
+    return 1;
+}
+
+fn a_cancelled_owner(): Void {
+    try {
+        mut value: Int64 = Concurrent.of(
+            (): Int64 => body_of_the_cancelled(),
+            (): Int64 => slow("other thunk"),
+        ).within(2ms).first();
+        stdout.println(value);
+    } catch TimeoutError(e) {
+        stdout.println("timeout");
+    }
+}
+
+fn main(): Void {
+    for round in 0 .. 3 {
+        a_statement_throws();
+        a_throw_statement(true);
+        stdout.println(returns_from_the_body());
+        leaves_the_loop();
+        a_return_meets_a_failed_branch();
+        a_branch_fails_too();
+        a_branch_is_under_its_shield();
+        nested();
+        a_cancelled_owner();
+    }
+}
+
+main();

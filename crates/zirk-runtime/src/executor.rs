@@ -2402,6 +2402,45 @@ pub fn scope_exit_poll(scope: ScopeId) -> Option<Option<usize>> {
     }
 }
 
+/// Closes a fail-fast scope whose owner is leaving it: cancels every branch,
+/// waits for their cleanup and returns what those that failed had thrown, in
+/// the order they were started.
+pub(crate) fn scope_abandon_current(scope: ScopeId) -> Vec<usize> {
+    loop {
+        let branches = with_exec(|exec| {
+            let state = exec
+                .scopes
+                .get(scope)
+                .unwrap_or_else(|| fatal("unknown scope"));
+            let branches = state.branches.clone();
+            // A cleanup that throws while being cancelled is a failure too.
+            for &branch in &branches {
+                if let Some(tcb) = exec.registry.get_mut(branch)
+                    && !tcb.state.is_terminal()
+                {
+                    tcb.promote_cancel_cleanup_failure = true;
+                }
+            }
+            exec.request_scope_cancel(scope);
+            branches
+        });
+        if let ScopeExit::Complete { .. } = with_exec(|exec| exec.scope_exit(scope)) {
+            return branches
+                .into_iter()
+                .filter(|&branch| {
+                    with_exec(|exec| {
+                        exec.registry
+                            .get(branch)
+                            .is_some_and(|tcb| !tcb.failure_delivered)
+                    })
+                })
+                .filter_map(take_branch_failure)
+                .collect();
+        }
+        park_in_scope_exit(scope);
+    }
+}
+
 /// Joins a collect-all scope without propagating child failures. Terminal
 /// outcomes remain attached to their task handles for explicit collection.
 pub fn scope_exit_collect_all_poll(scope: ScopeId) -> Option<()> {

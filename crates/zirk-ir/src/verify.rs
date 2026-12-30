@@ -392,6 +392,7 @@ fn has_intrinsic_borrow_boundary(kind: &InstKind) -> bool {
             | InstKind::ScopeExitCollectAll { .. }
             | InstKind::JobWait { .. }
             | InstKind::BranchJoin { .. }
+            | InstKind::ScopeAbandon { .. }
             | InstKind::JobWaitAny { .. }
             | InstKind::JobWaitAnyWithTimer { .. }
             | InstKind::JobOutcomeWaitTake { .. }
@@ -9276,6 +9277,22 @@ fn verify_instruction(
             }
             if !matches!(type_of(job), Some(IrType::Job)) {
                 report(format!("{position}: JobWait operand is not a Job"));
+            }
+        }
+        InstKind::ScopeAbandon { scope, thrown } => {
+            expect(inst.ty, IrType::Void, position, "ScopeAbandon", report);
+            if type_of(scope) != Some(IrType::Int(IntWidth::I64)) {
+                report(format!(
+                    "{position}: ScopeAbandon's scope is not a scope id"
+                ));
+            }
+            if thrown
+                .as_ref()
+                .is_some_and(|value| !matches!(type_of(value), Some(IrType::Object(_))))
+            {
+                report(format!(
+                    "{position}: ScopeAbandon throws what is not an object"
+                ));
             }
         }
         InstKind::BranchJoin { scope, job } => {

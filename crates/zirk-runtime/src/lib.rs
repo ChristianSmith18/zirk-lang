@@ -910,6 +910,27 @@ pub unsafe extern "C-unwind" fn zirk_rt_scope_exit(scope: u64) -> bool {
     }
 }
 
+/// Closes a scope its owner is leaving by an exception or by cancellation:
+/// cancels every branch and returns once all of them have run their cleanup.
+///
+/// # Safety
+///
+/// Must be called inside a running task, by the owner of `scope`, which must
+/// not already have been closed. `thrown` is null or the exception object the
+/// owner is leaving with, rooted by the caller.
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn zirk_rt_scope_abandon(scope: u64, thrown: *const std::ffi::c_void) {
+    for failure in executor::scope_abandon_current(task::ScopeId::from_bits(scope)) {
+        if !thrown.is_null() {
+            // SAFETY: both are live Throwable objects: the caller's, and one
+            // a branch's outcome held until this call.
+            unsafe {
+                exceptions::zirk_rt_set_suppressed(thrown, failure as *const std::ffi::c_void);
+            }
+        }
+    }
+}
+
 /// Closes a collect-all scope after every child is terminal and cleanup has
 /// completed. Child rejection and cancellation are retained as child outcomes
 /// and do not cancel siblings or unwind into the caller. Cancellation of the
