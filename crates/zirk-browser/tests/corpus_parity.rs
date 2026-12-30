@@ -146,6 +146,7 @@ const EXCLUDED: &[(&str, &str)] = &[
     ("service_throws_before_ready", "managed background work"),
     ("phase_4e_surface", "type Dependent"),
     ("pin_automatic_unpin", "type Pin"),
+    ("nullable_reference_fields", "`unsafe` journal blocks"),
     ("pointer_from_class_field", "`unsafe` journal blocks"),
     ("pointer_from_class_field_value", "`unsafe` journal blocks"),
     ("pointer_from_nested_class_field", "`unsafe` journal blocks"),
