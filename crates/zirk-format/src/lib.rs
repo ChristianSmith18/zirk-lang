@@ -6,6 +6,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::HashSet;
 use std::ops::Range;
 use zirk_ast::{
     Block, ClassDecl, ContractDecl, EnumDecl, Expr, FieldDecl, MethodDecl, Program, Stmt,
@@ -606,19 +607,40 @@ fn normalize_token_spacing(source: &str, tokens: &[zirk_lexer::Token]) -> String
         .iter()
         .filter(|token| !matches!(token.kind, TokenKind::Eof))
         .collect::<Vec<_>>();
+    let generics = type_argument_delimiters(&tokens);
     let mut output = String::with_capacity(source.len());
     let mut cursor = 0;
-    // Tracks a `?` whose matching `:` is still ahead — that colon is the
-    // ternary separator and takes spaces on both sides, unlike a `:` type
-    // annotation or the optional marker `?:`. Boundaries and a consumed
-    // colon reset it.
-    let mut pending_ternary = false;
+    // The delimiter depth of each `?` whose matching `:` is still ahead — that
+    // colon is the ternary separator and takes spaces on both sides, unlike a
+    // `:` type annotation or the optional marker `?:`. Boundaries at the same
+    // depth and a consumed colon drop it.
+    let mut ternaries: Vec<usize> = Vec::new();
+    let mut depth = 0usize;
     for (index, pair) in tokens.windows(2).enumerate() {
         let previous = pair[0];
         let next = pair[1];
         let before_previous = index.checked_sub(1).map(|index| &tokens[index].kind);
         let previous_end = previous.span.end as usize;
         let next_start = next.span.start as usize;
+        match previous.kind {
+            TokenKind::Question if is_operand_start(&next.kind) => ternaries.push(depth),
+            TokenKind::LParen | TokenKind::LBracket | TokenKind::LBrace => depth += 1,
+            TokenKind::RParen | TokenKind::RBracket | TokenKind::RBrace => {
+                depth = depth.saturating_sub(1);
+                ternaries.retain(|&open| open <= depth);
+            }
+            TokenKind::Colon => {
+                if ternaries.last() == Some(&depth) {
+                    ternaries.pop();
+                }
+            }
+            TokenKind::Comma
+            | TokenKind::Semicolon
+            | TokenKind::Assign
+            | TokenKind::Arrow
+            | TokenKind::FatArrow => ternaries.retain(|&open| open < depth),
+            _ => {}
+        }
         output.push_str(&source[cursor..previous_end]);
         let gap = &source[previous_end..next_start];
         if gap.contains('\n') || gap.contains("//") || gap.contains("/*") {
@@ -631,7 +653,15 @@ fn normalize_token_spacing(source: &str, tokens: &[zirk_lexer::Token]) -> String
                 (_, TokenKind::Question) if after_next.is_some_and(is_operand_start) => " ",
                 (_, TokenKind::Question) => "",
                 (TokenKind::Question, TokenKind::Colon) => "",
-                (_, TokenKind::Colon) if pending_ternary => " ",
+                (_, TokenKind::Colon) if ternaries.last() == Some(&depth) => " ",
+                (TokenKind::Lt, _) if generics.contains(&index) => "",
+                (_, TokenKind::Gt | TokenKind::Shr) if generics.contains(&(index + 1)) => "",
+                (TokenKind::Identifier(_), TokenKind::Lt) if generics.contains(&(index + 1)) => "",
+                (TokenKind::Gt | TokenKind::Shr, TokenKind::LParen)
+                    if generics.contains(&index) =>
+                {
+                    ""
+                }
                 (TokenKind::Identifier(name), TokenKind::LBracket) if name == "decorators" => " ",
                 (
                     TokenKind::Identifier(_) | TokenKind::RParen | TokenKind::RBracket,
@@ -640,22 +670,6 @@ fn normalize_token_spacing(source: &str, tokens: &[zirk_lexer::Token]) -> String
                 _ => token_gap(&previous.kind, &next.kind, before_previous, gap),
             };
             output.push_str(replacement);
-        }
-        match previous.kind {
-            TokenKind::Question if is_operand_start(&next.kind) => pending_ternary = true,
-            TokenKind::Colon
-            | TokenKind::Comma
-            | TokenKind::Semicolon
-            | TokenKind::LParen
-            | TokenKind::RParen
-            | TokenKind::LBrace
-            | TokenKind::RBrace
-            | TokenKind::LBracket
-            | TokenKind::RBracket
-            | TokenKind::Assign
-            | TokenKind::Arrow
-            | TokenKind::FatArrow => pending_ternary = false,
-            _ => {}
         }
         cursor = next_start;
     }
@@ -669,6 +683,83 @@ fn normalize_token_spacing(source: &str, tokens: &[zirk_lexer::Token]) -> String
         output.push_str(source);
     }
     output
+}
+
+/// The indices of the `<`, `>` and `>>` tokens that delimit type arguments or
+/// parameters, which stay closed up, unlike comparisons and shifts.
+fn type_argument_delimiters(tokens: &[&zirk_lexer::Token]) -> HashSet<usize> {
+    let mut delimiters = HashSet::new();
+    for open in 0..tokens.len() {
+        if tokens[open].kind == TokenKind::Lt
+            && !delimiters.contains(&open)
+            && let Some(found) = type_argument_list(tokens, open)
+        {
+            delimiters.extend(found);
+        }
+    }
+    delimiters
+}
+
+/// The delimiters of the type argument list `tokens[open]` starts, if what
+/// follows reads as one.
+fn type_argument_list(tokens: &[&zirk_lexer::Token], open: usize) -> Option<Vec<usize>> {
+    use TokenKind::*;
+    // After a name the list belongs to it; anywhere else it can only be the
+    // prefix of a conversion, `<T>value`.
+    let named = open
+        .checked_sub(1)
+        .is_some_and(|before| match &tokens[before].kind {
+            Identifier(_) => true,
+            Keyword(keyword) => !matches!(
+                keyword,
+                zirk_lexer::Keyword::Return | zirk_lexer::Keyword::Throw | zirk_lexer::Keyword::In
+            ),
+            _ => false,
+        });
+    let mut found = Vec::new();
+    let (mut angles, mut parens, mut braces) = (0usize, 0usize, 0usize);
+    for index in open..tokens.len() {
+        match tokens[index].kind {
+            Lt => {
+                angles += 1;
+                found.push(index);
+            }
+            Gt | Shr => {
+                let closed = if tokens[index].kind == Gt { 1 } else { 2 };
+                angles = angles.checked_sub(closed)?;
+                found.push(index);
+                if angles == 0 {
+                    let follows = tokens.get(index + 1).map(|token| &token.kind);
+                    let type_like = !named
+                        || match follows {
+                            None
+                            | Some(
+                                LParen | RParen | Comma | Semicolon | Assign | LBrace | RBrace
+                                | LBracket | RBracket | Dot | ColonColon | Question | Pipe | Amp
+                                | Colon | FatArrow | Gt | Shr | Eof,
+                            ) => true,
+                            Some(Keyword(_)) => true,
+                            Some(Identifier(name)) => name == "satisfies",
+                            _ => false,
+                        };
+                    return (parens == 0 && braces == 0 && type_like).then_some(found);
+                }
+            }
+            LParen => parens += 1,
+            RParen => parens = parens.checked_sub(1)?,
+            // A structural type, `Box<{ name: String; }>`.
+            LBrace if matches!(tokens[index - 1].kind, Lt | Comma | Pipe | Amp | Colon) => {
+                braces += 1;
+            }
+            RBrace => braces = braces.checked_sub(1)?,
+            Colon | Semicolon if braces > 0 => {}
+            Identifier(_) | Keyword(_) | Str(_) | InterpolatedStr(_) | Integer(_) | Comma | Dot
+            | ColonColon | Question | Pipe | Amp | LBracket | RBracket | FatArrow | Assign
+            | DotDotDot => {}
+            _ => return None,
+        }
+    }
+    None
 }
 
 fn token_gap(
@@ -705,9 +796,44 @@ fn token_gap(
     {
         return "";
     }
+    // `++` and `--` stay with their operand, on either side of it.
+    let follows_operand = |token: Option<&TokenKind>| {
+        matches!(
+            token,
+            Some(Identifier(_) | RParen | RBracket | Keyword(zirk_lexer::Keyword::This))
+        )
+    };
+    if matches!(next, PlusPlus | MinusMinus) && follows_operand(Some(previous))
+        || matches!(previous, PlusPlus | MinusMinus) && !follows_operand(before_previous)
+    {
+        return "";
+    }
+    // Where an operator can only be a prefix one.
+    let prefix = before_previous.is_none_or(|before| {
+        is_binary_operator(before)
+            || is_compound_assignment(before)
+            || matches!(
+                before,
+                LParen
+                    | LBracket
+                    | LBrace
+                    | Comma
+                    | Colon
+                    | Semicolon
+                    | Question
+                    | FatArrow
+                    | Arrow
+                    | DotDot
+                    | DotDotEq
+                    | Keyword(
+                        zirk_lexer::Keyword::Return
+                            | zirk_lexer::Keyword::Throw
+                            | zirk_lexer::Keyword::In
+                    )
+            )
+    });
     if matches!(next, LParen) {
         return match previous {
-            PipeGt => " ",
             Keyword(
                 zirk_lexer::Keyword::This
                 | zirk_lexer::Keyword::Super
@@ -716,14 +842,21 @@ fn token_gap(
                 | zirk_lexer::Keyword::Class,
             ) => "",
             Keyword(_) => " ",
+            Minus | Plus | Star | Amp if prefix => "",
+            Comma | Colon | Semicolon | LBrace | FatArrow | Arrow | Question => " ",
+            DotDot | DotDotEq => " ",
+            _ if is_binary_operator(previous) || is_compound_assignment(previous) => " ",
             _ => "",
         };
+    }
+    if matches!(previous, Not | Tilde) {
+        return "";
     }
     // Generic type argument delimiters are already adjacent in canonical
     // source. Preserve that distinction from comparison operators, which are
     // separated by whitespace and are handled below.
     if original_gap.is_empty() && matches!(previous, Lt | Gt | Shr)
-        || original_gap.is_empty() && matches!(next, Lt | Gt)
+        || original_gap.is_empty() && matches!(next, Lt | Gt | Shr)
     {
         return "";
     }
@@ -751,20 +884,8 @@ fn token_gap(
         return " ";
     }
     if is_binary_operator(previous) || is_binary_operator(next) {
-        if matches!(previous, Minus | Plus | Not | Tilde)
-            && before_previous.is_none_or(|before| {
-                matches!(
-                    before,
-                    Assign
-                        | LParen
-                        | LBracket
-                        | Comma
-                        | Colon
-                        | FatArrow
-                        | Arrow
-                        | Keyword(zirk_lexer::Keyword::Return)
-                )
-            })
+        if matches!(previous, Minus | Plus)
+            && prefix
             && matches!(
                 next,
                 Identifier(_) | Keyword(_) | Integer(_) | Float(_) | Duration(_, _)
@@ -833,6 +954,24 @@ fn is_binary_operator(token: &TokenKind) -> bool {
             | TokenKind::Shr
             | TokenKind::PipeGt
             | TokenKind::StarStar
+    )
+}
+
+fn is_compound_assignment(token: &TokenKind) -> bool {
+    use TokenKind::*;
+    matches!(
+        token,
+        PlusEq
+            | MinusEq
+            | StarEq
+            | SlashEq
+            | PercentEq
+            | StarStarEq
+            | AmpEq
+            | PipeEq
+            | CaretEq
+            | ShlEq
+            | ShrEq
     )
 }
 
@@ -1647,6 +1786,36 @@ mod tests {
             .replace("            return", "return")
             .replace("x |> (identity)", "x|>(identity)");
         assert_eq!(format("pipe.zrk", &ragged).unwrap(), source);
+    }
+
+    #[test]
+    fn an_operator_or_a_comma_keeps_its_space_before_a_parenthesis() {
+        let source = "fn main(): Void {\n    stdout.println(12 % (b - 1));\n    x = a + (b) - (a) * (b) / (a);\n    x += (b);\n    x -= -(b);\n    inmut c = -(a) + !(true) && !done && a == -1;\n    inmut e = a == (b) && (a < (b)) || (a >= (b));\n    inmut f = a > 0 ? (a) : (b);\n    inmut g = { x: (a), y: [(b), (a)] };\n    inmut i = a ?? (b);\n    inmut r = 0 .. (a);\n    inmut j = a * -b;\n    match a { 1 => (b), _ => (a) };\n    Parallel.each(shared, (value: Int32): Int32 => value);\n    inmut n = a & (b) | (a) ^ (b) << (1) >> (1) ** (2);\n    identity<Int32>(n);\n    return (a);\n}\n";
+        assert_eq!(format("operators.zrk", source).unwrap(), source);
+        let tight = source
+            .replace("% (", "%(")
+            .replace("+ (", "+(")
+            .replace(", (", ",(")
+            .replace("=> (", "=>(");
+        assert_eq!(format("operators.zrk", &tight).unwrap(), source);
+    }
+
+    #[test]
+    fn nested_generics_and_increments_stay_closed_up() {
+        let source = "fn main(): Void {\n    inmut a: List<List<Int32>> = List();\n    inmut b: List<List<List<Int32>>> = List();\n    g<List<List<Int32>>>(x);\n    inmut c = <List<Int32>>y;\n    for (mut j = 0; j < 2; j++) { j--; ++j; --j; }\n}\n";
+        assert_eq!(format("closers.zrk", source).unwrap(), source);
+        let spaced = source.replace("Int32>", "Int32 >");
+        assert_eq!(format("closers.zrk", &spaced).unwrap(), source);
+    }
+
+    #[test]
+    fn a_comparison_is_spaced_and_not_taken_for_type_arguments() {
+        let source = "fn main(): Void {\n    inmut a = c > (d);\n    inmut b = e > (f) || c < 1;\n    f(i < n, j > 0);\n    if c >= (d) && c <= (d) { stop(); }\n    inmut e = c >> (d);\n    inmut g = c < (d);\n}\n";
+        assert_eq!(format("compare.zrk", source).unwrap(), source);
+        let tight = source
+            .replace("c > (d)", "c >(d)")
+            .replace("e > (f)", "e >(f)");
+        assert_eq!(format("compare.zrk", &tight).unwrap(), source);
     }
 
     #[test]
