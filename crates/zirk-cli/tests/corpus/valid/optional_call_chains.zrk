@@ -1,0 +1,15 @@
+// A long chain of optional calls costs what its links cost.
+import { stdout } from std.io;
+
+class Node {
+    public construct() { }
+    public next(): Node? {
+        return this;
+    }
+    public size(): Int32 {
+        return 1;
+    }
+}
+
+inmut start: Node? = Node();
+stdout.println(start?.next()?.next()?.next()?.next()?.next()?.next()?.next()?.next()?.next()?.next()?.next()?.next()?.next()?.next()?.next()?.next()?.next()?.next()?.next()?.next()?.next()?.next()?.next()?.next()?.next()?.size());

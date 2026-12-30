@@ -1,0 +1,23 @@
+// The receiver of an optional call that moves a resource is consumed once.
+import { stdout } from std.io;
+import { List } from std.collections;
+
+class Handle implements TransferableResource {
+    public construct() { }
+    public run(): Int32 {
+        return 2;
+    }
+}
+
+fn take(value: Handle): Handle? {
+    return value;
+}
+
+fn items(value: Handle): List<Int32>? {
+    return [1, 2, 3];
+}
+
+inmut first = Handle();
+stdout.println(take(transfer (first))?.run());
+inmut second = Handle();
+stdout.println(items(transfer (second))?.length);

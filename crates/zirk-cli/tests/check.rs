@@ -554,6 +554,90 @@ fn a_strict_value_is_not_modified_through_an_optional_call() {
 }
 
 #[test]
+fn growth_behind_every_kind_of_type_is_rejected() {
+    for (name, argument) in [
+        ("tuple", "Tuple<T, Int32>"),
+        ("enum", "Res<Box<T>, Int32>"),
+        ("function", "Fn(Box<T>) => Int32"),
+        ("contract", "Holder<Box<T>>"),
+        ("list", "List<Box<T>>"),
+    ] {
+        let stderr = rejection_of(
+            &format!("growth-{name}"),
+            &format!(
+                "class Box<T> {{ public construct(public value: T) {{}} }}\n\
+                 enum Res<A, B> {{ Good(value: A), Bad(error: B) }}\n\
+                 contract Holder<T> {{ held(): T; }}\n\
+                 fn grow<T>(n: Int32): Int32 {{\n\
+                 if n <= 0 {{ return 0; }}\n\
+                 return grow<{argument}>(n - 1);\n\
+                 }}\n\
+                 inmut a = grow<Int32>(3);\n"
+            ),
+        );
+
+        assert!(stderr.contains("type-growing specialization"), "{stderr}");
+    }
+}
+
+#[test]
+fn growth_through_a_local_class_is_rejected() {
+    let stderr = rejection_of(
+        "growth-local-class",
+        "class Box<T> { public construct(public value: T) {} }\n\
+         fn grow<T>(value: T, n: Int32): Int32 {\n\
+         class Inner<U> {\n\
+         public construct() {}\n\
+         public go(value: U, n: Int32): Int32 { return grow<Box<U>>(Box<U>(value), n); }\n\
+         }\n\
+         if n <= 0 { return 0; }\n\
+         return Inner<T>().go(value, n - 1);\n\
+         }\n\
+         inmut a = grow<Int32>(1, 3);\n",
+    );
+
+    assert!(stderr.contains("type-growing specialization"), "{stderr}");
+}
+
+#[test]
+fn growth_through_a_trait_default_is_rejected() {
+    let stderr = rejection_of(
+        "growth-trait-default",
+        "class Box<T> { public construct(public value: T) {} }\n\
+         trait Growing<T> {\n\
+         again(value: T, n: Int32): Int32 {\n\
+         if n <= 0 { return 0; }\n\
+         return grow<Box<T>>(Box<T>(value), n - 1);\n\
+         }\n\
+         }\n\
+         class G<T> implements Growing<T> { public construct() {} }\n\
+         fn grow<T>(value: T, n: Int32): Int32 { return G<T>().again(value, n); }\n\
+         inmut a = grow<Int32>(1, 3);\n",
+    );
+
+    assert!(stderr.contains("type-growing specialization"), "{stderr}");
+}
+
+#[test]
+fn an_optional_call_receiver_is_checked_once() {
+    let stderr = rejection_of(
+        "optional-receiver-once",
+        "class Item {\n\
+         public construct() {}\n\
+         public run(): Int32 { return 1; }\n\
+         }\n\
+         fn take(value: Item): Item? { return value; }\n\
+         inmut a = take(missing)?.run();\n",
+    );
+
+    assert_eq!(
+        stderr.matches("`missing` is not declared").count(),
+        1,
+        "{stderr}"
+    );
+}
+
+#[test]
 fn a_valid_program_passes_check() {
     let path = corpus("valid").join("hello.zrk");
     let (success, stdout, stderr) = zirk_check(&path, "valid_hello");

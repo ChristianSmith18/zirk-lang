@@ -1215,6 +1215,8 @@ enum GenericNode {
     Class(u32),
     /// A method with type parameters of its own.
     Method(u32, String),
+    /// The default methods of a trait.
+    Contract(u32),
 }
 
 /// A generic body with the span it covers, the parameters in scope there, the
@@ -2977,6 +2979,9 @@ struct Checker<'a> {
     safe_runtime_calls: HashSet<Span>,
     /// While such a call is checked, its receiver's present type by span.
     present_receivers: HashMap<Span, Type>,
+    /// Receivers already checked for a `?.` call that takes the ordinary path,
+    /// which uses the type instead of checking them a second time.
+    checked_receivers: HashMap<Span, Type>,
     iterable_adapters: HashMap<Span, Span>,
     /// See [`CheckedProgram::pipeline_intrinsics`].
     pipeline_intrinsics: HashSet<Span>,
@@ -3321,6 +3326,8 @@ struct Checker<'a> {
     /// exit, so a local class is visible from its declaration to the end of
     /// the enclosing block, nested blocks included.
     local_class_names: Vec<(String, u32)>,
+    /// The classes declared inside bodies, for the passes that run after them.
+    local_class_decls: Vec<ClassDecl>,
     /// Per statement list, the index into `local_class_names` its own local
     /// classes start at — what makes two same-named locals in the same block
     /// a duplicate rather than a shadow.
@@ -4244,6 +4251,7 @@ impl<'a> Checker<'a> {
             pipeline_calls: HashMap::new(),
             safe_runtime_calls: HashSet::new(),
             present_receivers: HashMap::new(),
+            checked_receivers: HashMap::new(),
             iterable_adapters: HashMap::new(),
             lambda_contexts: HashMap::new(),
             called_lambda_arguments: HashMap::new(),
@@ -4362,6 +4370,7 @@ impl<'a> Checker<'a> {
             regex_match_class: 0,
             class_decl_ids: HashMap::new(),
             local_class_names: Vec::new(),
+            local_class_decls: Vec::new(),
             local_class_marks: Vec::new(),
             contract_method_mutates: HashMap::new(),
             inner_constructions: HashMap::new(),
@@ -11342,6 +11351,80 @@ impl<'a> Checker<'a> {
 
     /// Whether `ty` names any of `ids` anywhere within it, including nested
     /// inside another generic instantiation or a union.
+    /// The types `ty` is written with: its type arguments, element, member,
+    /// parameter and property types.
+    fn type_parts(&self, ty: Type) -> Vec<Type> {
+        fn one(table: &[Type], id: u32) -> Vec<Type> {
+            table.get(id as usize).copied().into_iter().collect()
+        }
+        fn members(table: &[Vec<Base>], id: u32) -> Vec<Type> {
+            let bases = table.get(id as usize).into_iter().flatten();
+            bases.map(|&base| Type::of(base)).collect()
+        }
+        match ty.base {
+            Base::Instance(id) => self.generic_instances[id as usize].args.clone(),
+            Base::ContractInstance(id) => self.contract_instances[id as usize].args.clone(),
+            Base::EnumInstance(id) => self.enum_instances[id as usize].args.clone(),
+            Base::Function(id) => self.fn_types.get(id as usize).map_or_else(Vec::new, |f| {
+                f.params.iter().copied().chain([f.returns]).collect()
+            }),
+            Base::Tuple(id) => self
+                .tuple_types
+                .get(id as usize)
+                .map_or_else(Vec::new, |tuple| tuple.elements.clone()),
+            Base::Shape(id) => self
+                .structural_types
+                .get(id as usize)
+                .map_or_else(Vec::new, |shape| {
+                    shape.properties.iter().map(|p| p.ty).collect()
+                }),
+            Base::Union(id) => members(&self.unions, id),
+            Base::Intersection(id) => members(&self.intersections, id),
+            Base::Array(id) => one(&self.array_types, id),
+            Base::List(id)
+            | Base::Deque(id)
+            | Base::Queue(id)
+            | Base::Stack(id)
+            | Base::PriorityQueue(id) => one(&self.list_types, id),
+            Base::Set(id) => one(&self.set_types, id),
+            Base::Range(id) => one(&self.range_types, id),
+            Base::Map(id) => self
+                .map_types
+                .get(id as usize)
+                .map_or_else(Vec::new, |map| vec![map.key, map.value]),
+            Base::Job(id) => one(&self.job_types, id),
+            Base::Channel(id) => one(&self.channel_types, id),
+            Base::Atomic(id) => one(&self.atomic_types, id),
+            Base::Mutex(id) => self
+                .mutex_types
+                .get(id as usize)
+                .map_or_else(Vec::new, |cell| vec![cell.payload]),
+            Base::Pointer(id) => one(&self.pointer_types, id),
+            Base::Weak(id) => one(&self.weak_types, id),
+            Base::NativeSlice(id) => one(&self.native_slice_types, id),
+            Base::NativeSliceMut(id) => one(&self.native_slice_mut_types, id),
+            Base::Dependent(id) => one(&self.dependent_types, id),
+            Base::Pin(id) => one(&self.pin_types, id),
+            _ => Vec::new(),
+        }
+    }
+
+    /// `ty` and every type it is written with, each listed once.
+    fn types_in(&self, ty: Type) -> Vec<Type> {
+        let mut types = vec![ty];
+        let mut seen = HashSet::from([ty.base]);
+        let mut next = 0;
+        while let Some(&current) = types.get(next) {
+            next += 1;
+            types.extend(
+                self.type_parts(current)
+                    .into_iter()
+                    .filter(|part| seen.insert(part.base)),
+            );
+        }
+        types
+    }
+
     fn type_references_any_param(&self, ty: Type, ids: &[u32]) -> bool {
         match ty.base {
             Base::Param(pid) => ids.contains(&pid),
@@ -11409,7 +11492,9 @@ impl<'a> Checker<'a> {
                 .push(edge.to.clone());
             if edge.args.iter().any(|&ty| {
                 !matches!(ty.base, Base::Param(id) if edge.params.contains(&id))
-                    && self.type_references_any_param(ty, &edge.params)
+                    && self.types_in(ty).iter().any(
+                        |part| matches!(part.base, Base::Param(id) if edge.params.contains(&id)),
+                    )
             }) {
                 growing.push(edge);
             }
@@ -11476,12 +11561,26 @@ impl<'a> Checker<'a> {
             });
         }
 
-        let mut classes: Vec<&ClassDecl> = program.classes.iter().collect();
+        let local: Vec<Span> = self.local_class_decls.iter().map(|d| d.span).collect();
+        for body in &mut bodies {
+            let outer = body.span;
+            body.apart.extend(local.iter().copied().filter(|at| {
+                at.file == outer.file && at.start >= outer.start && at.end <= outer.end
+            }));
+        }
+        let mut adoptions = Vec::new();
+        let mut classes: Vec<&ClassDecl> = program
+            .classes
+            .iter()
+            .chain(&self.local_class_decls)
+            .collect();
         while let Some(decl) = classes.pop() {
             classes.extend(&decl.nested);
-            let Some(id) = self.class_decl_id(decl) else {
+            // By span: the name of a local class is out of scope by now.
+            let Some(id) = self.classes.iter().position(|c| c.span == decl.name.span) else {
                 continue;
             };
+            let id = id as u32;
             let info = &self.classes[id as usize];
             let mut types: Vec<Type> = info.fields.iter().map(|field| field.ty).collect();
             for params in &info.constructors {
@@ -11514,6 +11613,16 @@ impl<'a> Checker<'a> {
                 });
             }
             if !info.type_params.is_empty() {
+                for &adopted in &info.contract_instances {
+                    let adopted = &self.contract_instances[adopted as usize];
+                    adoptions.push(GenericEdge {
+                        from: GenericNode::Class(id),
+                        to: GenericNode::Contract(adopted.contract),
+                        at: decl.name.span,
+                        params: info.type_params.clone(),
+                        args: adopted.args.clone(),
+                    });
+                }
                 bodies.push(GenericBody {
                     node: GenericNode::Class(id),
                     span: decl.span,
@@ -11524,7 +11633,45 @@ impl<'a> Checker<'a> {
             }
         }
 
-        let mut edges = Vec::new();
+        for decl in &program.contracts {
+            if decl.methods.iter().all(|method| method.body.is_none()) {
+                continue;
+            }
+            let Some(id) = self.contract_id(&decl.name.name) else {
+                continue;
+            };
+            let info = &self.contracts[id as usize];
+            let mut params = info.type_params.clone();
+            let mut signature = Vec::new();
+            for method in &info.methods {
+                params.extend(&method.type_params);
+                signature.extend(method.params.iter().map(|p| p.ty));
+                signature.push(method.returns);
+            }
+            bodies.push(GenericBody {
+                node: GenericNode::Contract(id),
+                span: decl.span,
+                params,
+                apart: Vec::new(),
+                signature,
+            });
+        }
+
+        let mut edges = adoptions;
+        if bodies.is_empty() {
+            return edges;
+        }
+        // Sorted once, so that each body reads only what is written inside it.
+        let position = |at: &Span| (at.file, at.start);
+        let mut typed: Vec<(Span, Type)> =
+            self.expr_types.iter().map(|(&at, &ty)| (at, ty)).collect();
+        typed.sort_unstable_by_key(|(at, _)| (at.file, at.start, at.end));
+        let mut calls: Vec<(Span, &GenericCallInfo)> = self
+            .generic_call_substitutions
+            .iter()
+            .map(|(&at, call)| (at, call))
+            .collect();
+        calls.sort_unstable_by_key(|(at, _)| (at.file, at.start, at.end));
         for body in bodies {
             let GenericBody {
                 node: from,
@@ -11543,7 +11690,12 @@ impl<'a> Checker<'a> {
             for ty in signature {
                 self.generic_instances_within(ty, span, &mut instances);
             }
-            for (&at, &ty) in self.expr_types.iter().filter(|(at, _)| inside(at)) {
+            let from_start = typed.partition_point(|(at, _)| position(at) < position(&span));
+            for &(at, ty) in typed[from_start..]
+                .iter()
+                .take_while(|(at, _)| position(at) <= (span.file, span.end))
+                .filter(|(at, _)| inside(at))
+            {
                 self.generic_instances_within(ty, at, &mut instances);
             }
             for (at, class, args) in instances {
@@ -11555,21 +11707,23 @@ impl<'a> Checker<'a> {
                     args,
                 });
             }
-            for (&at, call) in self
-                .generic_call_substitutions
+            let from_start = calls.partition_point(|(at, _)| position(at) < position(&span));
+            for &(at, call) in calls[from_start..]
                 .iter()
+                .take_while(|(at, _)| position(at) <= (span.file, span.end))
                 .filter(|(at, _)| inside(at))
             {
-                let to = match call.owner_class {
-                    None => GenericNode::Function(call.callable.clone()),
-                    Some(class)
+                let to = match (call.owner_contract, call.owner_class) {
+                    (Some(contract), _) => GenericNode::Contract(contract),
+                    (None, None) => GenericNode::Function(call.callable.clone()),
+                    (None, Some(class))
                         if self.classes[class as usize]
                             .method(&call.callable)
                             .is_some_and(|method| !method.type_params.is_empty()) =>
                     {
                         GenericNode::Method(class, call.callable.clone())
                     }
-                    Some(class) => GenericNode::Class(class),
+                    (None, Some(class)) => GenericNode::Class(class),
                 };
                 edges.push(GenericEdge {
                     from: from.clone(),
@@ -11585,42 +11739,11 @@ impl<'a> Checker<'a> {
 
     /// The generic class instances `ty` is or holds, with their arguments.
     fn generic_instances_within(&self, ty: Type, at: Span, out: &mut Vec<(Span, u32, Vec<Type>)>) {
-        match ty.base {
-            Base::Instance(id) => {
+        for ty in self.types_in(ty) {
+            if let Base::Instance(id) = ty.base {
                 let instance = &self.generic_instances[id as usize];
                 out.push((at, instance.class, instance.args.clone()));
-                for &argument in &instance.args {
-                    self.generic_instances_within(argument, at, out);
-                }
             }
-            Base::Array(id) => {
-                if let Some(&element) = self.array_types.get(id as usize) {
-                    self.generic_instances_within(element, at, out);
-                }
-            }
-            Base::Map(id) => {
-                if let Some(map) = self.map_types.get(id as usize) {
-                    self.generic_instances_within(map.key, at, out);
-                    self.generic_instances_within(map.value, at, out);
-                }
-            }
-            Base::Union(id) => {
-                for &member in &self.unions[id as usize] {
-                    self.generic_instances_within(Type::of(member), at, out);
-                }
-            }
-            Base::List(id)
-            | Base::Deque(id)
-            | Base::Queue(id)
-            | Base::Stack(id)
-            | Base::PriorityQueue(id)
-            | Base::Set(id)
-            | Base::Range(id) => {
-                if let Some(element) = self.list_or_collection_element_type(ty.base, id) {
-                    self.generic_instances_within(element, at, out);
-                }
-            }
-            _ => {}
         }
     }
 
@@ -20853,6 +20976,7 @@ impl<'a> Checker<'a> {
     /// are checked, and the statement's position is exactly where its
     /// block scope begins.
     fn check_local_class(&mut self, decl: &ClassDecl) {
+        self.local_class_decls.push(decl.clone());
         self.scopes.seal();
         self.check_sealed_local_class(decl);
         self.scopes.unseal();
@@ -25220,6 +25344,11 @@ impl<'a> Checker<'a> {
             && let Some(&present) = self.present_receivers.get(&expr.span())
         {
             return present;
+        }
+        if !self.checked_receivers.is_empty()
+            && let Some(checked) = self.checked_receivers.remove(&expr.span())
+        {
+            return checked;
         }
         if !self.iterable_adapters.is_empty() {
             self.forget_adapter(expr.span());
@@ -38586,6 +38715,10 @@ impl<'a> Checker<'a> {
         let enclosing = std::mem::replace(&mut self.piped_call, piped);
         let ty = self.check_written_call(expr, expected);
         self.piped_call = enclosing;
+        // A call rejected before it reached its receiver leaves nothing behind.
+        if let Expr::Field(field) = &*expr.callee {
+            self.checked_receivers.remove(&field.object.span());
+        }
         ty
     }
 
@@ -38620,6 +38753,7 @@ impl<'a> Checker<'a> {
                     | Base::Unknown
             )
         {
+            self.checked_receivers.insert(at, object);
             return None;
         }
         let present = present_call(expr, field);
