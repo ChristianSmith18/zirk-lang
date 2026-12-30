@@ -123,6 +123,7 @@ mod range;
 mod regex;
 mod resource;
 mod scalar;
+mod scan_select;
 pub mod services;
 mod set;
 mod short_copy;

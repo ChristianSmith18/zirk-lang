@@ -4289,6 +4289,9 @@ impl<'module> Interpreter<'module> {
                     zirk_runtime_core::collections::element_index(length, index).is_none();
                 Ok(Some(Value::Boolean(outside)))
             }
+            InstKind::ScanSelect { .. } => Err(ExecutionFault::Internal(
+                "a block scan is native code only".into(),
+            )),
             InstKind::ScanBlock { .. } => Err(ExecutionFault::Internal(
                 "a block scan is native code only".into(),
             )),
@@ -12236,6 +12239,7 @@ pub fn instruction_support(instruction: &InstKind) -> BrowserSupport {
         | InstKind::ArrayListStore { .. }
         | InstKind::ArrayLoadInBounds { .. }
         | InstKind::ScanBlock { .. }
+        | InstKind::ScanSelect { .. }
         | InstKind::ArrayStoreInBounds { .. }
         | InstKind::ListAdd { .. }
         | InstKind::ListInsert { .. }

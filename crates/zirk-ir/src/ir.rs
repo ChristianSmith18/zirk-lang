@@ -3568,6 +3568,13 @@ pub enum InstKind {
         down: bool,
         lanes: u32,
     },
+    /// Whether a recursive function should take its copy that scans in blocks,
+    /// from a sample of the array it gets. Only [`crate::version_loops`]
+    /// writes it.
+    ScanSelect {
+        receiver: Operand,
+        length: Operand,
+    },
     /// [`InstKind::ArrayListLoad`] of an array, at an index already known to
     /// be inside it and not negative. Only [`crate::version_loops`] writes it.
     ArrayLoadInBounds {
@@ -4112,6 +4119,7 @@ impl InstKind {
             | InstKind::ArrayListStore { .. }
             | InstKind::ArrayLoadInBounds { .. }
             | InstKind::ScanBlock { .. }
+            | InstKind::ScanSelect { .. }
             | InstKind::ArrayStoreInBounds { .. }
             | InstKind::ListAdd { .. }
             | InstKind::ListInsert { .. }
@@ -4934,6 +4942,7 @@ impl InstKind {
                 value,
                 ..
             } => vec![receiver, index, value],
+            InstKind::ScanSelect { receiver, length } => vec![receiver, length],
             InstKind::DequeLength(receiver)
             | InstKind::DequeIsEmpty(receiver)
             | InstKind::DequeVersion(receiver)

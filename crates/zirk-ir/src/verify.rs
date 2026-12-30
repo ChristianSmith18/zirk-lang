@@ -8267,6 +8267,25 @@ fn verify_instruction(
                 ));
             }
         }
+        InstKind::ScanSelect { receiver, length } => {
+            expect(inst.ty, IrType::Boolean, position, "ScanSelect", report);
+            let element = match type_of(receiver) {
+                Some(IrType::Array(id)) => module.array_types.get(id as usize).copied(),
+                _ => None,
+            };
+            if !matches!(
+                element,
+                Some(
+                    IrType::Int(IntWidth::I32 | IntWidth::U32 | IntWidth::I64 | IntWidth::U64)
+                        | IrType::Float(FloatWidth::F32 | FloatWidth::F64)
+                )
+            ) || type_of(length) != Some(IrType::Int(IntWidth::I64))
+            {
+                report(format!(
+                    "{position}: ScanSelect needs an Array of numbers and its Int64 length"
+                ));
+            }
+        }
         InstKind::ScanBlock {
             receiver,
             index,

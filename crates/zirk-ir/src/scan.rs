@@ -93,6 +93,8 @@ struct Scan {
     value: Fixed,
     bounds: Vec<(BinaryOp, Fixed, bool)>,
     span: Span,
+    /// Whether another loop goes around this one.
+    nested: bool,
 }
 
 /// Elements one block holds: 32 bytes of them, and no more than 16.
@@ -372,12 +374,6 @@ impl Reader<'_> {
             }
         }
         let (array, op, value) = element?;
-        // A scan with no bound is left as it is: its turns cost so little that
-        // where it ends early, and predictably, a block costs several times
-        // what it replaces.
-        if bounds.is_empty() {
-            return None;
-        }
         let mut indexes = indexes.into_iter();
         let (index, None) = (indexes.next()?, indexes.next()) else {
             return None;
@@ -474,6 +470,7 @@ impl Reader<'_> {
             value,
             bounds,
             span,
+            nested: false,
         })
     }
 }
@@ -521,6 +518,10 @@ fn scans(function: &Function, array_types: &[IrType]) -> Vec<Scan> {
         .iter()
         .map(|block| (block.id, block))
         .collect::<HashMap<_, _>>();
+    let bodies = latches
+        .iter()
+        .map(|(&header, latches)| (header, body_of(header, latches, &predecessors)))
+        .collect::<HashMap<_, _>>();
     function
         .blocks
         .iter()
@@ -556,6 +557,12 @@ fn scans(function: &Function, array_types: &[IrType]) -> Vec<Scan> {
                 paths: 1,
             }
             .scan(array_types, span)
+            .map(|mut scan| {
+                scan.nested = bodies
+                    .iter()
+                    .any(|(&other, body)| other != header.id && body.contains(&header.id));
+                scan
+            })
         })
         .collect()
 }
@@ -811,10 +818,21 @@ impl Writer<'_> {
     }
 }
 
+mod select;
+pub(crate) use select::with_selected_scans;
+
 /// `function` with each of its scans preceded by the blocks that go through
 /// it several elements at a time, or `None` when it has none.
 pub(crate) fn with_block_scans(function: &Function, array_types: &[IrType]) -> Option<Function> {
-    let scans = scans(function, array_types);
+    // A scan with no bound is left as it is: its turns cost so little that
+    // where it ends early, and predictably, a block costs several times what it
+    // replaces. See [`select`] for where the data decides instead.
+    let mut bounded = scans(function, array_types);
+    bounded.retain(|scan| !scan.bounds.is_empty());
+    with_scans(function, bounded)
+}
+
+fn with_scans(function: &Function, scans: Vec<Scan>) -> Option<Function> {
     if scans.is_empty() {
         return None;
     }
@@ -843,7 +861,14 @@ pub(crate) fn with_block_scans(function: &Function, array_types: &[IrType]) -> O
     for scan in &scans {
         let first_new = writer.function.blocks.len();
         let start = writer.write(scan);
-        let entry = writer.peel(scan, start, COPIED_TURNS);
+        // Blocks from the first element where there is no bound: they are only
+        // taken for data that asks for it.
+        let turns = if scan.bounds.is_empty() {
+            0
+        } else {
+            COPIED_TURNS
+        };
+        let entry = writer.peel(scan, start, turns);
         // Every way into the loop from outside it goes through the copies.
         for block in &mut writer.function.blocks[..first_new] {
             if scan.body.contains(&block.id) {

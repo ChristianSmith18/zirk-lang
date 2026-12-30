@@ -540,6 +540,7 @@ fn is_native_memory_operation(kind: &InstKind) -> bool {
         // Unchecked: only the compiler's own proof may write them.
         | InstKind::ArrayLoadInBounds { .. }
         | InstKind::ScanBlock { .. }
+        | InstKind::ScanSelect { .. }
         | InstKind::ArrayStoreInBounds { .. } => true,
         InstKind::NetworkOperation { .. }
         | InstKind::HttpServerApplyLimits { .. }
