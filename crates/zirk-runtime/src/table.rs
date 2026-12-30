@@ -119,6 +119,24 @@ unsafe fn text_of<'a>(bytes: &[u8]) -> Option<Cow<'a, str>> {
     Some(unsafe { string.as_nfc() })
 }
 
+/// The key that `bytes` holds, when it is a `String` that needs no normalizing:
+/// nearly every text key, found without what the other kinds need.
+///
+/// # Safety
+/// As [`Probe::new`].
+#[inline(always)]
+pub(crate) unsafe fn plain_text<'a>(kind: KeyKind, bytes: &'a [u8]) -> Option<&'a str> {
+    if kind != KeyKind::Text || bytes.len() != WORD {
+        return None;
+    }
+    let handle = word_of(bytes) as usize as *mut c_void;
+    if handle.is_null() {
+        return None;
+    }
+    let string: &'a crate::string::ZirkString = unsafe { &*crate::string::payload_ptr(handle) };
+    unsafe { string.known_nfc() }
+}
+
 pub(crate) struct Table {
     kind: KeyKind,
     key_words: usize,
@@ -312,6 +330,21 @@ impl Table {
         }
     }
 
+    /// The entry of `key`. Texts have code of their own, which the other kinds
+    /// of key do not slow down.
+    #[inline(always)]
+    fn entry_for(&self, key: Key<'_>) -> Result<usize, u64> {
+        match key {
+            Key::Text(Some(text)) => self.lookup_text(text),
+            key => self.lookup(key),
+        }
+    }
+
+    #[inline(never)]
+    fn lookup_text(&self, text: &str) -> Result<usize, u64> {
+        self.lookup(Key::Text(Some(text)))
+    }
+
     /// The entry of `key`, trying the last one found before searching.
     #[inline(always)]
     fn lookup(&self, key: Key<'_>) -> Result<usize, u64> {
@@ -374,19 +407,19 @@ impl Table {
 
     #[inline]
     pub(crate) fn get(&self, key: Key<'_>) -> Option<&[u8]> {
-        let entry = self.lookup(key).ok()?;
+        let entry = self.entry_for(key).ok()?;
         Some(self.value_of(entry))
     }
 
     #[inline]
     pub(crate) fn contains(&self, key: Key<'_>) -> bool {
-        self.lookup(key).is_ok()
+        self.entry_for(key).is_ok()
     }
 
     /// Stores `value` under `key` and reports whether the key is new. A failed
     /// reservation leaves the table as it was.
     pub(crate) fn insert(&mut self, key: Key<'_>, value: &[u8]) -> Result<bool, ()> {
-        let hash = match self.lookup(key) {
+        let hash = match self.entry_for(key) {
             Ok(entry) => {
                 self.set_value(entry, value);
                 return Ok(false);
@@ -520,6 +553,33 @@ impl Table {
                 Ok(false)
             }
             Err(hash) => self.append_word(key, value, hash).map(|()| true),
+        }
+    }
+
+    /// Where the value of the text key `text` is, until the table next changes.
+    #[inline(always)]
+    pub(crate) fn find_text_word(&self, text: &str) -> Option<*const u64> {
+        let entry = self.lookup_text(text).ok()?;
+        Some(self.value_of(entry).as_ptr().cast())
+    }
+
+    /// [`Self::insert`] of a text key with a value of at most eight bytes,
+    /// widened with zeros.
+    #[inline(always)]
+    pub(crate) fn set_text_word(&mut self, text: &str, value: u64) -> Result<bool, ()> {
+        assert!(self.value_size <= WORD, "the value takes one word");
+        match self.lookup_text(text) {
+            Ok(entry) => {
+                if self.value_size != 0 {
+                    self.entries[entry * self.stride + self.key_words] = value;
+                }
+                Ok(false)
+            }
+            Err(hash) => {
+                let value = &value.to_le_bytes()[..self.value_size];
+                self.append(Key::Text(Some(text)), value, hash)?;
+                Ok(true)
+            }
         }
     }
 

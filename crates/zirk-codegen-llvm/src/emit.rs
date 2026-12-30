@@ -3242,9 +3242,15 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
         (slot, self.byte_size_of(ty))
     }
 
-    /// Whether a collection key or element of this operand's type travels as
-    /// one register: a single scalar or reference of at most eight bytes.
-    /// `String` compares by content and keeps the general path.
+    /// Whether a map key of this operand's type travels as one register: a
+    /// single scalar or reference of at most eight bytes. A `String` does: the
+    /// map knows that its keys compare by content.
+    fn is_word_map_key(&self, operand: ir::Operand) -> bool {
+        self.is_word(self.value_types[&operand.0])
+    }
+
+    /// [`Self::is_word_map_key`] for the element of a set, where a `String`
+    /// keeps the general path.
     fn is_word_key(&self, operand: ir::Operand) -> bool {
         let ty = self.value_types[&operand.0];
         ty != ir::IrType::String && self.is_word(ty)
@@ -3265,12 +3271,12 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
     fn takes_word_path(&self, kind: &ir::InstKind, result: ir::IrType) -> bool {
         match *kind {
             ir::InstKind::MapSet { key, value, .. } => {
-                self.is_word_key(key) && self.is_word(self.value_types[&value.0])
+                self.is_word_map_key(key) && self.is_word(self.value_types[&value.0])
             }
-            ir::InstKind::MapContainsKey { key, .. } => self.is_word_key(key),
-            ir::InstKind::MapGet { key, .. } => self.is_word_key(key) && self.is_word(result),
+            ir::InstKind::MapContainsKey { key, .. } => self.is_word_map_key(key),
+            ir::InstKind::MapGet { key, .. } => self.is_word_map_key(key) && self.is_word(result),
             ir::InstKind::MapFind { receiver, key } => {
-                self.is_word_key(key) && self.is_word(self.map_value_type(receiver))
+                self.is_word_map_key(key) && self.is_word(self.map_value_type(receiver))
             }
             ir::InstKind::SetAdd { value, .. } | ir::InstKind::SetContains { value, .. } => {
                 self.is_word_key(value)

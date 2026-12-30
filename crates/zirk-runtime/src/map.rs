@@ -4,7 +4,7 @@ use crate::short_copy::copy_bytes;
 use std::ffi::c_void;
 
 use crate::ordered::{CollectionTextField, IncomingRoots, TemporaryRoots, UnionField};
-use crate::table::{Key, KeyKind, Probe, Table};
+use crate::table::{Key, KeyKind, Probe, Table, plain_text};
 
 const WORD: usize = std::mem::size_of::<usize>();
 const BODY_OFFSET: usize = crate::collector::HEADER_BYTES;
@@ -691,35 +691,39 @@ unsafe fn map_set_bytes(map: *mut c_void, key: &[u8], value: &[u8]) -> i32 {
         );
         let body = unsafe { &mut *body(map) };
         let kind = body.entries.kind();
-        let Ok(probe) = (unsafe { Probe::new(kind, key, &body.key_text_fields) }) else {
-            return 2;
-        };
-        let inserted = match probe {
-            Probe::Composite(mut composite) => {
-                // Snapshotting allocates, and neither the key nor the value is
-                // in the map yet.
-                let mut incoming = IncomingRoots::new();
-                unsafe {
-                    incoming.add(
-                        key.as_ptr(),
-                        &body.key_reference_offsets,
-                        body.key_union_roots.iter().map(CollectionUnionRoot::field),
-                    );
-                    incoming.add(
-                        value.as_ptr(),
-                        &body.value_reference_offsets,
-                        body.value_union_roots
-                            .iter()
-                            .map(CollectionUnionRoot::field),
-                    );
+        let inserted = if let Some(text) = unsafe { plain_text(kind, key) } {
+            body.entries.insert(Key::Text(Some(text)), value)
+        } else {
+            let Ok(probe) = (unsafe { Probe::new(kind, key, &body.key_text_fields) }) else {
+                return 2;
+            };
+            match probe {
+                Probe::Composite(mut composite) => {
+                    // Snapshotting allocates, and neither the key nor the value is
+                    // in the map yet.
+                    let mut incoming = IncomingRoots::new();
+                    unsafe {
+                        incoming.add(
+                            key.as_ptr(),
+                            &body.key_reference_offsets,
+                            body.key_union_roots.iter().map(CollectionUnionRoot::field),
+                        );
+                        incoming.add(
+                            value.as_ptr(),
+                            &body.value_reference_offsets,
+                            body.value_union_roots
+                                .iter()
+                                .map(CollectionUnionRoot::field),
+                        );
+                    }
+                    let _incoming = incoming.enter();
+                    let Ok(_roots) = composite.snapshot_handles(&body.key_text_fields) else {
+                        return 2;
+                    };
+                    body.entries.insert(Key::Composite(&composite), value)
                 }
-                let _incoming = incoming.enter();
-                let Ok(_roots) = composite.snapshot_handles(&body.key_text_fields) else {
-                    return 2;
-                };
-                body.entries.insert(Key::Composite(&composite), value)
+                probe => body.entries.insert(probe.key(), value),
             }
-            probe => body.entries.insert(probe.key(), value),
         };
         let Ok(inserted) = inserted else {
             return 2;
@@ -754,6 +758,9 @@ pub unsafe extern "C" fn zirk_rt_map_find_word(map: *mut c_void, key: u64) -> *c
 #[inline(never)]
 unsafe fn find_word_general(body: &MapBody, key: u64) -> Option<*const u64> {
     let key = &key.to_le_bytes()[..body.key_size];
+    if let Some(text) = unsafe { plain_text(body.entries.kind(), key) } {
+        return body.entries.find_text_word(text);
+    }
     let probe = unsafe { Probe::new(body.entries.kind(), key, &body.key_text_fields) }.ok()?;
     let value = body.entries.get(probe.key())?;
     Some(value.as_ptr().cast())
@@ -781,7 +788,20 @@ pub unsafe extern "C" fn zirk_rt_map_set_word(map: *mut c_void, key: u64, value:
 #[inline(never)]
 unsafe fn set_word_general(map: *mut c_void, key: u64, value: u64) -> i32 {
     let (key_size, value_size) = unsafe { ((*body(map)).key_size, (*body(map)).value_size) };
-    let (key, value) = (key.to_le_bytes(), value.to_le_bytes());
+    let key = key.to_le_bytes();
+    let map_body = unsafe { &mut *body(map) };
+    let kind = map_body.entries.kind();
+    if let Some(text) = unsafe { plain_text(kind, &key[..key_size]) } {
+        return match map_body.entries.set_text_word(text, value) {
+            Ok(inserted) => {
+                map_body.structural_version =
+                    map_body.structural_version.wrapping_add(inserted as u64);
+                0
+            }
+            Err(()) => 2,
+        };
+    }
+    let value = value.to_le_bytes();
     unsafe { map_set_bytes(map, &key[..key_size], &value[..value_size]) }
 }
 
@@ -848,10 +868,14 @@ pub unsafe extern "C" fn zirk_rt_map_get_keyed(
         "map output exceeds its declared layout"
     );
     let kind = map_body.entries.kind();
-    let Ok(probe) = (unsafe { Probe::new(kind, key, &map_body.key_text_fields) }) else {
-        return 0;
+    let value = if let Some(text) = unsafe { plain_text(kind, key) } {
+        map_body.entries.get(Key::Text(Some(text)))
+    } else {
+        unsafe { Probe::new(kind, key, &map_body.key_text_fields) }
+            .ok()
+            .and_then(|probe| map_body.entries.get(probe.key()))
     };
-    let Some(value) = map_body.entries.get(probe.key()) else {
+    let Some(value) = value else {
         return 0;
     };
     assert_eq!(
@@ -1252,6 +1276,73 @@ mod tests {
         zirk_rt_map_set(map, composed as i64, 17);
         assert_eq!(zirk_rt_map_get(map, decomposed as i64), 17);
         assert_eq!(zirk_rt_map_length(map), 1);
+        crate::collector::reset_state_for_tests();
+    }
+
+    /// Generated code passes a `String` key in a register. The answer must be
+    /// that of the general path whatever the text is and whatever else the
+    /// table holds.
+    #[test]
+    fn text_keys_answer_the_same_through_the_word_entry_points() {
+        let _guard = crate::collector::test_support::test_guard();
+        crate::collector::reset_state_for_tests();
+        for value_size in [1, 4, WORD] {
+            let map = unsafe {
+                zirk_rt_map_new_with_layout(
+                    std::ptr::null(),
+                    0,
+                    WORD,
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    0,
+                    true,
+                    value_size,
+                )
+            };
+            let find = |key: *mut c_void| {
+                let found = unsafe { zirk_rt_map_find_word(map, key as u64) };
+                (!found.is_null()).then(|| {
+                    let mut value = [0_u8; WORD];
+                    unsafe { copy_bytes(found.cast(), value.as_mut_ptr(), value_size) };
+                    u64::from_le_bytes(value)
+                })
+            };
+            let text = |text: &str| crate::string::alloc_owned(text);
+            // The key stored, and another object with an equal text.
+            let keys = [
+                ("", ""),
+                ("k", "k"),
+                ("user-1", "user-1"),
+                ("sixteen bytes ok", "sixteen bytes ok"),
+                ("a key too long for an entry", "a key too long for an entry"),
+                ("é", "e\u{301}"),
+                ("o\u{308}", "ö"),
+            ];
+            for (at, (stored, _)) in keys.iter().enumerate() {
+                assert_eq!(find(text(stored)), None);
+                let version = zirk_rt_map_version(map);
+                let set = unsafe { zirk_rt_map_set_word(map, text(stored) as u64, 100) };
+                assert_eq!(set, 0);
+                assert_eq!(zirk_rt_map_version(map), version + 1);
+                let set = unsafe { zirk_rt_map_set_word(map, text(stored) as u64, at as u64) };
+                assert_eq!(set, 0);
+                assert_eq!(zirk_rt_map_version(map), version + 1, "no new key");
+            }
+            assert_eq!(find(std::ptr::null_mut()), None);
+            assert_eq!(unsafe { zirk_rt_map_set_word(map, 0, 9) }, 0);
+            assert_eq!(find(std::ptr::null_mut()), Some(9));
+            assert_eq!(zirk_rt_map_length(map), keys.len() as u64 + 1);
+            for (at, (stored, equal)) in keys.iter().enumerate() {
+                assert_eq!(find(text(stored)), Some(at as u64), "{stored}");
+                assert_eq!(find(text(equal)), Some(at as u64), "{equal}");
+            }
+            assert_eq!(zirk_rt_map_remove(map, text("user-1") as i64), 1);
+            assert_eq!(find(text("user-1")), None);
+            assert_eq!(find(text("k")), Some(1));
+        }
         crate::collector::reset_state_for_tests();
     }
 

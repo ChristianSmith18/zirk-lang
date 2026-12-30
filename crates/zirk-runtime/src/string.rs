@@ -179,6 +179,17 @@ impl ZirkString {
         normalized
     }
 
+    /// The contents, when they are already known to be in NFC.
+    ///
+    /// # Safety
+    ///
+    /// As [`ZirkString::as_str`].
+    #[inline]
+    pub(crate) unsafe fn known_nfc(&self) -> Option<&str> {
+        let active = unsafe { self.active() };
+        (active.ascii() || active.nfc.load(Ordering::Relaxed) == YES).then(|| active.own_str())
+    }
+
     /// The contents as a string slice.
     ///
     /// # Safety
