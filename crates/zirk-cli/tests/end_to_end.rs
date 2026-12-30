@@ -25506,3 +25506,24 @@ fn a_service_that_throws_is_reported_exactly_once() {
         }
     }
 }
+
+#[test]
+fn a_chain_of_25_optional_calls_costs_what_its_links_cost() {
+    // Kept out of the corpus: the browser runner's threads have small stacks.
+    let source = format!(
+        "import {{ stdout }} from std.io;\n\
+         class Node {{\n\
+         public construct() {{ }}\n\
+         public next(): Node? {{ return this; }}\n\
+         public size(): Int32 {{ return 1; }}\n\
+         }}\n\
+         inmut start: Node? = Node();\n\
+         stdout.println(start{}?.size());\n",
+        "?.next()".repeat(25)
+    );
+
+    assert_eq!(
+        debug_and_release("optional_chain_of_25", &source).trim(),
+        "1"
+    );
+}

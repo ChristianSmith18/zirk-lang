@@ -868,6 +868,11 @@ pub struct Module {
     /// `ADR-015`) — lowered to an LLVM `declare`, never a `define`: there is
     /// no Zirk-authored body.
     pub externs: Vec<ExternFn>,
+    /// Set when lowering gave up on a program that asks for more
+    /// instantiations of generic classes than it allows. Verification rejects
+    /// such a module.
+    #[serde(skip)]
+    pub too_many_instances: bool,
 }
 
 /// One `extern "C" fn` declaration (roadmap Phase 4e, design D7).

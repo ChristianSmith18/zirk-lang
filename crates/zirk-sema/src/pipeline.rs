@@ -283,7 +283,6 @@ impl Checker<'_> {
                 argument_types: parameters,
             },
         );
-        self.record_generic_owner(call);
         self.iterable_adapters.insert(span, call);
         true
     }
@@ -293,20 +292,6 @@ impl Checker<'_> {
     pub(super) fn forget_adapter(&mut self, span: Span) {
         if let Some(call) = self.iterable_adapters.remove(&span) {
             self.generic_call_substitutions.remove(&call);
-            self.generic_call_owners.remove(&call);
-        }
-    }
-
-    /// Notes the generic function whose body holds the call at `span`.
-    fn record_generic_owner(&mut self, span: Span) {
-        if let Some(current_span) = self.current_function
-            && let Some((owner, owner_signature)) = self
-                .functions
-                .iter()
-                .find(|(_, candidate)| candidate.span == current_span)
-            && !owner_signature.type_params.is_empty()
-        {
-            self.generic_call_owners.insert(span, owner.clone());
         }
     }
 
@@ -780,7 +765,6 @@ impl Checker<'_> {
                 argument_types: parameters,
             },
         );
-        self.record_generic_owner(expr.span);
         self.pipeline_calls
             .insert(expr.span, signature.name.clone());
         returns
