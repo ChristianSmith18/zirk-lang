@@ -3555,6 +3555,37 @@ impl<'a> Parser<'a> {
     /// `<Int32, String>` in `Map<Int32, String>`, the `<` already consumed by
     /// the caller having peeked it.
     fn parse_type_args(&mut self) -> Option<Vec<TypeRef>> {
+        let arguments = if self.enter() {
+            self.parse_type_arg_list()
+        } else {
+            self.skip_type_tokens();
+            None
+        };
+        self.leave();
+        arguments
+    }
+
+    /// Drops the rest of a type that nests too deeply, so that the levels
+    /// already open end without reading it again.
+    fn skip_type_tokens(&mut self) {
+        self.pending_gt = None;
+        while matches!(
+            self.peek(),
+            TokenKind::Identifier(_)
+                | TokenKind::Lt
+                | TokenKind::Gt
+                | TokenKind::Shr
+                | TokenKind::Comma
+                | TokenKind::Dot
+                | TokenKind::Question
+                | TokenKind::Pipe
+                | TokenKind::Amp
+        ) {
+            self.pos += 1;
+        }
+    }
+
+    fn parse_type_arg_list(&mut self) -> Option<Vec<TypeRef>> {
         self.pos += 1; // `<`
 
         let mut arguments = Vec::new();
@@ -6449,7 +6480,18 @@ impl<'a> Parser<'a> {
             decorator_scope: self.decorator_scope.clone(),
             decorator_match: self.decorator_match,
         };
-        probe.parse_type_args().is_some()
+        let listed = probe.parse_type_args().is_some();
+        // A list that nests too deeply is still a list: reading it for real
+        // is what reports the limit.
+        if probe
+            .sink
+            .diagnostics()
+            .iter()
+            .any(|diagnostic| diagnostic.code == codes::NESTING_TOO_DEEP)
+        {
+            return true;
+        }
+        listed
             && probe.pending_gt.is_none()
             && (matches!(probe.peek(), TokenKind::LParen)
                 || (matches!(probe.peek(), TokenKind::Dot)
