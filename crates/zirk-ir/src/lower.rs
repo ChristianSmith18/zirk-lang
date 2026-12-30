@@ -13,6 +13,7 @@ use crate::dominators::Dominators;
 use crate::ir::*;
 
 mod carry;
+mod compound;
 #[path = "lower_equality.rs"]
 mod equality;
 mod temporal_library;
@@ -10201,7 +10202,11 @@ impl<'a> FunctionLowering<'a> {
                 }
             }
             ast::Stmt::MultiLet(s) => self.lower_multi_let(s),
-            ast::Stmt::Assign(s) => self.lower_assign(s),
+            ast::Stmt::Assign(s) => {
+                let pinned = self.pin_compound_place(s);
+                self.lower_assign(s);
+                self.release_pins(pinned);
+            }
             ast::Stmt::MultiAssign(s) => self.lower_multi_assign(s),
             ast::Stmt::If(s) => self.lower_if(s),
             ast::Stmt::Loop(s) => self.lower_loop(s),
@@ -36937,6 +36942,10 @@ impl<'a> FunctionLowering<'a> {
 
         // Universal `.type` member: materialise the type's name as a `String`.
         if expr.name.name == "type" {
+            // The name is known already, but the receiver still runs.
+            if !matches!(&*expr.object, ast::Expr::Path(_)) {
+                let _ = self.lower_expr(&expr.object);
+            }
             let ty = self
                 .checked
                 .expr_types
@@ -37702,6 +37711,11 @@ impl<'a> FunctionLowering<'a> {
         member: &str,
         span: Span,
     ) -> Option<Operand> {
+        // Asked before the receiver is lowered: any other member is read by
+        // the caller, which lowers the receiver itself.
+        if !matches!(member, "length" | "byte_length" | "is_empty") {
+            return None;
+        }
         let receiver = self.lower_expr(object);
         Some(match member {
             "length" => self.emit(
@@ -37738,6 +37752,25 @@ impl<'a> FunctionLowering<'a> {
         member: &str,
         span: Span,
     ) -> Option<Operand> {
+        // Asked before the receiver is lowered: any other member is read by
+        // the caller, which lowers the receiver itself.
+        if !matches!(
+            member,
+            "byte_length"
+                | "codepoint_count"
+                | "ascii_code"
+                | "is_ascii"
+                | "is_alphabetic"
+                | "is_numeric"
+                | "is_alphanumeric"
+                | "is_uppercase"
+                | "is_lowercase"
+                | "is_digit"
+                | "is_letter"
+                | "is_whitespace"
+        ) {
+            return None;
+        }
         let receiver = self.lower_expr(object);
         Some(match member {
             "byte_length" => self.emit(
@@ -37783,6 +37816,20 @@ impl<'a> FunctionLowering<'a> {
         member: &str,
         span: Span,
     ) -> Option<Operand> {
+        // Asked before the receiver is lowered: any other member is read by
+        // the caller, which lowers the receiver itself.
+        if !matches!(
+            member,
+            "days"
+                | "hours"
+                | "minutes"
+                | "seconds"
+                | "milliseconds"
+                | "microseconds"
+                | "nanoseconds"
+        ) {
+            return None;
+        }
         let receiver = self.lower_expr(object);
         let (callee, returns) = match member {
             "days" => ("zirk_duration_days", IrType::Int(IntWidth::I64)),
