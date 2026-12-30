@@ -16,8 +16,11 @@ Exhausting the root stack, a task stack, or a worker stack SHALL raise `StackOve
 
 A call that passes a function to a collection operation, sequential, lazy, or
 parallel, SHALL throw exactly the types that the function declares with
-`throws`. The caller SHALL handle or declare them at that call, as for a direct
-call of the function. For a lazy adapter this is the call that creates it.
+`throws`, or, for a lambda, can throw. The caller SHALL handle or declare them
+at that call, as for a direct call of the function. For a lazy adapter this is
+the call that creates it. `Concurrent.each_settled` is the exception: it keeps
+each failure in its outcome. The diagnostic SHALL name the operation, the
+function and the error, and both ways to fix it.
 
 #### Scenario: Undeclared error of a callback
 
