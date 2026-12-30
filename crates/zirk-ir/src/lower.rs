@@ -6493,6 +6493,9 @@ struct FunctionLowering<'a> {
     /// Name to slot, per nesting level, to resolve shadowing exactly as the
     /// checker did.
     scopes: Vec<HashMap<String, SlotId>>,
+    /// The names of the place evaluating a default, set aside while the
+    /// default is lowered among those of its declaration.
+    evaluating_scopes: Option<Vec<HashMap<String, SlotId>>>,
     /// Subscription handles grouped by the lexical block that owns them.
     watch_scopes: Vec<Vec<GlobalWatchHandle>>,
     /// Known local subscription bindings and the block that owns each one.
@@ -6995,6 +6998,7 @@ impl<'a> FunctionLowering<'a> {
             current: BlockId(0),
             next_value: 0,
             scopes: Vec::new(),
+            evaluating_scopes: None,
             watch_scopes: Vec::new(),
             watch_bindings: HashMap::new(),
             return_type: IrType::Void,
@@ -9581,7 +9585,7 @@ impl<'a> FunctionLowering<'a> {
                 if self.awaits_generated_member(default.span()) {
                     continue;
                 }
-                self.lower_expr_as(default, *ty)
+                self.lower_declared_default(default, *ty)
             } else {
                 let Some(value) = self.default_value(*ty, span) else {
                     // No default: the checker already required the constructor to
@@ -26522,7 +26526,16 @@ impl<'a> FunctionLowering<'a> {
 
     fn lower_finally_block(&mut self, finally: &Option<ast::Block>) {
         if let Some(block) = finally {
+            // A default that throws runs the cleanup of the place evaluating
+            // it, which is written among that place's names.
+            let declaring = self
+                .evaluating_scopes
+                .take()
+                .map(|evaluating| std::mem::replace(&mut self.scopes, evaluating));
             self.lower_block(block);
+            if let Some(declaring) = declaring {
+                self.evaluating_scopes = Some(std::mem::replace(&mut self.scopes, declaring));
+            }
         }
     }
 
@@ -35606,7 +35619,7 @@ impl<'a> FunctionLowering<'a> {
                 .collect();
             for (index, (ty, default)) in fields.into_iter().enumerate() {
                 let value = match default {
-                    Some(expr) => self.lower_expr_as(&expr, ty),
+                    Some(expr) => self.lower_declared_default(&expr, ty),
                     None => match self.default_value(ty, span) {
                         Some(value) => value,
                         None => continue,
@@ -43090,6 +43103,20 @@ impl<'a> FunctionLowering<'a> {
         args
     }
 
+    /// Lowers a default where it is evaluated, with the names of where it is
+    /// declared: a name there never means a binding of the evaluating place.
+    fn lower_declared_default(&mut self, default: &ast::Expr, ty: IrType) -> Operand {
+        let outer = self.evaluating_scopes.take();
+        self.evaluating_scopes = Some(std::mem::replace(&mut self.scopes, vec![HashMap::new()]));
+        let value = self.lower_expr_as(default, ty);
+        self.scopes = self
+            .evaluating_scopes
+            .take()
+            .expect("set before lowering the default");
+        self.evaluating_scopes = outer;
+        value
+    }
+
     /// The value a parameter takes when the call omits it.
     fn lower_default(
         &mut self,
@@ -43103,7 +43130,7 @@ impl<'a> FunctionLowering<'a> {
             .expect("the checker rejects a call missing a parameter with no default");
 
         match &param.default {
-            Some(expr) => self.lower_expr_as(expr, ty),
+            Some(expr) => self.lower_declared_default(expr, ty),
             // An optional parameter with no default is absent, and absence is
             // `null`: the checker made its type nullable for exactly this.
             None => {
@@ -43120,7 +43147,7 @@ impl<'a> FunctionLowering<'a> {
     /// functions, methods, constructors, and both forms of `super`.
     fn lower_param_default(&mut self, param: &ParamInfo, ty: IrType, span: Span) -> Operand {
         match &param.default {
-            Some(expr) => self.lower_expr_as(expr, ty),
+            Some(expr) => self.lower_declared_default(expr, ty),
             None if param.optional => {
                 let IrType::Nullable(base) = ty else {
                     unreachable!("an omitted parameter without a default is nullable")
