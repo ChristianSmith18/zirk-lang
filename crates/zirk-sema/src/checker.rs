@@ -1642,6 +1642,9 @@ pub struct OwnershipProperties {
 
 mod temporal_library;
 
+/// A table's way of naming its entry with a given id.
+type MakeBase = fn(u32) -> Base;
+
 /// The working tables of [`CheckedProgram::record_canonical_shapes`].
 #[derive(Default)]
 struct Shapes {
@@ -1707,7 +1710,7 @@ impl CheckedProgram {
         if !self.has_fixed_lengths {
             return;
         }
-        let tables: [(usize, fn(u32) -> Base); 12] = [
+        let tables: [(usize, MakeBase); 12] = [
             (self.array_types.len(), Base::Array),
             (self.list_types.len(), Base::List),
             (self.list_types.len(), Base::Deque),
@@ -1725,7 +1728,7 @@ impl CheckedProgram {
             .into_iter()
             .chain([(
                 self.contract_instances.len(),
-                Base::ContractInstance as fn(u32) -> Base,
+                Base::ContractInstance as MakeBase,
             )])
             .flat_map(|(count, make)| (0..count as u32).map(make));
         let mut shapes = Shapes::default();
