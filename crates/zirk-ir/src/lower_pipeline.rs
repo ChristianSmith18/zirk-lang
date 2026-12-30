@@ -206,7 +206,8 @@ impl FunctionLowering<'_> {
                         .get(&call.span)
                         .expect("a checked intrinsic call has a type"),
                 );
-                self.emit(InstKind::ConstInt(0), element_ty, span)
+                self.default_value(element_ty, span)
+                    .expect("numeric sum element has a zero value")
             }
             _ => {
                 let left = self.lower_expr(&call.args[0].value);
@@ -216,7 +217,9 @@ impl FunctionLowering<'_> {
                 let right_slot = self.spill(right, element_ty, span);
                 match name {
                     "__zirk_add" => {
-                        self.pipeline_binary(BinaryOp::Add, left_slot, right_slot, element_ty, span)
+                        let left = self.emit(InstKind::Load(left_slot), element_ty, span);
+                        let right = self.emit(InstKind::Load(right_slot), element_ty, span);
+                        self.add_as_operator(left, right, element_ty, span)
                     }
                     "__zirk_equals" => {
                         let left = self.emit(InstKind::Load(left_slot), element_ty, span);

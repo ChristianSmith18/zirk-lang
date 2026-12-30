@@ -1,0 +1,28 @@
+Int8 above max, parallel: arithmetic overflow
+Int8 at max, parallel: 127
+Int8 below min, parallel: arithmetic overflow
+Int8 out and back, parallel: 127
+Int16 above max, parallel: arithmetic overflow
+Int16 at max, parallel: 32767
+Int16 below min, parallel: arithmetic overflow
+Int16 out and back, parallel: 32767
+Int32 above max, parallel: arithmetic overflow
+Int32 at max, parallel: 2147483647
+Int32 below min, parallel: arithmetic overflow
+Int32 out and back, parallel: 2147483647
+Int64 above max, parallel: arithmetic overflow
+Int64 at max, parallel: 9223372036854775807
+Int64 below min, parallel: arithmetic overflow
+Int64 out and back, parallel: 9223372036854775807
+UInt8 above max, parallel: arithmetic overflow
+UInt8 at max, parallel: 255
+UInt16 above max, parallel: arithmetic overflow
+UInt16 at max, parallel: 65535
+UInt32 above max, parallel: arithmetic overflow
+UInt32 at max, parallel: 4294967295
+UInt64 above max, parallel: arithmetic overflow
+UInt64 at max, parallel: 18446744073709551615
+empty, parallel: 0
+inside a region: arithmetic overflow
+mapped in parallel: 127
+float, parallel: 3.75

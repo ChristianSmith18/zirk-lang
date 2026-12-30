@@ -32385,7 +32385,8 @@ impl<'a> FunctionLowering<'a> {
                 Some(self.lower_sequence_reduce(call, receiver, receiver_ty, element_ty, span))
             }
             ("sum", 0, IrType::Array(_) | IrType::List(_)) if parallel => {
-                Some(self.lower_parallel_sequence_sum(receiver, receiver_ty, element_ty, span))
+                let by_total = self.sequence_receiver_is_parallel(&field.object);
+                Some(self.lower_parallel_sequence_sum(receiver, element_ty, by_total, span))
             }
             ("sum", 0, IrType::Array(_) | IrType::List(_)) => {
                 Some(self.lower_sequence_sum(receiver, receiver_ty, element_ty, span))
@@ -32424,7 +32425,8 @@ impl<'a> FunctionLowering<'a> {
                 Some(self.emit(InstKind::IntCast(length), IrType::Int(IntWidth::I32), span))
             }
             ("collect", 0, IrType::Array(_) | IrType::List(_)) => {
-                Some(self.lower_sequence_collect(receiver, receiver_ty, element_ty, span))
+                let list_id = self.list_id_for(element_ty);
+                Some(self.lower_sequence_collect(receiver, receiver_ty, list_id, span))
             }
             ("contains", 1, IrType::Array(_) | IrType::List(_)) => {
                 let receiver_slot = self.spill(receiver, receiver_ty, span);
@@ -32631,7 +32633,8 @@ impl<'a> FunctionLowering<'a> {
         let result = self.emit(InstKind::Load(result_slot), result_array_ty, span);
 
         if matches!(public_result_ty, IrType::List(_)) {
-            self.lower_sequence_collect(result, result_array_ty, result_element, span)
+            let list_id = self.list_id_of(public_result_ty, result_element);
+            self.lower_sequence_collect(result, result_array_ty, list_id, span)
         } else {
             result
         }
@@ -32734,7 +32737,7 @@ impl<'a> FunctionLowering<'a> {
             span,
         );
         let flags_slot = self.spill(flags, IrType::Array(bool_array), span);
-        let list_id = self.list_id_for(element_ty);
+        let list_id = self.list_id_of(receiver_ty, element_ty);
         let result = self.emit(
             InstKind::ListNew {
                 element_id: list_id,
@@ -33141,10 +33144,12 @@ impl<'a> FunctionLowering<'a> {
     fn lower_parallel_sequence_sum(
         &mut self,
         receiver: Operand,
-        receiver_ty: IrType,
         element_ty: IrType,
+        by_total: bool,
         span: Span,
     ) -> Operand {
+        // What an adapter built may name its list by another id.
+        let receiver_ty = self.type_of_operand(receiver);
         let array_id = self.array_id_for(element_ty);
         let array_ty = IrType::Array(array_id);
         let length = self.sequence_length(receiver, receiver_ty, span);
@@ -33197,7 +33202,60 @@ impl<'a> FunctionLowering<'a> {
             span,
         );
         let partials = self.emit(InstKind::Load(partials_slot), array_ty, span);
-        self.lower_sequence_sum(partials, array_ty, element_ty, span)
+        // The `.parallel` adapter promises no order, so only its total has to
+        // fit. A `sum()` that merely sits inside a `parallel` block keeps the
+        // order of a loop.
+        match element_ty {
+            IrType::Int(width) if by_total && width.bits() <= 64 => {
+                self.lower_sequence_total(partials, array_ty, width, span)
+            }
+            _ => self.lower_sequence_sum(partials, array_ty, element_ty, span),
+        }
+    }
+
+    /// The sum of integers added in a wider type, which cannot overflow, and
+    /// rejected only when the total does not fit the element type.
+    fn lower_sequence_total(
+        &mut self,
+        receiver: Operand,
+        receiver_ty: IrType,
+        width: IntWidth,
+        span: Span,
+    ) -> Operand {
+        let element_ty = IrType::Int(width);
+        let wide_ty = IrType::Int(IntWidth::I128);
+        let total = self.lower_sequence_fold(receiver, receiver_ty, element_ty, wide_ty, span);
+        let total_slot = self.spill(total, wide_ty, span);
+        let total = self.emit(InstKind::Load(total_slot), wide_ty, span);
+        let narrowed = self.emit(InstKind::IntCast(total), element_ty, span);
+        let narrowed_slot = self.spill(narrowed, element_ty, span);
+        let narrowed = self.emit(InstKind::Load(narrowed_slot), element_ty, span);
+        let widened = self.emit(InstKind::IntCast(narrowed), wide_ty, span);
+        let total = self.emit(InstKind::Load(total_slot), wide_ty, span);
+        let overflowed = self.emit(
+            InstKind::Binary {
+                op: BinaryOp::NotEq,
+                left: widened,
+                right: total,
+            },
+            IrType::Boolean,
+            span,
+        );
+        let fail = self.new_block();
+        let cont = self.new_block();
+        self.terminate(Terminator::Branch {
+            condition: overflowed,
+            then_block: fail,
+            else_block: cont,
+        });
+        self.current = fail;
+        let native = self
+            .checked
+            .native_exceptions
+            .expect("a program with integer arithmetic registered the exception hierarchy");
+        self.throw_native_failure(native.arithmetic_overflow, "arithmetic overflow", span);
+        self.current = cont;
+        self.emit(InstKind::Load(narrowed_slot), element_ty, span)
     }
 
     fn lift_parallel_sequence_sum_body(
@@ -33235,24 +33293,12 @@ impl<'a> FunctionLowering<'a> {
             element_ty,
             span,
         );
-        let zero = inner
-            .default_value(element_ty, span)
-            .expect("numeric sum element has a zero value");
-        let partial = inner.emit(
-            InstKind::Binary {
-                op: BinaryOp::Add,
-                left: zero,
-                right: value,
-            },
-            element_ty,
-            span,
-        );
         let output = inner.emit(InstKind::Load(result_slot), result_array_ty, span);
         inner.emit_effect(
             InstKind::ArrayListStore {
                 receiver: output,
                 index,
-                value: partial,
+                value,
             },
             span,
         );
@@ -33347,7 +33393,8 @@ impl<'a> FunctionLowering<'a> {
                 Some(self.lower_sequence_reduce(call, values, list_ty, element_ty, span))
             }
             "sum" if call.args.is_empty() && parallel => {
-                Some(self.lower_parallel_sequence_sum(values, values_ty, element_ty, span))
+                let by_total = self.sequence_receiver_is_parallel(&field.object);
+                Some(self.lower_parallel_sequence_sum(values, element_ty, by_total, span))
             }
             "sum" if call.args.is_empty() => {
                 let list_ty = IrType::List(self.list_id_for(element_ty));
@@ -33377,6 +33424,16 @@ impl<'a> FunctionLowering<'a> {
         let id = self.module.list_types.len() as u32;
         self.module.list_types.push(element);
         id
+    }
+
+    /// The id of the list a call builds. Two ids can name a list of one
+    /// element type, and the value keeps the one the checker gave the call,
+    /// which is what its users declare.
+    fn list_id_of(&mut self, declared: IrType, element: IrType) -> u32 {
+        match declared {
+            IrType::List(id) if self.module.list_types[id as usize] == element => id,
+            _ => self.list_id_for(element),
+        }
     }
 
     fn array_id_for(&mut self, element: IrType) -> u32 {
@@ -33548,7 +33605,7 @@ impl<'a> FunctionLowering<'a> {
         } else {
             callback_returns
         };
-        let result_id = self.list_id_for(result_element);
+        let result_id = self.list_id_of(result_ty, result_element);
         let result_slot = if discarding {
             None
         } else {
@@ -34037,6 +34094,7 @@ impl<'a> FunctionLowering<'a> {
         self.emit(InstKind::Load(accumulator), result_ty, span)
     }
 
+    /// The elements added in order, with the outcome of a loop of `+`.
     fn lower_sequence_sum(
         &mut self,
         receiver: Operand,
@@ -34044,8 +34102,37 @@ impl<'a> FunctionLowering<'a> {
         element_ty: IrType,
         span: Span,
     ) -> Operand {
-        let accumulator = self.declare_slot("<sum_accumulator>", element_ty, span);
-        let zero = self.emit(InstKind::ConstInt(0), element_ty, span);
+        self.lower_sequence_fold(receiver, receiver_ty, element_ty, element_ty, span)
+    }
+
+    /// `left + right` exactly as the operator does it for a number.
+    pub(super) fn add_as_operator(
+        &mut self,
+        left: Operand,
+        right: Operand,
+        ty: IrType,
+        span: Span,
+    ) -> Operand {
+        if ty == IrType::Decimal {
+            return self.lower_decimal_binary(BinaryOp::Add, left, right, span);
+        }
+        self.emit_checked_binary(BinaryOp::Add, left, right, ty, span)
+    }
+
+    /// Adds the elements in an accumulator of `sum_ty`. Every addition is
+    /// checked as `+` is, unless `sum_ty` is wider than the elements.
+    fn lower_sequence_fold(
+        &mut self,
+        receiver: Operand,
+        receiver_ty: IrType,
+        element_ty: IrType,
+        sum_ty: IrType,
+        span: Span,
+    ) -> Operand {
+        let accumulator = self.declare_slot("<sum_accumulator>", sum_ty, span);
+        let zero = self
+            .default_value(sum_ty, span)
+            .expect("numeric sum element has a zero value");
         self.emit_effect(InstKind::Store(accumulator, zero), span);
         let receiver_slot = self.spill(receiver, receiver_ty, span);
         let source = self.emit(InstKind::Load(receiver_slot), receiver_ty, span);
@@ -34099,16 +34186,24 @@ impl<'a> FunctionLowering<'a> {
             element_ty,
             span,
         );
-        let acc = self.emit(InstKind::Load(accumulator), element_ty, span);
-        let next = self.emit(
-            InstKind::Binary {
-                op: BinaryOp::Add,
-                left: acc,
-                right: value,
-            },
-            element_ty,
-            span,
-        );
+        let next = if sum_ty == element_ty {
+            let value_slot = self.spill(value, element_ty, span);
+            let acc = self.emit(InstKind::Load(accumulator), element_ty, span);
+            let value = self.emit(InstKind::Load(value_slot), element_ty, span);
+            self.add_as_operator(acc, value, element_ty, span)
+        } else {
+            let value = self.emit(InstKind::IntCast(value), sum_ty, span);
+            let acc = self.emit(InstKind::Load(accumulator), sum_ty, span);
+            self.emit(
+                InstKind::Binary {
+                    op: BinaryOp::Add,
+                    left: acc,
+                    right: value,
+                },
+                sum_ty,
+                span,
+            )
+        };
         self.emit_effect(InstKind::Store(accumulator, next), span);
         self.terminate(Terminator::Jump(step));
         self.current = step;
@@ -34126,20 +34221,20 @@ impl<'a> FunctionLowering<'a> {
         self.emit_effect(InstKind::Store(index_slot, next), span);
         self.terminate(Terminator::Jump(header));
         self.current = done;
-        self.emit(InstKind::Load(accumulator), element_ty, span)
+        self.emit(InstKind::Load(accumulator), sum_ty, span)
     }
 
     fn lower_sequence_collect(
         &mut self,
         receiver: Operand,
         receiver_ty: IrType,
-        element_ty: IrType,
+        list_id: u32,
         span: Span,
     ) -> Operand {
         if let IrType::List(_) = receiver_ty {
             return self.emit(InstKind::ListClone { receiver }, receiver_ty, span);
         }
-        let list_id = self.list_id_for(element_ty);
+        let element_ty = self.module.list_types[list_id as usize];
         let list = self.emit(
             InstKind::ListNew {
                 element_id: list_id,
