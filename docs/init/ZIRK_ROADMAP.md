@@ -680,6 +680,14 @@ stable, because decorators touch nearly every layer (parser, types, IR).
 - Fuzzing, differential debug/release testing, a public benchmark suite
   (`COMPILER_SPEC.md` section 1).
 - Full coverage of the target matrix.
+- Recursive quicksort still trails C++ and Rust: 1,417 million cycles for five
+  million integers, against 1,312 (Rust 1.97.1) and 1,268 (Apple clang),
+  measured on Apple silicon on 2026-12-30. Two ways forward, neither adopted:
+  - Scan a partition in blocks. It takes 21 % off random input, but makes short
+    predictable scans up to 237 % slower, and a version that chooses at run time
+    lost the gain. It needs a better rule for when to use blocks.
+  - Test a function's early exit before preparing its frame. Estimated, not
+    measured: 1,330 to 1,360. It would help every recursive function.
 
 ---
 
