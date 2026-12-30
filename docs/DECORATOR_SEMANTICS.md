@@ -158,23 +158,23 @@ members of other classes are not visible.
 This is how a controller adds its prefix to the routes of its methods:
 
 ```zirk
-share fn dec Get(path: String = "") { method(target) {} }
+share fn dec Get(path: String = "") { method(target) { } }
 
 share fn dec Controller(prefix: String) {
     class(target) { match target.transform { Augment(builder) => {
-        for member in target.members {
-            for applied in member.decorators {
-                if applied.name == "Get" && applied.package_name == "acme.web" {
-                    mut path: String = prefix;
-                    for argument in applied.arguments { path = path + argument.value; }
-                    builder.emit_metadata(
-                        "route",
-                        RouteDescriptor("GET", path, member.name, "String", "text/plain"),
-                    );
+                for member in target.members {
+                    for applied in member.decorators {
+                        if applied.name == "Get" && applied.package_name == "acme.web" {
+                            mut path: String = prefix;
+                            for argument in applied.arguments { path = path + argument.value; }
+                            builder.emit_metadata(
+                                "route",
+                                RouteDescriptor("GET", path, member.name, "String", "text/plain"),
+                            );
+                        }
+                    }
                 }
-            }
-        }
-    } _ => {} } }
+            } _ => { } } }
 }
 ```
 
@@ -323,12 +323,12 @@ parameters. The form is accepted only as the whole argument list of a call to
 ```zirk
 share fn dec Timed() {
     function(target) { match target.transform { Wrap(wrapper) => { match target.wrap {
-        Around(next) => {
-            start_timer(target.name);
-            return next(...);
-        }
-        _ => {}
-    } } _ => {} } }
+                    Around(next) => {
+                        start_timer(target.name);
+                        return next(...);
+                    }
+                    _ => { }
+                } } _ => { } } }
 }
 ```
 
