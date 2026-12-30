@@ -462,6 +462,7 @@ pub mod symbols {
     /// terminating when it does not match (roadmap Phase 4b) — a `catch`
     /// clause's own coverage test.
     pub const IS_INSTANCE: &str = "zirk_rt_is_instance";
+    pub const CLASS_INDEX: &str = "zirk_rt_class_index";
     /// Returns the lazily-built `String` stack trace of an exception
     /// (roadmap Phase 4b).
     pub const STACK_TRACE: &str = "zirk_rt_stack_trace";
@@ -1108,6 +1109,7 @@ pub struct Runtime<'ctx> {
     pub has_pending_exception: FunctionValue<'ctx>,
     pub take_pending_exception: FunctionValue<'ctx>,
     pub is_instance: FunctionValue<'ctx>,
+    pub class_index: FunctionValue<'ctx>,
     pub uncaught_exception: FunctionValue<'ctx>,
     pub hold_uncaught_report: FunctionValue<'ctx>,
     pub push_frame: FunctionValue<'ctx>,
@@ -4245,6 +4247,19 @@ pub fn declare<'ctx>(context: &'ctx Context, module: &Module<'ctx>) -> Runtime<'
         ptr.fn_type(&[], false),
         external,
     );
+    let class_index = module.add_function(
+        symbols::CLASS_INDEX,
+        context.i32_type().fn_type(
+            &[
+                context.ptr_type(Default::default()).into(),
+                context.ptr_type(Default::default()).into(),
+                context.i64_type().into(),
+                context.i64_type().into(),
+            ],
+            false,
+        ),
+        None,
+    );
     let is_instance = module.add_function(
         symbols::IS_INSTANCE,
         bool_ty.fn_type(&[ptr.into(), i64.into()], false),
@@ -4603,6 +4618,7 @@ pub fn declare<'ctx>(context: &'ctx Context, module: &Module<'ctx>) -> Runtime<'
         has_pending_exception,
         take_pending_exception,
         is_instance,
+        class_index,
         uncaught_exception,
         hold_uncaught_report,
         push_frame,

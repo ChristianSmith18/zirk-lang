@@ -212,9 +212,51 @@ pub unsafe extern "C" fn zirk_rt_is_instance(descriptor: *const c_void, target: 
     false
 }
 
+/// The position of `descriptor` among the `count` descriptors of `known`
+/// (`std.reflect`). A value that is no class instance is `-1` when `open`.
+/// Any other descriptor outside `known` belongs to a class this module cannot
+/// name, and answering would give a wrong identity, so the program stops.
+///
+/// # Safety
+///
+/// `descriptor` must be one this compiler or runtime emitted, or null, and
+/// `known` must point to `count` pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zirk_rt_class_index(
+    descriptor: *const c_void,
+    known: *const *const c_void,
+    count: u64,
+    open: u64,
+) -> i32 {
+    // A class lists at least itself among its ancestors; a plain object, none.
+    let is_class = !descriptor.is_null() && unsafe { *(descriptor as *const usize).add(1) } != 0;
+    if is_class {
+        let known = unsafe { std::slice::from_raw_parts(known, count as usize) };
+        if let Some(position) = known.iter().position(|&class| class == descriptor) {
+            return position as i32;
+        }
+    } else if open != 0 {
+        return -1;
+    }
+    eprintln!("internal error: std.reflect has no identity for the class of this value");
+    std::process::abort();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_class_index_stays_inside_the_listed_classes() {
+        let first: [usize; 2] = [0, 1];
+        let second: [usize; 2] = [0, 1];
+        let plain: [usize; 2] = [0, 0];
+        let known = [first.as_ptr().cast(), second.as_ptr().cast()];
+        let index = |descriptor: &[usize; 2]| unsafe {
+            zirk_rt_class_index(descriptor.as_ptr().cast(), known.as_ptr(), 2, 1)
+        };
+        assert_eq!((index(&first), index(&second), index(&plain)), (0, 1, -1));
+    }
 
     #[test]
     fn an_allocation_is_zeroed() {

@@ -564,11 +564,15 @@ fn check_isolated_source(
     let uses_pipeline = sources
         .files()
         .any(|(_, source)| zirk_sema::stdlib::uses_collection_pipeline(source.text()));
+    let uses_reflect = sources
+        .files()
+        .any(|(_, source)| zirk_sema::stdlib::uses_reflect(source.text()));
     let (standard_packages, standard_modules) = bundled_standard_sources(
         &mut sources,
         &mut sink,
         &program.imports,
         uses_pipeline,
+        uses_reflect,
         isolated,
     );
     if isolated.is_empty() {
@@ -914,6 +918,7 @@ fn bundled_standard_sources(
     sink: &mut DiagnosticSink,
     imports: &[zirk_ast::ImportDecl],
     uses_pipeline: bool,
+    uses_reflect: bool,
     isolated: &IsolatedNames,
 ) -> (Vec<zirk_ast::Program>, Vec<ModuleDecl>) {
     let mut required_packages = std::collections::HashSet::from(["io".to_string()]);
@@ -962,6 +967,9 @@ fn bundled_standard_sources(
     }
     if uses_pipeline {
         required_packages.insert("collections".into());
+    }
+    if uses_reflect {
+        required_packages.insert("reflect".into());
     }
     let packages = [
         (
@@ -1024,6 +1032,7 @@ fn bundled_standard_sources(
             vec![("terminal", bundled_text("terminal/terminal.zrk"))],
         ),
         ("time", bundled_text("time/package.zrk"), Vec::new()),
+        ("reflect", bundled_text("reflect/package.zrk"), vec![]),
         ("process", bundled_text("process/package.zrk"), vec![]),
         ("sync", bundled_text("sync/package.zrk"), vec![]),
         ("system", bundled_text("system/package.zrk"), vec![]),
@@ -4412,7 +4421,7 @@ main();
         interpreter.set_bundled_standard_sources(standard_sources);
         let mut host = zirk_interpreter::CapturedHost::default();
         interpreter
-            .prepare_main_for_debug(&host)
+            .prepare_main_for_debug(&mut host)
             .expect("the fixture can be debugged");
         let mut secret_frames = 0;
         for _ in 0..20_000 {

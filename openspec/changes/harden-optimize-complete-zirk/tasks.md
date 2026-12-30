@@ -141,7 +141,7 @@ Every implementation task includes a regression test that fails without the chan
 - [x] 8.79 Compile methods with type parameters of their own in generic classes, and default methods of generic traits, once per instantiation.
 - [ ] 8.80 Make a collection operation throw what its callback declares, at the call that receives the callback; verify every operation that takes a function, in both engines.
 - [ ] 8.81 Give the same binary for the same source: walk no unordered table while lowering; verify by compiling several programs three times.
-- [ ] 8.82 Start the debugger at the entry file's top-level statements, with their locals.
+- [x] 8.82 Start the debugger at the entry file's top-level statements, with their locals.
 - [ ] 8.83 Keep the cost of a concurrent task independent of how many are alive; verify 100,000 tasks in batches of 1,000.
 - [ ] 8.84 Ship the standard library with the compiler, so that it runs from any folder without its sources, and report the commit and its date in `--version`; verify an installation in another path.
 
@@ -164,7 +164,7 @@ Every implementation task includes a regression test that fails without the chan
 - [x] 11.1 Deliver `RwLock`, `Semaphore`, `Barrier`, and `Once`, importable with `Mutex` and `Atomic` from `std.sync`; verify every scenario of the `synchronization` specification from Zirk source.
 - [x] 11.2 Deliver `std.system`; verify properties, exit, and shutdown signals.
 - [x] 11.3 Deliver `std.process` with exact consent; verify arguments, capture limits, timeout, cancellation, reaping, and denial.
-- [ ] 11.5 Complete `std.reflect` type identity; verify generic arguments and relationships in both engines.
+- [x] 11.5 Complete `std.reflect` type identity; verify generic arguments and relationships in both engines.
 
 ## 12. Pipe
 

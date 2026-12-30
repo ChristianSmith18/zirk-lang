@@ -256,6 +256,7 @@ fn load_standalone(
 
     loader.load(&entry, None, &loader.local_root.clone())?;
     loader.load_collection_pipeline()?;
+    loader.load_reflect()?;
 
     Some(Crate {
         sources: loader.sources,
@@ -344,6 +345,7 @@ fn load_with_project(
         })
         .collect();
     let mut sources = SourceMap::new();
+    sources.project_name = Some(manifest.name.clone());
     sources.packages_without_native_call = resolved_package_roots
         .iter()
         .filter(|(_, entry)| !requires_native_call(entry))
@@ -369,6 +371,7 @@ fn load_with_project(
     };
     loader.load(entry, None, &loader.local_root.clone())?;
     loader.load_collection_pipeline()?;
+    loader.load_reflect()?;
     #[cfg(feature = "backend")]
     if !manifest.generators.is_empty() {
         let generated_sources = match crate::generator::generated_zirk_sources(root, manifest, lock)
@@ -861,6 +864,23 @@ impl Loader<'_> {
         self.load_bundled("collections/pipeline.zrk", None)
     }
 
+    /// Loads `std.reflect` for a program that asks a type for its identity,
+    /// which needs no import. Other programs pay nothing for it.
+    fn load_reflect(&mut self) -> Option<()> {
+        if !self
+            .sources
+            .files()
+            .any(|(_, source)| zirk_sema::stdlib::uses_reflect(source.text()))
+        {
+            return Some(());
+        }
+        let Some(entry) = self.package_roots.get("std.reflect").cloned() else {
+            return Some(());
+        };
+        let root = entry.parent()?.to_path_buf();
+        self.load(&entry, None, &root)
+    }
+
     /// Returns the normalized source path and canonical identity key only when
     /// the path is lexically contained and its existing target stays inside
     /// the same authorized root after symlink resolution.
@@ -1128,7 +1148,7 @@ mod tests {
         let fs_source = bundled::source("fs/fs.zrk").expect("bundled std.fs source");
         assert!(path_source.contains("share class Path"));
         assert!(fs_source.contains("share class File implements Resource<FileResourceError>"));
-        assert_eq!(bundled::packages().count(), 14);
+        assert_eq!(bundled::packages().count(), 15);
         assert!(zirk_sema::stdlib::standard_module("std.collections").is_some());
         assert!(zirk_sema::stdlib::standard_module("std.path::path").is_some());
         assert!(zirk_sema::stdlib::standard_module("std.fs::fs").is_some());

@@ -155,7 +155,7 @@ fn show_handles(): Void {
     stdout.println(lam.to_string()); // Expected: <Function>
 
     mut live = Doc("target");
-    mut w: Weak<Doc> = Weak.from (live);
+    mut w: Weak<Doc> = Weak.from(live);
     stdout.println(w.to_string()); // Expected: <Weak>
 }
 

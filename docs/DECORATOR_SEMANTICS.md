@@ -68,7 +68,7 @@ fn dec NonEmpty() {
     attribute(target) {
         match target.transform {
             Inspect(context) => {
-                if ! target.type.implements (Length) {
+                if ! target.type.implements(Length) {
                     target.error("@NonEmpty requires a value with length.");
                 }
             }

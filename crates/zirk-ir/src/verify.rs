@@ -1454,6 +1454,28 @@ fn verify_mutex_lock_dataflow(
     }
 }
 
+/// Reads of an object's class descriptor take an object or a contract view:
+/// any other value holds no descriptor. An undefined operand is reported where
+/// operands are.
+fn expect_object(
+    ty: Option<IrType>,
+    action: &str,
+    position: &str,
+    report: &mut impl FnMut(String),
+) {
+    if let Some(ty) = ty
+        && !matches!(
+            ty,
+            IrType::Object(_) | IrType::Contract(_) | IrType::ObjectAny
+        )
+    {
+        report(format!(
+            "{position}: {action} {}, which is neither an object nor a contract",
+            ty.as_str()
+        ));
+    }
+}
+
 fn verify_instruction(
     module: &Module,
     function: &Function,
@@ -2323,6 +2345,26 @@ fn verify_instruction(
             }
         },
 
+        InstKind::ClassIndex {
+            object, classes, ..
+        } => {
+            expect_object(type_of(object), "indexes the class of", position, report);
+            if classes
+                .iter()
+                .any(|&class| module.objects.get(class as usize).is_none())
+            {
+                report(format!(
+                    "{position}: indexes an object layout which is not in the module table"
+                ));
+            }
+            expect(
+                inst.ty,
+                IrType::Int(IntWidth::I32),
+                position,
+                "ClassIndex",
+                report,
+            );
+        }
         InstKind::IsInstance {
             object,
             target_class,
@@ -2333,17 +2375,7 @@ fn verify_instruction(
                 ));
             }
             expect(inst.ty, IrType::Boolean, position, "IsInstance", report);
-            if let Some(ty) = type_of(object)
-                && !matches!(
-                    ty,
-                    IrType::Object(_) | IrType::Contract(_) | IrType::ObjectAny
-                )
-            {
-                report(format!(
-                    "{position}: tests {}, which is neither an object nor a contract",
-                    ty.as_str()
-                ));
-            }
+            expect_object(type_of(object), "tests", position, report);
         }
 
         InstKind::Retype(operand) => {

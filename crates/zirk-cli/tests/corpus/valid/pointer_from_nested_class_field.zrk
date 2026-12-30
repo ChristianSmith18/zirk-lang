@@ -12,7 +12,7 @@ class Outer {
 fn main(): Void {
     mut o: Outer = Outer(Inner(7));
     unsafe {
-        mut p: Pointer<Int32> = Pointer.from (o.inner.a);
+        mut p: Pointer<Int32> = Pointer.from(o.inner.a);
         stdout.println(p.read());
     }
 }

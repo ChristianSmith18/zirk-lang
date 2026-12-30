@@ -9,7 +9,7 @@ class Point {
 fn main(): Void {
     mut p: Point = Point(1, 2);
     unsafe {
-        mut q: Pointer<Int32> = Pointer.from (p.x);
+        mut q: Pointer<Int32> = Pointer.from(p.x);
         stdout.println(q.read());
     }
 }

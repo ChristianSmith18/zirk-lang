@@ -936,6 +936,11 @@ pub fn preflight(module: &Module) -> Result<(), Vec<CapabilityFailure>> {
     preflight_with_standard_sources(module, &HashSet::new())
 }
 
+/// Whether `name` is the generated function of one file's top-level statements.
+pub fn is_module_initializer(name: &str) -> bool {
+    name.starts_with(zirk_ir::MODULE_INITIALIZER_PREFIX)
+}
+
 /// The function a run starts at: the generated entry point, which runs the
 /// file's top-level statements, or `main` in a module built without one.
 fn entry_function(module: &Module) -> Option<usize> {
@@ -1491,11 +1496,11 @@ impl<'module> Interpreter<'module> {
     }
 
     /// Prepares an interpreter instance without consuming its first source
-    /// instruction, so a debugger can verify and stop at a main-entry
-    /// breakpoint before execution begins.
+    /// instruction, so a debugger can verify and stop at a breakpoint on it
+    /// before execution begins.
     pub fn prepare_main_for_debug(
         &mut self,
-        host: &dyn InterpreterHost,
+        host: &mut dyn InterpreterHost,
     ) -> Result<(), ExecutionResult> {
         if self.main_started || !self.frames.is_empty() {
             return Err(self.internal("debugger preparation requires a fresh interpreter", None));
@@ -1508,21 +1513,46 @@ impl<'module> Interpreter<'module> {
         {
             return Err(ExecutionResult::CapabilityFailure(failures.remove(0)));
         }
-        // The debugger starts at `main`: it has no view yet for the frames of
-        // the generated entry point.
-        let Some(function) = self
-            .module
-            .functions
-            .iter()
-            .position(|function| function.name == "main")
-        else {
+        let Some(function) = entry_function(&self.module) else {
             return Err(self.internal("verified module has no main entrypoint", None));
         };
         self.push_frame(function, Vec::new(), None)
             .map_err(ExecutionResult::LimitFailure)?;
         self.main_started = true;
         self.main_paused = true;
+        // The generated entry point has nothing to show, and neither has the
+        // prologue of a file's initializer: run up to the first top-level
+        // statement.
+        if self
+            .module
+            .functions
+            .iter()
+            .any(|function| is_module_initializer(&function.name))
+        {
+            while self.frames.last().is_some_and(|frame| {
+                self.is_entry_frame(frame) || self.is_in_initializer_prologue()
+            }) {
+                match self.run_main_with_host_slice(host, 1) {
+                    ExecutionResult::Yielded => {}
+                    other => return Err(other),
+                }
+            }
+        }
         Ok(())
+    }
+
+    /// Whether the innermost frame is a file initializer that has not
+    /// reached a statement: its prologue carries the span of the whole file.
+    fn is_in_initializer_prologue(&self) -> bool {
+        self.frames.last().is_some_and(|frame| {
+            self.module
+                .functions
+                .get(frame.function)
+                .is_some_and(|function| {
+                    is_module_initializer(&function.name)
+                        && self.debug_location() == Some(function.span)
+                })
+        })
     }
 
     /// Source span of the next instruction that will execute while paused.
@@ -1531,6 +1561,9 @@ impl<'module> Interpreter<'module> {
             return None;
         }
         let frame = self.frames.last()?;
+        if self.is_entry_frame(frame) {
+            return None;
+        }
         let function = self.module.functions.get(frame.function)?;
         let block = function.block(frame.block)?;
         block
@@ -1549,7 +1582,22 @@ impl<'module> Interpreter<'module> {
     /// Current call depth while paused. It is intended for step-over and
     /// step-out decisions in an external debugger adapter.
     pub fn debug_frame_depth(&self) -> usize {
-        self.frames.len()
+        self.debug_frames().count()
+    }
+
+    /// The frames a debugger shows, outermost first: all but the generated
+    /// entry point, which corresponds to no source.
+    fn debug_frames(&self) -> impl DoubleEndedIterator<Item = &Frame> {
+        self.frames
+            .iter()
+            .filter(|frame| !self.is_entry_frame(frame))
+    }
+
+    fn is_entry_frame(&self, frame: &Frame) -> bool {
+        self.module
+            .functions
+            .get(frame.function)
+            .is_some_and(|function| function.name == zirk_ir::ENTRYPOINT)
     }
 
     /// Captures source-named locals and a bounded view of aggregate values.
@@ -1572,7 +1620,7 @@ impl<'module> Interpreter<'module> {
         let mut frames = Vec::new();
         let mut visiting = HashSet::new();
 
-        for frame in self.frames.iter().rev().take(max_frames) {
+        for frame in self.debug_frames().rev().take(max_frames) {
             let Some(function) = self.module.functions.get(frame.function) else {
                 continue;
             };
@@ -1628,7 +1676,7 @@ impl<'module> Interpreter<'module> {
                 locals,
             });
         }
-        if self.frames.len() > max_frames {
+        if self.debug_frames().count() > max_frames {
             truncated = true;
         }
         Some(DebugSnapshot { frames, truncated })
@@ -6386,6 +6434,37 @@ impl<'module> Interpreter<'module> {
                         actual == *target_class || layout.ancestors.contains(target_class)
                     });
                 Ok(Some(Value::Boolean(matched)))
+            }
+            InstKind::ClassIndex {
+                object,
+                classes,
+                open,
+            } => {
+                let Value::Heap(id) = self
+                    .value(frame_index, *object)
+                    .map_err(ExecutionFault::Internal)?
+                else {
+                    return Err(ExecutionFault::Internal(
+                        "a type identity reads a non-object value".into(),
+                    ));
+                };
+                let position = match self.heap.get(id) {
+                    Some(HeapEntry::Object { layout, .. }) => {
+                        classes.iter().position(|class| class == layout)
+                    }
+                    _ if *open => {
+                        let none = IntegerValue::from_bits(u128::from(u32::MAX), IntWidth::I32);
+                        return Ok(Some(Value::Int(none)));
+                    }
+                    _ => None,
+                };
+                let position = position.ok_or_else(|| {
+                    ExecutionFault::Internal(
+                        "std.reflect has no identity for the class of this value".into(),
+                    )
+                })?;
+                let position = IntegerValue::from_bits(position as u128, IntWidth::I32);
+                Ok(Some(Value::Int(position)))
             }
             InstKind::CheckedCast {
                 object,
@@ -12095,6 +12174,7 @@ pub fn instruction_support(instruction: &InstKind) -> BrowserSupport {
         | InstKind::Alloc(_)
         | InstKind::CheckedCast { .. }
         | InstKind::IsInstance { .. }
+        | InstKind::ClassIndex { .. }
         | InstKind::Concat { .. }
         | InstKind::ConcatParts(_)
         | InstKind::Repeat { .. }
@@ -12375,7 +12455,7 @@ mod tests {
         let mut interpreter = Interpreter::new(&module, InterpreterLimits::default()).unwrap();
         let mut host = CapturedHost::default();
         interpreter
-            .prepare_main_for_debug(&host)
+            .prepare_main_for_debug(&mut host)
             .expect("debug launch primes main without executing it");
         assert_eq!(interpreter.debug_location(), Some(value_span));
         let initial = interpreter.debug_snapshot(8, 16, 2).unwrap();
@@ -12497,7 +12577,7 @@ mod tests {
 
         let mut debugger = Interpreter::new(&module, InterpreterLimits::default()).unwrap();
         let mut debug_host = CapturedHost::default();
-        debugger.prepare_main_for_debug(&debug_host).unwrap();
+        debugger.prepare_main_for_debug(&mut debug_host).unwrap();
         assert_eq!(
             debugger.run_main_with_host_slice(&mut debug_host, 4),
             ExecutionResult::Yielded

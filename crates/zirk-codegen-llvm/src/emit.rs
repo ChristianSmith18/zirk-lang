@@ -8010,6 +8010,50 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 call.try_as_basic_value().basic()
             }
 
+            ir::InstKind::ClassIndex {
+                object,
+                classes,
+                open,
+            } => {
+                let receiver = self.operand(*object).into_pointer_value();
+                let ptr = self.context.ptr_type(AddressSpace::default());
+                let descriptor = self
+                    .builder
+                    .build_load(ptr, receiver, "descriptor")
+                    .expect("load the descriptor");
+                // The classes are told apart by the address of their own
+                // descriptor, which no other module shares.
+                let known: Vec<PointerValue> = classes
+                    .iter()
+                    .map(|&class| self.descriptors[class as usize])
+                    .collect();
+                let table = self.llvm.add_global(
+                    ptr.array_type(known.len() as u32),
+                    None,
+                    "zk.reflect.classes",
+                );
+                table.set_initializer(&ptr.const_array(&known));
+                table.set_constant(true);
+                table.set_linkage(Linkage::Private);
+                let word = self.context.i64_type();
+                let count = word.const_int(known.len() as u64, false);
+                let open = word.const_int(u64::from(*open), false);
+                let call = self
+                    .builder
+                    .build_call(
+                        self.runtime.class_index,
+                        &[
+                            descriptor.into(),
+                            table.as_pointer_value().into(),
+                            count.into(),
+                            open.into(),
+                        ],
+                        "class_index",
+                    )
+                    .expect("find the class");
+                call.try_as_basic_value().basic()
+            }
+
             // A proven-safe widening (a subclass where its base is
             // expected, or a class where a contract it implements is): the
             // pointer itself is unchanged, only its declared type differs

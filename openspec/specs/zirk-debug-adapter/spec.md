@@ -50,6 +50,12 @@ The debugger SHALL map source breakpoints to executable locations and SHALL supp
 - **WHEN** the paused program is stepped
 - **THEN** the editor receives the current Zirk source location and the requested stepping behavior is honored when supported
 
+#### Scenario: Program of top-level statements
+- **WHEN** a program is launched with `stopOnEntry`
+- **THEN** execution starts where `zirk run` starts it and stops at the first top-level statement that runs, which belongs to an imported file when one has such statements
+- **AND** the frame of a file's top-level statements is named after the file and lists its top-level locals
+- **AND** the generated entry point is not shown as a frame
+
 ### Requirement: Runtime stack and variable inspection
 
 When execution is paused, the debugger SHALL expose stack frames, scopes, and values available from the running target. Runtime values SHALL be distinguished from static types shown by language analysis, and unavailable or optimized-out values SHALL be identified as unavailable.

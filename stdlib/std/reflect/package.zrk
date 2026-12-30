@@ -1,0 +1,69 @@
+package std.reflect;
+
+// Runtime type identity and nothing more: no members, decorators or layout.
+// The compiler builds every value here from the checked types.
+
+share enum TypeKind {
+    Primitive,
+    Class,
+    AbstractClass,
+    Contract,
+    Trait,
+    Enum,
+    Tuple,
+    Union,
+    Function,
+    Collection,
+    Native,
+}
+
+share class Type {
+    // The declaration's short name.
+    inmut name: String;
+    // Module and name, with the type arguments.
+    inmut qualified_name: String;
+    inmut kind: TypeKind;
+    inmut generic_arguments: List<Type>;
+    inmut is_generic: Boolean;
+    // What tells two types apart, even when they read the same.
+    private inmut identity: String;
+    private inmut ancestors: List<String>;
+    private inmut contracts: List<String>;
+
+    private construct() {
+        this.name = "";
+        this.qualified_name = "";
+        this.identity = "";
+        this.kind = TypeKind.Primitive;
+        this.generic_arguments = List();
+        this.is_generic = false;
+        this.ancestors = List();
+        this.contracts = List();
+    }
+
+    _equals(other: Type): Boolean {
+        return this.identity == other.identity;
+    }
+
+    is(other: Type): Boolean {
+        return this.identity == other.identity;
+    }
+
+    extends(other: Type): Boolean {
+        for ancestor in this.ancestors {
+            if ancestor == other.identity {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    implements(other: Type): Boolean {
+        for related in this.contracts {
+            if related == other.identity {
+                return true;
+            }
+        }
+        return false;
+    }
+}
