@@ -54,7 +54,9 @@ share class TLSResourceError implements Error, Stringifiable {
     }
 
     // The captured cause is read through `cause`, not printed.
-    #override to_string(): String { return "TLSResourceError(reason: " + this.reason.to_string() + ")"; }
+    #override to_string(): String {
+        return "TLSResourceError(reason: " + this.reason.to_string() + ")";
+    }
 
     message(): String { return this.reason.to_string(); }
     code(): String { return "TLS_RESOURCE"; }
@@ -101,7 +103,7 @@ share class TLSConfiguration implements Stringifiable {
     ): Result<TLSConfiguration, TLSError> {
         mut name: String = "";
         match server_name {
-            null => {}
+            null => { }
             found => {
                 if found == "" || found.contains("|") || found.contains("\n") {
                     return TLSConfiguration.create_error(TLSError.InvalidServerName);
@@ -243,7 +245,7 @@ share class TLSStream implements Resource<TLSResourceError> {
     ): Result<TLSStream, TLSError> {
         mut encoded: String = "";
         match options {
-            null => {}
+            null => { }
             found => { encoded = found.encoded(); }
         };
         return match configuration.open_stream(encoded, endpoint) {
@@ -356,7 +358,7 @@ share class TLSStream implements Resource<TLSResourceError> {
         inmut settings = resolver.settings();
         mut encoded: String = "";
         match options {
-            null => {}
+            null => { }
             found => { encoded = found.encoded(); }
         };
         inmut text = settings + "\n" + encoded + "\n" + endpoint;
@@ -376,7 +378,12 @@ share class TLSStream implements Resource<TLSResourceError> {
         allow_tls12: Boolean,
         protocols: Array<String>,
     ): Result<TLSStream, TLSError> {
-        return match TLSStream.connect_with_options_native(endpoint, roots_der, allow_tls12, protocols) {
+        return match TLSStream.connect_with_options_native(
+            endpoint,
+            roots_der,
+            allow_tls12,
+            protocols,
+        ) {
             Ok(handle) => TLSStream.connect_ok(TLSStream(handle));
             Error(error) => TLSStream.connect_error(error);
         };
@@ -538,13 +545,19 @@ share class TLSStream implements Resource<TLSResourceError> {
     private static fingerprint_unavailable(): Result<TLSPeerCertificateFingerprint, TLSError> {
         return Ok(TLSPeerCertificateFingerprint.Unavailable);
     }
-    private static fingerprint_sha256(value: String): Result<TLSPeerCertificateFingerprint, TLSError> {
+    private static fingerprint_sha256(
+        value: String,
+    ): Result<TLSPeerCertificateFingerprint, TLSError> {
         return Ok(TLSPeerCertificateFingerprint.Sha256(value));
     }
-    private static fingerprint_error(error: TLSError): Result<TLSPeerCertificateFingerprint, TLSError> {
+    private static fingerprint_error(
+        error: TLSError,
+    ): Result<TLSPeerCertificateFingerprint, TLSError> {
         return Error(error);
     }
-    private static fingerprint_from_nullable(value: String?): Result<TLSPeerCertificateFingerprint, TLSError> {
+    private static fingerprint_from_nullable(
+        value: String?,
+    ): Result<TLSPeerCertificateFingerprint, TLSError> {
         return match value {
             null => TLSStream.fingerprint_unavailable();
             fingerprint => TLSStream.fingerprint_sha256(fingerprint);
@@ -552,7 +565,9 @@ share class TLSStream implements Resource<TLSResourceError> {
     }
 
     private static connect_ok(value: TLSStream): Result<TLSStream, TLSError> { return Ok(value); }
-    private static connect_error(error: TLSError): Result<TLSStream, TLSError> { return Error(error); }
+    private static connect_error(error: TLSError): Result<TLSStream, TLSError> {
+        return Error(error);
+    }
     private static close_ok(): Result<Void, TLSResourceError> { return Ok(TLSStream.unit()); }
     private static close_error(error: TLSError): Result<Void, TLSResourceError> {
         return Error(TLSResourceError(error));

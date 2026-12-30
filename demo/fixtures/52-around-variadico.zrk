@@ -8,10 +8,10 @@ fn dec VariadicAround() {
                     Around(next) => {
                         return next(...values);
                     }
-                    _ => {}
+                    _ => { }
                 }
             }
-            _ => {}
+            _ => { }
         }
     }
 }

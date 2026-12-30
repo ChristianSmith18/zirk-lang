@@ -36,10 +36,10 @@ share fn dec Transactional() {
                         }
                         return result;
                     }
-                    _ => {}
+                    _ => { }
                 }
             }
-            _ => {}
+            _ => { }
         }
     }
 }

@@ -4,7 +4,7 @@ import { stdout } from std.io;
 
 fn main(): Void {
     mut mutex: Mutex<Int32> = Mutex(4);
-    inmut result = mutex.with (
+    inmut result = mutex.with(
         (view: Int32): Int32 => {
         inmut old_value = view;
         view = 8;

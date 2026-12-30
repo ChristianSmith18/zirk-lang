@@ -47,7 +47,7 @@ fn main(): Void {
         numbers.sort_with((left: Int32, right: Int32): Int32 => {
             calls.add(1);
             if calls.length > 3 {
-                inmut broken: Int32 = 1 %(left - left);
+                inmut broken: Int32 = 1 % (left - left);
                 return broken;
             }
             return left - right;

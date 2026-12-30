@@ -7,7 +7,7 @@ fn uint64(value: UInt64): UInt64 {
 }
 
 fn check(label: String, ok: Boolean): Void {
-    if ! ok { stdout.println("FAIL " + label); }
+    if !ok { stdout.println("FAIL " + label); }
 }
 
 fn text(values: List<Int32>): String {
@@ -36,7 +36,7 @@ fn maps(): Void {
     m.set(2, 20);
     m.set(1, 10);
     m.set(2, 21);
-    check("length", m.length == uint64(2) && ! m.is_empty);
+    check("length", m.length == uint64(2) && !m.is_empty);
     check(
         "replace keeps position",
         text((m.keys()).to_list()) == "2 1 " && text((m.values()).to_list()) == "21 10 ",
@@ -49,11 +49,11 @@ fn maps(): Void {
     check("get ok", match m.get(1) { Result.Ok(v) => v == 10, Result.Error(e) => false, });
     check("get err", match m.get(9) { Result.Ok(v) => false, Result.Error(e) => true, });
     inmut maybe: Int32? = m.get(9);
-    check("get nullable",(maybe ?? -3) == -3);
-    check("contains_key", m.contains_key(1) && ! m.contains_key(9));
-    inmut entries: Array<Tuple<Int32, Int32 >> = m.entries();
+    check("get nullable", (maybe ?? -3) == -3);
+    check("contains_key", m.contains_key(1) && !m.contains_key(9));
+    inmut entries: Array<Tuple<Int32, Int32>> = m.entries();
     check("entries", entries.length == uint64(2) && entries[0][0] == 2 && entries[0][1] == 21);
-    check("remove", m.remove(2) && ! m.remove(2));
+    check("remove", m.remove(2) && !m.remove(2));
     m.set(2, 22);
     check("reinsert appends", text((m.keys()).to_list()) == "1 2 ");
     mut order: String = "";
@@ -61,12 +61,12 @@ fn maps(): Void {
         order = order + entry[0].to_string() + "=" + entry[1].to_string() + " ";
     }
     check("iterate", order == "1=10 2=22 ");
-    check("goi present", m.get_or_insert_with(1,(): Int32 => 1 % 0) == 10);
-    check("goi absent", m.get_or_insert_with(3,(): Int32 => 30) == 30 && m[3] == 30);
+    check("goi present", m.get_or_insert_with(1, (): Int32 => 1 % 0) == 10);
+    check("goi absent", m.get_or_insert_with(3, (): Int32 => 30) == 30 && m[3] == 30);
     inmut kept: Map<Int32, Int32> = m.filter((k: Int32, v: Int32): Boolean => v > 10);
     check("filter", text((kept.keys()).to_list()) == "2 3 " && m.length == uint64(3));
     inmut shown: Map<Int32, String> = m.map_values(
-        (k: Int32, v: Int32): String =>(k + v).to_string(),
+        (k: Int32, v: Int32): String => (k + v).to_string(),
     );
     check("map_values", shown[1] == "11" && shown[3] == "33");
     check("to_list", m.to_list().length == uint64(3) && m.to_list()[0][1] == 10);
@@ -78,7 +78,7 @@ fn maps(): Void {
     alias.set(1, 11);
     check("alias", m[1] == 11);
     check("eq", m == alias && m != copy);
-    mut unsorted: Map<Int32, Int32> = Map((3, 1),(1, 2));
+    mut unsorted: Map<Int32, Int32> = Map((3, 1), (1, 2));
     check(
         "Map(entries)",
         unsorted.length == uint64(2) && text((unsorted.keys()).to_list()) == "3 1 ",
@@ -92,7 +92,7 @@ fn maps(): Void {
     mut key: String = "café";
     labels.set(key, 1);
     key[0] = "C";
-    check("key snapshot", labels.contains_key("café") && ! labels.contains_key(key));
+    check("key snapshot", labels.contains_key("café") && !labels.contains_key(key));
     try {
         for entry in unsorted {
             unsorted.set(9, 9);
@@ -104,10 +104,10 @@ fn maps(): Void {
 fn sets(): Void {
     mut s: Set<Int32> = Set();
     check("empty", s.is_empty && s.length == uint64(0));
-    check("add", s.add(3) && s.add(1) && ! s.add(3));
+    check("add", s.add(3) && s.add(1) && !s.add(3));
     check("length", s.length == uint64(2));
-    check("contains", s.contains(1) && ! s.contains(9));
-    check("remove", s.remove(1) && ! s.remove(1));
+    check("contains", s.contains(1) && !s.contains(9));
+    check("remove", s.remove(1) && !s.remove(1));
     s.clear();
     check("clear", s.is_empty);
     inmut a: Set<Int32> = Set(3, 1, 2, 3);
@@ -120,7 +120,7 @@ fn sets(): Void {
     check("inputs unchanged", text((a).to_list()) == "3 1 2 " && text((b).to_list()) == "2 4 ");
     check(
         "relations",
-        a.intersection(b).is_subset_of(a) && a.is_superset_of(a.difference(b)) && ! a.is_disjoint(b) && a.difference(b).is_disjoint(b) && ! a.is_subset_of(b),
+        a.intersection(b).is_subset_of(a) && a.is_superset_of(a.difference(b)) && !a.is_disjoint(b) && a.difference(b).is_disjoint(b) && !a.is_subset_of(b),
     );
     check("filter", text((a.filter((n: Int32): Boolean => n > 1)).to_list()) == "3 2 ");
     inmut mapped: List<Int32> = a.map((n: Int32): Int32 => 0);
@@ -129,7 +129,7 @@ fn sets(): Void {
     check("to_array", text((a.to_array()).to_list()) == "3 1 2 ");
     mut c: Set<Int32> = a.clone();
     c.add(9);
-    check("clone", ! a.contains(9) && c.contains(9));
+    check("clone", !a.contains(9) && c.contains(9));
     check("to_string sorted", a.to_string() == "\{1, 2, 3\}");
     stdout.println("set renders " + a.to_string());
     check("eq", a == Set(1, 2, 3) && a != b);
@@ -216,7 +216,7 @@ fn ends(): Void {
     p.enqueue(5);
     p.enqueue(9);
     p.enqueue(5);
-    check("pq length", p.length == uint64(4) && ! p.is_empty);
+    check("pq length", p.length == uint64(4) && !p.is_empty);
     check("pq order", drain(p) == "5 5 6 9 ");
     check(
         "pq min",
@@ -238,7 +238,7 @@ fn ends(): Void {
     mut flags: PriorityQueue<Boolean> = PriorityQueue();
     flags.enqueue(true);
     flags.enqueue(false);
-    check("pq boolean", match flags.dequeue() { Result.Ok(v) => ! v, Result.Error(e) => false, });
+    check("pq boolean", match flags.dequeue() { Result.Ok(v) => !v, Result.Error(e) => false, });
     mut chars: PriorityQueue<Char> = PriorityQueue();
     chars.enqueue('z');
     chars.enqueue('b');
@@ -248,7 +248,7 @@ fn ends(): Void {
     floats.enqueue((0.0 - 1.5) as Float64);
     check(
         "pq float",
-        match floats.dequeue() { Result.Ok(v) => v ==((0.0 - 1.5) as Float64), Result.Error(e) => false, },
+        match floats.dequeue() { Result.Ok(v) => v == ((0.0 - 1.5) as Float64), Result.Error(e) => false, },
     );
     mut decimals: PriorityQueue<Decimal> = PriorityQueue();
     decimals.enqueue(2.25);
@@ -259,10 +259,10 @@ fn ends(): Void {
     );
     mut big: PriorityQueue<Int128> = PriorityQueue();
     big.enqueue(2 as Int128);
-    big.enqueue((0 as Int128) -(2 as Int128));
+    big.enqueue((0 as Int128) - (2 as Int128));
     check(
         "pq int128",
-        match big.dequeue() { Result.Ok(v) => v ==((0 as Int128) -(2 as Int128)), Result.Error(e) => false, },
+        match big.dequeue() { Result.Ok(v) => v == ((0 as Int128) - (2 as Int128)), Result.Error(e) => false, },
     );
 }
 

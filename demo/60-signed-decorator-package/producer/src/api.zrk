@@ -7,7 +7,7 @@ class MemberDescriptor {
         public visibility: String,
         public mutability: String,
         public is_static: Boolean,
-    ) {}
+    ) { }
 }
 
 fn dec WithGeneratedId() {
@@ -18,14 +18,14 @@ fn dec WithGeneratedId() {
                     MemberDescriptor("id", "Int32", "public", "immutable", false),
                 );
             }
-            _ => {}
+            _ => { }
         }
     }
 }
 
 @WithGeneratedId
 share class User {
-    construct() {}
+    construct() { }
 }
 
 share fn answer(): Int32 {

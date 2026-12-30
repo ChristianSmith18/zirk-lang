@@ -2,10 +2,12 @@ import { stdout } from std.io;
 
 fn list(): List<Int32> { stdout.println("list"); return [1, 2, 3]; }
 fn arr(): Array<Int32> { stdout.println("arr"); return Array(1, 2, 3); }
-fn map(): Map<String, Int32> { stdout.println("map"); mut m: Map<String, Int32> = Map(); m.set(
+fn map(): Map<String, Int32> {
+    stdout.println("map"); mut m: Map<String, Int32> = Map(); m.set(
         "a",
         1,
-    ); return m; }
+    ); return m;
+}
 fn set(): Set<Int32> { stdout.println("set"); mut s: Set<Int32> = Set(); s.add(1); return s; }
 fn index(): Int32 { stdout.println("index"); return 1; }
 fn key(): String { stdout.println("key"); return "a"; }

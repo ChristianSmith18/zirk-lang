@@ -127,7 +127,9 @@ share class SRVRecord {
     port(): UInt16 { return this.port_value; }
     target(): String { return this.target_value; }
 
-    #override to_string(): String { return "{this.priority_value} {this.weight_value} {this.port_value} {this.target_value}"; }
+    #override to_string(): String {
+        return "{this.priority_value} {this.weight_value} {this.port_value} {this.target_value}";
+    }
 }
 
 // The character strings of one TXT record, which need not be text.
@@ -202,7 +204,7 @@ share class DNSAddressAnswer {
             } else {
                 match IPAddress.parse(line) {
                     Ok(address) => { records.add(address); }
-                    Error(_) => {}
+                    Error(_) => { }
                 }
             }
         }
@@ -400,7 +402,10 @@ share class DNSResolver {
         return resolver;
     }
 
-    static over_tls(address: SocketAddress, server_name: String): Result<DNSResolver, DNSQueryError> {
+    static over_tls(
+        address: SocketAddress,
+        server_name: String,
+    ): Result<DNSResolver, DNSQueryError> {
         mut root: Array<Byte> = Array(0);
         return DNSResolver(
             DNSNative.next_id(),
@@ -464,7 +469,7 @@ share class DNSResolver {
             DNSSECPolicy.Require => "require";
         };
         return this.id + "|" + this.kind + "|" + this.address + "|" + this.server_name
-            + "|" + this.path + "|" + level;
+        + "|" + this.path + "|" + level;
     }
 
     // A copy: what a holder does with it does not change this resolver.

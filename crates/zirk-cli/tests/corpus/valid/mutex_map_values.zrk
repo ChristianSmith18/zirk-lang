@@ -2,7 +2,7 @@
 import { stdout } from std.io;
 
 fn main(): Void {
-    mut values: Map<String, Mutex<Int32 >> = Map();
+    mut values: Map<String, Mutex<Int32>> = Map();
     mut counter: Mutex<Int32> = Mutex(1);
     values.set("a", counter);
     mut again: Mutex<Int32> = values["a"];

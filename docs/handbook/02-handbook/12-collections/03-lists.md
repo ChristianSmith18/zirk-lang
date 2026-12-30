@@ -147,7 +147,7 @@ inmut numbers: List<Int32> = List(1, 2, 3, 4, 5);
 
 inmut doubled = numbers.map((n: Int32): Int32 => n * 2); // [2, 4, 6, 8, 10]
 inmut evens = numbers.filter((n: Int32): Boolean => n.is_even()); // [2, 4]
-inmut sum = numbers.reduce(0,(acc: Int32, n: Int32): Int32 => acc + n); // 15
+inmut sum = numbers.reduce(0, (acc: Int32, n: Int32): Int32 => acc + n); // 15
 
 inmut names = users
 .filter((user: User): Boolean => user.active)
@@ -158,7 +158,7 @@ For custom lazy, single-pass sources that implement `Iterable<T>`, use
 `for ... in`. A range can materialize its sequence pipeline with `collect()`:
 
 ```zirk
-inmut squares: List<Int32> =(1 ..= 3)
+inmut squares: List<Int32> = (1 ..= 3)
 .map((n: Int32): Int32 => n * n)
 .collect();
 ```

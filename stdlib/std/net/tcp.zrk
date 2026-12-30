@@ -41,7 +41,9 @@ share class TCPResourceError implements Error, Stringifiable {
     }
 
     // The captured cause is read through `cause`, not printed.
-    #override to_string(): String { return "TCPResourceError(reason: " + this.reason.to_string() + ")"; }
+    #override to_string(): String {
+        return "TCPResourceError(reason: " + this.reason.to_string() + ")";
+    }
 
     message(): String { return this.reason.to_string(); }
 
@@ -89,7 +91,7 @@ share class TCPStream implements Resource<TCPResourceError> {
         inmut settings = resolver.settings();
         mut encoded: String = "";
         match options {
-            null => {}
+            null => { }
             found => { encoded = found.encoded(); }
         };
         inmut text = settings + "\n" + encoded + "\n" + endpoint;
@@ -112,12 +114,11 @@ share class TCPStream implements Resource<TCPResourceError> {
 
     // Connects through the interface the address names. The consent resource
     // is `tcp://[address%interface]:port`.
-    static connect_scoped(
-        address: ScopedIPv6Address,
-        port: Port,
-    ): Result<TCPStream, TCPError> {
-        return TCPStream.open(41,
-            "\ntcp://[" + address.as_string() + "]:" + port.as_string());
+    static connect_scoped(address: ScopedIPv6Address, port: Port): Result<TCPStream, TCPError> {
+        return TCPStream.open(
+            41,
+            "\ntcp://[" + address.as_string() + "]:" + port.as_string(),
+        );
     }
 
     // Changes the timeouts and socket settings that `options` sets.

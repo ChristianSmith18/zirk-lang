@@ -65,7 +65,7 @@ fn main(): Void {
 
     inmut::strict once: Once<Int32> = Once();
     try {
-        once.get_or_init(zero,(value: Int32): Void => { });
+        once.get_or_init(zero, (value: Int32): Void => { });
     } catch DivisionByZeroError(error) {
         stdout.println("initializer raised");
     }
@@ -79,6 +79,6 @@ fn main(): Void {
     } catch DivisionByZeroError(error) {
         stdout.println("reader raised");
     }
-    stdout.println(once.get_or_init((): Int32 => 9,(value: Int32): Int32 => value));
+    stdout.println(once.get_or_init((): Int32 => 9, (value: Int32): Int32 => value));
 }
 main();

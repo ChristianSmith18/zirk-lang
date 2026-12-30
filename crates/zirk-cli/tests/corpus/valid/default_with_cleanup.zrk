@@ -3,7 +3,7 @@ import { stdout } from std.io;
 // A default may hold cleanup of its own, and may be evaluated inside the
 // cleanup of its caller. Each cleanup runs among the names it was written with.
 class Failed implements Throwable {
-    construct() {}
+    construct() { }
 
     message(): String {
         return "failed";
@@ -23,7 +23,7 @@ class Failed implements Throwable {
 }
 
 class OpenError implements Error {
-    construct() {}
+    construct() { }
 
     message(): String {
         return "cannot open";
@@ -70,19 +70,25 @@ fn failing(): Int32 throws Failed {
     throw Failed();
 }
 
-fn ending(value: Int32 = match open("ending") with file { Ok(file) => 1, Error(error) => 0 }): Int32 {
+fn ending(
+    value: Int32 = match open("ending") with file { Ok(file) => 1,
+    Error(error) => 0 },
+): Int32 {
     return value;
 }
 
-fn throwing(value: Int32 = match open("throwing") with file { Ok(file) => failing(), Error(error) => 0 }): Int32 throws Failed {
+fn throwing(
+    value: Int32 = match open("throwing") with file { Ok(file) => failing(),
+    Error(error) => 0 },
+): Int32 throws Failed {
     return value;
 }
 
-fn inner(value: Int32 = failing()): Int32 throws Failed {
+fn inner (value: Int32 = failing()): Int32 throws Failed {
     return value;
 }
 
-fn outer(value: Int32 = inner()): Int32 throws Failed {
+fn outer(value: Int32 = inner ()): Int32 throws Failed {
     return value;
 }
 

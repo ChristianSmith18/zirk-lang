@@ -68,7 +68,7 @@ fn dec NonEmpty() {
     attribute(target) {
         match target.transform {
             Inspect(context) => {
-                if ! target.type.implements(Length) {
+                if !target.type.implements(Length) {
                     target.error("@NonEmpty requires a value with length.");
                 }
             }
@@ -444,7 +444,10 @@ Zirk 1.x has no `runtime fn dec`, automatic decorator retention, or `Reflection.
 ```zirk
 @Controller("/users")
 class UserController {
-    @Get("/{id}") find(@Path("id") id: UserId, @Inject() service: UserService): Result<User, HttpError> {
+    @Get("/{id}") find(
+        @Path("id") id: UserId,
+        @Inject() service: UserService,
+    ): Result<User, HttpError> {
         return service.find(id);
     }
 }

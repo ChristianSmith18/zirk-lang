@@ -1,5 +1,5 @@
 share class ServiceFailure implements Throwable {
-    construct() {}
+    construct() { }
     message(): String { return "internal database credential detail"; }
     code(): String { return "SERVICE_FAILURE"; }
     cause(): Error? { return null; }

@@ -21,13 +21,13 @@ fn keep(values: List<String>, text: String): Void {
 fn only_read(): Void {
     inmut counts: Map<String, Int64> = Map();
     inmut seen: Set<String> = Set();
-    for mut i: Int64 = 0; i < 6; i ++ {
+    for mut i: Int64 = 0; i < 6; i++ {
         inmut key: String = "user-" + String(i % 3);
-        counts.set(key,(counts.get(key) ?? 0) + 1);
+        counts.set(key, (counts.get(key) ?? 0) + 1);
         seen.add(key);
         stdout.println("turn {i}: " + key);
     }
-    for mut k: Int64 = 0; k < 4; k ++ {
+    for mut k: Int64 = 0; k < 4; k++ {
         stdout.println(counts.get("user-" + String(k)) ?? 0, seen.contains("user-{k}"));
     }
     stdout.println(counts.keys().to_string(), seen.to_list().to_string());
@@ -35,7 +35,7 @@ fn only_read(): Void {
 
 fn previous_turn(): Void {
     mut last: String = "none";
-    for mut i: Int64 = 0; i < 4; i ++ {
+    for mut i: Int64 = 0; i < 4; i++ {
         inmut now: String = "item-" + String(i);
         stdout.println(last, now);
         last = now;
@@ -45,7 +45,7 @@ fn previous_turn(): Void {
 
 fn earlier_value_read_later(): Void {
     mut first: String = "";
-    for mut i: Int64 = 0; i < 4; i ++ {
+    for mut i: Int64 = 0; i < 4; i++ {
         inmut now: String = "n" + String(i);
         if i == 1 {
             first = now;
@@ -59,14 +59,14 @@ fn kept(): Void {
     inmut list: List<String> = List();
     inmut values: Map<Int64, String> = Map();
     mut holders: List<Holder> = List();
-    for mut i: Int64 = 0; i < 3; i ++ {
+    for mut i: Int64 = 0; i < 3; i++ {
         list.add("element-" + String(i));
         values.set(i, "value-" + String(i));
         holders.add(Holder("field-" + String(i)));
         keep(list, "argument-" + String(i));
         list.add(make(i));
         inmut captured: String = "captured-" + String(i);
-        inmut read =(): String => captured;
+        inmut read = (): String => captured;
         stdout.println(read());
         inmut both: String = "both-" + String(i);
         stdout.println(both);
@@ -81,7 +81,7 @@ fn kept(): Void {
 
 fn compared(): Void {
     mut matches: Int64 = 0;
-    for mut i: Int64 = 0; i < 5; i ++ {
+    for mut i: Int64 = 0; i < 5; i++ {
         inmut text: String = "c" + String(i);
         if text == "c" + String(3) {
             matches = matches + 1;

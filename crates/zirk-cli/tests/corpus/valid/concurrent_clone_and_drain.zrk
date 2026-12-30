@@ -13,7 +13,7 @@ class Link implements Clone {
 
 fn chain(length: Int32): Link {
     mut head = Link(0, null);
-    for mut i: Int32 = 1; i < length; i ++ {
+    for mut i: Int32 = 1; i < length; i++ {
         head = Link(i, head);
     }
     return head;
@@ -30,7 +30,7 @@ fn total(head: Link): Int32 {
 }
 
 fn produce(channel: Channel<String>, count: Int32): Void {
-    for mut i: Int32 = 0; i < count; i ++ {
+    for mut i: Int32 = 0; i < count; i++ {
         channel.send("item {i}");
     }
     channel.close();
@@ -39,7 +39,7 @@ fn produce(channel: Channel<String>, count: Int32): Void {
 fn consume(channel: Channel<String>): Int64 {
     inmut drained: List<String> = channel.drain();
     mut letters: Int64 = 0;
-    for mut i: Int32 = 0; i < drained.length; i ++ {
+    for mut i: Int32 = 0; i < drained.length; i++ {
         letters = letters + Int64(drained[i].length);
     }
     return letters;
@@ -51,7 +51,7 @@ fn main(): Void {
     mut sums: List<Int32> = seeds.parallel.map(
         (seed: Int32): Int32 => {
         mut sum: Int32 = 0;
-        for mut i: Int32 = 0; i < 5; i ++ {
+        for mut i: Int32 = 0; i < 5; i++ {
             sum = sum + total(original.clone()) + total(chain(seed));
         }
         return sum;

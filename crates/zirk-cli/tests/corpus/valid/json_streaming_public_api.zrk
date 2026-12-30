@@ -38,7 +38,7 @@ fn main(): Void {
         Error(_) => stdout.println("writer create failed");
         Ok(writer) => {
             mut done = false;
-            while ! done {
+            while !done {
                 match writer.next_chunk() {
                     JSONStreamChunk.Data(text) => stdout.println(text);
                     JSONStreamChunk.End => { done = true; }

@@ -20,14 +20,14 @@ fn dec PreparePipeline() {
             Inspect(context) => {
                 target.note("inspecting middleware pipeline " + target.name);
             }
-            _ => {}
+            _ => { }
         }
     }
 }
 
 repeatable fn dec Middleware(name: String, stage: String)
-    requires decorators [PreparePipeline]
-    before decorators [SealPipeline]
+requires decorators [PreparePipeline]
+before decorators [SealPipeline]
 {
     class(target) {
         match target.transform {
@@ -36,30 +36,30 @@ repeatable fn dec Middleware(name: String, stage: String)
                     builder.add_registry_entry(
                         "middlewares",
                         MiddlewareDescriptor(
-                            middleware_key(application.arguments.name, application.arguments.stage),
-                            application.arguments.stage,
-                        ),
+                        middleware_key(application.arguments.name, application.arguments.stage),
+                        application.arguments.stage,
+                    ),
                     );
                 }
             }
-            _ => {}
+            _ => { }
         }
     }
 }
 
 fn dec SealPipeline() after decorators [Middleware] {
-    class(target) {}
+    class(target) { }
 }
 
 @PreparePipeline
 @Middleware("Auth", "before")
 @Middleware("Metrics", "after")
 @SealPipeline
-class Server {}
+class Server { }
 
 fn main(): Void {
     inmut middlewares: List<MiddlewareDescriptor> =
-        Server.middlewares as List<MiddlewareDescriptor>;
+    Server.middlewares as List<MiddlewareDescriptor>;
     for middleware in middlewares {
         stdout.println(middleware.key + " " + middleware.stage);
     }

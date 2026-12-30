@@ -7,7 +7,7 @@ fn main(): Void {
     stdout.println(Platform.os == Platform.target.os);
     stdout.println(Platform.arch == Platform.target.arch);
     stdout.println(Platform.is_unix != Platform.is_windows);
-    stdout.println(Platform.is_windows ==(Platform.path_separator == "\\"));
+    stdout.println(Platform.is_windows == (Platform.path_separator == "\\"));
     stdout.println(System.process_id > 0);
     stdout.println(System.available_parallelism >= 1);
     stdout.println(System.executable.length > 0);

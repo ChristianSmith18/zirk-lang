@@ -459,7 +459,9 @@ fn normalize_indentation(source: &str) -> String {
                 .is_some_and(|previous| previous.trim_end().ends_with('='));
         let continuation = matches!(stack.last(), Some(b'(' | b'['));
         let pipe = trimmed.starts_with("|>");
-        let shift = pipes.len() + usize::from(pipe);
+        // A function type broken before its result.
+        let result_of_a_type = trimmed.starts_with("=>");
+        let shift = pipes.len() + usize::from(pipe || result_of_a_type);
         let indentation = if (continuation || triple_continuation) && !closing_delimiter {
             " ".repeat((depth + 1 + shift) * INDENT_WIDTH)
         } else {
@@ -780,7 +782,7 @@ fn token_gap(
         Comma | Semicolon | RParen | RBracket | Dot | QuestionDot | ColonColon
     ) || matches!(
         previous,
-        LParen | LBracket | Dot | QuestionDot | ColonColon | Hash | At
+        LParen | LBracket | Dot | QuestionDot | ColonColon | Hash | At | DotDotDot
     ) {
         return "";
     }
@@ -795,6 +797,7 @@ fn token_gap(
             && matches!(
                 keyword,
                 zirk_lexer::Keyword::Spawn
+                    | zirk_lexer::Keyword::Transfer
                     | zirk_lexer::Keyword::Is
                     | zirk_lexer::Keyword::Extends
                     | zirk_lexer::Keyword::Implements
@@ -1125,18 +1128,14 @@ struct Replacement {
 fn format_declaration_headers(source: &str, program: &Program, tokens: &[Token]) -> String {
     let mut replacements = Vec::new();
     for function in &program.functions {
-        replacements.push(Replacement {
-            start: function.span.start as usize,
-            end: function.body.span.start as usize,
-            text: callable_header(
-                source,
-                function.span.start as usize,
-                function.name.span.end as usize,
-                function.body.span.start as usize,
-                tokens,
-            ),
-        });
-        collect_long_call_replacements(source, &function.body, &mut replacements);
+        collect_callable_replacements(
+            source,
+            tokens,
+            function.span.start as usize,
+            function.name.span.end as usize,
+            &function.body,
+            &mut replacements,
+        );
     }
     for class in &program.classes {
         collect_class_header_replacements(source, tokens, class, &mut replacements);
@@ -1166,18 +1165,14 @@ fn collect_class_header_replacements(
         replacements.push(format_field_replacement(source, field));
     }
     for construct in &class.constructors {
-        replacements.push(Replacement {
-            start: construct.span.start as usize,
-            end: construct.body.span.start as usize,
-            text: callable_header(
-                source,
-                construct.span.start as usize,
-                construct.span.start as usize + "construct".len(),
-                construct.body.span.start as usize,
-                tokens,
-            ),
-        });
-        collect_long_call_replacements(source, &construct.body, replacements);
+        collect_callable_replacements(
+            source,
+            tokens,
+            construct.span.start as usize,
+            construct.span.start as usize + "construct".len(),
+            &construct.body,
+            replacements,
+        );
     }
     for method in &class.methods {
         collect_method_header_replacement(source, tokens, method, replacements);
@@ -1257,6 +1252,10 @@ fn collect_long_call_replacements(
             let Some((head, arguments)) = call_pieces(source, call) else {
                 continue;
             };
+            // There is nothing to put on a line of its own.
+            if arguments.is_empty() {
+                continue;
+            }
             let inner_indent = format!("{line_indent}{}", " ".repeat(INDENT_WIDTH));
             replacements.push(Replacement {
                 start,
@@ -1357,6 +1356,9 @@ fn collect_method_header_replacement(
                     start,
                     method.name.span.end as usize,
                     semicolon,
+                    source[..start]
+                        .rfind('\n')
+                        .map_or(start, |found| start - found - 1),
                     tokens
                 )
                 .trim_end()
@@ -1364,18 +1366,73 @@ fn collect_method_header_replacement(
         });
         return;
     };
+    collect_callable_replacements(
+        source,
+        tokens,
+        method.span.start as usize,
+        method.name.span.end as usize,
+        body,
+        replacements,
+    );
+}
+
+/// The header of a callable with a body, and what its body needs. A body
+/// written on one line with its header gets its own lines when the two do not
+/// fit in the width.
+fn collect_callable_replacements(
+    source: &str,
+    tokens: &[Token],
+    start: usize,
+    name_end: usize,
+    body: &Block,
+    replacements: &mut Vec<Replacement>,
+) {
+    let body_start = body.span.start as usize;
+    let body_end = body.span.end as usize;
+    let text = &source[body_start..body_end];
+    let line = source[..start].rfind('\n').map_or(0, |found| found + 1);
+    let indent = start - line;
+    // Whether the first statement shares the line of the opening brace.
+    let hugging = !body.statements.is_empty() && text.starts_with('{') && text.ends_with('}') && {
+        let first = text[1..].lines().next().unwrap_or_default().trim();
+        !first.is_empty() && !first.starts_with("//")
+    };
+    let flat = callable_header(source, start, name_end, body_start, 0, tokens);
+    // Such a body keeps that line only when all of it fits there.
+    let expand = hugging && (text.contains('\n') || indent + flat.len() + text.len() > LINE_WIDTH);
+    // What follows the header on its closing line.
+    let rest = if expand {
+        1
+    } else {
+        source[body_start..]
+            .lines()
+            .next()
+            .map_or(0, |rest| rest.trim_end().len())
+    };
     replacements.push(Replacement {
-        start: method.span.start as usize,
-        end: body.span.start as usize,
-        text: callable_header(
-            source,
-            method.span.start as usize,
-            method.name.span.end as usize,
-            body.span.start as usize,
-            tokens,
-        ),
+        start,
+        end: body_start,
+        text: callable_header(source, start, name_end, body_start, indent + rest, tokens),
     });
-    collect_long_call_replacements(source, body, replacements);
+    if expand {
+        let closing = &text[..text.len() - 1];
+        let closes_a_line = closing
+            .rsplit_once('\n')
+            .is_some_and(|(_, last)| last.trim().is_empty());
+        let mut breaks = vec![body_start + 1];
+        if !closes_a_line {
+            breaks.push(body_end - 1);
+        }
+        for offset in breaks {
+            replacements.push(Replacement {
+                start: offset,
+                end: offset,
+                text: "\n".to_owned(),
+            });
+        }
+    } else {
+        collect_long_call_replacements(source, body, replacements);
+    }
 }
 
 fn callable_header(
@@ -1383,6 +1440,9 @@ fn callable_header(
     start: usize,
     name_end: usize,
     body_start: usize,
+    // The columns the header shares its line with: indentation before it, and
+    // whatever follows it.
+    beside: usize,
     tokens: &[Token],
 ) -> String {
     let first = tokens.partition_point(|token| (token.span.start as usize) < name_end);
@@ -1396,7 +1456,7 @@ fn callable_header(
         .map(format_parameter_text)
         .collect::<Vec<_>>();
     let flat = format!("{prefix}({}){suffix} ", parameters.join(", "));
-    if flat.len() <= LINE_WIDTH {
+    if parameters.is_empty() || beside + flat.len() <= LINE_WIDTH {
         flat
     } else {
         format!(
@@ -1513,8 +1573,64 @@ fn parameter_list(tokens: &[Token], limit: usize) -> Option<(usize, usize)> {
     None
 }
 
+/// The byte ranges of the tokens of a fragment. What they hold, literals
+/// included, is never layout.
+fn token_ranges(value: &str) -> Vec<(TokenKind, Range<usize>)> {
+    let file = SourceFile::new("<formatter>".to_owned(), value.to_owned());
+    let mut sink = DiagnosticSink::new();
+    zirk_lexer::tokenize(&file, &mut sink)
+        .into_iter()
+        .map(|token| {
+            (
+                token.kind,
+                token.span.start as usize..token.span.end as usize,
+            )
+        })
+        .filter(|(_, range)| !range.is_empty())
+        .collect()
+}
+
 fn collapse_inline_whitespace(value: &str) -> String {
-    value.split_whitespace().collect::<Vec<_>>().join(" ")
+    let collapse = |gap: &str, out: &mut String| {
+        let words = gap.split_whitespace().collect::<Vec<_>>().join(" ");
+        if words.is_empty() {
+            if !gap.is_empty() {
+                out.push(' ');
+            }
+            return;
+        }
+        if gap.starts_with(char::is_whitespace) {
+            out.push(' ');
+        }
+        out.push_str(&words);
+        if gap.ends_with(char::is_whitespace) {
+            out.push(' ');
+        }
+    };
+    let mut out = String::new();
+    let mut end = 0;
+    for (_, range) in token_ranges(value) {
+        collapse(&value[end..range.start], &mut out);
+        out.push_str(&value[range.clone()]);
+        end = range.end;
+    }
+    collapse(&value[end..], &mut out);
+    out.trim().to_owned()
+}
+
+/// The fragment with its literals blanked, so that punctuation inside them is
+/// not read as punctuation of the program. Byte offsets stay the same.
+fn mask_literals(value: &str) -> String {
+    let mut masked = value.as_bytes().to_vec();
+    for (kind, range) in token_ranges(value) {
+        if matches!(
+            kind,
+            TokenKind::Str(_) | TokenKind::InterpolatedStr(_) | TokenKind::Char(_)
+        ) {
+            masked[range].fill(b'_');
+        }
+    }
+    String::from_utf8(masked).unwrap_or_else(|_| value.to_owned())
 }
 
 fn normalize_header(value: &str) -> String {
@@ -1524,17 +1640,30 @@ fn normalize_header(value: &str) -> String {
 }
 fn format_parameter_text(value: &str) -> String {
     let value = collapse_inline_whitespace(value);
-    let Some((name, rest)) = value.split_once(':') else {
+    // The colon of the parameter itself, not one inside a decorator's arguments.
+    let mut nesting = 0usize;
+    let colon = mask_literals(&value)
+        .char_indices()
+        .find(|(_, character)| {
+            match character {
+                '(' | '[' | '{' => nesting += 1,
+                ')' | ']' | '}' => nesting = nesting.saturating_sub(1),
+                _ => {}
+            }
+            *character == ':' && nesting == 0
+        })
+        .map(|(offset, _)| offset);
+    let Some(colon) = colon else {
         return value;
     };
-    format!("{}: {}", name.trim(), rest.trim())
+    format!("{}: {}", value[..colon].trim(), value[colon + 1..].trim())
 }
 
 fn split_top_level_commas(value: &str) -> Vec<&str> {
     let mut pieces = Vec::new();
     let mut start = 0;
     let mut nesting = 0usize;
-    for (offset, character) in value.char_indices() {
+    for (offset, character) in mask_literals(value).char_indices() {
         match character {
             '<' | '(' | '[' | '{' => nesting += 1,
             '>' | ')' | ']' | '}' => nesting = nesting.saturating_sub(1),
@@ -1993,6 +2122,39 @@ mod tests {
             .render()
             .contains("\n")
         );
+    }
+
+    #[test]
+    fn literals_in_a_declaration_header_keep_their_text() {
+        let source = "fn item(\n    @Path(\"id\", [\"min:1\"]) id: Int32,\n    @Note(\"two  spaces, and a ) paren\") b: String = \"x:  y,z\",\n    @Inject application: ApplicationVisits,\n): Void { }\n";
+        assert_eq!(format("header.zrk", source).unwrap(), source);
+    }
+
+    #[test]
+    fn a_header_counts_its_indentation_and_one_line_body() {
+        let source = "class Socket {\n    private static join_group_native(\n        handle: UInt64,\n        group: String,\n    ): Result<Void, SocketError> { return Error(SocketError.PermissionDenied); }\n}\n";
+        let expanded = "class Socket {\n    private static join_group_native(handle: UInt64, group: String): Result<Void, SocketError> {\n        return Error(SocketError.PermissionDenied);\n    }\n}\n";
+        assert_eq!(format("body.zrk", source).unwrap(), expanded);
+        assert_eq!(format("body.zrk", expanded).unwrap(), expanded);
+        let long = "class Cause {\n    #override to_string(): String { return \"NetworkCause(category: {this.category_value}, os_code: {this.code})\"; }\n}\n";
+        let formatted = format("long.zrk", long).unwrap();
+        assert!(
+            formatted.contains("String {\n        return \"NetworkCause"),
+            "{formatted}"
+        );
+        assert_eq!(format("long.zrk", &formatted).unwrap(), formatted);
+    }
+
+    #[test]
+    fn a_long_call_without_arguments_keeps_its_parentheses_together() {
+        let source = "fn main(): Void {\n    return a_receiver_with_a_rather_long_name.and_another_long_name.a_method_that_takes_nothing_at_all_here();\n}\n";
+        assert_eq!(format("empty.zrk", source).unwrap(), source);
+    }
+
+    #[test]
+    fn a_spread_and_a_transfer_stay_against_their_operand() {
+        let source = "fn all(...values: Int32): Void {\n    inmut q = [...values, ...values];\n    inmut { name, ...rest } = info;\n    inmut moved = transfer(file);\n    inmut decode: Fn(source: String)\n        => Int32;\n}\n";
+        assert_eq!(format("spread.zrk", source).unwrap(), source);
     }
 
     #[test]

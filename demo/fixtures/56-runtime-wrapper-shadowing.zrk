@@ -12,10 +12,10 @@ repeatable fn dec Layer(label: String = "default") {
                             return next(inner_value);
                         }
                     }
-                    _ => {}
+                    _ => { }
                 }
             }
-            _ => {}
+            _ => { }
         }
     }
 }

@@ -50,9 +50,9 @@ fn boundaries<T>(tag: T): Int32 {
     inmut::strict numbers: List<Int32> = [1, 2, 3, 4];
     mut held: List<T> = [];
     held.add(tag);
-    inmut each: List<Int32> = Parallel.each(numbers,(value: Int32): Int32 => value + 1);
-    inmut others: List<Int32> = Concurrent.each(numbers,(value: Int32): Int32 => value * 2, 2);
-    inmut total: Int32 = numbers.parallel.reduce(0,(a: Int32, b: Int32): Int32 => a + b);
+    inmut each: List<Int32> = Parallel.each(numbers, (value: Int32): Int32 => value + 1);
+    inmut others: List<Int32> = Concurrent.each(numbers, (value: Int32): Int32 => value * 2, 2);
+    inmut total: Int32 = numbers.parallel.reduce(0, (a: Int32, b: Int32): Int32 => a + b);
     inmut sum: Int32 = numbers.parallel.sum();
     parallel {
         for value in numbers {
@@ -69,7 +69,7 @@ fn sequence<T>(values: List<T>): List<T> {
 class Tools {
     public static twice<T>(value: T): Int32 {
         mut all: List<T> = [];
-        inmut add: Fn() => Void =(): Void => { all.add(value); };
+        inmut add: Fn() => Void = (): Void => { all.add(value); };
         add();
         add();
         return Int32(all.length);

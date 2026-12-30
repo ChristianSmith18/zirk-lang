@@ -22,7 +22,7 @@ fn main(): Void {
     letters.enqueue('c');
     letters.enqueue('a');
     letters.enqueue('b');
-    while ! letters.is_empty {
+    while !letters.is_empty {
         stdout.println(letters.dequeue().to_string());
     }
 }

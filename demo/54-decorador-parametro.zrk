@@ -12,7 +12,7 @@ fn dec Minimum(minimum: Int32) {
             Augment(builder) => {
                 builder.require_at_least(minimum);
             }
-            _ => {}
+            _ => { }
         }
     }
 }

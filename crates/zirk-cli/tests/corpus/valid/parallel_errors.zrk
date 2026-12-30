@@ -40,7 +40,7 @@ fn main(): Void {
     try { values.parallel.for_each((i: Int64): Void => { risky(i); }); stdout.println("lost"); } catch Throwable(error) { stdout.println("parallel for_each {error.message()}"); }
     try { values.parallel.map((i: Int64): Item => item(i)); stdout.println("lost"); } catch Throwable(error) { stdout.println("parallel map {error.message()}"); }
     try { values.parallel.filter((i: Int64): Boolean => risky(i) > 0); stdout.println("lost"); } catch Throwable(error) { stdout.println("parallel filter {error.message()}"); }
-    try { values.parallel.reduce(zero,(a: Int64, b: Int64): Int64 => a + risky(b)); stdout.println("lost"); } catch Throwable(error) { stdout.println("parallel reduce {error.message()}"); }
-    try { Parallel.each(values,(i: Int64): Int64 => risky(i)); stdout.println("lost"); } catch Throwable(error) { stdout.println("Parallel.each {error.message()}"); }
+    try { values.parallel.reduce(zero, (a: Int64, b: Int64): Int64 => a + risky(b)); stdout.println("lost"); } catch Throwable(error) { stdout.println("parallel reduce {error.message()}"); }
+    try { Parallel.each(values, (i: Int64): Int64 => risky(i)); stdout.println("lost"); } catch Throwable(error) { stdout.println("Parallel.each {error.message()}"); }
     stdout.println(values.parallel.sum());
 }

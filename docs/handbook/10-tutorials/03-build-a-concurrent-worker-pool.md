@@ -16,7 +16,7 @@ fn worker(jobs: Channel<Int32>, results: Channel<Int64>): Void {
 }
 
 fn produce(jobs: Channel<Int32>, count: Int32): Void {
-    for mut job: Int32 = 0; job < count; job ++ {
+    for mut job: Int32 = 0; job < count; job++ {
         jobs.send(job);
     }
     jobs.close();
@@ -27,11 +27,11 @@ fn main(): Void {
     mut results: Channel<Int64> = Channel(4);
     mut total: Int64 = 0;
     concurrent {
-        for mut id: Int32 = 0; id < 3; id ++ {
+        for mut id: Int32 = 0; id < 3; id++ {
             spawn worker(jobs, results);
         }
         spawn produce(jobs, 10);
-        for mut received: Int32 = 0; received < 10; received ++ {
+        for mut received: Int32 = 0; received < 10; received++ {
             total = total + (results.receive() ?? 0);
         }
     }

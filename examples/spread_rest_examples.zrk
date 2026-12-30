@@ -5,7 +5,7 @@ import { stdout } from std.io;
 // This file is normative for the spread/rest feature. It is exercised by the
 // CLI demo suite and can be run with `zirk run examples/spread_rest_examples.zrk`.
 
-fn sum_values(... values: Int32): Int32 {
+fn sum_values(...values: Int32): Int32 {
     mut total: Int32 = 0;
     for value in values {
         total = total + value;
@@ -13,7 +13,7 @@ fn sum_values(... values: Int32): Int32 {
     return total;
 }
 
-fn print_values(... values: Int32): Void {
+fn print_values(...values: Int32): Void {
     for value in values {
         stdout.println(value);
     }
@@ -35,13 +35,13 @@ fn show_spread_calls(): Void {
     inmut values: List<Int32> = [1, 2, 3];
 
     // Spread expands one Iterable<T> into positional call arguments.
-    stdout.println(sum_values(... values));
+    stdout.println(sum_values(...values));
     // Equivalent to sum_values(1, 2, 3); Expected: 6
 
     inmut first: Int32 = 10;
     inmut last: Int32 = 20;
     inmut middle: List<Int32> = [12, 14, 16, 18];
-    stdout.println(sum_values(first, ... middle, last));
+    stdout.println(sum_values(first, ...middle, last));
     // Equivalent to sum_values(10, 12, 14, 16, 18, 20); Expected: 90
 }
 
@@ -49,19 +49,19 @@ fn show_spread_collections(): Void {
     inmut values: List<Int32> = [1, 2, 3];
 
     // An unannotated literal defaults to Array and spreads the iterable.
-    inmut array_values = [0, ... values, 4];
+    inmut array_values = [0, ...values, 4];
     stdout.println(array_values.length);
     // Expected: 5
     // Expected contents: [0, 1, 2, 3, 4]
 
     // The destination type selects List<T> for the same syntax.
-    inmut list_values: List<Int32> = [0, ... values, 4];
+    inmut list_values: List<Int32> = [0, ...values, 4];
     stdout.println(list_values.length);
     // Expected: 5
     // Expected contents: [0, 1, 2, 3, 4]
 
-    inmut copied: Array<Int32> = Array(... values);
-    inmut linked: List<Int32> = List(... values);
+    inmut copied: Array<Int32> = Array(...values);
+    inmut linked: List<Int32> = List(...values);
     stdout.println(copied.length);
     stdout.println(linked.length);
     // Expected: 3, then 3
@@ -83,7 +83,7 @@ fn show_rest_destructuring(): Void {
     inmut values: List<Int32> = [10, 20, 30, 40];
 
     // Rest destructuring binds the first value and collects the remainder.
-    inmut [first, ... remaining] = values;
+    inmut [first, ...remaining] = values;
     stdout.println(first);
     // Expected: 10
     stdout.println(remaining.length);
@@ -97,20 +97,20 @@ fn show_object_spread_and_rest(): Void {
 
     // Object spread copies properties and explicit fields override earlier
     // values. The result remains an ordinary open Object.
-    inmut renamed: Object = { ... profile, name: "Grace" };
+    inmut renamed: Object = { ...profile, name: "Grace" };
     stdout.println(renamed.id as Int32);
     stdout.println(renamed.name as String);
     stdout.println(renamed.active as Boolean);
     // Expected: 7, then "Grace", then true
 
     // Object rest binds selected fields and collects the remaining fields.
-    inmut { id, ... details } = profile;
+    inmut { id, ...details } = profile;
     stdout.println(id as Int32);
     stdout.println(details.name as String);
     stdout.println(details.active as Boolean);
     // Expected: 7, then "Ada", then true
 
-    inmut { id: profile_id, name: profile_name, ... flags } = profile;
+    inmut { id: profile_id, name: profile_name, ...flags } = profile;
     stdout.println(profile_id as Int32);
     stdout.println(profile_name as String);
     stdout.println(flags.active as Boolean);

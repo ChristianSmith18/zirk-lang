@@ -35,7 +35,7 @@ fn dropped(start: Int32?): Void {
     mut turns: Int32 = 0;
     if x != null {
         while turns < 3 {
-            inmut read =(): Int32 => turns;
+            inmut read = (): Int32 => turns;
             stdout.println("{x} {read()}");
             match turns {
                 1 => {

@@ -10,21 +10,21 @@ enum Color {
 }
 
 fn check(label: String, ok: Boolean): Void {
-    if ! ok { stdout.println("FAIL " + label); }
+    if !ok { stdout.println("FAIL " + label); }
 }
 
 fn narrow(): Void {
     inmut bytes: Map<Int8, Int64> = Map();
     inmut unsigned: Map<UInt8, UInt8> = Map();
-    for mut i: Int32 = 0; i < 256; i ++ {
+    for mut i: Int32 = 0; i < 256; i++ {
         bytes.set((i - 128) as Int8, Int64(i));
-        unsigned.set(i as UInt8,(255 - i) as UInt8);
+        unsigned.set(i as UInt8, (255 - i) as UInt8);
     }
     stdout.println(bytes.length, bytes[(-128) as Int8], bytes[(-1) as Int8], bytes[127 as Int8]);
     stdout.println(unsigned.length, unsigned[0 as UInt8], unsigned[200 as UInt8]);
 
     inmut shorts: Map<Int16, Int16> = Map();
-    shorts.set((-32768) as Int16,(-1) as Int16);
+    shorts.set((-32768) as Int16, (-1) as Int16);
     shorts.set(32767 as Int16, 1 as Int16);
     stdout.println(
         shorts[(-32768) as Int16],
@@ -92,7 +92,7 @@ fn nullable(): Void {
 fn removal_and_growth(): Void {
     inmut map: Map<Int32, Int32> = Map();
     inmut set: Set<Int32> = Set();
-    for mut i: Int32 = 0; i < 100; i ++ {
+    for mut i: Int32 = 0; i < 100; i++ {
         map.set(i, i);
         set.add(i);
     }
@@ -100,17 +100,17 @@ fn removal_and_growth(): Void {
         map.remove(i);
         set.remove(i);
     }
-    check("removed", ! map.contains_key(0) && ! set.contains(99) && set.contains(98));
-    check("kept", map[1] == 1 &&(map.get(3) ?? -1) == -1);
+    check("removed", !map.contains_key(0) && !set.contains(99) && set.contains(98));
+    check("kept", map[1] == 1 && (map.get(3) ?? -1) == -1);
     map.set(3, 30);
     set.add(3);
     check("again", map[3] == 30 && set.contains(3));
-    for mut i: Int32 = 100; i < 5000; i ++ {
+    for mut i: Int32 = 100; i < 5000; i++ {
         map.set(i, i);
         set.add(i);
     }
     mut total: Int64 = 0;
-    for mut i: Int32 = 0; i < 5000; i ++ {
+    for mut i: Int32 = 0; i < 5000; i++ {
         total = total + Int64(map.get(i) ?? 0);
         check("same members", map.contains_key(i) == set.contains(i));
     }
@@ -126,14 +126,14 @@ fn removal_and_growth(): Void {
 // A value that is a reference stays alive while only the map holds it.
 fn references(): Void {
     inmut texts: Map<Int32, String> = Map();
-    for mut i: Int32 = 0; i < 2000; i ++ {
+    for mut i: Int32 = 0; i < 2000; i++ {
         texts.set(i % 500, "value " + i.to_string());
     }
     stdout.println(texts.length, texts[0], texts.get(499) ?? "none");
 }
 
 fn mutation(): Void {
-    inmut map: Map<Int32, Int32> = Map((1, 1),(2, 2));
+    inmut map: Map<Int32, Int32> = Map((1, 1), (2, 2));
     for entry in map {
         map.set(entry[0], entry[1] + 10);
     }

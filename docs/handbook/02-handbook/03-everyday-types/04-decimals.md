@@ -46,7 +46,7 @@ An explicit scalar conversion runs after the contained arithmetic:
 
 ```zirk
 Int32(3 / 4); // 0: conversion of the completed Decimal quotient
-Float64((a + 1) /(b * 2)); // converts the completed Decimal quotient
+Float64((a + 1) / (b * 2)); // converts the completed Decimal quotient
 ```
 
 ## `Float` — IEEE 754 when you need it
@@ -123,7 +123,7 @@ replacement:
 ```zirk
 inmut price: Decimal = 19.99;
 inmut tax = price * 0.08; // 1.5992 — exact
-inmut total =(price + tax).round(2); // 21.59
+inmut total = (price + tax).round(2); // 21.59
 
 inmut near = 1.0f - Float64.EPSILON;
 println(near.is_finite()); // true

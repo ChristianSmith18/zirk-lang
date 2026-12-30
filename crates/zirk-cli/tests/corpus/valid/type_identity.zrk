@@ -61,7 +61,7 @@ fn main(): Void {
     stdout.println(of("x").name);
     stdout.println(yes(Box<Int32>.type() == Box<String>.type()));
     stdout.println(yes(Box<Int32>(1).type() == Box<Int32>.type()));
-    stdout.println(Box<List<String >>.type().generic_arguments[0].generic_arguments[0].name);
+    stdout.println(Box<List<String>>.type().generic_arguments[0].generic_arguments[0].name);
 }
 
 main();

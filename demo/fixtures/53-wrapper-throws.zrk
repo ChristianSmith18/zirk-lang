@@ -36,10 +36,10 @@ fn dec TraceFailure() {
                         stdout.println("caught wrapper");
                         throw error;
                     }
-                    _ => {}
+                    _ => { }
                 }
             }
-            _ => {}
+            _ => { }
         }
     }
 }
@@ -57,10 +57,10 @@ fn dec RecoverFailure() {
                             throw error;
                         }
                     }
-                    _ => {}
+                    _ => { }
                 }
             }
-            _ => {}
+            _ => { }
         }
     }
 }

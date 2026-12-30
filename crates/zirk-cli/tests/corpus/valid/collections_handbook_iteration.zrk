@@ -7,7 +7,7 @@ fn uint64(value: UInt64): UInt64 {
 }
 
 fn check(label: String, ok: Boolean): Void {
-    if ! ok { stdout.println("FAIL " + label); }
+    if !ok { stdout.println("FAIL " + label); }
 }
 
 fn text(values: List<Int32>): String {
@@ -22,7 +22,7 @@ fn all(values: Iterator<Int32>): String {
     return text(values.to_list());
 }
 
-fn lists(values: Iterator<List<Int32 >>): String {
+fn lists(values: Iterator<List<Int32>>): String {
     mut acc_text: String = "";
     for group in values {
         acc_text = acc_text + "[" + text((group).to_list()) + "]";
@@ -45,17 +45,17 @@ fn ranges(): Void {
     inmut number: Int32 = 3;
     check("braces", text((0 .. { number }: 1).to_list()) == "0 1 2 ");
     inmut r: Range<Int32> = 0 .. 10;
-    check("props", r.start == 0 && r.end == 10 && ! r.is_inclusive && ! r.is_empty);
-    check("inclusive prop",(0 ..= 1).is_inclusive);
-    check("empty",(2 .. 2).is_empty);
+    check("props", r.start == 0 && r.end == 10 && !r.is_inclusive && !r.is_empty);
+    check("inclusive prop", (0 ..= 1).is_inclusive);
+    check("empty", (2 .. 2).is_empty);
     check(
         "slice",
         text((r[2:6]).to_list()) == "2 3 4 5 " && text((r[::2]).to_list()) == "0 2 4 6 8 ",
     );
-    check("contains", r.contains(0) && r.contains(9) && ! r.contains(10));
+    check("contains", r.contains(0) && r.contains(9) && !r.contains(10));
     check("iterator", all(r.iterator()) == "0 1 2 3 4 5 6 7 8 9 ");
-    check("eq",(0 .. 10) == r &&(0 .. 10: 2) !=(0 .. 9: 2));
-    stdout.println("range renders " + r.to_string() + " and " +(0 ..= 4: 2).to_string());
+    check("eq", (0 .. 10) == r && (0 .. 10: 2) != (0 .. 9: 2));
+    stdout.println("range renders " + r.to_string() + " and " + (0 ..= 4: 2).to_string());
     mut seen: String = "";
     for d in 0s .. 3s: 1s {
         seen = seen + d.to_string() + " ";
@@ -68,11 +68,11 @@ fn ranges(): Void {
     } catch InvalidStepError(error) { }
     check(
         "range family",
-        text(((0 .. 3).map((n: Int32): Int32 => n * 2)).to_list()) == "0 2 4 " && text(((0 .. 9).take(2)).to_list()) == "0 1 " &&(0 .. 3).sum() == 3,
+        text(((0 .. 3).map((n: Int32): Int32 => n * 2)).to_list()) == "0 2 4 " && text(((0 .. 9).take(2)).to_list()) == "0 1 " && (0 .. 3).sum() == 3,
     );
     check(
         "range conversions",
-        text(((0 .. 3).to_list()).to_list()) == "0 1 2 " &&(0 .. 3).to_array().length == uint64(3) &&(0 .. 3).to_set().contains(2),
+        text(((0 .. 3).to_list()).to_list()) == "0 1 2 " && (0 .. 3).to_array().length == uint64(3) && (0 .. 3).to_set().contains(2),
     );
 }
 
@@ -88,7 +88,7 @@ fn adapters(): Void {
         "flat_map",
         all(source().take(2).flat_map((n: Int32): List<Int32> => [n, n])) == "1 1 2 2 ",
     );
-    mut nested: List<List<Int32 >> = [List(1, 2), List(3)];
+    mut nested: List<List<Int32>> = [List(1, 2), List(3)];
     check("flatten", all(nested.iterator().flatten()) == "1 2 3 ");
     mut pairs: String = "";
     for pair in source().enumerate().take(2) {
@@ -123,12 +123,12 @@ fn adapters(): Void {
         "partition",
         text((parts[0]).to_list()) == "2 4 " && text((parts[1]).to_list()) == "1 3 5 ",
     );
-    inmut groups: Map<Int32, List<Int32 >> = source().group_by((n: Int32): Int32 => n % 2);
+    inmut groups: Map<Int32, List<Int32>> = source().group_by((n: Int32): Int32 => n % 2);
     check(
         "group_by",
         text((groups[1]).to_list()) == "1 3 5 " && text((groups[0]).to_list()) == "2 4 ",
     );
-    check("reduce init", source().reduce(10,(a: Int32, b: Int32): Int32 => a + b) == 25);
+    check("reduce init", source().reduce(10, (a: Int32, b: Int32): Int32 => a + b) == 25);
     check(
         "reduce",
         match source().reduce((a: Int32, b: Int32): Int32 => a + b) { Result.Ok(v) => v == 15, Result.Error(e) => false, },
@@ -137,9 +137,9 @@ fn adapters(): Void {
         "reduce empty",
         match source().take(0).reduce((a: Int32, b: Int32): Int32 => a + b) { Result.Ok(v) => false, Result.Error(e) => true, },
     );
-    check("find",(source().find((n: Int32): Boolean => n > 2) ?? -1) == 3);
-    check("position",(source().position((n: Int32): Boolean => n == 3) ?? uint64(9)) == uint64(2));
-    check("contains", source().contains(3) && ! source().contains(9));
+    check("find", (source().find((n: Int32): Boolean => n > 2) ?? -1) == 3);
+    check("position", (source().position((n: Int32): Boolean => n == 3) ?? uint64(9)) == uint64(2));
+    check("contains", source().contains(3) && !source().contains(9));
     check(
         "any all",
         source().any((n: Int32): Boolean => n == 2) && source().all((n: Int32): Boolean => n > 0),
@@ -148,20 +148,20 @@ fn adapters(): Void {
     source().for_each((n: Int32): Void => { visited.add(n); });
     check("for_each", text((visited).to_list()) == "1 2 3 4 5 ");
     check("count sum", source().count() == 5 && source().sum() == 15);
-    check("min max",(source().min() ?? -1) == 1 &&(source().max() ?? -1) == 5);
-    check("min empty",(source().take(0).min() ?? -1) == -1);
+    check("min max", (source().min() ?? -1) == 1 && (source().max() ?? -1) == 5);
+    check("min empty", (source().take(0).min() ?? -1) == -1);
     check(
         "first last nth",
-        (source().first() ?? -1) == 1 &&(source().last() ?? -1) == 5 &&(source().nth(2) ?? -1) == 3 &&(source().nth(9) ?? -1) == -1,
+        (source().first() ?? -1) == 1 && (source().last() ?? -1) == 5 && (source().nth(2) ?? -1) == 3 && (source().nth(9) ?? -1) == -1,
     );
     inmut collected: List<Int32> = source().collect();
     check("collect", text((collected).to_list()) == "1 2 3 4 5 ");
-    check("collect typed", source().collect<List<Int32 >>().length == uint64(5));
+    check("collect typed", source().collect<List<Int32>>().length == uint64(5));
     check(
         "to_list set",
         source().to_list().length == uint64(5) && source().to_set().length == uint64(5),
     );
-    check("to_map", source().map((n: Int32): Tuple<Int32, Int32> =>(n, n * n)).to_map()[3] == 9);
+    check("to_map", source().map((n: Int32): Tuple<Int32, Int32> => (n, n * n)).to_map()[3] == 9);
     mut single: Iterator<Int32> = source();
     inmut first_pass: String = all(single);
     check("single pass", first_pass != "" && all(single) == "");
@@ -190,7 +190,7 @@ fn views(): Void {
     inmut view = list.view(1, 3);
     check(
         "view",
-        view.length == uint64(2) && ! view.is_empty && text((view).to_list()) == "2 3 " && text((view.to_list()).to_list()) == "2 3 " && all(view.iterator()) == "2 3 ",
+        view.length == uint64(2) && !view.is_empty && text((view).to_list()) == "2 3 " && text((view.to_list()).to_list()) == "2 3 " && all(view.iterator()) == "2 3 ",
     );
     check("view get", view.get(1) == 3);
     try { inmut bad: Int32 = view.get(2); check("view get err", false); } catch InvalidArgumentError(error) { }

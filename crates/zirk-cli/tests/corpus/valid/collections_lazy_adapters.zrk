@@ -10,7 +10,7 @@ fn join(values: Iterator<Int32>): String {
     return text;
 }
 
-fn groups(values: Iterator<List<Int32 >>): String {
+fn groups(values: Iterator<List<Int32>>): String {
     mut text: String = "";
     for group in values.to_list() {
         text = text + "[";
@@ -56,7 +56,7 @@ fn main(): Void {
         stdout.println(pair[0].to_string() + "," + pair[1].to_string());
     }
     stdout.println(join(short.iterator().chain(numbers().iterator())));
-    mut nested: List<List<Int32 >> = [];
+    mut nested: List<List<Int32>> = [];
     nested.add(numbers());
     nested.add(short);
     stdout.println(join(nested.iterator().flatten()));

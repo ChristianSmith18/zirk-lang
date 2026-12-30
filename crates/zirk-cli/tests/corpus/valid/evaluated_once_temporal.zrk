@@ -3,7 +3,9 @@ import { stdout } from std.io;
 
 fn date(): Date { stdout.println("date"); return Date(2026, 3, 4); }
 fn time(): Time { stdout.println("time"); return Time(1, 2, 3); }
-fn moment(): DateTime { stdout.println("moment"); return DateTime(Date(2026, 3, 4), Time(1, 2, 3)); }
+fn moment(): DateTime {
+    stdout.println("moment"); return DateTime(Date(2026, 3, 4), Time(1, 2, 3));
+}
 fn period(): Period { stdout.println("period"); return Period(1, 2, 3, 4); }
 fn one(): Int32 { stdout.println("one"); return 1; }
 

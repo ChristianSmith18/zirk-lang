@@ -15,7 +15,7 @@ fn process(input: Path, output: Path): Result<Void, FileError> {
                 match item {
                     FileLine.Line(line) => { normalized = normalized + line.trim().to_lowercase() + "\n"; }
                     FileLine.Error(error) => { return Error(error); }
-                    FileLine.End => {}
+                    FileLine.End => { }
                 }
             }
             File.write_text_atomic(output, normalized);

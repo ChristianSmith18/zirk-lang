@@ -146,8 +146,8 @@ fn refresh_status(): Void { println("refresh"); }
 
 fn main(): Void {
     concurrent {
-        Timer.after(5s,(): Void => report_timeout());
-        Timer.every(1s,(): Void => refresh_status());
+        Timer.after(5s, (): Void => report_timeout());
+        Timer.every(1s, (): Void => refresh_status());
         Timer.sleep(500ms);
     }
 }

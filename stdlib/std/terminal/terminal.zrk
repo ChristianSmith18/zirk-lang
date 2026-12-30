@@ -73,7 +73,9 @@ share class Terminal {
 
     private static is_terminal_native(stream: StandardStream): Boolean { return false; }
     private static color_level_native(stream: StandardStream): UInt64 { return 0 as UInt64; }
-    private static size_native(stream: StandardStream, dimension: UInt64): UInt64 { return 0 as UInt64; }
+    private static size_native(stream: StandardStream, dimension: UInt64): UInt64 {
+        return 0 as UInt64;
+    }
 }
 
 share class Style {
@@ -138,9 +140,9 @@ share class Style {
             Color.BrightWhite => Style.basic(15 as UInt64);
             Color.Indexed(index) => (33554432 as UInt64) + (index as UInt64);
             Color.Rgb(red, green, blue) => (50331648 as UInt64)
-                + (red as UInt64) * (65536 as UInt64)
-                + (green as UInt64) * (256 as UInt64)
-                + (blue as UInt64);
+            + (red as UInt64) * (65536 as UInt64)
+            + (green as UInt64) * (256 as UInt64)
+            + (blue as UInt64);
         };
     }
 }
@@ -162,7 +164,11 @@ share class StyledText {
 
     render(stream: StandardStream = StandardStream.Stdout): String {
         return StyledText.render_native(
-            this.content, this.attributes, this.foreground, this.background, stream,
+            this.content,
+            this.attributes,
+            this.foreground,
+            this.background,
+            stream,
         );
     }
 
@@ -177,7 +183,9 @@ share class StyledText {
         foreground: UInt64,
         background: UInt64,
         stream: StandardStream,
-    ): String { return content; }
+    ): String {
+        return content;
+    }
 }
 
 // Cursor movement. Rows and columns are zero based. Each operation fails with
@@ -191,19 +199,31 @@ share class Cursor {
         return Cursor.control_native(stream, 0 as UInt64, column, row);
     }
 
-    static up(count: UInt64, stream: StandardStream = StandardStream.Stdout): Result<Void, TerminalError> {
+    static up(
+        count: UInt64,
+        stream: StandardStream = StandardStream.Stdout,
+    ): Result<Void, TerminalError> {
         return Cursor.control_native(stream, 1 as UInt64, count, 0 as UInt64);
     }
 
-    static down(count: UInt64, stream: StandardStream = StandardStream.Stdout): Result<Void, TerminalError> {
+    static down(
+        count: UInt64,
+        stream: StandardStream = StandardStream.Stdout,
+    ): Result<Void, TerminalError> {
         return Cursor.control_native(stream, 2 as UInt64, count, 0 as UInt64);
     }
 
-    static right(count: UInt64, stream: StandardStream = StandardStream.Stdout): Result<Void, TerminalError> {
+    static right(
+        count: UInt64,
+        stream: StandardStream = StandardStream.Stdout,
+    ): Result<Void, TerminalError> {
         return Cursor.control_native(stream, 3 as UInt64, count, 0 as UInt64);
     }
 
-    static left(count: UInt64, stream: StandardStream = StandardStream.Stdout): Result<Void, TerminalError> {
+    static left(
+        count: UInt64,
+        stream: StandardStream = StandardStream.Stdout,
+    ): Result<Void, TerminalError> {
         return Cursor.control_native(stream, 4 as UInt64, count, 0 as UInt64);
     }
 
@@ -228,7 +248,9 @@ share class Cursor {
         operation: UInt64,
         first: UInt64,
         second: UInt64,
-    ): Result<Void, TerminalError> { return Error(TerminalError.Unsupported); }
+    ): Result<Void, TerminalError> {
+        return Error(TerminalError.Unsupported);
+    }
 }
 
 share class Screen {
@@ -240,11 +262,15 @@ share class Screen {
         return Screen.control_native(stream, 10 as UInt64, 0 as UInt64, 0 as UInt64);
     }
 
-    static enter_alternate(stream: StandardStream = StandardStream.Stdout): Result<Void, TerminalError> {
+    static enter_alternate(
+        stream: StandardStream = StandardStream.Stdout,
+    ): Result<Void, TerminalError> {
         return Screen.control_native(stream, 11 as UInt64, 0 as UInt64, 0 as UInt64);
     }
 
-    static leave_alternate(stream: StandardStream = StandardStream.Stdout): Result<Void, TerminalError> {
+    static leave_alternate(
+        stream: StandardStream = StandardStream.Stdout,
+    ): Result<Void, TerminalError> {
         return Screen.control_native(stream, 12 as UInt64, 0 as UInt64, 0 as UInt64);
     }
 
@@ -253,7 +279,9 @@ share class Screen {
         operation: UInt64,
         first: UInt64,
         second: UInt64,
-    ): Result<Void, TerminalError> { return Error(TerminalError.Unsupported); }
+    ): Result<Void, TerminalError> {
+        return Error(TerminalError.Unsupported);
+    }
 }
 
 share enum Key {
@@ -300,7 +328,9 @@ share class TerminalResourceError implements Error {
     code(): String { return "TERMINAL_RESOURCE"; }
     cause(): Error? { return null; }
 
-    #override to_string(): String { return "TerminalResourceError(reason: " + this.reason.to_string() + ")"; }
+    #override to_string(): String {
+        return "TerminalResourceError(reason: " + this.reason.to_string() + ")";
+    }
 }
 
 // Raw input: no line buffering, echo, or signal keys, so Ctrl-C arrives as a
@@ -397,10 +427,18 @@ share class RawMode implements Resource<TerminalResourceError> {
         };
     }
 
-    private static enter_native(): Result<Void, TerminalError> { return Error(TerminalError.Unsupported); }
-    private static leave_native(): Result<Void, TerminalError> { return Error(TerminalError.Unsupported); }
-    private static read_key_native(): Result<String, TerminalError> { return Error(TerminalError.Unsupported); }
-    private static read_key_async_native(): Result<String, TerminalError> { return Error(TerminalError.Unsupported); }
+    private static enter_native(): Result<Void, TerminalError> {
+        return Error(TerminalError.Unsupported);
+    }
+    private static leave_native(): Result<Void, TerminalError> {
+        return Error(TerminalError.Unsupported);
+    }
+    private static read_key_native(): Result<String, TerminalError> {
+        return Error(TerminalError.Unsupported);
+    }
+    private static read_key_async_native(): Result<String, TerminalError> {
+        return Error(TerminalError.Unsupported);
+    }
 }
 
 // A progress display, redrawn at most ten times a second. On a destination
@@ -462,10 +500,19 @@ share class Progress implements Resource<TerminalResourceError> {
 
     private static unit(): Void { return; }
 
-    private static new_native(total: UInt64, has_total: Boolean, stream: StandardStream, label: String): UInt64 {
+    private static new_native(
+        total: UInt64,
+        has_total: Boolean,
+        stream: StandardStream,
+        label: String,
+    ): UInt64 {
         return 0 as UInt64;
     }
-    private static update_native(handle: UInt64, operation: UInt64, value: UInt64): Result<Void, TerminalError> {
+    private static update_native(
+        handle: UInt64,
+        operation: UInt64,
+        value: UInt64,
+    ): Result<Void, TerminalError> {
         return Error(TerminalError.Unsupported);
     }
     private static println_native(handle: UInt64, line: String): Result<Void, TerminalError> {

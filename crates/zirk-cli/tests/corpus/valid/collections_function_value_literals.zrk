@@ -10,6 +10,6 @@ fn apply_all(ops: List<Fn(Int32) => Int32>, n: Int32): Void {
     }
 }
 
-inmut ops: List<Fn(Int32) => Int32> = [double,(n: Int32): Int32 => n + 1];
+inmut ops: List<Fn(Int32) => Int32> = [double, (n: Int32): Int32 => n + 1];
 apply_all(ops, 5);
 apply_all([double, double], 6);
