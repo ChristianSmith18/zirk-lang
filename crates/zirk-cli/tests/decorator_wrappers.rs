@@ -127,7 +127,9 @@ fn a_wrapper_body_instantiates_what_it_uses_for_each_generic_target() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(
-        String::from_utf8(output.stdout).expect("CLI output is UTF-8"),
+        String::from_utf8(output.stdout)
+            .expect("CLI output is UTF-8")
+            .replace("\r\n", "\n"),
         "pair 2\nkept 1\ntext\npair 2\nkept 1\n7\npair 2\nkept 1\ntrue\n"
     );
 }

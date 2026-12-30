@@ -10,3 +10,6 @@ crates/zirk-cli/tests/corpus/**  -text
 # Canonical formatting compares source bytes across platforms; keep Windows
 # checkouts from rewriting these examples to CRLF before the formatter check.
 examples/*.zrk  -text
+
+# The lock file of a demo holds the hash of its local package's sources.
+demo/**/*.zrk  -text

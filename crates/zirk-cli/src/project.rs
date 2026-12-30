@@ -2442,6 +2442,9 @@ pub fn package_integrity_hash(
             .strip_prefix(&canonical_root)
             .unwrap_or(&path)
             .to_string_lossy();
+        // A lock file is shared between systems, so its hashes are too.
+        #[cfg(windows)]
+        let relative = relative.replace('\\', "/");
         let bytes = std::fs::read(&path).map_err(|error| {
             ProjectError(format!("could not read `{}`: {error}", path.display()))
         })?;
