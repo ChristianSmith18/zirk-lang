@@ -1,0 +1,142 @@
+// A list of objects with other objects and lists inside is read as rows of
+// cells. It must give what the ordinary way gives, errors included.
+import { JSON, JSONCodec } from std.json;
+import { stdout } from std.io;
+
+enum State { Open, Closed }
+
+class Point implements JSONCodec<Point> {
+    x: Int8?;
+    y: UInt64;
+
+    construct(x: Int8?, y: UInt64) {
+        this.x = x;
+        this.y = y;
+    }
+
+    show(): String { return "({this.x ?? 0},{this.y})"; }
+}
+
+class Line implements JSONCodec<Line> {
+    construct(
+        public name: String,
+        public start: Point,
+        public end: Point?,
+        public points: List<Point>,
+        public maybe: List<Point?>,
+        public grid: List<List<Int32>>,
+        public weights: Array<Float64>,
+        public letters: Set<Char>,
+        public flags: List<Boolean?>,
+        public states: List<State>,
+        public state: State?,
+    ) {
+        stdout.println("made", name);
+    }
+
+    show(): String {
+        mut text = "{this.name} {this.start.show()} {this.end?.show() ?? "-"} [";
+        for point in this.points { text += point.show(); }
+        text += "] [";
+        for point in this.maybe { text += point?.show() ?? "-"; }
+        text += "] [";
+        for row in this.grid {
+            for number in row { text += "{number} "; }
+            text += ";";
+        }
+        text += "] [";
+        for weight in this.weights { text += "{weight} "; }
+        text += "] {this.letters.length} [";
+        for flag in this.flags {
+            text += match flag {
+                null => "-";
+                value => if value { "y" } else { "n" };
+            };
+        }
+        text += "] {this.states.length} {this.states.length > 0 && this.states[0] == State.Closed}";
+        return text + " {this.state == null}";
+    }
+}
+
+// These have no rows: one contains itself and the other has an optional field.
+class Tree implements JSONCodec<Tree> {
+    value: Int32;
+    children: List<Tree>;
+
+    construct(value: Int32, children: List<Tree>) {
+        this.value = value;
+        this.children = children;
+    }
+
+    sum(): Int32 {
+        mut total = this.value;
+        for child in this.children { total += child.sum(); }
+        return total;
+    }
+}
+
+class Loose implements JSONCodec<Loose> {
+    public mut at: Point;
+    public mut size: Int32 = 7;
+
+    construct(at: Point) { this.at = at; }
+}
+
+fn line(name: String, points: String, rest: String): String {
+    return "\{\"name\":\"{name}\",\"start\":\{\"x\":-128,\"y\":18446744073709551615\},\"end\":null,"
+    + "\"points\":[{points}],\"maybe\":[null,\{\"y\":3,\"x\":null\}],\"grid\":[[1,-2],[],[3]],"
+    + "\"weights\":[0.5,1e2],\"letters\":[\"a\",\"ñ\",\"a\"],\"flags\":[true,null,false],"
+    + "\"states\":[\"Closed\",\"Open\"],\"state\":null{rest}\}";
+}
+
+fn show(document: String, codec: JSONCodec<Line>): Void {
+    try {
+        for one in JSON.decode_list<Line>(document, codec) { stdout.println(one.show()); }
+    } catch JsonConversionError(error) { stdout.println(error.message()); }
+}
+
+fn check(): Void throws JsonConversionError {
+    inmut points: List<Point> = List();
+    inmut maybe: List<Point?> = List();
+    inmut grid: List<List<Int32>> = List();
+    inmut weights: List<Float64> = List();
+    inmut letters: Set<Char> = Set();
+    inmut flags: List<Boolean?> = List();
+    inmut states: List<State> = List();
+    inmut codec = Line(
+        "codec",
+        Point(0, 0),
+        null,
+        points,
+        maybe,
+        grid,
+        Array(...weights),
+        letters,
+        flags,
+        states,
+        null,
+    );
+    inmut point = "\{\"x\":1,\"y\":2\}";
+    inmut turned = "\{\"y\":4,\"other\":[\{\"x\":1\}],\"x\":3\}";
+    show("[" + line("a", "", "") + "," + line("b\\n", "{point},{turned},{turned}", "") + "]", codec);
+    show("[" + line("c", point, ",\"other\":\{\"deep\":[1]\}") + "]", codec);
+    // The first is made before the second is refused.
+    show("[" + line("d", "", "") + "," + line("e", "\{\"x\":128,\"y\":1\}", "") + "]", codec);
+    show("[" + line("f", "", "") + "," + line("g", "\{\"x\":1\}", "") + "]", codec);
+    show("[" + line("h", "null", "") + "]", codec);
+    show("[" + line("i", "", ",\"name\":\"i\"") + "]", codec);
+
+    inmut leaves: List<Tree> = List();
+    inmut trees = JSON.decode_list<Tree>(
+        "[\{\"value\":1,\"children\":[\{\"value\":2,\"children\":[]\}]\}]",
+        Tree(0, leaves),
+    );
+    stdout.println(trees[0].sum());
+    inmut loose = JSON.decode_list<Loose>(
+        "[\{\"at\":{point}\},\{\"size\":8,\"at\":{turned}\}]",
+        Loose(Point(0, 0)),
+    );
+    stdout.println(loose[0].size, loose[1].size, loose[1].at.show());
+}
+
+try { check(); } catch JsonConversionError(error) { stdout.println(error.message()); }

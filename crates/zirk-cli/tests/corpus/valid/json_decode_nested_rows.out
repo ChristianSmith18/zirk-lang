@@ -1,0 +1,17 @@
+made codec
+made a
+made b
+
+a (-128,18446744073709551615) - [] [-(0,3)] [1 -2 ;;3 ;] [0.5 100 ] 2 [y-n] 2 true true
+b
+ (-128,18446744073709551615) - [(1,2)(3,4)(3,4)] [-(0,3)] [1 -2 ;;3 ;] [0.5 100 ] 2 [y-n] 2 true true
+made c
+c (-128,18446744073709551615) - [(1,2)] [-(0,3)] [1 -2 ;;3 ;] [0.5 100 ] 2 [y-n] 2 true true
+made d
+field `x` has an invalid numeric value
+made f
+JSON value does not match the declared `Point` fields
+JSON value does not match the declared `Line` fields
+JSON document is invalid or exceeds conversion limits
+3
+7 8 (3,4)

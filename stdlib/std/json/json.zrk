@@ -22,8 +22,8 @@ share trait JSONCodec<T> {
         return this.decode(JSON.__codec_value(document, node));
     }
 
-    // The shape of a class with only plain fields, whose objects can be read as
-    // rows of values, or an empty text. Generated codecs of such classes replace
+    // The shape of a class whose objects can be read as rows of values, or an
+    // empty text. Generated codecs of such classes replace
     // it, and take their fields from the cells of a row.
     __row_shape(): String { return ""; }
 

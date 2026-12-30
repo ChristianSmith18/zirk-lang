@@ -191,6 +191,236 @@ fn json_codec_shape(
     })
 }
 
+/// The instance fields of each class with a generated codec, by class name.
+type JsonCodecFields = HashMap<String, Vec<FieldDecl>>;
+
+/// The fields a generated codec reads. A class may declare them as promoted
+/// `construct` parameters, and the codec then builds it from all of them; that
+/// is the second result.
+fn json_codec_declared_fields(class: &ClassDecl) -> (Vec<FieldDecl>, bool) {
+    let parameters = class
+        .constructors
+        .first()
+        .map_or(&[][..], |constructor| &constructor.params[..]);
+    if !parameters.iter().any(|param| param.promoted.is_some()) {
+        return (class.fields.clone(), false);
+    }
+    let fields = parameters
+        .iter()
+        .filter_map(|param| {
+            let promoted = param.promoted?;
+            Some(FieldDecl {
+                name: param.name.clone(),
+                decorators: Vec::new(),
+                ty: param.ty.clone(),
+                visibility: promoted.visibility,
+                mutability: promoted.mutability,
+                explicit_modifiers: false,
+                default: param.default.clone(),
+                is_static: false,
+                span: param.span,
+            })
+        })
+        .collect();
+    (fields, true)
+}
+
+/// More than this and a class is read the ordinary way, so that classes that
+/// use others many times do not make a very long program.
+const MOST_ROW_SHAPE: usize = 4096;
+
+/// The shape of a class whose objects can be read as rows, in the notation of
+/// `zirk_runtime_core::json_tape::read_rows`. `None` for a class with optional
+/// fields, one that contains itself, or a type without cells.
+fn json_codec_row_shape(
+    class: &str,
+    fields: &JsonCodecFields,
+    generated_enums: &HashMap<String, EnumDecl>,
+    inside: &mut Vec<String>,
+) -> Option<String> {
+    let instance = || fields[class].iter().filter(|field| !field.is_static);
+    if inside.iter().any(|outer| outer == class) || instance().next().is_none() {
+        return None;
+    }
+    inside.push(class.to_owned());
+    let mut shape = format!("{{{};", instance().count());
+    for field in instance() {
+        if field.default.is_some() {
+            return None;
+        }
+        shape.push('!');
+        shape.push_str(&json_codec_shape_name(&field.name.name));
+        shape.push_str(&json_codec_cell_shape(
+            &field.ty,
+            fields,
+            generated_enums,
+            inside,
+        )?);
+        if shape.len() > MOST_ROW_SHAPE {
+            return None;
+        }
+    }
+    inside.pop();
+    Some(shape)
+}
+
+fn json_codec_cell_shape(
+    reference: &TypeRef,
+    fields: &JsonCodecFields,
+    generated_enums: &HashMap<String, EnumDecl>,
+    inside: &mut Vec<String>,
+) -> Option<String> {
+    json_codec_type_source(reference)?;
+    if reference.nullable {
+        let mut inner = reference.clone();
+        inner.nullable = false;
+        let inner = json_codec_cell_shape(&inner, fields, generated_enums, inside)?;
+        return Some(format!("?{inner}"));
+    }
+    Some(match reference.name.as_str() {
+        "String" | "Char" => "s".into(),
+        "Boolean" => "b".into(),
+        "Int8" => "i1".into(),
+        "Int16" => "i2".into(),
+        "Int32" => "i4".into(),
+        "Int64" => "i8".into(),
+        "UInt8" => "u1".into(),
+        "UInt16" => "u2".into(),
+        "UInt32" => "u4".into(),
+        "UInt64" => "u8".into(),
+        "Float32" | "Float64" | "Float128" | "Decimal" => "n".into(),
+        "List" | "Array" | "Set" if reference.arguments.len() == 1 => format!(
+            "[{}",
+            json_codec_cell_shape(&reference.arguments[0], fields, generated_enums, inside)?
+        ),
+        name if fields.contains_key(name) => {
+            json_codec_row_shape(name, fields, generated_enums, inside)?
+        }
+        name if generated_enums.contains_key(name) => {
+            let shape = json_codec_shape(reference, &HashSet::new(), generated_enums)?;
+            shape.starts_with('e').then_some(shape)?
+        }
+        _ => return None,
+    })
+}
+
+/// As [`json_codec_decode_code`], for the cell of a row. The document was found
+/// to have only values that fit, so an integer is read without checking it.
+#[allow(clippy::too_many_arguments)] // As the function it follows.
+fn json_codec_row_code(
+    reference: &TypeRef,
+    cell: &str,
+    target: &str,
+    fields: &JsonCodecFields,
+    generated_enums: &HashMap<String, EnumDecl>,
+    output: &mut String,
+    next_id: &mut u32,
+    field_name: &str,
+) -> Option<()> {
+    let ty = json_codec_type_source(reference)?;
+    let id = *next_id;
+    *next_id += 1;
+    let mut read = |reference: &TypeRef, cell: &str, target: &str, output: &mut String| {
+        json_codec_row_code(
+            reference,
+            cell,
+            target,
+            fields,
+            generated_enums,
+            output,
+            next_id,
+            field_name,
+        )
+    };
+    let is_integer = |name: &str| name.starts_with("Int") || name.starts_with("UInt");
+    if reference.nullable {
+        let mut inner = reference.clone();
+        inner.nullable = false;
+        let decoded = format!("__json_unwrapped_{id}");
+        // The cells of a null in `json_tape::rows`.
+        let null = match reference.name.as_str() {
+            name if is_integer(name) => 1 << 63,
+            "Boolean" => 2,
+            _ => u64::MAX,
+        };
+        output.push_str(&format!(
+            "mut {target}: {ty} = null;\nif JSON.__codec_uint64(__json_document, {cell}) != {null} {{\n"
+        ));
+        read(&inner, cell, &decoded, output)?;
+        output.push_str(&format!("{target} = {decoded};\n}}\n"));
+        return Some(());
+    }
+    let expression = match reference.name.as_str() {
+        "List" | "Array" | "Set" => {
+            let item = &reference.arguments[0];
+            let (at, left) = (format!("__json_item_{id}"), format!("__json_left_{id}"));
+            let converted = format!("__json_converted_{id}");
+            let holder = match reference.name.as_str() {
+                "Array" => format!("__json_gathered_{id}"),
+                _ => target.to_owned(),
+            };
+            match reference.name.as_str() {
+                "Array" => output.push_str(&format!(
+                    "mut {holder}: List<{}> = List();\n",
+                    json_codec_type_source(item)?
+                )),
+                collection => {
+                    output.push_str(&format!("mut {holder}: {ty} = {collection}();\n"));
+                }
+            }
+            output.push_str(&format!(
+                "mut {at}: UInt64 = JSON.__codec_uint64(__json_document, {cell});\n\
+                 mut {left}: UInt64 = JSON.__codec_uint64(__json_document, {at});\n\
+                 {at} += 1;\nwhile {left} != 0 {{\n"
+            ));
+            // The row of an object is among the items, unless it may be null.
+            let width = match fields.get(&item.name) {
+                Some(fields) if !item.nullable => {
+                    output.push_str(&format!(
+                        "inmut {converted}: {name} = {name}.__decode_cells(__json_document, {at});\n",
+                        name = item.name
+                    ));
+                    fields.iter().filter(|field| !field.is_static).count()
+                }
+                _ => {
+                    read(item, &at, &converted, output)?;
+                    1
+                }
+            };
+            output.push_str(&format!(
+                "{holder}.add({converted});\n{at} += {width};\n{left} -= 1;\n}}\n"
+            ));
+            if reference.name == "Array" {
+                output.push_str(&format!("mut {target}: {ty} = Array(... {holder});\n"));
+            }
+            return Some(());
+        }
+        name if fields.contains_key(name) => format!(
+            "{name}.__decode_cells(__json_document, JSON.__codec_uint64(__json_document, {cell}))"
+        ),
+        "Boolean" => format!("JSON.__codec_uint64(__json_document, {cell}) == 1"),
+        name if is_integer(name) => format!(
+            "JSON.__codec_{}(__json_document, {cell})",
+            name.to_ascii_lowercase()
+        ),
+        // The rest is made from its text.
+        _ => {
+            return json_codec_decode_code(
+                reference,
+                cell,
+                target,
+                &HashSet::new(),
+                generated_enums,
+                output,
+                next_id,
+                field_name,
+            );
+        }
+    };
+    output.push_str(&format!("inmut {target}: {ty} = {expression};\n"));
+    Some(())
+}
+
 /// Writes the statements that declare `target` from the JSON value at `node`, a
 /// variable with its position in `__json_document`. The value was already found
 /// to have the shape of `reference`.
@@ -6570,12 +6800,34 @@ impl<'a> Checker<'a> {
             .map(|enum_decl| (enum_decl.name.name.clone(), enum_decl.clone()))
             .collect::<HashMap<_, _>>();
 
+        fn collect_fields(
+            classes: &[ClassDecl],
+            generated_types: &HashSet<String>,
+            found: &mut JsonCodecFields,
+        ) {
+            for class in classes {
+                // A codec written by hand reads its own values.
+                let by_hand = class
+                    .methods
+                    .iter()
+                    .any(|method| matches!(method.name.name.as_str(), "decode" | "encode"));
+                if generated_types.contains(&class.name.name) && !by_hand {
+                    let (fields, _) = json_codec_declared_fields(class);
+                    found.insert(class.name.name.clone(), fields);
+                }
+                collect_fields(&class.nested, generated_types, found);
+            }
+        }
+        let mut codec_fields = JsonCodecFields::new();
+        collect_fields(&program.classes, &generated_types, &mut codec_fields);
+
         fn expand_nested(
             checker: &mut Checker<'_>,
             classes: &mut [ClassDecl],
             json_codec_contract: u32,
             generated_types: &HashSet<String>,
             generated_enums: &HashMap<String, EnumDecl>,
+            codec_fields: &JsonCodecFields,
         ) {
             for class in classes {
                 expand_nested(
@@ -6584,6 +6836,7 @@ impl<'a> Checker<'a> {
                     json_codec_contract,
                     generated_types,
                     generated_enums,
+                    codec_fields,
                 );
                 let derives_self = class.implements.iter().any(|implemented| {
                     let resolved = checker.resolved_name(&implemented.name, implemented.span);
@@ -6627,18 +6880,12 @@ impl<'a> Checker<'a> {
                     continue;
                 }
 
-                // A class may declare its fields as promoted `construct`
-                // parameters; the codec then builds it from all of them.
-                let parameters = class
-                    .constructors
-                    .first()
-                    .map_or(&[][..], |constructor| &constructor.params[..]);
-                let promotes = parameters.iter().any(|param| param.promoted.is_some());
-                let mut declared = class.fields.clone();
+                let (declared, promotes) = json_codec_declared_fields(class);
                 let mut unsupported = None;
                 if promotes {
+                    let parameters = &class.constructors[0].params;
                     if class.constructors.len() != 1
-                        || declared.iter().any(|field| !field.is_static)
+                        || class.fields.iter().any(|field| !field.is_static)
                         || parameters
                             .iter()
                             .any(|param| param.promoted.is_none() || param.optional)
@@ -6648,23 +6895,6 @@ impl<'a> Checker<'a> {
                             "a generated codec needs every field to be a promoted parameter of the only `construct`, none of them optional",
                         ));
                     }
-                    declared = parameters
-                        .iter()
-                        .filter_map(|param| {
-                            let promoted = param.promoted?;
-                            Some(FieldDecl {
-                                name: param.name.clone(),
-                                decorators: Vec::new(),
-                                ty: param.ty.clone(),
-                                visibility: promoted.visibility,
-                                mutability: promoted.mutability,
-                                explicit_modifiers: false,
-                                default: param.default.clone(),
-                                is_static: false,
-                                span: param.span,
-                            })
-                        })
-                        .collect();
                 }
 
                 let mut fields = Vec::new();
@@ -6754,30 +6984,12 @@ impl<'a> Checker<'a> {
                     );
                 }
                 let shape = shape.replace('{', "\\{");
-                // A class that can be read as rows: every field is one value,
-                // which every object must have.
-                let flat = !fields.is_empty()
-                    && fields.iter().all(|(_, _, ty, has_default)| {
-                        !has_default
-                            && matches!(
-                                ty.name.as_str(),
-                                "String"
-                                    | "Char"
-                                    | "Boolean"
-                                    | "Int8"
-                                    | "Int16"
-                                    | "Int32"
-                                    | "Int64"
-                                    | "UInt8"
-                                    | "UInt16"
-                                    | "UInt32"
-                                    | "UInt64"
-                                    | "Float32"
-                                    | "Float64"
-                                    | "Float128"
-                                    | "Decimal"
-                            )
-                    });
+                let row_shape = json_codec_row_shape(
+                    &class.name.name,
+                    codec_fields,
+                    generated_enums,
+                    &mut Vec::new(),
+                );
 
                 let decode_argument_names = fields
                     .iter()
@@ -6963,25 +7175,33 @@ impl<'a> Checker<'a> {
                         name = class.name.name,
                     )
                 };
-                // The same statements, with each field in the cell of its column.
-                let decode_row = if flat {
-                    let mut code = decode_field_bindings.clone();
-                    for (index, (name, ..)) in fields.iter().enumerate() {
-                        code = code.replace(
-                            &format!(
-                                "JSON.__codec_field(__json_document, __json_node, \"{name}\")"
-                            ),
-                            &format!("__json_node + {index}"),
+                // The same, with each field in the cell of its column.
+                let decode_cells = if row_shape.is_some() {
+                    let mut code = String::new();
+                    let mut next_id = fields.len() as u32;
+                    for (index, (name, _, field_type, _)) in fields.iter().enumerate() {
+                        code.push_str(&format!(
+                            "inmut __json_cell_{index}: UInt64 = __json_cell + {index};\n"
+                        ));
+                        json_codec_row_code(
+                            field_type,
+                            &format!("__json_cell_{index}"),
+                            &format!("__json_field_{index}"),
+                            codec_fields,
+                            generated_enums,
+                            &mut code,
+                            &mut next_id,
+                            name,
                         );
                     }
                     format!("{code}\n{construct_instance}\nreturn __json_instance;")
                 } else {
                     format!(
-                        "return {}.__decode_node(__json_document, __json_node);",
+                        "return {}.__decode_node(__json_document, __json_cell);",
                         class.name.name
                     )
                 };
-                let row_shape = if flat { shape.as_str() } else { "" };
+                let row_shape = row_shape.unwrap_or_default().replace('{', "\\{");
                 let mut next_encode_id = fields.len() as u32;
                 let mut encode_bindings = Vec::new();
                 let encode_fields = fields
@@ -7045,7 +7265,10 @@ impl<'a> Checker<'a> {
                      __row_shape(): String {{ return \"{row_shape}\"; }}\n\
                      #override\n\
                      __decode_row(__json_document: Dynamic, __json_node: UInt64): {name} throws JsonConversionError {{\n\
-                         {decode_row}\n\
+                         return {name}.__decode_cells(__json_document, __json_node);\n\
+                     }}\n\
+                     static __decode_cells(__json_document: Dynamic, __json_cell: UInt64): {name} throws JsonConversionError {{\n\
+                         {decode_cells}\n\
                      }}\n\
                      encode(value: {name}): Dynamic {{\n\
                          return {name}.encode_json(value);\n\
@@ -7101,7 +7324,7 @@ impl<'a> Checker<'a> {
                     );
                     continue;
                 };
-                if generated_sink.has_errors() || generated_class.methods.len() != 11 {
+                if generated_sink.has_errors() || generated_class.methods.len() != 12 {
                     checker.error(
                         codes::NOT_LOWERED,
                         class.span,
@@ -7136,6 +7359,7 @@ impl<'a> Checker<'a> {
             json_codec_contract as u32,
             &generated_types,
             &generated_enums,
+            &codec_fields,
         );
 
         // The generated codecs of a class read and write whole documents

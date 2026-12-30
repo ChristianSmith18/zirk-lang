@@ -135,9 +135,10 @@ unsafe fn read(document: *mut c_void, index: impl FnOnce(&str) -> Option<Block>)
     })
 }
 
-/// Reads a document that is an array of objects of the flat class with the
-/// given shape. The limits are the default ones when `limited` is zero. The
-/// result has no rows when the document is anything else, valid or not.
+/// Reads a document that is an array of objects of the class with the given
+/// shape. The limits are the default ones unless `options` has 1, and the
+/// document is only one object if it has 2. The result has no rows when the
+/// document is anything else, valid or not.
 ///
 /// # Safety
 /// `document` must be null or a live Zirk String, and `shape` a live one.
@@ -145,14 +146,14 @@ unsafe fn read(document: *mut c_void, index: impl FnOnce(&str) -> Option<Block>)
 pub unsafe extern "C" fn zirk_rt_json_tape_read_rows(
     document: *mut c_void,
     shape: *mut c_void,
-    limited: u64,
+    options: u64,
     max_document_bytes: u64,
     max_nesting_depth: u64,
     max_string_bytes: u64,
     max_container_items: u64,
     max_number_bytes: u64,
 ) -> *mut c_void {
-    let limits = (limited != 0).then(|| {
+    let limits = (options & 1 != 0).then(|| {
         limits(
             max_document_bytes,
             max_nesting_depth,
@@ -166,7 +167,9 @@ pub unsafe extern "C" fn zirk_rt_json_tape_read_rows(
     } else {
         let text = unsafe { (*crate::string::payload_ptr(document)).as_str() };
         let shape = unsafe { (*crate::string::payload_ptr(shape)).as_str() };
-        crate::stack_limit::on_deep_stack(|| json_tape::read_rows(text, shape, limits))
+        crate::stack_limit::on_deep_stack(|| {
+            json_tape::read_rows(text, shape, options & 2 != 0, limits)
+        })
     };
     match block {
         Some(block) => hold(
@@ -283,8 +286,7 @@ pub unsafe extern "C" fn zirk_rt_json_tape_length(document: *mut c_void, node: u
 pub unsafe extern "C" fn zirk_rt_json_tape_kind(document: *mut c_void, node: u64) -> i32 {
     match unsafe { view(document) } {
         Some(View::Tape(tape)) => tape.kind(node),
-        Some(View::Rows(rows)) => rows.kind(node),
-        None => None,
+        Some(View::Rows(_)) | None => None,
     }
     .map_or(-1, |kind| kind as i32)
 }
@@ -322,12 +324,12 @@ pub unsafe extern "C" fn zirk_rt_json_tape_fits(
 ) -> i32 {
     i32::from(match unsafe { view(document) } {
         Some(View::Tape(tape)) => tape.fits_range(node, low, high),
-        Some(View::Rows(rows)) => rows.fits_range(node, low, high),
-        None => false,
+        Some(View::Rows(_)) | None => false,
     })
 }
 
-/// The low 64 bits of an integer that was found to fit; zero otherwise.
+/// The low 64 bits of an integer that was found to fit; zero otherwise. Of
+/// rows, what the cell has.
 ///
 /// # Safety
 /// `document` must be null or a live Zirk Dynamic.
@@ -335,7 +337,7 @@ pub unsafe extern "C" fn zirk_rt_json_tape_fits(
 pub unsafe extern "C" fn zirk_rt_json_tape_integer(document: *mut c_void, node: u64) -> u64 {
     match unsafe { view(document) } {
         Some(View::Tape(tape)) => tape.integer(node).map(|value| value as u64),
-        Some(View::Rows(rows)) => rows.integer(node).map(|value| value as u64),
+        Some(View::Rows(rows)) => rows.cell(node),
         None => None,
     }
     .unwrap_or(0)
