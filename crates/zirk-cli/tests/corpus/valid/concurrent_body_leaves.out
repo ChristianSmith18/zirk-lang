@@ -21,6 +21,19 @@ caught inner body
 released other thunk
 released job of the cancelled
 timeout
+churned for an object 19
+boxed 0
+churned for a text 19
+text 0
+inner inside
+outer late branch
+cleanup before the wait
+churned round 0 19
+locked 1
+cleanup of held
+cleanup of other
+caught first
+suppressed held failed too
 released binding
 released job
 caught body
@@ -44,6 +57,19 @@ caught inner body
 released other thunk
 released job of the cancelled
 timeout
+churned for an object 19
+boxed 1
+churned for a text 19
+text 1
+inner inside
+outer late branch
+cleanup before the wait
+churned round 0 19
+locked 1
+cleanup of held
+cleanup of other
+caught first
+suppressed held failed too
 released binding
 released job
 caught body
@@ -67,3 +93,16 @@ caught inner body
 released other thunk
 released job of the cancelled
 timeout
+churned for an object 19
+boxed 2
+churned for a text 19
+text 2
+inner inside
+outer late branch
+cleanup before the wait
+churned round 0 19
+locked 1
+cleanup of held
+cleanup of other
+caught first
+suppressed held failed too
