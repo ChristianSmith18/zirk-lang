@@ -458,6 +458,22 @@ fn a_list_of_different_capturing_closures_says_why() {
 }
 
 #[test]
+fn a_static_method_that_receives_no_class_type_argument_cannot_name_it() {
+    let stderr = rejection_of(
+        "static-without-type-argument",
+        "class Box<T> {\n\
+         public construct() {}\n\
+         public static count(): Void { mut none: T? = null; }\n\
+         }\n",
+    );
+
+    assert!(
+        stderr.contains("static method `count` has no type argument for its class"),
+        "{stderr}"
+    );
+}
+
+#[test]
 fn a_valid_program_passes_check() {
     let path = corpus("valid").join("hello.zrk");
     let (success, stdout, stderr) = zirk_check(&path, "valid_hello");

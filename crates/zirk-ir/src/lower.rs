@@ -4237,9 +4237,6 @@ fn specialize_generic_static_methods(
         let Some(class_info) = checked.classes.get(owner as usize).cloned() else {
             continue;
         };
-        if !class_info.type_params.is_empty() {
-            continue;
-        }
         let Some(method_info) = class_info.method(&call.callable).cloned() else {
             continue;
         };
@@ -27361,8 +27358,29 @@ impl<'a> FunctionLowering<'a> {
         let callee = arguments
             .as_deref()
             .map(|types| generic_method_symbol(&class.name, &method.name, types, true))
-            .unwrap_or_else(|| static_method_symbol(&class.name, &method.name));
+            .unwrap_or_else(|| {
+                let owner = self.instance_being_lowered(class_id).unwrap_or(class_id);
+                static_method_symbol(&self.checked.classes[owner].name, &method.name)
+            });
         Some(self.emit(InstKind::Call { callee, args }, returns, span))
+    }
+
+    /// The instance of the generic class `class` whose body is being lowered:
+    /// its `static` methods exist once per instance.
+    fn instance_being_lowered(&self, class: usize) -> Option<usize> {
+        let params = &self.checked.classes[class].type_params;
+        if params.is_empty() {
+            return None;
+        }
+        let args: Vec<Type> = params
+            .iter()
+            .map(|parameter| self.type_substitution.get(parameter).copied())
+            .collect::<Option<_>>()?;
+        self.checked
+            .generic_instances
+            .iter()
+            .position(|instance| instance.class as usize == class && instance.args == args)
+            .map(|index| self.instance_base as usize + index)
     }
 
     /// Lowers `value.method(...)` where the receiver is reached by contract.

@@ -3031,6 +3031,10 @@ struct Checker<'a> {
     /// Type-parameter names in scope, innermost last: a class's own frame,
     /// then a generic method's or function's on top of it.
     type_param_scope: Vec<HashMap<String, u32>>,
+    /// The class type parameters that the `static` method being checked does
+    /// not receive, and where its body first names one.
+    unbound_type_params: Vec<u32>,
+    unbound_type_param_use: Option<Span>,
     /// The id already minted for a `TypeParam`, keyed by its span.
     ///
     /// A class's or function's signature is resolved twice — once to declare
@@ -4190,6 +4194,8 @@ impl<'a> Checker<'a> {
             type_params: Vec::new(),
             allow_generic_function_params: false,
             type_param_scope: Vec::new(),
+            unbound_type_params: Vec::new(),
+            unbound_type_param_use: None,
             type_param_ids: HashMap::new(),
             generic_instances: Vec::new(),
             contract_instances: Vec::new(),
@@ -13985,6 +13991,9 @@ impl<'a> Checker<'a> {
             let span = body.span;
             let outer_pending = std::mem::take(&mut self.pending_throws);
             self.current_throws = throws;
+            if method.is_static {
+                self.unbound_type_params = self.params_not_received(id as u32, &name);
+            }
             self.check_member_body(
                 class_type,
                 &method.params,
@@ -14006,10 +14015,64 @@ impl<'a> Checker<'a> {
                 },
             );
             self.report_uncaught_throws(span, &method.name.name);
+            self.report_unbound_type_param(span, &name);
             self.pending_throws = outer_pending;
             self.leave_type_params();
         }
         self.leave_type_params();
+    }
+
+    /// The type parameters of `class` that neither the parameters nor the
+    /// return type of its method `name` mention: a `static` call has no
+    /// instance to take them from.
+    fn params_not_received(&mut self, class: u32, name: &str) -> Vec<u32> {
+        let info = &self.classes[class as usize];
+        let params = info.type_params.clone();
+        let Some(method) = info.method(name) else {
+            return Vec::new();
+        };
+        let mut signature: Vec<Type> = method.params.iter().map(|p| p.ty).collect();
+        signature.push(method.returns);
+        let named = signature.into_iter().any(|ty| self.mentions(ty, &params));
+        if named { Vec::new() } else { params }
+    }
+
+    fn mentions(&mut self, ty: Type, params: &[u32]) -> bool {
+        let unknown: HashMap<u32, Type> = params.iter().map(|&id| (id, Type::UNKNOWN)).collect();
+        self.substitute(ty, &unknown) != ty
+    }
+
+    fn report_unbound_type_param(&mut self, body: Span, method: &str) {
+        let unbound = std::mem::take(&mut self.unbound_type_params);
+        let mut used = self.unbound_type_param_use.take();
+        if unbound.is_empty() {
+            return;
+        }
+        if used.is_none() {
+            let mut inside: Vec<(Span, Type)> = self
+                .expr_types
+                .iter()
+                .filter(|(at, _)| {
+                    at.file == body.file && at.start >= body.start && at.end <= body.end
+                })
+                .map(|(&at, &ty)| (at, ty))
+                .collect();
+            inside.sort_unstable_by_key(|(at, _)| (at.start, at.end));
+            used = inside
+                .into_iter()
+                .find(|&(_, ty)| self.mentions(ty, &unbound))
+                .map(|(at, _)| at);
+        }
+        if let Some(at) = used {
+            self.error(
+                codes::TYPE_MISMATCH,
+                at,
+                format!("static method `{method}` has no type argument for its class"),
+                "a static method knows the type parameters of its class only when its \
+                 parameters or return type name them",
+                Some("name it in the signature, or give the method a parameter of its own".into()),
+            );
+        }
     }
 
     /// Runs a member body with `this` and the parameters in scope.
@@ -17725,6 +17788,9 @@ impl<'a> Checker<'a> {
         }
 
         let base = if let Some(id) = self.lookup_type_param(&reference.name) {
+            if self.unbound_type_params.contains(&id) {
+                self.unbound_type_param_use.get_or_insert(reference.span);
+            }
             if let Some(parameter) = self.type_params.get(id as usize) {
                 self.record_semantic_reference(
                     reference.span,

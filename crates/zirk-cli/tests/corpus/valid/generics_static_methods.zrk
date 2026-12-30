@@ -1,0 +1,25 @@
+import { stdout } from std.io;
+
+fn same<V>(value: V): V { return value; }
+
+class Box<T> {
+    public inmut value: T;
+    public construct(value: T) {
+        this.value = value;
+    }
+    public static wrap(value: T): Box<T> { return Box<T>(value); }
+    public static pass(value: T): T { return same<T>(value); }
+    public static both(value: T): T { return Box.pass(value); }
+    public static count(): Int32 { return 7; }
+    public static other<U>(value: U): U { return same<U>(value); }
+    public copy(): T { return Box.wrap(Box.both(this.value)).value; }
+    public total(): Int32 { return Box.count() + Box.other(1); }
+}
+
+stdout.println(Box<String>("s").copy());
+stdout.println(Box<Int32>(2).copy());
+stdout.println(Box<List<Int32>>([1, 2]).copy().length);
+stdout.println(Box<String?>("n").copy());
+stdout.println(Box<Int32>(1).total());
+stdout.println(Box.count());
+stdout.println(Box.other("o"));
