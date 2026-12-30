@@ -459,7 +459,9 @@ fn normalize_indentation(source: &str) -> String {
                 .is_some_and(|previous| previous.trim_end().ends_with('='));
         let continuation = matches!(stack.last(), Some(b'(' | b'['));
         let pipe = trimmed.starts_with("|>");
-        let shift = pipes.len() + usize::from(pipe);
+        // A function type broken before its result.
+        let result_of_a_type = trimmed.starts_with("=>");
+        let shift = pipes.len() + usize::from(pipe || result_of_a_type);
         let indentation = if (continuation || triple_continuation) && !closing_delimiter {
             " ".repeat((depth + 1 + shift) * INDENT_WIDTH)
         } else {
@@ -780,7 +782,7 @@ fn token_gap(
         Comma | Semicolon | RParen | RBracket | Dot | QuestionDot | ColonColon
     ) || matches!(
         previous,
-        LParen | LBracket | Dot | QuestionDot | ColonColon | Hash | At
+        LParen | LBracket | Dot | QuestionDot | ColonColon | Hash | At | DotDotDot
     ) {
         return "";
     }
@@ -795,6 +797,7 @@ fn token_gap(
             && matches!(
                 keyword,
                 zirk_lexer::Keyword::Spawn
+                    | zirk_lexer::Keyword::Transfer
                     | zirk_lexer::Keyword::Is
                     | zirk_lexer::Keyword::Extends
                     | zirk_lexer::Keyword::Implements
@@ -2146,6 +2149,12 @@ mod tests {
     fn a_long_call_without_arguments_keeps_its_parentheses_together() {
         let source = "fn main(): Void {\n    return a_receiver_with_a_rather_long_name.and_another_long_name.a_method_that_takes_nothing_at_all_here();\n}\n";
         assert_eq!(format("empty.zrk", source).unwrap(), source);
+    }
+
+    #[test]
+    fn a_spread_and_a_transfer_stay_against_their_operand() {
+        let source = "fn all(...values: Int32): Void {\n    inmut q = [...values, ...values];\n    inmut { name, ...rest } = info;\n    inmut moved = transfer(file);\n    inmut decode: Fn(source: String)\n        => Int32;\n}\n";
+        assert_eq!(format("spread.zrk", source).unwrap(), source);
     }
 
     #[test]
