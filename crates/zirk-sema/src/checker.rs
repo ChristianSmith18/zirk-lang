@@ -29,6 +29,7 @@ mod contract_defaults;
 mod equality;
 mod explicit_type_args;
 mod failure_text;
+mod field_throws;
 mod lambda_context;
 mod loop_flow;
 mod native_memory;
@@ -3019,6 +3020,9 @@ struct Checker<'a> {
     /// *something* in this stretch of code throw a type nothing here
     /// catches" is answerable without tracking exactly which statement.
     pending_throws: Vec<Type>,
+    /// What the tasks spawned in the scope being checked throw. A `try` around
+    /// the `spawn` does not receive it: it leaves where the scope closes.
+    spawned_throws: Vec<Type>,
     /// What each collection operation throws because of the function it was
     /// given: the type, the argument, the operation and the function's name.
     /// Only the diagnostic of an uncovered one reads it.
@@ -4198,6 +4202,7 @@ impl<'a> Checker<'a> {
             recursive_binding: None,
             current_throws: Vec::new(),
             pending_throws: Vec::new(),
+            spawned_throws: Vec::new(),
             callback_throws: Vec::new(),
             pending_jobs: Vec::new(),
             discharged_jobs: HashSet::new(),
@@ -13934,8 +13939,10 @@ impl<'a> Checker<'a> {
         // so `this` is not in scope for them.
         let previous_this = self.this_type;
         self.this_type = None;
+        let mut throwing_fields = Vec::new();
         for field in &decl.fields {
             if let Some(default) = &field.default {
+                let outer_pending = std::mem::take(&mut self.pending_throws);
                 let expected = self.resolve_type(&field.ty);
                 let previous_expected = self.expected_type;
                 self.expected_type = Some(expected);
@@ -13944,8 +13951,13 @@ impl<'a> Checker<'a> {
                 if !actual.is_unknown() {
                     self.expect_assignable(expected, actual, default.span(), "the default value");
                 }
+                let thrown = std::mem::replace(&mut self.pending_throws, outer_pending);
+                if !thrown.is_empty() {
+                    throwing_fields.push((field, thrown));
+                }
             }
         }
+        self.require_field_throws(id, decl, &throwing_fields);
         self.this_type = previous_this;
 
         for (constructor_index, constructor) in decl.constructors.iter().enumerate() {
@@ -19880,6 +19892,8 @@ impl<'a> Checker<'a> {
             .map(|s| s.throws.clone())
             .unwrap_or_default();
         let outer_pending = std::mem::take(&mut self.pending_throws);
+        // The top-level statements of the entry file are a scope of their own.
+        let outer_spawned = std::mem::take(&mut self.spawned_throws);
         let outer_main_scope = self.in_main_scope;
         self.in_main_scope = zirk_ast::is_entry_body(&f.name.name);
 
@@ -19976,6 +19990,8 @@ impl<'a> Checker<'a> {
             self.functions.insert(f.name.name.clone(), updated);
         }
 
+        let spawned = std::mem::replace(&mut self.spawned_throws, outer_spawned);
+        self.pending_throws.extend(spawned);
         self.report_uncaught_throws(f.body.span, &f.name.name);
         self.pending_throws = outer_pending;
         self.in_main_scope = outer_main_scope;
@@ -20213,9 +20229,10 @@ impl<'a> Checker<'a> {
         // --- Check the branch bindings in dependency order ----------------
         let locals_at_entry = self.local_class_names.len();
         self.local_class_marks.push(locals_at_entry);
-        // Every branch's unhandled exception is caught by this scope, not by
-        // the enclosing function (`concurrent-scopes`, "Structured failure").
+        // What escapes a branch, the block's own included, leaves where the
+        // block closes, so it is an ordinary throw at that point.
         let outer_pending = std::mem::take(&mut self.pending_throws);
+        let outer_spawned = std::mem::take(&mut self.spawned_throws);
 
         let binding_statement: HashSet<usize> = scope
             .bindings
@@ -20264,7 +20281,10 @@ impl<'a> Checker<'a> {
 
         self.local_class_names.truncate(locals_at_entry);
         self.local_class_marks.pop();
-        self.pending_throws = outer_pending;
+        let escaping = std::mem::replace(&mut self.pending_throws, outer_pending);
+        self.pending_throws.extend(escaping);
+        let spawned = std::mem::replace(&mut self.spawned_throws, outer_spawned);
+        self.pending_throws.extend(spawned);
 
         // --- Must-use: collected here, reported where the name ends -------
         for binding in &scope.bindings {
@@ -25183,9 +25203,8 @@ impl<'a> Checker<'a> {
         let enclosing_return = self.current_return;
         let outer_flow = self.flow_state.checkpoint();
         let enclosing_depth = self.begin_capture_scope();
-        // A branch's unhandled exception is caught by its scope
-        // (`concurrent-scopes`, "Structured failure"), not by the enclosing
-        // function — so it must not add to that function's throws obligation.
+        // What the task throws leaves where its scope closes, not at the
+        // `spawn`, so it is kept apart from what a `try` here would receive.
         let outer_pending = std::mem::take(&mut self.pending_throws);
         // A branch body is its own function context: a `return` inside it is
         // the branch's, not the enclosing function's — so it stays out of
@@ -25203,7 +25222,8 @@ impl<'a> Checker<'a> {
             }
         };
         self.inferred_returns = outer_inferred;
-        self.pending_throws = outer_pending;
+        let thrown = std::mem::replace(&mut self.pending_throws, outer_pending);
+        self.spawned_throws.extend(thrown);
         let captures = self.finish_capture_scope(enclosing_depth);
         self.flow_state.restore(outer_flow);
         self.current_function = enclosing_function;

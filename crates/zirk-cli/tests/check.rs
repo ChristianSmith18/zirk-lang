@@ -3580,3 +3580,12 @@ fn a_lambda_whose_types_nothing_gives_is_rejected() {
         "got: {stderr}"
     );
 }
+
+#[test]
+fn a_top_level_task_failure_that_nothing_handles_is_rejected() {
+    let path = corpus("invalid").join("uncaught_task_failure.zrk");
+    let (success, _, stderr) = zirk_check(&path, "uncaught_task_failure");
+
+    assert!(!success);
+    assert!(stderr.contains("E0434"), "got: {stderr}");
+}

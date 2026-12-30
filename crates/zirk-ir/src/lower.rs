@@ -40874,11 +40874,6 @@ impl<'a> FunctionLowering<'a> {
         Some(self.emit(InstKind::Load(result), target_type, span))
     }
 
-    /// Lowers `cond ? a : b`.
-    ///
-    /// The same shape as the `if` expression — two blocks writing one slot —
-    /// because it means the same thing. What it does not share is the branches
-    /// being blocks: here they are expressions, so there is nothing to scope.
     /// The type of a ternary, and whether its sides have to be converted to
     /// it: a `null` side, or one that is optional when the other is not,
     /// only has a type together with the other.
@@ -40906,6 +40901,11 @@ impl<'a> FunctionLowering<'a> {
         (self.ir_type(*ty), true)
     }
 
+    /// Lowers `cond ? a : b`.
+    ///
+    /// The same shape as the `if` expression — two blocks writing one slot —
+    /// because it means the same thing. What it does not share is the branches
+    /// being blocks: here they are expressions, so there is nothing to scope.
     fn lower_ternary(&mut self, expr: &ast::TernaryExpr, span: Span) -> Operand {
         let (ty, converts) = self.choice_type(expr);
         let never = |side: &ast::Expr| {
