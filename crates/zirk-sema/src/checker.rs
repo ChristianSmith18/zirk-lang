@@ -27,6 +27,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 mod contract_defaults;
 mod equality;
+mod explicit_type_args;
 mod failure_text;
 mod loop_flow;
 mod native_memory;
@@ -37409,6 +37410,7 @@ impl<'a> Checker<'a> {
     #[allow(clippy::nonminimal_bool)]
     fn check_call(&mut self, expr: &CallExpr, expected: Option<Type>) -> Type {
         self.record_pipeline_intrinsic(expr);
+        let expected = self.written_construction_type(expr).or(expected);
         if let Some(ty) = self.check_testing_call(expr) {
             return ty;
         }

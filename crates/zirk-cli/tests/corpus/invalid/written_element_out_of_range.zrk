@@ -1,0 +1,5 @@
+// The values given to a constructor have to fit its written type arguments.
+fn main(): Void {
+    inmut bytes = List<Int8>(200);
+}
+main();
