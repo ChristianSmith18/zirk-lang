@@ -57,6 +57,8 @@ Concurrency:
 - An exception thrown by a statement of a `concurrent` block cancels its branches
   and waits for their cleanup before it leaves; `return`, `break` and `continue`
   wait for the branches.
+- A program whose tasks can never be woken ends with status 70 and a line that
+  says how many tasks wait and on what, instead of aborting.
 - An error a service or a detached task does not handle is always reported, with
   its class and message. A service that returns while nothing is stopping it
   counts as failed.
