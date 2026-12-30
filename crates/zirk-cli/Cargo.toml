@@ -45,7 +45,7 @@ http.workspace = true
 # uses: registries trust the platform store or explicitly configured roots.
 # `_ring` is the crypto provider that feature selects; the exact pin covers it.
 ureq = { version = "=3.5.0", default-features = false, features = ["rustls-no-provider", "_ring", "platform-verifier"] }
-signal-hook = "0.3"
+signal-hook = "0.4"
 
 [dev-dependencies]
 bytes = "1"
