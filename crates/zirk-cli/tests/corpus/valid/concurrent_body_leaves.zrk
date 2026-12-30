@@ -195,6 +195,100 @@ fn a_cancelled_owner(): Void {
     }
 }
 
+class Box {
+    public text: String;
+
+    construct(text: String) { this.text = text; }
+}
+
+// Allocates and suspends while the body is already returning.
+fn churn(name: String): Int64 {
+    for turn in 0 .. 20 {
+        inmut kept = Box(name + " " + turn.to_string());
+        Timer.sleep(1ms);
+        if turn == 19 { stdout.println("churned " + kept.text); }
+    }
+    return 1;
+}
+
+fn returns_an_object(n: Int64): Box {
+    concurrent {
+        _ = spawn churn("for an object");
+        if true { return Box("boxed " + n.to_string()); }
+    }
+    return Box("after");
+}
+
+fn returns_a_text(n: Int64): String {
+    concurrent {
+        _ = spawn churn("for a text");
+        if true { return "text " + n.to_string(); }
+    }
+    return "after";
+}
+
+fn fails_later(): Int64 throws Boom {
+    Timer.sleep(3ms);
+    return fail("late branch");
+}
+
+// The catch inside the block guards its own statements: a `return` through it
+// leaves the branch's failure to the block.
+fn returns_past_a_catch(): String throws Boom {
+    concurrent {
+        _ = spawn fails_later();
+        try {
+            _ = fail("inside");
+        } catch Boom(e) {
+            stdout.println("inner " + e.message());
+        }
+        try {
+            return "not returned";
+        } catch Boom(e) {
+            stdout.println("not the inner catch");
+        }
+    }
+    return "after";
+}
+
+fn breaks_past_cleanup(): Void {
+    mut lock: Mutex<Int64> = Mutex(0);
+    for round in 0 .. 3 {
+        concurrent {
+            _ = spawn churn("round " + round.to_string());
+            try {
+                _ = lock.with((value: Int64): Int64 => {
+                    value = value + 1;
+                    return value;
+                });
+                break;
+            } finally {
+                stdout.println("cleanup before the wait");
+            }
+        }
+    }
+    stdout.println("locked " + lock.with((value: Int64): Int64 => value).to_string());
+}
+
+fn quick_failure(): Int64 throws Boom {
+    return fail("first");
+}
+
+// The first failure is the one thrown; the others are suppressed by it.
+fn siblings_fail_too(): Void {
+    try {
+        concurrent {
+            _ = spawn fails_when_cancelled("held");
+            _ = spawn fails_when_cancelled("other");
+            _ = spawn quick_failure();
+        }
+    } catch Boom(e) {
+        stdout.println("caught " + e.message());
+        inmut other = e.suppressed();
+        if other != null { stdout.println("suppressed " + other.message()); }
+    }
+}
+
 fn main(): Void {
     for round in 0 .. 3 {
         a_statement_throws();
@@ -206,6 +300,15 @@ fn main(): Void {
         a_branch_is_under_its_shield();
         nested();
         a_cancelled_owner();
+        stdout.println(returns_an_object(round).text);
+        stdout.println(returns_a_text(round));
+        try {
+            stdout.println(returns_past_a_catch());
+        } catch Boom(e) {
+            stdout.println("outer " + e.message());
+        }
+        breaks_past_cleanup();
+        siblings_fail_too();
     }
 }
 
