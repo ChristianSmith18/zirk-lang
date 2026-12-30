@@ -442,17 +442,14 @@ fn a_constructor_cannot_assign_its_strict_field() {
 }
 
 #[test]
-fn a_list_of_different_capturing_closures_says_why() {
+fn a_list_of_closures_of_different_shapes_is_rejected() {
     let stderr = rejection_of(
-        "list-of-capturing-closures",
+        "list-of-different-shapes",
         "inmut k = 1;\n\
-         inmut a: List<Fn(Int32) => Int32> = [(n: Int32): Int32 => n + k];\n",
+         inmut a = [(n: Int32): Int32 => n + k, (n: Int32): String => \"x\"];\n",
     );
 
-    assert!(
-        stderr.contains("a closure that captures cannot be an element here"),
-        "{stderr}"
-    );
+    assert!(stderr.contains("collection element has type"), "{stderr}");
 }
 
 #[test]

@@ -136,8 +136,12 @@ Current high-impact delivery limits include:
 
 - `Fn(P...) => R` is parseable, type-checked, and lowered in every position
   (Phase 4d). A named function, capture-less lambda, or captured closure works
-  as a callable value, including return, local assignment, field storage, and
-  parameter passing. `.clone()` on callables is supported when every captured
+  as a callable value, including return, local assignment, field storage,
+  collection elements, and parameter passing. One position, and one collection,
+  holds closures of the same signature whatever each of them captures. An
+  explicit generic argument naming a callable type does not yet accept a
+  capturing closure (`Box<Fn(Int32) => Int32>(closure)` is rejected by the
+  checker). `.clone()` on callables is supported when every captured
   value is `Clone`, producing an independent capture block, and capture blocks
   are GC-tracked.
 - Phase 4a–4c implement expected errors, explicit exceptions, and single- and

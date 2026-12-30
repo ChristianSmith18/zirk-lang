@@ -344,6 +344,10 @@ The checker SHALL infer the type of a lambda from its parameters and its body, S
 - **WHEN** the body of a lambda attempts to reassign a captured variable from the enclosing scope
 - **THEN** a diagnostic indicating that the capture is immutable is emitted
 
+#### Scenario: Closures with different captures share a position
+- **WHEN** closures of one signature that capture different values are returned by one function, or stored in one field or one collection declared with that `Fn` type
+- **THEN** the check succeeds and each call runs with the captures of the closure it calls
+
 ### Requirement: Exhaustiveness of `match`
 
 The checker SHALL require every `match` over an `enum` to cover all its constructors, or include the `_` wildcard. `match` over types without a closed set of values SHALL require the `_` wildcard as the final arm.

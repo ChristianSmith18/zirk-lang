@@ -19989,8 +19989,10 @@ impl<'a> Checker<'a> {
     /// one body's captures, so a same-shaped but capture-less value must get a
     /// fresh id rather than alias onto it.
     fn intern_fn_type(&mut self, fn_type: FnType) -> u32 {
-        if let Some(index) = self.fn_types.iter().position(|f| *f == fn_type)
-            && self.capturing_lambda_span(index as u32).is_none()
+        if let Some(index) =
+            self.fn_types.iter().enumerate().position(|(id, f)| {
+                *f == fn_type && self.capturing_lambda_span(id as u32).is_none()
+            })
         {
             return index as u32;
         }
@@ -24542,6 +24544,16 @@ impl<'a> Checker<'a> {
             return;
         }
 
+        // A second closure that captures: the function returns any closure of
+        // the signature, not the one that was returned first.
+        if let Base::Function(actual_id) = actual.base
+            && self.capturing_lambda_span(actual_id).is_some()
+            && let Some(shared) = self.shared_closure_type(self.current_return, actual)
+        {
+            self.current_return = shared;
+            return;
+        }
+
         // A capturing closure that either targets an already-adopted,
         // *different* literal, or was not written directly here (reached
         // through a variable), gets the dedicated diagnostic instead of the
@@ -24550,6 +24562,7 @@ impl<'a> Checker<'a> {
         if let Base::Function(actual_id) = actual.base
             && self.capturing_lambda_span(actual_id).is_some()
             && self.callable_assignable(self.current_return, actual)
+            && !self.holds_any_closure(self.current_return)
         {
             self.error(
                 codes::AMBIGUOUS_CAPTURING_CALLABLE,
@@ -27383,19 +27396,8 @@ impl<'a> Checker<'a> {
                 element = item_element;
             } else if !item_element.is_unknown() && !union_member && !element.accepts(item_element)
             {
-                if self.clashes_over_captures(element, item_element) {
-                    self.error(
-                        codes::TYPE_MISMATCH,
-                        item.span(),
-                        "a closure that captures cannot be an element here",
-                        "each closure that captures has a type of its own, and the elements \
-                         of a collection share one",
-                        Some(
-                            "use closures that capture nothing and pass the value as a \
-                             parameter, or store objects that hold it"
-                                .into(),
-                        ),
-                    );
+                if let Some(shared) = self.shared_closure_type(element, item_element) {
+                    element = shared;
                 } else {
                     let found = self.name(item_element);
                     let wanted = self.name(element);
@@ -27414,6 +27416,29 @@ impl<'a> Checker<'a> {
         } else {
             Type::of(Base::Array(self.intern_array_type(element)))
         }
+    }
+
+    /// Whether a position of type `expected` holds any closure of its
+    /// signature. A position that took the type of one capturing literal is
+    /// laid out for that literal alone.
+    fn holds_any_closure(&self, expected: Type) -> bool {
+        matches!(expected.base, Base::Function(id) if self.capturing_lambda_span(id).is_none())
+    }
+
+    /// The function type that two elements share when they differ only in
+    /// what they capture.
+    fn shared_closure_type(&mut self, left: Type, right: Type) -> Option<Type> {
+        if !self.clashes_over_captures(left, right)
+            || !self.callable_assignable(left, right)
+            || !self.callable_assignable(right, left)
+        {
+            return None;
+        }
+        let Base::Function(id) = left.base else {
+            return None;
+        };
+        let shape = self.fn_types[id as usize].clone();
+        Some(left.with_base(Base::Function(self.intern_fn_type(shape))))
     }
 
     /// Whether two function types differ because one of them belongs to a
@@ -43499,7 +43524,9 @@ impl<'a> Checker<'a> {
                 let Base::Function(actual_id) = actual.base else {
                     unreachable!("checked by the guard above")
                 };
-                if self.capturing_lambda_span(actual_id).is_none() {
+                if self.capturing_lambda_span(actual_id).is_none()
+                    || self.holds_any_closure(expected)
+                {
                     return;
                 }
                 self.error(

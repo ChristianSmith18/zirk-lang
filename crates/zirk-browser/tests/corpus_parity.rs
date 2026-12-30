@@ -32,6 +32,7 @@ const EXCLUDED: &[(&str, &str)] = &[
         "background_error_handler_receives_throwable",
         "managed background work",
     ),
+    ("capturing_closures_once", "type Mutex"),
     ("evaluated_once_channels", "type Channel"),
     ("std_system", "instruction FilesystemCall"),
     ("sync_barrier", "type Job"),

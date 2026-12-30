@@ -1,0 +1,84 @@
+import { stdout } from std.io;
+
+class Label {
+    public text: String;
+
+    construct(text: String) { this.text = text; }
+}
+
+class Holder {
+    public action: Fn(Int32) => Int32;
+
+    construct(action: Fn(Int32) => Int32) { this.action = action; }
+}
+
+fn adder(by: Int32): Fn(Int32) => Int32 { return (value: Int32) => value + by; }
+
+fn tagged(name: String): Fn(Int32) => String {
+    inmut label = Label(name);
+    return (value: Int32): String => label.text + " " + value.to_string();
+}
+
+fn pick(double: Boolean, by: Int32): Fn(Int32) => Int32 {
+    if double { return (value: Int32): Int32 => value * by; }
+    return (value: Int32): Int32 => value - by;
+}
+
+fn twice(action: Fn(Int32) => Int32): Int32 { return action(action(1)); }
+
+fn nested(by: Int32): Fn(Int32) => Fn(Int32) => Int32 {
+    return (first: Int32): Fn(Int32) => Int32 => adder(by + first);
+}
+
+fn run(): Void {
+    mut list: List<Fn(Int32) => Int32> = [adder(1), adder(2)];
+    list.add(adder(5));
+    for f in list { stdout.println(f(10)); }
+
+    inmut by = 3;
+    inmut plus = (value: Int32): Int32 => value + by;
+    list.add(plus);
+    list[0] = (value: Int32): Int32 => value * by;
+    stdout.println(list[0](2));
+    stdout.println(list[3](2));
+
+    inmut mixed = [plus, (value: Int32): Int32 => value - by, adder(7)];
+    for g in mixed { stdout.println(g(10)); }
+
+    mut map: Map<String, Fn(Int32) => Int32> = Map();
+    map.set("plus", plus);
+    stdout.println(map["plus"](4));
+
+    mut current: Fn(Int32) => Int32 = (value: Int32): Int32 => value;
+    current = plus;
+    stdout.println(current(1));
+
+    inmut holder = Holder(plus);
+    inmut held = holder.action;
+    stdout.println(held(1));
+    stdout.println(twice(held));
+    stdout.println(twice(adder(3)));
+
+    stdout.println(pick(true, 3)(10));
+    stdout.println(pick(false, 3)(10));
+    stdout.println(nested(1)(2)(3));
+
+    inmut make = (step: Int32): Fn(Int32) => Int32 => (value: Int32) => value + step;
+    stdout.println(make(3)(4));
+
+    mut names: List<Fn(Int32) => String> = [];
+    for i in 0 .. 20 { names.add(tagged("closure " + i.to_string())); }
+    stdout.println(names[0](1));
+    stdout.println(names[19](2));
+}
+
+run();
+
+fn choose(first: Boolean, by: Int32): Fn(Int32) => Int32 {
+    inmut kept = (value: Int32): Int32 => value + by;
+    if first { return kept; }
+    return (value: Int32): Int32 => value - by;
+}
+
+stdout.println(choose(true, 2)(10));
+stdout.println(choose(false, 2)(10));

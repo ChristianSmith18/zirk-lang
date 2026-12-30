@@ -1,0 +1,8 @@
+import { stdout } from std.io;
+import { Once } from std.sync;
+
+fn doubled(by: Int32): Fn() => Int32 { return () => by * 2; }
+
+mut jobs: List<Fn() => Int32> = [doubled(1), doubled(21)];
+mut once: Once<Int32> = Once();
+stdout.println(once.get_or_init(jobs[1], (value: Int32): Int32 => value));

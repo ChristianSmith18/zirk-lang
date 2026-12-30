@@ -9069,13 +9069,8 @@ fn valid_generic_inference_from_a_closure_argument() {
 }
 
 #[test]
-fn invalid_two_differently_captured_closures_in_one_return_type() {
-    // Design D14: a `Fn(...) => R` return type only accepts a *single*
-    // capturing closure literal — two different `return`s, each with its
-    // own captures, would need the captures boxed behind a uniform
-    // representation this pass does not build (design D13). Rejected with a
-    // dedicated diagnostic, not a generic `TYPE_MISMATCH`.
-    let output = rejected(
+fn a_return_type_holds_closures_that_capture_different_values() {
+    accepted(
         "fn make(pick: Boolean): Fn() => Int32 {
              mut a = 1;
              mut b = 2;
@@ -9085,10 +9080,6 @@ fn invalid_two_differently_captured_closures_in_one_return_type() {
              return (): Int32 => b;
          }
          fn main(): Void { }",
-    );
-    assert!(
-        output.contains(codes::AMBIGUOUS_CAPTURING_CALLABLE.as_str()),
-        "{output}"
     );
 }
 

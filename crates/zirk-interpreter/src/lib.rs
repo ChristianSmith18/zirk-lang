@@ -10126,6 +10126,9 @@ impl<'module> Interpreter<'module> {
                 )
                 .map(Value::Heap)
                 .map_err(ExecutionFault::Limit),
+            // A function value has no default, but a literal fills every slot
+            // of the array it allocates before any is read.
+            IrType::Callable(_) => Ok(Value::Undefined),
             // `Duration` and the civil temporals are plain integers at this
             // level (`Int64` nanos/days), covered by `Int` above. `Char`,
             // aggregates and managed references have no implicit default —
