@@ -2800,6 +2800,31 @@ pub fn service_failed_current() -> Result<(), ServiceError> {
     with_exec(|exec| exec.service_failed(task))
 }
 
+/// Why the service callback that just returned should not have: `0` when the
+/// application is stopping it, `1` before `ready()`, `2` after.
+pub(crate) fn service_returned_current() -> i32 {
+    let Some(task) = CURRENT_TASK.get() else {
+        return 0;
+    };
+    with_exec(|exec| {
+        let Some(&id) = exec.service_tasks.get(&task) else {
+            return 0;
+        };
+        let stopping = exec
+            .registry
+            .get(task)
+            .is_some_and(|tcb| tcb.cancel_requested);
+        if stopping {
+            return 0;
+        }
+        match exec.services.service_state(id) {
+            Ok(ServiceState::Starting) => 1,
+            Ok(ServiceState::Ready) => 2,
+            _ => 0,
+        }
+    })
+}
+
 /// An exception that cancellation takes precedence over. A service that is
 /// being stopped has nobody else to take it.
 pub(crate) fn offer_pending_exception_current() {

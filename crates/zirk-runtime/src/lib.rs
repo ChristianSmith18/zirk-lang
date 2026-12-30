@@ -974,6 +974,13 @@ pub unsafe extern "C" fn zirk_rt_set_failure_report(report: executor::FailureRep
     executor::set_failure_report(report);
 }
 
+/// Why the service callback that just returned should not have; see
+/// `executor::service_returned_current`.
+#[unsafe(no_mangle)]
+pub extern "C" fn zirk_rt_service_returned_current() -> i32 {
+    executor::service_returned_current()
+}
+
 /// Offers the pending exception, which cancellation is about to discard. It
 /// stays pending.
 #[unsafe(no_mangle)]
