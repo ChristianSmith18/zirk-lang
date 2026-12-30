@@ -14978,3 +14978,18 @@ fn invalid_timer_outside_a_concurrent_scope() {
         );
     }
 }
+
+#[test]
+fn a_choice_between_a_function_and_null_is_rejected() {
+    for body in [
+        "inmut f = true ? ((x: Int32): Int32 => x) : null;",
+        "inmut f = if true { (x: Int32): Int32 => x; } else { null; };",
+        "inmut f = match 1 { 1 => (x: Int32): Int32 => x, _ => null };",
+    ] {
+        let report = rejected(&in_main(body));
+        assert!(
+            report.contains("a function cannot be `null`"),
+            "{body}: {report}"
+        );
+    }
+}

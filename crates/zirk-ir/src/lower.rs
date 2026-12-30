@@ -40879,18 +40879,39 @@ impl<'a> FunctionLowering<'a> {
     /// The same shape as the `if` expression — two blocks writing one slot —
     /// because it means the same thing. What it does not share is the branches
     /// being blocks: here they are expressions, so there is nothing to scope.
+    /// The type of a ternary, and whether its sides have to be converted to
+    /// it: a `null` side, or one that is optional when the other is not,
+    /// only has a type together with the other.
+    fn choice_type(&self, expr: &ast::TernaryExpr) -> (IrType, bool) {
+        let written_null = matches!(*expr.when_true, ast::Expr::Null(_))
+            || matches!(*expr.when_false, ast::Expr::Null(_));
+        if !written_null {
+            let when_true = self.type_of(&expr.when_true, expr.when_true.span());
+            // `Never` contributes nothing at the join, so the other side
+            // gives the type.
+            if when_true == IrType::Never {
+                let when_false = self.type_of(&expr.when_false, expr.when_false.span());
+                return (when_false, false);
+            }
+            let when_false = self.type_of(&expr.when_false, expr.when_false.span());
+            if when_false == when_true || when_false == IrType::Never {
+                return (when_true, false);
+            }
+        }
+        let ty = self
+            .checked
+            .expr_types
+            .get(&expr.span)
+            .expect("the checker records the type of every ternary");
+        (self.ir_type(*ty), true)
+    }
+
     fn lower_ternary(&mut self, expr: &ast::TernaryExpr, span: Span) -> Operand {
-        // `Never` contributes nothing at the join (`Type::unify`'s own
-        // treatment of it, roadmap Phase 4a) — `cond ? 5 : fatalError(...)`
-        // is `Int32`, not `Never`, so the result's own type comes from
-        // whichever branch is not the diverging one.
-        let true_ty = self.type_of(&expr.when_true, expr.when_true.span());
-        let false_ty = self.type_of(&expr.when_false, expr.when_false.span());
-        let ty = if true_ty == IrType::Never {
-            false_ty
-        } else {
-            true_ty
+        let (ty, converts) = self.choice_type(expr);
+        let never = |side: &ast::Expr| {
+            !matches!(side, ast::Expr::Null(_)) && self.type_of(side, side.span()) == IrType::Never
         };
+        let (true_diverges, false_diverges) = (never(&expr.when_true), never(&expr.when_false));
         let result = self.declare_slot("<ternary>", ty, span);
 
         let condition = self.lower_expr(&expr.condition);
@@ -40911,21 +40932,29 @@ impl<'a> FunctionLowering<'a> {
         // `Terminator::Unreachable`, so there is nothing to store and no
         // join to reach from here.
         self.current = then_block;
-        if true_ty == IrType::Never {
+        if true_diverges {
             let _ = self.lower_expr(&expr.when_true);
             self.terminate(Terminator::Unreachable);
         } else {
-            let value = self.lower_expr(&expr.when_true);
+            let value = if converts {
+                self.lower_expr_as(&expr.when_true, ty)
+            } else {
+                self.lower_expr(&expr.when_true)
+            };
             self.emit_effect(InstKind::Store(result, value), span);
             self.terminate(Terminator::Jump(continue_block));
         }
 
         self.current = else_block;
-        if false_ty == IrType::Never {
+        if false_diverges {
             let _ = self.lower_expr(&expr.when_false);
             self.terminate(Terminator::Unreachable);
         } else {
-            let value = self.lower_expr(&expr.when_false);
+            let value = if converts {
+                self.lower_expr_as(&expr.when_false, ty)
+            } else {
+                self.lower_expr(&expr.when_false)
+            };
             self.emit_effect(InstKind::Store(result, value), span);
             self.terminate(Terminator::Jump(continue_block));
         }
@@ -44661,19 +44690,25 @@ impl<'a> FunctionLowering<'a> {
             // (roadmap Phase 7); a `String` slice stays `String`.
             ast::Expr::Slice(e) => self.type_of(&e.receiver, e.receiver.span()),
             ast::Expr::This(_) | ast::Expr::Super(_) => self.slot_type(self.lookup_slot("this")),
-            ast::Expr::Ternary(e) => {
-                let true_ty = self.type_of(&e.when_true, e.when_true.span());
-                if true_ty != IrType::Never {
-                    true_ty
-                } else {
-                    self.type_of(&e.when_false, e.when_false.span())
-                }
-            }
+            ast::Expr::Ternary(e) => self.choice_type(e).0,
             // Both forms yield the type of the operand they update.
             ast::Expr::Increment(e) => self.slot_type(self.lookup_slot(e.target.name())),
             ast::Expr::Match(e) => self.arm_value_type(e),
             ast::Expr::Variant(_) => IrType::Int(IntWidth::I32),
             ast::Expr::Println(_) => IrType::Void,
+            // A lambda that captures nothing has the type of every value of
+            // its shape, which is what lets it be one side of a choice. One
+            // that captures has its own, and never unifies with another.
+            ast::Expr::Lambda(lambda)
+                if self
+                    .checked
+                    .lambdas
+                    .get(&lambda.span)
+                    .is_some_and(|info| info.captures.is_empty()) =>
+            {
+                let shape = self.checked.lambdas[&lambda.span].fn_type;
+                self.ir_type(Type::of(Base::Function(shape)))
+            }
             // A lambda's type is the closure layout it produced, which only
             // exists once it has been lowered: the caller asks the value.
             ast::Expr::Tuple(_) => {
