@@ -30,11 +30,13 @@ fn show(id: Int64, name: String, small: UInt8, count: Int32?): Void throws JsonC
         "a \"key\"\n": -1, on: id > 0, text: "é\t\"\\{name}", none: maybe(false), some: maybe(true),
         inner: { id: id, deep: { on: false } },
     };
-    inmut direct = JSON.stringify({
+    inmut direct = JSON.stringify(
+        {
         id: id, name: name, small: small, count: count, big: big,
         "a \"key\"\n": -1, on: id > 0, text: "é\t\"\\{name}", none: maybe(false), some: maybe(true),
         inner: { id: id, deep: { on: false } },
-    });
+    },
+    );
     stdout.println(direct);
     stdout.println(direct == JSON.stringify(made));
 }
@@ -48,7 +50,10 @@ fn check(): Void throws JsonConversionError {
     stdout.println(JSON.stringify({ word: word, changed: change(word) }));
     // Nothing is written when a value throws.
     try {
-        stdout.println(JSON.stringify({ first: say("first", 1), second: fail(), third: say("third", 3) }));
+        stdout.println(JSON.stringify({ first: say("first", 1), second: fail(), third: say(
+                "third",
+                3,
+            ) }));
     } catch JsonConversionError(error) { stdout.println(error.message()); }
     // These are made first: a name that repeats, one that is computed, a spread,
     // and values that hold others.
@@ -62,7 +67,7 @@ fn check(): Void throws JsonConversionError {
         stdout.println(JSON.stringify({ wrong: huge * huge }));
     } catch JsonConversionError(error) { stdout.println(error.message()); }
     mut total: Int32 = 0;
-    for index in 0..2000 {
+    for index in 0 .. 2000 {
         total += JSON.stringify({ id: index, name: "user-{index}", active: index % 2 == 0 }).length;
     }
     stdout.println(total);

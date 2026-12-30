@@ -69,7 +69,7 @@ fn check(): Void {
     inmut derived = Derived("label", "extra");
     stdout.println("[{derived.label}] [{derived.extra}]");
     mut kept: List<Base> = List();
-    for index in 0..5000 { kept.add(Base("n{index}")); }
+    for index in 0 .. 5000 { kept.add(Base("n{index}")); }
     stdout.println(kept[0].label, kept[4999].label);
 }
 

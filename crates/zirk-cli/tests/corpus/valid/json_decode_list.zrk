@@ -58,7 +58,7 @@ fn show(document: String, codec: JSONCodec<Sale>): Void {
 fn check(): Void throws JsonConversionError {
     inmut codec = Sale(0, "", untagged(), null);
     inmut document = "[\{\"id\":1,\"city\":\"Ñuñoa\",\"tags\":[\"a\\n\",\"b\"],\"note\":null\},"
-        + " \{\"note\":\"tw\\u00f6\",\"other\":[1,\{\}],\"tags\":[],\"city\":\"\",\"id\":-2\}]";
+    + " \{\"note\":\"tw\\u00f6\",\"other\":[1,\{\}],\"tags\":[],\"city\":\"\",\"id\":-2\}]";
     show(document, codec);
     show(document, Fixed());
     show("[]", codec);
