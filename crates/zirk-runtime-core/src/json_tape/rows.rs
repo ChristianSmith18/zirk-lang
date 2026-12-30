@@ -194,8 +194,17 @@ impl Cells {
     }
 
     fn extend(&mut self, cells: &[u64]) {
-        for &cell in cells {
-            self.push(cell);
+        match self.pages.last_mut() {
+            Some(page) if page.len() + cells.len() * CELL <= PAGE_BYTES => {
+                for cell in cells {
+                    page.extend_from_slice(&cell.to_le_bytes());
+                }
+            }
+            _ => {
+                for &cell in cells {
+                    self.push(cell);
+                }
+            }
         }
     }
 
@@ -262,7 +271,7 @@ pub fn read_rows(
     }
     let mut table = Table {
         members: classes.iter().map(|_| Vec::new()).collect(),
-        classes,
+        classes: &classes,
         open_cells: Vec::new(),
         others: Cells::default(),
     };
@@ -327,7 +336,7 @@ type Member = ((u32, u32), Option<usize>);
 
 /// What is known while a document is read.
 struct Table<'a> {
-    classes: Vec<Class<'a>>,
+    classes: &'a [Class<'a>],
     /// The members that the last object of each class had.
     members: Vec<Vec<Member>>,
     /// The cells of the objects and lists that did not end yet.
@@ -340,9 +349,7 @@ impl Table<'_> {
     /// stands for them.
     fn close(&mut self, start: usize) -> u64 {
         let at = self.others.len() as u64 | OTHER;
-        for &cell in &self.open_cells[start..] {
-            self.others.push(cell);
-        }
+        self.others.extend(&self.open_cells[start..]);
         self.open_cells.truncate(start);
         at
     }
@@ -402,8 +409,8 @@ impl Reader<'_> {
     ) -> Option<bool> {
         self.expect(b'{')?;
         let start = table.open_cells.len();
-        let width = table.classes[class].len();
-        table.open_cells.resize(start + width, 0);
+        let columns = &table.classes[class];
+        table.open_cells.resize(start + columns.len(), 0);
         for (index, &((name, length), column)) in members.iter().enumerate() {
             self.whitespace();
             // The name with its quotes, which it has in the document.
@@ -415,11 +422,8 @@ impl Reader<'_> {
             self.expect(b':')?;
             if let Some(column) = column {
                 self.whitespace();
-                // Lent to `cell`, which reads other classes.
-                let columns = std::mem::take(&mut table.classes[class]);
-                let cell = self.cell(table, &columns[column].1, open + 1);
-                table.classes[class] = columns;
-                table.open_cells[start + column] = cell?;
+                let cell = self.cell(table, &columns[column].1, open + 1)?;
+                table.open_cells[start + column] = cell;
             } else {
                 let decoded = self.decoded.len();
                 self.value((0, 0), open + 1)?;

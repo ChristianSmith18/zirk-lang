@@ -383,14 +383,52 @@ unsafe fn grow_buffer(
     elem_align: usize,
     is_ref: bool,
 ) {
+    let align = crate::collector::allocation_align(elem_align);
+    let allocate = |size| unsafe { crate::memory::zirk_rt_alloc(size, align) };
+    unsafe { grow_buffer_with(list, needed, elem_size, is_ref, allocate) };
+}
+
+/// The room that the first small element of a list makes, so that a short list
+/// does not move at each of them.
+const FIRST_ROOM: usize = 4;
+
+/// Makes room for one element more, `value`, which the list does not hold yet.
+unsafe fn grow_for(
+    list: *mut c_void,
+    value: *const c_void,
+    elem_size: usize,
+    elem_align: usize,
+    is_ref: bool,
+) {
+    let needed = match unsafe { zirk_rt_list_length(list) } {
+        0 if elem_size <= WORD => FIRST_ROOM,
+        length => length + 1,
+    };
+    let align = crate::collector::allocation_align(elem_align);
+    let allocate = |size| {
+        // Without a collection the element needs no root.
+        crate::collector::allocate_from_run(size).unwrap_or_else(|| {
+            let _incoming = unsafe { element_roots(list, value, is_ref) };
+            unsafe { crate::memory::zirk_rt_alloc(size, align) }
+        })
+    };
+    unsafe { grow_buffer_with(list, needed, elem_size, is_ref, allocate) };
+}
+
+unsafe fn grow_buffer_with(
+    list: *mut c_void,
+    needed: usize,
+    elem_size: usize,
+    is_ref: bool,
+    allocate: impl FnOnce(usize) -> *mut c_void,
+) {
     let current = unsafe { list_capacity(list) };
     if current >= needed {
         return;
     }
     let new_capacity = needed.max(current.saturating_mul(2)).max(1);
     let size = HEADER_BYTES.saturating_add(new_capacity.saturating_mul(elem_size));
-    let align = crate::collector::allocation_align(elem_align);
-    let new_data = unsafe { crate::memory::zirk_rt_alloc(size, align) };
+    let new_data = allocate(size);
 
     let stored_count = unsafe { read_usize(list, LAYOUT_COUNT_OFFSET) };
     let stored_offsets = if stored_count == 0 {
@@ -547,9 +585,7 @@ pub unsafe extern "C" fn zirk_rt_list_add(
 ) {
     let length = unsafe { zirk_rt_list_length(list) };
     if length + 1 > unsafe { list_capacity(list) } {
-        // Growing allocates, and the incoming element is not in the list yet.
-        let _incoming = unsafe { element_roots(list, value, is_ref) };
-        unsafe { grow_buffer(list, length + 1, elem_size, elem_align, is_ref) };
+        unsafe { grow_for(list, value, elem_size, elem_align, is_ref) };
     }
     let data = unsafe { data_pointer(list) };
     let slot = unsafe { element_pointer(data, length, elem_size) };
@@ -674,7 +710,9 @@ pub unsafe extern "C" fn zirk_rt_list_insert(
     let Some(index_u) = zirk_runtime_core::collections::insertion_index(length_u, index) else {
         crate::failure::zirk_rt_index_out_of_bounds();
     };
-    unsafe { grow_buffer(list, length_u + 1, elem_size, elem_align, is_ref) };
+    if length_u + 1 > unsafe { list_capacity(list) } {
+        unsafe { grow_for(list, value, elem_size, elem_align, is_ref) };
+    }
     let data = unsafe { data_pointer(list) };
     if index_u < length_u {
         let src = unsafe { element_pointer(data, index_u, elem_size) };
@@ -1126,6 +1164,26 @@ mod tests {
             }
             assert_eq!(zirk_rt_list_length(list), 2);
             assert_eq!(list_capacity(list), 4);
+        }
+    }
+
+    #[test]
+    fn a_short_list_makes_room_once() {
+        unsafe {
+            let list = zirk_rt_list_new(WORD, WORD, false);
+            for value in 0..5_usize {
+                assert_eq!(list_capacity(list), [0, 4, 4, 4, 4][value]);
+                zirk_rt_list_insert(list, 0, (&raw const value).cast(), WORD, WORD, false);
+            }
+            assert_eq!(list_capacity(list), 8);
+            for value in 0..5_usize {
+                let held = zirk_rt_list_element(list, value as i64, WORD).cast::<usize>();
+                assert_eq!(*held, 4 - value);
+            }
+            // A larger element makes room only for itself.
+            let list = zirk_rt_list_new(2 * WORD, WORD, false);
+            zirk_rt_list_add(list, [1_usize, 2].as_ptr().cast(), 2 * WORD, WORD, false);
+            assert_eq!(list_capacity(list), 1);
         }
     }
 }
