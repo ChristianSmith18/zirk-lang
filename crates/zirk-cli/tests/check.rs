@@ -509,6 +509,22 @@ fn growth_through_a_generic_method_is_rejected() {
 }
 
 #[test]
+fn growth_through_an_inherited_method_is_rejected() {
+    let stderr = rejection_of(
+        "growth-through-an-inherited-method",
+        "class Base {\n\
+         public grow<T>(value: T, n: Int32): Int32 {\n\
+         if n == 0 { return 0; }\n\
+         return Sub().grow<Array<T>>([value], n - 1);\n\
+         }\n\
+         }\n\
+         class Sub extends Base { }\n\
+         inmut x = Base().grow<Int32>(1, 3);\n",
+    );
+    assert!(stderr.contains("type-growing specialization"), "{stderr}");
+}
+
+#[test]
 fn growth_through_a_contract_call_is_rejected() {
     let stderr = rejection_of(
         "growth-through-a-contract",

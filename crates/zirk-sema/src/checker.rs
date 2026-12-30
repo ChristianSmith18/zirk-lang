@@ -11992,7 +11992,9 @@ impl<'a> Checker<'a> {
                                     Some(contract) => {
                                         GenericNode::ContractMethod(contract, call.callable.clone())
                                     }
-                                    None => GenericNode::Method(class, call.callable.clone()),
+                                    None => {
+                                        GenericNode::Method(method.owner, call.callable.clone())
+                                    }
                                 }
                             }
                             _ => GenericNode::Class(class),
