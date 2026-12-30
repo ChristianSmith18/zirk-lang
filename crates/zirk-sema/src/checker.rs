@@ -2901,6 +2901,9 @@ struct Checker<'a> {
     generic_call_substitutions: HashMap<Span, GenericCallInfo>,
     /// `==`/`!=` sites over type parameters, checked per instantiation.
     obligations: Vec<(Span, Type, equality::Need)>,
+    /// The spans of the call being checked and of its callee, when `|>`
+    /// wrote it.
+    piped_call: Option<(Span, Span)>,
     /// See [`CheckedProgram::pipeline_calls`].
     pipeline_calls: HashMap<Span, String>,
     iterable_adapters: HashMap<Span, Span>,
@@ -4135,6 +4138,7 @@ impl<'a> Checker<'a> {
             protected_effect_seeds: HashMap::new(),
             generic_call_substitutions: HashMap::new(),
             obligations: Vec::new(),
+            piped_call: None,
             pipeline_calls: HashMap::new(),
             iterable_adapters: HashMap::new(),
             pipeline_intrinsics: HashSet::new(),
@@ -4514,6 +4518,18 @@ impl<'a> Checker<'a> {
             .at(self.sources.location(span))
             .with_snippet(self.sources.snippet(span))
             .with_cause(cause);
+        let piped = self
+            .piped_call
+            .is_some_and(|(call, callee)| span == call || span == callee);
+        let help = if piped {
+            let note = "`|>` passes its left side as the first argument of this call";
+            Some(match help {
+                Some(help) => format!("{help}; {note}"),
+                None => note.to_string(),
+            })
+        } else {
+            help
+        };
         if let Some(help) = help {
             d = d.with_help(help);
         }
@@ -37463,6 +37479,19 @@ impl<'a> Checker<'a> {
 
     #[allow(clippy::nonminimal_bool)]
     fn check_call(&mut self, expr: &CallExpr, expected: Option<Type>) -> Type {
+        // Only `|>` writes an argument before the callee it goes to.
+        let piped = expr
+            .args
+            .first()
+            .is_some_and(|argument| argument.span.end <= expr.callee.span().start)
+            .then(|| (expr.span, expr.callee.span()));
+        let enclosing = std::mem::replace(&mut self.piped_call, piped);
+        let ty = self.check_written_call(expr, expected);
+        self.piped_call = enclosing;
+        ty
+    }
+
+    fn check_written_call(&mut self, expr: &CallExpr, expected: Option<Type>) -> Type {
         self.record_pipeline_intrinsic(expr);
         if let Some(ty) = self.check_testing_call(expr) {
             return ty;

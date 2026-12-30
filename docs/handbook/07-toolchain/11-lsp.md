@@ -11,7 +11,7 @@ unsaved text, type-aware hover, document and workspace symbols, go-to-definition
 and type definition, find references, document highlights, binding-safe rename,
 contextual completion, completion detail resolution, signature help with
 compiler-resolved generic substitutions, inferred-type and parameter-name
-hints, canonical formatting, and semantic tokens negotiated with the client.
+hints, canonical formatting of a document or of a range, and semantic tokens negotiated with the client.
 For clients that support versioned workspace edits, the server also provides
 quick fixes for deprecated numeric type spellings and `Void?`.
 
@@ -91,8 +91,10 @@ toolchain-specific. Breakpoints, stepping, stack frames, and local values have
 been accepted in Devin on macOS; this does not establish acceptance for other
 native toolchains. Browser debugging is unsupported.
 
-Range formatting, automatic import insertion, and broader diagnostic fixes
-also remain planned work.
+Range formatting grows the range to whole statements or declarations and
+leaves every other byte as it was; a source that does not parse is not changed.
+
+Automatic import insertion and broader diagnostic fixes remain planned work.
 
 The language server does not execute build scripts, decorators with build
 authority, or application code merely because an editor opened a project.
