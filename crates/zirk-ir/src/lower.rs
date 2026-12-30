@@ -265,6 +265,7 @@ fn lower_reporting(program: &ast::Program, checked: &CheckedProgram, report: boo
             span: Span::empty(0),
         });
     }
+    checked.record_canonical_shapes();
     let checked = &checked;
 
     // The layouts come first: a function that builds an object needs the
