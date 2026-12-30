@@ -874,11 +874,7 @@ impl Loader<'_> {
         {
             return Some(());
         }
-        let Some(entry) = self.package_roots.get("std.reflect").cloned() else {
-            return Some(());
-        };
-        let root = entry.parent()?.to_path_buf();
-        self.load(&entry, None, &root)
+        self.load_bundled("reflect/package.zrk", None)
     }
 
     /// Returns the normalized source path and canonical identity key only when
@@ -1064,7 +1060,8 @@ mod tests {
         let krate = load(&entry, &mut sink).unwrap();
         assert!(!sink.has_errors(), "{:?}", sink.diagnostics());
 
-        let names = owner(&krate, "stdlib/std/io/package.zrk");
+        let mut names = owner(&krate, "stdlib/std/io/package.zrk");
+        names.sort_unstable();
         assert_eq!(names, ["local", "std.io"], "{names:?}");
         // The bundled file's name is relative; no file on disk has such a name.
         let bundled = krate
