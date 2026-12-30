@@ -341,6 +341,63 @@ fn zirk_check_with_arg(source: &Path, name: &str, arg: &str) -> (bool, String, S
 }
 
 #[test]
+fn a_generic_call_through_a_file_module_alias_runs() {
+    let dir = workspace("generic-call-through-module-alias");
+    for (file, text) in [
+        (
+            "helpers.zrk",
+            "share fn identity<T>(value: T): T {\n    return value;\n}\n",
+        ),
+        ("api.zrk", "share mod tools from \"./helpers\";\n"),
+        (
+            "main.zrk",
+            "import { stdout } from std.io;\nimport { tools } from \"./api\";\n\n\
+             stdout.println(tools.identity<Int32>(1));\nstdout.println(tools.identity(\"two\"));\n",
+        ),
+    ] {
+        std::fs::write(dir.join(file), text).expect("write the program");
+    }
+
+    let output = Command::new(compiler())
+        .args(["run", "main.zrk"])
+        .current_dir(&dir)
+        .output()
+        .expect("run the compiler");
+
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n"),
+        "1\ntwo\n"
+    );
+}
+
+#[test]
+fn a_method_on_an_intersection_that_cannot_be_compiled_is_a_diagnostic() {
+    let dir = workspace("method-on-uncompilable-intersection");
+    let source = dir.join("main.zrk");
+    std::fs::write(
+        &source,
+        "class A { public construct() {} public a(): Int32 { return 1; } }\n\
+         class B { public construct() {} }\n\
+         fn f(value: A & B): Int32 {\n    return value.a();\n}\n",
+    )
+    .expect("write the program");
+
+    let (success, _, stderr) = zirk_check(&source, "method-on-uncompilable-intersection-run");
+
+    assert!(!success, "{stderr}");
+    assert!(
+        stderr.contains("an intersection type is not compilable yet"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("panicked"), "{stderr}");
+}
+
+#[test]
 fn a_valid_program_passes_check() {
     let path = corpus("valid").join("hello.zrk");
     let (success, stdout, stderr) = zirk_check(&path, "valid_hello");
@@ -3381,17 +3438,17 @@ fn an_imported_alias_that_is_also_a_class_name_is_still_the_function() {
     let dir = workspace("alias_named_like_class");
     std::fs::write(
         dir.join("helpers.zrk"),
-        "share class Store { public static items: List<Int32> = [1]; }\n\
-         share fn fill(): Void { Store.items.add(2); }\n",
+        "share fn fill(values: List<Int32>): Void { values.add(2); }\n",
     )
     .expect("write the module");
     let path = dir.join("main.zrk");
     std::fs::write(
         &path,
-        "import { Store, fill -> Extra } from \"./helpers\";\n\
+        "import { fill -> Extra } from \"./helpers\";\n\
          class Extra { }\n\
-         concurrent { spawn { Extra(); }; }\n\
-         inmut n = Thread.run((): Int32 => Store.items.length as Int32);\n",
+         mut values: List<Int32> = [1];\n\
+         concurrent { spawn { Extra(values); }; }\n\
+         inmut n = Thread.run((): Int32 => values.length as Int32);\n",
     )
     .expect("write the program");
 
@@ -3418,4 +3475,50 @@ fn a_lambda_whose_types_nothing_gives_is_rejected() {
             && stderr.contains("cannot infer the result of this lambda"),
         "got: {stderr}"
     );
+}
+
+#[test]
+fn what_a_lock_view_forbids_is_reported_at_the_source() {
+    let root = workspace("lock_view_boundary");
+    let source = root.join("main.zrk");
+    std::fs::write(
+        &source,
+        "fn main(): Void {\n    mut count: Mutex<Int32> = Mutex(1);\n    count.with((view: Int32): Void => { inmut half: Decimal = 1.5; inmut all = half + half; });\n}\nmain();\n",
+    )
+    .expect("write source");
+    let output = Command::new(compiler())
+        .args(["build", "main.zrk"])
+        .current_dir(&root)
+        .output()
+        .expect("run zirk build");
+    let report = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{report}");
+    assert!(report.contains("E0403"), "{report}");
+    assert!(report.contains("while a lock view is live"), "{report}");
+    assert!(report.contains("main.zrk:3:"), "{report}");
+    assert!(!report.contains("E0508"), "{report}");
+}
+
+#[test]
+fn a_codec_default_that_uses_a_parameter_is_reported_once_at_the_source() {
+    let dir = workspace("codec_default_sibling");
+    std::fs::write(
+        dir.join("main.zrk"),
+        "import { JSONCodec } from std.json;\n\
+         class P implements JSONCodec<P> { construct(public a: Int32, public b: Int32 = a) {} }\n\
+         fn main(): Void { _ = P(1); }\n",
+    )
+    .expect("write the program");
+    let output = Command::new(compiler())
+        .args(["check", "main.zrk"])
+        .current_dir(&dir)
+        .output()
+        .expect("run the compiler");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("a default value cannot use the parameter `a`"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("is not declared"), "{stderr}");
 }

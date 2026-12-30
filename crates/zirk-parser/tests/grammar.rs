@@ -1450,6 +1450,47 @@ fn less_than_expression_is_not_misparsed_as_generic_call() {
 }
 
 #[test]
+fn a_later_parenthesized_comparison_does_not_make_an_earlier_one_a_generic_call() {
+    for source in ["a < b && c > (d)", "a < b || c > (d)", "a < b == c > (d)"] {
+        assert!(
+            matches!(expression(source), Expr::Binary(_)),
+            "`{source}` compares"
+        );
+    }
+    program("fn f(): Void { inmut x = a < b; inmut y = c > (d); }");
+}
+
+#[test]
+fn very_long_type_argument_chains_report_the_nesting_limit_once() {
+    let comparisons = "a < ".repeat(10_000);
+    let lists = "List<".repeat(10_000);
+    for source in [
+        format!("mut x: {comparisons}a;"),
+        format!("mut x = {comparisons}a;"),
+        format!("mut x: {lists}Int32;"),
+        format!("mut x = {lists}Int32;"),
+    ] {
+        let rendered = errors(&format!("fn f(): Void {{ {source} }}"));
+        assert_eq!(
+            rendered.matches("nests too deeply").count(),
+            1,
+            "{}: {rendered:.2000}",
+            &source[..24]
+        );
+        // The limit and the ordinary recovery at the end of the statement.
+        assert!(rendered.matches("error[").count() <= 2, "{}", &source[..24]);
+    }
+}
+
+#[test]
+fn forty_nested_type_arguments_parse() {
+    let ty = format!("{}Int32{}", "List<".repeat(40), ">".repeat(40));
+    program(&format!(
+        "fn f(): Void {{ mut x: {ty}; mut y = g<{ty}>(); }}"
+    ));
+}
+
+#[test]
 fn named_argument_shorthand_desugars_to_the_identifier_path() {
     for source in ["f(value:)", "object.method(value:)", "Type(value:)"] {
         let Expr::Call(call) = expression(source) else {
@@ -3648,4 +3689,10 @@ fn a_long_chain_is_read_up_to_its_limit_and_reported_once_past_it() {
             assert_eq!(output.matches("error[").count(), 1, "{step} x {links}");
         }
     }
+}
+
+#[test]
+fn many_comparisons_in_one_list_are_not_read_as_nested_type_arguments() {
+    let list = vec!["a < b"; 200].join(", ");
+    program(&format!("fn main(): Void {{ inmut x = [{list}]; }}"));
 }

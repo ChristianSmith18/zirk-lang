@@ -3555,6 +3555,37 @@ impl<'a> Parser<'a> {
     /// `<Int32, String>` in `Map<Int32, String>`, the `<` already consumed by
     /// the caller having peeked it.
     fn parse_type_args(&mut self) -> Option<Vec<TypeRef>> {
+        let arguments = if self.enter() {
+            self.parse_type_arg_list()
+        } else {
+            self.skip_type_tokens();
+            None
+        };
+        self.leave();
+        arguments
+    }
+
+    /// Drops the rest of a type that nests too deeply, so that the levels
+    /// already open end without reading it again.
+    fn skip_type_tokens(&mut self) {
+        self.pending_gt = None;
+        while matches!(
+            self.peek(),
+            TokenKind::Identifier(_)
+                | TokenKind::Lt
+                | TokenKind::Gt
+                | TokenKind::Shr
+                | TokenKind::Comma
+                | TokenKind::Dot
+                | TokenKind::Question
+                | TokenKind::Pipe
+                | TokenKind::Amp
+        ) {
+            self.pos += 1;
+        }
+    }
+
+    fn parse_type_arg_list(&mut self) -> Option<Vec<TypeRef>> {
         self.pos += 1; // `<`
 
         let mut arguments = Vec::new();
@@ -6559,31 +6590,89 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// A postfix `<...>(...)` is an explicit generic call only when its
-    /// balanced type-argument list is immediately followed by `(`. This
-    /// leaves ordinary comparisons such as `left < right` in the expression
-    /// parser, while allowing nested forms such as `decode<Map<String, Int32>>`.
+    /// A postfix `<...>(...)` is an explicit generic call only when what
+    /// follows the `<` reads as a type-argument list and `(` comes right after
+    /// it. Anything else, such as `a < b && c > (d)`, is left to the
+    /// comparison operators.
     fn generic_call_ahead(&self) -> bool {
-        if !matches!(self.peek(), TokenKind::Lt) {
+        if !matches!(self.peek(), TokenKind::Lt) || !self.angles_close_ahead() {
             return false;
         }
-        let mut depth = 1_i32;
-        let mut offset = 1;
-        while depth > 0 {
+        // The list is read by the type grammar itself, on a copy of the parser
+        // that reports to nobody.
+        let mut ignored = DiagnosticSink::new();
+        let mut probe = Parser {
+            source: self.source,
+            tokens: self.tokens,
+            sink: &mut ignored,
+            pos: self.pos,
+            renames: self.renames,
+            decorator_syntax_spans: Vec::new(),
+            depth: self.depth,
+            pending_gt: None,
+            block_follows: self.block_follows,
+            range_step_suppressed: self.range_step_suppressed,
+            conditional_constraint: self.conditional_constraint,
+            decorator_scope: self.decorator_scope.clone(),
+            decorator_match: self.decorator_match,
+        };
+        let listed = probe.parse_type_args().is_some();
+        // A list that nests too deeply is still a list: reading it for real
+        // is what reports the limit.
+        if probe
+            .sink
+            .diagnostics()
+            .iter()
+            .any(|diagnostic| diagnostic.code == codes::NESTING_TOO_DEEP)
+        {
+            return true;
+        }
+        listed
+            && probe.pending_gt.is_none()
+            && (matches!(probe.peek(), TokenKind::LParen)
+                || (matches!(probe.peek(), TokenKind::Dot)
+                    && matches!(probe.peek_at(1), TokenKind::Keyword(Keyword::Type))
+                    && matches!(probe.peek_at(2), TokenKind::LParen)))
+            && !probe.sink.has_errors()
+    }
+
+    /// Whether the `<` here has its `>` within reach. Without one there is
+    /// no list to read, and finding that out stays linear in the length of the
+    /// file even where every `<` is a comparison.
+    fn angles_close_ahead(&self) -> bool {
+        let (mut angles, mut groups) = (0_i32, 0_usize);
+        // Nothing but `name <` so far: a run of those past the nesting limit
+        // is reported as such, whether or not it ever closes.
+        let mut only_openers = true;
+        for offset in 0..LONGEST_TYPE_ARGUMENT_LIST {
+            only_openers &= matches!(
+                self.peek_at(offset),
+                TokenKind::Lt | TokenKind::Identifier(_)
+            );
+            if only_openers && angles > MAX_NESTING as i32 {
+                return true;
+            }
             match self.peek_at(offset) {
-                TokenKind::Lt => depth += 1,
-                TokenKind::Gt => depth -= 1,
-                TokenKind::Shr => depth -= 2,
+                TokenKind::Lt => angles += 1,
+                TokenKind::Gt => angles -= 1,
+                TokenKind::Shr => angles -= 2,
+                TokenKind::LParen | TokenKind::LBracket | TokenKind::LBrace => groups += 1,
+                TokenKind::RParen | TokenKind::RBracket | TokenKind::RBrace => {
+                    // A list cannot close what was opened before it.
+                    let Some(open) = groups.checked_sub(1) else {
+                        return false;
+                    };
+                    groups = open;
+                }
+                TokenKind::Semicolon if groups == 0 => return false,
                 TokenKind::Eof => return false,
                 _ => {}
             }
-            offset += 1;
+            if angles <= 0 {
+                return true;
+            }
         }
-        depth == 0
-            && (matches!(self.peek_at(offset), TokenKind::LParen)
-                || (matches!(self.peek_at(offset), TokenKind::Dot)
-                    && matches!(self.peek_at(offset + 1), TokenKind::Keyword(Keyword::Type))
-                    && matches!(self.peek_at(offset + 2), TokenKind::LParen)))
+        false
     }
 
     /// The `end` and `step` of a slice after the first `:` was consumed:
@@ -6786,6 +6875,9 @@ enum ClassMember {
     /// A nested class: `class` (static) or `inner class`.
     Class(ClassDecl),
 }
+
+/// How many tokens a type argument list written in an expression may span.
+const LONGEST_TYPE_ARGUMENT_LIST: usize = 4_096;
 
 /// How many operators one chain may have. The tools that compile run with a
 /// stack that holds this many levels.
