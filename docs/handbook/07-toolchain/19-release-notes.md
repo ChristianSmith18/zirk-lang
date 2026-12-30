@@ -38,6 +38,10 @@ Classes and collections:
   caller has under the same name.
 - An operator method is chosen by the class of the left object, as every other
   method is.
+- Closures that capture different values can share a local, a field, a collection,
+  or a return type. One that captures a value that cannot be cloned cannot.
+- A generic function, method, or trait default forwards its type arguments to any
+  other. A cycle of calls that enlarges them at each step is an error.
 - A local class cannot use the locals of the function around it; pass them to its
   constructor.
 - `make().text` runs `make()` once, as does `make().count += 1` and
