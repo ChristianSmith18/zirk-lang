@@ -71,7 +71,7 @@ supports event APIs that connect an event name to the type of the property it
 announces:
 
 ```zirk
-import { stdout } from std.io;
+import { println } from std.io::stdout;
 
 fn on<T, K from String & keyof T>(
     value: T,
@@ -84,7 +84,7 @@ fn on<T, K from String & keyof T>(
 
 inmut person: { age: Int32; name: String } = { age: 42, name: "Ada" };
 on(person, "ageChanged", person.age,(age): Void => {
-    stdout.println(age.to_string());
+    println(age.to_string());
 }); // K is "age"; age is Int32
 ```
 

@@ -4,7 +4,7 @@
 transformations reads from left to right.
 
 ```zirk
-import { stdout } from std.io;
+import { println } from std.io::stdout;
 
 fn double(value: Int32): Int32 {
     return value * 2;
@@ -14,7 +14,7 @@ fn add(value: Int32, extra: Int32): Int32 {
     return value + extra;
 }
 
-stdout.println(2 + 3 |> double |> add(1));
+println(2 + 3 |> double |> add(1));
 ```
 
 The last line prints `11`: it means `add(double(2 + 3), 1)`.

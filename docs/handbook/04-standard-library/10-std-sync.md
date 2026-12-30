@@ -47,15 +47,16 @@ that returns its slot when `match ... with` leaves:
 
 ```zirk
 import { Semaphore } from std.sync;
+import { println } from std.io::stdout;
 
 inmut::strict slots = Semaphore(2);
 
 match slots.acquire() with permit {
     Ok(permit) => {
-        stdout.println("working");
+        println("working");
     }
     Error(_) => {
-        stdout.println("closed");
+        println("closed");
     }
 };
 ```

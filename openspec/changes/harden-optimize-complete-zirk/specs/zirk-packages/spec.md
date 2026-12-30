@@ -31,6 +31,10 @@ Creating or publishing an artifact of a package that names a dependency by a pat
 - **WHEN** a package that names a dependency by a directory path is packaged
 - **THEN** the artifact is created and a warning says a consumer cannot resolve that directory
 
+#### Scenario: Installing such an artifact
+- **WHEN** a project installs an artifact that names a directory it cannot resolve
+- **THEN** installing stops, naming the package, the dependency and what to do
+
 ### Requirement: Requests for one package agree
 
 Resolution SHALL refuse two requests for one package that name different Git commits, paths, registries, or integrity values, naming both importers.

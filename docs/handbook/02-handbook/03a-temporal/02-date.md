@@ -5,17 +5,17 @@ Birthdays, civil deadlines and reporting days should not be forced through a
 midnight timestamp.
 
 ```zirk
-import { stdout } from std.io;
+import { println } from std.io::stdout;
 import { Date } from std.time;
 
 fn main(): Void {
     inmut release = Date(2026, 8, 15);
     inmut local_today = Date.today();
-    stdout.println(release.to_iso_string());
-    stdout.println(local_today.to_iso_string());
+    println(release.to_iso_string());
+    println(local_today.to_iso_string());
     match Date.parse("2026-08-15") {
-        Ok(parsed) => stdout.println(parsed.to_iso_string());
-        Error(_) => stdout.println("invalid date");
+        Ok(parsed) => println(parsed.to_iso_string());
+        Error(_) => println("invalid date");
     };
 }
 main();
@@ -106,13 +106,13 @@ A proleptic Gregorian calendar date with no time, offset, or zone.
 ### Examples
 
 ```zirk
-import { stdout } from std.io;
+import { println } from std.io::stdout;
 import { Date } from std.time;
 
 fn main(): Void {
     inmut release = Date(2026, 8, 15);
-    stdout.println(release.day_of_week); // Int32 ISO: 1 = Monday … 7 = Sunday
-    stdout.println((release + 5h).to_iso_string()); // Date promotes to DateTime
+    println(release.day_of_week); // Int32 ISO: 1 = Monday … 7 = Sunday
+    println((release + 5h).to_iso_string()); // Date promotes to DateTime
 }
 main();
 ```

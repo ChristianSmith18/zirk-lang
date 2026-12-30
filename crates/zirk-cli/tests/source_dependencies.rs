@@ -619,6 +619,21 @@ fn packaging_warns_about_a_dependency_named_by_a_path() {
         "{directory}"
     );
 
+    // Declaring the same directory does not make the artifact able to read it,
+    // so installing says so.
+    write(
+        &root.join("app/.zkinit"),
+        "project { name: \"app\"; version: \"0.1.0\"; type: application; }\ndependencies { acme.pre: { from: \"path:../pre\"; version: \"^1.0\"; } acme.wrapper: { from: \"path:../directory.zpkg\"; version: \"^1.0\"; } }\n",
+    );
+    let refused = zirk(&root, "app", &["install"]);
+    let message = String::from_utf8_lossy(&refused.stderr);
+    assert!(!refused.status.success());
+    assert!(
+        message.contains("package `acme.wrapper` names `acme.pre` as `path:../pre`"),
+        "{message}"
+    );
+    assert!(!root.join("app/zirk.lock").exists());
+
     succeed(zirk(
         &root,
         ".",

@@ -7,10 +7,10 @@ Function and type declarations define code; they are not called just because
 they appear in the entry. A function named `main` is ordinary Zirk code.
 
 ```zirk
-import { stdout } from std.io;
+import { println } from std.io::stdout;
 
 inmut message = "ready";
-stdout.println(message);
+println(message);
 ```
 
 `zirk run` discovers the nearest application `.zkinit` and uses its entry. Use

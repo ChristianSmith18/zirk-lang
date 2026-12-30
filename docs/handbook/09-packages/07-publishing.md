@@ -87,8 +87,9 @@ An artifact carries only the package's own files. `zirk package create` and
 
 - a `.zpkg` path works for a consumer whose own manifest declares that
   package with the same `from`;
-- a directory path cannot be resolved from the artifact. Name a `.zpkg`
-  instead, or publish the dependency and declare it from a registry or Git.
+- a directory path cannot be resolved from the artifact, so `zirk install`
+  refuses the artifact. Name a `.zpkg` instead, or publish the dependency and
+  declare it from a registry or Git.
 
 ---
 

@@ -4,7 +4,7 @@ An iterable can produce an iterator over values of a known element type. `for ..
 
 ```zirk
 for user in users {
-    stdout.println(user.name);
+    println(user.name);
 }
 ```
 
@@ -15,7 +15,7 @@ contracts. Iterating a string produces its public character units in text order:
 
 ```zirk
 for character in "Zirk" {
-    stdout.println(character);
+    println(character);
 }
 ```
 

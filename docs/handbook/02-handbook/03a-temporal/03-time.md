@@ -3,13 +3,13 @@
 `Time` is a local clock reading without date or zone.
 
 ```zirk
-import { stdout } from std.io;
+import { println } from std.io::stdout;
 import { Time } from std.time;
 
 fn main(): Void {
-    stdout.println(Time(14, 30).to_iso_string());
-    stdout.println(Time(14, 30, 45).to_iso_string());
-    stdout.println(Time(14, 30, 45, 250_000_000).to_iso_string());
+    println(Time(14, 30).to_iso_string());
+    println(Time(14, 30, 45).to_iso_string());
+    println(Time(14, 30, 45, 250_000_000).to_iso_string());
 }
 main();
 ```
@@ -88,14 +88,14 @@ calendar information.
 ### Examples
 
 ```zirk
-import { stdout } from std.io;
+import { println } from std.io::stdout;
 import { Time } from std.time;
 
 fn main(): Void {
     inmut shifted = Time(23, 30) + 2h; // TimeShift: 01:30, day_offset == 1
     inmut clock_time: Time = shifted.time ?? Time(0, 0);
-    stdout.println(clock_time.is_between(Time(0, 0), Time(6, 0)));
-    stdout.println(shifted.day_offset ?? 0);
+    println(clock_time.is_between(Time(0, 0), Time(6, 0)));
+    println(shifted.day_offset ?? 0);
 }
 main();
 ```

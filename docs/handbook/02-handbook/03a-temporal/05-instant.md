@@ -20,14 +20,14 @@ Instant supports equality/order, `Instant ± Duration -> Instant`, and
 no exact timeline length without calendar and zone context.
 
 ```zirk
-import { stdout } from std.io;
+import { println } from std.io::stdout;
 import { Instant } from std.time;
 
 fn main(): Void {
     inmut started = Instant.now();
     inmut later = started + 250ms;
     inmut latency = later - started; // signed Duration
-    stdout.println(latency);
+    println(latency);
 }
 main();
 ```
@@ -76,19 +76,19 @@ without calendar and zone context. Elapsed measurement should use
 ### Examples
 
 ```zirk
-import { stdout } from std.io;
+import { println } from std.io::stdout;
 
 fn main(): Void {
     match Instant.from_unix_seconds(0) {
         Ok(epoch) => {
             inmut later = epoch + 250ms;
-            stdout.println(later > epoch);
+            println(later > epoch);
         }
-        Error(_) => stdout.println("timestamp out of range");
+        Error(_) => println("timestamp out of range");
     };
     match Instant.parse("2026-08-15T18:30:00Z") {
-        Ok(value) => stdout.println(value.to_iso_string());
-        Error(_) => stdout.println("invalid timestamp");
+        Ok(value) => println(value.to_iso_string());
+        Error(_) => println("invalid timestamp");
     };
 }
 main();
