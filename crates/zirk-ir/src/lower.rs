@@ -7672,6 +7672,26 @@ impl<'a> FunctionLowering<'a> {
         self.declaration_of(&ident.name, ident.span)
     }
 
+    /// A call of a declared function, by the body specialized for its type
+    /// arguments when it is generic.
+    fn lower_function_call(&mut self, call: &ast::CallExpr, span: Span) -> Operand {
+        let name = self.callee_name(call);
+        let (callee, args, returns) = match self.generic_function_specialization(call.span, &name) {
+            Some((specialized_name, signature)) => {
+                let args = self.lower_args_for_params(call, &signature.params);
+                let returns = self.ir_type(signature.returns);
+                (specialized_name, args, returns)
+            }
+            None => {
+                let args = self.lower_args(call);
+                let returns = self.signature_return(&name);
+                (name, args, returns)
+            }
+        };
+        let result = self.emit(InstKind::Call { callee, args }, returns, span);
+        self.lower_throws_check(result, returns, span)
+    }
+
     fn generic_function_specialization(
         &self,
         call: Span,
@@ -16861,11 +16881,7 @@ impl<'a> FunctionLowering<'a> {
                         if self.checked.aliases.contains_key(&field.name.span)
                             || self.checked.standard_stream_calls.contains_key(&e.span)
                 ) {
-                    let name = self.callee_name(e);
-                    let args = self.lower_args(e);
-                    let returns = self.signature_return(&name);
-                    let result = self.emit(InstKind::Call { callee: name, args }, returns, span);
-                    return self.lower_throws_check(result, returns, span);
+                    return self.lower_function_call(e, span);
                 }
                 if let Some(operand) = self.lower_pipeline_call(e, span) {
                     return operand;
@@ -16977,26 +16993,7 @@ impl<'a> FunctionLowering<'a> {
                 if let Some(id) = self.construction_class_id(e) {
                     return self.lower_construction(e, id, span);
                 }
-                let name = self.callee_name(e);
-                if let Some((specialized_name, signature)) =
-                    self.generic_function_specialization(e.span, &name)
-                {
-                    let args = self.lower_args_for_params(e, &signature.params);
-                    let returns = self.ir_type(signature.returns);
-                    let result = self.emit(
-                        InstKind::Call {
-                            callee: specialized_name,
-                            args,
-                        },
-                        returns,
-                        span,
-                    );
-                    return self.lower_throws_check(result, returns, span);
-                }
-                let args = self.lower_args(e);
-                let returns = self.signature_return(&name);
-                let result = self.emit(InstKind::Call { callee: name, args }, returns, span);
-                self.lower_throws_check(result, returns, span)
+                self.lower_function_call(e, span)
             }
 
             ast::Expr::If(e) => self.lower_if_expr(e, span),
