@@ -2492,7 +2492,10 @@ impl Checker<'_> {
                 library: self
                     .sources
                     .files()
-                    .filter(|(_, file)| file.name().starts_with(crate::bundled::ROOT))
+                    .filter(|(_, file)| {
+                        file.identity()
+                            .is_some_and(|identity| identity.package.starts_with("std."))
+                    })
                     .map(|(id, _)| id)
                     .collect(),
                 ..Graph::default()
