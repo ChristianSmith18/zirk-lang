@@ -3446,3 +3446,91 @@ main();
         "(1, 1)\n3\n(1, 1)\n(1, y)\n(2, z)\n(<Null>, w)\n(1, (1, <Null>))\n[(1, 1), (1, <Null>)]\n(<Null>, 3)\n(<object>, 4)\n",
     );
 }
+
+/// A member that another one covers through a contract leaves the union, and
+/// both engines see the type the checker decided.
+#[test]
+fn a_union_reduced_through_a_contract_has_one_type_in_both_engines() {
+    assert_parity(
+        "union_reduced_through_a_contract",
+        r#"
+import { stdout } from std.io;
+contract Named { name(): String; }
+class Circle implements Named { construct() {} name(): String { return "circle"; } }
+type Either = Named | Circle | String;
+class Holder { private v: Either; construct(v: Either) { this.v = v; }
+    show(): Void { inmut v = this.v; if v is String { stdout.println(v); } else { stdout.println("named"); } } }
+fn show(n: Named | Circle): Void { stdout.println(n.name()); }
+fn main(): Void {
+    show(Circle());
+    inmut v: Circle | Named = Circle();
+    stdout.println(v.name());
+    Holder(Circle()).show();
+    Holder("text").show();
+    mut l: List<Named | Circle> = [];
+    l.add(Circle());
+    l.add(Circle());
+    stdout.println(l.length);
+    stdout.println(l[1].name());
+}
+main();
+"#,
+        "circle\ncircle\nnamed\ntext\n2\ncircle\n",
+    );
+}
+
+/// An operator reaches the override of the left operand's own class, also when
+/// the operand is held by a tuple, an enum or a collection.
+#[test]
+fn operators_dispatch_by_the_class_of_the_left_operand() {
+    assert_parity(
+        "operators_dispatch_by_runtime_class",
+        r#"
+import { stdout } from std.io;
+class Base {
+    public id: Int32;
+    construct(id: Int32) { this.id = id; }
+    _equals(other: Base): Boolean { return this.id == other.id; }
+    _less(other: Base): Boolean { return this.id < other.id; }
+}
+class Loose extends Base {
+    construct(id: Int32) { super(id); }
+    #override _equals(other: Base): Boolean { return true; }
+    #override _less(other: Base): Boolean { return true; }
+}
+enum Holder { Of(value: Base) }
+fn main(): Void {
+    inmut a: Base = Loose(3);
+    inmut b: Base = Base(2);
+    stdout.println(a == b);
+    stdout.println(a != b);
+    stdout.println(b == a);
+    stdout.println(a < b);
+    inmut t: Tuple<Base, Int32> = (a, 1);
+    inmut u: Tuple<Base, Int32> = (b, 1);
+    stdout.println(t == u);
+    stdout.println(Holder.Of(a) == Holder.Of(b));
+    inmut l: List<Base> = [a];
+    inmut m: List<Base> = [b];
+    stdout.println(l == m);
+    stdout.println(l.contains(b));
+}
+main();
+"#,
+        "true\nfalse\nfalse\ntrue\ntrue\ntrue\ntrue\ntrue\n",
+    );
+}
+
+#[test]
+fn a_default_runs_its_own_cleanup_among_its_own_names() {
+    assert_parity(
+        "default_with_cleanup",
+        include_str!("corpus/valid/default_with_cleanup.zrk"),
+        include_str!("corpus/valid/default_with_cleanup.out"),
+    );
+    assert_parity(
+        "default_declared_names",
+        include_str!("corpus/valid/default_declared_names.zrk"),
+        include_str!("corpus/valid/default_declared_names.out"),
+    );
+}

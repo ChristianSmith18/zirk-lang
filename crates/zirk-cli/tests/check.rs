@@ -3580,3 +3580,29 @@ fn a_lambda_whose_types_nothing_gives_is_rejected() {
         "got: {stderr}"
     );
 }
+
+#[test]
+fn a_union_over_another_modules_class_means_the_same_as_its_contract() {
+    let dir = workspace("union_across_modules");
+    std::fs::write(
+        dir.join("shapes.zrk"),
+        "share contract Named { name(): Int32; }\n\
+         share class Holder { public v: Named | Circle; construct(v: Named | Circle) { this.v = v; } }\n\
+         share class Circle implements Named { construct() {} name(): Int32 { return 1; } }\n",
+    )
+    .expect("write the module");
+    std::fs::write(
+        dir.join("main.zrk"),
+        "import { Named, Holder, Circle -> Round } from \"./shapes\";\n\
+         fn take(v: Named | Round): Int32 { inmut n: Named = v; return n.name(); }\n\
+         fn main(): Void { _ = take(Holder(Round()).v); }\n",
+    )
+    .expect("write the program");
+    let output = Command::new(compiler())
+        .args(["build", "main.zrk"])
+        .current_dir(&dir)
+        .output()
+        .expect("run the compiler");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+}

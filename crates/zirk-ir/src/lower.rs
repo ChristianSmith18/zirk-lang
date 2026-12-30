@@ -6514,6 +6514,9 @@ enum BranchBody<'b> {
 struct TryFrame {
     catches: Vec<CatchFrame>,
     finally: Option<ast::Block>,
+    /// The names `finally` is written among. A cleanup can run from a place
+    /// that sees others: a default evaluated inside the `try` body.
+    names: Vec<HashMap<String, SlotId>>,
     /// Active lexical watch scopes at the start of the try body.
     watch_scope_depth: usize,
     /// The frame is a loop over the shutdown events: leaving it releases the
@@ -7883,54 +7886,22 @@ impl<'a> FunctionLowering<'a> {
                     base => bases.push(base),
                 }
             }
-            let source_bases = bases.clone();
-            let class_id = |base: Base| match base {
-                Base::Class(id) => Some(id),
-                Base::Instance(id) => self
-                    .checked
-                    .generic_instances
-                    .get(id as usize)
-                    .map(|instance| instance.class),
-                _ => None,
-            };
-            bases.retain(|candidate| {
-                !source_bases.iter().any(|other| {
-                    if other == candidate {
-                        return false;
-                    }
-                    if Type::of(*other).accepts(Type::of(*candidate)) {
-                        return true;
-                    }
-                    let (Some(superclass), Some(mut subclass)) =
-                        (class_id(*other), class_id(*candidate))
-                    else {
-                        return false;
-                    };
-                    while let Some(parent) = self
-                        .checked
-                        .classes
-                        .get(subclass as usize)
-                        .and_then(|class| class.base)
-                    {
-                        if parent == superclass {
-                            return true;
-                        }
-                        subclass = parent;
-                    }
-                    false
-                })
-            });
-            // The checker stores union members in canonical order, whereas a
-            // source alias preserves its written order. Compare normalized
-            // sets instead of assuming those orderings coincide.
-            bases.sort_by_key(|base| union_member_canonical_key(*base, self.checked));
+            bases.retain(|base| *base != Base::Never);
+            bases.sort_unstable();
             bases.dedup();
+            if let Some(reduced) = self.checked.union_reductions.get(&bases) {
+                bases.clone_from(reduced);
+            }
             self.checked
-                .unions
-                .iter()
-                .position(|candidate| {
-                    candidate.len() == bases.len()
-                        && candidate.iter().all(|member| bases.contains(member))
+                .union_ids
+                .get(&bases)
+                .map(|&id| id as usize)
+                // Specialization interns unions of its own, after the checker.
+                .or_else(|| {
+                    self.checked.unions.iter().position(|candidate| {
+                        candidate.len() == bases.len()
+                            && candidate.iter().all(|member| bases.contains(member))
+                    })
                 })
                 .map(|id| {
                     let mut ty = Type::of(Base::Union(id as u32));
@@ -7938,12 +7909,7 @@ impl<'a> FunctionLowering<'a> {
                     ty
                 })
                 .or_else(|| {
-                    // Semantic union normalization removes alternatives
-                    // already accepted by a remaining supertype (for
-                    // example `Int32 | Decimal` becomes `Decimal`). Mirror
-                    // that canonical result when resolving the source alias
-                    // instead of looking for a union node that was never
-                    // interned.
+                    // One member left, so no union node was ever interned.
                     (bases.len() == 1).then(|| {
                         let mut ty = Type::of(bases[0]);
                         ty.nullable = nullable || reference.nullable;
@@ -9549,7 +9515,7 @@ impl<'a> FunctionLowering<'a> {
                 if self.awaits_generated_member(default.span()) {
                     continue;
                 }
-                self.lower_expr_as(default, *ty)
+                self.lower_declared_default(default, *ty)
             } else {
                 let Some(value) = self.default_value(*ty, span) else {
                     // No default: the checker already required the constructor to
@@ -12500,6 +12466,7 @@ impl<'a> FunctionLowering<'a> {
             self.try_stack.push(TryFrame {
                 catches: Vec::new(),
                 finally: None,
+                names: self.scopes.clone(),
                 watch_scope_depth: self.watch_scopes.len(),
                 releases_shutdown: true,
                 pushed_at,
@@ -12677,7 +12644,7 @@ impl<'a> FunctionLowering<'a> {
                     if frame.releases_shutdown {
                         self.release_shutdown(span);
                     }
-                    self.lower_finally_block(&frame.finally);
+                    self.lower_frame_finally(frame);
                 }
                 Scope::Unsafe(frame) => {
                     let journal = frame.journal_slot;
@@ -13073,6 +13040,7 @@ impl<'a> FunctionLowering<'a> {
                 let class = &self.checked.classes[id as usize];
                 let method = class.method(&name).expect("the checker resolved it");
                 let symbol = class_body_symbol(self.checked, id, method);
+                let slot = method.overridden.then_some(method.index as u32);
                 let returns = self.ir_type(method.returns);
                 let param = method
                     .params
@@ -13083,14 +13051,7 @@ impl<'a> FunctionLowering<'a> {
                 let left = self.lower_expr(&e.left);
                 let right = self.lower_expr_as(&e.right, param);
 
-                let result = self.emit(
-                    InstKind::Call {
-                        callee: symbol,
-                        args: vec![left, right],
-                    },
-                    returns,
-                    span,
-                );
+                let result = self.emit_operator_call(symbol, slot, left, right, returns, span);
 
                 if e.op == ast::BinaryOp::NotEq {
                     return self.emit(
@@ -22585,6 +22546,7 @@ impl<'a> FunctionLowering<'a> {
                 self.try_stack.push(TryFrame {
                     catches: Vec::new(),
                     finally: Some(finally.clone()),
+                    names: self.scopes.clone(),
                     watch_scope_depth: self.watch_scopes.len(),
                     releases_shutdown: false,
                     pushed_at,
@@ -23450,6 +23412,7 @@ impl<'a> FunctionLowering<'a> {
         self.try_stack.push(TryFrame {
             catches: Vec::new(),
             finally: finally.clone(),
+            names: self.scopes.clone(),
             watch_scope_depth: self.watch_scopes.len(),
             releases_shutdown: false,
             pushed_at,
@@ -24147,6 +24110,31 @@ impl<'a> FunctionLowering<'a> {
         self.checked.classes[id as usize]
             .method(name)
             .map(|_| (id, name.to_string()))
+    }
+
+    /// Calls an operator method on its left operand. An overridden one is
+    /// found through the object's own table, as any method call is.
+    fn emit_operator_call(
+        &mut self,
+        callee: String,
+        slot: Option<u32>,
+        left: Operand,
+        right: Operand,
+        returns: IrType,
+        span: Span,
+    ) -> Operand {
+        let call = match slot {
+            Some(index) => InstKind::CallVirtual {
+                object: left,
+                index,
+                args: vec![right],
+            },
+            None => InstKind::Call {
+                callee,
+                args: vec![left, right],
+            },
+        };
+        self.emit(call, returns, span)
     }
 
     /// The contract method a call invokes, if the receiver is a contract.
@@ -25961,7 +25949,7 @@ impl<'a> FunctionLowering<'a> {
                     if frame.releases_shutdown {
                         self.release_shutdown(span);
                     }
-                    self.lower_finally_block(&frame.finally);
+                    self.lower_frame_finally(frame);
                 }
                 Scope::Unsafe(frame) => {
                     let journal = frame.journal_slot;
@@ -26531,6 +26519,13 @@ impl<'a> FunctionLowering<'a> {
         }
     }
 
+    /// The `finally` of a frame being left from somewhere inside it.
+    fn lower_frame_finally(&mut self, frame: &TryFrame) {
+        let leaving = std::mem::replace(&mut self.scopes, frame.names.clone());
+        self.lower_finally_block(&frame.finally);
+        self.scopes = leaving;
+    }
+
     // --- `unsafe { }`/`commit { }` transactional journal (roadmap Phase 4e,
     // `fase-4e-unsafe-journal`, design D1/D2/D4) -------------------------
 
@@ -27075,6 +27070,7 @@ impl<'a> FunctionLowering<'a> {
         self.try_stack.push(TryFrame {
             catches: catches.clone(),
             finally: stmt.finally.clone(),
+            names: self.scopes.clone(),
             watch_scope_depth: self.watch_scopes.len(),
             releases_shutdown: false,
             pushed_at,
@@ -35611,7 +35607,7 @@ impl<'a> FunctionLowering<'a> {
                 .collect();
             for (index, (ty, default)) in fields.into_iter().enumerate() {
                 let value = match default {
-                    Some(expr) => self.lower_expr_as(&expr, ty),
+                    Some(expr) => self.lower_declared_default(&expr, ty),
                     None => match self.default_value(ty, span) {
                         Some(value) => value,
                         None => continue,
@@ -43095,6 +43091,15 @@ impl<'a> FunctionLowering<'a> {
         args
     }
 
+    /// Lowers a default where it is evaluated, with the names of where it is
+    /// declared: a name there never means a binding of the evaluating place.
+    fn lower_declared_default(&mut self, default: &ast::Expr, ty: IrType) -> Operand {
+        let evaluating = std::mem::replace(&mut self.scopes, vec![HashMap::new()]);
+        let value = self.lower_expr_as(default, ty);
+        self.scopes = evaluating;
+        value
+    }
+
     /// The value a parameter takes when the call omits it.
     fn lower_default(
         &mut self,
@@ -43108,7 +43113,7 @@ impl<'a> FunctionLowering<'a> {
             .expect("the checker rejects a call missing a parameter with no default");
 
         match &param.default {
-            Some(expr) => self.lower_expr_as(expr, ty),
+            Some(expr) => self.lower_declared_default(expr, ty),
             // An optional parameter with no default is absent, and absence is
             // `null`: the checker made its type nullable for exactly this.
             None => {
@@ -43125,7 +43130,7 @@ impl<'a> FunctionLowering<'a> {
     /// functions, methods, constructors, and both forms of `super`.
     fn lower_param_default(&mut self, param: &ParamInfo, ty: IrType, span: Span) -> Operand {
         match &param.default {
-            Some(expr) => self.lower_expr_as(expr, ty),
+            Some(expr) => self.lower_declared_default(expr, ty),
             None if param.optional => {
                 let IrType::Nullable(base) = ty else {
                     unreachable!("an omitted parameter without a default is nullable")
