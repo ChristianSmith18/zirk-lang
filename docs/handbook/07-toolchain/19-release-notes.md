@@ -23,6 +23,9 @@ Classes and collections:
   subclasses can, and `clone()` returns its own type.
 - The default text and JSON of a class show only its public fields, and a cycle
   prints `<cycle>`.
+- `sum()` raises `ArithmeticOverflowError` when a total does not fit the element
+  type, where it gave a wrapped number. `.parallel.sum()` raises it when the final
+  total does not fit.
 - Sorts are stable and work on a copy, so a comparison that throws leaves the
   collection as it was.
 - Adjacent string literals are rejected; join them with `+`.
