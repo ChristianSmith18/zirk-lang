@@ -120,12 +120,12 @@ Every implementation task includes a regression test that fails without the chan
 - [x] 8.58 Keep closing parentheses, type arguments, and comments when `zirk format` breaks a long call, and refuse to write a result whose tokens differ from the source.
 - [x] 8.59 Accept `null` from a function that declares a nullable collection such as `List<Int32>?`.
 - [ ] 8.60 Infer the parameter types of a lambda from the callable type its context expects, as the specification allows.
-- [ ] 8.61 Accept `Array`, `List`, `Range`, and `Iterator` values where `Iterable<T>` is expected.
+- [x] 8.61 Accept `Array`, `List`, `Range`, and `Iterator` values where `Iterable<T>` is expected.
 - [ ] 8.62 Reject an array of one fixed length where another fixed length is declared.
 - [x] 8.63 Report out-of-range bounds of a string slice as the collections specification requires, together with 8.30.
 - [ ] 8.64 Put a space between a binary operator and a parenthesis in `zirk format`, and reformat the corpus and the documentation once the other branches are merged.
 - [x] 8.65 Print a class that refers to itself without exhausting the compiler's stack; end the text at a value already being printed.
-- [ ] 8.66 Accept a `Set<T>` or `Map<K, V>` field in a generic class, with the requirement checked where the class is used.
+- [x] 8.66 Accept a `Set<T>` or `Map<K, V>` field in a generic class, with the requirement checked where the class is used.
 - [x] 8.67 Trace the member a union holds wherever a value is stored, including channels, and copy it in a deep clone; verify while every allocation collects.
 - [x] 8.68 Report printing a list or tuple that holds a record typed by a contract, as printing the record directly already does, instead of failing during code generation.
 - [ ] 8.69 Accept `as` to a contract the value implements, so the advice given for an ambiguous union member works; until then the diagnostic must suggest a typed variable.
