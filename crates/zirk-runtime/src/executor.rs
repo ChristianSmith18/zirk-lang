@@ -497,9 +497,6 @@ struct ServiceCallback {
     callback: Option<Box<dyn FnOnce(ServiceContext) -> usize + Send + 'static>>,
 }
 
-/// A failed detached task awaiting supervisor delivery. `throwable` remains
-/// part of the executor root set until the diagnostic/handler callback has
-/// returned, even if the task's TCB is reclaimed first.
 /// What failed with nobody to take the failure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FailedWork {
@@ -507,6 +504,9 @@ enum FailedWork {
     Service(ServiceId),
 }
 
+/// A failed detached task awaiting supervisor delivery. `throwable` remains
+/// part of the executor root set until the diagnostic/handler callback has
+/// returned, even if the task's TCB is reclaimed first.
 #[derive(Clone)]
 struct PendingBackgroundFailure {
     work: FailedWork,
