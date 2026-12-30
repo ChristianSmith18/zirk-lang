@@ -187,12 +187,6 @@ fn main(): Void {
     stdout.println(classify32(1.5f32));
     stdout.println(classify128(1.5f128));
 }
-stdout.println(classify(1.5));
-stdout.println(classify(-0.0));
-stdout.println(classify(2.5));
-stdout.println(classify16(1.5f16));
-stdout.println(classify32(1.5f32));
-stdout.println(classify128(1.5f128));
 main();"#,
         "fraction\nzero\nother\nhalf\nsingle\nquad\n",
     );
@@ -210,8 +204,6 @@ fn main(): Void {
     stdout.println(classify('👩‍💻'));
     stdout.println(classify('x'));
 }
-stdout.println(classify('👩‍💻'));
-stdout.println(classify('x'));
 main();"#,
         "emoji\nother\n",
     );
@@ -240,10 +232,6 @@ fn main(): Void {
     stdout.println(classify_time(Time(9, 30)));
     stdout.println(classify_datetime(DateTime(Date(2026, 12, 25), Time(9, 30))));
 }
-stdout.println(classify_duration(250ms));
-stdout.println(classify_date(Date(2026, 12, 25)));
-stdout.println(classify_time(Time(9, 30)));
-stdout.println(classify_datetime(DateTime(Date(2026, 12, 25), Time(9, 30))));
 main();"#,
         "short\nholiday\nmorning\nevent\n",
     );
@@ -266,8 +254,6 @@ fn main(): Void {
     stdout.println(pass_through(Value.Number(42)));
     stdout.println(pass_through(Value.Text("inline")));
 }
-stdout.println(pass_through(Value.Number(42)));
-stdout.println(pass_through(Value.Text("inline")));
 main();"#,
         "42\ninline\n",
     );
@@ -292,9 +278,6 @@ fn main(): Void {
     stdout.println(classify(identity(42)));
     stdout.println(classify(identity("inline")));
 }
-
-stdout.println(classify(identity(42)));
-stdout.println(classify(identity("inline")));
 main();"#,
         "number\ntext\n",
     );
@@ -307,7 +290,6 @@ fn satisfies_expression_is_a_checked_runtime_no_op_in_both_engines() {
         r#"import { stdout } from std.io;
 fn keep(value: Int32): Int32 { return value satisfies Int32; }
 fn main(): Void { stdout.println(keep(42)); }
-stdout.println(keep(42));
 main();"#,
         "42\n",
     );
