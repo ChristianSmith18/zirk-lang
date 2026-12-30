@@ -36,6 +36,7 @@ use zirk_runtime_core::http_values::{
 };
 use zirk_runtime_core::network_policy::EffectiveNetworkGrant;
 
+use crate::network_future::ConnectionPlace;
 use crate::network_transport::{
     NegotiatedHttpProtocol, NetworkTransportError, TcpStream, TlsClientStream, TlsServerStream,
 };
@@ -3976,7 +3977,9 @@ impl FramingGuardIo {
             return usize::MAX;
         }
         if kept.left == 0 {
-            self.probe = self.pending.split_off(self.offset);
+            // Both buffers serve every request of the connection.
+            self.pending.drain(..self.offset);
+            std::mem::swap(&mut self.probe, &mut self.pending);
             self.pending.clear();
             self.offset = 0;
             self.validated = false;
@@ -4037,8 +4040,8 @@ impl AsyncRead for FramingGuardIo {
         let kept = self.kept.as_ref().map(|kept| Arc::clone(&kept.connection));
         if kept.is_some_and(|kept| kept.holds_next(cx.waker())) {
             if self.probe.is_empty() {
-                let mut raw = [0_u8; 8192];
-                let mut ahead = ReadBuf::new(&mut raw);
+                let mut raw = [const { std::mem::MaybeUninit::uninit() }; 8192];
+                let mut ahead = ReadBuf::uninit(&mut raw);
                 std::task::ready!(Pin::new(&mut self.inner).poll_read(cx, &mut ahead))?;
                 if ahead.filled().is_empty() {
                     return Poll::Ready(Ok(()));
@@ -4117,7 +4120,9 @@ impl AsyncRead for FramingGuardIo {
                                 .store(true, std::sync::atomic::Ordering::Release),
                         }
                     }
-                    self.pending = std::mem::take(&mut self.probe);
+                    let this = &mut *self;
+                    this.pending.clear();
+                    std::mem::swap(&mut this.pending, &mut this.probe);
                     self.validated = true;
                     self.offset = 0;
                     self.release_pending(output, most);
@@ -5917,7 +5922,19 @@ fn serve_kept_http1(
     reuse: crate::http_reuse::Reuse,
     handler: impl Fn(HttpRequestValues) -> HttpResponseValues + Clone + Send + 'static,
 ) -> Result<(), HttpRuntimeError> {
+    let (place, stream) = match stream {
+        HttpServerIo::Plain(stream) => {
+            let place = ConnectionPlace::take();
+            let stream = place
+                .adopt(stream)
+                .map_err(|_| HttpRuntimeError::Transport)?;
+            (place, HttpServerIo::Plain(stream))
+        }
+        // Its handshake is over, so it is left where it began.
+        tls => (ConnectionPlace::first(), tls),
+    };
     serve_http1_requests(
+        &place,
         stream,
         secure,
         HttpTimeouts {
@@ -7054,6 +7071,7 @@ fn serve_http1_request(
 ) -> Result<(), HttpRuntimeError> {
     let mut handler = Some(handler);
     serve_http1_requests(
+        &ConnectionPlace::first(),
         stream,
         secure,
         timeouts,
@@ -7071,6 +7089,7 @@ fn serve_http1_request(
 /// Serves one request, or several when the connection is `kept`. `next_handler`
 /// is called once for each.
 fn serve_http1_requests<H>(
+    place: &ConnectionPlace,
     stream: HttpServerIo,
     secure: bool,
     timeouts: HttpTimeouts,
@@ -7174,7 +7193,7 @@ where
         service,
     );
     let clock = kept.clone();
-    let connection_task = crate::network_future::spawn_on_reactor(async move {
+    let connection_task = place.spawn(async move {
         let mut connection = std::pin::pin!(connection);
         let Some(clock) = clock else {
             return connection.await.map_err(|_| HttpRuntimeError::Protocol);
@@ -7459,9 +7478,9 @@ async fn parse_incoming_request(
     let scheme = if secure { "https" } else { "http" };
     let uri = request.uri();
     let target = uri.path_and_query().map_or("/", |value| value.as_str());
-    let url =
-        zirk_runtime_core::http_values::Url::parse(&format!("{scheme}://{authority}{target}"))
-            .map_err(|_| HttpRuntimeError::InvalidRequest)?;
+    let whole = [scheme, "://", authority.as_str(), target].concat();
+    let url = zirk_runtime_core::http_values::Url::parse(&whole)
+        .map_err(|_| HttpRuntimeError::InvalidRequest)?;
     let (parts, mut body) = request.into_parts();
     let headers = Headers::received(parts.headers).map_err(|_| HttpRuntimeError::InvalidRequest)?;
     headers

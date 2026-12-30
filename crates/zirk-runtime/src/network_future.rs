@@ -8,6 +8,7 @@
 
 use std::future::Future;
 use std::pin::{Pin, pin};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll, Wake, Waker};
 use tokio::task::JoinHandle;
@@ -22,14 +23,98 @@ static NETWORK_RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
 
 fn runtime() -> &'static tokio::runtime::Runtime {
     NETWORK_RUNTIME.get_or_init(|| {
-        tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .enable_io()
-            .enable_time()
-            .thread_name("zirk-network-reactor")
-            .build()
-            .expect("failed to initialize Zirk's network reactor")
+        new_reactor("zirk-network-reactor").expect("failed to initialize Zirk's network reactor")
     })
+}
+
+fn new_reactor(name: &str) -> std::io::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_io()
+        .enable_time()
+        .thread_name(name)
+        .build()
+}
+
+/// The reactor that shares the connections of a busy server, or `None` where
+/// it would only take time from the thread that runs the program.
+fn second_runtime() -> Option<&'static tokio::runtime::Runtime> {
+    /// The program, both reactors, and one for everything else.
+    const FEWEST_PROCESSORS: usize = 4;
+    static SECOND: OnceLock<Option<tokio::runtime::Runtime>> = OnceLock::new();
+    SECOND
+        .get_or_init(|| {
+            let processors = std::thread::available_parallelism().map_or(1, usize::from);
+            (processors >= FEWEST_PROCESSORS)
+                .then(|| new_reactor("zirk-network-reactor-2").ok())
+                .flatten()
+        })
+        .as_ref()
+}
+
+/// Connections that each reactor serves.
+static SERVED: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
+
+/// The place of a server connection on one reactor, where it stays: reactors
+/// that passed work to each other would wake one another at every request. The
+/// second one is used only once the first has several connections.
+pub(crate) struct ConnectionPlace {
+    second: Option<&'static tokio::runtime::Runtime>,
+}
+
+impl ConnectionPlace {
+    /// Connections that one reactor serves faster than two.
+    const FEW: usize = 4;
+
+    pub(crate) fn take() -> Self {
+        let [first, second] = [0, 1].map(|index: usize| SERVED[index].load(Ordering::Relaxed));
+        let second = Self::belongs_on_second(first, second)
+            .then(second_runtime)
+            .flatten();
+        Self::on(second)
+    }
+
+    /// The reactor where every stream begins.
+    pub(crate) fn first() -> Self {
+        Self::on(None)
+    }
+
+    fn on(second: Option<&'static tokio::runtime::Runtime>) -> Self {
+        SERVED[usize::from(second.is_some())].fetch_add(1, Ordering::Relaxed);
+        Self { second }
+    }
+
+    /// Where a connection goes when the reactors serve this many.
+    fn belongs_on_second(first: usize, second: usize) -> bool {
+        first >= Self::FEW && second < first
+    }
+
+    /// Moves an accepted stream to this place.
+    pub(crate) fn adopt(
+        &self,
+        stream: tokio::net::TcpStream,
+    ) -> std::io::Result<tokio::net::TcpStream> {
+        let Some(second) = self.second else {
+            return Ok(stream);
+        };
+        let stream = stream.into_std()?;
+        let _entered = second.handle().enter();
+        tokio::net::TcpStream::from_std(stream)
+    }
+
+    pub(crate) fn spawn<F>(&self, future: F) -> ReactorTask<F::Output>
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        ReactorTask(self.second.unwrap_or_else(runtime).spawn(future))
+    }
+}
+
+impl Drop for ConnectionPlace {
+    fn drop(&mut self) {
+        SERVED[usize::from(self.second.is_some())].fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 /// A native protocol operation polled by the bounded Tokio reactor instead
@@ -141,7 +226,6 @@ mod tests {
     use hyper::{Method, Request, Response, StatusCode};
     use hyper_util::rt::TokioIo;
     use std::net::TcpListener;
-    use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct PendingDropProbe(Arc<std::sync::atomic::AtomicBool>);
 
@@ -380,5 +464,56 @@ mod tests {
             23
         });
         assert!(matches!(outcome, crate::task::TaskOutcome::Value(23)));
+    }
+
+    #[test]
+    fn a_few_connections_stay_on_one_reactor_and_more_are_shared() {
+        let (mut first, mut second) = (0, 0);
+        for _ in 0..ConnectionPlace::FEW {
+            assert!(!ConnectionPlace::belongs_on_second(first, second));
+            first += 1;
+        }
+        for _ in 0..100 {
+            if ConnectionPlace::belongs_on_second(first, second) {
+                second += 1;
+            } else {
+                first += 1;
+            }
+        }
+        assert!(first.abs_diff(second) <= 1, "{first} and {second}");
+    }
+
+    #[test]
+    fn a_connection_moves_to_the_second_reactor_and_is_served_there() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let Some(second) = second_runtime() else {
+            return;
+        };
+        let outcome = Executor::new().run_with_root(|| {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut peer = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (stream, _) = listener.accept().unwrap();
+            stream.set_nonblocking(true).unwrap();
+            let place = ConnectionPlace::on(Some(second));
+            let stream = {
+                let _entered = runtime().handle().enter();
+                tokio::net::TcpStream::from_std(stream).unwrap()
+            };
+            let mut stream = place.adopt(stream).unwrap();
+            let served = place.spawn(async move {
+                let mut byte = [0];
+                stream.read_exact(&mut byte).await.unwrap();
+                stream.write_all(&[byte[0] + 1]).await.unwrap();
+                std::thread::current().name().map(str::to_owned)
+            });
+            std::io::Write::write_all(&mut peer, &[7]).unwrap();
+            let thread = block_on_current(served).unwrap().unwrap();
+            assert_eq!(thread.as_deref(), Some("zirk-network-reactor-2"));
+            let mut byte = [0];
+            std::io::Read::read_exact(&mut peer, &mut byte).unwrap();
+            assert_eq!(byte, [8]);
+            0
+        });
+        assert!(matches!(outcome, crate::task::TaskOutcome::Value(0)));
     }
 }

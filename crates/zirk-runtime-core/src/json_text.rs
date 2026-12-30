@@ -7,6 +7,20 @@ pub const MAX_VALUES: usize = 100_000;
 /// The nesting a document may have when the program sets no limit.
 pub const MAX_DEPTH: usize = 256;
 
+thread_local! {
+    static SPARE: std::cell::Cell<Vec<u8>> = const { std::cell::Cell::new(Vec::new()) };
+}
+
+/// Keeps the buffer of a small document for the next one of this thread.
+pub fn recycle(document: String) {
+    const MOST: usize = 64 * 1024;
+    if document.capacity() <= MOST {
+        let mut buffer = document.into_bytes();
+        buffer.clear();
+        SPARE.set(buffer);
+    }
+}
+
 /// JSON text under construction. Commas are placed by looking at the last byte.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Text {
@@ -18,6 +32,13 @@ impl Text {
         Self {
             out: Vec::with_capacity(bytes),
         }
+    }
+
+    /// In the buffer of the last document that this thread gave to [`recycle`].
+    pub fn reusing() -> Self {
+        let mut out = SPARE.take();
+        out.reserve(256);
+        Self { out }
     }
 
     pub fn length(&self) -> usize {
@@ -53,6 +74,11 @@ impl Text {
 
     pub fn boolean(&mut self, value: bool) {
         self.json(if value { "true" } else { "false" });
+    }
+
+    pub fn signed(&mut self, value: i64) {
+        self.separate();
+        serde_json::to_writer(&mut self.out, &value).expect("a Vec takes every write");
     }
 
     pub fn string(&mut self, text: &str) {
@@ -143,7 +169,7 @@ impl Writer {
     /// `most` bounds the bytes of the document.
     pub fn new(most: usize) -> Self {
         Self {
-            text: Text::with_capacity(256),
+            text: Text::reusing(),
             most,
             depth: 0,
             left: MAX_VALUES,
@@ -177,7 +203,9 @@ impl Writer {
     }
 
     pub fn signed(&mut self, value: i64) {
-        self.number(Some(Digits::signed(value.into())));
+        if self.admit() {
+            self.text.signed(value);
+        }
     }
 
     pub fn unsigned(&mut self, value: u64) {
@@ -318,5 +346,23 @@ mod tests {
             writer.close(false);
             assert_eq!(writer.finish(), None);
         }
+    }
+
+    #[test]
+    fn a_document_starts_empty_in_the_buffer_of_another() {
+        let mut text = Text::reusing();
+        text.string("the first document");
+        recycle(text.finish());
+        let mut text = Text::reusing();
+        text.open(false);
+        for value in [0, -7, i64::MIN, i64::MAX] {
+            text.signed(value);
+        }
+        text.close(false);
+        let expected = "[0,-7,-9223372036854775808,9223372036854775807]";
+        assert_eq!(text.finish(), expected);
+        // A long one is not kept.
+        recycle("x".repeat(1 << 20));
+        assert!(Text::reusing().out.capacity() < 1 << 20);
     }
 }
