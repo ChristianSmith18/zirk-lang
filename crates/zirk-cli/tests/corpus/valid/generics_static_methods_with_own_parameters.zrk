@@ -1,0 +1,18 @@
+import { stdout } from std.io;
+
+class Box<T> {
+    public construct(public value: T) { }
+
+    public static echo<U>(given: U): U {
+        return given;
+    }
+
+    public static boxed<U>(given: U): Box<U> {
+        return Box<U>(given);
+    }
+
+}
+
+stdout.println(Box.echo<Int32>(3));
+stdout.println(Box.boxed<String>("b").value);
+stdout.println(Box.echo<String>("e"));

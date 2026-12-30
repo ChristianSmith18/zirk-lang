@@ -1200,6 +1200,138 @@ fn a_drained_channel_list_survives_collection() {
 }
 
 #[test]
+fn a_program_nothing_can_wake_ends_with_a_fatal_error() {
+    let output = crate_of(
+        "deadlock_is_a_fatal_error",
+        &[(
+            "main.zrk",
+            r#"import { stdout } from std.io;
+
+fn pass(input: Channel<Int32>, output: Channel<Int32>): Void {
+    input.receive();
+    output.send(1);
+}
+
+mut first: Channel<Int32> = Channel(1);
+mut second: Channel<Int32> = Channel(1);
+stdout.println("start");
+try {
+    concurrent {
+        spawn pass(first, second);
+        spawn pass(second, first);
+    }
+} finally {
+    stdout.println("finally");
+}
+"#,
+        )],
+    );
+
+    assert_eq!(output.status, 70, "stderr:\n{}", output.stderr);
+    assert_eq!(normalize(&output.stdout), "start\n");
+    assert_eq!(
+        normalize(&output.stderr),
+        "fatal error: deadlock: nothing can wake the program; 3 tasks wait \
+         (1 for a `concurrent` block to end, 2 to receive from a channel)\n"
+    );
+}
+
+#[test]
+fn a_wait_that_a_timer_or_a_connection_will_end_is_not_a_deadlock() {
+    use std::io::Write;
+
+    let timer = crate_of(
+        "timer_wait_is_not_a_deadlock",
+        &[(
+            "main.zrk",
+            r#"import { stdout } from std.io;
+
+fn late(channel: Channel<Int32>): Void {
+    Timer.sleep(100ms);
+    channel.send(7);
+}
+
+fn read(channel: Channel<Int32>): Void {
+    inmut value: Int32? = channel.receive();
+    if value != null {
+        stdout.println(value);
+    }
+}
+
+mut channel: Channel<Int32> = Channel(1);
+concurrent {
+    spawn read(channel);
+    spawn late(channel);
+}
+"#,
+        )],
+    );
+    assert_eq!(timer.status, 0, "stderr:\n{}", timer.stderr);
+    assert_eq!(normalize(&timer.stdout), "7\n");
+
+    // A server waiting for its client, and a task waiting for the server.
+    let address = free_loopback_address();
+    let fixture = run_network_fixture(
+        "server_wait_is_not_a_deadlock",
+        &format!("listen: {{ addresses: [\"{address}\"]; during: runtime; }}"),
+        format!(
+            r#"import {{ TCPListener }} from std.net;
+import {{ stdout }} from std.io;
+
+fn serve(served: Channel<Int32>): Void {{
+    match TCPListener.bind("tcp://{address}") {{
+        Ok(listener) => match listener.accept() {{
+            Ok(_) => served.send(1);
+            Error(_) => served.send(2);
+        }};
+        Error(_) => served.send(3);
+    }}
+}}
+
+fn report(served: Channel<Int32>): Void {{
+    inmut how: Int32? = served.receive();
+    if how != null {{
+        stdout.println(how);
+    }}
+}}
+
+fn main(): Void {{
+    mut served: Channel<Int32> = Channel(1);
+    concurrent {{
+        spawn report(served);
+        spawn serve(served);
+    }}
+}}
+"#
+        ),
+    );
+    let child = run_command(&fixture)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let started = std::time::Instant::now();
+    let mut client = loop {
+        match std::net::TcpStream::connect(address) {
+            Ok(client) => break client,
+            Err(error) if started.elapsed() < STARTUP_TIMEOUT => {
+                assert!(listener_is_not_ready(&error), "{error}");
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(error) => panic!("the server never listened: {error}"),
+        }
+    };
+    let _ = client.write_all(b"hello");
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(normalize(&String::from_utf8_lossy(&output.stdout)), "1\n");
+}
+
+#[test]
 fn the_parallel_examples_program_runs() {
     // `examples/parallel_examples.zrk` — the normative showcase for
     // `parallel-cpu-regions`.
@@ -25505,4 +25637,25 @@ fn a_service_that_throws_is_reported_exactly_once() {
             }
         }
     }
+}
+
+#[test]
+fn a_chain_of_25_optional_calls_costs_what_its_links_cost() {
+    // Kept out of the corpus: the browser runner's threads have small stacks.
+    let source = format!(
+        "import {{ stdout }} from std.io;\n\
+         class Node {{\n\
+         public construct() {{ }}\n\
+         public next(): Node? {{ return this; }}\n\
+         public size(): Int32 {{ return 1; }}\n\
+         }}\n\
+         inmut start: Node? = Node();\n\
+         stdout.println(start{}?.size());\n",
+        "?.next()".repeat(25)
+    );
+
+    assert_eq!(
+        debug_and_release("optional_chain_of_25", &source).trim(),
+        "1"
+    );
 }

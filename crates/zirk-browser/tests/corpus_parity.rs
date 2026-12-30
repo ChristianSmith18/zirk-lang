@@ -159,6 +159,7 @@ const EXCLUDED: &[(&str, &str)] = &[
     ("top_level_branches", "structured concurrency"),
     ("thread_run_managed_result", "managed native threads"),
     ("thread_run_throwable", "managed native threads"),
+    ("optional_call_consumes_once", "resource transfer"),
     ("transfer_resource", "resource transfer"),
     ("typed_channel_basic", "type Channel"),
     ("universal_to_string", "type Channel"),
