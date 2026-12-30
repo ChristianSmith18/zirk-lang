@@ -116,7 +116,9 @@ exit policy. Ordinary code SHALL NOT otherwise detach work from all scopes.
 An exception that a service callback does not handle SHALL reach
 `App.on_background_error`, or be reported to stderr when there is no handler,
 exactly once per service. This includes an exception from its cleanup while the
-service is being stopped. A handler that throws is reported once and is not
+service is being stopped. The
+report to stderr, for a service or a detached branch, names the class of the
+throwable and its `message()`. A handler that throws is reported once and is not
 invoked again for its own failure.
 
 #### Scenario: service exception reaches the handler

@@ -134,6 +134,8 @@ pub mod symbols {
     pub const SCOPE_CANCEL: &str = "zirk_rt_scope_cancel";
     /// Registers a joinable branch with a scope.
     pub const BRANCH_REGISTER: &str = "zirk_rt_branch_register";
+    /// Registers how an uncaught Throwable is worded.
+    pub const SET_FAILURE_REPORT: &str = "zirk_rt_set_failure_report";
     /// Offers the pending exception that cancellation is about to discard.
     pub const OFFER_PENDING_EXCEPTION: &str = "zirk_rt_offer_pending_exception";
     /// Drops the handle of a branch at the expression that started it.
@@ -882,6 +884,7 @@ pub struct Runtime<'ctx> {
     pub branch_register: FunctionValue<'ctx>,
     pub job_discard: FunctionValue<'ctx>,
     pub offer_pending_exception: FunctionValue<'ctx>,
+    pub set_failure_report: FunctionValue<'ctx>,
     pub cancel: FunctionValue<'ctx>,
     pub cancel_with_cleanup_failure: FunctionValue<'ctx>,
     pub timer_after: FunctionValue<'ctx>,
@@ -1640,6 +1643,11 @@ pub fn declare<'ctx>(context: &'ctx Context, module: &Module<'ctx>) -> Runtime<'
     let branch_register = module.add_function(
         symbols::BRANCH_REGISTER,
         void.fn_type(&[i64.into(), i64.into()], false),
+        external,
+    );
+    let set_failure_report = module.add_function(
+        symbols::SET_FAILURE_REPORT,
+        void.fn_type(&[ptr.into()], false),
         external,
     );
     let offer_pending_exception = module.add_function(
@@ -4411,6 +4419,7 @@ pub fn declare<'ctx>(context: &'ctx Context, module: &Module<'ctx>) -> Runtime<'
         branch_register,
         job_discard,
         offer_pending_exception,
+        set_failure_report,
         cancel,
         cancel_with_cleanup_failure,
         timer_after,

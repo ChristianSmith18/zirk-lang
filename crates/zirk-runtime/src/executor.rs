@@ -486,6 +486,8 @@ pub struct Executor {
     service_tasks: HashMap<TaskId, ServiceId>,
     service_task_ids: HashMap<ServiceId, TaskId>,
     service_drain: VecDeque<ServiceId>,
+    /// The task building the text of the queued failure.
+    background_report_task: Option<TaskId>,
     /// Services whose failure is already queued or delivered.
     reported_services: HashSet<ServiceId>,
     services_started: bool,
@@ -624,6 +626,7 @@ impl Executor {
             service_tasks: HashMap::new(),
             service_task_ids: HashMap::new(),
             service_drain: VecDeque::new(),
+            background_report_task: None,
             reported_services: HashSet::new(),
             services_started: false,
         }
@@ -1160,7 +1163,17 @@ impl Executor {
             .expect("task completion sequence exhausted");
         // Nobody joins a detached job. A cancelled one keeps its stack until
         // shutdown: a native callback may still point into it.
-        let detached = background_job.is_some() || managed_handler_delivery.is_some();
+        let report_task = self.background_report_task == Some(task);
+        if report_task {
+            self.background_report_task = None;
+            self.background_delivery_active = false;
+            // Delivered from here as text, built or not.
+            if let Some(pending) = self.pending_background_failures.front_mut() {
+                pending.throwable = None;
+            }
+        }
+        let detached =
+            background_job.is_some() || managed_handler_delivery.is_some() || report_task;
         let keep_stack = detached && state == TaskState::Cancelled;
         let (waiter, release_timer_reservation, parked, consumed) = {
             let tcb = self.registry.get_mut(task).unwrap();
@@ -1597,6 +1610,30 @@ impl Executor {
                 exec.active_tasks += 1;
                 return Some(Dispatch::Managed);
             }
+            // With no handler, the report names the class and message of the
+            // Throwable, which takes a task to ask for.
+            if let (None, Some(throwable), Some(report)) = (
+                exec.background_error_handler,
+                pending.throwable,
+                failure_report(),
+            ) && exec.background_report_task.is_none()
+            {
+                if exec.ensure_task_capacity().is_err() {
+                    return None;
+                }
+                exec.background_delivery_active = true;
+                let task = exec.registry.insert_with_capture_root(
+                    TaskContext::new(crate::context::DEFAULT_TASK_STACK_BYTES, move |_| {
+                        describe_queued_failure(report, throwable);
+                        0
+                    }),
+                    None,
+                );
+                exec.background_report_task = Some(task);
+                exec.ready.push_back(task);
+                exec.active_tasks += 1;
+                return Some(Dispatch::Managed);
+            }
             // Native-only failures (without a managed Throwable) cannot be
             // passed to the source callback; preserve the documented stderr
             // diagnostic and release the queue entry after reporting it.
@@ -1711,6 +1748,7 @@ impl Executor {
                 .filter(|task| {
                     !self.background_tasks.contains_key(task)
                         && !self.background_handler_tasks.contains_key(task)
+                        && self.background_report_task != Some(*task)
                         && !self.service_tasks.contains_key(task)
                 })
                 .map(|task| task.to_bits())
@@ -2175,6 +2213,54 @@ struct DrainExpiredReport {
     jobs: Vec<u64>,
     services: Vec<u64>,
     other_tasks: Vec<u64>,
+}
+
+/// Takes a Throwable and answers the line that reports it as uncaught.
+pub type FailureReportThunk =
+    unsafe extern "C" fn(*const std::ffi::c_void) -> *const std::ffi::c_void;
+
+static FAILURE_REPORT: std::sync::OnceLock<FailureReportThunk> = std::sync::OnceLock::new();
+
+pub(crate) fn set_failure_report(report: FailureReportThunk) {
+    let _ = FAILURE_REPORT.set(report);
+}
+
+fn failure_report() -> Option<FailureReportThunk> {
+    FAILURE_REPORT.get().copied()
+}
+
+/// Replaces the text of the queued failure with its class and message. Runs as
+/// a task: `message()` is program code.
+fn describe_queued_failure(report: FailureReportThunk, throwable: usize) {
+    // SAFETY: the Throwable stays rooted in the queue until this returns, and
+    // the thunk is the one the program registered.
+    let line = unsafe { report(throwable as *const std::ffi::c_void) };
+    // SAFETY: the thunk answers a live `String`, read before anything else
+    // can allocate.
+    let line =
+        unsafe { crate::string::borrow(line) }.map(|line| failure_text(unsafe { line.as_str() }));
+    if let Some(line) = line {
+        with_exec(|exec| {
+            if let Some(pending) = exec.pending_background_failures.front_mut() {
+                pending.message = line;
+            }
+        });
+    }
+}
+
+/// `Class: message`, from the line the program builds for an uncaught one.
+fn failure_text(uncaught: &str) -> String {
+    const ESCAPED: &str = " escaped `main` uncaught";
+    if uncaught.starts_with("stack overflow: ") {
+        return "StackOverflowError: stack overflow".to_owned();
+    }
+    match uncaught
+        .strip_prefix('`')
+        .and_then(|rest| rest.split_once(&format!("`{ESCAPED}")))
+    {
+        Some((class, message)) => format!("{class}{message}"),
+        None => uncaught.to_owned(),
+    }
 }
 
 fn service_outcome_message(state: TaskState, outcome: &TaskOutcome) -> String {
@@ -4687,6 +4773,20 @@ mod tests {
             })
         });
         assert!(outcome.is_err());
+    }
+
+    #[test]
+    fn a_background_failure_is_worded_by_class_and_message() {
+        for (uncaught, expected) in [
+            ("`Boom` escaped `main` uncaught: boom", "Boom: boom"),
+            ("`Boom` escaped `main` uncaught", "Boom"),
+            (
+                "stack overflow: a `StackOverflowError` escaped `main` uncaught",
+                "StackOverflowError: stack overflow",
+            ),
+        ] {
+            assert_eq!(failure_text(uncaught), expected);
+        }
     }
 
     #[test]

@@ -2256,6 +2256,15 @@ fn emit_c_entrypoint<'ctx>(
     builder
         .build_call(runtime.init, &[], "")
         .expect("call to the runtime initializer");
+    let describe = failure_report_thunk(context, builder, llvm, runtime, report);
+    builder.position_at_end(entry);
+    builder
+        .build_call(
+            runtime.set_failure_report,
+            &[describe.as_global_value().as_pointer_value().into()],
+            "",
+        )
+        .expect("call registering the failure report");
     for (elements, name, register) in [
         (
             &module.list_types,
@@ -2294,6 +2303,39 @@ fn emit_c_entrypoint<'ctx>(
     builder
         .build_return(Some(&i32_type.const_int(0, false)))
         .expect("exit code");
+}
+
+/// Words a Throwable no handler takes as `main`'s own would be.
+fn failure_report_thunk<'ctx>(
+    context: &'ctx Context,
+    builder: &Builder<'ctx>,
+    llvm: &LlvmModule<'ctx>,
+    runtime: &runtime::Runtime<'ctx>,
+    report: FunctionValue<'ctx>,
+) -> FunctionValue<'ctx> {
+    let ptr = context.ptr_type(AddressSpace::default());
+    let thunk = llvm.add_function(
+        "zk.failure_report",
+        ptr.fn_type(&[ptr.into()], false),
+        Some(Linkage::Internal),
+    );
+    set_uwtable(context, thunk);
+    let entry = context.append_basic_block(thunk, "entry");
+    builder.position_at_end(entry);
+    let throwable = thunk.get_nth_param(0).expect("Throwable");
+    builder
+        .build_call(runtime.throw, &[throwable.into()], "")
+        .expect("call making the exception pending");
+    let line = builder
+        .build_call(report, &[], "")
+        .expect("call to the report of the exception")
+        .try_as_basic_value()
+        .basic()
+        .expect("the report answers a String");
+    builder
+        .build_return(Some(&line))
+        .expect("return of the report");
+    thunk
 }
 
 /// The body of the root task: `zirk_main`, then the report of what escaped

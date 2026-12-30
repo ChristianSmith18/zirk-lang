@@ -963,6 +963,17 @@ pub unsafe extern "C" fn zirk_rt_branch_register(scope: u64, branch: u64) {
     );
 }
 
+/// Registers how the program words an uncaught Throwable, for the report of a
+/// background failure that no handler takes.
+///
+/// # Safety
+///
+/// `report` must accept a live Throwable and answer a live `String`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zirk_rt_set_failure_report(report: executor::FailureReportThunk) {
+    executor::set_failure_report(report);
+}
+
 /// Offers the pending exception, which cancellation is about to discard. It
 /// stays pending.
 #[unsafe(no_mangle)]

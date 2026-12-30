@@ -128,6 +128,10 @@ const EXCLUDED: &[(&str, &str)] = &[
     ("service_failure_default_report", "ServiceReady"),
     ("service_failure_handler_throws", "ServiceReady"),
     ("service_failure_reaches_handler", "ServiceReady"),
+    (
+        "background_failure_default_report",
+        "managed background work",
+    ),
     ("phase_4e_surface", "type Dependent"),
     ("pin_automatic_unpin", "type Pin"),
     ("pointer_from_class_field", "`unsafe` journal blocks"),
@@ -212,7 +216,6 @@ const EXCLUDED: &[(&str, &str)] = &[
     ("task_stack_large_frames", "managed completion outcomes"),
     ("union_storage_under_collection", "type Channel"),
     ("builtin_callback_throws", "managed native threads"),
-    ("concurrent_dropped_handles", "type Atomic"),
     ("concurrent_job_after_block", "structured concurrency"),
     ("concurrent_nested_start", "structured concurrency"),
     ("concurrent_top_level", "job handles"),
