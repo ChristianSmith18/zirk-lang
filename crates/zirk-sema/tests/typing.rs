@@ -1345,6 +1345,152 @@ fn invalid_job_handle_unused_after_its_block() {
     assert!(output.contains(codes::UNUSED_JOB.as_str()), "{output}");
 }
 
+/// A branch that never reaches what follows consumes nothing there.
+#[test]
+fn valid_handle_consumed_only_on_paths_that_leave() {
+    accepted(
+        "fn work(): Int32 { return 1; }\n\
+         class Bad implements Throwable { message(): String { return \"b\"; } code(): String { return \"B\"; } cause(): Error? { return null; } stack_trace(): StackTrace { return StackTrace(); } }\n\
+         fn run(c: Boolean, n: Int32): Void throws Bad {\n\
+           concurrent { inmut job = spawn work(); }\n\
+           if c { inmut v: Int32 = job.wait(); return; }\n\
+           inmut w: Int32 = job.wait();\n\
+         }",
+    );
+    accepted(
+        "fn work(): Int32 { return 1; }\n\
+         class Bad implements Throwable { message(): String { return \"b\"; } code(): String { return \"B\"; } cause(): Error? { return null; } stack_trace(): StackTrace { return StackTrace(); } }\n\
+         fn run(c: Boolean, n: Int32): Void throws Bad {\n\
+           concurrent { inmut job = spawn work(); }\n\
+           if c { inmut v: Int32 = job.wait(); throw Bad(); } else { inmut x = 1; }\n\
+           inmut w: Int32 = job.wait();\n\
+         }",
+    );
+    accepted(
+        "fn work(): Int32 { return 1; }\n\
+         class Bad implements Throwable { message(): String { return \"b\"; } code(): String { return \"B\"; } cause(): Error? { return null; } stack_trace(): StackTrace { return StackTrace(); } }\n\
+         fn run(c: Boolean, n: Int32): Void throws Bad {\n\
+           concurrent { inmut job = spawn work(); }\n\
+           if c { if n > 0 { inmut v: Int32 = job.wait(); return; } }\n\
+           inmut w: Int32 = job.wait();\n\
+         }",
+    );
+    accepted(
+        "fn work(): Int32 { return 1; }\n\
+         class Bad implements Throwable { message(): String { return \"b\"; } code(): String { return \"B\"; } cause(): Error? { return null; } stack_trace(): StackTrace { return StackTrace(); } }\n\
+         fn run(c: Boolean, n: Int32): Void throws Bad {\n\
+           concurrent { inmut job = spawn work(); }\n\
+           match n { 1 => { inmut v: Int32 = job.wait(); return; }, _ => { } }\n\
+           inmut w: Int32 = job.wait();\n\
+         }",
+    );
+    accepted(
+        "fn work(): Int32 { return 1; }\n\
+         class Bad implements Throwable { message(): String { return \"b\"; } code(): String { return \"B\"; } cause(): Error? { return null; } stack_trace(): StackTrace { return StackTrace(); } }\n\
+         fn run(c: Boolean, n: Int32): Void throws Bad {\n\
+           concurrent { inmut job = spawn work(); }\n\
+           try { inmut x = 1; } catch Bad(e) { inmut v: Int32 = job.wait(); return; }\n\
+           inmut w: Int32 = job.wait();\n\
+         }",
+    );
+    accepted(
+        "fn work(): Int32 { return 1; }\n\
+         class Bad implements Throwable { message(): String { return \"b\"; } code(): String { return \"B\"; } cause(): Error? { return null; } stack_trace(): StackTrace { return StackTrace(); } }\n\
+         fn run(c: Boolean, n: Int32): Void throws Bad {\n\
+           concurrent { inmut job = spawn work(); }\n\
+           try { if c { inmut v: Int32 = job.wait(); return; } } finally { inmut x = 1; }\n\
+           inmut w: Int32 = job.wait();\n\
+         }",
+    );
+}
+
+/// Arms of a `match` are alternatives.
+#[test]
+fn valid_handle_consumed_once_by_each_match_arm() {
+    accepted(
+        "fn work(): Int32 { return 1; }\n\
+         fn run(n: Int32): Void {\n\
+           concurrent { inmut job = spawn work(); }\n\
+           match n { 1 => { inmut v: Int32 = job.wait(); }, _ => { inmut w: Int32 = job.wait(); } }\n\
+         }",
+    );
+}
+
+/// The same consumption still counts wherever the path does lead.
+#[test]
+fn invalid_handle_consumed_on_a_path_that_arrives() {
+    {
+        let output = rejected(
+            "fn work(): Int32 { return 1; }\n\
+         class Bad implements Throwable { message(): String { return \"b\"; } code(): String { return \"B\"; } cause(): Error? { return null; } stack_trace(): StackTrace { return StackTrace(); } }\n\
+         fn run(c: Boolean, n: Int32): Void throws Bad {\n\
+           concurrent { inmut job = spawn work(); }\n\
+           if c { inmut v: Int32 = job.wait(); }\n\
+           inmut w: Int32 = job.wait();\n\
+         }",
+        );
+        assert!(output.contains(codes::SECOND_WAIT.as_str()), "{output}");
+    }
+    {
+        let output = rejected(
+            "fn work(): Int32 { return 1; }\n\
+         class Bad implements Throwable { message(): String { return \"b\"; } code(): String { return \"B\"; } cause(): Error? { return null; } stack_trace(): StackTrace { return StackTrace(); } }\n\
+         fn run(c: Boolean, n: Int32): Void throws Bad {\n\
+           concurrent { inmut job = spawn work(); }\n\
+           loop n > 0 { if c { inmut v: Int32 = job.wait(); break; } }\n\
+           inmut w: Int32 = job.wait();\n\
+         }",
+        );
+        assert!(output.contains(codes::SECOND_WAIT.as_str()), "{output}");
+    }
+    {
+        let output = rejected(
+            "fn work(): Int32 { return 1; }\n\
+         class Bad implements Throwable { message(): String { return \"b\"; } code(): String { return \"B\"; } cause(): Error? { return null; } stack_trace(): StackTrace { return StackTrace(); } }\n\
+         fn run(c: Boolean, n: Int32): Void throws Bad {\n\
+           concurrent { inmut job = spawn work(); }\n\
+           loop n > 0 { if c { inmut v: Int32 = job.wait(); continue; } break; }\n\
+           inmut w: Int32 = job.wait();\n\
+         }",
+        );
+        assert!(output.contains(codes::SECOND_WAIT.as_str()), "{output}");
+    }
+    {
+        let output = rejected(
+            "fn work(): Int32 { return 1; }\n\
+         class Bad implements Throwable { message(): String { return \"b\"; } code(): String { return \"B\"; } cause(): Error? { return null; } stack_trace(): StackTrace { return StackTrace(); } }\n\
+         fn run(c: Boolean, n: Int32): Void throws Bad {\n\
+           concurrent { inmut job = spawn work(); }\n\
+           try { if c { inmut v: Int32 = job.wait(); throw Bad(); } } catch Bad(e) { inmut w: Int32 = job.wait(); }\n\
+         }",
+        );
+        assert!(output.contains(codes::SECOND_WAIT.as_str()), "{output}");
+    }
+    {
+        let output = rejected(
+            "fn work(): Int32 { return 1; }\n\
+         class Bad implements Throwable { message(): String { return \"b\"; } code(): String { return \"B\"; } cause(): Error? { return null; } stack_trace(): StackTrace { return StackTrace(); } }\n\
+         fn run(c: Boolean, n: Int32): Void throws Bad {\n\
+           concurrent { inmut job = spawn work(); }\n\
+           try { if c { inmut v: Int32 = job.wait(); return; } } finally { inmut w: Int32 = job.wait(); }\n\
+         }",
+        );
+        assert!(output.contains(codes::SECOND_WAIT.as_str()), "{output}");
+    }
+    {
+        let output = rejected(
+            "fn work(): Int32 { return 1; }\n\
+         class Bad implements Throwable { message(): String { return \"b\"; } code(): String { return \"B\"; } cause(): Error? { return null; } stack_trace(): StackTrace { return StackTrace(); } }\n\
+         fn run(c: Boolean, n: Int32): Void throws Bad {\n\
+           concurrent { inmut job = spawn work(); }\n\
+           try { inmut x = 1; } finally { inmut v: Int32 = job.wait(); }\n\
+           inmut w: Int32 = job.wait();\n\
+         }",
+        );
+        assert!(output.contains(codes::SECOND_WAIT.as_str()), "{output}");
+    }
+}
+
 #[test]
 fn valid_unused_job_handle_discharged_with_wildcard() {
     accepted(
