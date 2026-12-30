@@ -13502,8 +13502,8 @@ fn a_strict_value_is_not_modified_through_callbacks_results_or_implicit_calls() 
          fn main(): Void { inmut::strict h = Holder(); inmut other = Holder();
              inmut t = h.text; t[0] = \"X\"; }",
         "fn main(): Void { inmut::strict name = \"abc\";
-             class Holder { text: String = name; }
-             inmut t = Holder().text; t[0] = \"X\"; }",
+             class Holder { text: String; construct(text: String) { this.text = text; } }
+             inmut t = Holder(name).text; t[0] = \"X\"; }",
     ];
     for program in programs {
         let output = rejected(program);
@@ -13595,9 +13595,9 @@ fn a_strict_value_is_followed_into_the_body_that_actually_runs() {
              _equals(other: Key): Boolean { other.text[0] = \"X\"; return true; } }
          fn main(): Void { inmut::strict a = Key(\"abc\"); inmut same = (Key(\"b\"), 1) == (a, 1); }",
         "fn main(): Void { inmut::strict name = \"abc\";
-             class Base { text: String = name; }
-             class Sub extends Base { }
-             inmut t = Sub().text; t[0] = \"X\"; }",
+             class Base { text: String; construct(text: String) { this.text = text; } }
+             class Sub extends Base { construct(text: String) { super(text); } }
+             inmut t = Sub(name).text; t[0] = \"X\"; }",
     ];
     for program in programs {
         let output = rejected(program);
@@ -14699,5 +14699,48 @@ fn a_default_cannot_use_a_parameter_of_its_own_callable() {
             "{program}: {report}"
         );
         assert!(!report.contains("is not declared"), "{program}: {report}");
+    }
+}
+
+#[test]
+fn a_local_class_cannot_name_a_local_of_the_body_around_it() {
+    for member in [
+        "m(): Int32 { return base; }",
+        "m(b: Int32 = base): Int32 { return b; }",
+        "construct(b: Int32 = base) { _ = b; }",
+        "public v: Int32 = base;",
+    ] {
+        let report = rejected(&format!(
+            "fn main(): Void {{ inmut base: Int32 = 3; class C {{ {member} }} _ = base; }}"
+        ));
+        assert!(
+            report.contains("a local class cannot use the local `base`"),
+            "{member}: {report}"
+        );
+    }
+    accepted_body(
+        "inmut base: Int32 = 3;
+         class C { construct() {} m(b: Int32 = 5): Int32 { inmut base2 = b; return base2; } }
+         _ = C().m() + base;",
+    );
+}
+
+#[test]
+fn a_union_means_the_same_wherever_it_is_first_written() {
+    let parts = [
+        "contract Named { name(): Int32; }",
+        "class Circle implements Named { construct() {} name(): Int32 { return 1; } }",
+        "class Holder { public v: Named | Circle; construct(v: Named | Circle) { this.v = v; } }",
+        "type Either = Named | Circle;",
+    ];
+    // With the class covered by the contract, the union is `Named` alone and
+    // its member can be called.
+    for order in [[0, 1, 2, 3], [2, 0, 1, 3], [3, 2, 1, 0], [0, 2, 3, 1]] {
+        let mut program: Vec<&str> = order.iter().map(|&i| parts[i]).collect();
+        program.push(
+            "fn main(): Void { inmut h = Holder(Circle()); inmut e: Either = h.v;
+                 inmut n: Named = e; _ = n.name(); }",
+        );
+        accepted(&program.join("\n"));
     }
 }

@@ -1439,10 +1439,13 @@ pub struct CheckedProgram {
     /// `(members, reduced)` with nested intersections spelled out. Lowering
     /// gives a written intersection the same type by looking it up here.
     pub intersection_reductions: Vec<(Vec<Base>, Vec<Base>)>,
-    /// What each written set of union members reduced to, as
-    /// `(members, reduced)` with nested unions spelled out and `null` apart.
-    /// Lowering gives a written union the same type by looking it up here.
-    pub union_reductions: Vec<(Vec<Base>, Vec<Base>)>,
+    /// What each written set of union members reduced to, keyed by the
+    /// members in `Base` order, with nested unions spelled out and `null`
+    /// apart. Lowering gives a written union the same type by looking it up.
+    pub union_reductions: HashMap<Vec<Base>, Vec<Base>>,
+    /// The id of each interned union, keyed by its members as `unions` holds
+    /// them.
+    pub union_ids: HashMap<Vec<Base>, u32>,
     /// Canonical anonymous structural object types.
     pub structural_types: Vec<StructuralType>,
     /// Names of recursive shape placeholders, used to stop recursive type
@@ -3074,7 +3077,11 @@ struct Checker<'a> {
     /// Interned intersection members, sorted and deduplicated on insertion.
     intersections: Vec<Vec<Base>>,
     intersection_reductions: Vec<(Vec<Base>, Vec<Base>)>,
-    union_reductions: Vec<(Vec<Base>, Vec<Base>)>,
+    union_reductions: HashMap<Vec<Base>, Vec<Base>>,
+    union_ids: HashMap<Vec<Base>, u32>,
+    /// What each class and contract declares it extends or implements, known
+    /// before any type is resolved.
+    declared_parents: HashMap<Base, Vec<Base>>,
     /// Map key and set element types, checked once every signature is known.
     pending_key_types: Vec<(Type, Span)>,
     /// Enums whose capability is being derived, so one that names itself
@@ -4208,7 +4215,9 @@ impl<'a> Checker<'a> {
             union_aliases: HashMap::new(),
             intersections: Vec::new(),
             intersection_reductions: Vec::new(),
-            union_reductions: Vec::new(),
+            union_reductions: HashMap::new(),
+            union_ids: HashMap::new(),
+            declared_parents: HashMap::new(),
             pending_key_types: Vec::new(),
             hashing_enums: Vec::new(),
             structural_types: Vec::new(),
@@ -5126,6 +5135,21 @@ impl<'a> Checker<'a> {
         }
         self.expand_json_codec_classes(program);
 
+        for decl in Self::class_decls_flat(program) {
+            if let Some(id) = self.class_decl_id(decl) {
+                self.record_declared_parents(
+                    Base::Class(id),
+                    decl.extends.as_ref(),
+                    &decl.implements,
+                );
+            }
+        }
+        for decl in &program.contracts {
+            if let Some(id) = self.contract_id(&decl.name.name) {
+                self.record_declared_parents(Base::Contract(id), None, &decl.implements);
+            }
+        }
+
         // Contract inheritance arguments can mention any declared class or
         // enum, including nested applications such as `Container<Box<T>>`.
         // Resolve them only after all nominal type names have been registered.
@@ -5422,6 +5446,7 @@ impl<'a> Checker<'a> {
             intersections: self.intersections,
             intersection_reductions: self.intersection_reductions,
             union_reductions: self.union_reductions,
+            union_ids: self.union_ids,
             structural_types: self.structural_types,
             recursive_shape_names: self.recursive_shape_names,
             singleton_values: self.singleton_values,
@@ -16111,24 +16136,117 @@ impl<'a> Checker<'a> {
     /// Interns a normalized union, returning the id its [`Base::Union`]
     /// carries.
     fn intern_union(&mut self, bases: Vec<Base>) -> u32 {
-        if let Some(index) = self.unions.iter().position(|u| *u == bases) {
-            return index as u32;
+        if let Some(&id) = self.union_ids.get(&bases) {
+            return id;
         }
+        let id = self.unions.len() as u32;
+        self.union_ids.insert(bases.clone(), id);
         self.unions.push(bases);
-        (self.unions.len() - 1) as u32
+        id
+    }
+
+    /// Notes what a declaration says it extends and implements. A generic
+    /// contract is left out: whether a class satisfies one instance of it is
+    /// only known from its members.
+    fn record_declared_parents(
+        &mut self,
+        child: Base,
+        extends: Option<&Ident>,
+        implements: &[TypeRef],
+    ) {
+        let mut parents = Vec::new();
+        if let Some(base) = extends {
+            let name = self.declared_name(&base.name, base.span);
+            parents.extend(self.class_id(&name).map(Base::Class));
+        }
+        for named in implements {
+            let name = self.declared_name(&named.name, named.span);
+            // `implements` also names abstract classes.
+            if let Some(class) = self.class_id(&name) {
+                parents.push(Base::Class(class));
+            } else if let Some(contract) = self.contract_id(&name)
+                && named.arguments.is_empty()
+            {
+                parents.push(Base::Contract(contract));
+            }
+        }
+        self.declared_parents.insert(child, parents);
+    }
+
+    /// The name a declaration is registered under, for one written at `at`.
+    fn declared_name(&self, name: &str, at: Span) -> String {
+        let imported = self
+            .imported
+            .get(&at.file)
+            .and_then(|names| names.get(name));
+        match imported {
+            Some(original) => original
+                .rsplit_once("::")
+                .map_or(original.as_str(), |(_, member)| member)
+                .to_string(),
+            None => name.to_string(),
+        }
+    }
+
+    /// Whether a union member adds nothing beside `other`.
+    ///
+    /// Between classes and contracts only the declarations answer, so that a
+    /// union means the same wherever it is first written.
+    fn union_member_covered(&self, member: Base, other: Base) -> bool {
+        if Type::of(other).accepts(Type::of(member)) {
+            return true;
+        }
+        if let Base::Intersection(id) = member {
+            return self.intersections.get(id as usize).is_some_and(|members| {
+                members
+                    .iter()
+                    .any(|&part| part == other || self.union_member_covered(part, other))
+            });
+        }
+        let nominal = match member {
+            Base::Class(_) | Base::Contract(_) => member,
+            Base::Instance(id) => match self.generic_instances.get(id as usize) {
+                Some(instance) => Base::Class(instance.class),
+                None => return false,
+            },
+            Base::ContractInstance(id) => match self.contract_instances.get(id as usize) {
+                Some(instance) => Base::Contract(instance.contract),
+                None => return false,
+            },
+            _ => return self.is_subclass_of(Type::of(member), Type::of(other)),
+        };
+        if !matches!(other, Base::Class(_) | Base::Contract(_)) {
+            return false;
+        }
+        let mut seen = HashSet::new();
+        let mut pending = vec![nominal];
+        while let Some(base) = pending.pop() {
+            if base == other {
+                return true;
+            }
+            if !seen.insert(base) {
+                continue;
+            }
+            match (self.declared_parents.get(&base), base) {
+                (Some(parents), _) => pending.extend(parents),
+                // A class of the language has no declaration to read.
+                (None, Base::Class(id)) => {
+                    let class = &self.classes[id as usize];
+                    pending.extend(class.base.map(Base::Class));
+                    pending.extend(class.contracts.iter().map(|&id| Base::Contract(id)));
+                }
+                _ => {}
+            }
+        }
+        false
     }
 
     /// Removes the members of a union that others already cover, recording
     /// the decision for lowering.
-    ///
-    /// A set of members is decided once. Which contracts a class implements
-    /// is known only after the first declarations are resolved, and a type
-    /// written before and after that must still be the same type.
     fn reduce_union(&mut self, bases: &mut Vec<Base>) {
-        let written = bases.clone();
-        if let Some((_, reduced)) = self.union_reductions.iter().find(|(members, _)| {
-            members.len() == written.len() && members.iter().all(|base| written.contains(base))
-        }) {
+        let mut written = bases.clone();
+        written.sort_unstable();
+        if let Some(reduced) = self.union_reductions.get(&written) {
             bases.clone_from(reduced);
             return;
         }
@@ -16165,13 +16283,12 @@ impl<'a> Checker<'a> {
 
         let snapshot = bases.clone();
         bases.retain(|&candidate| {
-            !snapshot.iter().any(|&other| {
-                other != candidate
-                    && (Type::of(other).accepts(Type::of(candidate))
-                        || self.is_subclass_of(Type::of(candidate), Type::of(other)))
-            })
+            !snapshot
+                .iter()
+                .any(|&other| other != candidate && self.union_member_covered(candidate, other))
         });
-        self.union_reductions.push((written, bases.clone()));
+        Self::sort_bases(bases);
+        self.union_reductions.insert(written, bases.clone());
     }
 
     /// Canonical join used for values readable through every branch of a
@@ -20258,6 +20375,12 @@ impl<'a> Checker<'a> {
     /// are checked, and the statement's position is exactly where its
     /// block scope begins.
     fn check_local_class(&mut self, decl: &ClassDecl) {
+        self.scopes.seal();
+        self.check_sealed_local_class(decl);
+        self.scopes.unseal();
+    }
+
+    fn check_sealed_local_class(&mut self, decl: &ClassDecl) {
         // A local class's method bodies are their own function contexts:
         // a `return` inside them is the method's, not the enclosing
         // function's — so they stay out of return-type inference's
@@ -20303,6 +20426,7 @@ impl<'a> Checker<'a> {
             .insert(decl as *const ClassDecl as usize, id);
         self.local_class_names.push((decl.name.name.clone(), id));
         self.register_nested_classes(decl, id);
+        self.record_declared_parents(Base::Class(id), decl.extends.as_ref(), &decl.implements);
 
         // `extends`, resolved the same way `resolve_bases` does it — every
         // name it can refer to is already registered.
@@ -43105,6 +43229,16 @@ impl<'a> Checker<'a> {
     }
 
     fn undeclared(&mut self, ident: &Ident) {
+        if self.scopes.is_sealed_off(&ident.name) {
+            self.error(
+                codes::UNDECLARED_NAME,
+                ident.span,
+                format!("a local class cannot use the local `{}`", ident.name),
+                "a local class captures nothing of the body around it",
+                Some("pass the value through a constructor parameter and a field".into()),
+            );
+            return;
+        }
         if self.default_siblings.contains(&ident.name) {
             self.refused_in_defaults.insert(ident.name.clone());
             self.error(

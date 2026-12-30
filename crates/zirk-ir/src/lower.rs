@@ -6493,9 +6493,6 @@ struct FunctionLowering<'a> {
     /// Name to slot, per nesting level, to resolve shadowing exactly as the
     /// checker did.
     scopes: Vec<HashMap<String, SlotId>>,
-    /// The names of the place evaluating a default, set aside while the
-    /// default is lowered among those of its declaration.
-    evaluating_scopes: Option<Vec<HashMap<String, SlotId>>>,
     /// Subscription handles grouped by the lexical block that owns them.
     watch_scopes: Vec<Vec<GlobalWatchHandle>>,
     /// Known local subscription bindings and the block that owns each one.
@@ -6579,6 +6576,9 @@ enum BranchBody<'b> {
 struct TryFrame {
     catches: Vec<CatchFrame>,
     finally: Option<ast::Block>,
+    /// The names `finally` is written among. A cleanup can run from a place
+    /// that sees others: a default evaluated inside the `try` body.
+    names: Vec<HashMap<String, SlotId>>,
     /// Active lexical watch scopes at the start of the try body.
     watch_scope_depth: usize,
     /// The frame is a loop over the shutdown events: leaving it releases the
@@ -6998,7 +6998,6 @@ impl<'a> FunctionLowering<'a> {
             current: BlockId(0),
             next_value: 0,
             scopes: Vec::new(),
-            evaluating_scopes: None,
             watch_scopes: Vec::new(),
             watch_bindings: HashMap::new(),
             return_type: IrType::Void,
@@ -7950,27 +7949,21 @@ impl<'a> FunctionLowering<'a> {
                 }
             }
             bases.retain(|base| *base != Base::Never);
-            bases.sort_by_key(|base| union_member_canonical_key(*base, self.checked));
+            bases.sort_unstable();
             bases.dedup();
-            let same = |left: &[Base], right: &[Base]| {
-                left.len() == right.len() && left.iter().all(|base| right.contains(base))
-            };
-            if let Some((_, reduced)) = self
-                .checked
-                .union_reductions
-                .iter()
-                .find(|(written, _)| same(written, &bases))
-            {
-                bases = reduced.clone();
+            if let Some(reduced) = self.checked.union_reductions.get(&bases) {
+                bases.clone_from(reduced);
             }
-            // The checker stores union members in canonical order, whereas a
-            // source alias preserves its written order, so they compare as sets.
             self.checked
-                .unions
-                .iter()
-                .position(|candidate| {
-                    candidate.len() == bases.len()
-                        && candidate.iter().all(|member| bases.contains(member))
+                .union_ids
+                .get(&bases)
+                .map(|&id| id as usize)
+                // Specialization interns unions of its own, after the checker.
+                .or_else(|| {
+                    self.checked.unions.iter().position(|candidate| {
+                        candidate.len() == bases.len()
+                            && candidate.iter().all(|member| bases.contains(member))
+                    })
                 })
                 .map(|id| {
                     let mut ty = Type::of(Base::Union(id as u32));
@@ -12536,6 +12529,7 @@ impl<'a> FunctionLowering<'a> {
             self.try_stack.push(TryFrame {
                 catches: Vec::new(),
                 finally: None,
+                names: self.scopes.clone(),
                 watch_scope_depth: self.watch_scopes.len(),
                 releases_shutdown: true,
                 pushed_at,
@@ -12713,7 +12707,7 @@ impl<'a> FunctionLowering<'a> {
                     if frame.releases_shutdown {
                         self.release_shutdown(span);
                     }
-                    self.lower_finally_block(&frame.finally);
+                    self.lower_frame_finally(frame);
                 }
                 Scope::Unsafe(frame) => {
                     let journal = frame.journal_slot;
@@ -22578,6 +22572,7 @@ impl<'a> FunctionLowering<'a> {
                 self.try_stack.push(TryFrame {
                     catches: Vec::new(),
                     finally: Some(finally.clone()),
+                    names: self.scopes.clone(),
                     watch_scope_depth: self.watch_scopes.len(),
                     releases_shutdown: false,
                     pushed_at,
@@ -23443,6 +23438,7 @@ impl<'a> FunctionLowering<'a> {
         self.try_stack.push(TryFrame {
             catches: Vec::new(),
             finally: finally.clone(),
+            names: self.scopes.clone(),
             watch_scope_depth: self.watch_scopes.len(),
             releases_shutdown: false,
             pushed_at,
@@ -25979,7 +25975,7 @@ impl<'a> FunctionLowering<'a> {
                     if frame.releases_shutdown {
                         self.release_shutdown(span);
                     }
-                    self.lower_finally_block(&frame.finally);
+                    self.lower_frame_finally(frame);
                 }
                 Scope::Unsafe(frame) => {
                     let journal = frame.journal_slot;
@@ -26545,17 +26541,15 @@ impl<'a> FunctionLowering<'a> {
 
     fn lower_finally_block(&mut self, finally: &Option<ast::Block>) {
         if let Some(block) = finally {
-            // A default that throws runs the cleanup of the place evaluating
-            // it, which is written among that place's names.
-            let declaring = self
-                .evaluating_scopes
-                .take()
-                .map(|evaluating| std::mem::replace(&mut self.scopes, evaluating));
             self.lower_block(block);
-            if let Some(declaring) = declaring {
-                self.evaluating_scopes = Some(std::mem::replace(&mut self.scopes, declaring));
-            }
         }
+    }
+
+    /// The `finally` of a frame being left from somewhere inside it.
+    fn lower_frame_finally(&mut self, frame: &TryFrame) {
+        let leaving = std::mem::replace(&mut self.scopes, frame.names.clone());
+        self.lower_finally_block(&frame.finally);
+        self.scopes = leaving;
     }
 
     // --- `unsafe { }`/`commit { }` transactional journal (roadmap Phase 4e,
@@ -27102,6 +27096,7 @@ impl<'a> FunctionLowering<'a> {
         self.try_stack.push(TryFrame {
             catches: catches.clone(),
             finally: stmt.finally.clone(),
+            names: self.scopes.clone(),
             watch_scope_depth: self.watch_scopes.len(),
             releases_shutdown: false,
             pushed_at,
@@ -43125,14 +43120,9 @@ impl<'a> FunctionLowering<'a> {
     /// Lowers a default where it is evaluated, with the names of where it is
     /// declared: a name there never means a binding of the evaluating place.
     fn lower_declared_default(&mut self, default: &ast::Expr, ty: IrType) -> Operand {
-        let outer = self.evaluating_scopes.take();
-        self.evaluating_scopes = Some(std::mem::replace(&mut self.scopes, vec![HashMap::new()]));
+        let evaluating = std::mem::replace(&mut self.scopes, vec![HashMap::new()]);
         let value = self.lower_expr_as(default, ty);
-        self.scopes = self
-            .evaluating_scopes
-            .take()
-            .expect("set before lowering the default");
-        self.evaluating_scopes = outer;
+        self.scopes = evaluating;
         value
     }
 

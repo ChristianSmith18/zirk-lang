@@ -3520,3 +3520,17 @@ main();
         "true\nfalse\nfalse\ntrue\ntrue\ntrue\ntrue\ntrue\n",
     );
 }
+
+#[test]
+fn a_default_runs_its_own_cleanup_among_its_own_names() {
+    assert_parity(
+        "default_with_cleanup",
+        include_str!("corpus/valid/default_with_cleanup.zrk"),
+        include_str!("corpus/valid/default_with_cleanup.out"),
+    );
+    assert_parity(
+        "default_declared_names",
+        include_str!("corpus/valid/default_declared_names.zrk"),
+        include_str!("corpus/valid/default_declared_names.out"),
+    );
+}
