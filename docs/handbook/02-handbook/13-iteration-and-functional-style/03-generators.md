@@ -12,7 +12,7 @@ fn gen count_from(start: Int32): Int32 {
 }
 
 for number in count_from(10) {
-    stdout.println(number);
+    println(number);
     if number == 12 break;
 }
 ```

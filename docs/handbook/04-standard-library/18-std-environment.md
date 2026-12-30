@@ -29,10 +29,10 @@ secret values remain redacted.
 
 ```zirk
 import { Env } from std.environment;
-import { stdout } from std.io;
+import { println } from std.io::stdout;
 
 inmut mode = Env.get("APP_MODE"); // String?; Error becomes null
-stdout.println(mode ?? "development");
+println(mode ?? "development");
 ```
 
 The retrieval method always returns a typed Result. Direct matching preserves
@@ -41,7 +41,7 @@ the error; ordinary value use projects it to a nullable value:
 ```zirk
 inmut result: Result<String, EnvironmentError> = Env.get("APP_MODE");
 match result {
-    Ok(mode) => stdout.println(mode);
+    Ok(mode) => println(mode);
     Error(error) => stderr.println(error);
 }
 ```
@@ -73,7 +73,7 @@ match Env.get<Int32>("WORKER_COUNT") {
 }
 
 inmut worker_count = Env.get<Int32>("WORKER_COUNT") ?? 4;
-stdout.println(worker_count);
+println(worker_count);
 ```
 
 ## Typed values

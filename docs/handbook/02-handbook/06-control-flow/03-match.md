@@ -6,8 +6,8 @@ The simplest form replaces a traditional `switch`. Commas group values that shar
 
 ```zirk
 match letter {
-    "a", "e", "i", "o", "u" => stdout.println("vowel");
-    _ => stdout.println("not a vowel");
+    "a", "e", "i", "o", "u" => println("vowel");
+    _ => println("not a vowel");
 }
 ```
 

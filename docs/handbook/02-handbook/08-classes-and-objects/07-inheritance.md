@@ -28,7 +28,7 @@ class Admin extends User {
 }
 
 inmut user: User = Admin("Cristian");
-stdout.println(user.label()); // Dynamic dispatch calls `Admin.label`.
+println(user.label()); // Dynamic dispatch calls `Admin.label`.
 ```
 
 Inherited attributes keep their visibility. Public and protected instance

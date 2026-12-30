@@ -47,8 +47,8 @@ inmut date = re'(?<year>[0-9]{4})-(?<month>[0-9]{2})-(?<day>[0-9]{2})';
 inmut found = date.find("Log: 2026-09-05");
 
 match found {
-    null => stdout.println("no date"),
-    m => stdout.println("{m.group("year")}"),
+    null => println("no date"),
+    m => println("{m.group("year")}"),
 }
 ```
 
@@ -72,9 +72,9 @@ A regex literal can be used directly in `match`:
 
 ```zirk
 match input {
-    re'^[0-9]+$' => stdout.println("digits"),
-    re'^[a-zA-Z_][a-zA-Z0-9_]*$' => stdout.println("identifier"),
-    _ => stdout.println("other"),
+    re'^[0-9]+$' => println("digits"),
+    re'^[a-zA-Z_][a-zA-Z0-9_]*$' => println("identifier"),
+    _ => println("other"),
 }
 ```
 
@@ -90,7 +90,7 @@ inmut pattern = "[a-z]+";
 inmut compiled = Regex.parse(pattern);
 
 match compiled {
-    Error(e) => stdout.println("invalid pattern: {e}"),
+    Error(e) => println("invalid pattern: {e}"),
     Ok(r) => r.matches("hello"),
 }
 ```
@@ -154,19 +154,19 @@ digit.replace("Room 42, floor 7", "X"); // "Room X, floor X"
 
 inmut date = re'(?<year>[0-9]{4})-(?<month>[0-9]{2})-(?<day>[0-9]{2})';
 match date.find("Log: 2026-09-05") {
-    null => stdout.println("no date"),
-    m => stdout.println("{m.group("year")}"),
+    null => println("no date"),
+    m => println("{m.group("year")}"),
 }
 
 match Regex.parse(user_pattern) {
-    Error(e) => stdout.println("invalid: {e}"),
+    Error(e) => println("invalid: {e}"),
     Ok(r) => r.matches(input),
 }
 
 // regex literals in match patterns — implemented
 match input {
-    re'^[0-9]+$' => stdout.println("digits"),
-    _ => stdout.println("other"),
+    re'^[0-9]+$' => println("digits"),
+    _ => println("other"),
 }
 ```
 

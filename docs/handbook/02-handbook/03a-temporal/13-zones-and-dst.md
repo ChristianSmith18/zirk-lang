@@ -50,17 +50,17 @@ When clocks move forward, a local range may not exist. Zirk returns
 `LocaleError` unless the caller selects `forward` or `backward`.
 
 ```zirk
-import { stdout } from std.io;
+import { println } from std.io::stdout;
 import { Date, DateTime, Time, TimeZone } from std.time;
 
 fn main(): Void {
     inmut local = DateTime(Date(2024, 11, 3), Time(1, 30));
     match TimeZone.parse("America/Santiago") {
         Ok(zone) => match local.in_zone(zone, "later", "forward") {
-            Ok(value) => stdout.println(value.local_datetime.to_iso_string());
-            Error(_) => stdout.println("local time could not be resolved");
+            Ok(value) => println(value.local_datetime.to_iso_string());
+            Error(_) => println("local time could not be resolved");
         };
-        Error(_) => stdout.println("unknown time zone");
+        Error(_) => println("unknown time zone");
     };
 }
 main();

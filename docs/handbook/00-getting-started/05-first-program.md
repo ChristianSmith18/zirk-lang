@@ -46,9 +46,9 @@ Applications select an entry file and declare possible capabilities with `requir
 Use the standard output API in `src/main.zrk`:
 
 ```zirk
-import { stdout } from std.io;
+import { println } from std.io::stdout;
 
-stdout.println("Hello from Zirk");
+println("Hello from Zirk");
 ```
 
 The import is explicit: `stdout` is not automatically global. The selected file executes its top-level statements in order; no source-level `fn main` is required. A function named `main` is ordinary code and runs only when called. The compiler warns (`W0467`) when the entry file declares `main` and nothing calls it.
@@ -80,14 +80,14 @@ The exact output directory belongs to the build-profile and CLI contract. Do not
 The next version moves formatting into a typed function:
 
 ```zirk
-import { stdout } from std.io;
+import { println } from std.io::stdout;
 
 fn greeting(name: String): String {
     return "Hello, {name}";
 }
 
 inmut name = "Zirk programmer";
-stdout.println(greeting(name));
+println(greeting(name));
 ```
 
 The compiler infers `name` as `String`, while the function's public contract states its parameter and return type. `inmut` prevents rebinding `name`; use `mut` only when later reassignment is part of the design.
@@ -97,7 +97,7 @@ The compiler infers `name` as `String`, while the function's public contract sta
 This call is invalid because `greeting` requires a `String`:
 
 ```zirk
-stdout.println(greeting(42));
+println(greeting(42));
 ```
 
 The compiler should report the argument location, explain that an integer is not assignable to `String`, and suggest a deliberate conversion if the API provides one. Zirk does not silently apply a potentially surprising conversion.

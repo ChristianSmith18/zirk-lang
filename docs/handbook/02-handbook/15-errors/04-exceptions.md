@@ -102,10 +102,10 @@ appearing in every signature; explicit `throw` must be caught or declared in a
 try {
     synchronize();
 } catch NetworkError(error) {
-    stdout.println("{error.code()}: {error.message()}");
+    println("{error.code()}: {error.message()}");
     report(error.stack_trace());
 } catch Throwable(error) {
-    stdout.println("unhandled: {error.message()}");
+    println("unhandled: {error.message()}");
 }
 ```
 

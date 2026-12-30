@@ -434,12 +434,12 @@ used instead.
 Lambdas are equivalent to function values:
 
 ```text
-import { stdout } from std.io;
+import { println } from std.io::stdout;
 
 inmut ADD = (a: Int32, b: Int32): Int32 => a + b;
 inmut SUBTRACT = fn(a: Int32, b: Int32): Int32 => a - b;
 inmut ACTION = (): Void => {
-    stdout.println("ok");
+    println("ok");
 };
 ```
 

@@ -7,20 +7,20 @@ values move backward.
 ## Literals and construction
 
 ```zirk
-import { stdout } from std.io;
+import { println } from std.io::stdout;
 import { Duration } from std.time;
 
 fn main(): Void {
     inmut timeout: Duration = 90s;
-    stdout.println(10ns);
-    stdout.println(10us);
-    stdout.println(500ms);
-    stdout.println(5s);
-    stdout.println(5m);
-    stdout.println(2h);
-    stdout.println(1d);
-    stdout.println(2w);
-    stdout.println(timeout);
+    println(10ns);
+    println(10us);
+    println(500ms);
+    println(5s);
+    println(5m);
+    println(2h);
+    println(1d);
+    println(2w);
+    println(timeout);
 }
 main();
 ```
@@ -44,14 +44,14 @@ and months), repeated or unordered units, and totals outside the range return a
 the same value.
 
 ```zirk
-import { stdout } from std.io;
+import { println } from std.io::stdout;
 import { Duration } from std.time;
 
 fn main(): Void {
-    stdout.println(Duration(hours: 1, minutes: -30));
+    println(Duration(hours: 1, minutes: -30));
     match Duration.parse("PT1H30M") {
-        Ok(value) => { stdout.println(value); }
-        Error(_) => { stdout.println("invalid duration"); }
+        Ok(value) => { println(value); }
+        Error(_) => { println("invalid duration"); }
     };
 }
 main();
@@ -60,16 +60,16 @@ main();
 ## Signed differences
 
 ```zirk
-import { stdout } from std.io;
+import { println } from std.io::stdout;
 import { Instant } from std.time;
 
 fn main(): Void {
     inmut deadline = Instant.now() + 2s;
     inmut remaining = deadline - Instant.now();
     if remaining.is_negative() {
-        stdout.println("expired {remaining.abs()} ago");
+        println("expired {remaining.abs()} ago");
     } else {
-        stdout.println("time remains");
+        println("time remains");
     }
 }
 main();
@@ -98,13 +98,13 @@ assignments. `Duration % Duration` is the remainder, with the sign of the left
 operand; a zero divisor throws `DivisionByZeroError`.
 
 ```zirk
-import { stdout } from std.io;
+import { println } from std.io::stdout;
 
 fn main(): Void {
-    stdout.println(2h + 30m);
-    stdout.println(3 * 2h);
-    stdout.println(3h / 2);
-    stdout.println(3h / 30m);
+    println(2h + 30m);
+    println(3 * 2h);
+    println(3h / 2);
+    println(3h / 30m);
 }
 main();
 ```
@@ -163,14 +163,14 @@ non-finite scalar, precision/range loss, and overflow are controlled errors.
 ### Examples
 
 ```zirk
-import { stdout } from std.io;
+import { println } from std.io::stdout;
 import { Duration, Instant } from std.time;
 
 fn main(): Void {
     inmut elapsed: Duration = 26h + 15m;
-    stdout.println(elapsed.days);
-    stdout.println(elapsed.hours);
-    stdout.println(elapsed.minutes);
+    println(elapsed.days);
+    println(elapsed.hours);
+    println(elapsed.minutes);
 }
 main();
 ```
@@ -180,12 +180,12 @@ main();
 A `Duration` value prints through `to_string()`:
 
 ```zirk
-import { stdout } from std.io;
+import { println } from std.io::stdout;
 
 fn main(): Void {
     inmut timeout = 90s;
-    stdout.println(timeout); // 1.5m
-    stdout.println("wait {timeout}");
+    println(timeout); // 1.5m
+    println("wait {timeout}");
 }
 main();
 ```
@@ -198,15 +198,15 @@ names, plural rules, and number formatting from the bundled CLDR 49 data, for
 the locales that civil formatting supports:
 
 ```zirk
-import { stdout } from std.io;
+import { println } from std.io::stdout;
 
 fn main(): Void {
     inmut wait = 1h + 2m;
-    stdout.println(wait.humanize()); // 1h 2m
-    stdout.println(wait.humanize("es", 0)); // 1 hora y 2 minutos
+    println(wait.humanize()); // 1h 2m
+    println(wait.humanize("es", 0)); // 1 hora y 2 minutos
     match wait.humanize_locale("ru", 0) {
-        Ok(text) => { stdout.println(text); } // 1 час 2 минуты
-        Error(_) => { stdout.println("unsupported locale"); }
+        Ok(text) => { println(text); } // 1 час 2 минуты
+        Error(_) => { println("unsupported locale"); }
     };
 }
 main();

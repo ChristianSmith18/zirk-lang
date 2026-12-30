@@ -88,10 +88,11 @@ The namespace and direct-import forms name the same symbols:
 ```zirk
 import { Net } from std.net;
 import { IPAddress } from std.net::address;
+import { println } from std.io::stdout;
 
 match Net.IPAddress.parse("127.0.0.1") {
     Ok(address) => show(address); // `show` takes an `IPAddress`.
-    Error(error) => stdout.println(error);
+    Error(error) => println(error);
 }
 ```
 
@@ -140,10 +141,10 @@ and a prefix never contains an address of the other family:
 ```zirk
 match NetworkPrefix.parse("10.0.0.0/8") {
     Ok(network) => match IPAddress.parse("10.2.3.4") {
-        Ok(address) => stdout.println(network.contains(address)); // true
-        Error(error) => stdout.println(error);
+        Ok(address) => println(network.contains(address)); // true
+        Error(error) => println(error);
     };
-    Error(error) => stdout.println(error);
+    Error(error) => println(error);
 }
 ```
 
@@ -174,16 +175,16 @@ would use. Typed records, encrypted resolvers, and DNSSEC go through a
 
 ```zirk
 import { DNS } from std.net::dns;
-import { stdout } from std.io;
+import { println } from std.io::stdout;
 
 fn main(): Void {
     match DNS.query_mx("example.com") {
         Ok(answer) => {
             for entry in answer.records() {
-                stdout.println(entry.exchange());
+                println(entry.exchange());
             }
         }
-        Error(error) => stdout.println(error);
+        Error(error) => println(error);
     };
 }
 ```
@@ -263,7 +264,7 @@ before the cache is read, so revoking it stops a cached name too.
 match DNS.resolve("https://example.com:443") {
     Ok(addresses) => {
         for address in addresses {
-            stdout.println(address);
+            println(address);
         }
     }
     Error(error) => stderr.println(error);
@@ -311,7 +312,8 @@ exact origin consent before DNS and validate every resolved address.
 ```zirk
 import { HostPortAddress } from std.net::address;
 import { TCPStream } from std.net::tcp;
-import { stderr, stdout } from std.io;
+import { stderr } from std.io;
+import { println } from std.io::stdout;
 
 fn main(): Void {
     match HostPortAddress.parse("example.com", 443) {
@@ -319,11 +321,11 @@ fn main(): Void {
             Ok(stream) => {
                 mut request_bytes: Array<Byte> = [71, 69, 84];
                 match stream.write_all(request_bytes) {
-                    Ok(_) => stdout.println("request sent");
+                    Ok(_) => println("request sent");
                     Error(error) => stderr.println(error);
                 }
                 _ = stream.close();
-                stdout.println("stream closed");
+                println("stream closed");
             }
             Error(error) => stderr.println(error);
         };
@@ -389,13 +391,13 @@ takes named arguments that default to "unchanged" and returns
 match TCPOptions.create(connect_timeout: 5s, read_timeout: 100ms) {
     Ok(options) => match TCPStream.connect_with_options("tcp://127.0.0.1:8080", options) {
         Ok(stream) => match stream.read(64 as UInt64) {
-            TCPReadResult.Value(bytes) => stdout.println(bytes.length);
-            TCPReadResult.End => stdout.println("closed");
-            TCPReadResult.Error(error) => stdout.println(error); // Timeout
+            TCPReadResult.Value(bytes) => println(bytes.length);
+            TCPReadResult.End => println("closed");
+            TCPReadResult.Error(error) => println(error); // Timeout
         };
-        Error(error) => stdout.println(error);
+        Error(error) => println(error);
     };
-    Error(error) => stdout.println(error);
+    Error(error) => println(error);
 }
 ```
 
@@ -413,14 +415,15 @@ numeric address; outbound streams report the remote endpoint they connected to.
 
 ```zirk
 import { TCPListener } from std.net::tcp;
-import { stderr, stdout } from std.io;
+import { stderr } from std.io;
+import { println } from std.io::stdout;
 
 fn main(): Void {
     match TCPListener.bind("tcp://0.0.0.0:8080") {
         Ok(listener) => {
             match listener.accept() {
                 Ok(stream) => {
-                    stdout.println("accepted connection");
+                    println("accepted connection");
                     _ = stream.close();
                 }
                 Error(error) => stderr.println(error);
@@ -457,24 +460,24 @@ approved:
 
 ```zirk
 import { UDPSocket } from std.net::udp;
-import { stdout } from std.io;
+import { println } from std.io::stdout;
 
 fn main(): Void {
     match UDPSocket.bind("udp://127.0.0.1:9000") {
         Ok(socket) => {
             match socket.receive(65507 as UInt64) {
                 Ok(datagram) => {
-                    stdout.println(datagram.peer());
+                    println(datagram.peer());
                     match socket.send_to(datagram.bytes(), datagram.peer()) {
-                        Ok(_) => stdout.println("reply sent");
-                        Error(error) => stdout.println(error.to_string());
+                        Ok(_) => println("reply sent");
+                        Error(error) => println(error.to_string());
                     }
                 }
-                Error(error) => stdout.println(error.to_string());
+                Error(error) => println(error.to_string());
             }
             _ = socket.close();
         }
-        Error(error) => stdout.println(error.to_string());
+        Error(error) => println(error.to_string());
     }
 }
 ```
@@ -526,15 +529,15 @@ connects and stays silent does not hold up the others.
 
 ```zirk
 import { TLSStream } from std.net::tls;
-import { stdout } from std.io;
+import { println } from std.io::stdout;
 
 fn main(): Void {
     match TLSStream.connect("https://example.com") {
         Ok(stream) => {
-            stdout.println(stream.is_closed());
+            println(stream.is_closed());
             _ = stream.close();
         }
-        Error(_) => stdout.println("TLS connection failed");
+        Error(_) => println("TLS connection failed");
     }
 }
 ```
@@ -615,17 +618,17 @@ pipes do not support stale filesystem cleanup.
 
 ```zirk
 import { LocalListener, LocalStaleEndpointPolicy } from std.net::local;
-import { stdout } from std.io;
+import { println } from std.io::stdout;
 
 match LocalListener.bind("unix:///tmp/zirk.sock", LocalStaleEndpointPolicy.RejectExisting) {
     Ok(listener) => {
         match listener.accept() {
             Ok(stream) => _ = stream.close();
-            Error(error) => stdout.println(error.to_string());
+            Error(error) => println(error.to_string());
         }
         _ = listener.close();
     }
-    Error(error) => stdout.println(error.to_string());
+    Error(error) => println(error.to_string());
 }
 ```
 
@@ -641,15 +644,15 @@ permission to connect, listen, or select a network interface.
 
 ```zirk
 import { NetworkInterfaces } from std.net::interfaces;
-import { stdout } from std.io;
+import { println } from std.io::stdout;
 
 match NetworkInterfaces.snapshot() {
     Ok(addresses) => {
         for address in addresses {
-            stdout.println(address.name + " " + address.address.as_string());
+            println(address.name + " " + address.address.as_string());
         }
     }
-    Error(error) => stdout.println(error.to_string());
+    Error(error) => println(error.to_string());
 }
 ```
 

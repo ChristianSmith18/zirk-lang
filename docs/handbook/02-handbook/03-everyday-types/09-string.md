@@ -204,7 +204,7 @@ text[0] = 'H';                  // "Hola"
 text.contains("ol");            // true
 text.substring(0, 2);           // "Ho"
 "ja" * 3;                       // "jajaja"
-stdout.println("len={\"πa\".length}");  // graphemes, not bytes
+println("len={\"πa\".length}");  // graphemes, not bytes
 ```
 
 ---

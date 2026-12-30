@@ -15,25 +15,25 @@ fixed offsets retain their explicit offset identity. The bundled IANA rule data
 is pinned to 2025b.
 
 ```zirk
-import { stdout } from std.io;
+import { println } from std.io::stdout;
 import { TimeZone } from std.time;
 
 fn main(): Void {
-    stdout.println(TimeZone.database_version());
+    println(TimeZone.database_version());
     match TimeZone.parse("America/Santiago") {
         Ok(zone) => {
-            stdout.println(zone.canonical_identifier);
+            println(zone.canonical_identifier);
             match Instant.parse("2024-07-15T12:00:00Z") {
                 Ok(instant) => {
-                    stdout.println(zone.offset_seconds_at(instant));
-                    stdout.println(zone.is_dst_at(instant));
-                    stdout.println(zone.abbreviation_at(instant));
-                    stdout.println(zone.local_datetime_at(instant).to_iso_string());
+                    println(zone.offset_seconds_at(instant));
+                    println(zone.is_dst_at(instant));
+                    println(zone.abbreviation_at(instant));
+                    println(zone.local_datetime_at(instant).to_iso_string());
                 }
-                Error(_) => stdout.println("instant parse failed");
+                Error(_) => println("instant parse failed");
             };
         }
-        Error(_) => stdout.println("zone parse failed");
+        Error(_) => println("zone parse failed");
     };
 }
 main();
