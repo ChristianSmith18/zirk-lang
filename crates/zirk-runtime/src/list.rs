@@ -15,6 +15,9 @@ const UNION_LAYOUT_COUNT_OFFSET: usize = HEADER_BYTES + 7 * WORD;
 /// Changes when the length or element positions change.
 const VERSION_OFFSET: usize = HEADER_BYTES + 8 * WORD;
 
+/// The table of a list whose elements are references. Such lists share this one.
+static ONLY_REFERENCE: [usize; 1] = [0];
+
 struct CollectionUnionRoot {
     offset: usize,
     descriptor: *const usize,
@@ -143,15 +146,15 @@ pub unsafe extern "C" fn zirk_rt_list_new_with_union_layout(
     let size = HEADER_BYTES + 9 * WORD;
     let object = unsafe { crate::memory::zirk_rt_alloc(size, 1) };
     let offsets = if reference_offset_count == 0 {
-        Vec::new()
+        &[][..]
     } else {
         assert!(
             !reference_offsets.is_null(),
             "list reference offsets are null"
         );
-        unsafe { std::slice::from_raw_parts(reference_offsets, reference_offset_count) }.to_vec()
+        unsafe { std::slice::from_raw_parts(reference_offsets, reference_offset_count) }
     };
-    for &offset in &offsets {
+    for &offset in offsets {
         assert!(
             offset.checked_add(WORD).is_some_and(|end| end <= elem_size),
             "list GC offset is outside its element"
@@ -159,8 +162,10 @@ pub unsafe extern "C" fn zirk_rt_list_new_with_union_layout(
     }
     let (offset_ptr, offset_count) = if offsets.is_empty() {
         (std::ptr::null_mut(), 0)
+    } else if offsets == ONLY_REFERENCE {
+        (ONLY_REFERENCE.as_ptr().cast_mut(), 1)
     } else {
-        let boxed = offsets.into_boxed_slice();
+        let boxed = Box::<[usize]>::from(offsets);
         let count = boxed.len();
         (Box::into_raw(boxed) as *mut usize, count)
     };
@@ -191,7 +196,7 @@ pub unsafe extern "C" fn zirk_rt_list_new_with_union_layout(
 pub(crate) unsafe fn drop_body(list: *mut c_void) {
     let pointer = unsafe { read_ptr(list, LAYOUT_PTR_OFFSET) } as *mut usize;
     let count = unsafe { read_usize(list, LAYOUT_COUNT_OFFSET) };
-    if !pointer.is_null() {
+    if !pointer.is_null() && !std::ptr::eq(pointer, ONLY_REFERENCE.as_ptr()) {
         unsafe {
             drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(
                 pointer, count,
@@ -371,48 +376,6 @@ unsafe fn element_pointer(data: *mut c_void, index: usize, elem_size: usize) -> 
     unsafe { (data as *mut u8).add(HEADER_BYTES + index * elem_size) as *mut c_void }
 }
 
-unsafe fn make_descriptor(
-    base: usize,
-    stride: usize,
-    count: usize,
-    reference_offsets: &[usize],
-) -> *mut c_void {
-    use std::alloc::{Layout, alloc};
-    let entry_count = count
-        .checked_mul(reference_offsets.len())
-        .unwrap_or_else(|| crate::failure::zirk_rt_allocation_failed());
-    let words = 4usize
-        .checked_add(entry_count)
-        .unwrap_or_else(|| crate::failure::zirk_rt_allocation_failed());
-    let size = words
-        .checked_mul(WORD)
-        .unwrap_or_else(|| crate::failure::zirk_rt_allocation_failed());
-    let layout = Layout::from_size_align(size, WORD).expect("descriptor layout");
-    let pointer = unsafe { alloc(layout) as *mut usize };
-    if pointer.is_null() {
-        crate::failure::zirk_rt_allocation_failed();
-    }
-    crate::collector::register_dynamic_descriptor(pointer.cast(), layout);
-    unsafe {
-        pointer.add(0).write(0);
-        pointer.add(1).write(0);
-        pointer.add(2).write(0);
-        pointer.add(3).write(entry_count);
-        let mut entry = 0;
-        for i in 0..count {
-            for &offset in reference_offsets {
-                let field = base
-                    .checked_add(i.saturating_mul(stride))
-                    .and_then(|value| value.checked_add(offset))
-                    .unwrap_or_else(|| crate::failure::zirk_rt_allocation_failed());
-                pointer.add(4 + entry).write(field);
-                entry += 1;
-            }
-        }
-    }
-    pointer as *mut c_void
-}
-
 unsafe fn grow_buffer(
     list: *mut c_void,
     needed: usize,
@@ -443,7 +406,7 @@ unsafe fn grow_buffer(
     let direct_offsets = [0usize];
     let offsets = stored_offsets.unwrap_or(if is_ref { &direct_offsets } else { &[] });
     let descriptor = if !offsets.is_empty() && new_capacity > 0 {
-        unsafe { make_descriptor(HEADER_BYTES, elem_size, new_capacity, offsets) }
+        crate::array::elements_descriptor(HEADER_BYTES, elem_size, new_capacity, offsets)
     } else {
         &raw const crate::array::zirk_rt_array_descriptor as *mut c_void
     };
@@ -499,7 +462,7 @@ unsafe fn shrink_buffer(list: *mut c_void, elem_size: usize, elem_align: usize, 
     let direct_offsets = [0usize];
     let offsets = stored_offsets.unwrap_or(if is_ref { &direct_offsets } else { &[] });
     let descriptor = if !offsets.is_empty() {
-        unsafe { make_descriptor(HEADER_BYTES, elem_size, new_capacity, offsets) }
+        crate::array::elements_descriptor(HEADER_BYTES, elem_size, new_capacity, offsets)
     } else {
         &raw const crate::array::zirk_rt_array_descriptor as *mut c_void
     };

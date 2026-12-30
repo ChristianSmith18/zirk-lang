@@ -3,7 +3,7 @@
 use std::alloc::{Layout, alloc};
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 const WORD: usize = std::mem::size_of::<usize>();
@@ -43,14 +43,71 @@ pub(crate) fn release_union_layout(descriptor: *mut c_void) {
 #[allow(non_upper_case_globals)]
 pub static zirk_rt_array_descriptor: [usize; 4] = [0, 0, 0, 0];
 
-/// Builds a descriptor that lists every element slot of a reference array as a
-/// GC field so the collector can mark the children.
-unsafe fn make_descriptor(
+/// The most references that a block with a shared descriptor holds.
+const SHARED_REFERENCES: usize = 64;
+
+/// The descriptors of blocks that hold only references, by where the first one
+/// is and how many there are. Each is built when first needed and kept, so
+/// that a small collection neither builds nor releases one.
+static SHARED_DESCRIPTORS: [[AtomicPtr<c_void>; SHARED_REFERENCES]; 2] =
+    [const { [const { AtomicPtr::new(std::ptr::null_mut()) }; SHARED_REFERENCES] }; 2];
+
+/// A descriptor that lists the references in each of `count` elements, for a
+/// block that needs nothing else recorded under its descriptor.
+pub(crate) fn elements_descriptor(
     base: usize,
     stride: usize,
     count: usize,
     element_offsets: &[usize],
 ) -> *mut c_void {
+    let shared = match base {
+        HEADER_BYTES => &SHARED_DESCRIPTORS[0],
+        DATA_OFFSET => &SHARED_DESCRIPTORS[1],
+        _ => return make_descriptor(base, stride, count, element_offsets),
+    };
+    let shared = match shared.get(count.wrapping_sub(1)) {
+        Some(shared) if stride == WORD && element_offsets == [0] => shared,
+        _ => return make_descriptor(base, stride, count, element_offsets),
+    };
+    let known = shared.load(Ordering::Acquire);
+    if !known.is_null() {
+        return known;
+    }
+    let (made, layout) = write_descriptor(base, stride, count, element_offsets);
+    match shared.compare_exchange(
+        std::ptr::null_mut(),
+        made,
+        Ordering::AcqRel,
+        Ordering::Acquire,
+    ) {
+        Ok(_) => made,
+        Err(first) => {
+            // Another thread was first, and nothing uses this one yet.
+            unsafe { std::alloc::dealloc(made.cast(), layout) };
+            first
+        }
+    }
+}
+
+/// Builds a descriptor for one object, released with it, that lists every
+/// element slot as a GC field so the collector can mark the children.
+fn make_descriptor(
+    base: usize,
+    stride: usize,
+    count: usize,
+    element_offsets: &[usize],
+) -> *mut c_void {
+    let (descriptor, layout) = write_descriptor(base, stride, count, element_offsets);
+    crate::collector::register_dynamic_descriptor(descriptor, layout);
+    descriptor
+}
+
+fn write_descriptor(
+    base: usize,
+    stride: usize,
+    count: usize,
+    element_offsets: &[usize],
+) -> (*mut c_void, Layout) {
     let field_count = count
         .checked_mul(element_offsets.len())
         .unwrap_or_else(|| crate::failure::zirk_rt_allocation_failed());
@@ -65,7 +122,6 @@ unsafe fn make_descriptor(
     if pointer.is_null() {
         crate::failure::zirk_rt_allocation_failed();
     }
-    crate::collector::register_dynamic_descriptor(pointer.cast(), layout);
     unsafe {
         pointer.add(0).write(0);
         pointer.add(1).write(0);
@@ -83,7 +139,7 @@ unsafe fn make_descriptor(
             }
         }
     }
-    pointer as *mut c_void
+    (pointer.cast(), layout)
 }
 
 unsafe fn set_descriptor(object: *mut c_void, descriptor: *mut c_void) {
@@ -202,8 +258,10 @@ unsafe fn array_new_with_offsets_and_unions(
     let descriptor = if !offsets.is_empty() || !union_words.is_empty() {
         if capacity == 0 && union_words.is_empty() {
             &raw const zirk_rt_array_descriptor as *mut c_void
+        } else if union_words.is_empty() {
+            elements_descriptor(DATA_OFFSET, elem_size, capacity, offsets)
         } else {
-            unsafe { make_descriptor(DATA_OFFSET, elem_size, capacity, offsets) }
+            make_descriptor(DATA_OFFSET, elem_size, capacity, offsets)
         }
     } else {
         &raw const zirk_rt_array_descriptor as *mut c_void
@@ -756,8 +814,10 @@ mod tests {
         let _guard = crate::collector::test_support::test_guard();
         crate::collector::reset_state_for_tests();
         let before = crate::collector::dynamic_descriptor_count_for_tests();
-        let offsets = [0];
-        unsafe { zirk_rt_array_new_with_layout(2, WORD, WORD, offsets.as_ptr(), offsets.len()) };
+        let offsets = [WORD];
+        unsafe {
+            zirk_rt_array_new_with_layout(2, 2 * WORD, WORD, offsets.as_ptr(), offsets.len())
+        };
         assert_eq!(
             crate::collector::dynamic_descriptor_count_for_tests(),
             before + 1
@@ -767,6 +827,38 @@ mod tests {
             crate::collector::dynamic_descriptor_count_for_tests(),
             before
         );
+        crate::collector::reset_state_for_tests();
+    }
+
+    #[test]
+    fn small_blocks_of_references_share_a_descriptor() {
+        let _guard = crate::collector::test_support::test_guard();
+        crate::collector::reset_state_for_tests();
+        let before = crate::collector::dynamic_descriptor_count_for_tests();
+        let of = |count| unsafe { *zirk_rt_array_new(count, WORD, WORD, true).cast::<usize>() };
+        assert_eq!(of(3), of(3));
+        assert_ne!(of(3), of(4));
+        assert_ne!(
+            of(3),
+            elements_descriptor(HEADER_BYTES, WORD, 3, &[0]) as usize
+        );
+        assert_eq!(
+            unsafe { *(of(3) as *const [usize; 7]) },
+            [
+                0,
+                0,
+                0,
+                3,
+                DATA_OFFSET,
+                DATA_OFFSET + WORD,
+                DATA_OFFSET + 2 * WORD
+            ]
+        );
+        assert_eq!(
+            crate::collector::dynamic_descriptor_count_for_tests(),
+            before
+        );
+        assert_ne!(of(SHARED_REFERENCES + 1), of(SHARED_REFERENCES + 1));
         crate::collector::reset_state_for_tests();
     }
 }

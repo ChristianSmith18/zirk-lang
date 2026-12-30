@@ -18,6 +18,7 @@ use zirk_browser::contract::{Completion, FailureKind, Request, Response};
 const OVER_THE_HEAP_LIMIT: &[&str] = &[
     "collections_large_text_keys",
     "json_decode_list",
+    "json_many_values",
     "native_results_survive_collection",
 ];
 
