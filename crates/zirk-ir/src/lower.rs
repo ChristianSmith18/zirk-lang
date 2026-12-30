@@ -9612,7 +9612,7 @@ impl<'a> FunctionLowering<'a> {
                 if self.awaits_generated_member(default.span()) {
                     continue;
                 }
-                self.lower_expr(default)
+                self.lower_expr_as(default, *ty)
             } else {
                 let Some(value) = self.default_value(*ty, span) else {
                     // No default: the checker already required the constructor to
@@ -9830,7 +9830,7 @@ impl<'a> FunctionLowering<'a> {
             }
             default => {
                 let value = if let Some(default) = default {
-                    self.lower_expr(default)
+                    self.lower_expr_as(default, return_type)
                 } else {
                     self.default_value(return_type, field.name.span)
                         .expect("a static field must be initializable")
@@ -35637,7 +35637,7 @@ impl<'a> FunctionLowering<'a> {
                 .collect();
             for (index, (ty, default)) in fields.into_iter().enumerate() {
                 let value = match default {
-                    Some(expr) => self.lower_expr(&expr),
+                    Some(expr) => self.lower_expr_as(&expr, ty),
                     None => match self.default_value(ty, span) {
                         Some(value) => value,
                         None => continue,
