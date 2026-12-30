@@ -11042,10 +11042,7 @@ impl<'a> Checker<'a> {
                     })
             })
         };
-        let direct_or_absent = |ty: Type| {
-            matches!(ty.base, Base::Param(pid) if ids.contains(&pid))
-                || !self.type_references_any_param(ty, ids)
-        };
+        let direct_or_absent = |ty: Type| self.type_is_specializable(ty, ids);
 
         class.fields.iter().all(|f| direct_or_absent(f.ty))
             && class
@@ -11062,6 +11059,27 @@ impl<'a> Checker<'a> {
                 // for it the same way a generic function's would, regardless
                 // of what this check decides for the class's own `T`.
             })
+    }
+
+    /// Whether lowering can give `ty` its concrete form in each specialized
+    /// copy of a class over `ids`: a parameter, a collection of such types, or
+    /// a type that names none of them.
+    fn type_is_specializable(&self, ty: Type, ids: &[u32]) -> bool {
+        let inside = |part: Type| self.type_is_specializable(part, ids);
+        match ty.base {
+            Base::Param(pid) if ids.contains(&pid) => true,
+            Base::List(id) => self.list_types.get(id as usize).is_some_and(|e| inside(*e)),
+            Base::Array(id) => self
+                .array_types
+                .get(id as usize)
+                .is_some_and(|e| inside(*e)),
+            Base::Set(id) => self.set_types.get(id as usize).is_some_and(|e| inside(*e)),
+            Base::Map(id) => self
+                .map_types
+                .get(id as usize)
+                .is_some_and(|map| inside(map.key) && inside(map.value)),
+            _ => !self.type_references_any_param(ty, ids),
+        }
     }
 
     /// Whether `ty` names any of `ids` anywhere within it, including nested

@@ -204,7 +204,11 @@ impl Checker<'_> {
 
     /// Solves the element of a parameter `Iterable<T>` from a source that is
     /// accepted there without implementing it.
-    pub(super) fn iterable_argument(&mut self, declared: Type, actual: Type) -> Option<(Type, Type)> {
+    pub(super) fn iterable_argument(
+        &mut self,
+        declared: Type,
+        actual: Type,
+    ) -> Option<(Type, Type)> {
         let element = self.iterable_element(declared)?;
         let (_, actual) = self.iterable_source(actual)?;
         Some((element, actual))
