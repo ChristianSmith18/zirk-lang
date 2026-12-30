@@ -2578,7 +2578,7 @@ fn array_and_list_constructors_emit_managed_class_references() {
         "class Inner { text: String; construct(text: String) { this.text = text; } }\n\
          class Outer { prefix: Int64; inner: Inner; construct(prefix: Int64, inner: Inner) { this.prefix = prefix; this.inner = inner; } }\n\
          fn main(): Void {\n\
-           mut arrays: Array<Outer> = Array(2);\n\
+           mut arrays: Array<Outer?> = Array(2);\n\
            mut lists: List<Outer> = List();\n\
          }",
     );
@@ -2599,9 +2599,9 @@ fn array_clone_and_slice_preserve_managed_class_references() {
          class Outer { prefix: Int64; inner: Inner; construct(prefix: Int64, inner: Inner) { this.prefix = prefix; this.inner = inner; } }\n\
          class Declared { text: String; construct(text: String) { this.text = text; } clone(): Declared { return Declared(this.text); } }\n\
          fn main(): Void {\n\
-           mut arrays: Array<Outer> = Array(2);\n\
+           mut arrays: Array<Outer?> = Array(2);\n\
            mut cloned = arrays.clone();\n\
-           mut declared: Array<Declared> = Array(2);\n\
+           mut declared: Array<Declared?> = Array(2);\n\
            mut each = declared.clone();\n\
            mut sliced = arrays[0: 1];\n\
          }",

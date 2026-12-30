@@ -1,0 +1,55 @@
+// `Array<T>(n)` and `T[n]` give each element the default of `T`; an element
+// that is itself a `T[n]` is a new array, never shared with its neighbours.
+import { println } from std.io::stdout;
+
+type Row = Int32[2];
+
+mut grid = Array<Int32[3]>(3);
+grid[0][0] = 7;
+println("{grid[0][0]} {grid[1][0]} {grid[2].length}");
+
+mut rows: Row[2];
+rows[0][1] = 4;
+println("{rows[0][1]} {rows[1][1]}");
+
+mut deep = Array<Row[2]>(2);
+deep[0][0][0] = 1;
+println("{deep[0][0][0]} {deep[0][1][0]} {deep[1][0][0]}");
+
+inmut one: Array<Row> = [[9, 9]];
+mut filled: Row[3] = one;
+filled[1][0] = 5;
+println("{filled[0][0]} {filled[1][0]} {filled[2][0]}");
+
+inmut loose: Array<Array<Int32>> = [[1]];
+mut typed: Array<Int32[2]> = Array<Int32[2]>(1);
+println("{loose[0][0]} {typed[0].length}");
+
+mut texts = Array<String>(2);
+println("[{texts[0]}{texts[1]}] {texts[1].length}");
+
+mut flags = Array<Boolean>(1);
+mut amounts = Array<Decimal>(2);
+mut floats = Array<Float>(1);
+println("{flags[0]} {amounts[0] + amounts[1]} {floats[0]}");
+
+class User { }
+
+mut users = Array<User?>(2);
+println(users[1] == null);
+mut nobody = Array<User>(0);
+println(nobody.length);
+
+fn count(n: Int32): Int32 {
+    mut table = Array<Int32[3]>(n);
+    mut i = 0;
+    mut total = 0;
+    while i < n {
+        table[i][0] = 1;
+        total += table[i][0] + table[i][1];
+        i += 1;
+    }
+    return total;
+}
+
+println(count(50000));
