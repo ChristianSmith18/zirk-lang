@@ -25380,3 +25380,51 @@ fn a_union_held_by_a_mutex_is_read_inside_with_while_collecting() {
         );
     }
 }
+
+#[test]
+fn a_service_that_throws_is_reported_exactly_once() {
+    let failures = "failed while running\nfailed while stopping\n";
+    for profile in [&[][..], &["--release"][..]] {
+        for (fixture, stdout, reports) in [
+            ("service_failure_reaches_handler", failures, &[][..]),
+            (
+                "service_failure_default_report",
+                "",
+                &["service 1 failed: ", "service 0 failed: "][..],
+            ),
+            (
+                "service_failure_handler_throws",
+                failures,
+                &[
+                    "background error handler failed for service 1: ",
+                    "background error handler failed for service 0: ",
+                ][..],
+            ),
+        ] {
+            let source = corpus("valid").join(format!("{fixture}.zrk"));
+            let output = zirk("run", &source, fixture, profile);
+            assert_eq!(output.status, 0, "{fixture}: {}", output.stderr);
+            assert_eq!(normalize(&output.stdout), stdout, "{fixture}");
+            // A warning may quote the source, so only the runtime's own
+            // reports are counted.
+            assert_eq!(
+                output
+                    .stderr
+                    .lines()
+                    .filter(|line| line.starts_with("service ") || line.starts_with("background "))
+                    .count(),
+                reports.len(),
+                "{fixture}: {}",
+                output.stderr
+            );
+            for report in reports {
+                assert_eq!(
+                    output.stderr.matches(report).count(),
+                    1,
+                    "{fixture}: {}",
+                    output.stderr
+                );
+            }
+        }
+    }
+}

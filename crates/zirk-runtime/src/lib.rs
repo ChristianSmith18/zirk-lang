@@ -944,6 +944,13 @@ pub unsafe extern "C" fn zirk_rt_branch_register(scope: u64, branch: u64) {
     );
 }
 
+/// Offers the pending exception, which cancellation is about to discard. It
+/// stays pending.
+#[unsafe(no_mangle)]
+pub extern "C" fn zirk_rt_offer_pending_exception() {
+    executor::offer_pending_exception_current();
+}
+
 /// Records that the program dropped the handle of `job` where it created it.
 ///
 /// # Safety

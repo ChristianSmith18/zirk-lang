@@ -8973,6 +8973,15 @@ fn verify_instruction(
                 ));
             }
         }
+        InstKind::OfferPendingException => {
+            expect(
+                inst.ty,
+                IrType::Void,
+                position,
+                "OfferPendingException",
+                report,
+            );
+        }
         InstKind::JobDiscard { job } => {
             expect(inst.ty, IrType::Void, position, "JobDiscard", report);
             if let Some(ty) = type_of(job)
