@@ -1,0 +1,37 @@
+import { stdout } from std.io;
+
+fn inc(x: Int64): Int64 { return x + 1; }
+
+fn dbl(x: Int64): Int64 { return x * 2; }
+
+fn chosen<T>(flag: Boolean, value: T): T {
+    inmut keep = flag ? ((x: T): T => x) : ((x: T): T => x);
+    return keep(value);
+}
+
+// A side that is `null`, or optional when the other is not.
+fn sides(flag: Boolean): Void {
+    inmut a = flag ? null : 5;
+    inmut b = flag ? "yes" : null;
+    inmut c = flag ? (flag ? null : 5) : 6;
+    inmut d = flag ? a : 7;
+    inmut e = flag ? 8 : a;
+    stdout.println(a, b, c, d, e);
+}
+
+fn main(): Void {
+    for flag in [true, false] {
+        inmut a = flag ? ((x: Int64): Int64 => x + 1) : ((x: Int64): Int64 => x + 2);
+        inmut b = flag ? inc : ((x: Int64): Int64 => x * 10);
+        inmut c = flag ? ((x: Int64): Int64 => x * 10) : dbl;
+        inmut d = flag ? inc : dbl;
+        inmut e = if flag { (x: Int64): Int64 => x + 3; } else { (x: Int64): Int64 => x + 4; };
+        inmut f = match flag { true => (x: Int64): Int64 => x + 5, false => (x: Int64): Int64 => x + 6 };
+        inmut g = flag ? (flag ? ((x: Int64): Int64 => x + 7) : inc) : dbl;
+        stdout.println(a(1), b(1), c(1), d(1), e(1), f(1), g(1));
+        stdout.println(chosen(flag, "kept"), chosen(flag, 9));
+        sides(flag);
+    }
+}
+
+main();

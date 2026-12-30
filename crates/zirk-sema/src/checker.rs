@@ -25211,6 +25211,25 @@ impl<'a> Checker<'a> {
         } else {
             ty
         };
+        // A choice between a function and `null` is the one way to spell an
+        // optional function, which no value can hold.
+        let ty = if matches!(expr, Expr::Ternary(_) | Expr::If(_) | Expr::Match(_))
+            && ty.nullable
+            && matches!(ty.base, Base::Function(_))
+        {
+            self.error(
+                codes::TYPE_MISMATCH,
+                expr.span(),
+                "a function cannot be `null`",
+                "one side of this choice is a function and another is `null`",
+                Some(
+                    "choose between two functions, or keep the condition and call inside it".into(),
+                ),
+            );
+            Type::UNKNOWN
+        } else {
+            ty
+        };
         self.expr_types.insert(expr.span(), ty);
         ty
     }
