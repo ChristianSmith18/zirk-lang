@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use zirk_diagnostics::Span;
 
-use super::Checker;
+use super::{Checker, codes};
 use crate::flow::{FlowPath, FlowState};
 use crate::scope::MoveSnapshot;
 use crate::types::{Base, Type};
@@ -27,6 +27,14 @@ pub(super) enum Exit {
     Jumps,
 }
 
+/// A `wait()` or a `transfer` written inside a loop.
+#[derive(Clone)]
+struct Consumed {
+    name: String,
+    declared: Span,
+    at: Span,
+}
+
 /// The places the enclosing loop relies on, and the ways out of the turn.
 #[derive(Default)]
 pub(super) struct LoopFrame {
@@ -35,6 +43,10 @@ pub(super) struct LoopFrame {
     continues: Vec<FlowState>,
     /// What was moved on the `break`s and `continue`s that a join left out.
     left_moves: Vec<MoveSnapshot>,
+    /// What had been moved where another turn follows.
+    turn_moves: Vec<MoveSnapshot>,
+    /// What the body consumes.
+    consumed: Vec<Consumed>,
     /// What can reach the next turn wrote, once the body is checked.
     back_edge: Option<HashMap<FlowPath, Option<Type>>>,
 }
@@ -111,6 +123,7 @@ impl Checker<'_> {
         let mut header = self.flow_state.checkpoint();
         let outer_written = self.flow_state.take_written();
         let outer_dead = self.flow_state.is_dead();
+        let entry = self.scopes.move_snapshot();
         let mut round = 1;
         let (result, frame) = loop {
             let facts = header.narrowed();
@@ -154,6 +167,8 @@ impl Checker<'_> {
             round += 1;
         };
 
+        self.report_repeated_consumption(&entry, &frame);
+
         let mut moves = vec![self.scopes.move_snapshot()];
         moves.extend(frame.left_moves);
         self.scopes.join_moves(&moves);
@@ -169,6 +184,67 @@ impl Checker<'_> {
         result
     }
 
+    pub(super) fn record_consumption(&mut self, name: &str, at: Span) {
+        let Some(declared) = self.scopes.lookup(name).map(|binding| binding.span) else {
+            return;
+        };
+        for frame in &mut self.loops {
+            frame.consumed.push(Consumed {
+                name: name.to_owned(),
+                declared,
+                at,
+            });
+        }
+    }
+
+    /// A turn that follows another starts from what that one moved, so what
+    /// was declared outside and is still moved there is consumed again.
+    fn report_repeated_consumption(&mut self, entry: &MoveSnapshot, frame: &LoopFrame) {
+        for consumed in &frame.consumed {
+            let Some(binding) = self.scopes.lookup(&consumed.name) else {
+                continue;
+            };
+            // Declared inside the loop, or already consumed before it.
+            if binding.span != consumed.declared || self.scopes.moved_in(entry, &consumed.name) {
+                continue;
+            }
+            let is_job = matches!(binding.ty.base, Base::Job(_));
+            if !frame
+                .turn_moves
+                .iter()
+                .any(|moves| self.scopes.moved_in(moves, &consumed.name))
+            {
+                continue;
+            }
+            // The loops around this one hold the same site.
+            for outer in &mut self.loops {
+                outer.consumed.retain(|other| other.at != consumed.at);
+            }
+            let name = &consumed.name;
+            let cause = "a turn of this loop that runs again reaches this a second time";
+            if is_job {
+                self.error(
+                    codes::SECOND_WAIT,
+                    consumed.at,
+                    format!("Job `{name}` was already consumed"),
+                    cause,
+                    Some("wait once outside the loop and use the result, or leave the loop after waiting".into()),
+                );
+            } else {
+                self.error(
+                    codes::USE_OF_TRANSFERRED_RESOURCE,
+                    consumed.at,
+                    format!("use of transferred resource `{name}`"),
+                    cause,
+                    Some(
+                        "transfer it outside the loop, or leave the loop after transferring it"
+                            .into(),
+                    ),
+                );
+            }
+        }
+    }
+
     /// Records what reaches the next turn once the body is checked: its end,
     /// unless it never gets there, and every `continue`.
     pub(super) fn end_loop_body(&mut self, body_returns: bool, span: Span) {
@@ -182,6 +258,10 @@ impl Checker<'_> {
             .collect();
         if !body_returns && !self.flow_state.is_dead() {
             edges.push(self.flow_state.written().clone());
+            let moves = self.scopes.move_snapshot();
+            if let Some(frame) = self.loops.last_mut() {
+                frame.turn_moves.push(moves);
+            }
         }
         let back_edge = (!edges.is_empty()).then(|| self.join_written(&edges, span));
         // What runs next, the step, is checked on top of it.
@@ -207,11 +287,13 @@ impl Checker<'_> {
             return;
         }
         let state = self.flow_state.checkpoint();
+        let moves = self.scopes.move_snapshot();
         if let Some(frame) = self.loops.last_mut() {
             if leaves_loop {
                 frame.breaks.push(state);
             } else {
                 frame.continues.push(state);
+                frame.turn_moves.push(moves);
             }
         }
         self.flow_state.set_dead(true);

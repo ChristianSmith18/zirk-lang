@@ -483,13 +483,13 @@ for target-specific validation and limitations.
 
 ## Phase 7 — Stdlib
 
-Order suggested by real dependency, not by the order they appear in the spec:
-
-`std.io` (synchronous standard streams delivered; async and terminal work remains) → `std.collections` → `std.fs`/`std.path` →
-`std.time` → `std.process` → `std.thread`/`std.sync` (wrapping
-Phase 5) → `std.json` → `std.net`/`std.http` (the largest of them all) →
-`std.crypto` → `std.testing` (`@test`/`@e2e`/`@bench`) → `std.reflect` →
-`std.system`.
+Delivered with the compiler, each as a bundled package: `std.io` (synchronous,
+asynchronous and terminal streams), `std.collections`, `std.fs`, `std.path`,
+`std.time`, `std.json`, `std.environment`, `std.net`, `std.http`, `std.process`,
+`std.sync`, `std.testing` (`@test`/`@e2e`/`@bench`), `std.reflect` (type
+identity) and `std.system`. The [feature status](ZIRK_FEATURE_STATUS.md) records
+the tested subset of each one and what is missing. `std.crypto` has not been
+started, and the process and terminal suites have not been run on Windows.
 
 `std.environment`, `std.net`, `std.http`, and `std.json` have compiler-bundled
 source packages and native runtime previews; their delivery changes are

@@ -137,6 +137,15 @@ pub fn module_initializer(statements: Vec<Stmt>, span: Span) -> (FnDecl, Stmt) {
     (generated_function(name, statements, true, span), call)
 }
 
+/// Whether the function called `name` runs the top-level statements of the
+/// application: the entry point, or the initializer of the entry file.
+pub fn is_entry_body(name: &str) -> bool {
+    name == GENERATED_ENTRYPOINT
+        || name
+            .strip_prefix(MODULE_INITIALIZER_PREFIX)
+            .is_some_and(|file| file == zirk_diagnostics::FileId::ENTRY.0.to_string())
+}
+
 /// The entry point of an application, which runs `statements` in order.
 pub fn entry_point(statements: Vec<Stmt>, span: Span) -> FnDecl {
     generated_function(GENERATED_ENTRYPOINT.to_owned(), statements, false, span)
