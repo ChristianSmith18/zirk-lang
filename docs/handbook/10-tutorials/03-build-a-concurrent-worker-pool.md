@@ -4,7 +4,7 @@ Zirk has no standalone `worker` primitive. This tutorial composes a bounded
 channel and spawned tasks inside one `concurrent` block.
 
 ```zirk
-import { stdout } from std.io;
+import { println } from std.io::stdout;
 
 fn worker(jobs: Channel<Int32>, results: Channel<Int64>): Void {
     mut job: Int32? = jobs.receive();
@@ -35,7 +35,7 @@ fn main(): Void {
             total = total + (results.receive() ?? 0);
         }
     }
-    stdout.println(total);
+    println(total);
 }
 main();
 ```

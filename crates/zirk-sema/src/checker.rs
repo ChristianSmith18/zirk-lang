@@ -23,7 +23,7 @@ use crate::types::{
     pending_type,
 };
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 mod contract_defaults;
 mod equality;
@@ -1395,6 +1395,14 @@ pub struct CheckedProgram {
     /// Expressions whose value is wrapped as an `Iterable<T>`, with the span
     /// the call that wraps it is recorded at.
     pub iterable_adapters: HashMap<Span, Span>,
+    /// Whether any type names a `T[n]`, which keeps apart types that the
+    /// program lays out alike.
+    pub has_fixed_lengths: bool,
+    /// Filled by [`CheckedProgram::record_canonical_shapes`].
+    canonical_shapes: HashMap<Base, Base>,
+    /// Arrays taken into a position declared `T[n]`, by the span of the
+    /// expression: `n`, and whether `T` has a default to fill with.
+    pub array_fits: HashMap<Span, (u32, bool)>,
     /// Calls inside the bundled pipeline that lowering replaces.
     pub pipeline_intrinsics: HashSet<Span>,
     /// The resolved type of each `match` scrutinee, keyed by the match's span.
@@ -1496,6 +1504,9 @@ pub struct CheckedProgram {
     /// The id of each interned union, keyed by its members as `unions` holds
     /// them.
     pub union_ids: HashMap<Vec<Base>, u32>,
+    /// Receivers of a member their contract inherits, with the contract that
+    /// declares it. Lowering reads the receiver as that one.
+    pub member_views: HashMap<Span, Type>,
     /// Canonical anonymous structural object types.
     pub structural_types: Vec<StructuralType>,
     /// Names of recursive shape placeholders, used to stop recursive type
@@ -1682,7 +1693,161 @@ pub struct OwnershipProperties {
 
 mod temporal_library;
 
+/// A table's way of naming its entry with a given id.
+type MakeBase = fn(u32) -> Base;
+
+/// The working tables of [`CheckedProgram::record_canonical_shapes`].
+#[derive(Default)]
+struct Shapes {
+    first: HashMap<(std::mem::Discriminant<Base>, u32, Vec<Type>), Base>,
+    canonical: HashMap<Base, Base>,
+}
+
 impl CheckedProgram {
+    /// Whether two types are the same but for the lengths of `T[n]` anywhere
+    /// in them, which makes no difference to how a value is laid out.
+    pub fn same_shape(&self, left: Type, right: Type) -> bool {
+        if left.nullable != right.nullable || left.borrowed_scope != right.borrowed_scope {
+            return false;
+        }
+        if left.base == right.base {
+            return true;
+        }
+        let same = |a: Option<&Type>, b: Option<&Type>| matches!((a, b), (Some(&a), Some(&b)) if self.same_shape(a, b));
+        let all = |a: &[Type], b: &[Type]| {
+            a.len() == b.len() && a.iter().zip(b).all(|(&a, &b)| self.same_shape(a, b))
+        };
+        let at =
+            |table: &[Type], a: u32, b: u32| same(table.get(a as usize), table.get(b as usize));
+        match (left.base, right.base) {
+            (Base::Array(a), Base::Array(b)) => at(&self.array_types, a, b),
+            (Base::List(a), Base::List(b))
+            | (Base::Deque(a), Base::Deque(b))
+            | (Base::Queue(a), Base::Queue(b))
+            | (Base::Stack(a), Base::Stack(b))
+            | (Base::PriorityQueue(a), Base::PriorityQueue(b)) => at(&self.list_types, a, b),
+            (Base::Set(a), Base::Set(b)) => at(&self.set_types, a, b),
+            (Base::Range(a), Base::Range(b)) => at(&self.range_types, a, b),
+            (Base::Map(a), Base::Map(b)) => {
+                let (a, b) = (&self.map_types[a as usize], &self.map_types[b as usize]);
+                self.same_shape(a.key, b.key) && self.same_shape(a.value, b.value)
+            }
+            (Base::Tuple(a), Base::Tuple(b)) => all(
+                &self.tuple_types[a as usize].elements,
+                &self.tuple_types[b as usize].elements,
+            ),
+            (Base::Instance(a), Base::Instance(b)) => {
+                let a = &self.generic_instances[a as usize];
+                let b = &self.generic_instances[b as usize];
+                a.class == b.class && all(&a.args, &b.args)
+            }
+            (Base::ContractInstance(a), Base::ContractInstance(b)) => {
+                let a = &self.contract_instances[a as usize];
+                let b = &self.contract_instances[b as usize];
+                a.contract == b.contract && all(&a.args, &b.args)
+            }
+            (Base::EnumInstance(a), Base::EnumInstance(b)) => {
+                let a = &self.enum_instances[a as usize];
+                let b = &self.enum_instances[b as usize];
+                a.enum_id == b.enum_id && all(&a.args, &b.args)
+            }
+            _ => false,
+        }
+    }
+
+    /// Indexes, once every type is interned, the one that stands for all that
+    /// differ from it only in a `T[n]`, so that they are one type once lowered.
+    pub fn record_canonical_shapes(&mut self) {
+        if !self.has_fixed_lengths {
+            return;
+        }
+        let tables: [(usize, MakeBase); 12] = [
+            (self.array_types.len(), Base::Array),
+            (self.list_types.len(), Base::List),
+            (self.list_types.len(), Base::Deque),
+            (self.list_types.len(), Base::Queue),
+            (self.list_types.len(), Base::Stack),
+            (self.list_types.len(), Base::PriorityQueue),
+            (self.set_types.len(), Base::Set),
+            (self.range_types.len(), Base::Range),
+            (self.map_types.len(), Base::Map),
+            (self.tuple_types.len(), Base::Tuple),
+            (self.generic_instances.len(), Base::Instance),
+            (self.enum_instances.len(), Base::EnumInstance),
+        ];
+        let bases = tables
+            .into_iter()
+            .chain([(
+                self.contract_instances.len(),
+                Base::ContractInstance as MakeBase,
+            )])
+            .flat_map(|(count, make)| (0..count as u32).map(make));
+        let mut shapes = Shapes::default();
+        for base in bases {
+            self.canonical_base(base, &mut shapes);
+        }
+        self.canonical_shapes = shapes.canonical;
+    }
+
+    /// The canonical form of `base`: the first one met whose parts have the
+    /// same canonical forms.
+    fn canonical_base(&self, base: Base, shapes: &mut Shapes) -> Base {
+        if let Some(&known) = shapes.canonical.get(&base) {
+            return known;
+        }
+        // What names itself stands for itself while its parts are read.
+        shapes.canonical.insert(base, base);
+        let at = |table: &[Type], id: u32| table.get(id as usize).copied().into_iter().collect();
+        let (owner, parts): (u32, Vec<Type>) = match base {
+            Base::Array(id) => (0, at(&self.array_types, id)),
+            Base::List(id)
+            | Base::Deque(id)
+            | Base::Queue(id)
+            | Base::Stack(id)
+            | Base::PriorityQueue(id) => (0, at(&self.list_types, id)),
+            Base::Set(id) => (0, at(&self.set_types, id)),
+            Base::Range(id) => (0, at(&self.range_types, id)),
+            Base::Map(id) => {
+                let map = &self.map_types[id as usize];
+                (0, vec![map.key, map.value])
+            }
+            Base::Tuple(id) => (0, self.tuple_types[id as usize].elements.clone()),
+            Base::Instance(id) => {
+                let instance = &self.generic_instances[id as usize];
+                (instance.class, instance.args.clone())
+            }
+            Base::ContractInstance(id) => {
+                let instance = &self.contract_instances[id as usize];
+                (instance.contract, instance.args.clone())
+            }
+            Base::EnumInstance(id) => {
+                let instance = &self.enum_instances[id as usize];
+                (instance.enum_id, instance.args.clone())
+            }
+            _ => return base,
+        };
+        let parts = parts
+            .into_iter()
+            .map(|part| Type {
+                base: self.canonical_base(part.base, shapes),
+                length: None,
+                ..part
+            })
+            .collect();
+        let found = *shapes
+            .first
+            .entry((std::mem::discriminant(&base), owner, parts))
+            .or_insert(base);
+        shapes.canonical.insert(base, found);
+        found
+    }
+
+    /// The type that stands for the shape of `base`, as
+    /// [`Self::record_canonical_shapes`] found it.
+    pub fn first_of_shape(&self, base: Base) -> Base {
+        self.canonical_shapes.get(&base).copied().unwrap_or(base)
+    }
+
     /// Renders a checked type with this program's own symbol tables.
     ///
     /// IDE clients use this for concrete types inferred at generic call sites;
@@ -2857,6 +3022,12 @@ struct Checker<'a> {
     current_open_template_parameter: Option<Span>,
     /// Type parameters a call gave a nullable argument for by writing it.
     written_nullable_params: HashSet<u32>,
+    /// The type parameters of the call being checked that it wrote out.
+    written_params: HashSet<u32>,
+    /// The type parameters of that call solved from inside another type, as
+    /// `T` from a `List<T>`, which no other argument can widen.
+    held_params: HashSet<u32>,
+    unify_depth: u32,
     failed_open_template_calls: HashSet<Span>,
     deferred_keyof_constraints: HashMap<u32, Vec<u32>>,
     deferred_indexed_accesses: HashMap<u32, (Type, u32, Span)>,
@@ -2983,6 +3154,11 @@ struct Checker<'a> {
     /// which uses the type instead of checking them a second time.
     checked_receivers: HashMap<Span, Type>,
     iterable_adapters: HashMap<Span, Span>,
+    array_fits: HashMap<Span, (u32, bool)>,
+    has_fixed_lengths: bool,
+    /// How many elements each array literal writes, where those are all of
+    /// its elements.
+    counted_literals: HashMap<Span, u32>,
     /// See [`CheckedProgram::pipeline_intrinsics`].
     pipeline_intrinsics: HashSet<Span>,
     /// Bare names opened by more than one imported module. They deliberately
@@ -3156,6 +3332,7 @@ struct Checker<'a> {
     intersection_reductions: HashMap<Vec<Base>, Vec<Base>>,
     union_reductions: HashMap<Vec<Base>, Vec<Base>>,
     union_ids: HashMap<Vec<Base>, u32>,
+    member_views: HashMap<Span, Type>,
     /// What each class and contract declares it extends or implements, known
     /// before any type is resolved.
     declared_parents: HashMap<Base, Vec<Base>>,
@@ -4173,6 +4350,9 @@ impl<'a> Checker<'a> {
             open_template_patterns: HashMap::new(),
             current_open_template_parameter: None,
             written_nullable_params: HashSet::new(),
+            written_params: HashSet::new(),
+            held_params: HashSet::new(),
+            unify_depth: 0,
             failed_open_template_calls: HashSet::new(),
             deferred_keyof_constraints: HashMap::new(),
             deferred_indexed_accesses: HashMap::new(),
@@ -4253,6 +4433,9 @@ impl<'a> Checker<'a> {
             present_receivers: HashMap::new(),
             checked_receivers: HashMap::new(),
             iterable_adapters: HashMap::new(),
+            array_fits: HashMap::new(),
+            has_fixed_lengths: false,
+            counted_literals: HashMap::new(),
             lambda_contexts: HashMap::new(),
             called_lambda_arguments: HashMap::new(),
             pipeline_intrinsics: HashSet::new(),
@@ -4306,6 +4489,7 @@ impl<'a> Checker<'a> {
             intersection_reductions: HashMap::new(),
             union_reductions: HashMap::new(),
             union_ids: HashMap::new(),
+            member_views: HashMap::new(),
             declared_parents: HashMap::new(),
             pending_key_types: Vec::new(),
             hashing_enums: Vec::new(),
@@ -5529,6 +5713,9 @@ impl<'a> Checker<'a> {
             pipeline_calls: self.pipeline_calls,
             safe_runtime_calls: self.safe_runtime_calls,
             iterable_adapters: self.iterable_adapters,
+            array_fits: self.array_fits,
+            has_fixed_lengths: self.has_fixed_lengths,
+            canonical_shapes: HashMap::new(),
             pipeline_intrinsics: self.pipeline_intrinsics,
             type_params: self.type_params,
             generic_instances: self.generic_instances,
@@ -5540,6 +5727,7 @@ impl<'a> Checker<'a> {
             intersection_reductions: self.intersection_reductions,
             union_reductions: self.union_reductions,
             union_ids: self.union_ids,
+            member_views: self.member_views,
             structural_types: self.structural_types,
             recursive_shape_names: self.recursive_shape_names,
             singleton_values: self.singleton_values,
@@ -13069,7 +13257,7 @@ impl<'a> Checker<'a> {
             base = replacement.base;
             nullable = replacement.nullable;
         }
-        if nullable != expected.nullable {
+        if nullable != expected.nullable || actual.length != expected.length {
             return false;
         }
 
@@ -13894,6 +14082,14 @@ impl<'a> Checker<'a> {
                 .get(parameter_id as usize)
                 .map(|parameter| parameter.variance)
                 .unwrap_or(Variance::Invariant);
+            let same_lengths = match variance {
+                Variance::Out => expected_arg.keeps_length(actual_arg),
+                Variance::In => actual_arg.keeps_length(expected_arg),
+                Variance::Invariant => expected_arg.length == actual_arg.length,
+            };
+            if !same_lengths {
+                return Ok(false);
+            }
             let compatible = match variance {
                 Variance::Out => {
                     self.assignable_relation_inner(expected_arg, actual_arg, budget, active)?
@@ -13951,10 +14147,22 @@ impl<'a> Checker<'a> {
         }
         // Function inputs are contravariant: an implementation must accept
         // every input promised by the target. Results are covariant.
+        // A call through the target type cannot fill an array, so no length
+        // may be asked for that the target does not already promise.
         for (expected_param, actual_param) in expected.params.iter().zip(&actual.params) {
-            if !self.assignable_relation_inner(*actual_param, *expected_param, budget, active)? {
+            if !actual_param.keeps_length(*expected_param)
+                || !self.assignable_relation_inner(
+                    *actual_param,
+                    *expected_param,
+                    budget,
+                    active,
+                )?
+            {
                 return Ok(false);
             }
+        }
+        if !expected.returns.keeps_length(actual.returns) {
+            return Ok(false);
         }
         self.assignable_relation_inner(expected.returns, actual.returns, budget, active)
     }
@@ -15832,6 +16040,7 @@ impl<'a> Checker<'a> {
             base,
             nullable,
             borrowed_scope: None,
+            length: None,
         }
     }
 
@@ -16516,6 +16725,7 @@ impl<'a> Checker<'a> {
             base,
             nullable,
             borrowed_scope: None,
+            length: None,
         }
     }
 
@@ -16829,8 +17039,16 @@ impl<'a> Checker<'a> {
         let mut nullable = false;
         let mut bases = Vec::new();
         let mut charged = 0;
+        // Paths that agree on the length of a `T[n]` still know it.
+        let mut length = None;
         for ty in types {
             nullable |= ty.nullable;
+            if !matches!(ty.base, Base::Null | Base::Never) {
+                length = match length {
+                    None => Some(ty.length),
+                    Some(seen) => Some(seen.filter(|_| seen == ty.length)),
+                };
+            }
             match ty.base {
                 Base::Null => nullable = true,
                 Base::Never => {}
@@ -16868,6 +17086,7 @@ impl<'a> Checker<'a> {
             base,
             nullable,
             borrowed_scope: None,
+            length: length.flatten(),
         }
     }
 
@@ -16928,6 +17147,7 @@ impl<'a> Checker<'a> {
                 base: members[0],
                 nullable,
                 borrowed_scope,
+                length: None,
             },
             _ => {
                 let before = self.intersections.len();
@@ -16943,6 +17163,7 @@ impl<'a> Checker<'a> {
                     base: Base::Intersection(id),
                     nullable,
                     borrowed_scope,
+                    length: None,
                 }
             }
         }
@@ -17661,7 +17882,15 @@ impl<'a> Checker<'a> {
         }
         let element = self.resolve_type(&reference.arguments[0]);
         let id = self.intern_array_type(element);
-        Type::of(Base::Array(id))
+        let length = reference
+            .fixed_size
+            .as_ref()
+            .and_then(|size| u32::try_from(size.value).ok());
+        self.has_fixed_lengths |= length.is_some();
+        Type {
+            length,
+            ..Type::of(Base::Array(id))
+        }
     }
 
     /// `List<T>`: resolves `T` and interns it.
@@ -20291,6 +20520,7 @@ impl<'a> Checker<'a> {
             base,
             nullable: ty.nullable,
             borrowed_scope: ty.borrowed_scope,
+            length: ty.length,
         }
     }
 
@@ -22349,7 +22579,11 @@ impl<'a> Checker<'a> {
 
     fn check_let(&mut self, stmt: &LetStmt) {
         let annotated = stmt.ty.as_ref().map(|t| self.resolve_type(t));
-        let fixed_array = stmt.ty.as_ref().is_some_and(|t| t.fixed_size.is_some());
+        // `T[n]?` allocates nothing by itself: it starts absent or not at all.
+        let fixed_array = stmt
+            .ty
+            .as_ref()
+            .is_some_and(|t| t.fixed_size.is_some() && !t.nullable);
 
         if let Some(size) = stmt.ty.as_ref().and_then(|t| t.fixed_size.as_ref())
             && size.value < 0
@@ -23930,6 +24164,11 @@ impl<'a> Checker<'a> {
             return property.ty;
         }
         let ty = self.member_type(object, &field.name, field.object.span(), false);
+        let object = self
+            .member_views
+            .get(&field.object.span())
+            .copied()
+            .unwrap_or(object);
         let contract_property = match object.base {
             Base::Contract(id) => self.contracts[id as usize]
                 .properties
@@ -25331,6 +25570,30 @@ impl<'a> Checker<'a> {
     // --- Expressions ------------------------------------------------------
 
     fn check_expr(&mut self, expr: &Expr) -> Type {
+        let declared = self
+            .expected_type
+            .filter(|expected| expected.length.is_some());
+        let actual = self.check_expr_as_written(expr);
+        // An array written where `T[n]` is declared takes that length here, so
+        // that every position that names what it expects does the same.
+        let Some(declared) = declared else {
+            return actual;
+        };
+        match declared.length {
+            Some(length)
+                if matches!(declared.base, Base::Array(_))
+                    && declared.base == actual.base
+                    && declared.borrowed_scope == actual.borrowed_scope
+                    && (declared.nullable || !actual.nullable) =>
+            {
+                self.fit_array(declared, length, actual, expr.span());
+                declared
+            }
+            _ => actual,
+        }
+    }
+
+    fn check_expr_as_written(&mut self, expr: &Expr) -> Type {
         if self.is_cancelled() {
             return Type::of(Base::Never);
         }
@@ -25352,6 +25615,9 @@ impl<'a> Checker<'a> {
         }
         if !self.iterable_adapters.is_empty() {
             self.forget_adapter(expr.span());
+        }
+        if !self.array_fits.is_empty() {
+            self.array_fits.remove(&expr.span());
         }
         let expects_literal = expected.is_some_and(|ty| {
             matches!(ty.without_null().base, Base::Singleton(_) | Base::Union(_))
@@ -25953,6 +26219,14 @@ impl<'a> Checker<'a> {
 
         if actual.is_unknown() || target.is_unknown() {
             return target;
+        }
+
+        // `as T[n]` takes the array there like any declared position.
+        if let Some(length) = target.length
+            && matches!(target.base, Base::Array(_))
+            && target.base == actual.base
+        {
+            self.fit_array(target, length, actual, expr.expr.span());
         }
 
         if matches!(
@@ -26872,7 +27146,7 @@ impl<'a> Checker<'a> {
             && matches!(&*expr.operand, Expr::Float(_) | Expr::Int(_))
             && let Some(hint) = expected
         {
-            self.expected_type = Some(hint);
+            self.expected_type = Some(hint.without_length());
         }
         let operand = self.check_expr(&expr.operand);
         let operand = if is_borrowed_scalar_value(operand) {
@@ -27016,7 +27290,7 @@ impl<'a> Checker<'a> {
             && let Some(hint) = numeric_hint(right)
             && left != hint
         {
-            self.expected_type = Some(hint);
+            self.expected_type = Some(hint.without_length());
             left = self.check_expr(&expr.left);
         }
         if self.decorator_expansion_mode
@@ -27081,6 +27355,8 @@ impl<'a> Checker<'a> {
             // `is` asks about identity, so it needs types with identity and
             // nothing else: no contract, no structure, no content.
             Is => {
+                // Identity and equality do not ask for a length.
+                let (left, right) = (left.without_length(), right.without_length());
                 if let Some(target) = self.type_test_targets.get(&expr.span).copied() {
                     self.check_type_test(left, target, expr);
                     return Type::BOOLEAN;
@@ -27140,6 +27416,8 @@ impl<'a> Checker<'a> {
             }
 
             Eq | NotEq => {
+                // Identity and equality do not ask for a length.
+                let (left, right) = (left.without_length(), right.without_length());
                 let null_check = left.base == Base::Null || right.base == Base::Null;
                 if !null_check {
                     let literals = [
@@ -27780,6 +28058,8 @@ impl<'a> Checker<'a> {
             None => (false, None),
         };
         let mut element = expected_element.unwrap_or(Type::UNKNOWN);
+        // How many elements are written, where that is how many there are.
+        let mut counted = u32::try_from(literal.elements.len()).ok();
         for item in &literal.elements {
             if let Some(expected_element) = expected_element {
                 self.expected_type = Some(expected_element);
@@ -27787,9 +28067,13 @@ impl<'a> Checker<'a> {
             let item_element = match item {
                 CollectionElement::Scalar(expr) => {
                     let item_ty = self.check_expr(expr);
+                    if self.range_element_type(item_ty).is_some() {
+                        counted = None;
+                    }
                     self.range_element_type(item_ty).unwrap_or(item_ty)
                 }
                 CollectionElement::Spread(s) => {
+                    counted = None;
                     let item_ty = self.check_expr(&s.expr);
                     match self.element_type_of(item_ty) {
                         Some(spread_element) => {
@@ -27817,7 +28101,28 @@ impl<'a> Checker<'a> {
                 && matches!(element.base, Base::Union(_))
                 && matches!(self.assignable_relation(element, item_element), Ok(true));
             if element.is_unknown() {
-                element = item_element;
+                // An inferred element type takes arrays of any length.
+                element = item_element.without_length();
+            } else if element.length.is_some()
+                && element.base == item_element.base
+                && (element.nullable || !item_element.nullable)
+            {
+                match item {
+                    CollectionElement::Scalar(expr) => {
+                        self.expect_assignable(element, item_element, expr.span(), "element");
+                    }
+                    CollectionElement::Spread(spread) if !element.keeps_length(item_element) => {
+                        let wanted = self.name(element);
+                        self.error(
+                            codes::TYPE_MISMATCH,
+                            spread.span,
+                            format!("spread elements are not known to be `{wanted}`"),
+                            "their length cannot be adjusted while they are spread",
+                            None,
+                        );
+                    }
+                    CollectionElement::Spread(_) => {}
+                }
             } else if !item_element.is_unknown() && !union_member && !element.accepts(item_element)
             {
                 if self.clashes_over_captures(element, item_element) {
@@ -27849,7 +28154,16 @@ impl<'a> Checker<'a> {
         if list {
             Type::of(Base::List(self.intern_list_type(element)))
         } else {
-            Type::of(Base::Array(self.intern_array_type(element)))
+            // Only where a length is asked for does a literal carry its own,
+            // so that `[1, 2]` alone stays an array of any length.
+            let length = expected.and_then(|expected| expected.length).and(counted);
+            if let Some(counted) = counted {
+                self.counted_literals.insert(literal.span, counted);
+            }
+            Type {
+                length,
+                ..Type::of(Base::Array(self.intern_array_type(element)))
+            }
         }
     }
 
@@ -27867,6 +28181,99 @@ impl<'a> Checker<'a> {
             return None;
         };
         self.range_types.get(id as usize).copied()
+    }
+
+    /// Checks the value a question asks a collection about, such as what
+    /// `contains` looks for. It is compared as it is, so an array of another
+    /// length is simply not equal, never filled or refused.
+    fn check_asked(&mut self, element: Type, value: &Expr) -> Type {
+        let asked = self.without_lengths(element);
+        self.expected_type = Some(asked);
+        let written = self.check_expr(value);
+        let found = self.without_lengths(written);
+        if !found.is_unknown() && !asked.accepts(found) {
+            self.expect_assignable(asked, found, value.span(), "the value");
+        }
+        written
+    }
+
+    /// `ty` asking for no length, itself or in the elements of a tuple.
+    fn without_lengths(&mut self, ty: Type) -> Type {
+        let Base::Tuple(id) = ty.base else {
+            return ty.without_length();
+        };
+        if !self.has_fixed_lengths {
+            return ty;
+        }
+        let elements = self.tuple_types[id as usize].elements.clone();
+        let elements = elements
+            .into_iter()
+            .map(|element| self.without_lengths(element))
+            .collect();
+        Type {
+            base: Base::Tuple(self.intern_tuple_type(TupleType { elements })),
+            ..ty
+        }
+    }
+
+    /// Takes an array into a position declared `T[length]`. A shorter one is
+    /// copied into a new array of that length, the rest holding the default of
+    /// `T`; a longer one is an error. Where the length of the source is not
+    /// known, the same happens as the program runs.
+    fn fit_array(&mut self, expected: Type, length: u32, actual: Type, span: Span) {
+        let Base::Array(id) = expected.base else {
+            return;
+        };
+        let written = self.counted_literals.get(&span).copied();
+        let literal = written.is_some();
+        let known = actual.length.or(written);
+        if let Some(found) = known
+            && found > length
+        {
+            let wanted = self.name(expected);
+            self.error(
+                codes::TYPE_MISMATCH,
+                span,
+                format!("an array of length {found} does not fit `{wanted}`"),
+                format!("`{wanted}` holds {length} elements"),
+                Some("remove the extra elements, or declare a longer array".into()),
+            );
+            return;
+        }
+        if let Some(found) = known
+            && found < length
+        {
+            let element = self.array_types[id as usize];
+            let wanted = self.name(expected);
+            if !element.has_default() && !element.is_unknown() {
+                let element = self.name(element);
+                self.error(
+                    codes::TYPE_MISMATCH,
+                    span,
+                    format!("an array of length {found} does not fit `{wanted}`"),
+                    format!("there is nothing to fill with: `{element}` has no default value"),
+                    Some(format!("give all {length} elements")),
+                );
+                return;
+            }
+            let into = if literal { "" } else { " of a new array" };
+            self.warning(
+                codes::ARRAY_FILLED_WITH_DEFAULTS,
+                span,
+                format!("an array of length {found} is taken as `{wanted}`"),
+                format!(
+                    "the lengths differ: {found} and {length}; the rest{into} is filled with default values"
+                ),
+                Some(format!("give all {length} elements")),
+            );
+        }
+        // A type that already says `length` is trusted: nothing is left to do
+        // as the program runs.
+        if known == Some(length) {
+            return;
+        }
+        let fillable = self.array_types[id as usize].has_default();
+        self.array_fits.insert(span, (length, fillable));
     }
 
     /// `(a, b, ...)` — a tuple literal (roadmap Phase 3b).
@@ -27903,7 +28310,21 @@ impl<'a> Checker<'a> {
                 self.expected_type = Some(expected);
             }
             let ty = self.check_expr(expr);
-            elements.push(ty);
+            let declared = expected_elements
+                .as_ref()
+                .and_then(|v| v.get(index).copied());
+            elements.push(match declared {
+                Some(declared)
+                    if declared.length.is_some()
+                        && declared.base == ty.base
+                        && (declared.nullable || !ty.nullable) =>
+                {
+                    self.expect_assignable(declared, ty, expr.span(), "tuple element");
+                    declared
+                }
+                Some(_) => ty,
+                None => ty.without_length(),
+            });
         }
 
         if let Some(expected) = expected
@@ -30153,7 +30574,7 @@ impl<'a> Checker<'a> {
             }
             Pattern::Constant(expression) => {
                 let saved_expected = self.expected_type;
-                self.expected_type = Some(scrutinee.without_null());
+                self.expected_type = Some(scrutinee.without_null().without_length());
                 let _expression_type = self.check_expr(expression);
                 self.expected_type = saved_expected;
                 let ty = self.resolve_constant_pattern(expression, expression.span());
@@ -31382,7 +31803,18 @@ impl<'a> Checker<'a> {
     /// nullable even when the member itself is not (D7). It only changes
     /// what happens when `object` is nullable — the rest is the same lookup
     /// plain `.` would do, over the narrowed non-null type.
-    fn member_type(&mut self, object: Type, member: &Ident, object_span: Span, safe: bool) -> Type {
+    fn member_type(
+        &mut self,
+        mut object: Type,
+        member: &Ident,
+        object_span: Span,
+        safe: bool,
+    ) -> Type {
+        if let Some(mut view) = self.inherited_member(object, &member.name) {
+            self.read_receiver_as(object_span, view);
+            view.nullable = object.nullable;
+            object = view;
+        }
         if object.is_unknown() {
             return Type::UNKNOWN;
         }
@@ -33315,6 +33747,11 @@ impl<'a> Checker<'a> {
             } else {
                 format!("its methods are: {}", known.join(", "))
             };
+            if let Some(view) =
+                self.inherited_member(Type::of(Base::Contract(id)), &field.name.name)
+            {
+                return self.check_call_through(expr, field, view);
+            }
             self.error(
                 codes::UNKNOWN_MEMBER,
                 field.name.span,
@@ -33371,6 +33808,83 @@ impl<'a> Checker<'a> {
         result
     }
 
+    /// The contract whose `name` a receiver of type `object` has only through
+    /// what its contract implements. The nearest one wins.
+    fn inherited_member(&mut self, object: Type, name: &str) -> Option<Type> {
+        let written = |checker: &Self, base| match base {
+            Base::Contract(id) => Some((id, Vec::new())),
+            Base::ContractInstance(id) => {
+                let instance = &checker.contract_instances[id as usize];
+                Some((instance.contract, instance.args.clone()))
+            }
+            _ => None,
+        };
+        let roots: Vec<(u32, Vec<Type>)> = match object.base {
+            Base::Intersection(id) => self.intersections[id as usize]
+                .iter()
+                .filter_map(|&member| written(self, member))
+                .collect(),
+            base => written(self, base).into_iter().collect(),
+        };
+        let declares = |checker: &Self, id: u32| {
+            let contract = &checker.contracts[id as usize];
+            contract.method(name).is_some() || contract.properties.iter().any(|p| p.name == name)
+        };
+        if roots.iter().any(|&(id, _)| declares(self, id)) {
+            return None;
+        }
+        let mut seen = HashSet::new();
+        let mut pending = VecDeque::from(roots);
+        while let Some((current, arguments)) = pending.pop_front() {
+            if !seen.insert((current, arguments.clone())) {
+                continue;
+            }
+            if declares(self, current) {
+                if arguments.is_empty() {
+                    return Some(Type::of(Base::Contract(current)));
+                }
+                let instance = self.intern_contract_instance(GenericContractInstance {
+                    contract: current,
+                    args: arguments,
+                });
+                return Some(Type::of(Base::ContractInstance(instance)));
+            }
+            let contract = self.contracts[current as usize].clone();
+            let subst: Vec<(u32, Type)> = contract
+                .type_params
+                .iter()
+                .copied()
+                .zip(arguments)
+                .collect();
+            for link in contract.implements {
+                let arguments = link
+                    .args
+                    .iter()
+                    .map(|&arg| self.substitute_type(arg, &subst))
+                    .collect();
+                pending.push_back((link.contract, arguments));
+            }
+        }
+        None
+    }
+
+    /// Records that the receiver at `span` is read as the contract `view`,
+    /// keeping whether it may be absent.
+    fn read_receiver_as(&mut self, span: Span, mut view: Type) {
+        view.nullable = self.expr_types.get(&span).is_some_and(|ty| ty.nullable);
+        self.expr_types.insert(span, view);
+        self.member_views.insert(span, view);
+    }
+
+    fn check_call_through(&mut self, expr: &CallExpr, field: &FieldExpr, view: Type) -> Type {
+        self.read_receiver_as(field.object.span(), view);
+        match view.base {
+            Base::Contract(id) => self.check_contract_call(expr, field, id),
+            Base::ContractInstance(id) => self.check_contract_instance_call(expr, field, id),
+            _ => unreachable!("an inherited member belongs to a contract"),
+        }
+    }
+
     /// `s.m(...)` where `s` is a generic contract instantiation
     /// (`Tagged<String>`, roadmap Phase 7): the contract's own `T` is
     /// substituted by the instantiation's arguments before the signature is
@@ -33402,6 +33916,11 @@ impl<'a> Checker<'a> {
             } else {
                 format!("its methods are: {}", known.join(", "))
             };
+            if let Some(view) =
+                self.inherited_member(Type::of(Base::ContractInstance(inst_id)), &field.name.name)
+            {
+                return self.check_call_through(expr, field, view);
+            }
             self.error(
                 codes::UNKNOWN_MEMBER,
                 field.name.span,
@@ -33966,7 +34485,11 @@ impl<'a> Checker<'a> {
                 [(_, Some(instance))] => {
                     return self.check_contract_instance_call(expr, field, *instance);
                 }
-                [] => {}
+                [] => {
+                    if let Some(view) = self.inherited_member(object, &field.name.name) {
+                        return self.check_call_through(expr, field, view);
+                    }
+                }
                 _ => {
                     let names = contracts
                         .iter()
@@ -37011,11 +37534,7 @@ impl<'a> Checker<'a> {
                     self.sequence_wrong_arity(expr, "contains", 1);
                     return Some(Type::BOOLEAN);
                 }
-                self.expected_type = Some(element);
-                let value = self.check_expr(&expr.args[0].value);
-                if !value.is_unknown() && !element.accepts(value) {
-                    self.expect_assignable(element, value, expr.args[0].value.span(), "the value");
-                }
+                self.check_asked(element, &expr.args[0].value);
                 self.reject_element_equals(element, expr.span);
                 Some(Type::BOOLEAN)
             }
@@ -37115,16 +37634,18 @@ impl<'a> Checker<'a> {
                 }
                 // A literal composite takes the element type. Numbers are
                 // left alone: their own type decides position or value.
+                let asked = self.without_lengths(element);
                 if matches!(expr.args[0].value, Expr::Object(_) | Expr::Collection(_)) {
-                    self.expected_type = Some(element);
+                    self.expected_type = Some(asked);
                 }
-                let arg = self.check_expr(&expr.args[0].value);
+                let written = self.check_expr(&expr.args[0].value);
+                let arg = self.without_lengths(written);
                 // An integer of another type than the elements is a position.
-                let position = matches!(arg.base, Base::Int(_)) && !arg.nullable && arg != element;
+                let position = matches!(arg.base, Base::Int(_)) && !arg.nullable && arg != asked;
                 if !arg.is_unknown()
                     && !position
-                    && !element.accepts(arg)
-                    && self.assignable_relation(element, arg) != Ok(true)
+                    && !asked.accepts(arg)
+                    && self.assignable_relation(asked, arg) != Ok(true)
                 {
                     self.error(
                         codes::TYPE_MISMATCH,
@@ -37137,7 +37658,7 @@ impl<'a> Checker<'a> {
                 if position {
                     return Some(element);
                 }
-                if !arg.is_unknown() && element.accepts(arg) {
+                if !arg.is_unknown() && asked.accepts(arg) {
                     self.reject_element_equals(element, expr.span);
                 }
                 Some(Type::BOOLEAN)
@@ -37706,11 +38227,7 @@ impl<'a> Checker<'a> {
                     }
                     return Some(Type::BOOLEAN);
                 }
-                self.expected_type = Some(key);
-                let k = self.check_expr(&expr.args[0].value);
-                if !k.is_unknown() && !key.accepts(k) {
-                    self.expect_assignable(key, k, expr.args[0].value.span(), "the key");
-                }
+                self.check_asked(key, &expr.args[0].value);
                 Some(Type::BOOLEAN)
             }
             "add" if matches!(object.base, Base::Set(_)) => {
@@ -37748,11 +38265,7 @@ impl<'a> Checker<'a> {
                     }
                     return Some(Type::BOOLEAN);
                 }
-                self.expected_type = Some(element);
-                let v = self.check_expr(&expr.args[0].value);
-                if !v.is_unknown() && !element.accepts(v) {
-                    self.expect_assignable(element, v, expr.args[0].value.span(), "the argument");
-                }
+                self.check_asked(element, &expr.args[0].value);
                 Some(Type::BOOLEAN)
             }
             "get" if matches!(object.base, Base::Map(_)) => {
@@ -37776,11 +38289,7 @@ impl<'a> Checker<'a> {
                         ),
                     );
                 }
-                self.expected_type = Some(key);
-                let k = self.check_expr(&expr.args[0].value);
-                if !k.is_unknown() && !key.accepts(k) {
-                    self.expect_assignable(key, k, expr.args[0].value.span(), "the key");
-                }
+                self.check_asked(key, &expr.args[0].value);
                 Some(
                     self.native_result_with(
                         value,
@@ -37817,11 +38326,7 @@ impl<'a> Checker<'a> {
                     }
                     return Some(Type::BOOLEAN);
                 }
-                self.expected_type = Some(key);
-                let k = self.check_expr(&expr.args[0].value);
-                if !k.is_unknown() && !key.accepts(k) {
-                    self.expect_assignable(key, k, expr.args[0].value.span(), "the key");
-                }
+                self.check_asked(key, &expr.args[0].value);
                 Some(Type::BOOLEAN)
             }
             "remove" if matches!(object.base, Base::Set(_)) => {
@@ -37838,11 +38343,7 @@ impl<'a> Checker<'a> {
                     }
                     return Some(Type::BOOLEAN);
                 }
-                self.expected_type = Some(element);
-                let v = self.check_expr(&expr.args[0].value);
-                if !v.is_unknown() && !element.accepts(v) {
-                    self.expect_assignable(element, v, expr.args[0].value.span(), "the argument");
-                }
+                self.check_asked(element, &expr.args[0].value);
                 Some(Type::BOOLEAN)
             }
             "union"
@@ -41549,6 +42050,7 @@ impl<'a> Checker<'a> {
                     object.base,
                     Base::Class(_)
                         | Base::Contract(_)
+                        | Base::ContractInstance(_)
                         | Base::Param(_)
                         | Base::Instance(_)
                         | Base::Intersection(_)
@@ -41570,7 +42072,10 @@ impl<'a> Checker<'a> {
                 // stays gated.
                 if !matches!(
                     object.base,
-                    Base::Class(_) | Base::Contract(_) | Base::Instance(_)
+                    Base::Class(_)
+                        | Base::Contract(_)
+                        | Base::ContractInstance(_)
+                        | Base::Instance(_)
                 ) {
                     self.not_lowered(
                         field.object.span(),
@@ -42370,6 +42875,8 @@ impl<'a> Checker<'a> {
         let name = signature.name.clone();
         // What `<T?>` allows belongs to this call alone.
         let outer_written = std::mem::take(&mut self.written_nullable_params);
+        let outer_all_written = std::mem::take(&mut self.written_params);
+        let outer_held = std::mem::take(&mut self.held_params);
         if !expr.type_args.is_empty() {
             if signature.type_params.is_empty() {
                 self.error(
@@ -42394,6 +42901,7 @@ impl<'a> Checker<'a> {
             for (&type_param, type_arg) in signature.type_params.iter().zip(expr.type_args.iter()) {
                 let resolved = self.resolve_type(type_arg);
                 seed.insert(type_param, resolved);
+                self.written_params.insert(type_param);
                 if resolved.nullable {
                     self.written_nullable_params.insert(type_param);
                 }
@@ -42529,6 +43037,8 @@ impl<'a> Checker<'a> {
         }
 
         self.written_nullable_params = outer_written;
+        self.written_params = outer_all_written;
+        self.held_params = outer_held;
         (
             self.substitute(signature.returns, &substitution),
             substitution,
@@ -42553,6 +43063,31 @@ impl<'a> Checker<'a> {
         call_span: Span,
         name: &str,
     ) {
+        self.unify_depth += 1;
+        self.unify_parts(declared, actual, substitution, call_span, name);
+        self.unify_depth -= 1;
+    }
+
+    fn unify_parts(
+        &mut self,
+        declared: Type,
+        actual: Type,
+        substitution: &mut HashMap<u32, Type>,
+        call_span: Span,
+        name: &str,
+    ) {
+        // What another type holds cannot be converted, so its length stands.
+        if let Base::Param(id) = declared.base
+            && self.unify_depth > 1
+            && matches!(actual.base, Base::Array(_))
+            && !self.written_params.contains(&id)
+            && self.held_params.insert(id)
+            && let Some(&solved) = substitution.get(&id)
+            && solved.without_length() == actual.without_length()
+        {
+            substitution.insert(id, actual);
+            return;
+        }
         match declared.base {
             Base::Param(id) if self.deferred_indexed_accesses.contains_key(&id) => {}
             // `T?` against `T?` solves `T`, not `T?`.
@@ -42563,6 +43098,22 @@ impl<'a> Checker<'a> {
                 // A written `<T?>` takes an argument that is present.
                 Some(&solved)
                     if self.written_nullable_params.contains(&id) && solved.accepts(actual) => {}
+                // Arrays that differ only in length agree on one of any
+                // length, unless the call wrote the type out or another type
+                // holds it: the argument is then taken as that length.
+                Some(&solved)
+                    if (self.written_params.contains(&id)
+                        || (self.unify_depth == 1 && self.held_params.contains(&id)))
+                        && matches!(solved.base, Base::Array(_))
+                        && solved.base == actual.base => {}
+                Some(&solved)
+                    if !self.written_params.contains(&id)
+                        && !self.held_params.contains(&id)
+                        && solved.length != actual.length
+                        && solved.without_length() == actual.without_length() =>
+                {
+                    substitution.insert(id, solved.without_length());
+                }
                 Some(&solved) if solved != actual => {
                     let a = self.name(solved);
                     let b = self.name(actual);
@@ -43315,6 +43866,7 @@ impl<'a> Checker<'a> {
             base,
             nullable: ty.nullable,
             borrowed_scope: ty.borrowed_scope,
+            length: ty.length,
         }
     }
 
@@ -43830,6 +44382,15 @@ impl<'a> Checker<'a> {
     /// Checks that a value may be stored where a type is expected.
     fn expect_assignable(&mut self, expected: Type, actual: Type, span: Span, context: &str) {
         if self.decorator_expansion_mode && actual.base == Base::Dynamic {
+            return;
+        }
+        if let Some(length) = expected.length
+            && matches!(expected.base, Base::Array(_))
+            && expected.base == actual.base
+            && expected.borrowed_scope == actual.borrowed_scope
+            && (expected.nullable || !actual.nullable)
+        {
+            self.fit_array(expected, length, actual, span);
             return;
         }
         if let Some(&literal) = self.narrowed_literals.get(&span)

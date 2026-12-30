@@ -69,7 +69,7 @@ inmut user: Object = { name: "Ada", active: true };
 inmut view: Named = user;
 
 class Counter { value: Int32; }
-enum Status { idle; running; done; }
+enum Status { idle, running, done }
 ```
 
 A contract view preserves the object's identity and exposes only its declared

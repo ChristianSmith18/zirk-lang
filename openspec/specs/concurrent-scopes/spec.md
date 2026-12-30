@@ -88,6 +88,19 @@ propagated from a scope to its branches, and SHALL raise the compiler-known
 `CancelledError`. A `Result.Error` returned by a branch SHALL remain an ordinary
 branch value.
 
+An exception thrown by a statement of the block itself SHALL close the scope the
+same way before it leaves: the block's exception stays primary and the branches'
+failures are suppressed by it. `return`, `break` and `continue` out of the block
+SHALL wait for the branches, as the end of the block does.
+
+#### Scenario: the body throws
+- **WHEN** a statement of the block throws while a branch is suspended
+- **THEN** the branch is cancelled and its cleanup ends before the exception leaves the block
+
+#### Scenario: the body returns
+- **WHEN** `return` leaves the block while a branch is running
+- **THEN** the branch completes before the function returns
+
 #### Scenario: sibling failure cancels the rest
 - **WHEN** one branch throws while a sibling is suspended at a safe point
 - **THEN** the sibling observes `CancelledError`, runs cleanup, and the thrown exception propagates out of the block with the sibling's outcome suppressed if it also failed

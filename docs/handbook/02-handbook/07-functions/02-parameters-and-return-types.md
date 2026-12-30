@@ -17,12 +17,14 @@ Parameter bindings are local to the function. Mutation of a binding, mutation of
 A function or method **with a body** may omit the `: Type` annotation. The checker reads the body's `return`s and applies the same unification rule used for `if`-expression branches:
 
 ```zirk
+import { println } from std.io::stdout;
+
 fn double(n: Int32) {
     return n * 2; // inferred: Int32
 }
 
 fn main() {
-    stdout.println(double(21)); // no `return` at all: inferred Void
+    println(double(21)); // no `return` at all: inferred Void
 }
 ```
 

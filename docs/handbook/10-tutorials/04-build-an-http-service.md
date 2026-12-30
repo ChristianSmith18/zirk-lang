@@ -12,7 +12,8 @@ requires {
 
 ```zirk
 import { HTTPError, HTTPMethod, HTTPRequest, HTTPResponse, HTTPRouteParameters, HTTPRouter, HTTPServer } from std.http;
-import { stderr, stdout } from std.io;
+import { stderr } from std.io;
+import { println } from std.io::stdout;
 
 fn health(request: HTTPRequest, params: HTTPRouteParameters): HTTPResponse {
     try {
@@ -27,7 +28,7 @@ match HTTPServer.bind("tcp://127.0.0.1:8080") {
         mut router: HTTPRouter = HTTPRouter();
         match router.route(HTTPMethod.Get, "/health", health) {
             Ok(_) => match router.serve_and_close(listener, 1) {
-                Ok(count) => stdout.println(count);
+                Ok(count) => println(count);
                 Error(error) => stderr.println(error);
             };
             Error(error) => stderr.println(error);

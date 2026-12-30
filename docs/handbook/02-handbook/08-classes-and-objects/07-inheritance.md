@@ -20,7 +20,11 @@ class User {
 }
 
 class Admin extends User {
-    permissions: List<String>;
+    permissions: List<String> = [];
+
+    construct(name: String) {
+        super(name);
+    }
 
     #override label(): String {
         return "Admin: {this.name}";
@@ -28,7 +32,7 @@ class Admin extends User {
 }
 
 inmut user: User = Admin("Cristian");
-stdout.println(user.label()); // Dynamic dispatch calls `Admin.label`.
+println(user.label()); // Dynamic dispatch calls `Admin.label`.
 ```
 
 Inherited attributes keep their visibility. Public and protected instance

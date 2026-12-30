@@ -15099,6 +15099,26 @@ fn a_choice_between_a_function_and_null_is_rejected() {
     }
 }
 
+#[test]
+fn an_inherited_member_keeps_its_type_and_mutability() {
+    let contracts =
+        "contract Held<T> { held(): T; inmut first: T; } contract Sub implements Held<String> { }";
+    accepted(&format!(
+        "{contracts} fn f(s: Sub): String {{ inmut a: String = s.first; _ = a; return s.held(); }} fn main(): Void {{ }}"
+    ));
+    let output = rejected(&format!(
+        "{contracts} fn f(s: Sub): Int32 {{ return s.held(); }} fn main(): Void {{ }}"
+    ));
+    assert!(output.contains(codes::TYPE_MISMATCH.as_str()), "{output}");
+    let output = rejected(&format!(
+        "{contracts} fn f(s: Sub): Void {{ s.first = \"x\"; }} fn main(): Void {{ }}"
+    ));
+    assert!(
+        output.contains(codes::ASSIGN_TO_IMMUTABLE.as_str()),
+        "{output}"
+    );
+}
+
 const BOOM: &str = "class Boom implements Throwable {
     construct() {}
     message(): String { return \"boom\"; }
@@ -15150,4 +15170,54 @@ fn what_a_field_initializer_throws_is_declared_by_every_construct() {
     accepted(&format!(
         "{BOOM}class A {{ public x: Int64 = fail_now(); construct() throws Boom {{}} }}"
     ));
+}
+
+#[test]
+fn a_shorter_array_taken_as_a_fixed_length_warns_with_both_lengths() {
+    for source_text in [
+        "fn main(): Void { mut v: Int32[3] = [1]; }",
+        "fn f(v: Int32[3]): Void { }\nfn main(): Void { f([1]); }",
+        "fn main(): Void { mut a: Int32[1] = [1]; mut v: Int32[3] = a; }",
+        "fn f(): Int32[3] { return [1]; }\nfn main(): Void { }",
+        "fn main(): Void { mut l = List<Int32[3]>(); l.add([1]); }",
+    ] {
+        let rendered = accepted_with_warnings(source_text);
+        assert_eq!(rendered.matches("W0498").count(), 1, "{rendered}");
+        assert!(rendered.contains("1 and 3"), "{rendered}");
+    }
+}
+
+#[test]
+fn an_equal_or_unknown_length_does_not_warn() {
+    let rendered = accepted_with_warnings(
+        "fn f(v: Int32[2]): Void { }\n\
+         fn g(v: Array<Int32>): Void { }\n\
+         fn main(): Void {\n\
+             mut a: Int32[2] = [1, 2];\n\
+             mut b: Array<Int32> = [1];\n\
+             f(a); f(b); g(a);\n\
+             mut c: Int32[3] = [1, 2, 3];\n\
+             inmut same = a == c;\n\
+             mut inferred = [1];\n\
+             inferred = [1, 2];\n\
+         }",
+    );
+    assert!(!rendered.contains("W0498"), "{rendered}");
+}
+
+#[test]
+fn an_array_that_cannot_be_taken_as_a_fixed_length_is_refused() {
+    for source_text in [
+        "fn main(): Void { mut v: Int32[2] = [1, 2, 3]; }",
+        "fn main(): Void { mut a: Int32[3] = [1, 2, 3]; mut v: Int32[2] = a; }",
+        "class Dog { }\nfn main(): Void { mut v: Dog[2] = [Dog()]; }",
+        "fn f(v: List<Int32[4]>): Void { }\n\
+         fn main(): Void { mut a: List<Int32[3]> = List<Int32[3]>(); f(a); }",
+        "fn f(v: List<Array<Int32>>): Void { }\n\
+         fn main(): Void { mut a: List<Int32[3]> = List<Int32[3]>(); f(a); }",
+        "fn f(v: Int32[4]): Void { }\n\
+         fn main(): Void { inmut g: Fn(Array<Int32>) => Void = f; }",
+    ] {
+        rejected(source_text);
+    }
 }

@@ -11,7 +11,7 @@ concurrent {
     inmut profile = load_profile();
     inmut permissions = load_permissions();
 }
-stdout.println(profile);
+println(profile);
 ```
 
 Direct bindings are branches. Independent bindings start together; a binding
@@ -28,6 +28,11 @@ Anywhere else, including a function or a lambda body, they belong inside a
 `concurrent` block.
 A branch may start others, with `spawn` in its body or in a binding's
 initialiser; they belong to the same block, which waits for them too.
+
+Every way out of the block closes it. An exception thrown by one of its own
+statements cancels the branches and waits for their cleanup before it leaves;
+what they fail with is suppressed by it. `return`, `break` and `continue` wait
+for the branches, as reaching the end does.
 
 The first unhandled child exception cancels siblings, waits for their cleanup,
 and propagates with later failures suppressed. A returned `Result.Error` is an

@@ -3002,6 +3002,12 @@ impl<'a> Parser<'a> {
                 span: size_span,
             });
             array.arguments = vec![element];
+            // `T[n]?` is `T[n] | Null`.
+            if self.conditional_constraint == 0 && matches!(self.peek(), TokenKind::Question) {
+                array.span = span.to(self.peek_span());
+                array.nullable = true;
+                self.pos += 1;
+            }
             return Some(array);
         }
 

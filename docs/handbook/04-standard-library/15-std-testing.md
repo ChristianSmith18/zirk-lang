@@ -359,7 +359,8 @@ by line yet.
 
 ## End-to-end tests
 
-E2E declarations exercise public application boundaries:
+E2E declarations exercise public application boundaries. They live in
+`test/*.e2e.zrk` files:
 
 ```zirk
 import { assert } from std.testing;
@@ -412,8 +413,8 @@ reported as written.
 
 ## Benchmarks
 
-`@bench` declarations run only through `zirk bench`, not ordinary tests or
-release startup:
+`@bench` declarations live in `*.bench.zrk` files and run only through
+`zirk bench`, not ordinary tests or release startup:
 
 ```zirk
 import { Bench } from std.testing;

@@ -70,11 +70,11 @@ express the same identity test:
 
 ```zirk
 if user.type().is(User) {
-    stdout.println("concrete User");
+    println("concrete User");
 }
 
 if user.type() == User.type() {
-    stdout.println("same type identity");
+    println("same type identity");
 }
 ```
 
@@ -126,17 +126,17 @@ declare an explicit versioned domain name.
 
 ```zirk
 enum TypeKind {
-    Primitive;
-    Class;
-    AbstractClass;
-    Contract;
-    Trait;
-    Enum;
-    Tuple;
-    Union;
-    Function;
-    Collection;
-    Native;
+    Primitive,
+    Class,
+    AbstractClass,
+    Contract,
+    Trait,
+    Enum,
+    Tuple,
+    Union,
+    Function,
+    Collection,
+    Native,
 }
 ```
 
@@ -159,9 +159,11 @@ contracts or pattern matching over application values.
 Constructed generic types preserve their arguments:
 
 ```zirk
-List<String>.type() != List<Int>.type();
+mut names: List<String> = List();
+mut numbers: List<Int> = List();
+names.type() != numbers.type();
 
-inmut list_type = List<String>.type();
+inmut list_type = names.type();
 list_type.is_generic; // true
 list_type.generic_arguments[0]; // String.type()
 ```
@@ -181,11 +183,11 @@ system:
 
 ```zirk
 if user.type().implements(Serializable) {
-    stdout.println("serializable contract");
+    println("serializable contract");
 }
 
 if AdminAccount.type().extends(BaseAccount) {
-    stdout.println("class inheritance");
+    println("class inheritance");
 }
 ```
 
@@ -201,7 +203,7 @@ Reflection observes identity; casts perform checked conversion or narrowing:
 ```zirk
 if value.type().is(User) {
     inmut user = value as User;
-    stdout.println(user.name);
+    println(user.name);
 }
 ```
 

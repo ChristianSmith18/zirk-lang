@@ -88,7 +88,7 @@ matches replaced.
 inmut digit = re'[0-9]+';
 
 if digit.matches("2026") {
-    stdout.println("yes");
+    println("yes");
 }
 
 inmut redacted = digit.replace("Room 42, floor 7", "X");

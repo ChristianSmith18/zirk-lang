@@ -11,7 +11,7 @@ if ready {
     message = "waiting";
 }
 
-stdout.println(message);
+println(message);
 ```
 
 Both branches assign `message`, so the final read is safe. Removing the `else` makes the read invalid because `ready` may be false.

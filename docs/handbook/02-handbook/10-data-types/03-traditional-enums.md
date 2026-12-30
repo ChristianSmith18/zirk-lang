@@ -4,10 +4,10 @@ A traditional enum defines a closed set of named cases without associated payloa
 
 ```zirk
 enum Direction {
-    North;
-    South;
-    East;
-    West;
+    North,
+    South,
+    East,
+    West,
 }
 ```
 
@@ -21,13 +21,13 @@ A case may map explicitly to a string or number:
 
 ```zirk
 enum CompassCode {
-    North -> "N";
-    South -> "S";
+    North -> "N",
+    South -> "S",
 }
 
 enum ExitCode {
-    Success -> 0;
-    Failure -> 1;
+    Success -> 0,
+    Failure -> 1,
 }
 ```
 
@@ -95,8 +95,8 @@ explicit ordering contract. `match` is exhaustive.
 ### Examples
 
 ```zirk
-enum Direction { North; South; East; West; }
-enum ExitCode { Success -> 0; Failure -> 1; }
+enum Direction { North, South, East, West }
+enum ExitCode { Success -> 0, Failure -> 1 }
 
 Direction.North.to_string();    // "North"
 ExitCode.Success.value;         // 0

@@ -9,12 +9,16 @@ text until a checked numeric conversion is requested.
 ## Parse and stringify
 
 ```zirk
-import { stdout } from std.io;
 import { JSON } from std.json;
+import { println } from std.io::stdout;
 
-inmut value: Dynamic = JSON.parse("\\{\\\"name\\\":\\\"Ada\\\",\\\"active\\\":true\\}");
-inmut json: String = JSON.stringify(value);
-inmut pretty: String = JSON.stringify_pretty(value);
+try {
+    inmut value: Dynamic = JSON.parse("\{\"name\":\"Ada\",\"active\":true\}");
+    inmut json: String = JSON.stringify(value);
+    inmut pretty: String = JSON.stringify_pretty(value);
+} catch JsonConversionError(error) {
+    println(error.message());
+}
 ```
 
 `JSON.parse(document)` returns `Dynamic`. Object properties can be read through
@@ -37,14 +41,14 @@ For example:
 
 ```zirk
 import { JSON, JSONLimits } from std.json;
-import { stdout } from std.io;
+import { println } from std.io::stdout;
 
 fn main(): Void throws JsonConversionError {
     inmut limits: JSONLimits = JSONLimits(1048576, 64, 65536, 10000, 1024);
     inmut document: String = "\{\"status\":\"ok\"\}";
     inmut value: Dynamic = JSON.parse_with_limits(document, limits);
 }
-try { main(); } catch JsonConversionError(error) { stdout.println(error.message()); }
+try { main(); } catch JsonConversionError(error) { println(error.message()); }
 ```
 
 `JSON.stringify(value)` accepts JSON-compatible dynamic values, ordinary
@@ -78,7 +82,7 @@ ordinary JSON-compatible `Dynamic` value and returns the selected value as
 `Dynamic`:
 
 ```zirk
-inmut document: Dynamic = JSON.parse("\{\"users\":[{\"name\":\"Ada\"}]\}");
+inmut document: Dynamic = JSON.parse("\{\"users\":[\{\"name\":\"Ada\"\}]\}");
 inmut name: Dynamic = JSON.pointer(document, "/users/0/name");
 ```
 
@@ -115,7 +119,7 @@ Object literals use Zirk's regular object syntax and can be sent directly:
 
 ```zirk
 import { JSON } from std.json;
-import { stdout } from std.io;
+import { println } from std.io::stdout;
 
 fn main(): Void throws JsonConversionError {
     inmut name = "Ada";
@@ -124,9 +128,9 @@ fn main(): Void throws JsonConversionError {
         "{name}": true
     };
     inmut encoded: String = JSON.stringify(body);
-    stdout.println(encoded);
+    println(encoded);
 }
-try { main(); } catch JsonConversionError(error) { stdout.println(error.message()); }
+try { main(); } catch JsonConversionError(error) { println(error.message()); }
 ```
 
 Identifier keys become literal strings. Quoted interpolated keys use normal
@@ -165,7 +169,7 @@ field types without scanning runtime objects.
 
 ```zirk
 import { JSON, JSONCodec } from std.json;
-import { stdout } from std.io;
+import { println } from std.io::stdout;
 
 class Person {
     name: String;
@@ -190,7 +194,7 @@ fn main(): Void throws JsonConversionError {
     inmut person: Person = JSON.decode<Person>(document, codec);
     inmut encoded: String = JSON.encode(person, codec);
 }
-try { main(); } catch JsonConversionError(error) { stdout.println(error.message()); }
+try { main(); } catch JsonConversionError(error) { println(error.message()); }
 ```
 
 A codec's `decode` method may validate a dynamic object against one or more
@@ -260,16 +264,16 @@ importing `std.json` or `std.json::json` brings in no filesystem code.
 import { JSON, JSONLimits } from std.json;
 import { JSONStream } from std.json::stream;
 import { Path } from std.path::path;
-import { stdout } from std.io;
+import { println } from std.io::stdout;
 
 match JSONStream.read_file(Path("settings.json"), JSONLimits.defaults()) {
     Ok(value) => {
         match JSONStream.write_file(Path("copy.json"), value, JSONLimits.defaults()) {
             Ok(_) => { }
-            Error(_) => stdout.println("not written");
+            Error(_) => println("not written");
         };
     }
-    Error(_) => stdout.println("not read");
+    Error(_) => println("not read");
 }
 ```
 

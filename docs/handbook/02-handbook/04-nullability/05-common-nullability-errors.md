@@ -4,7 +4,7 @@
 
 ```zirk
 mut user: User? = find_user();
-stdout.println(user.name); // invalid
+println(user.name); // invalid
 ```
 
 Narrow `user`, use safe access, or provide a fallback. The compiler should point to the nullable receiver rather than reporting a missing member.

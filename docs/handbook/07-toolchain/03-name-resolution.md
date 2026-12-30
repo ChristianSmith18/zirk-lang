@@ -31,19 +31,19 @@ every semantic initialization cycle valid.
 ## Lexical scope
 
 Parameters, local declarations, patterns, loop bindings, catches, lambdas, and
-generated hygienic bindings have explicit scopes. An inner declaration may
-shadow an outer local where the language permits it; leaving the block removes
-that binding.
+generated hygienic bindings have explicit scopes. An inner declaration cannot
+reuse a name that is visible from an enclosing scope; leaving the block removes
+its bindings.
 
 ```zirk
 mut name = "outer";
 
 if condition {
-    mut name = "inner";
-    stdout.println(name); // inner binding
+    mut detail = "inner";
+    println(detail); // visible only inside the block
 }
 
-stdout.println(name); // outer binding
+println(name); // outer binding
 ```
 
 A read before declaration does not search future locals. Definite initialization

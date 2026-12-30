@@ -15,7 +15,7 @@ same data flow readable from top to bottom:
 inmut result = users
     |> filter(is_active)
     |> map(to_summary)
-    |> reduce(merge_summaries);
+    |> reduce(empty_summary, merge_summaries);
 ```
 
 Each stage remains a normal typed call: generic constraints, errors, effects, and lazy/eager behavior still apply. A pipeline is not an optimization guarantee.
@@ -23,7 +23,7 @@ Each stage remains a normal typed call: generic constraints, errors, effects, an
 This differs from method chaining:
 
 ```zirk
-inmut result = users.filter(is_active).map(to_summary).reduce(merge_summaries);
+inmut result = users.filter(is_active).map(to_summary).reduce(empty_summary, merge_summaries);
 ```
 
 Here `filter`, `map`, and `reduce` are methods supplied by the collection or

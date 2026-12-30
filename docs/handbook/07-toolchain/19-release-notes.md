@@ -50,12 +50,24 @@ Concurrency:
 - What a task throws is caught in a `try` around its `concurrent` block, or
   declared with `throws`. Each `construct` declares what the initializers of the
   fields throw, and the initializer of a static field throws nothing.
+- An exception thrown by a statement of a `concurrent` block cancels its branches
+  and waits for their cleanup before it leaves; `return`, `break` and `continue`
+  wait for the branches.
 - An error a service or a detached task does not handle is always reported, with
   its class and message. A service that returns while nothing is stopping it
   counts as failed.
 - A handle that a `concurrent` block binds can be waited for or cancelled after
   the block. Waiting for it, or transferring a resource, in a loop turn that may
   run again is an error.
+
+Fixed arrays:
+
+- `T[n]` is a type that knows its length. A shorter array taken where `T[n]` is
+  declared is copied into a new one of `n` elements, the rest holding the
+  default of `T`; the compiler warns (`W0498`) where it can tell the lengths
+  apart. A longer one is an error: a diagnostic, or `IndexOutOfBoundsError`
+  where the length is known only as the program runs.
+- A fixed array that may be absent is written `T[n]?`.
 
 Commands and permissions:
 
@@ -71,7 +83,8 @@ Commands and permissions:
 - A second interrupt ends a program that is still shutting down.
 - Programs for macOS on ARM need an M1 or later.
 - `zirk package create` and `zirk publish` warn about a dependency named by a
-  path, which does not travel with the package.
+  path, which does not travel with the package. `zirk install` refuses a package
+  that names a directory it cannot reach.
 - A `.zpkg` built by an earlier version is refused; build the package again.
 
 ### Added
