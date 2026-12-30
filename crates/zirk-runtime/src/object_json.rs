@@ -3,7 +3,10 @@
 //! tree the other JSON operations work on. It allocates nothing on the managed
 //! heap, so what it borrows from the values stays where it is.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ffi::c_void;
+use std::rc::Rc;
 
 use serde_json::{Map, Number, Value};
 use zirk_runtime_core::display::{
@@ -14,9 +17,9 @@ use zirk_runtime_core::json_tape::Builder;
 use zirk_runtime_core::json_text::{Digits, MAX_DEPTH, Text};
 
 use super::{
-    DECIMAL_SIZE, JSON_NUMBER_TAG, WORD, array_element, declared_fields, dynamic_body, f16_to_f32,
-    list_element, managed_descriptor, may_have_properties, object_descriptor, present,
-    read_payload_pointer, with_body,
+    DECIMAL_SIZE, DescriptorField, JSON_NUMBER_TAG, WORD, array_element, declared_fields,
+    dynamic_body, f16_to_f32, list_element, managed_descriptor, may_have_properties,
+    object_descriptor, present, read_payload_pointer, with_body,
 };
 
 /// Where a walk leaves what it finds, in document order.
@@ -28,6 +31,10 @@ trait Sink {
     fn string(&mut self, text: &str);
     fn open(&mut self, is_object: bool);
     fn key(&mut self, name: &str);
+    /// The key `name`, whose text `quoted` is already quoted and has its colon.
+    fn known_key(&mut self, name: &str, _quoted: &str) {
+        self.key(name);
+    }
     fn close(&mut self, is_object: bool);
     /// Whether nothing more may be written.
     fn is_full(&self) -> bool;
@@ -177,6 +184,10 @@ impl Sink for Compact {
         self.text.key(name);
     }
 
+    fn known_key(&mut self, _name: &str, quoted: &str) {
+        self.text.quoted_key(quoted);
+    }
+
     fn close(&mut self, is_object: bool) {
         self.text.close(is_object);
     }
@@ -249,8 +260,70 @@ impl Sink for Tree {
     }
 }
 
+/// What a class writes of each of its instances.
+struct Shape {
+    descriptor: *mut c_void,
+    /// Whether it has a field that keeps the whole instance from being shown.
+    concealed: bool,
+    declared: usize,
+    longest_name: usize,
+    fields: Vec<ShapeField>,
+}
+
+struct ShapeField {
+    name: &'static str,
+    quoted: String,
+    field: DescriptorField,
+}
+
+thread_local! {
+    /// A descriptor lives as long as the program, so there is one shape for
+    /// each class that was ever written.
+    static SHAPES: RefCell<HashMap<usize, Rc<Shape>>> = RefCell::default();
+}
+
+impl Shape {
+    fn known(descriptor: *mut c_void) -> Rc<Self> {
+        SHAPES.with_borrow_mut(|shapes| {
+            let shape = shapes
+                .entry(descriptor as usize)
+                .or_insert_with(|| Rc::new(Self::of(descriptor)));
+            Rc::clone(shape)
+        })
+    }
+
+    fn of(descriptor: *mut c_void) -> Self {
+        let mut shape = Self {
+            descriptor,
+            concealed: false,
+            declared: 0,
+            longest_name: 0,
+            fields: Vec::new(),
+        };
+        let fields = declared_fields(descriptor);
+        for (index, (name, field)) in fields.clone().enumerate() {
+            shape.concealed |= field.tag == CONCEALED_FIELD_TAG;
+            shape.declared += 1;
+            shape.longest_name = shape.longest_name.max(name.len());
+            // A name has one value: that of the first field that bears it.
+            if field.listed && !fields.clone().take(index).any(|(other, _)| other == name) {
+                let mut quoted = Text::default();
+                quoted.key(name);
+                shape.fields.push(ShapeField {
+                    name,
+                    quoted: quoted.finish(),
+                    field,
+                });
+            }
+        }
+        shape
+    }
+}
+
 struct Walk<S> {
     sink: S,
+    /// The class met last, which the next instance usually shares.
+    shape: Option<Rc<Shape>>,
     /// The containers being read, to refuse one that holds itself.
     active: Vec<usize>,
     /// How many more values may be read.
@@ -262,6 +335,7 @@ impl<S: Sink> Walk<S> {
     fn new(sink: S, budget: usize, limits: Option<JsonLimits>) -> Self {
         Self {
             sink,
+            shape: None,
             active: Vec::new(),
             budget,
             limits,
@@ -427,6 +501,17 @@ impl<S: Sink> Walk<S> {
         Ok(())
     }
 
+    fn shape(&mut self, descriptor: *mut c_void) -> Rc<Shape> {
+        match &self.shape {
+            Some(shape) if shape.descriptor == descriptor => Rc::clone(shape),
+            _ => {
+                let shape = Shape::known(descriptor);
+                self.shape = Some(Rc::clone(&shape));
+                shape
+            }
+        }
+    }
+
     unsafe fn object(&mut self, object: *mut c_void, depth: usize) -> Result<(), ()> {
         if object.is_null() {
             return Err(());
@@ -436,14 +521,10 @@ impl<S: Sink> Walk<S> {
             self.sink.close(true);
             return Ok(());
         };
-        let fields = declared_fields(descriptor);
-        let mut declared = 0;
-        for (_, field) in fields.clone() {
-            if field.tag == CONCEALED_FIELD_TAG {
-                self.sink.string(REDACTED);
-                return Ok(());
-            }
-            declared += 1;
+        let shape = self.shape(descriptor);
+        if shape.concealed {
+            self.sink.string(REDACTED);
+            return Ok(());
         }
         // An instance keeps the properties added to it apart, behind a lock
         // that reading a nested one takes again: they are copied out.
@@ -457,15 +538,16 @@ impl<S: Sink> Walk<S> {
         } else {
             &added
         };
-        self.enter(object, declared + properties.len())?;
+        self.enter(object, shape.declared + properties.len())?;
+        self.check(shape.longest_name, |limits| limits.max_string_bytes)?;
         self.sink.open(true);
-        for (index, (name, field)) in fields.clone().enumerate() {
-            self.check(name.len(), |limits| limits.max_string_bytes)?;
-            // A name has one value: that of the first field that bears it.
-            if !field.listed || fields.clone().take(index).any(|(other, _)| other == name) {
-                continue;
-            }
-            self.sink.key(name);
+        for ShapeField {
+            name,
+            quoted,
+            field,
+        } in &shape.fields
+        {
+            self.sink.known_key(name, quoted);
             let held = unsafe { object.cast::<u8>().add(field.offset) };
             if field.tag == DYNAMIC_FIELD_TAG {
                 debug_assert_eq!(field.size, WORD);

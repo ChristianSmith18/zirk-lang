@@ -71,6 +71,12 @@ impl Text {
         self.out.push(b':');
     }
 
+    /// A key that [`Text::key`] already wrote somewhere else.
+    pub fn quoted_key(&mut self, quoted: &str) {
+        self.separate();
+        self.out.extend_from_slice(quoted.as_bytes());
+    }
+
     pub fn close(&mut self, is_object: bool) {
         self.out.push(if is_object { b'}' } else { b']' });
     }
