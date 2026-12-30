@@ -4,6 +4,9 @@
 
 The simplest form replaces a traditional `switch`. Commas group values that share one branch:
 
+> **Implementation status:** grouped alternatives are not available yet, with
+> commas or with `|`. Write one arm per pattern.
+
 ```zirk
 match letter {
     "a", "e", "i", "o", "u" => println("vowel");

@@ -15,6 +15,10 @@ inmut prefix = "outer";
 inmut format =(prefix: String): String => "{this.prefix}:{prefix}";
 ```
 
+> **Implementation status:** a lambda parameter cannot reuse the name of a
+> captured binding yet, so `this.` cannot select it. Give the parameter a
+> different name.
+
 Here `this.prefix` is the captured outer binding and `prefix` is the lambda
 parameter. `this.` is needed only for this collision; an unambiguous capture is
 read directly by name. Within a class lambda, member resolution remains tied to

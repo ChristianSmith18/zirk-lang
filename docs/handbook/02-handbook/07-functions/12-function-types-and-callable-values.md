@@ -32,6 +32,10 @@ inmut render: Fn(Object) => String = object_to_string
 inmut names: Fn(User) => Object = render // valid variance direction
 ```
 
+> **Implementation status:** accepting a narrower parameter works; widening the
+> result, as above, is not available yet. Declare the target with the function's
+> own result type: `Fn(User) => String`.
+
 Zirk does not partially apply missing arguments. Wrap the call in a lambda when
 you want a smaller callable.
 

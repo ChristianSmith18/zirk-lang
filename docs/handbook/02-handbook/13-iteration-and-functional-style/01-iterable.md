@@ -10,7 +10,7 @@ for user in users {
 
 The iterable contract documents ordering, repeatability, mutation behavior, errors, blocking, and cancellation. A one-shot stream and an in-memory list may both be iterable without being interchangeable in cost or lifetime.
 
-Arrays, lists, sets, maps, ranges, generators, and `String` implement iterable
+Arrays, lists, sets, maps, ranges, generators (planned, not available), and `String` implement iterable
 contracts. Iterating a string produces its public character units in text order:
 
 ```zirk

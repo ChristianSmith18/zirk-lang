@@ -159,9 +159,11 @@ contracts or pattern matching over application values.
 Constructed generic types preserve their arguments:
 
 ```zirk
-List<String>.type() != List<Int>.type();
+mut names: List<String> = List();
+mut numbers: List<Int> = List();
+names.type() != numbers.type();
 
-inmut list_type = List<String>.type();
+inmut list_type = names.type();
 list_type.is_generic; // true
 list_type.generic_arguments[0]; // String.type()
 ```

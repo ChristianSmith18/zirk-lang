@@ -17,8 +17,8 @@ unsafe {
         return Error(NativeError("null pointer"));
     }
 
-    *raw = 42;
-    mut next = raw + 1;     // advances by one T
+    raw.write(42);
+    mut next = raw.offset(1); // advances by one T
 }
 ```
 
@@ -30,11 +30,14 @@ does not bypass permissions or operating-system protection.
 Arithmetic counts `T` elements. Use `Pointer<Byte>` or `offset_bytes` for byte
 offsets and `cast<T>()` for representation casts:
 
+> **Implementation status:** `cast<T>()` and `+`/`-` on a pointer are not
+> available yet. Write `p as Pointer<U>` to cast and `p.offset(n)` to move.
+
 ```zirk
 unsafe {
     mut bytes: Pointer<Byte> = some_buffer();
     mut as_ints = bytes.cast<Int32>();
-    mut fifth = bytes + 20; // byte offset
+    mut fifth = bytes.offset(20); // byte offset
 }
 ```
 
@@ -42,6 +45,9 @@ unsafe {
 
 A `Pointer<T>` may be `null`. Dereferencing `null` is undefined behavior, even
 inside `unsafe`. Always check `is_null` first.
+
+> **Implementation status:** a `Pointer<T>` cannot be assigned `null` yet; a
+> null pointer can only come from native code.
 
 ```zirk
 unsafe {
@@ -60,12 +66,19 @@ raw pointer arithmetic.
 ```zirk
 unsafe {
     mut buffer: Pointer<Byte> = native_buffer();
-    mut slice = NativeSlice<Byte>(base: buffer, length: 64);
-
-    slice[0] = 0xFF;
-    slice[64]; // error: index out of bounds
+    match buffer.as_slice_mut(64) {
+        Ok(slice) => {
+            slice[0] = 255 as Byte;
+            slice[64]; // error: index out of bounds
+        }
+        Error(_) => {},
+    }
 }
 ```
+
+> **Implementation status:** `NativeSlice` cannot be constructed by name;
+> `as_slice` and `as_slice_mut` build one from a pointer. `as_bytes()` on a
+> collection is not available yet.
 
 A `NativeSlice` is a dependent view: it borrows storage from a larger owner. It
 cannot outlive that owner:
@@ -108,7 +121,7 @@ error.
 | `p.read()` | `T` | Dereference read | implemented |
 | `p.write(value)` | `Void` | Dereference write | implemented |
 | `*p` / `*p = v` | `T` / `Void` | Dereference operators | specified — `read()`/`write()` are the delivered forms |
-| `p + n` / `p - n` | `Pointer<T>` | Element-stride arithmetic | implemented |
+| `p + n` / `p - n` | `Pointer<T>` | Element-stride arithmetic | specified — `offset()` is the delivered form |
 | `p.offset(n)` | `Pointer<T>` | Named element-stride offset | implemented |
 | `p.offset_bytes(n)` | `Pointer<Byte>` | Byte-granularity offset | implemented |
 | `p.cast<U>()` | `Pointer<U>` | Representation cast | specified |
@@ -125,11 +138,11 @@ unsafe {
     if raw.is_null {
         return Error(NativeError("null pointer"));
     }
-    *raw = 42;
-    mut next = raw + 1;          // advances by one Int32
+    raw.write(42);
+    mut next = raw.offset(1);    // advances by one Int32
 
     mut bytes: Pointer<Byte> = some_buffer();
-    mut as_ints = bytes.cast<Int32>();
+    mut as_ints = bytes as Pointer<Int32>;
 }
 ```
 
@@ -168,6 +181,9 @@ unsafe {
     slice[64];                   // error: index out of bounds
 }
 ```
+
+> **Implementation status:** `NativeSlice` cannot be constructed by name yet.
+> Use `buffer.as_slice_mut(64)` and match its `Result`.
 
 ## Implementation status
 

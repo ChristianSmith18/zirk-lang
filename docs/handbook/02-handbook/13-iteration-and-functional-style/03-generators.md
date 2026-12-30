@@ -2,6 +2,9 @@
 
 Generators produce a sequence incrementally instead of constructing every element first. They are useful for large, computed, or potentially unbounded sequences.
 
+> **Implementation status:** planned, not available. `fn gen` and `yield` do
+> not compile; return a `List`, or implement `Iterator<T>` in a class.
+
 ```zirk
 fn gen count_from(start: Int32): Int32 {
     mut current = start;

@@ -88,6 +88,8 @@ pub struct ScopeControlBlock {
     /// The failure the close reports on behalf of the branches nobody holds a
     /// handle to: the one registered first.
     pub unheld_failure: Option<TaskId>,
+    /// Failures attached to the reported one before the close.
+    pub attached_early: usize,
 }
 
 /// A generational slab of scope control blocks, parallel to [`TaskRegistry`].

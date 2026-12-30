@@ -14,6 +14,11 @@ Iterable<Element>        Iterator<Element>
 Temporal
 ```
 
+> **Implementation status:** of the capability contracts, only `Clone`,
+> `Iterable` and `Iterator` are declared today. A class gets an operator by
+> declaring its method, such as `_add`, without `implements`; a generic
+> function cannot require these capabilities yet.
+
 The exact generic signature states both accepted operands and the result. A
 Duration divided by another Duration yields `Float`, while a Duration divided
 by a scalar yields Duration; sharing `/` does not require sharing a result type.
@@ -26,7 +31,7 @@ its own types. It may not reopen `String`, `Int32`, or another native type to
 replace fundamental behavior.
 
 ```zirk
-class Vector implements Addable<Vector, Vector> {
+class Vector {
     x: Decimal;
     y: Decimal;
 

@@ -10,6 +10,9 @@ exist for device or externally observed memory and require an irreversible
 native slice can journal its bounded range for rollback, while an unproven raw
 write cannot.
 
+> **Implementation status:** dereference syntax (`*p`) and volatile access are
+> not available yet. Use `read()` and `write(value)`.
+
 ---
 
 **Previous:** [← Pointers](05-pointers.md) · **Next:** [ unsafe Blocks](07-unsafe-blocks.md)
