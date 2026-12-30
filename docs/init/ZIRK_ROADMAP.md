@@ -396,11 +396,12 @@ analysis, and `Pin<T>` automatic pin/unpin are delivered.**
   isolation. Early `return`/`break`/`continue` out of an `unsafe {}` block
   now also rolls the active journal back before the jump, closing the
   `phase-4e-pending-closeout` follow-up.
-- [ ] Finish `Dependent<T>` lifetime/escape analysis, `Pin<T>` automatic bounded
-  native pinning, and throwable cleanup interactions (suppressed failures,
-  fully materialized traces, deep thrown-object immutability) that require the
-  complete memory model. **Partial; `transfer(r)` and surface types are in,
-  full analysis and runtime semantics remain.**
+- [ ] Finish the failure and memory items that require the complete memory
+  model. **Partial.** Delivered: `transfer(r)`, the scoped `Dependent<T>` escape
+  analysis, `Pin<T>` with automatic unpin, suppressed failures (including those
+  of sibling branches), and immutability of caught objects. Remaining: real
+  stack traces (`stack_trace()` returns a placeholder), automatic suppression of
+  a close failure while another exception propagates, and `Pin.address()`.
 
 **Output:** complete failure and memory behavior, with no use-after-free,
 uncontrolled null dereference, silent cleanup loss, or undefined behavior in
@@ -441,9 +442,9 @@ function coloring.
    supervised background work and services, scalar source `Atomic<T>`, and
    `Mutex<T>.with`. The Linux x86_64/aarch64, macOS aarch64, and Windows
    x86_64 CI matrix passed; the Windows job executed the focused GC/thread
-   lifecycle checks and full workspace tests. `Thread<T>`, `RwLock<T>`,
-   `Semaphore`, `Barrier`, and `Once<T>` remain explicitly gated with
-   diagnostics. Cancellation is cooperative, native work is not forcibly
+   lifecycle checks and full workspace tests. `RwLock`, `Once`,
+   `Semaphore`, and `Barrier` were added later in `std.sync`; `Thread<T>` and
+   `ConditionVariable` remain unavailable. Cancellation is cooperative, native work is not forcibly
    terminated, and current `Transfer`/`Share` and effect rules do not establish
    general end-to-end race freedom. Other target claims remain limited to
    their recorded compile/build evidence.
@@ -456,8 +457,9 @@ removed constructs. Their parser diagnostic names the applicable replacement.
 completion and collection combinators, managed `Thread.run`, background and
 service supervision, scalar `Atomic<T>`, and `Mutex<T>.with`. This does not
 establish general data-race freedom or complete `Transfer`/`Share` enforcement.
-`Thread<T>`, `RwLock`, `Semaphore`, `Barrier`, and `Once<T>` remain gated and
-unavailable as source APIs; `task`, `await`, and `select` remain removed.
+`std.sync` adds `RwLock`, `Once`, `Semaphore`, and `Barrier`. `Thread<T>` and
+`ConditionVariable` remain unavailable as source APIs; `task`, `await`, and
+`select` remain removed.
 See the feature-status catalog and archived `concurrency-completion` evidence
 for target-specific validation and limitations.
 
@@ -475,7 +477,7 @@ for target-specific validation and limitations.
 - Applications select `entry`; packages select importable `root`. The selected file executes top-level statements, so source `fn main` is not required.
 - Exact user consent is stored outside the repository and checked at each protected operation; no permission phase or application `permissions` block exists.
 - CLI includes `zirk init` prompts and `zirk init -y`, project-aware `run`, dependency resolution/migration, and consent inspection/revocation.
-- Local/vendored package graphs and the current native network/environment APIs are implemented. `deliver-std-fs-core` and `complete-std-fs-advanced` deliver exact-resource permissions plus bounded core and advanced filesystem APIs. Signed package acquisition/publication is implemented for local-directory, Git, and HTTPS transports; loopback TLS fixtures cover HTTPS faults and yank/unyank. Independently hosted HTTPS interoperability and process permission APIs remain open.
+- Local/vendored package graphs and the current native network/environment APIs are implemented. `deliver-std-fs-core` and `complete-std-fs-advanced` deliver exact-resource permissions plus bounded core and advanced filesystem APIs. Signed package acquisition/publication is implemented for local-directory, Git, and HTTPS transports; loopback TLS fixtures cover HTTPS faults and yank/unyank. `std.process` asks for consent before it starts a program. Independently hosted HTTPS interoperability remains unverified.
 
 **Output:** real multi-file projects, with a manifest and cross-compilation.
 
@@ -622,7 +624,7 @@ standard-library surface remains incomplete.
 
 - Generators: `fn gen` with `yield`, preserving locals between yield points and
   implementing both `Iterator<T>` and `Iterable<T>`.
-- The pipe operator `|>`.
+- The pipe operator `|>` (delivered; generators are not).
 - `map`, `filter` and `reduce` over collections, without mutating the source.
 
 It lands after the collections it operates on and after the iteration contracts
