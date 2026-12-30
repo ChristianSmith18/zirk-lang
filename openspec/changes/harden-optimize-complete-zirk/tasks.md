@@ -142,8 +142,8 @@ Every implementation task includes a regression test that fails without the chan
 - [ ] 8.80 Make a collection operation throw what its callback declares, at the call that receives the callback; verify every operation that takes a function, in both engines.
 - [x] 8.81 Give the same binary for the same source: walk no unordered table while lowering; verify by compiling several programs three times.
 - [x] 8.82 Start the debugger at the entry file's top-level statements, with their locals.
-- [ ] 8.83 Keep the cost of a concurrent task independent of how many are alive; verify 100,000 tasks in batches of 1,000.
-- [ ] 8.84 Ship the standard library with the compiler, so that it runs from any folder without its sources, and report the commit and its date in `--version`; verify an installation in another path.
+- [x] 8.83 Keep the cost of a concurrent task independent of how many are alive; verify 100,000 tasks in batches of 1,000.
+- [x] 8.84 Ship the standard library with the compiler, so that it runs from any folder without its sources, and report the commit and its date in `--version`; verify an installation in another path.
 
 ## 9. Testing tools
 

@@ -23,7 +23,7 @@ use zirk_runtime_core::display::escape_display;
 #[cfg(feature = "backend")]
 use zirk_cli::driver::{self, Action};
 
-const VERSION: &str = env!("CARGO_PKG_VERSION");
+use zirk_cli::VERSION;
 
 /// Directory the artifacts are written to.
 const OUTPUT_DIR: &str = "build";
