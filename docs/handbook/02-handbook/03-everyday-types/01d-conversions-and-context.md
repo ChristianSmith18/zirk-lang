@@ -46,7 +46,7 @@ Parsing text that can fail returns a typed result rather than relying on a cast:
 ```zirk
 inmut parsed: Result<Int32, ParseError> = Int32.parse(text);
 match parsed {
-    Ok(value) => stdout.println(value);
+    Ok(value) => println(value);
     Error(error) => stderr.println(error);
 }
 ```
@@ -73,8 +73,8 @@ match, so the result composes with `match`, `?.`, and `??`:
 ```zirk
 inmut maybeDog = a as ? Dog;
 match maybeDog {
-    null => stdout.println("no dog"),
-    d => stdout.println(d.speak()),
+    null => println("no dog"),
+    d => println(d.speak()),
 }
 ```
 

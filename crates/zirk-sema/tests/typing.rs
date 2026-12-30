@@ -15118,3 +15118,56 @@ fn an_inherited_member_keeps_its_type_and_mutability() {
         "{output}"
     );
 }
+
+const BOOM: &str = "class Boom implements Throwable {
+    construct() {}
+    message(): String { return \"boom\"; }
+    code(): String { return \"BOOM\"; }
+    cause(): Error? { return null; }
+    stack_trace(): StackTrace { return StackTrace(); }
+}
+fn fail_now(): Int64 throws Boom { throw Boom(); }
+";
+
+#[test]
+fn what_leaves_a_concurrent_scope_is_caught_or_declared() {
+    for program in [
+        "fn f(): Void { concurrent { _ = spawn fail_now(); } }",
+        "fn f(): Void { concurrent { inmut a = fail_now(); } }",
+        "fn f(): Void { concurrent { _ = fail_now(); } }",
+        "fn f(): Void { concurrent { concurrent { _ = spawn fail_now(); } } }",
+        "fn f(): Void { concurrent { try { _ = spawn fail_now(); } catch Boom(e) {} } }",
+    ] {
+        let report = rejected(&format!("{BOOM}{program}"));
+        assert!(
+            report.contains(codes::UNCAUGHT_THROW.as_str()),
+            "{program}: {report}"
+        );
+    }
+    for program in [
+        "fn f(): Void throws Boom { concurrent { _ = spawn fail_now(); inmut a = fail_now(); } }",
+        "fn f(): Void { try { concurrent { _ = spawn fail_now(); } } catch Boom(e) {} }",
+    ] {
+        accepted(&format!("{BOOM}{program}"));
+    }
+}
+
+#[test]
+fn what_a_field_initializer_throws_is_declared_by_every_construct() {
+    for program in [
+        "class A { public x: Int64 = fail_now(); construct() {} }",
+        "class A { public x: Int64 = fail_now(); construct() { this.x = 2; } }",
+        "class A { public x: Int64 = fail_now(); }",
+        "class A { public x: Int64 = fail_now(); construct() throws Boom {} construct(n: Int32) {} }",
+        "class A { public static y: Int64 = fail_now(); }",
+    ] {
+        let report = rejected(&format!("{BOOM}{program}"));
+        assert!(
+            report.contains(codes::UNCAUGHT_THROW.as_str()),
+            "{program}: {report}"
+        );
+    }
+    accepted(&format!(
+        "{BOOM}class A {{ public x: Int64 = fail_now(); construct() throws Boom {{}} }}"
+    ));
+}

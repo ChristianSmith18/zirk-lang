@@ -23,7 +23,7 @@ There is no `undefined` and no null truthiness.
 
 ```zirk
 fn log_ready(): Void {
-    stdout.println("ready");
+    println("ready");
 }
 ```
 
@@ -104,7 +104,7 @@ value-returning branch. No members beyond the universal set.
 
 ```zirk
 fn log_ready(): Void {
-    stdout.println("ready");
+    println("ready");
 }
 ```
 

@@ -35,9 +35,9 @@ The canonical hierarchy and published reading order live in [SUMMARY.md](./SUMMA
 Examples use the `.zrk` source syntax defined by the normative language specification. A normal example expresses valid target-language code:
 
 ```zirk
-import { stdout } from std.io;
+import { println } from std.io::stdout;
 
-stdout.println("Hello from Zirk");
+println("Hello from Zirk");
 ```
 
 When an example is intentionally invalid, the chapter labels it and explains the expected diagnostic. When syntax is normative but not yet accepted by the current compiler, the chapter labels its implementation status rather than rewriting the language around a temporary compiler limitation.

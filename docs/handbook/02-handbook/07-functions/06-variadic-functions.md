@@ -16,7 +16,7 @@ values. It supports `for ... in` and the ordinary `Iterable<T>` operations:
 ```zirk
 fn print_all(... values: String): Void {
     for value in values {
-        stdout.println(value);
+        println(value);
     }
 }
 

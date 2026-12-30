@@ -22,7 +22,7 @@ fn double(n: Int32) {
 }
 
 fn main() {
-    stdout.println(double(21)); // no `return` at all: inferred Void
+    println(double(21)); // no `return` at all: inferred Void
 }
 ```
 

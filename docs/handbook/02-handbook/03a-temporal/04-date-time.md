@@ -4,14 +4,14 @@
 “2026-08-15 at 14:30” as entered locally, not one universal instant.
 
 ```zirk
-import { stdout } from std.io;
+import { println } from std.io::stdout;
 import { Date, DateTime, Time } from std.time;
 
 fn main(): Void {
     inmut local = DateTime(Date(2026, 8, 15), Time(14, 30));
     inmut composed = Date(2026, 8, 15) + Time(14, 30);
-    stdout.println(local.to_iso_string());
-    stdout.println(composed.to_iso_string());
+    println(local.to_iso_string());
+    println(composed.to_iso_string());
 }
 main();
 ```
@@ -37,7 +37,7 @@ current language API uses `LocaleError` for rejected ambiguity, rejected gaps,
 and invalid policy strings.
 
 ```zirk
-import { stdout } from std.io;
+import { println } from std.io::stdout;
 import { TimeZone } from std.time;
 
 fn main(): Void {
@@ -45,11 +45,11 @@ fn main(): Void {
         Ok(zone) => {
             inmut local = DateTime(Date(2024, 11, 3), Time(1, 30));
             match local.in_zone(zone, "earlier", "reject") {
-                Ok(value) => stdout.println(value.local_datetime.to_iso_string());
-                Error(_) => stdout.println("local time could not be resolved");
+                Ok(value) => println(value.local_datetime.to_iso_string());
+                Error(_) => println("local time could not be resolved");
             };
         }
-        Error(_) => stdout.println("zone could not be parsed");
+        Error(_) => println("zone could not be parsed");
     };
 }
 main();
@@ -99,18 +99,18 @@ A `Date` + `Time` pair, deliberately without a zone.
 ### Examples
 
 ```zirk
-import { stdout } from std.io;
+import { println } from std.io::stdout;
 import { Date, DateTime, Time } from std.time;
 
 fn main(): Void {
     inmut local = DateTime(Date(2026, 8, 15), Time(14, 30));
     inmut composed = Date(2026, 8, 15) + Time(14, 30);
-    stdout.println((local + 2h).to_iso_string());
-    stdout.println(composed.to_iso_string());
+    println((local + 2h).to_iso_string());
+    println(composed.to_iso_string());
 
     match local.start_of("month") {
-        Ok(month_start) => stdout.println(month_start);
-        Error(_) => stdout.println("invalid unit");
+        Ok(month_start) => println(month_start);
+        Error(_) => println("invalid unit");
     };
 }
 main();

@@ -14,12 +14,13 @@ separate.
 
 ```zirk
 import { stdout } from std.io;
+import { println } from std.io::stdout;
 import { Process, ProcessError, ProcessResult } from std.process;
 
 fn show(result: Result<ProcessResult, ProcessError>): Void {
     match result {
         Ok(ended) => stdout.print(ended.stdout_text_lossy());
-        Error(_) => stdout.println("git did not run");
+        Error(_) => println("git did not run");
     };
 }
 
@@ -66,17 +67,17 @@ a `ChildProcess`, a resource, with `wait()`,
 `terminate()` (asks it to end), `kill()` and `close()`:
 
 ```zirk
-import { stdout } from std.io;
+import { println } from std.io::stdout;
 import { Process } from std.process;
 
 match Process.command("sleep").arg("1").spawn() with child {
     Ok(child) => {
         match child.wait() {
-            Ok(ended) => stdout.println(ended.success);
-            Error(_) => stdout.println("could not wait");
+            Ok(ended) => println(ended.success);
+            Error(_) => println("could not wait");
         };
     }
-    Error(_) => stdout.println("could not start");
+    Error(_) => println("could not start");
 };
 ```
 

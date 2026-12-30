@@ -15,9 +15,9 @@ Binaries are standalone:
 they require no Node.js, Python, Java, or any other installation.
 
 ```zirk
-import { stdout } from std.io;
+import { println } from std.io::stdout;
 
-stdout.println("Hello from Zirk");
+println("Hello from Zirk");
 ```
 
 ---

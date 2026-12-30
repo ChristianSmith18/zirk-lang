@@ -69,7 +69,7 @@ at merge points.
 mut user: User? = load_user();
 
 if user != null {
-    stdout.println(user.name); // narrowed on this path
+    println(user.name); // narrowed on this path
 }
 ```
 

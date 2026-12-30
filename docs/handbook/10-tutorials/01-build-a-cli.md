@@ -34,7 +34,8 @@ requires {
 import { File, FileError } from std.fs::fs;
 import { Path } from std.path::path;
 import { System } from std.system;
-import { stderr, stdout } from std.io;
+import { stderr } from std.io;
+import { println } from std.io::stdout;
 
 enum CliError { Usage(message: String), File(error: FileError) }
 
@@ -50,7 +51,7 @@ fn run(arguments: List<String>): Result<Int32, CliError> {
 }
 
 match run(System.arguments) {
-    Ok(count) => stdout.println(count);
+    Ok(count) => println(count);
     Error(error) => stderr.println(error);
 }
 ```

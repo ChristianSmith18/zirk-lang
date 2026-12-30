@@ -47,6 +47,9 @@ Concurrency:
 - `Mutex` and `RwLock` may cross `spawn`, not `Thread.run` or `parallel`.
 - `Timer.after` and `Timer.every`, like `spawn`, are written inside a
   `concurrent` block or in the top-level statements of the entry file.
+- What a task throws is caught in a `try` around its `concurrent` block, or
+  declared with `throws`. Each `construct` declares what the initializers of the
+  fields throw, and the initializer of a static field throws nothing.
 - An error a service or a detached task does not handle is always reported, with
   its class and message. A service that returns while nothing is stopping it
   counts as failed.
@@ -68,7 +71,8 @@ Commands and permissions:
 - A second interrupt ends a program that is still shutting down.
 - Programs for macOS on ARM need an M1 or later.
 - `zirk package create` and `zirk publish` warn about a dependency named by a
-  path, which does not travel with the package.
+  path, which does not travel with the package. `zirk install` refuses a package
+  that names a directory it cannot reach.
 - A `.zpkg` built by an earlier version is refused; build the package again.
 
 ### Added

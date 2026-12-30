@@ -82,7 +82,7 @@ equal-length replacement.
 
 ```zirk
 import { Array, Deque, List, Map, PriorityQueue, Queue, Range, Set, Stack } from std.collections;
-import { stdout } from std.io;
+import { println } from std.io::stdout;
 fn main(): Void {
     mut list: List<Int32> = List();
     list.add(1);
@@ -123,7 +123,7 @@ fn main(): Void {
     priority.enqueue(5);
     inmut least: Result<Int32, EmptyCollectionError> = priority.peek();
     inmut removed_least: Result<Int32, EmptyCollectionError> = priority.dequeue();
-    stdout.println((found && inserted && present && removed_from_set).to_string());
+    println((found && inserted && present && removed_from_set).to_string());
 }
 main();
 ```

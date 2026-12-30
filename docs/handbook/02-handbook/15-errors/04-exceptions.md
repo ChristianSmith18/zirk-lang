@@ -34,6 +34,29 @@ contract Loader {
 }
 ```
 
+## Tasks and field initializers
+
+What a task throws leaves where its scope closes, so a `concurrent` block throws
+what its bindings, its own statements and the tasks spawned in it can throw.
+Handle it in a `try` around the block or declare it. A `try` around a `spawn`
+does not receive it, and the requirement also holds when the job is waited for
+inside the block, where `wait()` raises it first. The same applies to the tasks
+spawned by the top-level statements of the entry file.
+
+```zirk
+fn refresh(): Void throws NetworkError {
+    concurrent {
+        _ = spawn download();
+    }
+}
+```
+
+A field initializer runs in the constructor, also when the constructor assigns
+the field afterwards: every `construct` of the class declares what it throws,
+and a class with a throwing initializer needs a `construct`. A `static` field
+runs its initializer at each read and has nowhere to declare a failure, so its
+initializer cannot throw.
+
 ## Callbacks of collection operations
 
 A collection operation throws exactly what the function it is given declares,
@@ -102,10 +125,10 @@ appearing in every signature; explicit `throw` must be caught or declared in a
 try {
     synchronize();
 } catch NetworkError(error) {
-    stdout.println("{error.code()}: {error.message()}");
+    println("{error.code()}: {error.message()}");
     report(error.stack_trace());
 } catch Throwable(error) {
-    stdout.println("unhandled: {error.message()}");
+    println("unhandled: {error.message()}");
 }
 ```
 

@@ -26,15 +26,15 @@ from the same package.
 The common platform properties are read-only values:
 
 ```zirk
-stdout.println(Platform.os);
-stdout.println(Platform.arch);
-stdout.println(Platform.family);
-stdout.println(Platform.path_separator);
-stdout.println(Platform.line_separator);
-stdout.println(Platform.executable_extension);
-stdout.println(Platform.library_extension);
-stdout.println(Platform.is_unix);
-stdout.println(Platform.is_windows);
+println(Platform.os);
+println(Platform.arch);
+println(Platform.family);
+println(Platform.path_separator);
+println(Platform.line_separator);
+println(Platform.executable_extension);
+println(Platform.library_extension);
+println(Platform.is_unix);
+println(Platform.is_windows);
 ```
 
 These describe the target. `os` is an `OperatingSystem` (`Linux`, `MacOS`,
@@ -56,7 +56,7 @@ inmut build_machine = Platform.host;
 inmut output_machine = Platform.target;
 
 if build_machine.os != output_machine.os {
-    stdout.println("cross-compiling");
+    println("cross-compiling");
 }
 ```
 
@@ -138,14 +138,14 @@ Native signal handlers cannot safely execute arbitrary Zirk callbacks. The
 runtime translates supported termination signals into a task-aware event flow:
 
 ```zirk
-import { stdout } from std.io;
+import { println } from std.io::stdout;
 import { Signals, Signal } from std.system;
 
 fn watch_shutdown(): Void {
     for signal in Signals.shutdown_events() {
         match signal {
-            Signal.Interrupt => stdout.println("interrupt requested");
-            Signal.Terminate => stdout.println("termination requested");
+            Signal.Interrupt => println("interrupt requested");
+            Signal.Terminate => println("termination requested");
         }
         // Clean-up goes here: this task is not cancelled yet.
     }

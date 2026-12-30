@@ -4,7 +4,7 @@ After code proves a nullable value is non-null, flow analysis narrows it to the 
 
 ```zirk
 if user != null {
-    stdout.println(user.name);
+    println(user.name);
 }
 ```
 
@@ -42,7 +42,7 @@ reports what it holds now and does not throw.
 ```zirk
 if box.text != null {
     clear(alias); // `alias` and `box` are the same object
-    stdout.println(box.text); // throws InvalidCastError
+    println(box.text); // throws InvalidCastError
 }
 ```
 
@@ -54,7 +54,7 @@ Early returns often produce the clearest narrow path:
 if user == null {
     return;
 }
-stdout.println(user.name);
+println(user.name);
 ```
 
 Matching a union provides the same principle with explicit alternatives and exhaustiveness.
