@@ -13109,6 +13109,7 @@ impl<'a> FunctionLowering<'a> {
                 let class = &self.checked.classes[id as usize];
                 let method = class.method(&name).expect("the checker resolved it");
                 let symbol = class_body_symbol(self.checked, id, method);
+                let slot = method.overridden.then_some(method.index as u32);
                 let returns = self.ir_type(method.returns);
                 let param = method
                     .params
@@ -13119,14 +13120,7 @@ impl<'a> FunctionLowering<'a> {
                 let left = self.lower_expr(&e.left);
                 let right = self.lower_expr_as(&e.right, param);
 
-                let result = self.emit(
-                    InstKind::Call {
-                        callee: symbol,
-                        args: vec![left, right],
-                    },
-                    returns,
-                    span,
-                );
+                let result = self.emit_operator_call(symbol, slot, left, right, returns, span);
 
                 if e.op == ast::BinaryOp::NotEq {
                     return self.emit(
@@ -24146,6 +24140,31 @@ impl<'a> FunctionLowering<'a> {
         self.checked.classes[id as usize]
             .method(name)
             .map(|_| (id, name.to_string()))
+    }
+
+    /// Calls an operator method on its left operand. An overridden one is
+    /// found through the object's own table, as any method call is.
+    fn emit_operator_call(
+        &mut self,
+        callee: String,
+        slot: Option<u32>,
+        left: Operand,
+        right: Operand,
+        returns: IrType,
+        span: Span,
+    ) -> Operand {
+        let call = match slot {
+            Some(index) => InstKind::CallVirtual {
+                object: left,
+                index,
+                args: vec![right],
+            },
+            None => InstKind::Call {
+                callee,
+                args: vec![left, right],
+            },
+        };
+        self.emit(call, returns, span)
     }
 
     /// The contract method a call invokes, if the receiver is a contract.

@@ -3478,3 +3478,45 @@ main();
         "circle\ncircle\nnamed\ntext\n2\ncircle\n",
     );
 }
+
+/// An operator reaches the override of the left operand's own class, also when
+/// the operand is held by a tuple, an enum or a collection.
+#[test]
+fn operators_dispatch_by_the_class_of_the_left_operand() {
+    assert_parity(
+        "operators_dispatch_by_runtime_class",
+        r#"
+import { stdout } from std.io;
+class Base {
+    public id: Int32;
+    construct(id: Int32) { this.id = id; }
+    _equals(other: Base): Boolean { return this.id == other.id; }
+    _less(other: Base): Boolean { return this.id < other.id; }
+}
+class Loose extends Base {
+    construct(id: Int32) { super(id); }
+    #override _equals(other: Base): Boolean { return true; }
+    #override _less(other: Base): Boolean { return true; }
+}
+enum Holder { Of(value: Base) }
+fn main(): Void {
+    inmut a: Base = Loose(3);
+    inmut b: Base = Base(2);
+    stdout.println(a == b);
+    stdout.println(a != b);
+    stdout.println(b == a);
+    stdout.println(a < b);
+    inmut t: Tuple<Base, Int32> = (a, 1);
+    inmut u: Tuple<Base, Int32> = (b, 1);
+    stdout.println(t == u);
+    stdout.println(Holder.Of(a) == Holder.Of(b));
+    inmut l: List<Base> = [a];
+    inmut m: List<Base> = [b];
+    stdout.println(l == m);
+    stdout.println(l.contains(b));
+}
+main();
+"#,
+        "true\nfalse\nfalse\ntrue\ntrue\ntrue\ntrue\ntrue\n",
+    );
+}
