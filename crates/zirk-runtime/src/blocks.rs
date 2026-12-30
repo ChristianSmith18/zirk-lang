@@ -11,8 +11,8 @@
 //! # Runs
 //!
 //! A thread never allocates from a block directly. It takes a run of adjacent
-//! free slots, whose allocation bits are set and whose memory is zeroed when it
-//! is taken, and then only advances a cursor: see [`ThreadHeap`]. Several
+//! free slots, whose allocation bits are set when it is taken, and then only
+//! advances a cursor and zeroes each slot it uses: see [`ThreadHeap`]. Several
 //! threads can hold runs of one block.
 //!
 //! Every function that reads or writes a header needs the heap's lock or a
@@ -25,10 +25,11 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
+pub(crate) use zirk_runtime_core::heap_abi::CLASS_GRANULE;
 pub(crate) use zirk_runtime_core::heap_abi::{
     CLASS_COUNT, CLASS_SIZES, OBJECT_SIZE, RUN_CURSOR, RUN_LIMIT, RUN_STRIDE,
 };
-use zirk_runtime_core::heap_abi::{CLASS_GRANULE, CLASS_OF, LARGEST_SLOT};
+use zirk_runtime_core::heap_abi::{CLASS_OF, LARGEST_SLOT};
 
 pub(crate) const BLOCK_BYTES: usize = 1 << 16;
 /// What a dead object is overwritten with under `ZIRK_GC_POISON`.
@@ -468,11 +469,22 @@ impl Space {
                 let base = block as usize + FIRST_SLOT + word * 64 * header.slot_size;
                 if cfg!(debug_assertions) {
                     for bit in bits(allocated & !marked & !owed) {
-                        inspect((base + bit * header.slot_size) as *mut c_void);
+                        let object = (base + bit * header.slot_size) as *mut c_void;
+                        inspect(object);
+                        // A later run may leave this slot unused, and nothing
+                        // else tells that slot from an object: see
+                        // [`forget_runs`]. Without a descriptor it owes nothing.
+                        // SAFETY: a dead slot, which holds at least a header.
+                        unsafe { object.cast::<usize>().write(0) };
                     }
                 }
                 for bit in bits(owed & !marked) {
-                    teardown((base + bit * header.slot_size) as *mut c_void);
+                    let object = (base + bit * header.slot_size) as *mut c_void;
+                    teardown(object);
+                    if cfg!(debug_assertions) {
+                        // SAFETY: as above.
+                        unsafe { object.cast::<usize>().write(0) };
+                    }
                 }
                 if poison {
                     for bit in bits(allocated & !marked) {
@@ -648,12 +660,13 @@ pub(crate) struct Run {
 ///     object = zirk_rt_alloc(size, 8)  ; refills
 /// else:
 ///     store(p + 16 * c, cursor + CLASS_SIZES[c])
-///     store(cursor + 8, size as u32)   ; OBJECT_SIZE
 ///     object = cursor
+/// zero(object, size)
+/// store(object + 8, size as u32)       ; OBJECT_SIZE
 /// store(object, descriptor)
 /// ```
 ///
-/// The memory is already zeroed. There is no safepoint between the load of the
+/// A slot holds whatever its last object left. There is no safepoint between the load of the
 /// cursor and the store of the descriptor. An object that needs a teardown must
 /// not be allocated this way.
 ///
@@ -776,7 +789,8 @@ pub(crate) fn forget_runs() {
 
 /// Gives this thread a new run of `class` from `space`, of at most `budget`
 /// bytes and at least one slot, and returns how many bytes it charges. Call
-/// with the heap's lock held; [`zero_run`] must follow before the run is used.
+/// with the heap's lock held. Its slots hold whatever their last objects left:
+/// whoever takes one zeroes it.
 pub(crate) fn take_run(
     space: &mut Space,
     class: usize,
@@ -815,15 +829,6 @@ pub(crate) fn take_run(
         limit: start + count * size,
     };
     count * size
-}
-
-/// Zeroes the run [`take_run`] just gave this thread.
-pub(crate) fn zero_run(class: usize) {
-    // SAFETY: the run's slots are this thread's alone until it uses them.
-    unsafe {
-        let run = (*thread_heap()).runs[class];
-        (run.cursor as *mut u8).write_bytes(0, run.limit - run.cursor);
-    }
 }
 
 /// Takes back the runs of every thread that holds some of `space`, so that its

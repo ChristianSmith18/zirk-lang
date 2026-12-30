@@ -251,6 +251,8 @@ fn small_object<'ctx>(
     let classify = context.append_basic_block(function, "small");
     let take = context.append_basic_block(function, "take");
     let refill = context.append_basic_block(function, "refill");
+    let ready = context.append_basic_block(function, "ready");
+    let done = context.append_basic_block(function, "done");
 
     let requested = function
         .get_nth_param(0)
@@ -307,10 +309,7 @@ fn small_object<'ctx>(
     builder.position_at_end(take);
     let next = element(&builder, byte, cursor, slot)?;
     builder.build_store(cursor_at, next)?;
-    let size_at = element(&builder, byte, cursor, constant(heap::OBJECT_SIZE))?;
-    let stored = builder.build_int_truncate(size, context.i32_type(), "size.small")?;
-    builder.build_store(size_at, stored)?;
-    builder.build_return(Some(&cursor))?;
+    builder.build_unconditional_branch(ready)?;
 
     builder.position_at_end(refill);
     let call = builder.build_call(runtime_alloc, &[size.into(), align.into()], "object")?;
@@ -321,7 +320,24 @@ fn small_object<'ctx>(
     let object = call
         .try_as_basic_value()
         .basic()
-        .expect("the allocator returns a pointer");
+        .expect("the allocator returns a pointer")
+        .into_pointer_value();
+    builder.build_conditional_branch(small, ready, done)?;
+
+    // A slot holds what its last object left. Zeroing it here, after both ways
+    // of getting one, lets LLVM drop the part that the constructor writes.
+    builder.position_at_end(ready);
+    let fresh = builder.build_phi(pointer, "fresh")?;
+    fresh.add_incoming(&[(&cursor, take), (&object, refill)]);
+    let fresh = fresh.as_basic_value().into_pointer_value();
+    builder.build_memset(fresh, 8, byte.const_zero(), size)?;
+    let size_at = element(&builder, byte, fresh, constant(heap::OBJECT_SIZE))?;
+    // The size takes the low half of its word, and a new object's other half is
+    // zero, so one store writes both.
+    builder.build_store(size_at, size)?;
+    builder.build_return(Some(&fresh))?;
+
+    builder.position_at_end(done);
     builder.build_return(Some(&object))?;
     Ok(())
 }
@@ -469,7 +485,7 @@ mod tests {
         assert!(body.contains("i64 16"), "the run of the class: {text}");
         assert!(body.contains("i64 48"), "the slot of the class: {text}");
         assert!(
-            body.contains("store i32 40"),
+            body.contains("store i64 40"),
             "the size of the object: {text}"
         );
         assert!(body.contains("@zirk_rt_alloc(i64 40"), "the refill: {text}");

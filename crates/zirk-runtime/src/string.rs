@@ -240,7 +240,7 @@ unsafe fn data_ptr(handle: *mut c_void) -> *mut u8 {
 unsafe fn alloc_string(len: usize) -> *mut c_void {
     unsafe {
         let size = OBJECT_BYTES + len;
-        let object = crate::zirk_rt_alloc(size, std::mem::align_of::<ZirkString>());
+        let object = crate::collector::allocate_unset(size);
         init_string(object, len);
         object
     }
@@ -421,7 +421,7 @@ pub(crate) fn alloc_owned(text: &str) -> *mut c_void {
 /// object that nothing keeps.
 pub(crate) fn alloc_owned_in_run(text: &str) -> Option<*mut c_void> {
     let size = OBJECT_BYTES.checked_add(text.len())?;
-    let object = crate::collector::allocate_from_run(size)?;
+    let object = crate::collector::allocate_unset_from_run(size)?;
     unsafe {
         init_string(object, text.len());
         copy_bytes(text.as_ptr(), data_ptr(object), text.len());
@@ -969,7 +969,7 @@ unsafe fn concat_in_run(left: *mut c_void, right: *mut c_void) -> Option<*mut c_
         return None;
     }
     let size = OBJECT_BYTES.checked_add(len)?;
-    let object = crate::collector::allocate_from_run(size)?;
+    let object = crate::collector::allocate_unset_from_run(size)?;
     unsafe {
         init_string(object, len);
         copy_parts(&parts, data_ptr(object));

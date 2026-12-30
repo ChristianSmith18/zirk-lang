@@ -1582,9 +1582,22 @@ pub(crate) fn safepoint_poll() {
 /// Returns `size` zeroed bytes, `size` at least [`HEADER_BYTES`], with the size
 /// word written. May collect first.
 pub(crate) fn allocate(size: usize) -> *mut c_void {
+    allocate_cleared(size, size)
+}
+
+/// [`allocate`] for a caller that writes everything after the header itself,
+/// before anything can read the object: only the header is zeroed.
+pub(crate) fn allocate_unset(size: usize) -> *mut c_void {
+    allocate_cleared(size, HEADER_BYTES)
+}
+
+#[inline]
+fn allocate_cleared(size: usize, cleared: usize) -> *mut c_void {
     let object = match blocks::class_of(size) {
         Some(class) => loop {
             if let Some(slot) = blocks::bump(class) {
+                // SAFETY: the slot is new and has room for `size` bytes.
+                unsafe { clear(slot, cleared) };
                 break slot as *mut c_void;
             }
             refill(class);
@@ -1607,10 +1620,52 @@ pub(crate) fn allocate(size: usize) -> *mut c_void {
 /// nothing when the run is used up or `size` has no class. This is not a
 /// safepoint, so what the caller read before it still holds after.
 pub(crate) fn allocate_from_run(size: usize) -> Option<*mut c_void> {
-    let object = blocks::bump(blocks::class_of(size)?)? as *mut c_void;
-    // SAFETY: the object is at least a header long.
-    unsafe { write_size(object, size) };
+    from_run_cleared(size, size)
+}
+
+/// [`allocate_from_run`] with only the header zeroed, as [`allocate_unset`].
+pub(crate) fn allocate_unset_from_run(size: usize) -> Option<*mut c_void> {
+    from_run_cleared(size, HEADER_BYTES)
+}
+
+#[inline]
+fn from_run_cleared(size: usize, cleared: usize) -> Option<*mut c_void> {
+    let slot = blocks::bump(blocks::class_of(size)?)?;
+    let object = slot as *mut c_void;
+    // SAFETY: the slot is new, and at least a header long.
+    unsafe {
+        clear(slot, cleared);
+        write_size(object, size);
+    }
     Some(object)
+}
+
+/// Zeroes the first `size` bytes of a slot, rounded up to a granule, which a
+/// slot always has room for. Most objects are small, and for those a few stores
+/// cost less than a call.
+///
+/// # Safety
+///
+/// `slot` must be a slot of a class for `size` that nothing uses yet.
+#[inline]
+unsafe fn clear(slot: usize, size: usize) {
+    const GRANULE: usize = blocks::CLASS_GRANULE;
+    let start = slot as *mut [u64; 2];
+    let granules = size.div_ceil(GRANULE).max(1);
+    // SAFETY: every granule written is inside the slot.
+    unsafe {
+        if granules > 4 {
+            start.write_bytes(0, granules);
+            return;
+        }
+        // The ends first, and between them the two that may be left.
+        start.write([0; 2]);
+        start.add(granules - 1).write([0; 2]);
+        if granules > 2 {
+            start.add(1).write([0; 2]);
+            start.add(granules - 2).write([0; 2]);
+        }
+    }
 }
 
 /// Takes a new run of `class` for this thread, collecting first if its first
@@ -1629,7 +1684,6 @@ fn refill(class: usize) {
         let budget = heap.threshold.saturating_sub(heap.live_bytes);
         heap.live_bytes += blocks::take_run(&mut heap.space, class, budget, MUTATOR_ID.get());
     });
-    blocks::zero_run(class);
 }
 
 /// Stores a fresh object's descriptor, recording the teardown that objects of
@@ -3648,6 +3702,35 @@ mod tests {
         let again = unsafe { synthetic_object(descriptor.as_ptr().cast(), size - HEADER_BYTES) };
         assert_eq!(again, first);
         with_heap(|heap| assert!(!heap.space.owes_teardown(again as usize)));
+        reset_state_for_tests();
+    }
+
+    /// A thread that ends leaves the rest of its run allocated and unused. Its
+    /// slots may have held objects, and the next sweep must not take them for
+    /// those.
+    #[test]
+    fn an_unused_slot_is_not_taken_for_the_object_it_held() {
+        let _guard = reset_state();
+        set_threshold_bytes(usize::MAX / 2);
+        let list = || unsafe {
+            let object = allocate(256);
+            set_descriptor(object, crate::list::list_descriptor());
+            // An empty body: nothing to release but the object.
+            object
+        };
+        let old = [list(), list()];
+        with_heap(|heap| {
+            for object in old {
+                assert!(heap.space.owes_teardown(object as usize));
+            }
+        });
+        collect();
+        // Takes the first slot of a run over both, and leaves the second.
+        assert_eq!(allocate(256), old[0]);
+        blocks::forget_runs();
+        with_heap(|heap| assert!(heap.space.contains(&(old[1] as usize))));
+        collect();
+        assert!(!is_managed_allocation(old[1]));
         reset_state_for_tests();
     }
 
