@@ -50,7 +50,7 @@ module "vm" {
   source   = "../../modules/test-vm"
   for_each = var.systems
 
-  name                  = "zirk-test-${each.key}-${var.run_id}"
+  name                  = "xotl-test-${each.key}-${var.run_id}"
   zone                  = var.zone
   machine_type          = local.systems[each.key].machine
   disk_type             = local.systems[each.key].disk

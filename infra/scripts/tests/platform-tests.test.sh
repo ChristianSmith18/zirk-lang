@@ -81,11 +81,19 @@ reset
 try run HEAD && fail "ran without confirmation"
 created && fail "created machines without confirmation"
 
-reset; echo "zirk-test-linux-old us-central1-a RUNNING" >"$WORK/machines"
+reset; echo "xotl-test-linux-old us-central1-a RUNNING" >"$WORK/machines"
 try run HEAD --yes && fail "ran beside an active run"
 created && fail "created machines beside an active run"
-grep -q zirk-test-linux-old "$WORK/output" || fail "did not show the active machine"
+grep -q xotl-test-linux-old "$WORK/output" || fail "did not show the active machine"
 try status && fail "status succeeded with a machine left"
+
+# Machines are named xotl-test-*; the ones of earlier versions are zirk-test-*.
+for prefix in xotl zirk; do
+    reset; rm -f "$WORK/objects"; touch "$WORK/objects"
+    echo "$prefix-test-linux-old-run us-central1-a RUNNING" >"$WORK/machines"
+    (sleep 0.5; printf 'results/old-run/linux/%s\n' planned.txt summary.tsv "done" >"$WORK/objects"; : >"$WORK/machines") &
+    try follow old-run || fail "did not follow the machine $prefix-test-linux-old-run"
+done
 
 reset
 try run HEAD --dry-run || fail "dry run failed"

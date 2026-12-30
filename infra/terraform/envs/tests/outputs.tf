@@ -3,5 +3,5 @@ output "bucket" {
 }
 
 output "machines" {
-  value = [for system in var.systems : "zirk-test-${system}-${var.run_id}"]
+  value = [for system in var.systems : "xotl-test-${system}-${var.run_id}"]
 }

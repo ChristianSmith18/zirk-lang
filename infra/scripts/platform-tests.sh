@@ -265,7 +265,7 @@ follow)
     found="$(objects "results/$1/" && machines)" || die "could not look up the run"
     systems=()
     for system in linux linux-arm windows; do
-        ! grep -qE "^results/$1/$system/|^zirk-test-$system-$1" <<<"$found" || systems+=("$system")
+        ! grep -qE "^results/$1/$system/|^(xotl|zirk)-test-$system-$1" <<<"$found" || systems+=("$system")
     done
     [[ ${#systems[@]} -gt 0 ]] || die "nothing is left of $1; look in $RESULTS/$1"
     follow "$1" "${systems[@]}"
