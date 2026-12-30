@@ -64,6 +64,8 @@ pub(super) struct Plan {
     pub(super) fallback: Vec<Plan>,
     /// The headers of loops the copy holds as they are, to be versioned there.
     pub(super) again: Vec<BlockId>,
+    /// The blocks of those loops, which keep their own polls.
+    pub(super) held: BTreeSet<BlockId>,
     pub(super) span: Span,
 }
 
@@ -251,6 +253,11 @@ impl Forest<'_> {
             .children
             .iter()
             .map(|&child| self.loops[child].header)
+            .collect();
+        plan.held = natural
+            .children
+            .iter()
+            .flat_map(|&child| self.loops[child].blocks.iter().copied())
             .collect();
         // The original keeps the versions of the innermost loops.
         plan.fallback = (0..self.loops.len())
@@ -551,8 +558,15 @@ impl Forest<'_> {
             return None;
         }
 
-        // A turn around a loop left as it is keeps its poll.
-        if !alone {
+        if alone {
+            // The loops inside keep their polls, so each time one of them runs
+            // it polls too, and only the turns around them are counted.
+            loops[0].polls = false;
+            loops[0].strip = Some(Strip {
+                turns: BLOCK,
+                deferred: None,
+            });
+        } else {
             self.cut(&mut loops, &members, &writes, &unchecked, &proven);
             plan_jams(shape, &mut loops, &arrays);
             plan_pairs(shape, &mut loops, &indexes, &proven);
@@ -565,6 +579,7 @@ impl Forest<'_> {
             unchecked,
             fallback: Vec::new(),
             again: Vec::new(),
+            held: BTreeSet::new(),
             span,
         })
     }

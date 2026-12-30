@@ -5992,8 +5992,8 @@ fn a_loop_around_a_conditional_one_is_proved_by_itself() {
     // `b[i]` in the copy, and `a[j]` in the version of the inner loop both in
     // the copy and in the original.
     assert_eq!(of_body(body), 3);
-    // The outer loop polls in every turn; only the inner versions run in
-    // blocks.
+    // In the copy the outer loop polls after each block of turns. The inner
+    // loop polls in both versions of it and in what the copy holds of it.
     assert_eq!(
         polls_added(
             "for mut i: Int64 = 0; i < n; i++ { if a[i] == 0 { \
@@ -6001,6 +6001,19 @@ fn a_loop_around_a_conditional_one_is_proved_by_itself() {
         ),
         4
     );
+    let lowered = compile(&format!(
+        "fn f(a: Array<Int64>, b: Array<Int64>, n: Int64): Void {{ {body} }}\n\
+         fn main(): Void {{}}"
+    ));
+    let module = version_loops(&lowered).expect("the loops are versioned");
+    let blocks = module
+        .function("f")
+        .expect("f lowered")
+        .slots
+        .iter()
+        .filter(|slot| slot.name == "<block>")
+        .count();
+    assert_eq!(blocks, 3);
 }
 
 /// How many block scans the versioned `f` of `body` has.

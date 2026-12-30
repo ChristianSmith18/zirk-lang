@@ -395,6 +395,15 @@ fn prove(writer: &mut Writer, plan: &Plan, slow: BlockId) -> (Vec<SlotId>, Vec<S
             least
         };
         if of.parent.is_none() {
+            // A loop with no turn at all, as an inner loop often has, leaves
+            // before the rest of the proof.
+            let through = if of.through {
+                BinaryOp::Lt
+            } else {
+                BinaryOp::LtEq
+            };
+            let none = writer.compare(through, least, low);
+            writer.leave_if(none, slow);
             // At least one turn, and for a loop alone enough of them to be
             // worth it.
             let count = writer.checked(BinaryOp::Sub, least, low, slow);
@@ -757,7 +766,10 @@ fn copy_block(writer: &mut Writer, targets: &Targets, block: &Block) {
     let mut values = HashMap::new();
     let mut instructions = Vec::new();
     for (at, instruction) in block.instructions.iter().enumerate() {
-        if instruction.kind == InstKind::SafepointPoll && !of.polls {
+        if instruction.kind == InstKind::SafepointPoll
+            && !of.polls
+            && !plan.held.contains(&block.id)
+        {
             continue;
         }
         let mut copy = instruction.clone();
