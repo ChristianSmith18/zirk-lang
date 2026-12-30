@@ -3446,3 +3446,35 @@ main();
         "(1, 1)\n3\n(1, 1)\n(1, y)\n(2, z)\n(<Null>, w)\n(1, (1, <Null>))\n[(1, 1), (1, <Null>)]\n(<Null>, 3)\n(<object>, 4)\n",
     );
 }
+
+/// A member that another one covers through a contract leaves the union, and
+/// both engines see the type the checker decided.
+#[test]
+fn a_union_reduced_through_a_contract_has_one_type_in_both_engines() {
+    assert_parity(
+        "union_reduced_through_a_contract",
+        r#"
+import { stdout } from std.io;
+contract Named { name(): String; }
+class Circle implements Named { construct() {} name(): String { return "circle"; } }
+type Either = Named | Circle | String;
+class Holder { private v: Either; construct(v: Either) { this.v = v; }
+    show(): Void { inmut v = this.v; if v is String { stdout.println(v); } else { stdout.println("named"); } } }
+fn show(n: Named | Circle): Void { stdout.println(n.name()); }
+fn main(): Void {
+    show(Circle());
+    inmut v: Circle | Named = Circle();
+    stdout.println(v.name());
+    Holder(Circle()).show();
+    Holder("text").show();
+    mut l: List<Named | Circle> = [];
+    l.add(Circle());
+    l.add(Circle());
+    stdout.println(l.length);
+    stdout.println(l[1].name());
+}
+main();
+"#,
+        "circle\ncircle\nnamed\ntext\n2\ncircle\n",
+    );
+}

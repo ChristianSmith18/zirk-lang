@@ -1439,6 +1439,10 @@ pub struct CheckedProgram {
     /// `(members, reduced)` with nested intersections spelled out. Lowering
     /// gives a written intersection the same type by looking it up here.
     pub intersection_reductions: Vec<(Vec<Base>, Vec<Base>)>,
+    /// What each written set of union members reduced to, as
+    /// `(members, reduced)` with nested unions spelled out and `null` apart.
+    /// Lowering gives a written union the same type by looking it up here.
+    pub union_reductions: Vec<(Vec<Base>, Vec<Base>)>,
     /// Canonical anonymous structural object types.
     pub structural_types: Vec<StructuralType>,
     /// Names of recursive shape placeholders, used to stop recursive type
@@ -3070,6 +3074,7 @@ struct Checker<'a> {
     /// Interned intersection members, sorted and deduplicated on insertion.
     intersections: Vec<Vec<Base>>,
     intersection_reductions: Vec<(Vec<Base>, Vec<Base>)>,
+    union_reductions: Vec<(Vec<Base>, Vec<Base>)>,
     /// Map key and set element types, checked once every signature is known.
     pending_key_types: Vec<(Type, Span)>,
     /// Enums whose capability is being derived, so one that names itself
@@ -4203,6 +4208,7 @@ impl<'a> Checker<'a> {
             union_aliases: HashMap::new(),
             intersections: Vec::new(),
             intersection_reductions: Vec::new(),
+            union_reductions: Vec::new(),
             pending_key_types: Vec::new(),
             hashing_enums: Vec::new(),
             structural_types: Vec::new(),
@@ -5415,6 +5421,7 @@ impl<'a> Checker<'a> {
             union_aliases: self.union_aliases,
             intersections: self.intersections,
             intersection_reductions: self.intersection_reductions,
+            union_reductions: self.union_reductions,
             structural_types: self.structural_types,
             recursive_shape_names: self.recursive_shape_names,
             singleton_values: self.singleton_values,
@@ -14012,7 +14019,6 @@ impl<'a> Checker<'a> {
         self.leave_type_params();
     }
 
-    /// Runs a member body with `this` and the parameters in scope.
     fn check_param_default(&mut self, params: &[Param], default: &Expr, declared: Type) {
         let previous_expected = self.expected_type.replace(declared);
         let previous_siblings = std::mem::replace(
@@ -14025,6 +14031,7 @@ impl<'a> Checker<'a> {
         self.expect_assignable(declared, actual, default.span(), "the default value");
     }
 
+    /// Runs a member body with `this` and the parameters in scope.
     fn check_member_body(
         &mut self,
         class_type: Type,
@@ -15248,45 +15255,7 @@ impl<'a> Checker<'a> {
             }
         }
 
-        // The complete Boolean value domain is exactly `{true, false}`.
-        // Keep a lone Boolean singleton precise, but canonicalize the pair
-        // to Boolean and absorb Boolean singletons when the primitive is
-        // already present.
-        let boolean_values: Vec<bool> = bases
-            .iter()
-            .filter_map(|base| match *base {
-                Base::Singleton(id) => self.singleton_values.get(id as usize).and_then(|value| {
-                    if value.type_identity == "Boolean" {
-                        match value.value {
-                            crate::constant_value::ConstValue::Boolean(value) => Some(value),
-                            _ => None,
-                        }
-                    } else {
-                        None
-                    }
-                }),
-                _ => None,
-            })
-            .collect();
-        if bases.contains(&Base::Boolean)
-            || (boolean_values.contains(&true) && boolean_values.contains(&false))
-        {
-            bases.retain(|base| {
-                !matches!(base, Base::Singleton(id) if self.singleton_values.get(*id as usize).is_some_and(|value| value.type_identity == "Boolean"))
-            });
-            if !bases.contains(&Base::Boolean) {
-                bases.push(Base::Boolean);
-            }
-        }
-
-        let snapshot = bases.clone();
-        bases.retain(|&candidate| {
-            !snapshot.iter().any(|&other| {
-                other != candidate
-                    && (Type::of(other).accepts(Type::of(candidate))
-                        || self.is_subclass_of(Type::of(candidate), Type::of(other)))
-            })
-        });
+        self.reduce_union(&mut bases);
         Self::sort_bases(&mut bases);
         let base = match bases.len() {
             0 => Base::Null,
@@ -15968,17 +15937,7 @@ impl<'a> Checker<'a> {
             }
         }
 
-        // A class alternative that is a subclass of another in the same
-        // union contributes nothing a value of the supertype does not
-        // already cover.
-        let snapshot = bases.clone();
-        bases.retain(|&candidate| {
-            !snapshot.iter().any(|&other| {
-                other != candidate
-                    && (Type::of(other).accepts(Type::of(candidate))
-                        || self.is_subclass_of(Type::of(candidate), Type::of(other)))
-            })
-        });
+        self.reduce_union(&mut bases);
 
         Self::sort_bases(&mut bases);
 
@@ -16159,6 +16118,62 @@ impl<'a> Checker<'a> {
         (self.unions.len() - 1) as u32
     }
 
+    /// Removes the members of a union that others already cover, recording
+    /// the decision for lowering.
+    ///
+    /// A set of members is decided once. Which contracts a class implements
+    /// is known only after the first declarations are resolved, and a type
+    /// written before and after that must still be the same type.
+    fn reduce_union(&mut self, bases: &mut Vec<Base>) {
+        let written = bases.clone();
+        if let Some((_, reduced)) = self.union_reductions.iter().find(|(members, _)| {
+            members.len() == written.len() && members.iter().all(|base| written.contains(base))
+        }) {
+            bases.clone_from(reduced);
+            return;
+        }
+        // The complete Boolean value domain is exactly `{true, false}`.
+        // Keep a lone Boolean singleton precise, but canonicalize the pair
+        // to Boolean and absorb Boolean singletons when the primitive is
+        // already present.
+        let boolean_values: Vec<bool> = bases
+            .iter()
+            .filter_map(|base| match *base {
+                Base::Singleton(id) => self.singleton_values.get(id as usize).and_then(|value| {
+                    if value.type_identity == "Boolean" {
+                        match value.value {
+                            crate::constant_value::ConstValue::Boolean(value) => Some(value),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    }
+                }),
+                _ => None,
+            })
+            .collect();
+        if bases.contains(&Base::Boolean)
+            || (boolean_values.contains(&true) && boolean_values.contains(&false))
+        {
+            bases.retain(|base| {
+                !matches!(base, Base::Singleton(id) if self.singleton_values.get(*id as usize).is_some_and(|value| value.type_identity == "Boolean"))
+            });
+            if !bases.contains(&Base::Boolean) {
+                bases.push(Base::Boolean);
+            }
+        }
+
+        let snapshot = bases.clone();
+        bases.retain(|&candidate| {
+            !snapshot.iter().any(|&other| {
+                other != candidate
+                    && (Type::of(other).accepts(Type::of(candidate))
+                        || self.is_subclass_of(Type::of(candidate), Type::of(other)))
+            })
+        });
+        self.union_reductions.push((written, bases.clone()));
+    }
+
     /// Canonical join used for values readable through every branch of a
     /// union. Keep nullability separate and flatten nested unions so member
     /// access does not create a second, non-canonical route into the type
@@ -16196,40 +16211,7 @@ impl<'a> Checker<'a> {
                 charged += 1;
             }
         }
-        let boolean_values: Vec<bool> = bases
-            .iter()
-            .filter_map(|base| match *base {
-                Base::Singleton(id) => self.singleton_values.get(id as usize).and_then(|value| {
-                    if value.type_identity == "Boolean" {
-                        match value.value {
-                            crate::constant_value::ConstValue::Boolean(value) => Some(value),
-                            _ => None,
-                        }
-                    } else {
-                        None
-                    }
-                }),
-                _ => None,
-            })
-            .collect();
-        if bases.contains(&Base::Boolean)
-            || (boolean_values.contains(&true) && boolean_values.contains(&false))
-        {
-            bases.retain(|base| {
-                !matches!(base, Base::Singleton(id) if self.singleton_values.get(*id as usize).is_some_and(|value| value.type_identity == "Boolean"))
-            });
-            if !bases.contains(&Base::Boolean) {
-                bases.push(Base::Boolean);
-            }
-        }
-        let snapshot = bases.clone();
-        bases.retain(|&candidate| {
-            !snapshot.iter().any(|&other| {
-                other != candidate
-                    && (Type::of(other).accepts(Type::of(candidate))
-                        || self.is_subclass_of(Type::of(candidate), Type::of(other)))
-            })
-        });
+        self.reduce_union(&mut bases);
         Self::sort_bases(&mut bases);
         let base = match bases.as_slice() {
             [] => Base::Null,

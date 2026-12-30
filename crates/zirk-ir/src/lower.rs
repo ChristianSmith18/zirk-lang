@@ -7945,48 +7945,22 @@ impl<'a> FunctionLowering<'a> {
                     base => bases.push(base),
                 }
             }
-            let source_bases = bases.clone();
-            let class_id = |base: Base| match base {
-                Base::Class(id) => Some(id),
-                Base::Instance(id) => self
-                    .checked
-                    .generic_instances
-                    .get(id as usize)
-                    .map(|instance| instance.class),
-                _ => None,
-            };
-            bases.retain(|candidate| {
-                !source_bases.iter().any(|other| {
-                    if other == candidate {
-                        return false;
-                    }
-                    if Type::of(*other).accepts(Type::of(*candidate)) {
-                        return true;
-                    }
-                    let (Some(superclass), Some(mut subclass)) =
-                        (class_id(*other), class_id(*candidate))
-                    else {
-                        return false;
-                    };
-                    while let Some(parent) = self
-                        .checked
-                        .classes
-                        .get(subclass as usize)
-                        .and_then(|class| class.base)
-                    {
-                        if parent == superclass {
-                            return true;
-                        }
-                        subclass = parent;
-                    }
-                    false
-                })
-            });
-            // The checker stores union members in canonical order, whereas a
-            // source alias preserves its written order. Compare normalized
-            // sets instead of assuming those orderings coincide.
+            bases.retain(|base| *base != Base::Never);
             bases.sort_by_key(|base| union_member_canonical_key(*base, self.checked));
             bases.dedup();
+            let same = |left: &[Base], right: &[Base]| {
+                left.len() == right.len() && left.iter().all(|base| right.contains(base))
+            };
+            if let Some((_, reduced)) = self
+                .checked
+                .union_reductions
+                .iter()
+                .find(|(written, _)| same(written, &bases))
+            {
+                bases = reduced.clone();
+            }
+            // The checker stores union members in canonical order, whereas a
+            // source alias preserves its written order, so they compare as sets.
             self.checked
                 .unions
                 .iter()
@@ -8000,12 +7974,7 @@ impl<'a> FunctionLowering<'a> {
                     ty
                 })
                 .or_else(|| {
-                    // Semantic union normalization removes alternatives
-                    // already accepted by a remaining supertype (for
-                    // example `Int32 | Decimal` becomes `Decimal`). Mirror
-                    // that canonical result when resolving the source alias
-                    // instead of looking for a union node that was never
-                    // interned.
+                    // One member left, so no union node was ever interned.
                     (bases.len() == 1).then(|| {
                         let mut ty = Type::of(bases[0]);
                         ty.nullable = nullable || reference.nullable;
