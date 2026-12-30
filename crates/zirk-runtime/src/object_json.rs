@@ -14,8 +14,8 @@ use zirk_runtime_core::json_tape::Builder;
 use zirk_runtime_core::json_text::{Digits, MAX_DEPTH, Text};
 
 use super::{
-    CLASS_PROPERTIES_LEN, DECIMAL_SIZE, JSON_NUMBER_TAG, WORD, array_element, declared_fields,
-    dynamic_body, f16_to_f32, list_element, managed_descriptor, object_descriptor, present,
+    DECIMAL_SIZE, JSON_NUMBER_TAG, WORD, array_element, declared_fields, dynamic_body, f16_to_f32,
+    list_element, managed_descriptor, may_have_properties, object_descriptor, present,
     read_payload_pointer, with_body,
 };
 
@@ -449,7 +449,7 @@ impl<S: Sink> Walk<S> {
         // that reading a nested one takes again: they are copied out.
         let is_open = descriptor == object_descriptor();
         let mut added = Vec::new();
-        if !is_open && CLASS_PROPERTIES_LEN.load(std::sync::atomic::Ordering::Relaxed) != 0 {
+        if !is_open && may_have_properties(object) {
             with_body(object, false, |body| added.clone_from(&body.properties));
         }
         let properties = if is_open {

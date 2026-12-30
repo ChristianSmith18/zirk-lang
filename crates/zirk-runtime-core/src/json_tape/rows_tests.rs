@@ -32,32 +32,40 @@ fn check(document: &str, shape: &str, names: &[&str], limits: Option<JsonLimits>
         for (column, name) in names.iter().enumerate() {
             let (cell, field) = (cell + column as u64, tape.field(node, name));
             assert_eq!(rows.kind(cell), tape.kind(field), "{document}");
-            match rows.integer(cell) {
-                Some(value) if rows.kind(cell) != Some(Kind::Null) => {
-                    assert_eq!(Some(i128::from(value)), tape.integer(field), "{document}");
-                }
-                Some(_) => {}
-                None => assert_eq!(rows.text(cell), tape.text(field), "{document}"),
+            let kind = rows.kinds[column] & !NULLABLE;
+            if rows.kind(cell) == Some(Kind::Null) {
+                continue;
             }
+            if kind != b'i' {
+                if kind != b'b' {
+                    assert_eq!(rows.text(cell), tape.text(field), "{document}");
+                }
+                continue;
+            }
+            assert_eq!(
+                rows.integer(cell).map(i128::from),
+                tape.integer(field),
+                "{document}"
+            );
             for (low, high) in [
                 (-128, 127),
                 (0, 255),
                 (i64::MIN, i64::MAX as u64),
                 (0, u64::MAX),
             ] {
-                if rows.integer(cell).is_some() && rows.kind(cell) != Some(Kind::Null) {
-                    assert_eq!(
-                        rows.fits_range(cell, low, high),
-                        tape.fits_range(field, low, high),
-                        "{document}"
-                    );
-                }
+                assert_eq!(
+                    rows.fits_range(cell, low, high),
+                    tape.fits_range(field, low, high),
+                    "{document}"
+                );
             }
         }
         cell = rows.next(cell);
         node = tape.next(node);
     }
     assert_eq!(rows.kind(cell), None);
+    assert_eq!(rows.text(cell), None);
+    assert_eq!(rows.integer(u64::MAX), None);
     true
 }
 

@@ -9,13 +9,10 @@ use zirk_runtime_core::json_tape::{self, Block, Rows, Tape};
 use zirk_runtime_core::json_text::Writer;
 
 use crate::object::{
-    dynamic_from_tape, dynamic_json_text, dynamic_payload, dynamic_to_tape, json_writer,
-    new_json_writer, zirk_rt_dynamic_value_new,
+    JSON_ROWS_TAG, JSON_TAPE_TAG, dynamic_from_tape, dynamic_json_text, dynamic_payload,
+    dynamic_to_tape, json_writer, new_json_writer, zirk_rt_dynamic_value_new,
 };
 use crate::ordered::TemporaryRoots;
-
-const JSON_TAPE_TAG: u32 = 0xffff_fff1;
-const JSON_ROWS_TAG: u32 = 0xffff_fff2;
 
 /// What a private Dynamic holds.
 enum View<'a> {
@@ -25,6 +22,7 @@ enum View<'a> {
 
 /// # Safety
 /// `document` must be null or a live Zirk Dynamic, and stay live for `'a`.
+#[inline]
 unsafe fn view<'a>(document: *mut c_void) -> Option<View<'a>> {
     let (tag, bytes) = unsafe { dynamic_payload(document) }?;
     if !matches!(tag, JSON_TAPE_TAG | JSON_ROWS_TAG) {

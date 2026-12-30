@@ -335,6 +335,7 @@ pub struct Rows<'a> {
 }
 
 impl<'a> Rows<'a> {
+    #[inline]
     pub fn new(block: &'a [u8], document: &'a str) -> Option<Self> {
         let rows = word(block, 0)? as usize;
         let length = word(block, 4)? as usize;
@@ -362,18 +363,16 @@ impl<'a> Rows<'a> {
         cell.saturating_add(self.kinds.len() as u64)
     }
 
-    fn cell(&self, cell: u64) -> Option<(u8, u64)> {
-        let cell = usize::try_from(cell).ok()?;
-        let at = cell.checked_mul(SLOT)?;
+    #[inline]
+    fn slot(&self, cell: u64) -> Option<u64> {
+        let at = usize::try_from(cell).ok()?.checked_mul(SLOT)?;
         let slot = self.slots.get(at..at.checked_add(SLOT)?)?;
-        Some((
-            self.kinds[cell % self.kinds.len()],
-            u64::from_le_bytes(slot.try_into().ok()?),
-        ))
+        Some(u64::from_le_bytes(slot.try_into().ok()?))
     }
 
     pub fn kind(&self, cell: u64) -> Option<Kind> {
-        let (kind, slot) = self.cell(cell)?;
+        let slot = self.slot(cell)?;
+        let kind = self.kinds[cell as usize % self.kinds.len()];
         let nullable = kind & NULLABLE != 0;
         Some(match kind & !NULLABLE {
             b'b' if slot == NO_BOOLEAN => Kind::Null,
@@ -387,12 +386,11 @@ impl<'a> Rows<'a> {
         })
     }
 
-    /// The text of a string, or of a number that is not kept as an integer.
+    /// The text of a string, or of a number that is not kept as an integer. It
+    /// means nothing for another cell.
+    #[inline]
     pub fn text(&self, cell: u64) -> Option<&'a str> {
-        let (kind, slot) = self.cell(cell)?;
-        if !matches!(kind & !NULLABLE, b's' | b'n') {
-            return None;
-        }
+        let slot = self.slot(cell)?;
         let (start, length) = (slot as u32 as usize, (slot >> 32) as usize);
         match start.checked_sub(self.document.len()) {
             Some(start) => {
@@ -403,9 +401,11 @@ impl<'a> Rows<'a> {
         }
     }
 
+    /// The value of a number that is kept as an integer. It means nothing for
+    /// another cell.
+    #[inline]
     pub fn integer(&self, cell: u64) -> Option<i64> {
-        let (kind, slot) = self.cell(cell)?;
-        (kind & !NULLABLE == b'i').then_some(slot as i64)
+        self.slot(cell).map(|slot| slot as i64)
     }
 
     pub fn fits_range(&self, cell: u64, low: i64, high: u64) -> bool {

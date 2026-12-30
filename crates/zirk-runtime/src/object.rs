@@ -9,7 +9,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use zirk_runtime_core::display::{
     CONCEALED_FIELD_TAG, DYNAMIC_FIELD_TAG, LIST_ELEMENT_BOXED, LIST_ELEMENT_UNKNOWN, REDACTED,
@@ -31,6 +31,9 @@ const WORD: usize = std::mem::size_of::<usize>();
 const DECIMAL_SIZE: usize = std::mem::size_of::<crate::decimal::Decimal>();
 /// The tag of a parsed number, kept as its source token. No type has it.
 const JSON_NUMBER_TAG: u32 = 0xffff_fff0;
+/// The tags of the two forms of an indexed document. See `json_codec`.
+pub(crate) const JSON_TAPE_TAG: u32 = 0xffff_fff1;
+pub(crate) const JSON_ROWS_TAG: u32 = 0xffff_fff3;
 
 #[derive(Clone)]
 struct Property {
@@ -49,9 +52,19 @@ struct ObjectBody {
 // this preserves class layout and reference identity while allowing an
 // `Object` view to carry additional properties safely.
 static CLASS_PROPERTIES: OnceLock<Mutex<HashMap<usize, ObjectBody>>> = OnceLock::new();
-/// Entries in [`CLASS_PROPERTIES`], so that marking takes its lock only when
-/// there is something to find. Written under that lock.
-static CLASS_PROPERTIES_LEN: AtomicUsize = AtomicUsize::new(0);
+/// The [`owner_bit`] of every key of [`CLASS_PROPERTIES`], so that marking takes
+/// its lock only for an object that may be there. Written under that lock.
+static CLASS_PROPERTY_OWNERS: AtomicU64 = AtomicU64::new(0);
+
+/// One of 64 bits, chosen by the address of an object.
+fn owner_bit(object: usize) -> u64 {
+    1 << ((object as u64 >> 4).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 58)
+}
+
+/// Whether a class instance may have an entry in [`CLASS_PROPERTIES`].
+fn may_have_properties(object: *mut c_void) -> bool {
+    CLASS_PROPERTY_OWNERS.load(Ordering::Relaxed) & owner_bit(object as usize) != 0
+}
 
 fn class_properties() -> &'static Mutex<HashMap<usize, ObjectBody>> {
     CLASS_PROPERTIES.get_or_init(|| Mutex::new(HashMap::new()))
@@ -87,7 +100,7 @@ fn with_body<R>(
                 properties: Vec::new(),
                 sealed: false,
             });
-        CLASS_PROPERTIES_LEN.store(sidecars.len(), Ordering::Relaxed);
+        CLASS_PROPERTY_OWNERS.fetch_or(owner_bit(object as usize), Ordering::Relaxed);
         sidecars.get_mut(&(object as usize)).map(f)
     } else {
         sidecars.get_mut(&(object as usize)).map(f)
@@ -2205,7 +2218,7 @@ pub(crate) unsafe fn mark_properties(
     let descriptor = unsafe { crate::collector::object_descriptor(object) };
     if descriptor == object_descriptor() {
         visit(&unsafe { &*object_body(object) }.properties);
-    } else if CLASS_PROPERTIES_LEN.load(Ordering::Relaxed) != 0
+    } else if may_have_properties(object)
         && let Some(body) = lock_class_properties().get(&(object as usize))
     {
         visit(&body.properties);
@@ -2215,18 +2228,21 @@ pub(crate) unsafe fn mark_properties(
 /// Releases the sidecar of every class instance the collector is about to
 /// reclaim. Called once per sweep, before any of them is freed.
 pub(crate) fn drop_dead_owners(is_dead: impl Fn(usize) -> bool) {
-    if CLASS_PROPERTIES_LEN.load(Ordering::Relaxed) == 0 {
+    if CLASS_PROPERTY_OWNERS.load(Ordering::Relaxed) == 0 {
         return;
     }
     let mut sidecars = lock_class_properties();
     sidecars.retain(|&owner, _| !is_dead(owner));
-    CLASS_PROPERTIES_LEN.store(sidecars.len(), Ordering::Relaxed);
+    let owners = sidecars
+        .keys()
+        .fold(0, |owners, &owner| owners | owner_bit(owner));
+    CLASS_PROPERTY_OWNERS.store(owners, Ordering::Relaxed);
 }
 
 #[cfg(test)]
 pub(crate) fn reset_class_properties_for_tests() {
     lock_class_properties().clear();
-    CLASS_PROPERTIES_LEN.store(0, Ordering::Relaxed);
+    CLASS_PROPERTY_OWNERS.store(0, Ordering::Relaxed);
 }
 
 /// Called by the collector after validating a dynamic-value allocation.
@@ -2476,7 +2492,11 @@ mod tests {
         unsafe { crate::collector::zirk_rt_push_frame(roots.as_mut_ptr(), 1) };
         crate::collector::test_support::collect_for_tests();
         crate::collector::zirk_rt_pop_frame();
-        assert_eq!(CLASS_PROPERTIES_LEN.load(Ordering::Relaxed), 1);
+        assert_eq!(lock_class_properties().len(), 1);
+        assert_eq!(
+            CLASS_PROPERTY_OWNERS.load(Ordering::Relaxed),
+            owner_bit(kept as usize)
+        );
         assert_eq!(zirk_rt_object_length(kept), 1);
         crate::collector::test_support::reset_state_for_tests();
     }
