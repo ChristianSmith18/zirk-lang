@@ -10318,7 +10318,10 @@ impl<'a> Checker<'a> {
                 .iter()
                 .find(|m| m.name.name == method.name)
                 .is_some_and(|m| m.is_override);
-            if written_override {
+            // `to_string` also replaces the text every value has, which does
+            // need the marker.
+            let replaces_text = method.name == "to_string" && self.native_stringifiable.is_some();
+            if written_override && !replaces_text {
                 self.warning(
                     codes::UNNECESSARY_OVERRIDE,
                     supplied.span,
@@ -10389,7 +10392,8 @@ impl<'a> Checker<'a> {
                     continue;
                 };
                 claimed = true;
-                if !has_default {
+                let replaces_text = name == "to_string" && self.native_stringifiable.is_some();
+                if !has_default && !replaces_text {
                     let contract_name = self.contracts[contract as usize].name.clone();
                     self.warning(
                         codes::UNNECESSARY_OVERRIDE,
