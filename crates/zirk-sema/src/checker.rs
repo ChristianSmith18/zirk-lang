@@ -17429,15 +17429,21 @@ impl<'a> Checker<'a> {
         let payload = self.mutex_types[id as usize].payload;
         self.sync_constructions.insert(expr.span);
         if expr.args.len() != arguments
-            || expr
-                .args
-                .iter()
-                .any(|arg| arg.name.is_some() || arg.is_spread)
+            || expr.args.iter().any(|arg| {
+                arg.is_spread
+                    || arg
+                        .name
+                        .as_ref()
+                        .is_some_and(|label| label.name != kind.parameter())
+            })
         {
             self.error(
                 codes::WRONG_ARGUMENT_COUNT,
                 expr.span,
-                format!("`{name}` takes {arguments} positional argument(s)"),
+                format!(
+                    "`{name}` takes {arguments} argument(s), positional or named `{}`",
+                    kind.parameter()
+                ),
                 format!("received {} argument(s)", expr.args.len()),
                 None,
             );
@@ -38672,11 +38678,17 @@ impl<'a> Checker<'a> {
     }
 
     fn check_atomic_construction(&mut self, expr: &CallExpr, expected: Option<Type>) -> Type {
-        if expr.args.len() != 1 || expr.args[0].name.is_some() || expr.args[0].is_spread {
+        if expr.args.len() != 1
+            || expr.args[0].is_spread
+            || expr.args[0]
+                .name
+                .as_ref()
+                .is_some_and(|label| label.name != "initial")
+        {
             self.error(
                 codes::WRONG_ARGUMENT_COUNT,
                 expr.span,
-                "`Atomic(initial)` takes one positional initial value",
+                "`Atomic(initial)` takes one initial value",
                 format!("received {} argument(s)", expr.args.len()),
                 Some("write `Atomic(initial)`".into()),
             );

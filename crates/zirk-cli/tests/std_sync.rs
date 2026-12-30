@@ -62,6 +62,44 @@ fn rwlock_releases_after_a_failed_closure() {
     prints_its_recorded_output("sync_rwlock", include_str!("corpus/valid/sync_rwlock.out"));
 }
 
+#[test]
+fn a_constructor_takes_its_argument_by_name() {
+    let output = zirk(
+        "run",
+        "sync_named_argument",
+        Some(
+            "import { RwLock, Semaphore, Barrier } from std.sync;\n\
+             import { println } from std.io::stdout;\n\n\
+             inmut::strict cell: Mutex<Int32> = Mutex(value: 41);\n\
+             inmut::strict lock: RwLock<Int32> = RwLock(value: 1);\n\
+             inmut::strict flag: Atomic<Int32> = Atomic(initial: 2);\n\
+             inmut::strict slots = Semaphore(permits: 1);\n\
+             inmut::strict gate = Barrier(participants: 1);\n\
+             println(cell.with((value: Int32): Int32 => value + 1));\n\
+             println(lock.read((value: Int32): Int32 => value));\n\
+             println(flag.load());\n",
+        ),
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n"),
+        "42\n1\n2\n"
+    );
+}
+
+#[test]
+fn a_constructor_refuses_another_name() {
+    refuses(
+        "another_name",
+        "    inmut::strict cell: Mutex<Int32> = Mutex(initial: 1);",
+        "E0406",
+    );
+}
+
 #[track_caller]
 fn refuses(name: &str, body: &str, code: &str) {
     let source = format!(
