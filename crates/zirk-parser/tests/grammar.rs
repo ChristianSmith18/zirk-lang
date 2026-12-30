@@ -3690,3 +3690,9 @@ fn a_long_chain_is_read_up_to_its_limit_and_reported_once_past_it() {
         }
     }
 }
+
+#[test]
+fn many_comparisons_in_one_list_are_not_read_as_nested_type_arguments() {
+    let list = vec!["a < b"; 200].join(", ");
+    program(&format!("fn main(): Void {{ inmut x = [{list}]; }}"));
+}
