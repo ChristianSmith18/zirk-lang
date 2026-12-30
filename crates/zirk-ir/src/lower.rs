@@ -10301,6 +10301,7 @@ impl<'a> FunctionLowering<'a> {
                     IrType::Array(element_id),
                     stmt.span,
                 );
+                let array = self.fill_new_elements(array, element_id, size.span, stmt.span);
                 Some((array, size.span))
             });
 
@@ -12961,6 +12962,8 @@ impl<'a> FunctionLowering<'a> {
             ty,
             span,
         );
+        // Every slot gets its own default first; those given replace theirs.
+        let filled = self.fill_new_elements(filled, id, span, span);
         let filled = self.spill(filled, ty, span);
         let count = self.emit(InstKind::Load(found), index_ty, span);
         self.lower_clone_loop(count, span, |this, counter| {
@@ -12991,6 +12994,61 @@ impl<'a> FunctionLowering<'a> {
         self.terminate(Terminator::Jump(done));
 
         self.current = done;
+        self.emit(InstKind::Load(held), ty, span)
+    }
+
+    /// The new `array`, with an array of its own in each slot where the
+    /// checker recorded at `at` that its elements are `T[n]`.
+    fn fill_new_elements(&mut self, array: Operand, id: u32, at: Span, span: Span) -> Operand {
+        let Some(lengths) = self.checked.array_defaults.get(&at).cloned() else {
+            return array;
+        };
+        self.fill_with_arrays(array, id, &lengths, span)
+    }
+
+    fn fill_with_arrays(
+        &mut self,
+        array: Operand,
+        id: u32,
+        lengths: &[u32],
+        span: Span,
+    ) -> Operand {
+        let Some((&length, inner)) = lengths.split_first() else {
+            return array;
+        };
+        let ty = IrType::Array(id);
+        let element = self.module.array_types[id as usize];
+        let IrType::Array(element_id) = element else {
+            unreachable!("only an array element is made of a new array");
+        };
+        let index_ty = IrType::Int(IntWidth::U64);
+        let held = self.spill(array, ty, span);
+        let array = self.emit(InstKind::Load(held), ty, span);
+        let count = self.emit(InstKind::ArrayLength(array), index_ty, span);
+        self.lower_clone_loop(count, span, |this, counter| {
+            let capacity = this.const_int_at(i128::from(length), index_ty, span);
+            let item = this.emit(
+                InstKind::ArrayNew {
+                    element_id,
+                    capacity,
+                },
+                element,
+                span,
+            );
+            let item = this.fill_with_arrays(item, element_id, inner, span);
+            let item = this.spill(item, element, span);
+            let receiver = this.emit(InstKind::Load(held), ty, span);
+            let index = this.emit(InstKind::Load(counter), index_ty, span);
+            let value = this.emit(InstKind::Load(item), element, span);
+            this.emit_effect(
+                InstKind::ArrayListStore {
+                    receiver,
+                    index,
+                    value,
+                },
+                span,
+            );
+        });
         self.emit(InstKind::Load(held), ty, span)
     }
 
@@ -34915,7 +34973,9 @@ impl<'a> FunctionLowering<'a> {
             return None;
         }
         let &ty = self.checked.expr_types.get(&call.span)?;
-        let ty = substitute_specialized_type(self.checked, ty, &self.type_substitution);
+        let mut ty = substitute_specialized_type(self.checked, ty, &self.type_substitution);
+        // The id the written types lower to, which a `T[n]` shares.
+        ty.base = self.checked.first_of_shape(ty.base);
         match (callee.name.as_str(), ty.base) {
             ("Array", Base::Array(id)) if !call.args.is_empty() => {
                 if call.args.len() == 1
@@ -34926,14 +34986,15 @@ impl<'a> FunctionLowering<'a> {
                     // its historical meaning as an empty array with room.
                     let capacity =
                         self.lower_expr_as(&call.args[0].value, IrType::Int(IntWidth::U64));
-                    return Some(self.emit(
+                    let array = self.emit(
                         InstKind::ArrayNew {
                             element_id: id,
                             capacity,
                         },
                         IrType::Array(id),
                         span,
-                    ));
+                    );
+                    return Some(self.fill_new_elements(array, id, span, span));
                 }
                 let element_ty = self.module.array_types[id as usize];
                 Some(self.lower_expanded_array(call.args.as_slice(), id, element_ty, span))

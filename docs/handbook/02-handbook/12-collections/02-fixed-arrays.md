@@ -20,6 +20,16 @@ length.
 
 Fixed size does not waive bounds checking in safe code.
 
+## Elements nobody wrote
+
+`T[n]` without a value and `Array<T>(n)` give every element the default of `T`:
+zero, `false`, the empty `String`, `null` for a nullable type, and for a `T[m]`
+a new array of its own. Any other type, such as a class, a `List` or an
+`Array<T>` of no fixed length, has no default, so both forms are refused for it:
+write the elements, or use a nullable element. A generic body cannot know that
+its `T` has a default, so it may not call `Array<T>(n)`; `Array<T?>(n)` and a
+length written as `0` are accepted.
+
 ## Taking an array as `T[n]`
 
 The same rule applies wherever a value meets a declared `T[n]`: a binding, an

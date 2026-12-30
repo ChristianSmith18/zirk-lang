@@ -236,18 +236,25 @@ fn json_codec_decode_code(
         let item = format!("__json_item_{id}");
         let converted = format!("__json_converted_{id}");
         let index = format!("__json_index_{id}");
-        let store = match reference.name.as_str() {
-            "Array" => {
-                output.push_str(&format!(
-                    "mut {target}: {ty} = Array(JSON.__codec_length(__json_document, {node}));\nmut {index}: Int32 = 0;\n"
-                ));
-                format!("{target}[{index}] = {converted};\n{index} += 1;\n")
-            }
-            collection => {
-                output.push_str(&format!("mut {target}: {ty} = {collection}();\n"));
-                format!("{target}.add({converted});\n")
-            }
+        // An array is made from a list once every element is decoded: a length
+        // alone cannot make one of a type without a default.
+        let gathered = format!("__json_gathered_{id}");
+        let target_owned = target.to_string();
+        let (holder, start) = if reference.name == "Array" {
+            let element = json_codec_type_source(&reference.arguments[0])?;
+            (
+                &gathered,
+                format!("mut {gathered}: List<{element}> = List();\n"),
+            )
+        } else {
+            let collection = &reference.name;
+            (
+                &target_owned,
+                format!("mut {target}: {ty} = {collection}();\n"),
+            )
         };
+        output.push_str(&start);
+        let store = format!("{holder}.add({converted});\n");
         output.push_str(&format!(
             "mut {item}: UInt64 = JSON.__codec_child(__json_document, {node});\nwhile {item} != 0 {{\n"
         ));
@@ -255,6 +262,9 @@ fn json_codec_decode_code(
         output.push_str(&format!(
             "{store}{item} = JSON.__codec_next(__json_document, {item});\n}}\n"
         ));
+        if reference.name == "Array" {
+            output.push_str(&format!("mut {target}: {ty} = Array(... {gathered});\n"));
+        }
         return Some(());
     }
 
@@ -1355,6 +1365,9 @@ pub struct CheckedProgram {
     /// Arrays taken into a position declared `T[n]`, by the span of the
     /// expression: `n`, and whether `T` has a default to fill with.
     pub array_fits: HashMap<Span, (u32, bool)>,
+    /// Where an allocation makes elements that are themselves `T[n]`: the
+    /// lengths of the new arrays each element gets, outermost first.
+    pub array_defaults: HashMap<Span, Vec<u32>>,
     /// Calls inside the bundled pipeline that lowering replaces.
     pub pipeline_intrinsics: HashSet<Span>,
     /// The resolved type of each `match` scrutinee, keyed by the match's span.
@@ -3100,6 +3113,7 @@ struct Checker<'a> {
     pipeline_calls: HashMap<Span, String>,
     iterable_adapters: HashMap<Span, Span>,
     array_fits: HashMap<Span, (u32, bool)>,
+    array_defaults: HashMap<Span, Vec<u32>>,
     has_fixed_lengths: bool,
     /// How many elements each array literal writes, where those are all of
     /// its elements.
@@ -4374,6 +4388,7 @@ impl<'a> Checker<'a> {
             pipeline_calls: HashMap::new(),
             iterable_adapters: HashMap::new(),
             array_fits: HashMap::new(),
+            array_defaults: HashMap::new(),
             has_fixed_lengths: false,
             counted_literals: HashMap::new(),
             lambda_contexts: HashMap::new(),
@@ -5651,6 +5666,7 @@ impl<'a> Checker<'a> {
             pipeline_calls: self.pipeline_calls,
             iterable_adapters: self.iterable_adapters,
             array_fits: self.array_fits,
+            array_defaults: self.array_defaults,
             has_fixed_lengths: self.has_fixed_lengths,
             canonical_shapes: HashMap::new(),
             pipeline_intrinsics: self.pipeline_intrinsics,
@@ -22170,6 +22186,23 @@ impl<'a> Checker<'a> {
             );
         }
 
+        if fixed_array
+            && stmt.init.is_none()
+            && let Some(size) = stmt.ty.as_ref().and_then(|t| t.fixed_size.as_ref())
+            && size.value > 0
+            && let Some(declared) = annotated
+            && let Base::Array(id) = declared.base
+        {
+            let element = self.array_types[id as usize];
+            let name = self.name(declared);
+            self.require_element_default(
+                element,
+                size.span,
+                format!("`{name}` cannot be declared without a value"),
+                "write the elements, or make the element type nullable",
+            );
+        }
+
         let binding_name = stmt.pattern.binding_name();
         let pattern_span = stmt.pattern.span();
 
@@ -27768,6 +27801,56 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// The value an element of `ty` holds when nobody wrote one, as the
+    /// lengths of the new arrays it is made of, outermost first: none for a
+    /// type whose default is a plain value. `None` when `ty` has no default,
+    /// so that nothing may create such an element.
+    fn element_default(&self, ty: Type) -> Option<Vec<u32>> {
+        if ty.has_default() {
+            return Some(Vec::new());
+        }
+        let (Base::Array(id), Some(length), false) = (ty.base, ty.length, ty.nullable) else {
+            return None;
+        };
+        let element = *self.array_types.get(id as usize)?;
+        let mut lengths = self.element_default(element)?;
+        lengths.insert(0, length);
+        Some(lengths)
+    }
+
+    /// Records that `span` allocates an array of `element` whose first values
+    /// nobody writes, or refuses it with `message` when there is no default.
+    fn require_element_default(
+        &mut self,
+        element: Type,
+        span: Span,
+        message: String,
+        help: &str,
+    ) -> bool {
+        if element.is_unknown() {
+            return true;
+        }
+        match self.element_default(element) {
+            Some(lengths) => {
+                if !lengths.is_empty() {
+                    self.array_defaults.insert(span, lengths);
+                }
+                true
+            }
+            None => {
+                let element = self.name(element);
+                self.error(
+                    codes::TYPE_MISMATCH,
+                    span,
+                    message,
+                    format!("there is nothing to fill with: `{element}` has no default value"),
+                    Some(help.to_string()),
+                );
+                false
+            }
+        }
+    }
+
     /// Takes an array into a position declared `T[length]`. A shorter one is
     /// copied into a new array of that length, the rest holding the default of
     /// `T`; a longer one is an error. Where the length of the source is not
@@ -27797,15 +27880,12 @@ impl<'a> Checker<'a> {
         {
             let element = self.array_types[id as usize];
             let wanted = self.name(expected);
-            if !element.has_default() && !element.is_unknown() {
-                let element = self.name(element);
-                self.error(
-                    codes::TYPE_MISMATCH,
-                    span,
-                    format!("an array of length {found} does not fit `{wanted}`"),
-                    format!("there is nothing to fill with: `{element}` has no default value"),
-                    Some(format!("give all {length} elements")),
-                );
+            if !self.require_element_default(
+                element,
+                span,
+                format!("an array of length {found} does not fit `{wanted}`"),
+                &format!("give all {length} elements"),
+            ) {
                 return;
             }
             let into = if literal { "" } else { " of a new array" };
@@ -27824,7 +27904,16 @@ impl<'a> Checker<'a> {
         if known == Some(length) {
             return;
         }
-        let fillable = self.array_types[id as usize].has_default();
+        let element = self.array_types[id as usize];
+        let fillable = match self.element_default(element) {
+            Some(lengths) => {
+                if !lengths.is_empty() {
+                    self.array_defaults.insert(span, lengths);
+                }
+                true
+            }
+            None => false,
+        };
         self.array_fits.insert(span, (length, fillable));
     }
 
@@ -35109,6 +35198,16 @@ impl<'a> Checker<'a> {
                     "`Array<T>` capacity must be an integer",
                     format!("found {}", self.name(capacity)),
                     None,
+                );
+            }
+            // Only a length written as zero makes no element.
+            if !matches!(&expr.args[0].value, Expr::Int(length) if length.value == 0) {
+                let name = self.name(element);
+                self.require_element_default(
+                    element,
+                    expr.span,
+                    format!("`Array<{name}>` cannot be made with a length alone"),
+                    "write the elements, or make the element type nullable",
                 );
             }
         } else {

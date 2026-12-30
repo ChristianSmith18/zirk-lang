@@ -1624,8 +1624,7 @@ fn show(item: Item): Void {
     else { stdout.println(item.to_string()); }
 }
 fn main(): Void {
-    mut array: Array<Item> = Array(1);
-    array[0] = Payload("array");
+    mut array: Array<Item> = [Payload("array")];
     mut list: List<Item> = List();
     list.add(Payload("list"));
     mut deque: Deque<Item> = Deque();

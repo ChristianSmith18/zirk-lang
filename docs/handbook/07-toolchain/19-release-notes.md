@@ -68,6 +68,7 @@ Fixed arrays:
   apart. A longer one is an error: a diagnostic, or `IndexOutOfBoundsError`
   where the length is known only as the program runs.
 - A fixed array that may be absent is written `T[n]?`.
+- `Array<T>(n)` and `T[n]` without a value need an element type with a default.
 
 Commands and permissions:
 

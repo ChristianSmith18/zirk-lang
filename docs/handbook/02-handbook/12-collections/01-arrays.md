@@ -16,7 +16,9 @@ mut also: Array<String>(8); // supported alternative
 ```
 
 The literal `[...]` infers the fixed length. `T[n]` and `Array<T>(n)` allocate
-`n` default-initialized elements. All forms produce a fixed-size array.
+`n` default-initialized elements, so both need an element type that
+[has a default](02-fixed-arrays.md#elements-nobody-wrote). All forms produce a
+fixed-size array.
 
 Range elements expand before that length is fixed, preserving source order:
 
