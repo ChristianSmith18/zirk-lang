@@ -48,6 +48,8 @@ share class FileResourceError implements Error {
     message(): String { return this.reason.to_string(); }
     code(): String { return "FILE_RESOURCE"; }
     cause(): Error? { return null; }
+
+    #override to_string(): String { return "FileResourceError(reason: " + this.reason.to_string() + ")"; }
 }
 
 share class OpenOptions {
