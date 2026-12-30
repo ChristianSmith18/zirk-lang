@@ -1455,6 +1455,17 @@ fn less_than_expression_is_not_misparsed_as_generic_call() {
 }
 
 #[test]
+fn a_later_parenthesized_comparison_does_not_make_an_earlier_one_a_generic_call() {
+    for source in ["a < b && c > (d)", "a < b || c > (d)", "a < b == c > (d)"] {
+        assert!(
+            matches!(expression(source), Expr::Binary(_)),
+            "`{source}` compares"
+        );
+    }
+    program("fn f(): Void { inmut x = a < b; inmut y = c > (d); }");
+}
+
+#[test]
 fn named_argument_shorthand_desugars_to_the_identifier_path() {
     for source in ["f(value:)", "object.method(value:)", "Type(value:)"] {
         let Expr::Call(call) = expression(source) else {

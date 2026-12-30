@@ -1,0 +1,17 @@
+import { stdout } from std.io;
+
+fn identity<T>(value: T): T {
+    return value;
+}
+
+inmut a = 1;
+inmut b = 2;
+inmut c = 3;
+inmut d = 4;
+inmut first = a < b;
+inmut second = c > (d);
+stdout.println(first);
+stdout.println(second);
+stdout.println(a < b && c > (d - 5));
+stdout.println(a < b || identity<Int32>(c) > (d));
+stdout.println(identity<List<List<Int32>>>([[a]])[0][0] < b);
