@@ -4783,9 +4783,10 @@ impl<'a> Parser<'a> {
     /// Whether the tokens ahead start a lambda rather than a parenthesized
     /// expression.
     ///
-    /// Both begin with `(`, and only the matching `)` followed by `:` tells
-    /// them apart — the return type is mandatory, which is what makes this
-    /// decidable with a scan instead of backtracking.
+    /// Both begin with `(`, and only the matching `)` followed by `:` or `=>`
+    /// tells them apart, which a scan decides without backtracking. Neither
+    /// follows a parenthesized expression: the arms of a `match` are read as
+    /// patterns, not expressions.
     fn at_lambda(&self) -> bool {
         if !matches!(self.peek(), TokenKind::LParen) {
             return false;
@@ -4802,7 +4803,7 @@ impl<'a> Parser<'a> {
                     if depth == 0 {
                         return matches!(
                             self.tokens.get(i + 1).map(|t| &t.kind),
-                            Some(TokenKind::Colon)
+                            Some(TokenKind::Colon | TokenKind::FatArrow)
                         );
                     }
                 }
@@ -4822,8 +4823,11 @@ impl<'a> Parser<'a> {
         let params = self.parse_params(false, true);
         self.expect(&TokenKind::RParen, "to close the lambda parameters");
 
-        self.expect(&TokenKind::Colon, "before the lambda return type");
-        let return_type = self.parse_type()?;
+        let return_type = if self.eat(&TokenKind::Colon) {
+            self.parse_type()?
+        } else {
+            TypeRef::new("Unknown", self.tokens[self.pos - 1].span)
+        };
 
         self.expect(&TokenKind::FatArrow, "before the lambda body");
 

@@ -3406,3 +3406,16 @@ fn an_imported_alias_that_is_also_a_class_name_is_still_the_function() {
     assert!(!output.status.success(), "{stderr}");
     assert!(stderr.contains("E0430"), "{stderr}");
 }
+
+#[test]
+fn a_lambda_whose_types_nothing_gives_is_rejected() {
+    let path = corpus("invalid").join("lambda_without_context.zrk");
+    let (success, _, stderr) = zirk_check(&path, "lambda_without_context");
+
+    assert!(!success);
+    assert!(
+        stderr.contains("cannot infer the type of `x`")
+            && stderr.contains("cannot infer the result of this lambda"),
+        "got: {stderr}"
+    );
+}

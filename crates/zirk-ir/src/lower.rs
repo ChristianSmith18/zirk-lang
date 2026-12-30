@@ -44392,10 +44392,8 @@ impl<'a> FunctionLowering<'a> {
             // Before the next arm: asking `is_callable_call` twice would type
             // a chain of calls twice per link.
             ast::Expr::Call(e) if matches!(&*e.callee, ast::Expr::Lambda(_)) => {
-                let ast::Expr::Lambda(lambda) = &*e.callee else {
-                    unreachable!("matched above")
-                };
-                self.ir_type_from_ref(&lambda.return_type)
+                let info = &self.checked.lambdas[&e.callee.span()];
+                self.ir_type(self.checked.fn_types[info.fn_type as usize].returns)
             }
             ast::Expr::Call(e) if self.is_callable_call(e) => {
                 let callee_type = self.type_of(&e.callee, e.callee.span());
