@@ -16525,8 +16525,16 @@ impl<'a> Checker<'a> {
         let mut nullable = false;
         let mut bases = Vec::new();
         let mut charged = 0;
+        // Paths that agree on the length of a `T[n]` still know it.
+        let mut length = None;
         for ty in types {
             nullable |= ty.nullable;
+            if !matches!(ty.base, Base::Null | Base::Never) {
+                length = match length {
+                    None => Some(ty.length),
+                    Some(seen) => Some(seen.filter(|_| seen == ty.length)),
+                };
+            }
             match ty.base {
                 Base::Null => nullable = true,
                 Base::Never => {}
@@ -16564,7 +16572,7 @@ impl<'a> Checker<'a> {
             base,
             nullable,
             borrowed_scope: None,
-            length: None,
+            length: length.flatten(),
         }
     }
 
