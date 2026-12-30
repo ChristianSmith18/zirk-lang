@@ -3385,3 +3385,28 @@ main();
         "4\n4 four\nA!\nB!\n",
     );
 }
+
+#[test]
+fn objects_unions_and_generic_classes_have_a_text_form() {
+    assert_parity(
+        "text_of_objects_and_unions",
+        r#"
+import { stdout } from std.io;
+class Box<T> { construct() {} }
+fn main(): Void {
+    inmut object: Object = { a: 1 };
+    stdout.println(object);
+    stdout.println("{object}");
+    stdout.println(object.to_string());
+    inmut either: Int32 | String = 3;
+    stdout.println(either);
+    stdout.println("{either}");
+    stdout.println(either.to_string());
+    stdout.println(Box<Int32>());
+    stdout.println("{Box<String>()}");
+}
+main();
+"#,
+        "{a: 1}\n{a: 1}\n{a: 1}\n3\n3\n3\nBox()\nBox()\n",
+    );
+}
