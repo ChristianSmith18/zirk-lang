@@ -201,6 +201,12 @@ fn lower_reporting(program: &ast::Program, checked: &CheckedProgram, report: boo
         }
     }
     materialize_generic_class_bodies(program, &mut checked);
+    if (0..checked.generic_instances.len()).any(|index| beyond_instance_limits(&checked, index)) {
+        return Module {
+            too_many_instances: true,
+            ..Module::default()
+        };
+    }
     let specialized: Vec<ClassType> = checked
         .generic_instances
         .clone()
@@ -3437,7 +3443,7 @@ fn materialize_generic_class_bodies(program: &ast::Program, checked: &mut Checke
     // Materializing one body can intern further instances, so the length is
     // read again on every pass.
     let mut index = 0;
-    while index < checked.generic_instances.len() {
+    while index < checked.generic_instances.len() && !beyond_instance_limits(checked, index) {
         let instance = checked.generic_instances[index].clone();
         index += 1;
         if instance_names_parameter(checked, index - 1) {
@@ -4243,6 +4249,11 @@ fn specialize_generic_static_methods(
         if method_info.is_static != call.is_static_method || method_info.type_params.is_empty() {
             continue;
         }
+        // A method of an instance of a generic class is compiled for that
+        // instance, by `specialize_generic_class_methods`.
+        if !method_info.is_static && !class_info.type_params.is_empty() {
+            continue;
+        }
         let Some(arguments) = method_info
             .type_params
             .iter()
@@ -4317,6 +4328,31 @@ fn generic_method_symbol(class: &str, method: &str, arguments: &[Type], is_stati
         },
         hasher.finish()
     )
+}
+
+/// How many instantiations of generic classes one program may ask for, and how
+/// many may be written one inside another. The checker rejects the cycles that
+/// grow without end; this stops lowering should one get past it.
+const MAX_GENERIC_INSTANCES: usize = 16_384;
+const MAX_GENERIC_DEPTH: u32 = 64;
+
+/// Whether the instance at `index` goes beyond those limits.
+fn beyond_instance_limits(checked: &CheckedProgram, index: usize) -> bool {
+    fn depth(checked: &CheckedProgram, ty: Type, left: u32) -> bool {
+        let Base::Instance(id) = ty.base else {
+            return false;
+        };
+        left == 0
+            || checked.generic_instances[id as usize]
+                .args
+                .iter()
+                .any(|&argument| depth(checked, argument, left - 1))
+    }
+    index >= MAX_GENERIC_INSTANCES
+        || checked.generic_instances[index]
+            .args
+            .iter()
+            .any(|&argument| depth(checked, argument, MAX_GENERIC_DEPTH))
 }
 
 /// The calls written inside `span`.
@@ -4397,6 +4433,9 @@ fn specialize_generic_functions(
             let Some(instance) = checked.generic_instances.get(next_instance).cloned() else {
                 break;
             };
+            if beyond_instance_limits(checked, next_instance) {
+                break;
+            }
             next_instance += 1;
             if !instance_names_parameter(checked, next_instance - 1)
                 && let Some(declaration) = classes.get(&instance.class)
@@ -27332,16 +27371,23 @@ impl<'a> FunctionLowering<'a> {
             .generic_call_substitutions
             .get(&span)
             .filter(|call| call.is_static_method && call.owner_class == Some(method.owner));
-        let arguments = generic.and_then(|call| {
+        // The arguments written in a generic body name its own parameters.
+        let substitution: HashMap<u32, Type> = generic
+            .into_iter()
+            .flat_map(|call| &call.substitutions)
+            .map(|(&parameter, &argument)| {
+                let argument =
+                    substitute_specialized_type(self.checked, argument, &self.type_substitution);
+                (parameter, argument)
+            })
+            .collect();
+        let arguments = generic.and_then(|_| {
             method
                 .type_params
                 .iter()
-                .map(|parameter| call.substitutions.get(parameter).copied())
+                .map(|parameter| substitution.get(parameter).copied())
                 .collect::<Option<Vec<_>>>()
         });
-        let substitution: HashMap<u32, Type> = generic
-            .map(|call| call.substitutions.clone())
-            .unwrap_or_default();
         let returns = self
             .checked
             .result_projections
@@ -27349,6 +27395,7 @@ impl<'a> FunctionLowering<'a> {
             .copied()
             .or_else(|| self.checked.expr_types.get(&span).copied())
             .filter(|ty| !ty.is_unknown())
+            .map(|ty| substitute_specialized_type(self.checked, ty, &substitution))
             .map(|ty| self.ir_type(ty))
             .unwrap_or_else(|| self.ir_type(method.returns));
         let params: Vec<_> = method

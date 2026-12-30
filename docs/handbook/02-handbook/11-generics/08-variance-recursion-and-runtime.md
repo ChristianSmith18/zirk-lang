@@ -26,6 +26,11 @@ enum Tree<T> {
 }
 ```
 
+Generic code may use itself only at the same type arguments, or at arguments
+that stop growing. A cycle of functions, classes, or methods that wraps its own
+type parameter at each step, such as `grow<T>` calling `grow<Box<T>>`, would
+need endless instantiations and is rejected.
+
 The compiler checks a body once using only declared constraints. Packages keep
 portable typed IR; a final build may monomorphize and safely share equivalent
 machine code. Runtime identity remains complete, so `List<Int>` and

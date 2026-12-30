@@ -7,7 +7,7 @@ fn maybe<T>(value: T?): T? { return value; }
 fn twice<T>(value: T): T { return same<T>(same(value)); }
 
 class Tag<T> {
-    public construct() {}
+    public construct() { }
     public read(value: T): T { return twice<T>(value); }
     public head(value: T): T { return first<T>(wrap<T>(value)); }
     public maybe_read(value: T?): T? { return maybe<T>(value); }
@@ -20,7 +20,7 @@ class Tag<T> {
 }
 
 class Plain {
-    public construct() {}
+    public construct() { }
     public own<U>(value: U): U { return twice<U>(value); }
     public static shared<U>(value: U): U { return first(wrap<U>(value)); }
 }

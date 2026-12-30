@@ -15,7 +15,9 @@ inmut pair: Pair<String, Int32> = { first: "Ada", second: 37 };
 
 A `static` method has no instance, so it knows the type parameters of its class
 only when its parameters or return type name them. Otherwise its body cannot
-name them; give the method a type parameter of its own instead.
+name them; give the method a type parameter of its own instead. A call from
+outside the class cannot supply the class's type arguments, so it can use only a
+`static` method whose signature does not name them.
 
 A trailing type parameter may declare a default with `=`, used when the
 argument is omitted or written as an empty argument list:

@@ -23,6 +23,19 @@ pub struct IrError {
     pub lock_view_boundary: Option<Span>,
 }
 
+impl IrError {
+    /// The rejection of a module lowering did not finish building.
+    fn too_many_instances() -> Self {
+        IrError {
+            function: "generic classes".into(),
+            detail: "the program asks for more instantiations of generic classes than \
+                     the compiler allows"
+                .into(),
+            lock_view_boundary: None,
+        }
+    }
+}
+
 impl std::fmt::Display for IrError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "in `{}`: {}", self.function, self.detail)
@@ -46,6 +59,9 @@ pub fn verify_functions(
     module: &Module,
     function_names: &std::collections::HashSet<String>,
 ) -> Result<(), Vec<IrError>> {
+    if module.too_many_instances {
+        return Err(vec![IrError::too_many_instances()]);
+    }
     let mut errors = Vec::new();
 
     verify_module_layouts(module, &mut errors);

@@ -474,6 +474,74 @@ fn a_static_method_that_receives_no_class_type_argument_cannot_name_it() {
 }
 
 #[test]
+fn growth_through_a_generic_class_is_rejected() {
+    let stderr = rejection_of(
+        "growth-through-a-class",
+        "class Box<T> {\n\
+         public construct(public value: T) {}\n\
+         public more(n: Int32): Int32 { return grow<Box<T>>(Box<T>(this.value), n); }\n\
+         }\n\
+         fn grow<T>(value: T, n: Int32): Int32 {\n\
+         if n <= 0 { return 0; }\n\
+         return 1 + Box<T>(value).more(n - 1);\n\
+         }\n\
+         inmut x = grow<Int32>(1, 3);\n",
+    );
+
+    assert!(stderr.contains("type-growing specialization"), "{stderr}");
+}
+
+#[test]
+fn growth_through_a_generic_method_is_rejected() {
+    let stderr = rejection_of(
+        "growth-through-a-method",
+        "class Box<T> {\n\
+         public construct(public value: T) {}\n\
+         public own<U>(other: U, n: Int32): Int32 {\n\
+         if n <= 0 { return 0; }\n\
+         return this.own<Box<U>>(Box<U>(other), n - 1);\n\
+         }\n\
+         }\n\
+         inmut x = Box<Int32>(1).own<Int32>(2, 3);\n",
+    );
+
+    assert!(stderr.contains("type-growing specialization"), "{stderr}");
+}
+
+#[test]
+fn a_static_method_names_only_the_class_parameters_its_signature_does() {
+    let stderr = rejection_of(
+        "static-partial-signature",
+        "class Pair<K, V> {\n\
+         public construct() {}\n\
+         public static some(key: K): Void { mut v: V? = null; }\n\
+         }\n",
+    );
+
+    assert!(
+        stderr.contains("static method `some` has no type argument for its class"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn a_static_call_that_cannot_supply_a_class_argument_says_so() {
+    let stderr = rejection_of(
+        "static-call-from-outside",
+        "class Box<T> {\n\
+         public construct() {}\n\
+         public static same(value: T): T { return value; }\n\
+         }\n\
+         inmut x = Box.same(2);\n",
+    );
+
+    assert!(
+        stderr.contains("a call from outside the class cannot supply `T`"),
+        "{stderr}"
+    );
+}
+
+#[test]
 fn a_strict_value_is_not_modified_through_an_optional_call() {
     let stderr = rejection_of(
         "optional-call-on-strict",
