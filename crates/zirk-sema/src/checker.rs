@@ -29,6 +29,7 @@ mod contract_defaults;
 mod equality;
 mod explicit_type_args;
 mod failure_text;
+mod lambda_context;
 mod loop_flow;
 mod native_memory;
 mod strict_flow;
@@ -2751,6 +2752,12 @@ struct HeldWalk {
 type KeyofMemo = RefCell<HashMap<(Type, Option<Type>, Option<u32>), Type>>;
 
 struct Checker<'a> {
+    /// The parameter and result types the context gives the lambda at a span,
+    /// where no callable type of its own says them.
+    lambda_contexts: HashMap<Span, (Vec<Type>, Type)>,
+    /// The argument types of a lambda written where it is called, by its span,
+    /// between typing its parameters and checking the call.
+    called_lambda_arguments: HashMap<Span, Vec<Type>>,
     sources: &'a mut SourceMap,
     sink: &'a mut DiagnosticSink,
     project_global_specs: Vec<ProjectGlobalSpec>,
@@ -4159,6 +4166,8 @@ impl<'a> Checker<'a> {
             piped_call: None,
             pipeline_calls: HashMap::new(),
             iterable_adapters: HashMap::new(),
+            lambda_contexts: HashMap::new(),
+            called_lambda_arguments: HashMap::new(),
             pipeline_intrinsics: HashSet::new(),
             generic_call_owners: HashMap::new(),
             ambiguous_imports: HashMap::new(),
@@ -16718,6 +16727,10 @@ impl<'a> Checker<'a> {
         }
         self.throw_from_callback(callback, callback_argument, &api);
         self.mutex_callbacks.push((lambda.span, api));
+        if signature.returns.borrowed_scope().is_some() {
+            self.borrowed_view_escape(lambda.span, "returned by the operation that lends it");
+            return Some(Type::UNKNOWN);
+        }
         Some(signature.returns)
     }
 
@@ -28863,6 +28876,7 @@ impl<'a> Checker<'a> {
                     self.expected_type = expected.filter(|ty| {
                         self.result_type_arguments(*ty).is_some()
                             || matches!(ty.without_null().base, Base::EnumInstance(_))
+                            || lambda_context::needs_context(e)
                     });
                     let ty = self.check_expr(e);
                     self.expected_type = saved_expected;
@@ -32310,23 +32324,20 @@ impl<'a> Checker<'a> {
         let enclosing_function = self.current_function.replace(expr.span);
         self.lambda_depth += 1;
         self.callable_spans.insert(expr.span);
-        let contextual_params = self.expected_type.and_then(|expected| {
-            let Base::Function(id) = expected.without_null().base else {
+        let context = self.lambda_contexts.remove(&expr.span).or_else(|| {
+            let Base::Function(id) = self.expected_type?.without_null().base else {
                 return None;
             };
-            self.fn_types
-                .get(id as usize)
-                .map(|function| function.params.clone())
+            let function = self.fn_types.get(id as usize)?;
+            Some((function.params.clone(), function.returns))
         });
+        let contextual_returns = context.as_ref().map(|(_, returns)| *returns);
+        let contextual_params = context.map(|(params, _)| params);
         let mut params: Vec<ParamInfo> = expr
             .params
             .iter()
             .map(|parameter| {
-                let contextually_typed = parameter.ty.name == "Unknown"
-                    && parameter.ty.arguments.is_empty()
-                    && parameter.ty.union_with.is_empty()
-                    && parameter.ty.intersection_with.is_empty();
-                if contextually_typed {
+                if parameter.ty.omitted {
                     ParamInfo {
                         name: parameter.name.name.clone(),
                         ty: Type::UNKNOWN,
@@ -32345,16 +32356,17 @@ impl<'a> Checker<'a> {
             for ((parameter, info), contextual) in
                 expr.params.iter().zip(&mut params).zip(contextual_params)
             {
-                if parameter.ty.name == "Unknown"
-                    && parameter.ty.arguments.is_empty()
-                    && parameter.ty.union_with.is_empty()
-                    && parameter.ty.intersection_with.is_empty()
-                {
+                if parameter.ty.omitted {
                     info.ty = contextual;
                 }
             }
         }
-        let returns = self.resolve_type(&expr.return_type);
+        let return_omitted = expr.return_type.omitted;
+        let mut returns = if return_omitted {
+            contextual_returns.unwrap_or(Type::UNKNOWN)
+        } else {
+            self.resolve_type(&expr.return_type)
+        };
         let is_service_callback = std::mem::take(&mut self.pending_service_callback)
             && params.len() == 1
             && params[0].ty == Type::SERVICE_CONTEXT
@@ -32394,6 +32406,8 @@ impl<'a> Checker<'a> {
         // literal directly initializing the pre-declared binding consumes
         // this.
         let own_recursive_binding = self.recursive_binding.take();
+
+        self.require_lambda_types(expr, &mut params, usize::from(is_mutex_view));
 
         for (param, info) in expr.params.iter().zip(&params) {
             if let Some(default) = &param.default {
@@ -32440,6 +32454,10 @@ impl<'a> Checker<'a> {
         let enclosing_pending_throws = std::mem::take(&mut self.pending_throws);
         let enclosing_catch_type = self.catch_type.take();
         match &*expr.body {
+            // Nothing around it fixes the result: it is the body's own type.
+            LambdaBody::Expr(e) if return_omitted && returns.is_unknown() => {
+                returns = self.infer_lambda_result(expr, e);
+            }
             LambdaBody::Expr(e) => {
                 let saved_expected = self.expected_type;
                 self.expected_type = Some(returns);
@@ -32448,6 +32466,9 @@ impl<'a> Checker<'a> {
                 self.expect_assignable(returns, actual, e.span(), "the lambda body");
             }
             LambdaBody::Block(b) => {
+                if return_omitted && returns.is_unknown() {
+                    self.require_written_result(expr);
+                }
                 let always_returns = self.check_block(b);
                 if returns != Type::VOID && !returns.is_unknown() && !always_returns {
                     let name = self.name(returns);
@@ -36096,7 +36117,7 @@ impl<'a> Checker<'a> {
                     self.sequence_wrong_arity(expr, "map", 1);
                     return Some(Type::UNKNOWN);
                 }
-                let callback = self.check_expr(&expr.args[0].value);
+                let callback = self.check_callback(&expr.args[0].value, &[element], Type::UNKNOWN);
                 let Some(result) =
                     self.check_sequence_callback(callback, &[element], &expr.args[0].value, "map")
                 else {
@@ -36127,7 +36148,7 @@ impl<'a> Checker<'a> {
                     self.sequence_wrong_arity(expr, "filter", 1);
                     return Some(Type::UNKNOWN);
                 }
-                let callback = self.check_expr(&expr.args[0].value);
+                let callback = self.check_callback(&expr.args[0].value, &[element], Type::BOOLEAN);
                 let result = self.check_sequence_callback(
                     callback,
                     &[element],
@@ -36150,7 +36171,7 @@ impl<'a> Checker<'a> {
                     self.sequence_wrong_arity(expr, "for_each", 1);
                     return Some(Type::VOID);
                 }
-                let callback = self.check_expr(&expr.args[0].value);
+                let callback = self.check_callback(&expr.args[0].value, &[element], Type::VOID);
                 let result = self.check_sequence_callback(
                     callback,
                     &[element],
@@ -36171,7 +36192,8 @@ impl<'a> Checker<'a> {
                     return Some(Type::UNKNOWN);
                 }
                 let identity = self.check_expr(&expr.args[0].value);
-                let callback = self.check_expr(&expr.args[1].value);
+                let callback =
+                    self.check_callback(&expr.args[1].value, &[identity, element], identity);
                 let result = self.check_sequence_callback(
                     callback,
                     &[identity, element],
@@ -36651,7 +36673,7 @@ impl<'a> Checker<'a> {
                     self.sequence_wrong_arity(expr, "map", 1);
                     return Some(Type::UNKNOWN);
                 }
-                let callback = self.check_expr(&expr.args[0].value);
+                let callback = self.check_callback(&expr.args[0].value, &[element], Type::UNKNOWN);
                 let result =
                     self.check_sequence_callback(callback, &[element], &expr.args[0].value, "map")?;
                 self.intern_array_type(result);
@@ -37939,6 +37961,7 @@ impl<'a> Checker<'a> {
     fn check_written_call(&mut self, expr: &CallExpr, expected: Option<Type>) -> Type {
         self.record_pipeline_intrinsic(expr);
         let expected = self.written_construction_type(expr).or(expected);
+        self.type_called_lambda(expr);
         if let Some(ty) = self.check_testing_call(expr) {
             return ty;
         }
@@ -40965,14 +40988,20 @@ impl<'a> Checker<'a> {
 
         let fn_type = self.fn_types[id as usize].clone();
         let fixed = fn_type.variadic.unwrap_or(fn_type.params.len());
-        let mut arguments = Vec::with_capacity(expr.args.len());
-        for (index, arg) in expr.args.iter().enumerate() {
+        let checked = match &*expr.callee {
+            Expr::Lambda(lambda) => self.called_lambda_arguments.remove(&lambda.span),
+            _ => None,
+        };
+        let mut arguments = checked.unwrap_or_else(|| Vec::with_capacity(expr.args.len()));
+        for (index, arg) in expr.args.iter().enumerate().skip(arguments.len()) {
             // A collection literal takes the collection the parameter names.
             let collection = (index < fixed && matches!(arg.value, Expr::Collection(_)))
                 .then(|| fn_type.params[index])
                 .filter(|ty| matches!(ty.base, Base::Array(_) | Base::List(_)));
+            let lambda = (index < fixed && lambda_context::needs_context(&arg.value))
+                .then(|| fn_type.params[index]);
             let previous_expected = self.expected_type;
-            self.expected_type = collection.or(previous_expected);
+            self.expected_type = collection.or(lambda).or(previous_expected);
             arguments.push(self.check_expr(&arg.value));
             self.expected_type = previous_expected;
         }
@@ -41556,8 +41585,8 @@ impl<'a> Checker<'a> {
         // arguments. In particular, an `Ok<T>(value)` constructor seeded by
         // an expected `Result<Result<U,E>, F>` must preserve its `Result<U,E>`
         // payload instead of projecting it before generic inference begins.
-        let slots = self.match_arguments(expr, signature, &seed);
-        let substitution = self.infer_type_params(expr.span, &name, signature, &slots, seed, None);
+        let mut slots = self.match_arguments(expr, signature, &seed);
+        let substitution = self.infer_type_params(expr, &name, signature, &mut slots, seed, None);
         if !signature.type_params.is_empty()
             && !self.failed_open_template_calls.contains(&expr.span)
         {
@@ -41914,10 +41943,10 @@ impl<'a> Checker<'a> {
     /// than choose an arbitrary solution".
     fn infer_type_params(
         &mut self,
-        call_span: Span,
+        expr: &CallExpr,
         name: &str,
         signature: &Signature,
-        slots: &[ArgSlot],
+        slots: &mut [ArgSlot],
         seed: HashMap<u32, Type>,
         expected: Option<Type>,
     ) -> HashMap<u32, Type> {
@@ -41925,6 +41954,7 @@ impl<'a> Checker<'a> {
             return HashMap::new();
         }
 
+        let call_span = expr.span;
         let mut substitution: HashMap<u32, Type> = seed;
         let mut open_template_argument_spans: HashMap<u32, Span> = HashMap::new();
         if let Some(expected) = expected.filter(|expected| !expected.is_unknown()) {
@@ -41996,6 +42026,8 @@ impl<'a> Checker<'a> {
                 );
             }
         }
+
+        self.type_deferred_lambdas(expr, signature, slots, &mut substitution);
 
         let invalid_open_keys = self.resolve_deferred_indexed_accesses(
             signature,
@@ -42778,12 +42810,24 @@ impl<'a> Checker<'a> {
             // An unannotated callback that mentions a deferred `T[K]` cannot
             // be checked until ordinary and event-key inference have solved
             // that indexed type. Its slot is checked after substitution.
+            // A lambda with types left out waits for the parameter's type too.
             let deferred_indexed_lambda = matches!(arg.value, Expr::Lambda(_))
                 && parameter_index
                     .and_then(|index| signature.params.get(index))
-                    .is_some_and(|parameter| self.has_deferred_indexed_callback_type(parameter.ty));
+                    .is_some_and(|parameter| {
+                        self.has_deferred_indexed_callback_type(parameter.ty)
+                            || (lambda_context::needs_context(&arg.value)
+                                && !parameter.variadic
+                                && matches!(parameter.ty.base, Base::Function(_)))
+                    });
             let mut ty = if deferred_indexed_lambda {
                 Type::UNKNOWN
+            } else if let Some(element) = parameter_index
+                .and_then(|index| signature.params.get(index))
+                .filter(|parameter| parameter.variadic)
+                .map(|parameter| parameter.ty)
+            {
+                self.check_expecting(&arg.value, element)
             } else {
                 self.check_expr(&arg.value)
             };
