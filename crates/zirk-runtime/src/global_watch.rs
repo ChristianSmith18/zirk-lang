@@ -66,7 +66,7 @@ fn remove_subscription(hub: &mut Hub, global: usize, token: u64) -> bool {
     };
     hub.tokens.remove(&token);
     unsafe {
-        crate::channel::zirk_rt_chan_close(subscription.channel as *mut c_void);
+        crate::channel::close(subscription.channel as *mut c_void);
         crate::collector::zirk_rt_global_root_remove(subscription.root);
     }
     true
@@ -90,7 +90,7 @@ pub unsafe extern "C" fn zirk_rt_global_watch_reset(global: *mut c_void) {
     for (token, subscription) in state.subscriptions {
         hub.tokens.remove(&token);
         unsafe {
-            crate::channel::zirk_rt_chan_close(subscription.channel as *mut c_void);
+            crate::channel::close(subscription.channel as *mut c_void);
             crate::collector::zirk_rt_global_root_remove(subscription.root);
         }
     }
@@ -191,14 +191,11 @@ pub unsafe extern "C" fn zirk_rt_global_watch_publish(
             continue;
         }
         let result = unsafe {
-            crate::channel::zirk_rt_chan_try_send(
-                subscription.channel as *mut c_void,
-                bytes.as_ptr(),
-            )
+            crate::channel::try_send(subscription.channel as *mut c_void, bytes.as_ptr())
         };
         if result != crate::channel::CHAN_SENT {
             subscription.lagged = true;
-            unsafe { crate::channel::zirk_rt_chan_close(subscription.channel as *mut c_void) };
+            unsafe { crate::channel::close(subscription.channel as *mut c_void) };
         }
     }
     revision
@@ -224,9 +221,8 @@ pub unsafe extern "C" fn zirk_rt_global_watch_next(token: u64, destination: *mut
     let Some(subscription) = state.subscriptions.get_mut(&token) else {
         return GLOBAL_WATCH_CLOSED;
     };
-    let result = unsafe {
-        crate::channel::zirk_rt_chan_try_recv(subscription.channel as *mut c_void, destination)
-    };
+    let result =
+        unsafe { crate::channel::try_recv(subscription.channel as *mut c_void, destination) };
     if result == crate::channel::CHAN_RECEIVED {
         return GLOBAL_WATCH_RECEIVED;
     }

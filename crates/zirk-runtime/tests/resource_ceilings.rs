@@ -8,13 +8,20 @@ use std::ffi::c_void;
 use zirk_runtime::{
     AdmissionError, BACKGROUND_JOB_CAPACITY, BackgroundJobId, BackgroundSupervisor, CHAN_FULL,
     CHAN_SENT, DEFAULT_UNBOUNDED_LIMIT, zirk_rt_chan_len, zirk_rt_chan_new, zirk_rt_chan_try_send,
-    zirk_rt_init, zirk_rt_pop_frame, zirk_rt_push_frame,
+    zirk_rt_init, zirk_rt_pop_frame, zirk_rt_push_frame, zirk_rt_run_main,
 };
 
 #[test]
 fn growable_channel_rejects_exactly_the_first_value_over_its_default_limit() {
     // SAFETY: runtime initialization is required before allocating a channel.
     unsafe { zirk_rt_init() };
+    // Channel operations belong to a task.
+    // SAFETY: the entry point takes no arguments and returns normally.
+    unsafe { zirk_rt_run_main(fill_past_the_limit) };
+}
+
+extern "C-unwind" fn fill_past_the_limit() {
+    // SAFETY: the layout describes one byte with no references.
     let channel = unsafe {
         zirk_rt_chan_new(
             usize::MAX,

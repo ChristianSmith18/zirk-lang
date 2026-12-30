@@ -5648,6 +5648,25 @@ mod tests {
         assert!(!stderr.contains("panicked"), "unexpected stderr: {stderr}");
     }
 
+    #[test]
+    fn channel_operations_need_a_task() {
+        let stderr = fatal_child("executor::tests::channel_operations_need_a_task", || {
+            run(|| {
+                // The check comes before the channel is looked at.
+                std::thread::spawn(|| unsafe {
+                    crate::channel::zirk_rt_chan_try_send(std::ptr::null_mut(), std::ptr::null())
+                })
+                .join()
+                .unwrap();
+                0
+            });
+        });
+        assert!(
+            stderr.contains("fatal error: this operation needs a task"),
+            "unexpected stderr: {stderr}"
+        );
+    }
+
     /// Runs `body` in a child process that must end with a fatal error, and
     /// answers what it wrote to stderr.
     fn fatal_child(test: &str, body: impl FnOnce()) -> String {
