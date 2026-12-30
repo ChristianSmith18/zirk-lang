@@ -1,0 +1,36 @@
+made made x
+made made y
+timeout
+waited: boom
+value value early
+released inner
+released other
+timeout
+caught: boom
+released one
+released two
+caught: boom
+caught: boom
+from the caller: boom
+waited: boom
+waited: boom
+block goes on
+caught: boom
+released one
+released two
+caught: boom
+caught: boom
+from the caller: boom
+waited: boom
+waited: boom
+block goes on
+caught: boom
+released one
+released two
+caught: boom
+caught: boom
+from the caller: boom
+waited: boom
+waited: boom
+block goes on
+done

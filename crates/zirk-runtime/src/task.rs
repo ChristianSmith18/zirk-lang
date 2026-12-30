@@ -332,6 +332,9 @@ pub struct TaskControlBlock {
     /// Set by `await` when it takes `outcome`; a second `await` is a fatal
     /// use-after-consume.
     pub result_consumed: bool,
+    /// A `wait` raised what this task threw, so the failure is the waiter's
+    /// and no longer the scope's.
+    pub failure_delivered: bool,
     /// The program was never given the handle of this task, so nothing can ask
     /// for its outcome once it ends.
     pub unheld: bool,
@@ -377,6 +380,7 @@ impl TaskControlBlock {
             outcome: None,
             completion_sequence: None,
             result_consumed: false,
+            failure_delivered: false,
             unheld: false,
             waiter: None,
             wait: WaitReason::None,

@@ -95,6 +95,7 @@ const EXCLUDED: &[(&str, &str)] = &[
         "managed completion outcomes",
     ),
     ("concurrent_settled_success", "managed completion outcomes"),
+    ("concurrent_binding_failure", "timers"),
     ("concurrent_sibling_failure", "timers"),
     ("concurrent_spawn_loop", "structured concurrency"),
     ("concurrent_task_capacity_ceiling", "structured concurrency"),
