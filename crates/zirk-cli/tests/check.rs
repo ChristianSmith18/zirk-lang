@@ -417,11 +417,13 @@ fn a_type_parameter_satisfies_only_what_its_bounds_promise() {
          contract Other { other(): String; }\n\
          fn label<T from Named>(value: T): String { return value.name(); }\n\
          fn unbounded<U>(value: U): String { return label(value); }\n\
-         fn unrelated<V from Other>(value: V): String { return label<V>(value); }\n",
+         fn unrelated<V from Other>(value: V): String { return label<V>(value); }\n\
+         fn nullable<W from Named?>(value: W): String { return label(value); }\n",
     );
 
     assert!(stderr.contains("`U` does not satisfy `T`"), "{stderr}");
     assert!(stderr.contains("`V` does not satisfy `T`"), "{stderr}");
+    assert!(stderr.contains("`W` does not satisfy `T`"), "{stderr}");
 }
 
 #[test]

@@ -36,6 +36,14 @@ fn tagged<T from Titled>(value: T): String {
     return tag.read(value);
 }
 
+fn either<T from Named?>(value: T): String {
+    return "either";
+}
+
+fn optional<T from Titled>(value: T): String {
+    return either(value);
+}
+
 fn chain<T from Titled>(value: T): String {
     return narrower<T>(value) + twice(value);
 }
@@ -44,3 +52,4 @@ stdout.println(twice(Person()));
 stdout.println(narrower(Person()));
 stdout.println(tagged(Person()));
 stdout.println(chain(Person()));
+stdout.println(optional(Person()));

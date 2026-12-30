@@ -19312,6 +19312,9 @@ impl<'a> Checker<'a> {
     /// Whether the contract `bound` names adopts the contract `target`
     /// names, so that whatever satisfies the first satisfies the second.
     fn contract_inherits(&self, bound: Type, target: Type) -> bool {
+        if bound.nullable && !target.nullable {
+            return false;
+        }
         let Base::Contract(target) = target.base else {
             return false;
         };
