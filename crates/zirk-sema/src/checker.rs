@@ -1341,6 +1341,9 @@ pub struct CheckedProgram {
     /// Method calls served by the bundled collection pipeline, keyed by call
     /// span, naming the function the receiver is passed to.
     pub pipeline_calls: HashMap<Span, String>,
+    /// Expressions whose value is wrapped as an `Iterable<T>`, with the span
+    /// the call that wraps it is recorded at.
+    pub iterable_adapters: HashMap<Span, Span>,
     /// Calls inside the bundled pipeline that lowering replaces.
     pub pipeline_intrinsics: HashSet<Span>,
     /// The resolved type of each `match` scrutinee, keyed by the match's span.
@@ -2888,6 +2891,7 @@ struct Checker<'a> {
     obligations: Vec<(Span, Type, equality::Need)>,
     /// See [`CheckedProgram::pipeline_calls`].
     pipeline_calls: HashMap<Span, String>,
+    iterable_adapters: HashMap<Span, Span>,
     /// See [`CheckedProgram::pipeline_intrinsics`].
     pipeline_intrinsics: HashSet<Span>,
     /// Generic template that owns each nested generic call. Retained through
@@ -4119,6 +4123,7 @@ impl<'a> Checker<'a> {
             generic_call_substitutions: HashMap::new(),
             obligations: Vec::new(),
             pipeline_calls: HashMap::new(),
+            iterable_adapters: HashMap::new(),
             pipeline_intrinsics: HashSet::new(),
             generic_call_owners: HashMap::new(),
             ambiguous_imports: HashMap::new(),
@@ -5346,6 +5351,7 @@ impl<'a> Checker<'a> {
             standard_terminal_calls: self.standard_terminal_calls,
             generic_call_substitutions: self.generic_call_substitutions,
             pipeline_calls: self.pipeline_calls,
+            iterable_adapters: self.iterable_adapters,
             pipeline_intrinsics: self.pipeline_intrinsics,
             type_params: self.type_params,
             generic_instances: self.generic_instances,
@@ -11038,10 +11044,7 @@ impl<'a> Checker<'a> {
                     })
             })
         };
-        let direct_or_absent = |ty: Type| {
-            matches!(ty.base, Base::Param(pid) if ids.contains(&pid))
-                || !self.type_references_any_param(ty, ids)
-        };
+        let direct_or_absent = |ty: Type| self.type_is_specializable(ty, ids);
 
         class.fields.iter().all(|f| direct_or_absent(f.ty))
             && class
@@ -11058,6 +11061,27 @@ impl<'a> Checker<'a> {
                 // for it the same way a generic function's would, regardless
                 // of what this check decides for the class's own `T`.
             })
+    }
+
+    /// Whether lowering can give `ty` its concrete form in each specialized
+    /// copy of a class over `ids`: a parameter, a collection of such types, or
+    /// a type that names none of them.
+    fn type_is_specializable(&self, ty: Type, ids: &[u32]) -> bool {
+        let inside = |part: Type| self.type_is_specializable(part, ids);
+        match ty.base {
+            Base::Param(pid) if ids.contains(&pid) => true,
+            Base::List(id) => self.list_types.get(id as usize).is_some_and(|e| inside(*e)),
+            Base::Array(id) => self
+                .array_types
+                .get(id as usize)
+                .is_some_and(|e| inside(*e)),
+            Base::Set(id) => self.set_types.get(id as usize).is_some_and(|e| inside(*e)),
+            Base::Map(id) => self
+                .map_types
+                .get(id as usize)
+                .is_some_and(|map| inside(map.key) && inside(map.value)),
+            _ => !self.type_references_any_param(ty, ids),
+        }
     }
 
     /// Whether `ty` names any of `ids` anywhere within it, including nested
@@ -23962,6 +23986,10 @@ impl<'a> Checker<'a> {
                 return;
             }
         };
+        let assignable = assignable
+            || stmt.value.as_ref().is_some_and(|value| {
+                self.adapt_to_iterable(self.current_return, actual, value.span())
+            });
         if !assignable {
             let expected = self.name(self.current_return);
             let found = self.name(actual);
@@ -41156,7 +41184,9 @@ impl<'a> Checker<'a> {
                 }
             }
             Base::ContractInstance(decl_inst) => {
-                if let Base::ContractInstance(actual_inst) = actual.without_null().base {
+                if let Some((element, found)) = self.iterable_argument(declared, actual) {
+                    self.unify_declared_with_actual(element, found, substitution, call_span, name);
+                } else if let Base::ContractInstance(actual_inst) = actual.without_null().base {
                     let decl_instance = self.contract_instances[decl_inst as usize].clone();
                     let actual_instance = self.contract_instances[actual_inst as usize].clone();
                     if decl_instance.contract == actual_instance.contract {
@@ -42375,6 +42405,9 @@ impl<'a> Checker<'a> {
         match self.assignable_relation(expected, actual) {
             Ok(true) => return,
             Ok(false) => {
+                if self.adapt_to_iterable(expected, actual, span) {
+                    return;
+                }
                 if let Base::Union(id) = expected.base
                     && self.union_choices.borrow().get(&(id, actual.base)) == Some(&None)
                 {
