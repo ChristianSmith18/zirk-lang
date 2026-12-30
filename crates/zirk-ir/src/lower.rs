@@ -17360,9 +17360,13 @@ impl<'a> FunctionLowering<'a> {
         let mut jobs: Vec<Option<SlotId>> = vec![None; block.bindings.len()];
         let mut joined = vec![false; block.bindings.len()];
 
+        // Where the block closes: after its last join, or early from a join
+        // that finds a branch failed.
+        let close_block = self.new_block();
+
         for &i in &plan.order {
             for dep in plan.deps[i].clone() {
-                self.join_concurrent_binding(block, dep, &jobs, &mut joined, span);
+                self.join_concurrent_binding(block, dep, &jobs, &mut joined, close_block, span);
             }
             let binding = &block.bindings[i];
             let statement_index = binding.statement_index;
@@ -17412,9 +17416,11 @@ impl<'a> FunctionLowering<'a> {
         }
 
         for i in 0..block.bindings.len() {
-            self.join_concurrent_binding(block, i, &jobs, &mut joined, span);
+            self.join_concurrent_binding(block, i, &jobs, &mut joined, close_block, span);
         }
 
+        self.terminate(Terminator::Jump(close_block));
+        self.current = close_block;
         self.scope_stack.pop();
         let scope = self.emit(InstKind::Load(scope_slot), IrType::Int(IntWidth::I64), span);
         self.emit_effect(InstKind::ScopeExit { scope }, span);
@@ -17451,6 +17457,7 @@ impl<'a> FunctionLowering<'a> {
         index: usize,
         jobs: &[Option<SlotId>],
         joined: &mut [bool],
+        close_block: BlockId,
         span: Span,
     ) {
         if joined[index] {
@@ -17458,6 +17465,17 @@ impl<'a> FunctionLowering<'a> {
         }
         joined[index] = true;
         let job_slot = jobs[index].expect("a branch is started before it is joined");
+        let scope_slot = *self.scope_stack.last().expect("the block's own scope");
+        let scope = self.emit(InstKind::Load(scope_slot), IrType::Int(IntWidth::I64), span);
+        let job = self.emit(InstKind::Load(job_slot), IrType::Job, span);
+        let close = self.emit(InstKind::BranchJoin { scope, job }, IrType::Boolean, span);
+        let read_block = self.new_block();
+        self.terminate(Terminator::Branch {
+            condition: close,
+            then_block: close_block,
+            else_block: read_block,
+        });
+        self.current = read_block;
         let job = self.emit(InstKind::Load(job_slot), IrType::Job, span);
         let binding = &block.bindings[index];
         let returns = {
@@ -22142,14 +22160,16 @@ impl<'a> FunctionLowering<'a> {
                     .get(&call.span)
                     .map(|ty| self.ir_type(*ty))
                     .unwrap_or(IrType::Void);
-                self.emit(
+                let value = self.emit(
                     InstKind::JobWait {
                         job,
                         result: result_ty,
                     },
                     result_ty,
                     span,
-                )
+                );
+                // What the branch threw is pending here, as after a call.
+                self.lower_throws_check(value, result_ty, span)
             }
             "cancel" => {
                 self.emit_effect(InstKind::JobCancel { job }, span);
@@ -25920,6 +25940,7 @@ impl<'a> FunctionLowering<'a> {
                 else_block: continue_block,
             });
             self.current = discard_block;
+            self.emit_effect(InstKind::OfferPendingException, span);
             self.emit_effect(InstKind::TakePendingException, span);
             self.terminate(Terminator::Jump(continue_block));
             self.current = continue_block;
@@ -25956,6 +25977,7 @@ impl<'a> FunctionLowering<'a> {
         });
 
         self.current = discard_block;
+        self.emit_effect(InstKind::OfferPendingException, span);
         self.emit_effect(InstKind::TakePendingException, span);
         self.terminate(Terminator::Jump(cleanup_block));
 
@@ -36014,9 +36036,12 @@ impl<'a> FunctionLowering<'a> {
             given[index] = Some(self.lower_expr_as(&arg.value, field_types[index]));
         }
 
+        // Only a `Void` payload may be left out, and it holds nothing.
         let fields: Vec<Operand> = given
             .into_iter()
-            .map(|value| value.expect("the checker required every associated field"))
+            .map(|value| {
+                value.unwrap_or_else(|| self.emit(InstKind::Undefined, IrType::Void, span))
+            })
             .collect();
 
         self.emit(

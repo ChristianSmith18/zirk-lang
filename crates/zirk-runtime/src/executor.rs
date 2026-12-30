@@ -486,6 +486,8 @@ pub struct Executor {
     service_tasks: HashMap<TaskId, ServiceId>,
     service_task_ids: HashMap<ServiceId, TaskId>,
     service_drain: VecDeque<ServiceId>,
+    /// Services whose failure is already queued or delivered.
+    reported_services: HashSet<ServiceId>,
     services_started: bool,
 }
 
@@ -495,12 +497,19 @@ struct ServiceCallback {
     callback: Option<Box<dyn FnOnce(ServiceContext) -> usize + Send + 'static>>,
 }
 
+/// What failed with nobody to take the failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FailedWork {
+    Job(BackgroundJobId),
+    Service(ServiceId),
+}
+
 /// A failed detached task awaiting supervisor delivery. `throwable` remains
 /// part of the executor root set until the diagnostic/handler callback has
 /// returned, even if the task's TCB is reclaimed first.
 #[derive(Clone)]
 struct PendingBackgroundFailure {
-    job: BackgroundJobId,
+    work: FailedWork,
     message: String,
     throwable: Option<usize>,
 }
@@ -615,6 +624,7 @@ impl Executor {
             service_tasks: HashMap::new(),
             service_task_ids: HashMap::new(),
             service_drain: VecDeque::new(),
+            reported_services: HashSet::new(),
             services_started: false,
         }
     }
@@ -881,7 +891,7 @@ impl Executor {
             .filter(|branch| {
                 self.registry
                     .get(*branch)
-                    .is_some_and(|tcb| tcb.state == TaskState::Failed)
+                    .is_some_and(|tcb| tcb.state == TaskState::Failed && !tcb.failure_delivered)
             })
             .collect();
 
@@ -1209,7 +1219,7 @@ impl Executor {
         {
             self.pending_background_failures
                 .push_back(PendingBackgroundFailure {
-                    job,
+                    work: FailedWork::Job(job),
                     message,
                     throwable: background_throwable,
                 });
@@ -1224,7 +1234,7 @@ impl Executor {
                 .pending_background_failures
                 .pop_front()
                 .expect("managed handler delivery retains its pending failure");
-            debug_assert_eq!(removed.job, delivery.job);
+            debug_assert_eq!(removed.work, delivery.work);
             self.background_delivery_active = false;
             let handler_failure = self.background_handler_failures.contains_key(&task);
             if state == TaskState::Failed || state == TaskState::Cancelled || handler_failure {
@@ -1235,17 +1245,21 @@ impl Executor {
                 } else {
                     "managed background error handler failed internally"
                 };
-                self.background
-                    .report_error_handler_failure(delivery.job, message.to_owned());
+                let work = match delivery.work {
+                    FailedWork::Job(job) => {
+                        self.background
+                            .report_error_handler_failure(job, message.to_owned());
+                        format!("job {job:?}")
+                    }
+                    FailedWork::Service(id) => format!("service {}", id.0),
+                };
                 crate::io::flush_stdout_at_exit();
-                eprintln!(
-                    "background error handler failed for job {:?}: {message}",
-                    delivery.job
-                );
+                eprintln!("background error handler failed for {work}: {message}");
             }
             self.background_handler_failures.remove(&task);
-            self.background
-                .complete_handled(delivery.job, delivery.message);
+            if let FailedWork::Job(job) = delivery.work {
+                self.background.complete_handled(job, delivery.message);
+            }
         }
         self.wake_any_waiters(task);
         self.reclaim();
@@ -1424,9 +1438,13 @@ impl Executor {
             .get(&task)
             .copied()
             .ok_or(ServiceError::WrongExecutorTask)?;
-        if crate::exceptions::zirk_rt_take_pending_exception().is_null() {
+        let exception = crate::exceptions::zirk_rt_take_pending_exception();
+        if exception.is_null() {
             return Err(ServiceError::ServiceNotStarting(id));
         }
+        // Whatever state the supervisor is in, the exception has no other
+        // taker.
+        self.report_service_failure(id, exception as usize);
         let state = self.services.service_state(id)?;
         let order = match state {
             ServiceState::Starting => self
@@ -1435,6 +1453,8 @@ impl Executor {
             ServiceState::Ready => self
                 .services
                 .fail_runtime(id, "service callback raised a Zirk exception"),
+            // It failed while stopping: the shutdown is already under way.
+            ServiceState::Draining => return Ok(()),
             _ => return Err(ServiceError::ServiceNotStarting(id)),
         }?;
         self.service_drain = order.into();
@@ -1491,6 +1511,11 @@ impl Executor {
             return;
         };
         self.service_task_ids.remove(&id);
+        if let TaskOutcome::Panicked(payload) = outcome
+            && let Some(failure) = payload.downcast_ref::<BranchFailure>()
+        {
+            self.report_service_failure(id, failure.0);
+        }
         let service_state = self.services.service_state(id).ok();
         match service_state {
             Some(ServiceState::Starting) => {
@@ -1516,6 +1541,20 @@ impl Executor {
             }
             _ => {}
         }
+    }
+
+    /// Queues the exception a service callback did not handle for the
+    /// application's background error handler.
+    fn report_service_failure(&mut self, id: ServiceId, throwable: usize) {
+        if !self.reported_services.insert(id) {
+            return;
+        }
+        self.pending_background_failures
+            .push_back(PendingBackgroundFailure {
+                work: FailedWork::Service(id),
+                message: "service callback raised a Zirk exception".to_owned(),
+                throwable: Some(throwable),
+            });
     }
 
     /// Deliver one queued notification without holding `&mut Executor` across
@@ -1573,13 +1612,21 @@ impl Executor {
         match dispatch {
             Dispatch::Managed => {}
             Dispatch::Fallback(pending, supervisor) => {
-                supervisor.complete(pending.job, Some(pending.message.clone()));
+                match pending.work {
+                    FailedWork::Job(job) => {
+                        supervisor.complete(job, Some(pending.message.clone()));
+                    }
+                    FailedWork::Service(id) => {
+                        crate::io::flush_stdout_at_exit();
+                        eprintln!("service {} failed: {}", id.0, pending.message);
+                    }
+                }
                 with_exec(|exec| {
                     let removed = exec
                         .pending_background_failures
                         .pop_front()
                         .expect("the in-flight background failure remains queued");
-                    debug_assert_eq!(removed.job, pending.job);
+                    debug_assert_eq!(removed.work, pending.work);
                     exec.background_delivery_active = false;
                 });
             }
@@ -1620,7 +1667,14 @@ impl Executor {
             .filter_map(|(task, job)| jobs.contains(job).then_some(*task))
             .collect::<Vec<_>>();
         let mut tasks = tasks;
-        tasks.extend(self.background_handler_tasks.keys().copied());
+        // A service's failure reaches the handler however late it comes; the
+        // grace period still bounds the handler.
+        tasks.extend(
+            self.background_handler_tasks
+                .iter()
+                .filter(|(_, pending)| matches!(pending.work, FailedWork::Job(_)))
+                .map(|(task, _)| *task),
+        );
         for task in tasks {
             self.request_cancel(task);
         }
@@ -2660,6 +2714,20 @@ pub fn service_failed_current() -> Result<(), ServiceError> {
     with_exec(|exec| exec.service_failed(task))
 }
 
+/// An exception that cancellation takes precedence over. A service that is
+/// being stopped has nobody else to take it.
+pub(crate) fn offer_pending_exception_current() {
+    let exception = crate::exceptions::pending_exception();
+    let Some(task) = CURRENT_TASK.get() else {
+        return;
+    };
+    with_exec(|exec| {
+        if let Some(&id) = exec.service_tasks.get(&task) {
+            exec.report_service_failure(id, exception as usize);
+        }
+    });
+}
+
 pub(crate) fn service_ready_current(id: ServiceId) -> Result<ServiceState, ServiceError> {
     with_exec(|exec| exec.service_ready(id))
 }
@@ -2969,6 +3037,12 @@ pub fn suspend_current(reason: WaitReason) {
 /// until `target` is terminal. A second `await` of the same task, or an
 /// `await` of a task that is already gone, is a fatal error.
 pub fn await_task(target: TaskId) -> usize {
+    await_task_outcome(target).unwrap_or_else(|thrown| std::panic::panic_any(BranchFailure(thrown)))
+}
+
+/// [`await_task`] for a caller that can raise what the task threw: `Err`
+/// carries the pointer to the exception that ended it.
+pub(crate) fn await_task_outcome(target: TaskId) -> Result<usize, usize> {
     let me = CURRENT_TASK.get().expect("await_task outside a task body");
     assert_ne!(Some(target), Some(me), "a task cannot await itself");
 
@@ -3004,10 +3078,80 @@ pub fn await_task(target: TaskId) -> usize {
             .expect("a terminal task always has an outcome");
         exec.consume(target);
         match outcome {
-            TaskOutcome::Value(value) => value,
-            TaskOutcome::Panicked(payload) => std::panic::resume_unwind(payload),
+            TaskOutcome::Value(value) => Ok(value),
+            TaskOutcome::Panicked(payload) => match payload.downcast::<BranchFailure>() {
+                Ok(failure) => Err(failure.0),
+                Err(payload) => std::panic::resume_unwind(payload),
+            },
         }
     })
+}
+
+/// Records that a `wait` raised what `target` threw.
+pub(crate) fn mark_failure_delivered(target: TaskId) {
+    with_exec(|exec| {
+        if let Some(tcb) = exec.registry.get_mut(target) {
+            tcb.failure_delivered = true;
+        }
+    });
+}
+
+/// Waits, on behalf of the owner of `scope`, for the branch `target` to end
+/// without taking its result. Returns `true` when the owner has to close the
+/// scope instead of going on: a branch of it failed, or the owner was
+/// cancelled.
+pub(crate) fn join_branch_current(scope: ScopeId, target: TaskId) -> bool {
+    let me = current_task();
+    loop {
+        let close = with_exec(|exec| {
+            let state = exec
+                .scopes
+                .get(scope)
+                .unwrap_or_else(|| fatal("unknown scope"));
+            let failed = state.branches.iter().any(|branch| {
+                exec.registry
+                    .get(*branch)
+                    .is_some_and(|tcb| tcb.state == TaskState::Failed && !tcb.failure_delivered)
+            });
+            // The check after the block asks the same: under a cleanup
+            // shield the cancellation is not delivered, so the owner waits.
+            let cancelled = exec
+                .registry
+                .get(me)
+                .is_some_and(|tcb| tcb.cancel_requested && tcb.shield_depth == 0);
+            if failed || cancelled {
+                return Some(true);
+            }
+            let tcb = exec
+                .registry
+                .get_mut(target)
+                .unwrap_or_else(|| fatal("await of a task that no longer exists"));
+            if tcb.state.is_terminal() {
+                return Some(false);
+            }
+            // The end of the awaited branch wakes its waiter; the failure of
+            // any other wakes the owner of the scope.
+            tcb.waiter = Some(me);
+            if let Some(state) = exec.scopes.get_mut(scope) {
+                state.closing = Some(me);
+            }
+            None
+        });
+        if let Some(close) = close {
+            return close;
+        }
+        suspend_current(WaitReason::ScopeExit);
+        with_exec(|exec| {
+            if let Some(state) = exec.scopes.get_mut(scope) {
+                state.closing = None;
+            }
+            if let Some(tcb) = exec.registry.get_mut(target)
+                && tcb.waiter == Some(me)
+            {
+                tcb.waiter = None;
+            }
+        });
+    }
 }
 
 /// Transfers a terminal Zirk task outcome into caller-owned, already-rooted
@@ -4740,7 +4884,7 @@ mod tests {
                         exec.background.admit(BackgroundJobId(2)).unwrap();
                         exec.pending_background_failures
                             .push_back(PendingBackgroundFailure {
-                                job: BackgroundJobId(2),
+                                work: FailedWork::Job(BackgroundJobId(2)),
                                 message: "second deferred failure".to_owned(),
                                 throwable: None,
                             });

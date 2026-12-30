@@ -30138,7 +30138,8 @@ impl<'a> Checker<'a> {
                 "nothing to destructure, so it takes no `(...)`",
                 None,
             );
-        } else if !associated.is_empty() && pattern.bindings.is_empty() {
+        } else if pattern.bindings.is_empty() && associated.iter().any(|f| f.ty != Type::VOID) {
+            // A `Void` payload has nothing to name: `Ok()`.
             let fields: Vec<&str> = associated.iter().map(|f| f.name.as_str()).collect();
             self.error(
                 codes::WRONG_ARGUMENT_COUNT,
@@ -30151,7 +30152,7 @@ impl<'a> Checker<'a> {
                     fields.join(", ")
                 )),
             );
-        } else if associated.len() != pattern.bindings.len() {
+        } else if !pattern.bindings.is_empty() && associated.len() != pattern.bindings.len() {
             self.error(
                 codes::WRONG_ARGUMENT_COUNT,
                 pattern.span,
@@ -32087,6 +32088,20 @@ impl<'a> Checker<'a> {
             return Type::of(Base::Enum(enum_id));
         }
 
+        // A payload the expected type makes `Void` may be left out: `Ok()`.
+        let void_payload = expr.args.is_empty()
+            && matches!(&variant.associated[..], [f] if match (f.ty.base, expected.map(|t| t.base)) {
+                (Base::Param(param), Some(Base::EnumInstance(instance))) => {
+                    let instance = &self.enum_instances[instance as usize];
+                    instance.enum_id == enum_id
+                        && self.enums[enum_id as usize]
+                            .type_params
+                            .iter()
+                            .zip(&instance.args)
+                            .any(|(id, arg)| *id == param && *arg == Type::VOID)
+                }
+                _ => false,
+            });
         let params: Vec<ParamInfo> = variant
             .associated
             .iter()
@@ -32094,7 +32109,7 @@ impl<'a> Checker<'a> {
                 name: f.name.clone(),
                 ty: f.ty,
                 open_template_pattern: None,
-                optional: false,
+                optional: void_payload,
                 has_default: false,
                 default: None,
                 variadic: false,

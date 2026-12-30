@@ -113,6 +113,16 @@ period as `App.background`; deadline handling reports unfinished jobs and
 services, preserves roots for live native participants, and follows the host
 exit policy. Ordinary code SHALL NOT otherwise detach work from all scopes.
 
+An exception that a service callback does not handle SHALL reach
+`App.on_background_error`, or be reported to stderr when there is no handler,
+exactly once per service. This includes an exception from its cleanup while the
+service is being stopped. A handler that throws is reported once and is not
+invoked again for its own failure.
+
+#### Scenario: service exception reaches the handler
+- **WHEN** a service throws while running, or its cleanup throws while the application stops it
+- **THEN** the handler receives that throwable once
+
 #### Scenario: a service outlives the request that started it
 - **WHEN** a handler calls `application.spawn_service(serve_metrics)` and returns
 - **THEN** `serve_metrics` keeps running under the supervisor and is shut down in order when the application stops

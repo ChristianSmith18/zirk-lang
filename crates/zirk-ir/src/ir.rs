@@ -3041,6 +3041,9 @@ pub enum InstKind {
     JobDiscard {
         job: Operand,
     },
+    /// Offers the runtime the pending exception, which cancellation takes
+    /// precedence over and is about to discard.
+    OfferPendingException,
     /// Waits for the earliest terminal branch in a collect-all scope and
     /// transfers its managed payload and Throwable into caller-provided GC
     /// root slots. `ordinal_slot` receives the registration ordinal; the
@@ -3119,6 +3122,14 @@ pub enum InstKind {
     JobWait {
         job: Operand,
         result: IrType,
+    },
+    /// Suspends the owner of `scope` until the branch named by `job` ends,
+    /// leaving its result in place. Yields `true` when the owner has to close
+    /// the scope instead of reading it: a branch of the scope failed, or the
+    /// owner was cancelled.
+    BranchJoin {
+        scope: Operand,
+        job: Operand,
     },
     /// Cooperatively waits for the first terminal state among 2..=8 jobs.
     /// Produces the winning index as `UInt64`; `u64::MAX` means that the
@@ -4009,8 +4020,10 @@ impl InstKind {
             | InstKind::ScopeExitCollectAll { .. }
             | InstKind::ScopeCancel { .. }
             | InstKind::JobDiscard { .. }
+            | InstKind::OfferPendingException
             | InstKind::ParallelForStart { .. }
             | InstKind::JobWait { .. }
+            | InstKind::BranchJoin { .. }
             | InstKind::JobWaitAny { .. }
             | InstKind::JobWaitAnyWithTimer { .. }
             | InstKind::JobResultLoad { .. }
@@ -4156,7 +4169,8 @@ impl InstKind {
             | InstKind::StackExhausted
             | InstKind::CancelShieldEnter
             | InstKind::CancelShieldExit
-            | InstKind::TakePendingException => Vec::new(),
+            | InstKind::TakePendingException
+            | InstKind::OfferPendingException => Vec::new(),
             InstKind::Load(_) => Vec::new(),
             InstKind::Store(_, operand) => vec![operand],
             InstKind::AtomicNew { value, .. } => vec![value],
@@ -4996,6 +5010,7 @@ impl InstKind {
             InstKind::BackgroundStart { body, .. } => vec![body],
             InstKind::ServiceStart { body, .. } => vec![body],
             InstKind::ServiceReady { context, .. } => vec![context],
+            InstKind::BranchJoin { scope, job } => vec![scope, job],
             InstKind::JobWait { job, .. }
             | InstKind::JobOutcomeWaitTake { job, .. }
             | InstKind::JobOutcomeTake { job, .. }
