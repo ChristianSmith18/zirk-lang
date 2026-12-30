@@ -1210,7 +1210,8 @@ impl<'a> IdeSnapshot<'a> {
             ),
         };
 
-        let mut active_parameter = 0u32;
+        let callee_index = tokens[..open_index].len() - 1;
+        let mut active_parameter = u32::from(follows_pipe(&tokens, callee_index));
         let mut nested_parens = 0u32;
         let mut nested_brackets = 0u32;
         let mut nested_braces = 0u32;
@@ -1311,7 +1312,8 @@ impl<'a> IdeSnapshot<'a> {
             };
             let argument_starts = top_level_argument_starts(&tokens, open_index);
             let mut consumed = std::collections::HashSet::new();
-            let mut next_positional = 0usize;
+            // The value `|>` passes takes the first parameter.
+            let mut next_positional = usize::from(follows_pipe(&tokens, callee_index));
             for argument_start in argument_starts {
                 let token = &tokens[argument_start];
                 if let (TokenKind::Identifier(name), Some(TokenKind::Colon)) = (
@@ -1632,6 +1634,26 @@ fn balanced_signature_end(text: &str) -> Option<usize> {
         }
     }
     None
+}
+
+/// Whether the callee ending at `callee` is a step of `|>`: the pipe comes
+/// before its receiver chain.
+fn follows_pipe(tokens: &[zirk_lexer::Token], callee: usize) -> bool {
+    use zirk_lexer::TokenKind;
+    let mut depth = 0usize;
+    let mut after_dot = false;
+    for token in tokens[..callee].iter().rev() {
+        match token.kind {
+            TokenKind::RParen | TokenKind::RBracket => depth += 1,
+            TokenKind::LParen | TokenKind::LBracket if depth > 0 => depth -= 1,
+            _ if depth > 0 => {}
+            TokenKind::Dot => after_dot = true,
+            TokenKind::Identifier(_) | TokenKind::Keyword(_) if after_dot => after_dot = false,
+            TokenKind::PipeGt => return !after_dot,
+            _ => return false,
+        }
+    }
+    false
 }
 
 fn top_level_argument_starts(tokens: &[zirk_lexer::Token], open_index: usize) -> Vec<usize> {

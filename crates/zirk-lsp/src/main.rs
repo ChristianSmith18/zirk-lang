@@ -7,8 +7,18 @@
 //! **Boundary:** the binary is a thin shell; the server implementation lives
 //! in the `zirk_lsp` library where tests can drive it without a pipe.
 
-#[tokio::main]
-async fn main() {
+fn main() {
+    zirk_cli::on_compiler_stack(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .thread_stack_size(zirk_cli::COMPILER_STACK_BYTES)
+            .build()
+            .expect("start the language server runtime")
+            .block_on(serve());
+    });
+}
+
+async fn serve() {
     let stdin = tokio::io::stdin();
     let stdout = tokio::io::stdout();
 

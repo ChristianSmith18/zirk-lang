@@ -115,6 +115,7 @@ const EXCLUDED: &[(&str, &str)] = &[
     ("parallel_errors", "`parallel` regions"),
     ("parallel_for", "`parallel` regions"),
     ("parallel_plain_captures", "`parallel` regions"),
+    ("collections_callback_throws_parallel", "`parallel` regions"),
     ("application_spawn_service_capacity_catch", "ServiceReady"),
     ("application_spawn_service_lambda", "ServiceStart"),
     ("application_spawn_service_named", "ServiceReady"),
@@ -204,7 +205,9 @@ const EXCLUDED: &[(&str, &str)] = &[
     ("handbook_time_zones", "zirk_rt_date_today"),
     ("task_stack_large_frames", "managed completion outcomes"),
     ("union_storage_under_collection", "type Channel"),
+    ("builtin_callback_throws", "managed native threads"),
     ("concurrent_top_level", "job handles"),
+    ("written_type_arguments", "type Channel"),
 ];
 
 fn corpus_dir() -> PathBuf {

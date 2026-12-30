@@ -13,6 +13,10 @@ expression/declaration forms, braced or single-statement `if`, traditional
 `for`, `for ... in`, `while`, `do ... while`, control transfer, `try`, and unsafe
 or concurrent constructs.
 
+A pipe, `value |> step`, is left-associative and binds looser than every
+operator except assignment. A step is a call, which receives the value as its
+first argument, or a callable.
+
 Low-level syntax includes `unsafe { ... }`, `unsafe fn`, and irreversible
 `commit { ... }` regions inside unsafe. Delivered concurrency syntax includes
 `concurrent { ... }`, `spawn expression`, `parallel { ... }`, and

@@ -383,7 +383,7 @@ final OpenSpec close-out commit advances its provenance manifest.
 | Feature | Lexer | Parsed | Sema | Lowered | Runtime | CLI | Notes |
 |---|---|---|---|---|---|---|---|
 | `fn gen` / `yield` | yes | no | no | no | no | no | `Keyword::Gen`/`Yield` gated to Phase 7b. |
-| `|>` pipe | yes | no | no | no | no | no | `TokenKind::PipeGt` gated. |
+| `|>` pipe | yes | yes | yes | yes | yes | yes | An ordinary call with the left side as its first argument, in both engines, the formatter, and the language server. One chain holds at most 1,000 operators. Evidence: `crates/zirk-cli/tests/corpus/valid/pipe_operator.zrk`. |
 | `map`/`filter`/`reduce` | n/a | yes | yes | yes | yes | yes | Delivered for sequences, sets, maps, ranges, and lazy iterators; see the collection rows of Phase 7. |
 
 ## Phase 8+ — Packaging, DX, metaprogramming, production

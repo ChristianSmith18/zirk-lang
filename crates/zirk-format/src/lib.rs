@@ -11,7 +11,7 @@ use zirk_ast::{
     Block, ClassDecl, ContractDecl, EnumDecl, Expr, FieldDecl, MethodDecl, Program, Stmt,
 };
 use zirk_diagnostics::{DiagnosticSink, SourceFile};
-use zirk_lexer::{Token, TokenKind};
+use zirk_lexer::{Keyword, Token, TokenKind};
 
 /// The canonical maximum line width.
 pub const LINE_WIDTH: usize = 100;
@@ -95,6 +95,263 @@ fn render(doc: &Doc, indent: usize, broken: bool) -> String {
     }
 }
 
+/// The text a range format replaces, as byte offsets into the source, and what
+/// goes there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RangeEdit {
+    pub range: std::ops::Range<usize>,
+    pub text: String,
+}
+
+/// Formats the statements and declarations a range touches, leaving every byte
+/// outside them as it was.
+///
+/// The range grows to whole lines that hold whole statements or declarations.
+/// What goes there is what [`format`] writes for them, so indentation follows
+/// their nesting, not the text around them. `None` means there is nothing to
+/// change. Invalid source returns diagnostics, as in [`format`].
+pub fn format_range(
+    name: &str,
+    text: &str,
+    range: std::ops::Range<usize>,
+) -> Result<Option<RangeEdit>, String> {
+    let formatted = format(name, text)?;
+    let before = items(text);
+    let after = items(&formatted);
+    if before.len() != after.len() {
+        return Err("the formatter could not match the range in its output".into());
+    }
+    let start = range.start.min(text.len());
+    let end = range.end.clamp(start, text.len());
+    // A range that ends where a line starts does not take that line.
+    let last_byte = if end > start { end - 1 } else { start };
+    let from = line_start(text, start);
+    let to = line_end(text, last_byte);
+    let touches = |item: &Item| item.start < to && item.end > from;
+    let (Some(mut first), Some(mut last)) = (
+        before.iter().position(touches),
+        before.iter().rposition(touches),
+    ) else {
+        return Ok(None);
+    };
+    let enclosing = enclosing_delimiters(&before);
+    loop {
+        let region = (first, last);
+        // Whole lines.
+        while first > 0 && line_start(text, before[first].start) < before[first - 1].end {
+            first -= 1;
+        }
+        while last + 1 < before.len()
+            && before[last + 1].start < line_end(text, before[last].end - 1)
+        {
+            last += 1;
+        }
+        // Grow backwards to where a statement starts, in both texts, and only
+        // then forwards: the level to close is the one it starts on.
+        if first > 0
+            && (!starts_statement(&before, &enclosing, first)
+                || closes_outer(&before, &enclosing, first, last)
+                || line_start(&formatted, after[first].start) < after[first - 1].end)
+        {
+            first -= 1;
+        } else if !ends_statement(&before, &enclosing, first, last)
+            || after
+                .get(last + 1)
+                .is_some_and(|next| next.start < line_end(&formatted, after[last].end - 1))
+        {
+            last = (last + 1).min(before.len() - 1);
+        }
+        if region == (first, last) {
+            break;
+        }
+    }
+    let from = line_start(text, before[first].start);
+    let to = line_end(text, before[last].end - 1);
+    let new_from = line_start(&formatted, after[first].start);
+    let new_to = line_end(&formatted, after[last].end - 1);
+    let mut replacement = formatted[new_from..new_to].to_owned();
+    if text[from..to].ends_with('\n') != replacement.ends_with('\n') {
+        if replacement.ends_with('\n') {
+            replacement.pop();
+        } else {
+            replacement.push('\n');
+        }
+    }
+    if text[from..to].contains("\r\n") {
+        replacement = replacement.replace("\r\n", "\n").replace('\n', "\r\n");
+    }
+    Ok((replacement != text[from..to]).then_some(RangeEdit {
+        range: from..to,
+        text: replacement,
+    }))
+}
+
+/// A token or a comment.
+struct Item {
+    start: usize,
+    end: usize,
+    /// `None` for a comment.
+    kind: Option<TokenKind>,
+}
+
+/// Tokens and comments in source order, without the trailing commas the
+/// formatter adds and removes, so that the items of a source and of its
+/// formatted text correspond one to one.
+fn items(text: &str) -> Vec<Item> {
+    let file = SourceFile::new("<formatter>".to_owned(), text.to_owned());
+    let mut sink = DiagnosticSink::new();
+    let (tokens, comments) = zirk_lexer::tokenize_with_trivia(&file, &mut sink);
+    let mut items = tokens
+        .into_iter()
+        .filter(|token| token.kind != TokenKind::Eof)
+        .map(|token| Item {
+            start: token.span.start as usize,
+            end: token.span.end as usize,
+            kind: Some(token.kind),
+        })
+        .chain(comments.into_iter().map(|comment| {
+            Item {
+                start: comment.span.start as usize,
+                end: comment.span.start as usize
+                    + text[comment.span.start as usize..comment.span.end as usize]
+                        .trim_end()
+                        .len(),
+                kind: None,
+            }
+        }))
+        .collect::<Vec<_>>();
+    items.sort_by_key(|item| item.start);
+    let mut closer_follows = false;
+    for index in (0..items.len()).rev() {
+        match items[index].kind {
+            None => {}
+            Some(TokenKind::Comma) if closer_follows => {
+                items.remove(index);
+                closer_follows = false;
+            }
+            Some(TokenKind::RParen | TokenKind::RBracket | TokenKind::RBrace) => {
+                closer_follows = true;
+            }
+            Some(_) => closer_follows = false,
+        }
+    }
+    items
+}
+
+/// For each item, the index of the innermost delimiter open before it.
+fn enclosing_delimiters(items: &[Item]) -> Vec<Option<usize>> {
+    let mut open = Vec::new();
+    items
+        .iter()
+        .enumerate()
+        .map(|(index, item)| {
+            let enclosing = open.last().copied();
+            match item.kind {
+                Some(TokenKind::LParen | TokenKind::LBracket | TokenKind::LBrace) => {
+                    open.push(index);
+                }
+                Some(TokenKind::RParen | TokenKind::RBracket | TokenKind::RBrace) => {
+                    open.pop();
+                }
+                _ => {}
+            }
+            enclosing
+        })
+        .collect()
+}
+
+/// Whether `first..=last` closes a delimiter opened before it.
+fn closes_outer(items: &[Item], enclosing: &[Option<usize>], first: usize, last: usize) -> bool {
+    (first..=last).any(|index| {
+        matches!(
+            items[index].kind,
+            Some(TokenKind::RParen | TokenKind::RBracket | TokenKind::RBrace)
+        ) && enclosing[index].is_some_and(|open| open < first)
+    })
+}
+
+/// Whether the token at `index` carries on the statement the one before it
+/// left open.
+fn continues_statement(items: &[Item], enclosing: &[Option<usize>], index: usize) -> bool {
+    match items[index].kind {
+        Some(
+            TokenKind::Semicolon
+            | TokenKind::Dot
+            | TokenKind::QuestionDot
+            | TokenKind::PipeGt
+            | TokenKind::Keyword(Keyword::Else | Keyword::Catch | Keyword::Finally),
+        ) => true,
+        // The condition of a `do ... while`.
+        Some(TokenKind::Keyword(Keyword::While)) => items[..index]
+            .iter()
+            .rposition(|item| item.kind.is_some())
+            .filter(|&closer| items[closer].kind == Some(TokenKind::RBrace))
+            .and_then(|closer| enclosing[closer])
+            .and_then(|open| {
+                items[..open]
+                    .iter()
+                    .rev()
+                    .find_map(|item| item.kind.as_ref())
+            })
+            .is_some_and(|kind| *kind == TokenKind::Keyword(Keyword::Do)),
+        _ => false,
+    }
+}
+
+/// Whether the code from `first` on starts a statement or a declaration: it
+/// stands in a block or at file level, right after another one.
+fn starts_statement(items: &[Item], enclosing: &[Option<usize>], first: usize) -> bool {
+    let in_block = enclosing[first].is_none_or(|open| items[open].kind == Some(TokenKind::LBrace));
+    let carries_on = (first..items.len())
+        .find(|&index| items[index].kind.is_some())
+        .is_some_and(|index| continues_statement(items, enclosing, index));
+    in_block
+        && !carries_on
+        && items[..first]
+            .iter()
+            .rev()
+            .find_map(|item| item.kind.as_ref())
+            .is_none_or(|previous| {
+                matches!(
+                    previous,
+                    TokenKind::Semicolon | TokenKind::LBrace | TokenKind::RBrace
+                )
+            })
+}
+
+/// Whether `first..=last` closes everything it opens and ends a statement or a
+/// declaration.
+fn ends_statement(items: &[Item], enclosing: &[Option<usize>], first: usize, last: usize) -> bool {
+    let closed = items
+        .get(last + 1)
+        .is_none_or(|_| enclosing[last + 1] == enclosing[first]);
+    let ends = items[first..=last]
+        .iter()
+        .rev()
+        .find_map(|item| item.kind.as_ref())
+        // Comments alone take the statement they belong to.
+        .is_some_and(|kind| matches!(kind, TokenKind::Semicolon | TokenKind::RBrace));
+    let continues = (last + 1..items.len())
+        .find(|&index| items[index].kind.is_some())
+        .is_some_and(|index| continues_statement(items, enclosing, index));
+    closed && ends && !continues
+}
+
+fn line_start(text: &str, offset: usize) -> usize {
+    text.as_bytes()[..offset]
+        .iter()
+        .rposition(|&byte| byte == b'\n')
+        .map_or(0, |newline| newline + 1)
+}
+
+/// The offset after the line break that ends the line holding `offset`.
+fn line_end(text: &str, offset: usize) -> usize {
+    text.as_bytes()[offset.min(text.len())..]
+        .iter()
+        .position(|&byte| byte == b'\n')
+        .map_or(text.len(), |newline| offset + newline + 1)
+}
+
 /// Validates and formats source. Invalid source returns rendered diagnostics;
 /// no caller receives a partial output that could be written accidentally.
 pub fn format(name: &str, text: &str) -> Result<String, String> {
@@ -173,6 +430,10 @@ fn normalize_indentation(source: &str) -> String {
     // variants, record fields, and match arms keep their own level even
     // though their neighbours end in commas.
     let mut stack: Vec<u8> = Vec::new();
+    // A line that starts with `|>` sits one level under its statement, and so
+    // does everything it leaves open. Each entry is the delimiter height such
+    // a line started at.
+    let mut pipes: Vec<usize> = Vec::new();
     let mut triple_quoted = false;
     let mut output = Vec::new();
     for line in source.lines() {
@@ -196,13 +457,19 @@ fn normalize_indentation(source: &str) -> String {
                 .last()
                 .is_some_and(|previous| previous.trim_end().ends_with('='));
         let continuation = matches!(stack.last(), Some(b'(' | b'['));
+        let pipe = trimmed.starts_with("|>");
+        let shift = pipes.len() + usize::from(pipe);
         let indentation = if (continuation || triple_continuation) && !closing_delimiter {
-            " ".repeat((depth + 1) * INDENT_WIDTH)
+            " ".repeat((depth + 1 + shift) * INDENT_WIDTH)
         } else {
-            " ".repeat(depth.saturating_sub(usize::from(closing_brace)) * INDENT_WIDTH)
+            " ".repeat((depth + shift).saturating_sub(usize::from(closing_brace)) * INDENT_WIDTH)
         };
         output.push(format!("{indentation}{trimmed}"));
+        if pipe {
+            pipes.push(stack.len());
+        }
         let deltas = delimiter_deltas(trimmed, triple_quoted, &mut stack);
+        pipes.retain(|&height| height < stack.len());
         if deltas.toggles_triple {
             triple_quoted = !triple_quoted;
         }
@@ -440,6 +707,7 @@ fn token_gap(
     }
     if matches!(next, LParen) {
         return match previous {
+            PipeGt => " ",
             Keyword(
                 zirk_lexer::Keyword::This
                 | zirk_lexer::Keyword::Super
@@ -1278,6 +1546,108 @@ fn canonical_literal(text: &str, start: usize, end: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Formats the range of `source` from the first occurrence of `from` to the
+    /// end of the first occurrence of `to`, and applies the edit.
+    fn ranged(source: &str, from: &str, to: &str) -> String {
+        let start = source.find(from).unwrap();
+        let end = start + source[start..].find(to).unwrap() + to.len();
+        let Some(edit) = format_range("range.zrk", source, start..end).unwrap() else {
+            return source.to_owned();
+        };
+        let mut result = source.to_owned();
+        result.replace_range(edit.range, &edit.text);
+        result
+    }
+
+    #[test]
+    fn a_range_changes_only_the_statements_it_touches() {
+        let source = "fn  a( ): Void {\n  one( );\n      two( );\n  three( );\n}\n";
+        assert_eq!(
+            ranged(source, "two", "two"),
+            "fn  a( ): Void {\n  one( );\n    two();\n  three( );\n}\n"
+        );
+        assert_eq!(
+            ranged(source, "one", "two"),
+            "fn  a( ): Void {\n    one();\n    two();\n  three( );\n}\n"
+        );
+    }
+
+    #[test]
+    fn a_range_that_cuts_a_construct_takes_the_whole_of_it() {
+        let source = "fn a(): Void {\n  keep( );\n  if ready {\n  go( 1,\n 2 );\n  } else {\n  stop( );\n  }\n  keep( );\n}\n";
+        let whole = "fn a(): Void {\n  keep( );\n    if ready {\n        go(1,\n            2);\n    } else {\n        stop();\n    }\n  keep( );\n}\n";
+        for (from, to) in [("if", "ready"), ("} else", "else"), ("if", "stop")] {
+            let result = ranged(source, from, to);
+            assert_eq!(result, whole, "{from}");
+        }
+        // A statement inside the construct stays by itself.
+        let inner = ranged(source, "stop", "stop");
+        assert!(inner.contains("        stop();\n"), "{inner}");
+        assert!(inner.contains("go( 1,"), "{inner}");
+        // An argument line is part of its statement.
+        let argument = ranged(source, " 2 )", "2");
+        assert!(argument.contains("go(1,"), "{argument}");
+        assert!(argument.contains("stop( );"), "{argument}");
+    }
+
+    #[test]
+    fn a_range_takes_declarations_with_their_decorators_and_comments() {
+        let source =
+            "fn  a(): Void {}\n\nfn  b(  ): Void {\n// why\n      one( );\n}\n\nfn  c(): Void {}\n";
+        assert_eq!(
+            ranged(source, "// why", "why"),
+            "fn  a(): Void {}\n\nfn  b(  ): Void {\n    // why\n    one();\n}\n\nfn  c(): Void {}\n"
+        );
+        assert_eq!(
+            ranged(source, "fn  b", "fn  b"),
+            "fn  a(): Void {}\n\nfn b(): Void {\n    // why\n    one();\n}\n\nfn  c(): Void {}\n"
+        );
+    }
+
+    #[test]
+    fn a_range_keeps_line_endings_and_leaves_invalid_sources_alone() {
+        let source = "fn a(): Void {\r\n  one( );\r\n  two( );\r\n}\r\n";
+        assert_eq!(
+            ranged(source, "one", "one"),
+            "fn a(): Void {\r\n    one();\r\n  two( );\r\n}\r\n"
+        );
+        assert!(format_range("broken.zrk", "fn a(: Void {\n  one( );\n}\n", 16..19).is_err());
+        assert_eq!(
+            format_range("empty.zrk", "fn a(): Void {}\n\n", 16..16),
+            Ok(None)
+        );
+    }
+
+    #[test]
+    fn every_range_of_a_program_formats_to_the_same_program() {
+        let source = "import { stdout } from std.io;\n\nfn main(): Void {\n  inmut  p = { a: 1,\n b: 2 };\n  inmut q = 1\n |> add( 2 );\n  match q {\n 3 => stdout.println( \"x\" ),\n _ => {\n  one( ); }\n  }\n  for (mut i = 0; i < 2; i++) { go(i); }\n  run((): Void => {\n   a( );\n  });\n}\n";
+        let formatted = format("range.zrk", source).unwrap();
+        let offsets = (0..source.len()).filter(|&offset| source.is_char_boundary(offset));
+        for start in offsets {
+            let Some(edit) = format_range("range.zrk", source, start..start).unwrap() else {
+                continue;
+            };
+            let mut result = source.to_owned();
+            result.replace_range(edit.range, &edit.text);
+            assert_eq!(
+                format("range.zrk", &result).unwrap_or_else(|error| panic!("{error}{result}")),
+                formatted,
+                "from offset {start}: {result}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_broken_pipeline_is_indented_under_its_statement() {
+        let source = "fn main(): Void {\n    inmut x = items\n        |> map((v: Int32): Int32 => {\n            return v;\n        })\n        |> add(\n            2,\n        );\n    x |> (identity);\n}\n";
+        assert_eq!(format("pipe.zrk", source).unwrap(), source);
+        let ragged = source
+            .replace("        |>", "|>")
+            .replace("            return", "return")
+            .replace("x |> (identity)", "x|>(identity)");
+        assert_eq!(format("pipe.zrk", &ragged).unwrap(), source);
+    }
 
     #[test]
     fn a_keyword_naming_a_member_keeps_its_parentheses() {

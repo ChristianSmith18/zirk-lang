@@ -1,0 +1,6 @@
+// A spread of this source is refused rather than compiled wrong.
+fn main(): Void {
+    inmut source = "ab";
+    inmut copied = [... source];
+}
+main();

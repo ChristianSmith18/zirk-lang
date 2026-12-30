@@ -13483,11 +13483,13 @@ impl<'a> FunctionLowering<'a> {
                     )
                     && self.is_callable_call(e) =>
             {
-                let IrType::Callable(id) = self.type_of(&e.callee, e.callee.span()) else {
+                // A lambda's type exists once it is lowered, so the value
+                // answers for it.
+                let callee = self.lower_expr(&e.callee);
+                let IrType::Callable(id) = self.type_of_operand(callee) else {
                     unreachable!("checked by `is_callable_call`")
                 };
                 let layout = self.module.closures[id as usize].clone();
-                let callee = self.lower_expr(&e.callee);
 
                 let returns = layout.returns;
                 let args = self.lower_callable_args(e, &layout);
@@ -43601,6 +43603,9 @@ impl<'a> FunctionLowering<'a> {
         {
             return false;
         }
+        if matches!(&*call.callee, ast::Expr::Lambda(_)) {
+            return true;
+        }
         if matches!(
             &*call.callee,
             ast::Expr::Field(field) if self.checked.aliases.contains_key(&field.name.span)
@@ -44380,6 +44385,14 @@ impl<'a> FunctionLowering<'a> {
                     .get(&e.span)
                     .map(|ty| self.ir_type(*ty))
                     .expect("checker recorded Channel.unbounded type")
+            }
+            // Before the next arm: asking `is_callable_call` twice would type
+            // a chain of calls twice per link.
+            ast::Expr::Call(e) if matches!(&*e.callee, ast::Expr::Lambda(_)) => {
+                let ast::Expr::Lambda(lambda) = &*e.callee else {
+                    unreachable!("matched above")
+                };
+                self.ir_type_from_ref(&lambda.return_type)
             }
             ast::Expr::Call(e) if self.is_callable_call(e) => {
                 let callee_type = self.type_of(&e.callee, e.callee.span());

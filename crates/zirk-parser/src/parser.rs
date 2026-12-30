@@ -4665,7 +4665,131 @@ impl<'a> Parser<'a> {
             return self.parse_spawn();
         }
 
-        self.parse_ternary()
+        let first = self.parse_ternary()?;
+        self.parse_pipe_steps(first)
+    }
+
+    /// `value |> step`, left-associative and looser than every operator except
+    /// assignment. A step is an ordinary call, which receives the value as its
+    /// first argument, or a callable, which is called with it: nothing after
+    /// the parser knows a pipe was written.
+    fn parse_pipe_steps(&mut self, mut value: Expr) -> Option<Expr> {
+        let mut links = 0;
+        while self.peek() == &TokenKind::PipeGt {
+            let pipe = self.peek_span();
+            self.pos += 1;
+            links += 1;
+            if self.chain_is_too_long(links, pipe) {
+                // Read on without building, so that one error is reported.
+                self.parse_ternary()?;
+                continue;
+            }
+            if self.at_lambda() {
+                self.error(
+                    codes::UNEXPECTED_TOKEN,
+                    self.peek_span(),
+                    "a lambda written as a step of `|>` needs parentheses",
+                    "its body would otherwise take the steps that follow",
+                    Some("write `value |> (lambda)`".into()),
+                );
+                self.parse_lambda()?;
+                continue;
+            }
+            let grouped = self.peek() == &TokenKind::LParen;
+            let step = self.parse_ternary()?;
+            let end = self.tokens[self.pos - 1].span.end;
+            value = self.pipe_into(value, step, grouped, end, pipe)?;
+        }
+        Some(value)
+    }
+
+    /// Every operator of a chain nests the tree one level, and what walks it
+    /// afterwards is recursive. Reports the first link past the limit, and
+    /// says whether this one is past it.
+    fn chain_is_too_long(&mut self, links: usize, at: Span) -> bool {
+        if links == MAX_CHAIN_LINKS + 1 {
+            self.error(
+                codes::UNEXPECTED_TOKEN,
+                at,
+                format!("this expression chains more than {MAX_CHAIN_LINKS} operators"),
+                "each operator of a chain nests the expression one level deeper",
+                Some("bind part of the chain to a name and continue from it".into()),
+            );
+        }
+        links > MAX_CHAIN_LINKS
+    }
+
+    fn pipe_into(
+        &mut self,
+        value: Expr,
+        step: Expr,
+        grouped: bool,
+        end: u32,
+        pipe: Span,
+    ) -> Option<Expr> {
+        let span = value.span();
+        let argument = Arg {
+            name: None,
+            span,
+            value,
+            is_spread: false,
+        };
+        // A step that ends before the last token read is inside parentheses.
+        let parenthesized = grouped && step.span().end < end;
+        let (callee, type_args, mut args, last) = match step {
+            Expr::Call(call) if !parenthesized => {
+                (call.callee, call.type_args, call.args, call.span)
+            }
+            Expr::Println(mut print) if !parenthesized => {
+                print.args.insert(0, argument.value);
+                print.span = span.to(print.span);
+                return Some(Expr::Println(print));
+            }
+            Expr::Path(name) if matches!(name.name.as_str(), "print" | "println") => {
+                return Some(Expr::Println(PrintlnExpr {
+                    args: vec![argument.value],
+                    newline: name.name == "println",
+                    requires_import: true,
+                    stream: None,
+                    span: span.to(name.span),
+                }));
+            }
+            callable @ (Expr::Path(_) | Expr::Field(_) | Expr::Index(_)) => {
+                let last = callable.span();
+                (Box::new(callable), Vec::new(), Vec::new(), last)
+            }
+            callable if parenthesized => {
+                let last = callable.span();
+                (Box::new(callable), Vec::new(), Vec::new(), last)
+            }
+            other => {
+                self.error(
+                    codes::UNEXPECTED_TOKEN,
+                    other.span(),
+                    "the right side of `|>` must be a call or a callable",
+                    "`|>` binds looser than every operator except assignment",
+                    Some("write `(value |> step)` to use the result of a step".into()),
+                );
+                return Some(argument.value);
+            }
+        };
+        if skips_on_null(&callee) {
+            self.error(
+                codes::UNEXPECTED_TOKEN,
+                pipe,
+                "a step of `|>` cannot be reached through `?.`",
+                "the value on the left is always evaluated, and `?.` would drop it",
+                Some("narrow the receiver before the pipe".into()),
+            );
+            return Some(argument.value);
+        }
+        args.insert(0, argument);
+        Some(Expr::Call(CallExpr {
+            callee,
+            type_args,
+            args,
+            span: span.to(last),
+        }))
     }
 
     /// `spawn expr` or `spawn { ... }`.
@@ -4758,7 +4882,9 @@ impl<'a> Parser<'a> {
         self.eat_keyword(Keyword::Match);
 
         self.block_follows += 1;
-        let first_expr = self.parse_range();
+        let first_expr = self
+            .parse_range()
+            .and_then(|first| self.parse_pipe_steps(first));
         self.block_follows -= 1;
         let first_expr = first_expr?;
 
@@ -4905,6 +5031,7 @@ impl<'a> Parser<'a> {
 
         while self.eat(&TokenKind::Comma) {
             let expr = self.parse_range()?;
+            let expr = self.parse_pipe_steps(expr)?;
             self.expect(
                 &TokenKind::Keyword(Keyword::With),
                 "between the expression and its binding in a grouped `match with`",
@@ -5754,6 +5881,7 @@ impl<'a> Parser<'a> {
     /// right-hand side is always `level + 1`.
     fn parse_binary(&mut self, min_level: u8) -> Option<Expr> {
         let mut left = self.parse_unary()?;
+        let mut links = 0;
 
         while let Some((op, level)) = precedence(self.peek()) {
             if level < min_level {
@@ -5764,6 +5892,10 @@ impl<'a> Parser<'a> {
             self.pos += 1;
 
             let right = self.parse_binary(level + 1)?;
+            links += 1;
+            if self.chain_is_too_long(links, op_span) {
+                continue;
+            }
             let span = left.span().to(right.span());
 
             left = Expr::Binary(BinaryExpr {
@@ -6699,6 +6831,20 @@ enum ClassMember {
     Method(MethodDecl),
     /// A nested class: `class` (static) or `inner class`.
     Class(ClassDecl),
+}
+
+/// How many operators one chain may have. The tools that compile run with a
+/// stack that holds this many levels.
+pub const MAX_CHAIN_LINKS: usize = 1_000;
+
+/// Whether calling `callee` is skipped when a receiver on the way is null.
+fn skips_on_null(callee: &Expr) -> bool {
+    match callee {
+        Expr::Field(field) => field.safe || skips_on_null(&field.object),
+        Expr::Call(call) => skips_on_null(&call.callee),
+        Expr::Index(index) => skips_on_null(&index.receiver),
+        _ => false,
+    }
 }
 
 /// Binary operator and its precedence level.

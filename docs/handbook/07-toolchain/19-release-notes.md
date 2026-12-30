@@ -2,6 +2,75 @@
 
 ## Unreleased
 
+### Changes existing programs may notice
+
+Errors and nullability:
+
+- A collection operation such as `map`, `filter`, or `sort_by` throws what the
+  function it is given can throw. Handle or declare it at that call.
+- An implementation throws only what its contract method declares.
+- A class that implements `Throwable` or extends `RuntimeError` defines
+  `message`, `code`, `cause`, and `stack_trace`.
+- Nullable built-in values are checked for `null` before use, and a narrowing
+  that a loop turn, a handler, or `finally` can undo no longer holds there.
+- An index, slice, or insertion out of range is a catchable error. A slice with
+  a step of zero raises `InvalidStepError`.
+- An uncaught error names its class and message.
+
+Classes and collections:
+
+- `clone()` on a collection is deep. A class can be cloned only when all its
+  subclasses can, and `clone()` returns its own type.
+- The default text and JSON of a class show only its public fields, and a cycle
+  prints `<cycle>`.
+- Sorts are stable and work on a copy, so a comparison that throws leaves the
+  collection as it was.
+- Adjacent string literals are rejected; join them with `+`.
+
+Concurrency:
+
+- What a `parallel` region, a `.parallel` operation, `Parallel.each`, or
+  `Thread.run` captures is immutable inside it. Plain lists and texts need no
+  annotation: only a write that another task could observe is an error.
+- `parallel` and `concurrent` are accepted as file-level statements.
+- `Mutex` and `RwLock` may cross `spawn`, not `Thread.run` or `parallel`.
+
+Commands and permissions:
+
+- A standalone script holds its own approvals, copying over an existing file
+  asks for approval, and a permission nobody can be asked about, because standard
+  error is redirected, is denied.
+- `zirk check`, `zirk-check`, and `zirk build` without a file use the entry of
+  the project.
+- `zirk generate` does not write into a folder that holds other content.
+- A program whose `main` is declared and never called is reported as `W0467`.
+- Importing `print` or `println` from `std.io` is reported at the import; import
+  them from `std.io::stdout`.
+- A second interrupt ends a program that is still shutting down.
+- Programs for macOS on ARM need an M1 or later.
+
+### Added
+
+- `std.process`, `std.sync`, `std.system`, `std.testing` with `zirk test` and
+  `zirk bench`, and type identity in `std.reflect`.
+- Lazy iterators and the full sequence, set, and map operations. An `Array`,
+  `List`, `Range`, or `Iterator` is accepted where `Iterable<T>` is expected, and
+  a generic class may hold `Array`, `List`, `Set`, and `Map` fields of its type
+  parameters.
+- The pipe operator: `value |> step(argument)`.
+- The formatter and the language server format a range of a file.
+- `spawn` names a method where a member name is expected.
+- An installable folder for macOS with the compiler and its library.
+- The debugger starts at the first statement of the file.
+- Building the same source twice writes the same object files.
+
+### Performance
+
+- A finished task gives its memory back at once: starting and joining tasks in
+  large numbers takes a small fraction of the time and memory it took.
+- Loops over arrays and lists, integer arithmetic, and field access compile to
+  much shorter machine code, with overflow and index checks in place.
+
 ### Type algebra and narrowing
 
 - Added recursive n-ary unions and intersections, canonical singleton values,

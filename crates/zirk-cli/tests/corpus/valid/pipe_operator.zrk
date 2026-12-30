@@ -1,0 +1,90 @@
+import { stdout } from std.io;
+
+class Tally {
+    mut total: Int32;
+
+    construct() {
+        this.total = 0;
+    }
+
+    add(value: Int32): Int32 {
+        this.total = this.total + value;
+        return this.total;
+    }
+}
+
+fn double(value: Int32): Int32 {
+    return value * 2;
+}
+
+fn add(value: Int32, extra: Int32): Int32 {
+    return value + extra;
+}
+
+fn paginate(items: List<Int32>, page: Int32, size: Int32 = 2): Int32 {
+    return page * 10 + size + items[2] * 100;
+}
+
+fn traced(label: String, value: Int32): Int32 {
+    stdout.println(label);
+    return value;
+}
+
+fn identity<T>(value: T): T {
+    return value;
+}
+
+fn adder(step: Int32): Fn(Int32) => Int32 {
+    return (value: Int32): Int32 => value + step;
+}
+
+fn checked(value: Int32): Int32 {
+    return 100 % value;
+}
+
+fn main(): Void {
+    stdout.println(2 + 3 |> double |> add(1));
+
+    inmut items: List<Int32> = [1, 2, 3];
+    stdout.println(items |> paginate(page: 2));
+    stdout.println(items |> paginate(size: 5, page: 1));
+
+    stdout.println(traced("left", 4) |> add(traced("argument", 1)));
+
+    inmut tally = Tally();
+    5 |> tally.add;
+    stdout.println(7 |> tally.add());
+
+    stdout.println(3 |> identity);
+    stdout.println("text" |> identity<String>());
+    stdout.println(10 |> ((value: Int32): Int32 => value - 1));
+    stdout.println(10 |> (adder(5)));
+    stdout.println(10 |> (adder(5)) |> double);
+    stdout.println(10 |> add(1) |> double);
+
+    inmut bigger = 4 > 3 ? 8 : 9 |> double;
+    stdout.println(bigger);
+
+    mut kept = 0;
+    kept = 1 |> add(2);
+    stdout.println(kept);
+
+    try {
+        0 |> checked |> stdout.println;
+    } catch RuntimeError(error) {
+        stdout.println(error.code());
+    }
+
+    match 6 |> double {
+        12 => stdout.println("twelve"),
+        _ => stdout.println("other"),
+    }
+
+    inmut chained = 1
+        |> add(2)
+        |> double
+        |> add(extra: 3);
+    chained |> stdout.println();
+}
+
+main();

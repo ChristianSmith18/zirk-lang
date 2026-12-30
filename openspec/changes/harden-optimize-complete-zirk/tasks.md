@@ -139,7 +139,7 @@ Every implementation task includes a regression test that fails without the chan
 - [x] 8.77 Make collection `clone()` match the documented independent logical copy.
 - [x] 8.78 Check and build the project's entry when `zirk check` and `zirk build` are given no source file, as `zirk run` does.
 - [x] 8.79 Compile methods with type parameters of their own in generic classes, and default methods of generic traits, once per instantiation.
-- [ ] 8.80 Make a collection operation throw what its callback declares, at the call that receives the callback; verify every operation that takes a function, in both engines.
+- [x] 8.80 Make a collection operation throw what its callback declares, at the call that receives the callback; verify every operation that takes a function, in both engines.
 - [x] 8.81 Give the same binary for the same source: walk no unordered table while lowering; verify by compiling several programs three times.
 - [x] 8.82 Start the debugger at the entry file's top-level statements, with their locals.
 - [x] 8.83 Keep the cost of a concurrent task independent of how many are alive; verify 100,000 tasks in batches of 1,000.
@@ -168,11 +168,11 @@ Every implementation task includes a regression test that fails without the chan
 
 ## 12. Pipe
 
-- [ ] 12.1 Deliver `|>` in the parser, checker, formatter, and engines; verify precedence, single evaluation, and named arguments.
+- [x] 12.1 Deliver `|>` in the parser, checker, formatter, and engines; verify precedence, single evaluation, and named arguments.
 
 ## 13. Partial areas
 
-- [ ] 13.1 Add range formatting to the formatter and LSP; verify that text outside the range is unchanged.
+- [x] 13.1 Add range formatting to the formatter and LSP; verify that text outside the range is unchanged.
 
 ## 14. Consolidation and publication
 
