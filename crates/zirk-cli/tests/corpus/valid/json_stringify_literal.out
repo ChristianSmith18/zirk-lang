@@ -1,0 +1,16 @@
+{"id":1,"name":"Ada","small":255,"count":7,"big":18446744073709551615,"a \"key\"\n":-1,"on":true,"text":"é\t\"\\Ada","none":null,"some":"given","inner":{"id":1,"deep":{"on":false}}}
+true
+{"id":-9223372036854775808,"name":"","small":0,"count":null,"big":18446744073709551615,"a \"key\"\n":-1,"on":false,"text":"é\t\"\\","none":null,"some":"given","inner":{"id":-9223372036854775808,"deep":{"on":false}}}
+true
+evaluated b
+evaluated d
+evaluated c
+{"b":1,"a":{"d":2},"c":3}
+{"word":"Xord1","changed":true}
+evaluated first
+stopped
+{"computed":1,"e":2}
+{"x":1,"y":2}
+{"list":[1,2],"number":1.5,"price":2.5,"ñ":"c"}
+value cannot be represented as JSON
+86780

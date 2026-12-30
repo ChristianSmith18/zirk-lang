@@ -3920,6 +3920,30 @@ type GenericContractDefaultSpecialization = (
     HashMap<u32, Type>,
 );
 
+/// A value of an object literal that is written straight as JSON.
+enum PlainJson<'e> {
+    Object(Vec<(&'e str, PlainJson<'e>)>),
+    Value(&'e ast::Expr),
+}
+
+/// What writes a value of this type as JSON, and its type when it is present.
+/// `None` for a type with values that JSON cannot hold, or that hold others.
+fn plain_json_write(ty: IrType) -> Option<(JsonTapeOp, IrType)> {
+    let plain = match ty {
+        IrType::Nullable(nullable) => nullable.inner(),
+        ty => ty,
+    };
+    let op = match plain {
+        IrType::Int(width) if width.bits() > 64 => return None,
+        IrType::Int(width) if width.signed() => JsonTapeOp::WriteSigned,
+        IrType::Int(_) => JsonTapeOp::WriteUnsigned,
+        IrType::Boolean => JsonTapeOp::WriteBoolean,
+        IrType::String => JsonTapeOp::WriteText,
+        _ => return None,
+    };
+    Some((op, plain))
+}
+
 /// The attributes that a constructor writes before anything can read them: its
 /// parameter properties, and those that its first statements take directly from
 /// a parameter. The first statement of any other form ends the list.
@@ -27868,6 +27892,13 @@ impl<'a> FunctionLowering<'a> {
         if !method.is_static {
             return None;
         }
+        if self.checked.json_stringify_calls.contains(&span)
+            && let [argument] = call.args.as_slice()
+            && let ast::Expr::Object(literal) = &argument.value
+            && let Some(fields) = self.plain_json_fields(literal, 0)
+        {
+            return Some(self.lower_json_literal(&fields, span));
+        }
 
         let generic = self
             .checked
@@ -36449,6 +36480,176 @@ impl<'a> FunctionLowering<'a> {
         // Any constructor can raise: `throws` effects, native checks, or
         // stack exhaustion on entry.
         self.lower_throws_check(object, IrType::Object(id), span)
+    }
+
+    /// The fields of a literal that can be written as JSON without making the
+    /// object: every name is known and appears once, and every value has a type
+    /// that JSON always holds.
+    fn plain_json_fields<'e>(
+        &self,
+        literal: &'e ast::ObjectLiteralExpr,
+        depth: usize,
+    ) -> Option<Vec<(&'e str, PlainJson<'e>)>> {
+        const DEEPEST: usize = 16;
+        const MOST_FIELDS: usize = 256;
+        if depth > DEEPEST || literal.elements.len() > MOST_FIELDS {
+            return None;
+        }
+        let mut fields: Vec<(&str, PlainJson)> = Vec::with_capacity(literal.elements.len());
+        for element in &literal.elements {
+            let ast::ObjectLiteralElement::Field(field) = element else {
+                return None;
+            };
+            let name = field.name.name.as_str();
+            // Other names are compared, and written, in normal form C.
+            if field.dynamic_key.is_some()
+                || !name.is_ascii()
+                || fields.iter().any(|(other, _)| *other == name)
+            {
+                return None;
+            }
+            let value = match &field.value {
+                ast::Expr::Object(nested) => {
+                    PlainJson::Object(self.plain_json_fields(nested, depth + 1)?)
+                }
+                value => {
+                    let ty = self.type_of(value, value.span());
+                    plain_json_write(ty)?;
+                    PlainJson::Value(value)
+                }
+            };
+            fields.push((name, value));
+        }
+        Some(fields)
+    }
+
+    /// Writes the fields of an object literal as JSON. Every value is evaluated
+    /// before the first is written, as when the object is made: a later one may
+    /// change a text that an earlier one gave, or throw.
+    fn lower_json_literal(&mut self, fields: &[(&str, PlainJson)], span: Span) -> Operand {
+        let mut values = Vec::new();
+        self.lower_plain_json_values(fields, &mut values);
+        let writer = self.json_write(JsonTapeOp::WriteNew, Vec::new(), span);
+        let writer = self.spill(writer, IrType::Dynamic, span);
+        self.write_plain_json(fields, &mut values.into_iter(), writer, span);
+        let made = self.json_write(
+            JsonTapeOp::WriteFinish,
+            vec![(writer, IrType::Dynamic)],
+            span,
+        );
+        // Every value fits, but the document may be too long for the engine.
+        let result = JsonTapeOp::WriteFinish.result();
+        let absent = self.emit(InstKind::IsNull(made), IrType::Boolean, span);
+        let made = self.spill(made, result, span);
+        let (fail, success) = (self.new_block(), self.new_block());
+        self.terminate(Terminator::Branch {
+            condition: absent,
+            then_block: fail,
+            else_block: success,
+        });
+        self.current = fail;
+        let native = self
+            .checked
+            .native_exceptions
+            .expect("JSON conversion registers JsonConversionError");
+        let message = "value cannot be represented as JSON";
+        self.throw_native_failure(native.json_conversion, message, span);
+        self.current = success;
+        let made = self.emit(InstKind::Load(made), result, span);
+        self.emit(InstKind::Unwrap(made), IrType::String, span)
+    }
+
+    fn json_write(&mut self, op: JsonTapeOp, slots: Vec<(SlotId, IrType)>, span: Span) -> Operand {
+        let operands = slots
+            .into_iter()
+            .map(|(slot, ty)| self.emit(InstKind::Load(slot), ty, span))
+            .collect();
+        self.emit(InstKind::JsonTape { op, operands }, op.result(), span)
+    }
+
+    /// Evaluates the values of the fields in order, each into a slot.
+    fn lower_plain_json_values(
+        &mut self,
+        fields: &[(&str, PlainJson)],
+        values: &mut Vec<(SlotId, IrType)>,
+    ) {
+        for (_, value) in fields {
+            match value {
+                PlainJson::Object(nested) => self.lower_plain_json_values(nested, values),
+                PlainJson::Value(value) => {
+                    let ty = self.type_of(value, value.span());
+                    let operand = self.lower_expr_as(value, ty);
+                    values.push((self.spill(operand, ty, value.span()), ty));
+                }
+            }
+        }
+    }
+
+    fn write_plain_json(
+        &mut self,
+        fields: &[(&str, PlainJson)],
+        values: &mut impl Iterator<Item = (SlotId, IrType)>,
+        writer: SlotId,
+        span: Span,
+    ) {
+        let edge = |this: &mut Self, op| {
+            let writer = this.emit(InstKind::Load(writer), IrType::Dynamic, span);
+            let is_object = this.emit(InstKind::ConstBool(true), IrType::Boolean, span);
+            let operands = vec![writer, is_object];
+            this.emit(InstKind::JsonTape { op, operands }, op.result(), span);
+        };
+        edge(self, JsonTapeOp::WriteOpen);
+        for (name, value) in fields {
+            let held = self.emit(InstKind::Load(writer), IrType::Dynamic, span);
+            let key = self.const_string(name, span);
+            let op = JsonTapeOp::WriteKey;
+            let operands = vec![held, key];
+            self.emit(InstKind::JsonTape { op, operands }, op.result(), span);
+            match value {
+                PlainJson::Object(nested) => self.write_plain_json(nested, values, writer, span),
+                PlainJson::Value(_) => {
+                    let (slot, ty) = values.next().expect("every value was evaluated");
+                    self.write_plain_json_value(slot, ty, writer, span);
+                }
+            }
+        }
+        edge(self, JsonTapeOp::WriteClose);
+    }
+
+    fn write_plain_json_value(&mut self, slot: SlotId, ty: IrType, writer: SlotId, span: Span) {
+        let after = if let IrType::Nullable(_) = ty {
+            let held = self.emit(InstKind::Load(slot), ty, span);
+            let absent = self.emit(InstKind::IsNull(held), IrType::Boolean, span);
+            let (null, present, after) = (self.new_block(), self.new_block(), self.new_block());
+            self.terminate(Terminator::Branch {
+                condition: absent,
+                then_block: null,
+                else_block: present,
+            });
+            self.current = null;
+            self.json_write(JsonTapeOp::WriteNull, vec![(writer, IrType::Dynamic)], span);
+            self.terminate(Terminator::Jump(after));
+            self.current = present;
+            Some(after)
+        } else {
+            None
+        };
+        let (op, plain) = plain_json_write(ty).expect("the type was checked");
+        let mut value = self.emit(InstKind::Load(slot), ty, span);
+        if after.is_some() {
+            value = self.emit(InstKind::Unwrap(value), plain, span);
+        }
+        let wide = op.parameters()[1];
+        if plain != wide {
+            value = self.emit(InstKind::IntCast(value), wide, span);
+        }
+        let writer = self.emit(InstKind::Load(writer), IrType::Dynamic, span);
+        let operands = vec![writer, value];
+        self.emit(InstKind::JsonTape { op, operands }, op.result(), span);
+        if let Some(after) = after {
+            self.terminate(Terminator::Jump(after));
+            self.current = after;
+        }
     }
 
     /// Lowers an open object literal, preserving source order and applying

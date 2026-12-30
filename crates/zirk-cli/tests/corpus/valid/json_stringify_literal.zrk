@@ -1,0 +1,71 @@
+// An object literal given to JSON.stringify gives the text it gives when it is
+// made first, with its values evaluated in the same order.
+import { JSON } from std.json;
+import { stdout } from std.io;
+
+fn say(name: String, value: Int32): Int32 {
+    stdout.println("evaluated", name);
+    return value;
+}
+
+fn fail(): Int32 throws JsonConversionError {
+    throw JsonConversionError("stopped");
+}
+
+fn change(text: String): Boolean {
+    mut same: String = text;
+    same[0] = 'X';
+    return true;
+}
+
+fn maybe(give: Boolean): String? {
+    if give { return "given"; }
+    return null;
+}
+
+fn show(id: Int64, name: String, small: UInt8, count: Int32?): Void throws JsonConversionError {
+    inmut big: UInt64 = 18446744073709551615;
+    inmut made: Object = {
+        id: id, name: name, small: small, count: count, big: big,
+        "a \"key\"\n": -1, on: id > 0, text: "é\t\"\\{name}", none: maybe(false), some: maybe(true),
+        inner: { id: id, deep: { on: false } },
+    };
+    inmut direct = JSON.stringify({
+        id: id, name: name, small: small, count: count, big: big,
+        "a \"key\"\n": -1, on: id > 0, text: "é\t\"\\{name}", none: maybe(false), some: maybe(true),
+        inner: { id: id, deep: { on: false } },
+    });
+    stdout.println(direct);
+    stdout.println(direct == JSON.stringify(made));
+}
+
+fn check(): Void throws JsonConversionError {
+    show(1, "Ada", 255, 7);
+    show(-9223372036854775808, "", 0, null);
+    stdout.println(JSON.stringify({ b: say("b", 1), a: { d: say("d", 2) }, c: say("c", 3) }));
+    // A later value changes the text that an earlier one gave.
+    mut word: String = "word" + 1.to_string();
+    stdout.println(JSON.stringify({ word: word, changed: change(word) }));
+    // Nothing is written when a value throws.
+    try {
+        stdout.println(JSON.stringify({ first: say("first", 1), second: fail(), third: say("third", 3) }));
+    } catch JsonConversionError(error) { stdout.println(error.message()); }
+    // These are made first: a name that repeats, one that is computed, a spread,
+    // and values that hold others.
+    inmut key = "computed";
+    inmut base: Object = { x: 1 };
+    inmut huge: Float64 = 1.0e200;
+    stdout.println(JSON.stringify({ "{key}": 1, e: 2 }));
+    stdout.println(JSON.stringify({ ...base, y: 2 }));
+    stdout.println(JSON.stringify({ list: [1, 2], number: 1.5, price: 2.50, "ñ": 'c' }));
+    try {
+        stdout.println(JSON.stringify({ wrong: huge * huge }));
+    } catch JsonConversionError(error) { stdout.println(error.message()); }
+    mut total: Int32 = 0;
+    for index in 0..2000 {
+        total += JSON.stringify({ id: index, name: "user-{index}", active: index % 2 == 0 }).length;
+    }
+    stdout.println(total);
+}
+
+try { check(); } catch JsonConversionError(error) { stdout.println(error.message()); }

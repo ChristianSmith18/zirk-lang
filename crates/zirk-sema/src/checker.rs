@@ -1389,6 +1389,9 @@ pub struct CheckedProgram {
     pub callable_capability_effects: HashMap<Span, BTreeSet<String>>,
     /// Compiler-owned `std.json` conversions resolved from bundled declarations.
     pub standard_json_calls: HashMap<Span, String>,
+    /// The calls of `JSON.stringify`, whose argument may be written as JSON
+    /// without making the object first.
+    pub json_stringify_calls: HashSet<Span>,
     /// Compiler-owned `std.fs` host calls resolved from the bundled package.
     pub standard_filesystem_calls: HashMap<Span, String>,
     /// Compiler-owned `std.path` host calls resolved from the bundled package.
@@ -3171,6 +3174,7 @@ struct Checker<'a> {
     standard_network_calls: HashMap<Span, String>,
     standard_http_calls: HashMap<Span, String>,
     standard_json_calls: HashMap<Span, String>,
+    json_stringify_calls: HashSet<Span>,
     standard_filesystem_calls: HashMap<Span, String>,
     standard_path_calls: HashMap<Span, String>,
     standard_terminal_calls: HashMap<Span, String>,
@@ -4470,6 +4474,7 @@ impl<'a> Checker<'a> {
             standard_network_calls: HashMap::new(),
             standard_http_calls: HashMap::new(),
             standard_json_calls: HashMap::new(),
+            json_stringify_calls: HashSet::new(),
             standard_filesystem_calls: HashMap::new(),
             standard_path_calls: HashMap::new(),
             standard_terminal_calls: HashMap::new(),
@@ -5771,6 +5776,7 @@ impl<'a> Checker<'a> {
             source_packages: source_packages(self.sources),
             callable_capability_effects,
             standard_json_calls: self.standard_json_calls,
+            json_stringify_calls: self.json_stringify_calls,
             standard_filesystem_calls: self.standard_filesystem_calls,
             standard_path_calls: self.standard_path_calls,
             standard_terminal_calls: self.standard_terminal_calls,
@@ -41290,6 +41296,9 @@ impl<'a> Checker<'a> {
                             Some("use `JSON.encode` and `JSON.decode`".into()),
                         );
                         return Type::UNKNOWN;
+                    }
+                    if is_bundled_json && method.name == "stringify" {
+                        self.json_stringify_calls.insert(expr.span);
                     }
                     if is_bundled_json
                         && let Some(binding) =
