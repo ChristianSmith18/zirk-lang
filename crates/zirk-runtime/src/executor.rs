@@ -881,7 +881,7 @@ impl Executor {
             .filter(|branch| {
                 self.registry
                     .get(*branch)
-                    .is_some_and(|tcb| tcb.state == TaskState::Failed)
+                    .is_some_and(|tcb| tcb.state == TaskState::Failed && !tcb.failure_delivered)
             })
             .collect();
 
@@ -3019,6 +3019,15 @@ pub(crate) fn await_task_outcome(target: TaskId) -> Result<usize, usize> {
     })
 }
 
+/// Records that a `wait` raised what `target` threw.
+pub(crate) fn mark_failure_delivered(target: TaskId) {
+    with_exec(|exec| {
+        if let Some(tcb) = exec.registry.get_mut(target) {
+            tcb.failure_delivered = true;
+        }
+    });
+}
+
 /// Waits, on behalf of the owner of `scope`, for the branch `target` to end
 /// without taking its result. Returns `true` when the owner has to close the
 /// scope instead of going on: a branch of it failed, or the owner was
@@ -3034,12 +3043,14 @@ pub(crate) fn join_branch_current(scope: ScopeId, target: TaskId) -> bool {
             let failed = state.branches.iter().any(|branch| {
                 exec.registry
                     .get(*branch)
-                    .is_some_and(|tcb| tcb.state == TaskState::Failed)
+                    .is_some_and(|tcb| tcb.state == TaskState::Failed && !tcb.failure_delivered)
             });
+            // The check after the block asks the same: under a cleanup
+            // shield the cancellation is not delivered, so the owner waits.
             let cancelled = exec
                 .registry
                 .get(me)
-                .is_some_and(|tcb| tcb.cancel_requested);
+                .is_some_and(|tcb| tcb.cancel_requested && tcb.shield_depth == 0);
             if failed || cancelled {
                 return Some(true);
             }

@@ -130,7 +130,55 @@ fn a_cancelled_owner_leaves_its_bindings(): Void {
     }
 }
 
+fn made(name: String): Held {
+    Timer.sleep(2ms);
+    return Held("made " + name);
+}
+
+fn cleans_up_with_bindings(name: String): Int32 {
+    try {
+        Timer.sleep(5s);
+    } finally {
+        concurrent {
+            inmut first = made(name);
+            inmut second = made(first.name);
+        }
+        stdout.println(second.name);
+    }
+    return 1;
+}
+
+fn a_cancelled_owner_still_runs_the_block_in_its_cleanup(): Void {
+    try {
+        mut value: Int32 = Concurrent.of(
+            (): Int32 => cleans_up_with_bindings("x"),
+            (): Int32 => cleans_up_with_bindings("y"),
+        ).within(1ms).first();
+        stdout.println(value);
+    } catch TimeoutError(e) {
+        stdout.println("timeout");
+    }
+}
+
+fn a_waited_failure_stays_with_the_waiter(): Void {
+    concurrent {
+        inmut early = quick("early");
+        if true {
+            inmut job = spawn fail_now();
+            try {
+                stdout.println(job.wait());
+            } catch Boom(e) {
+                stdout.println("waited: " + e.message());
+            }
+        }
+        inmut late = quick(early);
+    }
+    stdout.println(late);
+}
+
 fn main(): Void {
+    a_cancelled_owner_still_runs_the_block_in_its_cleanup();
+    a_waited_failure_stays_with_the_waiter();
     a_cancelled_owner_leaves_its_bindings();
     for round in 0 .. 3 {
         first_binding_fails();

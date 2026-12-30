@@ -636,7 +636,9 @@ pub unsafe extern "C" fn zirk_rt_background_spawn(
 /// [`zirk_rt_spawn`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn zirk_rt_job_wait(id: u64) -> usize {
-    executor::await_task_outcome(task::TaskId::from_bits(id)).unwrap_or_else(|thrown| {
+    let target = task::TaskId::from_bits(id);
+    executor::await_task_outcome(target).unwrap_or_else(|thrown| {
+        executor::mark_failure_delivered(target);
         // SAFETY: a branch failure carries the exception object the branch
         // threw, which the caller's own check picks up after this returns.
         unsafe { exceptions::zirk_rt_throw(thrown as *const std::ffi::c_void) };
