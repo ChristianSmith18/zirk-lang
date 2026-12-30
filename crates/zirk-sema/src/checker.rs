@@ -26821,15 +26821,30 @@ impl<'a> Checker<'a> {
                 element = item_element;
             } else if !item_element.is_unknown() && !union_member && !element.accepts(item_element)
             {
-                let found = self.name(item_element);
-                let wanted = self.name(element);
-                self.error(
-                    codes::TYPE_MISMATCH,
-                    item.span(),
-                    format!("collection element has type `{found}`, expected `{wanted}`"),
-                    "scalar elements and expanded ranges must share one element type",
-                    None,
-                );
+                if self.clashes_over_captures(element, item_element) {
+                    self.error(
+                        codes::TYPE_MISMATCH,
+                        item.span(),
+                        "a closure that captures cannot be an element here",
+                        "each closure that captures has a type of its own, and the elements \
+                         of a collection share one",
+                        Some(
+                            "use closures that capture nothing and pass the value as a \
+                             parameter, or store objects that hold it"
+                                .into(),
+                        ),
+                    );
+                } else {
+                    let found = self.name(item_element);
+                    let wanted = self.name(element);
+                    self.error(
+                        codes::TYPE_MISMATCH,
+                        item.span(),
+                        format!("collection element has type `{found}`, expected `{wanted}`"),
+                        "scalar elements and expanded ranges must share one element type",
+                        None,
+                    );
+                }
             }
         }
         if list {
@@ -26889,6 +26904,15 @@ impl<'a> Checker<'a> {
     }
 
     /// Checks an open object literal or its statically visible contract shape.
+    /// Whether two function types differ because one of them belongs to a
+    /// closure that captures: written out they can look the same.
+    fn clashes_over_captures(&self, left: Type, right: Type) -> bool {
+        let (Base::Function(left), Base::Function(right)) = (left.base, right.base) else {
+            return false;
+        };
+        self.capturing_lambda_span(left).is_some() || self.capturing_lambda_span(right).is_some()
+    }
+
     fn check_object_literal(
         &mut self,
         literal: &ObjectLiteralExpr,

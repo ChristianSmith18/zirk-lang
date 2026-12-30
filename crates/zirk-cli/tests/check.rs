@@ -427,6 +427,20 @@ fn a_constructor_cannot_assign_its_strict_field() {
 }
 
 #[test]
+fn a_list_of_different_capturing_closures_says_why() {
+    let stderr = rejection_of(
+        "list-of-capturing-closures",
+        "inmut k = 1;\n\
+         inmut a: List<Fn(Int32) => Int32> = [(n: Int32): Int32 => n + k];\n",
+    );
+
+    assert!(
+        stderr.contains("a closure that captures cannot be an element here"),
+        "{stderr}"
+    );
+}
+
+#[test]
 fn a_valid_program_passes_check() {
     let path = corpus("valid").join("hello.zrk");
     let (success, stdout, stderr) = zirk_check(&path, "valid_hello");
