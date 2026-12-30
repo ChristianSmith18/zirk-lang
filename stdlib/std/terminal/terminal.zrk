@@ -299,6 +299,8 @@ share class TerminalResourceError implements Error {
     message(): String { return this.reason.to_string(); }
     code(): String { return "TERMINAL_RESOURCE"; }
     cause(): Error? { return null; }
+
+    #override to_string(): String { return "TerminalResourceError(reason: " + this.reason.to_string() + ")"; }
 }
 
 // Raw input: no line buffering, echo, or signal keys, so Ctrl-C arrives as a
