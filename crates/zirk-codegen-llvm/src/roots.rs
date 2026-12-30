@@ -37,6 +37,7 @@ const NEVER_COLLECT: &[&str] = &[
     "zirk_rt_index_out_of_bounds",
     // Read or update the state of the thread or of its task.
     "zirk_rt_has_pending_exception",
+    "zirk_rt_offer_pending_exception",
     "zirk_rt_is_cancelled",
     "zirk_rt_cancel_shield_enter",
     "zirk_rt_cancel_shield_exit",

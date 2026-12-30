@@ -25767,6 +25767,7 @@ impl<'a> FunctionLowering<'a> {
                 else_block: continue_block,
             });
             self.current = discard_block;
+            self.emit_effect(InstKind::OfferPendingException, span);
             self.emit_effect(InstKind::TakePendingException, span);
             self.terminate(Terminator::Jump(continue_block));
             self.current = continue_block;
@@ -25803,6 +25804,7 @@ impl<'a> FunctionLowering<'a> {
         });
 
         self.current = discard_block;
+        self.emit_effect(InstKind::OfferPendingException, span);
         self.emit_effect(InstKind::TakePendingException, span);
         self.terminate(Terminator::Jump(cleanup_block));
 

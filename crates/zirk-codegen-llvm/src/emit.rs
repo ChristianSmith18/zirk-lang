@@ -17395,6 +17395,12 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     .expect("zirk_rt_scope_cancel");
                 None
             }
+            ir::InstKind::OfferPendingException => {
+                self.builder
+                    .build_call(self.runtime.offer_pending_exception, &[], "")
+                    .expect("zirk_rt_offer_pending_exception");
+                None
+            }
             ir::InstKind::JobDiscard { job } => {
                 self.builder
                     .build_call(self.runtime.job_discard, &[self.operand(*job).into()], "")
