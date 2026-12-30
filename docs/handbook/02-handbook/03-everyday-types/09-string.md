@@ -203,11 +203,11 @@ graphemes; `byte_length` counts encoded bytes.
 
 ```zirk
 mut text = "hola";
-text[0] = 'H';                  // "Hola"
-text.contains("ol");            // true
-text.substring(0, 2);           // "Ho"
-"ja" * 3;                       // "jajaja"
-println("len={"πa".length}");  // graphemes, not bytes
+text[0] = 'H'; // "Hola"
+text.contains("ol"); // true
+text.substring(0, 2); // "Ho"
+"ja" * 3; // "jajaja"
+println("len={"πa".length}"); // graphemes, not bytes
 ```
 
 ---

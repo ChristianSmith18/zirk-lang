@@ -3,7 +3,7 @@
 Zirk provides both the traditional counter form and `for ... in` iteration.
 
 ```zirk
-for mut index = 0; index < 10; index ++ {
+for mut index = 0; index < 10; index++ {
     process(index);
 }
 ```

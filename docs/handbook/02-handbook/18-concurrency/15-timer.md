@@ -11,8 +11,8 @@ keep a finite scope alive.
 
 ```zirk
 concurrent {
-    Timer.after(1s,(): Void => println("saved"));
-    Timer.every(5s,(): Void => println("heartbeat"));
+    Timer.after(1s, (): Void => println("saved"));
+    Timer.every(5s, (): Void => println("heartbeat"));
     Timer.sleep(2s);
 }
 ```

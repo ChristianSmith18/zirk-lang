@@ -132,7 +132,7 @@ inmut values: Int32[4] = [1, 2, 3, 4];
 
 inmut doubled = values.map((n: Int32): Int32 => n * 2); // Array<Int32>
 inmut evens = values.filter((n: Int32): Boolean => n.is_even()); // Array<Int32>
-inmut sum = values.reduce(0,(acc: Int32, n: Int32): Int32 => acc + n); // Int32
+inmut sum = values.reduce(0, (acc: Int32, n: Int32): Int32 => acc + n); // Int32
 ```
 
 `map` produces an array as long as its source, typed `Array<T>` like the result
@@ -234,7 +234,7 @@ mut middle = values[1:4]; // new array: [25, 30, 40]
 // Eager chain on the array itself.
 mut doubled = values.map((x: Int32): Int32 => x * 2); // Array<Int32>
 mut evens = values.filter((x: Int32): Boolean => x.is_even()); // Array<Int32>, any length
-mut sum = values.reduce(0,(acc: Int32, x: Int32): Int32 => acc + x); // Int32
+mut sum = values.reduce(0, (acc: Int32, x: Int32): Int32 => acc + x); // Int32
 
 mut copy = values.clone();
 copy is values; // false
