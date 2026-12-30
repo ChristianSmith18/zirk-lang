@@ -3920,6 +3920,36 @@ type GenericContractDefaultSpecialization = (
     HashMap<u32, Type>,
 );
 
+/// The attributes that a constructor writes before anything can read them: its
+/// parameter properties, and those that its first statements take directly from
+/// a parameter. The first statement of any other form ends the list.
+fn assigned_first(constructor: &ast::ConstructDecl) -> Vec<&str> {
+    let parameters = &constructor.params;
+    let promoted = parameters
+        .iter()
+        .filter(|parameter| parameter.promoted.is_some())
+        .map(|parameter| parameter.name.name.as_str());
+    let written = constructor
+        .body
+        .statements
+        .iter()
+        .map_while(|statement| match statement {
+            ast::Stmt::Assign(ast::AssignStmt {
+                target: ast::AssignTarget::Field(field),
+                value: ast::Expr::Path(value),
+                ..
+            }) if matches!(&*field.object, ast::Expr::This(_))
+                && parameters
+                    .iter()
+                    .any(|parameter| parameter.name.name == value.name) =>
+            {
+                Some(field.name.name.as_str())
+            }
+            _ => None,
+        });
+    promoted.chain(written).collect()
+}
+
 /// The body of one instantiation of a trait's generic default method, shared
 /// by every class that adopts it.
 fn generic_trait_default_symbol(contract: &str, method: &str, arguments: &[Type]) -> String {
@@ -9510,7 +9540,7 @@ impl<'a> FunctionLowering<'a> {
         self.current_class = Some(id);
         self.lower_stack_check(constructor.span);
         let this = self.declare_slot("this", IrType::Object(id), class.name.span);
-        self.initialize_defaults(this, id, class.name.span);
+        self.initialize_defaults(this, id, &assigned_first(constructor), class.name.span);
 
         // An `inner class`'s constructor takes the enclosing instance as a
         // hidden first argument, bound into the `outer` field before the
@@ -9723,7 +9753,12 @@ impl<'a> FunctionLowering<'a> {
     /// Zeroed memory is not a substitute. It happens to spell `0` and `false`,
     /// but a zeroed `String` is a null handle, not the empty string — and the
     /// difference shows the moment anyone compares it to `""`.
-    fn initialize_defaults(&mut self, this: SlotId, id: u32, span: Span) {
+    ///
+    /// The exception is a `String` in `assigned`, which the constructor writes
+    /// before anything can read it: its empty text would be an allocation that
+    /// nobody sees. The collector already meets such null handles, since it can
+    /// run between two of these writes.
+    fn initialize_defaults(&mut self, this: SlotId, id: u32, assigned: &[&str], span: Span) {
         let field_types: Vec<IrType> = self.module.objects[id as usize]
             .fields
             .iter()
@@ -9746,6 +9781,13 @@ impl<'a> FunctionLowering<'a> {
                     continue;
                 }
                 self.lower_declared_default(default, *ty)
+            } else if *ty == IrType::String
+                && assigned.contains(&checked.name.as_str())
+                && checked_fields
+                    .iter()
+                    .all(|field| field.owner == id || field.name != checked.name)
+            {
+                continue;
             } else {
                 let Some(value) = self.default_value(*ty, span) else {
                     // No default: the checker already required the constructor to

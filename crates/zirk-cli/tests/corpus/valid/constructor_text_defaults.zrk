@@ -1,0 +1,76 @@
+// A text attribute is empty until the constructor writes it, however the
+// constructor is written.
+import { stdout } from std.io;
+
+class Direct {
+    first: String;
+    second: String;
+    untouched: String;
+    construct(first: String, second: String) {
+        this.second = second;
+        this.first = first;
+        stdout.println("[{this.first}] [{this.second}] [{this.untouched}]");
+    }
+}
+
+class Reader {
+    first: String;
+    second: String;
+    construct(first: String, second: String) {
+        this.first = this.second;
+        this.second = second;
+        stdout.println("[{this.first}] [{this.second}]", this.first == "");
+    }
+}
+
+class Watcher {
+    first: String;
+    second: String;
+    construct(first: String, second: String) {
+        this.first = first;
+        this.show();
+        this.second = second;
+        this.show();
+    }
+    show(): Void { stdout.println("[{this.first}] [{this.second}]"); }
+}
+
+class Maybe {
+    text: String;
+    construct(text: String, write: Boolean) {
+        if write { this.text = text; }
+    }
+}
+
+class Promoted {
+    other: String;
+    construct(public name: String) { stdout.println("[{this.name}] [{this.other}]"); }
+}
+
+class Base {
+    public label: String;
+    construct(label: String) { this.label = label; }
+}
+
+class Derived extends Base {
+    public extra: String;
+    construct(label: String, extra: String) {
+        super(label);
+        this.extra = extra;
+    }
+}
+
+fn check(): Void {
+    inmut direct = Direct("a", "b");
+    inmut reader = Reader("a", "b");
+    inmut watcher = Watcher("a", "b");
+    stdout.println("[{Maybe("a", true).text}] [{Maybe("a", false).text}]");
+    inmut promoted = Promoted("name");
+    inmut derived = Derived("label", "extra");
+    stdout.println("[{derived.label}] [{derived.extra}]");
+    mut kept: List<Base> = List();
+    for index in 0..50000 { kept.add(Base("n{index}")); }
+    stdout.println(kept[0].label, kept[49999].label);
+}
+
+check();
