@@ -5205,7 +5205,11 @@ fn substitute_specialized_type(
         _ => None,
     };
     replacement.map_or(ty, |replacement| {
-        let concrete = ty.with_base(replacement.base);
+        let mut concrete = ty.with_base(replacement.base);
+        // A parameter bound to a `T[n]` is that `T[n]`.
+        if matches!(ty.base, Base::Param(_)) {
+            concrete.length = replacement.length;
+        }
         if ty.nullable || replacement.nullable {
             concrete.as_nullable()
         } else {
