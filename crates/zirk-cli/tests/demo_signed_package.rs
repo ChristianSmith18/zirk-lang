@@ -148,6 +148,7 @@ fn the_signed_package_demo_works_from_a_clean_home() {
         permissions.set_mode(0o600);
     }
     #[cfg(not(unix))]
+    #[allow(clippy::permissions_set_readonly_false)] // Only Windows compiles this.
     permissions.set_readonly(false);
     fs::set_permissions(&artifact, permissions).unwrap();
     fs::write(&artifact, bytes).unwrap();
