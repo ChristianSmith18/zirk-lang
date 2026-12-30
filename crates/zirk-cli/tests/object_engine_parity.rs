@@ -3571,3 +3571,100 @@ main();
         "base\nsized\nbase\n3\n2\n",
     );
 }
+
+#[test]
+fn a_contract_is_read_as_one_it_implements() {
+    assert_parity(
+        "contract_upcast",
+        r#"
+import { stdout } from std.io;
+contract Root { id(): Int32; }
+contract Named implements Root { name(): String; }
+contract Held<T> { held(): T; }
+contract Sub<T> implements Held<T> { other(): Int32; }
+class B implements Named, Sub<Int32> {
+    construct() {}
+    id(): Int32 { return 7; }
+    name(): String { return "b"; }
+    held(): Int32 { return 3; }
+    other(): Int32 { return 4; }
+}
+contract Sized { size(): Int32; }
+fn show(r: Root): Void { stdout.println(r.id()); }
+fn up(n: Named): Root { return n; }
+fn read(h: Held<Int32>): Void { stdout.println(h.held()); }
+fn maybe(n: Named?): Void { inmut r: Root? = n; if r != null { show(r); } else { stdout.println("none"); } }
+fn pick(v: Root | Sized): Void { if v is Root { show(v); } else { stdout.println("sized"); } }
+fn both(v: Named & Root): Void { show(v); stdout.println(v.name()); }
+fn main(): Void {
+    inmut n: Named = B();
+    inmut r: Root = n;
+    show(r);
+    show(n);
+    show(up(n));
+    show(n as Root);
+    inmut s: Sub<Int32> = B();
+    read(s);
+    read(s as Held<Int32>);
+    maybe(n);
+    maybe(null);
+    pick(n);
+    both(n);
+    inmut either: Named | Root = n;
+    if either is Root { show(either); }
+    mut l: List<Root> = List<Root>();
+    l.add(n);
+    show(l[0]);
+}
+main();
+"#,
+        "7\n7\n7\n7\n3\n3\n7\nnone\n7\n7\nb\n7\n7\n",
+    );
+    assert_parity(
+        "nullable_reference_widening",
+        r#"
+import { stdout } from std.io;
+contract Shape { area(): Int32; }
+class Circle implements Shape { construct() {} area(): Int32 { return 1; } }
+fn optional(x: Circle?): Void {
+    inmut s: Shape? = x;
+    if s != null { stdout.println(s.area()); } else { stdout.println("none"); }
+}
+class Animal { construct() {} legs(): Int32 { return 4; } }
+class Dog extends Animal { construct() { super(); } }
+fn animal(d: Dog?): Animal? { return d; }
+fn shape(x: Circle?): Shape? { return x; }
+fn take(s: Shape?): Void { if s != null { stdout.println(s.area()); } else { stdout.println("none"); } }
+fn main(): Void {
+    optional(Circle()); optional(null); take(shape(null)); inmut c: Circle? = Circle(); take(c);
+    inmut a = animal(Dog()); if a != null { stdout.println(a.legs()); }
+    inmut b = animal(null); if b == null { stdout.println("no dog"); }
+}
+main();
+"#,
+        "1\nnone\nnone\n1\n4\nno dog\n",
+    );
+}
+
+#[test]
+fn an_open_object_is_required_to_have_what_the_contract_extends() {
+    assert_parity(
+        "object_inherited_members",
+        r#"
+import { stdout } from std.io;
+contract Root { mut id: Int32; }
+contract Named implements Root { mut name: String; }
+fn main(): Void {
+    mut raw: Object = { name: "no id" };
+    try { inmut n: Named = raw; stdout.println("unexpected"); }
+    catch ContractViolationError(error) { stdout.println("refused"); }
+    mut full: Object = { name: "both", id: 9 };
+    inmut n: Named = full;
+    inmut r: Root = n;
+    stdout.println(r.id);
+}
+main();
+"#,
+        "refused\n9\n",
+    );
+}
