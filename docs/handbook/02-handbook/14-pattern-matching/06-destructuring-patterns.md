@@ -4,9 +4,13 @@ Direct destructuring supports object values and tuples. It binds the stored
 values, so a reference binding shares the object.
 
 ```zirk
-inmut { id, name } = user_record;
+inmut { id, name, ...rest } = user_record;
 inmut (status, count) = response_tuple;
 ```
+
+> **Implementation status:** an object pattern needs a `...rest` binding
+> today, and `match` does not accept object or list patterns yet. Use a direct
+> binding, or read the attributes.
 
 Inside `match`, tuple patterns select a branch and bind the components:
 
@@ -32,7 +36,9 @@ extracted only inside `match`; a nested object or tuple pattern may then inspect
 that payload.
 
 Attribute names and types are checked. Bindings remain local and may be renamed
-with `attribute -> local_name`. Rest destructuring is not in the initial model.
+with `attribute -> local_name`. `...rest` collects the remaining attributes of an object or elements of a list.
+
+> **Implementation status:** renaming with `->` is not available yet.
 
 Destructure only the data the decision uses. Binding many fields can couple the branch to representation details unnecessarily.
 

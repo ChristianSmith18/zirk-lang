@@ -32,6 +32,10 @@ Ordinary parallel `reduce` requires an associative lambda. Use
 `reduce_ordered` when grouping must remain left-to-right; it is sequential by
 definition.
 
+> **Implementation status:** parallel sums with checked overflow are planned,
+> not available, and `sum()` does not report integer overflow today. Where
+> overflow matters, use `reduce` with `+`.
+
 ---
 
 **Previous:** [← parallel](08-parallel.md) · **Next:** [ Threads](10-threads.md)
