@@ -15410,3 +15410,13 @@ fn parallel_code_follows_its_calls_to_operations_that_need_a_task() {
          _ = relay(channel);",
     ));
 }
+
+#[test]
+fn invalid_generic_class_declared_twice() {
+    let output = rejected(
+        "class Box<T> { value: T? = null; }\n\
+         class Box<T> { value: T? = null; }\n\
+         fn main(): Void { }",
+    );
+    assert!(output.contains("`Box`"), "{output}");
+}
