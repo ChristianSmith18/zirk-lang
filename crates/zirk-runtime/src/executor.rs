@@ -321,6 +321,7 @@ fn announce_pool_event() {
         true,
     );
     if !was_set {
+        crate::network_future::wake_driver();
         cv.notify_all();
     }
 }
@@ -459,6 +460,12 @@ fn wait_pool_event(timeout: Duration) {
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
             break;
+        }
+        drop(set);
+        let drove = crate::network_future::drive_while_idle(left, SIGNAL_POLL);
+        set = flag.lock().unwrap();
+        if drove || *set {
+            continue;
         }
         set = cv.wait_timeout(set, left.min(SIGNAL_POLL)).unwrap().0;
     }

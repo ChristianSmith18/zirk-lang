@@ -3,12 +3,13 @@
 //! Lightweight transport futures are polled on their owning Zirk task stack;
 //! stack-heavy protocol state machines can instead run on the native reactor
 //! through [`spawn_on_reactor`]. Tokio wakers publish a task id when resuming
-//! Zirk work; reactor workers never enter generated code or inspect task-local
-//! GC roots.
+//! Zirk work. The reactor runs on a native thread or, while no Zirk task is
+//! ready, on the stack of the executor (see [`relief`]); it never enters
+//! generated code or inspects task-local GC roots.
 
 use std::future::Future;
 use std::pin::{Pin, pin};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll, Wake, Waker};
 use tokio::task::JoinHandle;
@@ -23,8 +24,313 @@ static NETWORK_RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
 
 fn runtime() -> &'static tokio::runtime::Runtime {
     NETWORK_RUNTIME.get_or_init(|| {
-        new_reactor("zirk-network-reactor").expect("failed to initialize Zirk's network reactor")
+        let reactor = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()
+            .expect("failed to initialize Zirk's network reactor");
+        std::thread::Builder::new()
+            .name("zirk-network-reactor".to_owned())
+            .spawn(|| relief::stand_in(runtime()))
+            .expect("failed to start Zirk's network thread");
+        reactor
     })
+}
+
+pub(crate) use relief::{drive_while_idle, wake_driver};
+
+/// Operations that whoever runs the first reactor polls by itself, instead of
+/// giving them to Tokio's scheduler. That one asks the system for news between
+/// any task and the end of the wait of the program, which on macOS puts the
+/// thread to sleep for longer than a whole request takes.
+mod beside {
+    use std::collections::VecDeque;
+    use std::future::Future;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+    use std::task::{Context, Poll, Wake, Waker};
+
+    use tokio::sync::oneshot;
+
+    /// Rounds of woken operations before the reactor looks at the system.
+    const ROUNDS: usize = 16;
+
+    struct Woken {
+        operations: VecDeque<Arc<Operation>>,
+        /// Whoever runs the reactor now.
+        runner: Option<Waker>,
+    }
+
+    static WOKEN: Mutex<Woken> = Mutex::new(Woken {
+        operations: VecDeque::new(),
+        runner: None,
+    });
+
+    fn woken() -> MutexGuard<'static, Woken> {
+        WOKEN.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    struct Operation {
+        future: Mutex<Option<Pin<Box<dyn Future<Output = ()> + Send>>>>,
+        queued: AtomicBool,
+        stopped: AtomicBool,
+    }
+
+    impl Wake for Operation {
+        fn wake(self: Arc<Self>) {
+            if self.queued.swap(true, Ordering::AcqRel) {
+                return;
+            }
+            let runner = {
+                let mut woken = woken();
+                woken.operations.push_back(self);
+                woken.runner.take()
+            };
+            if let Some(runner) = runner {
+                runner.wake();
+            }
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            if !self.queued.load(Ordering::Acquire) {
+                Arc::clone(self).wake();
+            }
+        }
+    }
+
+    impl Operation {
+        fn poll(self: Arc<Self>) {
+            self.queued.store(false, Ordering::Release);
+            let mut future = self.future.lock().unwrap_or_else(PoisonError::into_inner);
+            let Some(running) = future.as_mut() else {
+                return;
+            };
+            let ended = self.stopped.load(Ordering::Acquire) || {
+                let waker = Waker::from(Arc::clone(&self));
+                let mut context = Context::from_waker(&waker);
+                // A panic ends this operation alone, as in a task of Tokio.
+                catch_unwind(AssertUnwindSafe(|| running.as_mut().poll(&mut context)))
+                    .map_or(true, |polled| polled.is_ready())
+            };
+            if ended {
+                let ended = future.take();
+                drop(future);
+                let _ = catch_unwind(AssertUnwindSafe(|| drop(ended)));
+            }
+        }
+    }
+
+    /// Polls every woken operation. `context` is woken when there are more.
+    pub(super) fn poll(context: &Context<'_>) {
+        for _ in 0..ROUNDS {
+            let operations = {
+                let mut woken = woken();
+                if woken.operations.is_empty() {
+                    woken.runner = Some(context.waker().clone());
+                    return;
+                }
+                std::mem::take(&mut woken.operations)
+            };
+            for operation in operations {
+                operation.poll();
+            }
+        }
+        context.waker().wake_by_ref();
+    }
+
+    /// Nobody runs the reactor from now on, so nobody has to be woken.
+    pub(super) fn leave() {
+        woken().runner = None;
+    }
+
+    pub(super) struct Handle<T> {
+        operation: Arc<Operation>,
+        result: oneshot::Receiver<T>,
+    }
+
+    pub(super) fn spawn<F>(future: F) -> Handle<F::Output>
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        let (sender, result) = oneshot::channel();
+        let operation = Arc::new(Operation {
+            future: Mutex::new(Some(Box::pin(tokio::task::unconstrained(async move {
+                let _ = sender.send(future.await);
+            })))),
+            queued: AtomicBool::new(false),
+            stopped: AtomicBool::new(false),
+        });
+        Arc::clone(&operation).wake();
+        Handle { operation, result }
+    }
+
+    impl<T> Future for Handle<T> {
+        type Output = Result<T, super::ReactorStopped>;
+
+        fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
+            Pin::new(&mut self.result)
+                .poll(context)
+                .map_err(|_| super::ReactorStopped)
+        }
+    }
+
+    impl<T> Drop for Handle<T> {
+        fn drop(&mut self) {
+            self.operation.stopped.store(true, Ordering::Release);
+            Arc::clone(&self.operation).wake();
+        }
+    }
+}
+
+/// Who runs the first reactor. The thread of the program does while it has
+/// nothing else to run, so a request and its response do not cross threads.
+/// A crowd of connections is left to the native threads: then the program has
+/// enough to do with their requests.
+/// Whenever it stays away for longer than [`relief::PATIENCE`], as a handler
+/// that computes does, a native thread takes its place until it returns.
+mod relief {
+    use std::future::poll_fn;
+    use std::pin::pin;
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::thread::Thread;
+    use std::time::{Duration, Instant};
+
+    use tokio::runtime::Runtime;
+    use tokio::sync::Notify;
+
+    /// How long the reactor may go without anyone running it.
+    const PATIENCE: Duration = Duration::from_millis(1);
+    /// Looks at an unchanged turn before sleeping until it changes.
+    const LOOKS: u32 = 8;
+
+    /// Odd while an executor runs the reactor.
+    static TURN: AtomicUsize = AtomicUsize::new(0);
+    /// Set by the one executor that may run it.
+    static TAKEN: AtomicBool = AtomicBool::new(false);
+    /// Ends the wait of that executor.
+    static WAKE_DRIVER: Notify = Notify::const_new();
+    /// Set while the native thread runs the reactor.
+    static STANDING_IN: AtomicBool = AtomicBool::new(false);
+    static STEP_ASIDE: Notify = Notify::const_new();
+    /// Set while the native thread sleeps until the turn changes.
+    static RESTING: AtomicBool = AtomicBool::new(false);
+    static NATIVE: OnceLock<Thread> = OnceLock::new();
+
+    /// Has the native thread look now.
+    pub(super) fn hurry() {
+        if let Some(native) = NATIVE.get() {
+            native.unpark();
+        }
+    }
+
+    /// Runs the reactor until the notice arrives.
+    async fn until(notice: &Notify) {
+        let mut notice = pin!(notice.notified());
+        poll_fn(|context| {
+            super::beside::poll(context);
+            notice.as_mut().poll(context)
+        })
+        .await;
+        super::beside::leave();
+    }
+
+    pub(crate) fn wake_driver() {
+        WAKE_DRIVER.notify_one();
+    }
+
+    /// Runs the reactor on this thread until [`wake_driver`] or `limit`.
+    /// Returns `false` at once where there is no reactor, or someone else has to
+    /// run it.
+    pub(crate) fn drive_while_idle(limit: Duration, signal_poll: Duration) -> bool {
+        let Some(runtime) = super::NETWORK_RUNTIME.get() else {
+            return false;
+        };
+        if super::CROWDED.load(Ordering::Relaxed) {
+            return false;
+        }
+        if TAKEN.swap(true, Ordering::AcqRel) {
+            return false;
+        }
+        let _place = Place::take();
+        if STANDING_IN.load(Ordering::SeqCst) {
+            STEP_ASIDE.notify_one();
+        }
+        // Signal handlers only publish a flag, so it has to be looked at.
+        let deadline = Instant::now() + limit;
+        while !crate::host_signal::is_pending() {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let woken = runtime.block_on(async {
+                tokio::time::timeout(left.min(signal_poll), until(&WAKE_DRIVER)).await
+            });
+            if woken.is_ok() || left <= signal_poll {
+                break;
+            }
+        }
+        true
+    }
+
+    struct Place;
+
+    impl Place {
+        fn take() -> Self {
+            Self::next_turn();
+            Self
+        }
+
+        fn next_turn() {
+            TURN.fetch_add(1, Ordering::SeqCst);
+            if RESTING.load(Ordering::SeqCst)
+                && RESTING.swap(false, Ordering::SeqCst)
+                && let Some(native) = NATIVE.get()
+            {
+                native.unpark();
+            }
+        }
+    }
+
+    impl Drop for Place {
+        fn drop(&mut self) {
+            Self::next_turn();
+            TAKEN.store(false, Ordering::Release);
+        }
+    }
+
+    /// The native thread.
+    pub(super) fn stand_in(runtime: &Runtime) {
+        let _ = NATIVE.set(std::thread::current());
+        let mut seen = TURN.load(Ordering::SeqCst);
+        let mut looks = 0;
+        loop {
+            std::thread::park_timeout(PATIENCE);
+            let turn = TURN.load(Ordering::SeqCst);
+            if turn != seen {
+                seen = turn;
+                looks = 0;
+                continue;
+            }
+            if turn % 2 == 1 {
+                looks += 1;
+                if looks >= LOOKS {
+                    RESTING.store(true, Ordering::SeqCst);
+                    while TURN.load(Ordering::SeqCst) == turn && RESTING.load(Ordering::SeqCst) {
+                        std::thread::park();
+                    }
+                    RESTING.store(false, Ordering::SeqCst);
+                    looks = 0;
+                }
+                continue;
+            }
+            STANDING_IN.store(true, Ordering::SeqCst);
+            if TURN.load(Ordering::SeqCst) == turn {
+                runtime.block_on(until(&STEP_ASIDE));
+            }
+            STANDING_IN.store(false, Ordering::SeqCst);
+        }
+    }
 }
 
 fn new_reactor(name: &str) -> std::io::Result<tokio::runtime::Runtime> {
@@ -36,6 +342,11 @@ fn new_reactor(name: &str) -> std::io::Result<tokio::runtime::Runtime> {
         .build()
 }
 
+fn processors() -> usize {
+    static PROCESSORS: OnceLock<usize> = OnceLock::new();
+    *PROCESSORS.get_or_init(|| std::thread::available_parallelism().map_or(1, usize::from))
+}
+
 /// The reactor that shares the connections of a busy server, or `None` where
 /// it would only take time from the thread that runs the program.
 fn second_runtime() -> Option<&'static tokio::runtime::Runtime> {
@@ -44,8 +355,7 @@ fn second_runtime() -> Option<&'static tokio::runtime::Runtime> {
     static SECOND: OnceLock<Option<tokio::runtime::Runtime>> = OnceLock::new();
     SECOND
         .get_or_init(|| {
-            let processors = std::thread::available_parallelism().map_or(1, usize::from);
-            (processors >= FEWEST_PROCESSORS)
+            (processors() >= FEWEST_PROCESSORS)
                 .then(|| new_reactor("zirk-network-reactor-2").ok())
                 .flatten()
         })
@@ -54,6 +364,9 @@ fn second_runtime() -> Option<&'static tokio::runtime::Runtime> {
 
 /// Connections that each reactor serves.
 static SERVED: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
+/// Whether the first reactor has more connections than the thread of the
+/// program serves by itself faster than with help.
+static CROWDED: AtomicBool = AtomicBool::new(false);
 
 /// The place of a server connection on one reactor, where it stays: reactors
 /// that passed work to each other would wake one another at every request. The
@@ -63,7 +376,7 @@ pub(crate) struct ConnectionPlace {
 }
 
 impl ConnectionPlace {
-    /// Connections that one reactor serves faster than two.
+    /// Connections that the thread of the program serves faster alone.
     const FEW: usize = 4;
 
     pub(crate) fn take() -> Self {
@@ -81,12 +394,32 @@ impl ConnectionPlace {
 
     fn on(second: Option<&'static tokio::runtime::Runtime>) -> Self {
         SERVED[usize::from(second.is_some())].fetch_add(1, Ordering::Relaxed);
+        Self::count();
         Self { second }
     }
 
     /// Where a connection goes when the reactors serve this many.
     fn belongs_on_second(first: usize, second: usize) -> bool {
         first >= Self::FEW && second < first
+    }
+
+    fn count() {
+        let served = SERVED
+            .iter()
+            .map(|served| served.load(Ordering::Relaxed))
+            .sum();
+        let before = CROWDED.load(Ordering::Relaxed);
+        let now = processors() > 1 && Self::crowded(before, served);
+        if now != before {
+            CROWDED.store(now, Ordering::Relaxed);
+            relief::hurry();
+        }
+    }
+
+    /// Whether this many are a crowd. It takes fewer to stop being one, so a
+    /// connection that comes and goes does not change it every time.
+    fn crowded(before: bool, served: usize) -> bool {
+        served > if before { Self::FEW / 2 } else { Self::FEW }
     }
 
     /// Moves an accepted stream to this place.
@@ -107,32 +440,53 @@ impl ConnectionPlace {
         F: Future + Send + 'static,
         F::Output: Send + 'static,
     {
-        ReactorTask(self.second.unwrap_or_else(runtime).spawn(future))
+        match self.second {
+            Some(second) => ReactorTask(Running::Tokio(second.spawn(future))),
+            None => {
+                runtime();
+                ReactorTask(Running::Beside(beside::spawn(future)))
+            }
+        }
     }
 }
 
 impl Drop for ConnectionPlace {
     fn drop(&mut self) {
         SERVED[usize::from(self.second.is_some())].fetch_sub(1, Ordering::Relaxed);
+        Self::count();
     }
 }
 
 /// A native protocol operation polled by the bounded Tokio reactor instead
 /// of on a Zirk task stack. Dropping the owner future aborts the Tokio
 /// operation, so cancellation cannot leave a detached handshake running.
-pub(crate) struct ReactorTask<T>(JoinHandle<T>);
+pub(crate) struct ReactorTask<T>(Running<T>);
+
+enum Running<T> {
+    Tokio(JoinHandle<T>),
+    Beside(beside::Handle<T>),
+}
+
+/// The operation panicked or was stopped.
+#[derive(Debug)]
+pub(crate) struct ReactorStopped;
 
 impl<T> Future for ReactorTask<T> {
-    type Output = Result<T, tokio::task::JoinError>;
+    type Output = Result<T, ReactorStopped>;
 
     fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
-        Pin::new(&mut self.0).poll(context)
+        match &mut self.0 {
+            Running::Tokio(task) => Pin::new(task).poll(context).map_err(|_| ReactorStopped),
+            Running::Beside(task) => Pin::new(task).poll(context),
+        }
     }
 }
 
 impl<T> Drop for ReactorTask<T> {
     fn drop(&mut self) {
-        self.0.abort();
+        if let Running::Tokio(task) = &self.0 {
+            task.abort();
+        }
     }
 }
 
@@ -144,7 +498,7 @@ where
     F: Future + Send + 'static,
     F::Output: Send + 'static,
 {
-    ReactorTask(runtime().spawn(future))
+    ReactorTask(Running::Tokio(runtime().spawn(future)))
 }
 
 /// Starts a reactor-owned protocol task whose lifetime is controlled by an
@@ -386,22 +740,59 @@ mod tests {
     }
 
     #[test]
-    fn reactor_task_runs_protocol_work_on_its_native_worker() {
+    fn protocol_work_goes_on_while_the_program_computes() {
         let outcome = Executor::new().run_with_root(|| {
             let owner_thread = std::thread::current().id();
-            let worker_thread = block_on_current(spawn_on_reactor(async move {
-                assert_ne!(std::thread::current().id(), owner_thread);
-                std::thread::current()
-                    .name()
-                    .expect("Tokio worker has a diagnostic name")
-                    .to_owned()
-            }))
-            .expect("reactor completion wakes the Zirk task")
-            .expect("reactor task did not panic");
-            assert_eq!(worker_thread, "zirk-network-reactor");
+            let place = ConnectionPlace::first();
+            // One that the reactor polls by itself, and one of Tokio.
+            let done = Arc::new(AtomicUsize::new(0));
+            let work = |done: Arc<AtomicUsize>| async move {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                done.fetch_add(1, Ordering::AcqRel);
+                std::thread::current().id()
+            };
+            let beside = place.spawn(work(Arc::clone(&done)));
+            let task = spawn_on_reactor(work(Arc::clone(&done)));
+            // Never gives its turn away until both have ended.
+            let started = std::time::Instant::now();
+            while done.load(Ordering::Acquire) < 2 {
+                assert!(started.elapsed() < std::time::Duration::from_secs(20));
+                std::hint::spin_loop();
+            }
+            assert_ne!(block_on_current(beside).unwrap().unwrap(), owner_thread);
+            assert_ne!(block_on_current(task).unwrap().unwrap(), owner_thread);
             0
         });
         assert!(matches!(outcome, crate::task::TaskOutcome::Value(0)));
+    }
+
+    #[test]
+    fn an_operation_that_panics_or_is_dropped_ends_alone() {
+        let outcome = Executor::new().run_with_root(|| {
+            let place = ConnectionPlace::first();
+            let panicked = place.spawn(async { panic!("one connection fails") });
+            let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            drop(place.spawn(PendingDropProbe(Arc::clone(&dropped))));
+            let healthy = place.spawn(async {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                7
+            });
+            let panicked: Result<(), _> = block_on_current(panicked).unwrap();
+            assert!(panicked.is_err());
+            assert_eq!(block_on_current(healthy).unwrap().unwrap(), 7);
+            assert!(dropped.load(Ordering::Acquire));
+            0
+        });
+        assert!(matches!(outcome, crate::task::TaskOutcome::Value(0)));
+    }
+
+    #[test]
+    fn a_crowd_does_not_start_and_end_with_the_same_connection() {
+        let few = ConnectionPlace::FEW;
+        assert!(!ConnectionPlace::crowded(false, few));
+        assert!(ConnectionPlace::crowded(false, few + 1));
+        assert!(ConnectionPlace::crowded(true, few));
+        assert!(!ConnectionPlace::crowded(true, few / 2));
     }
 
     #[test]
