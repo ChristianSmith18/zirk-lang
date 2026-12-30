@@ -737,11 +737,18 @@ pub struct ObjectConformanceRequirement {
     pub tag: u32,
 }
 
+/// A type whose default text is a function of its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum RenderNode {
+    Class(u32),
+    Enum(u32),
+}
+
 /// The default-text functions of a module while it is being lowered.
 #[derive(Debug, Clone, Default)]
 pub struct RenderFunctions {
-    pub(crate) requested: std::collections::BTreeSet<u32>,
-    pub(crate) pending: Vec<u32>,
+    pub(crate) requested: std::collections::BTreeSet<RenderNode>,
+    pub(crate) pending: Vec<RenderNode>,
 }
 
 /// The content-equality functions of a module while it is being lowered.

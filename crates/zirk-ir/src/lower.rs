@@ -3050,7 +3050,7 @@ fn lower_reporting(program: &ast::Program, checked: &CheckedProgram, report: boo
     }
 
     loop {
-        if let Some(id) = module.render_functions.pending.pop() {
+        if let Some(node) = module.render_functions.pending.pop() {
             let lowering = FunctionLowering::new(
                 &mut module,
                 checked,
@@ -3058,7 +3058,10 @@ fn lower_reporting(program: &ast::Program, checked: &CheckedProgram, report: boo
                 instance_base,
                 enum_instance_base,
             );
-            let (function, lifted) = lowering.run_render(id);
+            let (function, lifted) = match node {
+                RenderNode::Class(id) => lowering.run_render(id),
+                RenderNode::Enum(id) => lowering.run_render_enum(id),
+            };
             module.functions.push(function);
             module.functions.extend(lifted);
             continue;
@@ -5842,79 +5845,92 @@ fn render_symbol(id: u32) -> String {
     format!("render${id}")
 }
 
-/// Whether printing an object of this class can reach another of the same
-/// class through the types of what is listed, without a `to_string` of its own
-/// in between.
-fn class_holds_itself(
+fn render_enum_symbol(id: u32) -> String {
+    format!("render_enum${id}")
+}
+
+/// The classes and enums that the text of a value of one of `types` prints
+/// next, looking through the structural types in between. With
+/// `through_classes` false, a class is not reported: it guards its own cycles.
+fn printed_nodes(
     checked: &CheckedProgram,
-    class: u32,
+    types: Vec<zirk_sema::Type>,
     instance_base: u32,
     enum_instance_base: u32,
-) -> bool {
+) -> Vec<RenderNode> {
     use zirk_sema::Base;
-    let mut pending: Vec<zirk_sema::Type> = listed_fields(&checked.classes[class as usize])
-        .into_iter()
-        .map(|field| field.2)
-        .collect();
+    let mut pending = types;
     let mut seen = HashSet::new();
+    let mut nodes = Vec::new();
     while let Some(ty) = pending.pop() {
         if !seen.insert(ty.base) {
             continue;
         }
-        let other = match ty.base {
-            Base::Class(id) => id,
-            Base::Instance(id) => instance_base + id,
-            Base::Tuple(id) => {
-                pending.extend(&checked.tuple_types[id as usize].elements);
-                continue;
-            }
-            Base::Array(id) => {
-                pending.push(checked.array_types[id as usize]);
-                continue;
-            }
-            Base::List(id) => {
-                pending.push(checked.list_types[id as usize]);
-                continue;
-            }
-            Base::Set(id) => {
-                pending.push(checked.set_types[id as usize]);
-                continue;
-            }
+        match ty.base {
+            Base::Class(id) => nodes.push(RenderNode::Class(id)),
+            Base::Instance(id) => nodes.push(RenderNode::Class(instance_base + id)),
+            Base::Enum(id) => nodes.push(RenderNode::Enum(id)),
+            Base::EnumInstance(id) => nodes.push(RenderNode::Enum(enum_instance_base + id)),
+            Base::Tuple(id) => pending.extend(&checked.tuple_types[id as usize].elements),
+            Base::Array(id) => pending.push(checked.array_types[id as usize]),
+            Base::List(id) => pending.push(checked.list_types[id as usize]),
+            Base::Set(id) => pending.push(checked.set_types[id as usize]),
             Base::Map(id) => {
                 let map = &checked.map_types[id as usize];
                 pending.extend([map.key, map.value]);
-                continue;
             }
-            Base::Union(id) => {
-                pending.extend(
-                    checked.unions[id as usize]
-                        .iter()
-                        .map(|&m| zirk_sema::Type::of(m)),
-                );
-                continue;
+            Base::Union(id) => pending.extend(
+                checked.unions[id as usize]
+                    .iter()
+                    .map(|&m| zirk_sema::Type::of(m)),
+            ),
+            _ => {}
+        }
+    }
+    nodes
+}
+
+/// The types the default text of `node` prints, none when a class writes its
+/// own `to_string`.
+fn printed_members(checked: &CheckedProgram, node: RenderNode) -> Vec<zirk_sema::Type> {
+    match node {
+        RenderNode::Class(id) => {
+            let class = &checked.classes[id as usize];
+            if class.method("to_string").is_some() {
+                return Vec::new();
             }
-            Base::Enum(_) | Base::EnumInstance(_) => {
-                let id = match ty.base {
-                    Base::Enum(id) => id,
-                    Base::EnumInstance(id) => enum_instance_base + id,
-                    _ => unreachable!(),
-                };
-                let variants = &checked.enums[id as usize].variants;
-                pending.extend(
-                    variants
-                        .iter()
-                        .flat_map(|v| v.associated.iter().map(|f| f.ty)),
-                );
-                continue;
-            }
-            _ => continue,
-        };
-        if other == class {
+            listed_fields(class)
+                .into_iter()
+                .map(|field| field.2)
+                .collect()
+        }
+        RenderNode::Enum(id) => checked.enums[id as usize]
+            .variants
+            .iter()
+            .flat_map(|variant| variant.associated.iter().map(|field| field.ty))
+            .collect(),
+    }
+}
+
+/// Whether printing `node` can reach it again.
+fn holds_itself(
+    checked: &CheckedProgram,
+    node: RenderNode,
+    instance_base: u32,
+    enum_instance_base: u32,
+) -> bool {
+    let next = |from| {
+        let members = printed_members(checked, from);
+        printed_nodes(checked, members, instance_base, enum_instance_base)
+    };
+    let mut pending = next(node);
+    let mut seen = std::collections::BTreeSet::new();
+    while let Some(found) = pending.pop() {
+        if found == node {
             return true;
         }
-        let info = &checked.classes[other as usize];
-        if info.method("to_string").is_none() {
-            pending.extend(listed_fields(info).into_iter().map(|field| field.2));
+        if seen.insert(found) {
+            pending.extend(next(found));
         }
     }
     false
@@ -41456,29 +41472,13 @@ impl<'a> FunctionLowering<'a> {
 
             // A class that can hold itself is printed by a function of its
             // own, which calls itself and stops at an object already open.
-            if class_holds_itself(
+            if holds_itself(
                 self.checked,
-                id,
+                RenderNode::Class(id),
                 self.instance_base,
                 self.enum_instance_base,
             ) {
-                let functions = &mut self.module.render_functions;
-                if functions.requested.insert(id) {
-                    functions.pending.push(id);
-                }
-                let path = match self.render_path {
-                    Some(slot) => self.emit(InstKind::Load(slot), IrType::String, span),
-                    None => self.const_string("", span),
-                };
-                let result = self.emit(
-                    InstKind::Call {
-                        callee: render_symbol(id),
-                        args: vec![operand, path],
-                    },
-                    IrType::String,
-                    span,
-                );
-                return self.lower_throws_check(result, IrType::String, span);
+                return self.call_render(RenderNode::Class(id), render_symbol(id), operand, span);
             }
 
             return self.lower_class_default_to_string(operand, id, span);
@@ -41791,6 +41791,164 @@ impl<'a> FunctionLowering<'a> {
         (function, lifted)
     }
 
+    /// Calls the function printing `node`, built once for the module.
+    fn call_render(
+        &mut self,
+        node: RenderNode,
+        callee: String,
+        operand: Operand,
+        span: Span,
+    ) -> Operand {
+        let functions = &mut self.module.render_functions;
+        if functions.requested.insert(node) {
+            functions.pending.push(node);
+        }
+        let path = self.load_render_path(span);
+        let result = self.emit(
+            InstKind::Call {
+                callee,
+                args: vec![operand, path],
+            },
+            IrType::String,
+            span,
+        );
+        self.lower_throws_check(result, IrType::String, span)
+    }
+
+    /// The objects being printed around the current value.
+    fn load_render_path(&mut self, span: Span) -> Operand {
+        match self.render_path {
+            Some(slot) => self.emit(InstKind::Load(slot), IrType::String, span),
+            None => self.const_string("", span),
+        }
+    }
+
+    /// Prints a collection through `render`. One that holds an enum which can
+    /// hold itself may hold itself too, with no class in between, so it joins
+    /// the path and prints as `<cycle>` when met again.
+    fn lower_guarded_collection(
+        &mut self,
+        receiver: Operand,
+        ty: IrType,
+        held: Vec<zirk_sema::Type>,
+        span: Span,
+        render: impl FnOnce(&mut Self, Operand) -> Operand,
+    ) -> Operand {
+        let mut pending = printed_nodes(
+            self.checked,
+            held,
+            self.instance_base,
+            self.enum_instance_base,
+        );
+        let mut seen = std::collections::BTreeSet::new();
+        let mut guarded = false;
+        while let Some(node) = pending.pop() {
+            if !matches!(node, RenderNode::Enum(_)) || !seen.insert(node) {
+                continue;
+            }
+            if holds_itself(
+                self.checked,
+                node,
+                self.instance_base,
+                self.enum_instance_base,
+            ) {
+                guarded = true;
+                break;
+            }
+            pending.extend(printed_nodes(
+                self.checked,
+                printed_members(self.checked, node),
+                self.instance_base,
+                self.enum_instance_base,
+            ));
+        }
+        if !guarded {
+            return render(self, receiver);
+        }
+
+        let collection = self.spill(receiver, ty, span);
+        let result = self.declare_slot("<guarded_text>", IrType::String, span);
+        let so_far = self.load_render_path(span);
+        let receiver = self.emit(InstKind::Load(collection), ty, span);
+        let held_object = self.emit(InstKind::Retype(receiver), IrType::ObjectAny, span);
+        let open = self.emit(
+            InstKind::Call {
+                callee: "zirk_rt_render_path_contains".to_string(),
+                args: vec![so_far, held_object],
+            },
+            IrType::Boolean,
+            span,
+        );
+        let cycle = self.new_block();
+        let text = self.new_block();
+        let done = self.new_block();
+        self.terminate(Terminator::Branch {
+            condition: open,
+            then_block: cycle,
+            else_block: text,
+        });
+        self.current = cycle;
+        let marker = self.const_string("<cycle>", span);
+        self.emit_effect(InstKind::Store(result, marker), span);
+        self.terminate(Terminator::Jump(done));
+
+        self.current = text;
+        let so_far = self.load_render_path(span);
+        let receiver = self.emit(InstKind::Load(collection), ty, span);
+        let held_object = self.emit(InstKind::Retype(receiver), IrType::ObjectAny, span);
+        let extended = self.emit(
+            InstKind::Call {
+                callee: "zirk_rt_render_path_extend".to_string(),
+                args: vec![so_far, held_object],
+            },
+            IrType::String,
+            span,
+        );
+        let inner = self.declare_slot("<guarded_path>", IrType::String, span);
+        self.emit_effect(InstKind::Store(inner, extended), span);
+        let outer = self.render_path.replace(inner);
+        let receiver = self.emit(InstKind::Load(collection), ty, span);
+        let rendered = render(self, receiver);
+        self.render_path = outer;
+        self.emit_effect(InstKind::Store(result, rendered), span);
+        self.terminate(Terminator::Jump(done));
+
+        self.current = done;
+        self.emit(InstKind::Load(result), IrType::String, span)
+    }
+
+    /// The body of `render_enum_symbol(id)`. A value has no identity, so it
+    /// only passes the path on; the stack check bounds a deep one.
+    fn run_render_enum(mut self, id: u32) -> (Function, Vec<Function>) {
+        let span = self.checked.enums[id as usize].span;
+        self.return_type = IrType::String;
+        let entry = self.new_block();
+        self.current = entry;
+        self.scopes.push(HashMap::new());
+        self.lower_stack_check(span);
+        let ty = IrType::Enum(id);
+        let value = self.declare_slot("<render.value>", ty, span);
+        let path = self.declare_slot("<render.path>", IrType::String, span);
+        self.render_path = Some(path);
+        let held = self.emit(InstKind::Load(value), ty, span);
+        let rendered = self.lower_enum_text(held, id, span);
+        self.terminate(Terminator::Return(Some(rendered)));
+        self.scopes.pop();
+
+        let lifted = std::mem::take(&mut self.lifted);
+        let function = Function {
+            name: render_enum_symbol(id),
+            params: vec![value, path],
+            return_type: IrType::String,
+            gc_roots: gc_roots(self.module, &self.slots),
+            slots: self.slots,
+            blocks: self.blocks,
+            entry,
+            span,
+        };
+        (function, lifted)
+    }
+
     /// Default `to_string` for an algebraic enum: switch on the discriminant
     /// and return the matching variant's name — `Variant(field: v, …)` when
     /// the variant carries data, each payload field rendered through the
@@ -41799,6 +41957,19 @@ impl<'a> FunctionLowering<'a> {
     /// `value` or `error` renders positionally — `Ok(5)` and `Error(boom)`,
     /// not `Ok(value: 5)`/`Error(error: boom)`.
     fn lower_enum_to_string(&mut self, operand: Operand, enum_id: u32, span: Span) -> Operand {
+        let node = RenderNode::Enum(enum_id);
+        if holds_itself(
+            self.checked,
+            node,
+            self.instance_base,
+            self.enum_instance_base,
+        ) {
+            return self.call_render(node, render_enum_symbol(enum_id), operand, span);
+        }
+        self.lower_enum_text(operand, enum_id, span)
+    }
+
+    fn lower_enum_text(&mut self, operand: Operand, enum_id: u32, span: Span) -> Operand {
         let result_slot = self.declare_slot("<enum_to_string>", IrType::String, span);
 
         let has_payload = enum_has_payload(self.checked, enum_id);
@@ -41945,6 +42116,23 @@ impl<'a> FunctionLowering<'a> {
     /// looping over the collection, converting each element with
     /// [`Self::lower_to_string`], and concatenating with `", ".
     fn lower_collection_to_string(
+        &mut self,
+        receiver: Operand,
+        receiver_ty: IrType,
+        span: Span,
+    ) -> Operand {
+        let held = match receiver_ty {
+            IrType::Array(id) => self.checked.array_types.get(id as usize),
+            IrType::List(id) => self.checked.list_types.get(id as usize),
+            _ => None,
+        };
+        let held = held.copied().into_iter().collect();
+        self.lower_guarded_collection(receiver, receiver_ty, held, span, |this, receiver| {
+            this.lower_sequence_text(receiver, receiver_ty, span)
+        })
+    }
+
+    fn lower_sequence_text(
         &mut self,
         receiver: Operand,
         receiver_ty: IrType,
@@ -42343,6 +42531,15 @@ impl<'a> FunctionLowering<'a> {
     /// with the key's complete declared layout and the value fetched through
     /// the ordinary `MapGet` path.
     fn lower_map_to_string(&mut self, receiver: Operand, map_id: u32, span: Span) -> Operand {
+        let map = &self.checked.map_types[map_id as usize];
+        let held = vec![map.key, map.value];
+        let ty = IrType::Map(map_id);
+        self.lower_guarded_collection(receiver, ty, held, span, |this, receiver| {
+            this.lower_map_text(receiver, map_id, span)
+        })
+    }
+
+    fn lower_map_text(&mut self, receiver: Operand, map_id: u32, span: Span) -> Operand {
         let u64_ty = IrType::Int(IntWidth::U64);
         let map_ty = IrType::Map(map_id);
         let key_sem = self.checked.map_types[map_id as usize].key;
@@ -42499,6 +42696,14 @@ impl<'a> FunctionLowering<'a> {
     /// `{v0, v1, …}` over the runtime's sorted element snapshot — the same
     /// loop `lower_map_to_string` builds, minus the value lookup.
     fn lower_set_to_string(&mut self, receiver: Operand, set_id: u32, span: Span) -> Operand {
+        let held = vec![self.checked.set_types[set_id as usize]];
+        let ty = IrType::Set(set_id);
+        self.lower_guarded_collection(receiver, ty, held, span, |this, receiver| {
+            this.lower_set_text(receiver, set_id, span)
+        })
+    }
+
+    fn lower_set_text(&mut self, receiver: Operand, set_id: u32, span: Span) -> Operand {
         let u64_ty = IrType::Int(IntWidth::U64);
         let elem_sem = self.checked.set_types[set_id as usize];
         let elem_ir = self.module.set_types[set_id as usize];
