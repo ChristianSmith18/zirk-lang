@@ -1313,7 +1313,7 @@ fn load_verified_grant() -> Option<VerifiedPermissionGrant> {
 
 /// Whether any requester holds this environment variable as a secret under
 /// `secrets.read`.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(unix)]
 pub(crate) fn declared_secret(name: &str) -> bool {
     current_scopes()
         .requesters
@@ -1324,7 +1324,7 @@ pub(crate) fn declared_secret(name: &str) -> bool {
 /// The keyed digest of `data` under the key of the approval store, creating the
 /// key as saving a first approval would. `None` when no store is reachable,
 /// which is also when no approval can be saved.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(unix)]
 pub(crate) fn consent_digest(data: &[u8]) -> Option<String> {
     let key = approval_key_path()
         .and_then(|path| read_approval_key(&path).ok())

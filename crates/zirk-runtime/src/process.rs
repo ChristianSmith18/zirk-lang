@@ -6,6 +6,10 @@
 //! standard ones. Nothing here waits for a child: the package polls, so waiting
 //! stays cancellable.
 
+// Only Unix hosts can start a program; elsewhere every call answers that it is
+// not supported, and what prepares the start has no caller.
+#![cfg_attr(not(unix), allow(dead_code))]
+
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 
