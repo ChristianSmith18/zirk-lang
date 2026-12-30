@@ -1527,10 +1527,10 @@ mod signal_forwarding_tests {
         let ready = test_path("ready");
         let cleaned = test_path("cleaned");
         let shell = format!(
-            "trap \"echo cleaned > '{}'; exit {}\" INT; echo $$ > '{}'; while :; do sleep 0.02; done",
+            "trap \"echo cleaned > '{}'; exit {}\" INT; echo $$ > '{ready}.new'; mv '{ready}.new' '{ready}'; while :; do sleep 0.02; done",
             cleaned.display(),
             expected,
-            ready.display()
+            ready = ready.display()
         );
         let mut helper = Command::new(std::env::current_exe().expect("test executable"))
             .args([
