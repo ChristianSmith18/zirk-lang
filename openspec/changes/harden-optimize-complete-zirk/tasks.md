@@ -121,7 +121,7 @@ Every implementation task includes a regression test that fails without the chan
 - [x] 8.59 Accept `null` from a function that declares a nullable collection such as `List<Int32>?`.
 - [x] 8.60 Infer the parameter types of a lambda from the callable type its context expects, as the specification allows.
 - [x] 8.61 Accept `Array`, `List`, `Range`, and `Iterator` values where `Iterable<T>` is expected.
-- [ ] 8.62 Where `T[n]` is declared, accept a shorter array, fill the missing elements with the default of `T`, and warn; reject a longer one. A length known only at run time follows the same rule, with a catchable error instead of a diagnostic. Verify natively and interpreted.
+- [x] 8.62 Where `T[n]` is declared, accept a shorter array, fill the missing elements with the default of `T`, and warn; reject a longer one. A length known only at run time follows the same rule, with a catchable error instead of a diagnostic. Verify natively and interpreted.
 - [x] 8.63 Report out-of-range bounds of a string slice as the collections specification requires, together with 8.30.
 - [ ] 8.64 Put a space between a binary operator and a parenthesis in `zirk format`, and reformat the corpus and the documentation once the other branches are merged.
 - [x] 8.65 Print a class that refers to itself without exhausting the compiler's stack; end the text at a value already being printed.
