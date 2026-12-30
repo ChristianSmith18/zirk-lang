@@ -12,4 +12,3 @@ labelled 8
 hi
 dir/file.txt
 FileResourceError(reason: NotFound)
-TerminalResourceError(reason: Busy)

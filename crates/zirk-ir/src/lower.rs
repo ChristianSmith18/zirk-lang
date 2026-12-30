@@ -7726,16 +7726,16 @@ impl<'a> FunctionLowering<'a> {
             .map(|member| self.resolve_written_type(member).base)
             .collect();
         let intersections = &self.checked.intersections;
-        let written = zirk_sema::flatten_intersection(intersections, &members);
+        let mut written = zirk_sema::flatten_intersection(intersections, &members);
+        written.sort_unstable();
         let same = |left: &[Base], right: &[Base]| {
             left.len() == right.len() && left.iter().all(|base| right.contains(base))
         };
         let decided = self
             .checked
             .intersection_reductions
-            .iter()
-            .find(|(members, _)| same(members, &written))
-            .and_then(|(_, reduced)| match reduced.as_slice() {
+            .get(&written)
+            .and_then(|reduced| match reduced.as_slice() {
                 [single] => Some(*single),
                 reduced => intersections
                     .iter()
@@ -35908,6 +35908,19 @@ impl<'a> FunctionLowering<'a> {
     /// operand's type is always `IrType::Object` here.
     fn lower_cast(&mut self, expr: &ast::CastExpr, span: Span) -> Operand {
         let target_ty = self.ir_type_from_ref(&expr.target);
+        // Up to a contract the value implements, which cannot fail.
+        if let IrType::Contract(_) = target_ty
+            && self
+                .alternative_type(expr.expr.span())
+                .is_none_or(|actual| actual.base != Base::Dynamic)
+        {
+            let value = self.lower_expr_as(&expr.expr, target_ty);
+            if !expr.optional {
+                return value;
+            }
+            let base = Nullable::of(target_ty).expect("a contract value can be absent");
+            return self.emit(InstKind::Wrap { base, value }, IrType::Nullable(base), span);
+        }
         let value = self.lower_expr(&expr.expr);
         let actual_ty = self.type_of_operand(value);
 
