@@ -15047,3 +15047,39 @@ fn a_void_payload_may_be_left_out() {
         rejected(&format!("{prelude}\n{body}"));
     }
 }
+
+#[test]
+fn a_contract_is_assignable_only_to_what_it_implements() {
+    accepted(
+        "contract Held<T> { held(): T; }
+         contract Sub<T> implements Held<T> { other(): T; }
+         fn f(s: Sub<Int32>): Held<Int32> { return s; }
+         fn main(): Void { }",
+    );
+    for program in [
+        "contract Root { id(): Int32; } contract Named implements Root { name(): String; }
+         fn f(r: Root): Named { return r; } fn main(): Void { }",
+        "contract Held<T> { held(): T; } contract Sub<T> implements Held<T> { }
+         fn f(s: Sub<Int32>): Held<String> { return s; } fn main(): Void { }",
+        "contract Root { id(): Int32; } contract Named implements Root { }
+         fn f(n: Named?): Root { return n; } fn main(): Void { }",
+    ] {
+        let output = rejected(program);
+        assert!(output.contains(codes::TYPE_MISMATCH.as_str()), "{output}");
+    }
+}
+
+#[test]
+fn an_object_literal_provides_what_the_contract_extends() {
+    let contracts = "contract Root { mut id: Int32; } contract Named implements Root { }";
+    accepted(&format!(
+        "{contracts} fn main(): Void {{ inmut n: Named = {{ id: 1 }}; inmut r: Root = n; _ = r.id; }}"
+    ));
+    let output = rejected(&format!(
+        "{contracts} fn main(): Void {{ inmut n: Named = {{ other: 1 }}; _ = n; }}"
+    ));
+    assert!(
+        output.contains("missing contract property `id`"),
+        "{output}"
+    );
+}

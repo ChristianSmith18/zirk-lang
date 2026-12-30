@@ -6066,11 +6066,13 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
         thunk: FunctionValue<'ctx>,
         failed: inkwell::basic_block::BasicBlock<'ctx>,
     ) {
-        // A package prefixes the names of its functions.
+        // A package prefixes the names of its functions. Of several, always
+        // the same one, so that a program builds to the same bytes.
         let raiser = |suffix: &str| {
             self.functions
                 .iter()
-                .find(|(name, _)| name.ends_with(suffix))
+                .filter(|(name, _)| name.ends_with(suffix))
+                .min_by_key(|(name, _)| (name.len(), *name))
                 .map(|(_, function)| *function)
         };
         let (Some(early), Some(late)) = (

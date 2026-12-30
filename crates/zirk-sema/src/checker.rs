@@ -12870,6 +12870,10 @@ impl<'a> Checker<'a> {
             }
         }
 
+        if matches!(actual.base, Base::Contract(_) | Base::ContractInstance(_)) {
+            return self.contract_extends(actual.base, expected.base);
+        }
+
         let (current, subst) = match actual.base {
             Base::Class(id) => (id, Vec::new()),
             Base::Instance(id) => {
@@ -12926,6 +12930,64 @@ impl<'a> Checker<'a> {
             }
             _ => false,
         }
+    }
+
+    /// Whether the contract `actual` declares that it implements `expected`,
+    /// directly or through others. A class that satisfies the first then
+    /// satisfies the second, so a value of one is read as the other as it is.
+    fn contract_extends(&self, actual: Base, expected: Base) -> bool {
+        let written = |base| match base {
+            Base::Contract(id) => Some((id, Vec::new())),
+            Base::ContractInstance(id) => {
+                let instance = &self.contract_instances[id as usize];
+                Some((instance.contract, instance.args.clone()))
+            }
+            _ => None,
+        };
+        let (Some(start), Some((target, wanted))) = (written(actual), written(expected)) else {
+            return false;
+        };
+        let mut seen = HashSet::new();
+        let mut pending = vec![start];
+        while let Some((current, arguments)) = pending.pop() {
+            if !seen.insert((current, arguments.clone())) {
+                continue;
+            }
+            let contract = &self.contracts[current as usize];
+            let subst: Vec<(u32, Type)> = contract
+                .type_params
+                .iter()
+                .copied()
+                .zip(arguments)
+                .collect();
+            for link in &contract.implements {
+                if link.contract == target
+                    && link.args.len() == wanted.len()
+                    && link
+                        .args
+                        .iter()
+                        .zip(&wanted)
+                        .all(|(&arg, &other)| self.type_matches_with_subst(arg, other, &subst))
+                {
+                    return true;
+                }
+                let arguments =
+                    link.args
+                        .iter()
+                        .map(|&arg| match arg.base {
+                            Base::Param(id) => subst.iter().find(|(param, _)| *param == id).map_or(
+                                arg,
+                                |&(_, ty)| {
+                                    if arg.nullable { ty.as_nullable() } else { ty }
+                                },
+                            ),
+                            _ => arg,
+                        })
+                        .collect();
+                pending.push((link.contract, arguments));
+            }
+        }
+        false
     }
 
     /// `Iterable<out T>` and `Iterator<out T>`: they only give elements out,
@@ -25528,7 +25590,10 @@ impl<'a> Checker<'a> {
         // Up to a contract the value implements: the conversion assignment
         // already makes, with nothing to check at run time.
         if matches!(target.base, Base::Contract(_) | Base::ContractInstance(_))
-            && matches!(actual.base, Base::Class(_) | Base::Instance(_))
+            && matches!(
+                actual.base,
+                Base::Class(_) | Base::Instance(_) | Base::Contract(_) | Base::ContractInstance(_)
+            )
         {
             return self.is_subclass_of(actual, target);
         }
@@ -28239,7 +28304,31 @@ impl<'a> Checker<'a> {
             }
             _ => unreachable!("caller filters contract types"),
         };
-        let contract = self.contracts[contract_id as usize].clone();
+        let mut contract = self.contracts[contract_id as usize].clone();
+        // The value is also read as whatever the contract extends, so the
+        // literal provides those members too.
+        for (inherited, subst) in self
+            .transitive_contract_substitutions(contract_id, &substitution)
+            .into_iter()
+            .skip(1)
+        {
+            let inherited = self.contracts[inherited as usize].clone();
+            for mut property in inherited.properties {
+                if contract.properties.iter().all(|p| p.name != property.name) {
+                    property.ty = self.substitute_type(property.ty, &subst);
+                    contract.properties.push(property);
+                }
+            }
+            for mut method in inherited.methods {
+                if contract.method(&method.name).is_none() {
+                    for param in &mut method.params {
+                        param.ty = self.substitute_type(param.ty, &subst);
+                    }
+                    method.returns = self.substitute_type(method.returns, &subst);
+                    contract.methods.push(method);
+                }
+            }
+        }
         let mut provided: HashMap<String, Span> = HashMap::new();
         let mut has_unknown_keys = false;
 
