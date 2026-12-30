@@ -6,12 +6,14 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const PRELUDE: &str = r#"import { List, Set, Map } from std.collections;
+import { RwLock, Once } from std.sync;
 class Bad implements Throwable { message(): String { return "b"; } code(): String { return "B"; } cause(): Error? { return null; } stack_trace(): StackTrace { return StackTrace(); } }
 fn one(x: Int32): Int32 throws Bad { throw Bad(); }
 fn yes(x: Int32): Boolean throws Bad { throw Bad(); }
 fn sink(x: Int32): Void throws Bad { throw Bad(); }
 fn add(a: Int32, b: Int32): Int32 throws Bad { throw Bad(); }
 fn many(x: Int32): List<Int32> throws Bad { throw Bad(); }
+fn nothing(): Int32 throws Bad { throw Bad(); }
 "#;
 
 /// Operations of arrays, lists and ranges; the sorts do not apply to ranges.
@@ -50,6 +52,9 @@ const LIST: &str = "mut c: List<Int32> = [1, 2];";
 const SHARED: &str = "inmut::strict c: List<Int32> = [1, 2];";
 const SET: &str = "mut c: Set<Int32> = Set(); c.add(1);";
 const MAP: &str = "mut c: Map<Int32, Int32> = Map((1, 2));";
+const MUTEX: &str = "inmut::strict m: Mutex<Int32> = Mutex(0);";
+const RWLOCK: &str = "inmut::strict m: RwLock<Int32> = RwLock(0);";
+const ONCE: &str = "inmut::strict m: Once<Int32> = Once();";
 
 /// `(row, declarations, call)`; a row is `<family>_<operation>`.
 fn table() -> Vec<(String, &'static str, String)> {
@@ -101,6 +106,39 @@ fn table() -> Vec<(String, &'static str, String)> {
             "concurrent_each",
             SHARED,
             "Concurrent.each(c, (x: Int32): Int32 => one(x))",
+        ),
+        // The other built-ins that run a function for their caller.
+        ("thread_run", LIST, "Thread.run((): Int32 => one(1))"),
+        ("thread_run_named", LIST, "Thread.run(nothing)"),
+        (
+            "concurrent_protect",
+            LIST,
+            "Concurrent.protect((): Void => { sink(1); })",
+        ),
+        (
+            "mutex_with",
+            MUTEX,
+            "m.with((v: Int32): Void => { sink(v); })",
+        ),
+        (
+            "rwlock_read",
+            RWLOCK,
+            "m.read((v: Int32): Void => { sink(v); })",
+        ),
+        (
+            "rwlock_write",
+            RWLOCK,
+            "m.write((v: Int32): Void => { sink(v); })",
+        ),
+        (
+            "once_init",
+            ONCE,
+            "m.get_or_init((): Int32 => one(1), (v: Int32): Void => { })",
+        ),
+        (
+            "once_read",
+            ONCE,
+            "m.get_or_init((): Int32 => 1, (v: Int32): Void => { sink(v); })",
         ),
     ] {
         rows.push((row.to_string(), declaration, call.to_string()));

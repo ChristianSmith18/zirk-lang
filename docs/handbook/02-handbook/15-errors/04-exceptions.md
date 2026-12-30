@@ -57,7 +57,10 @@ This holds for every operation that takes a function (`map`, `filter`,
 `partition`, `group_by`, `take_while`, `skip_while`, `inspect`, `sort_by`,
 `sort_with`, `map_values`, `get_or_insert_with`, `.parallel`,
 `Parallel.each` and `Concurrent.each`). `Concurrent.each_settled` keeps each
-failure in its own outcome. For a lazy adapter such as
+failure in its own outcome.
+The same holds for the other built-in operations that run a function for their
+caller: `Thread.run`, `Concurrent.protect`, the `with`, `read` and `write` of a
+lock and `Once.get_or_init`. A lock the function held is released. For a lazy adapter such as
 `values.iterator().map(inverse)`, the call that creates it is the one checked.
 An operation that throws leaves its source collection as it was; a sort works
 on a copy.

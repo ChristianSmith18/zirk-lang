@@ -205,6 +205,7 @@ const EXCLUDED: &[(&str, &str)] = &[
     ("handbook_time_zones", "zirk_rt_date_today"),
     ("task_stack_large_frames", "managed completion outcomes"),
     ("union_storage_under_collection", "type Channel"),
+    ("builtin_callback_throws", "managed native threads"),
     ("concurrent_top_level", "job handles"),
 ];
 
