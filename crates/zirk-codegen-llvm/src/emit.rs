@@ -6132,6 +6132,27 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
         match ty {
             ir::IrType::Void | ir::IrType::Never => None,
             _ => {
+                // A branch that threw has no result: its word is zero, and
+                // the value read in its place is never used, since the
+                // caller's check of the pending exception comes first.
+                let result_type = self.llvm_type(ty).expect("task result type");
+                let start = self.builder.get_insert_block().expect("inside a function");
+                let function = start.get_parent().expect("a block of a function");
+                let load = self.context.append_basic_block(function, "job_load");
+                let done = self.context.append_basic_block(function, "job_read");
+                let threw = self
+                    .builder
+                    .build_int_compare(
+                        inkwell::IntPredicate::EQ,
+                        raw,
+                        raw.get_type().const_zero(),
+                        "job_threw",
+                    )
+                    .expect("compare the job result word");
+                self.builder
+                    .build_conditional_branch(threw, done, load)
+                    .expect("skip a missing result");
+                self.builder.position_at_end(load);
                 let pointer = self
                     .builder
                     .build_int_to_ptr(
@@ -6145,15 +6166,21 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     .builder
                     .build_struct_gep(box_type, pointer, OBJECT_HEADER_FIELDS, "job_payload")
                     .expect("job payload field");
-                Some(
-                    self.builder
-                        .build_load(
-                            self.llvm_type(ty).expect("task result type"),
-                            payload,
-                            "job_value",
-                        )
-                        .expect("load task result"),
-                )
+                let value = self
+                    .builder
+                    .build_load(result_type, payload, "job_value")
+                    .expect("load task result");
+                self.builder
+                    .build_unconditional_branch(done)
+                    .expect("join the job result");
+                self.builder.position_at_end(done);
+                let joined = self
+                    .builder
+                    .build_phi(result_type, "job_result")
+                    .expect("job result");
+                let none = result_type.const_zero();
+                joined.add_incoming(&[(&none, start), (&value, load)]);
+                Some(joined.as_basic_value())
             }
         }
     }
@@ -17782,6 +17809,18 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                         .expect("wait-any returns a u64 index"),
                 )
             }
+            ir::InstKind::BranchJoin { scope, job } => Some(
+                self.builder
+                    .build_call(
+                        self.runtime.branch_join,
+                        &[self.operand(*scope).into(), self.operand(*job).into()],
+                        "close",
+                    )
+                    .expect("zirk_rt_branch_join")
+                    .try_as_basic_value()
+                    .basic()
+                    .expect("close flag"),
+            ),
             ir::InstKind::JobDone { job } => Some(
                 self.builder
                     .build_call(self.runtime.job_done, &[self.operand(*job).into()], "done")

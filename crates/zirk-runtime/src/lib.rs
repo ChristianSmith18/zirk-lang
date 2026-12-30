@@ -636,7 +636,26 @@ pub unsafe extern "C" fn zirk_rt_background_spawn(
 /// [`zirk_rt_spawn`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn zirk_rt_job_wait(id: u64) -> usize {
-    executor::await_task(task::TaskId::from_bits(id))
+    let target = task::TaskId::from_bits(id);
+    executor::await_task_outcome(target).unwrap_or_else(|thrown| {
+        executor::mark_failure_delivered(target);
+        // SAFETY: a branch failure carries the exception object the branch
+        // threw, which the caller's own check picks up after this returns.
+        unsafe { exceptions::zirk_rt_throw(thrown as *const std::ffi::c_void) };
+        0
+    })
+}
+
+/// Waits for a binding's branch before reading it. `true` means the owner must
+/// close `scope` instead: a branch of it failed or the owner was cancelled.
+///
+/// # Safety
+///
+/// Must be called inside a running task, by the owner of `scope`, with a job
+/// of one of its branches that has not been awaited.
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn zirk_rt_branch_join(scope: u64, id: u64) -> bool {
+    executor::join_branch_current(task::ScopeId::from_bits(scope), task::TaskId::from_bits(id))
 }
 
 /// Cooperatively waits for one of `count` tasks to become terminal and returns

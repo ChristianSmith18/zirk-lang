@@ -3218,3 +3218,319 @@ main();
         "9\n18\n",
     );
 }
+
+#[test]
+fn a_codec_of_promoted_constructor_parameters_reads_and_writes_its_fields() {
+    assert_parity(
+        "codec_promoted_parameters",
+        r#"
+import { stdout } from std.io;
+import { JSON, JSONCodec } from std.json;
+class Point implements JSONCodec<Point> {
+    construct(public x: Int32, public label: String = "origin") {}
+}
+fn main(): Void {
+    try {
+        inmut given = Point.decode_json(JSON.parse("\{\"x\": 4, \"label\": \"here\"}"));
+        stdout.println(JSON.stringify(given));
+        inmut defaulted = Point.decode_json(JSON.parse("\{\"x\": 5}"));
+        stdout.println(JSON.stringify(defaulted));
+        stdout.println(JSON.stringify(Point(7)));
+    } catch JsonConversionError(error) {
+        stdout.println("rejected");
+    }
+}
+main();
+"#,
+        "{\"x\":4,\"label\":\"here\"}\n{\"x\":5,\"label\":\"origin\"}\n{\"x\":7,\"label\":\"origin\"}\n",
+    );
+}
+
+#[test]
+fn a_nullable_field_may_default_to_null() {
+    assert_parity(
+        "nullable_field_null_default",
+        r#"
+import { stdout } from std.io;
+class Box {
+    public x: Int64? = null;
+    static y: Int64? = null;
+}
+class Built {
+    public x: Int32? = null;
+    construct() {}
+}
+fn main(): Void {
+    inmut box = Box();
+    stdout.println(box.x == null);
+    stdout.println(Box.y == null);
+    stdout.println(Built().x == null);
+}
+main();
+"#,
+        "true\ntrue\ntrue\n",
+    );
+}
+
+#[test]
+fn a_decorator_parameter_keeps_its_default_when_applied_bare() {
+    assert_parity(
+        "decorator_bare_default",
+        r#"
+import { stdout } from std.io;
+fn dec Say(label: String = "hi") {
+    function(target) {
+        match target.transform {
+            Wrap(wrapper) => {
+                match target.wrap {
+                    Before() => { stdout.println(label); }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+}
+@Say
+fn work(): Void {}
+@Say("yo")
+fn other(): Void {}
+fn main(): Void { work(); other(); }
+main();
+"#,
+        "hi\nyo\n",
+    );
+}
+
+#[test]
+fn literals_take_the_type_a_collection_or_union_expects() {
+    assert_parity(
+        "literals_in_expected_types",
+        r#"
+import { stdout } from std.io;
+type Color = "red" | "blue";
+fn pick(pair: Tuple<Color, Int32> | Boolean): Tuple<Color, Int32> | Boolean { return pair; }
+fn make(): Tuple<Color, Int32> | String { return ("blue", 2); }
+fn exact(): Tuple<Color, Int32> { return ("blue", 2); }
+fn main(): Void {
+    mut list: List<Color> = [];
+    list.add("red");
+    list.insert(0, "blue");
+    stdout.println(list);
+    stdout.println(list.contains("red"));
+    mut map: Map<Int32, Color> = Map();
+    map.set(1, "blue");
+    stdout.println(map[1]);
+    _ = pick(("red", 1));
+    _ = make();
+    stdout.println(exact());
+}
+main();
+"#,
+        "[blue, red]\ntrue\nblue\n(blue, 2)\n",
+    );
+}
+
+#[test]
+fn narrowed_scalars_returned_closures_and_match_arms_ending_in_a_call() {
+    assert_parity(
+        "narrowed_closures_and_arms",
+        r#"
+import { stdout } from std.io;
+fn make(): Fn() => Int32 {
+    mut base: Int32 = 1;
+    return (): Int32 => base + 1;
+}
+fn shout(): Int32 { stdout.println("called"); return 1; }
+fn main(): Void {
+    mut n: Int32? = 3;
+    if n != null { stdout.println(n.to_string()); }
+    stdout.println(make()());
+    match 2 {
+        2 => { shout(); },
+        _ => {},
+    }
+}
+main();
+"#,
+        "3\n2\ncalled\n",
+    );
+}
+
+#[test]
+fn a_declared_to_string_and_a_dynamic_value_are_rendered() {
+    assert_parity(
+        "declared_and_dynamic_text",
+        r#"
+import { stdout } from std.io;
+contract Printable { to_string(): String; }
+class A implements Printable {
+    #override
+    public to_string(): String { return "A!"; }
+}
+class B {
+    #override
+    public to_string(): String { return "B!"; }
+}
+fn main(): Void {
+    inmut number: Dynamic = 4;
+    inmut text: Dynamic = "four";
+    stdout.println(number);
+    stdout.println("{number} {text}");
+    stdout.println(A());
+    stdout.println("{B()}");
+}
+main();
+"#,
+        "4\n4 four\nA!\nB!\n",
+    );
+}
+
+#[test]
+fn objects_unions_and_generic_classes_have_a_text_form() {
+    assert_parity(
+        "text_of_objects_and_unions",
+        r#"
+import { stdout } from std.io;
+class Box<T> { construct() {} }
+fn main(): Void {
+    inmut object: Object = { a: 1 };
+    stdout.println(object);
+    stdout.println("{object}");
+    stdout.println(object.to_string());
+    inmut either: Int32 | String = 3;
+    stdout.println(either);
+    stdout.println("{either}");
+    stdout.println(either.to_string());
+    stdout.println(Box<Int32>());
+    stdout.println("{Box<String>()}");
+}
+main();
+"#,
+        "{a: 1}\n{a: 1}\n{a: 1}\n3\n3\n3\nBox()\nBox()\n",
+    );
+}
+
+#[test]
+fn tuple_elements_are_converted_to_the_expected_member_types() {
+    assert_parity(
+        "tuple_element_conversions",
+        r#"
+import { stdout } from std.io;
+class Box {}
+fn make(a: Int32): Tuple<Int64, Int64?> { return (a, a); }
+fn main(): Void {
+    inmut a: Int32 = 1;
+    inmut t: Tuple<Int64, Int64?> = (a, a);
+    stdout.println(t);
+    stdout.println(t[0] + 2);
+    stdout.println(make(a));
+    mut u: Tuple<Int64?, String> | Boolean = (a, "y");
+    stdout.println(u);
+    u = (2, "z");
+    stdout.println(u);
+    u = (null, "w");
+    stdout.println(u);
+    inmut n: Tuple<Int64?, Tuple<Int64, Int64?>> = (a, (a, null));
+    stdout.println(n);
+    mut list: List<Tuple<Int64, Int64?>> = [(a, a)];
+    list.add((a, null));
+    stdout.println(list);
+    mut m: Tuple<Object?, Int8> | Boolean = (null, 3);
+    stdout.println(m);
+    m = (Box(), 4);
+    stdout.println(m);
+}
+main();
+"#,
+        "(1, 1)\n3\n(1, 1)\n(1, y)\n(2, z)\n(<Null>, w)\n(1, (1, <Null>))\n[(1, 1), (1, <Null>)]\n(<Null>, 3)\n(<object>, 4)\n",
+    );
+}
+
+/// A member that another one covers through a contract leaves the union, and
+/// both engines see the type the checker decided.
+#[test]
+fn a_union_reduced_through_a_contract_has_one_type_in_both_engines() {
+    assert_parity(
+        "union_reduced_through_a_contract",
+        r#"
+import { stdout } from std.io;
+contract Named { name(): String; }
+class Circle implements Named { construct() {} name(): String { return "circle"; } }
+type Either = Named | Circle | String;
+class Holder { private v: Either; construct(v: Either) { this.v = v; }
+    show(): Void { inmut v = this.v; if v is String { stdout.println(v); } else { stdout.println("named"); } } }
+fn show(n: Named | Circle): Void { stdout.println(n.name()); }
+fn main(): Void {
+    show(Circle());
+    inmut v: Circle | Named = Circle();
+    stdout.println(v.name());
+    Holder(Circle()).show();
+    Holder("text").show();
+    mut l: List<Named | Circle> = [];
+    l.add(Circle());
+    l.add(Circle());
+    stdout.println(l.length);
+    stdout.println(l[1].name());
+}
+main();
+"#,
+        "circle\ncircle\nnamed\ntext\n2\ncircle\n",
+    );
+}
+
+/// An operator reaches the override of the left operand's own class, also when
+/// the operand is held by a tuple, an enum or a collection.
+#[test]
+fn operators_dispatch_by_the_class_of_the_left_operand() {
+    assert_parity(
+        "operators_dispatch_by_runtime_class",
+        r#"
+import { stdout } from std.io;
+class Base {
+    public id: Int32;
+    construct(id: Int32) { this.id = id; }
+    _equals(other: Base): Boolean { return this.id == other.id; }
+    _less(other: Base): Boolean { return this.id < other.id; }
+}
+class Loose extends Base {
+    construct(id: Int32) { super(id); }
+    #override _equals(other: Base): Boolean { return true; }
+    #override _less(other: Base): Boolean { return true; }
+}
+enum Holder { Of(value: Base) }
+fn main(): Void {
+    inmut a: Base = Loose(3);
+    inmut b: Base = Base(2);
+    stdout.println(a == b);
+    stdout.println(a != b);
+    stdout.println(b == a);
+    stdout.println(a < b);
+    inmut t: Tuple<Base, Int32> = (a, 1);
+    inmut u: Tuple<Base, Int32> = (b, 1);
+    stdout.println(t == u);
+    stdout.println(Holder.Of(a) == Holder.Of(b));
+    inmut l: List<Base> = [a];
+    inmut m: List<Base> = [b];
+    stdout.println(l == m);
+    stdout.println(l.contains(b));
+}
+main();
+"#,
+        "true\nfalse\nfalse\ntrue\ntrue\ntrue\ntrue\ntrue\n",
+    );
+}
+
+#[test]
+fn a_default_runs_its_own_cleanup_among_its_own_names() {
+    assert_parity(
+        "default_with_cleanup",
+        include_str!("corpus/valid/default_with_cleanup.zrk"),
+        include_str!("corpus/valid/default_with_cleanup.out"),
+    );
+    assert_parity(
+        "default_declared_names",
+        include_str!("corpus/valid/default_declared_names.zrk"),
+        include_str!("corpus/valid/default_declared_names.out"),
+    );
+}

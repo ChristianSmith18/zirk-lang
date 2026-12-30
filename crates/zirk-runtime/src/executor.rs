@@ -497,9 +497,6 @@ struct ServiceCallback {
     callback: Option<Box<dyn FnOnce(ServiceContext) -> usize + Send + 'static>>,
 }
 
-/// A failed detached task awaiting supervisor delivery. `throwable` remains
-/// part of the executor root set until the diagnostic/handler callback has
-/// returned, even if the task's TCB is reclaimed first.
 /// What failed with nobody to take the failure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FailedWork {
@@ -507,6 +504,9 @@ enum FailedWork {
     Service(ServiceId),
 }
 
+/// A failed detached task awaiting supervisor delivery. `throwable` remains
+/// part of the executor root set until the diagnostic/handler callback has
+/// returned, even if the task's TCB is reclaimed first.
 #[derive(Clone)]
 struct PendingBackgroundFailure {
     work: FailedWork,
@@ -891,7 +891,7 @@ impl Executor {
             .filter(|branch| {
                 self.registry
                     .get(*branch)
-                    .is_some_and(|tcb| tcb.state == TaskState::Failed)
+                    .is_some_and(|tcb| tcb.state == TaskState::Failed && !tcb.failure_delivered)
             })
             .collect();
 
@@ -3037,6 +3037,12 @@ pub fn suspend_current(reason: WaitReason) {
 /// until `target` is terminal. A second `await` of the same task, or an
 /// `await` of a task that is already gone, is a fatal error.
 pub fn await_task(target: TaskId) -> usize {
+    await_task_outcome(target).unwrap_or_else(|thrown| std::panic::panic_any(BranchFailure(thrown)))
+}
+
+/// [`await_task`] for a caller that can raise what the task threw: `Err`
+/// carries the pointer to the exception that ended it.
+pub(crate) fn await_task_outcome(target: TaskId) -> Result<usize, usize> {
     let me = CURRENT_TASK.get().expect("await_task outside a task body");
     assert_ne!(Some(target), Some(me), "a task cannot await itself");
 
@@ -3072,10 +3078,80 @@ pub fn await_task(target: TaskId) -> usize {
             .expect("a terminal task always has an outcome");
         exec.consume(target);
         match outcome {
-            TaskOutcome::Value(value) => value,
-            TaskOutcome::Panicked(payload) => std::panic::resume_unwind(payload),
+            TaskOutcome::Value(value) => Ok(value),
+            TaskOutcome::Panicked(payload) => match payload.downcast::<BranchFailure>() {
+                Ok(failure) => Err(failure.0),
+                Err(payload) => std::panic::resume_unwind(payload),
+            },
         }
     })
+}
+
+/// Records that a `wait` raised what `target` threw.
+pub(crate) fn mark_failure_delivered(target: TaskId) {
+    with_exec(|exec| {
+        if let Some(tcb) = exec.registry.get_mut(target) {
+            tcb.failure_delivered = true;
+        }
+    });
+}
+
+/// Waits, on behalf of the owner of `scope`, for the branch `target` to end
+/// without taking its result. Returns `true` when the owner has to close the
+/// scope instead of going on: a branch of it failed, or the owner was
+/// cancelled.
+pub(crate) fn join_branch_current(scope: ScopeId, target: TaskId) -> bool {
+    let me = current_task();
+    loop {
+        let close = with_exec(|exec| {
+            let state = exec
+                .scopes
+                .get(scope)
+                .unwrap_or_else(|| fatal("unknown scope"));
+            let failed = state.branches.iter().any(|branch| {
+                exec.registry
+                    .get(*branch)
+                    .is_some_and(|tcb| tcb.state == TaskState::Failed && !tcb.failure_delivered)
+            });
+            // The check after the block asks the same: under a cleanup
+            // shield the cancellation is not delivered, so the owner waits.
+            let cancelled = exec
+                .registry
+                .get(me)
+                .is_some_and(|tcb| tcb.cancel_requested && tcb.shield_depth == 0);
+            if failed || cancelled {
+                return Some(true);
+            }
+            let tcb = exec
+                .registry
+                .get_mut(target)
+                .unwrap_or_else(|| fatal("await of a task that no longer exists"));
+            if tcb.state.is_terminal() {
+                return Some(false);
+            }
+            // The end of the awaited branch wakes its waiter; the failure of
+            // any other wakes the owner of the scope.
+            tcb.waiter = Some(me);
+            if let Some(state) = exec.scopes.get_mut(scope) {
+                state.closing = Some(me);
+            }
+            None
+        });
+        if let Some(close) = close {
+            return close;
+        }
+        suspend_current(WaitReason::ScopeExit);
+        with_exec(|exec| {
+            if let Some(state) = exec.scopes.get_mut(scope) {
+                state.closing = None;
+            }
+            if let Some(tcb) = exec.registry.get_mut(target)
+                && tcb.waiter == Some(me)
+            {
+                tcb.waiter = None;
+            }
+        });
+    }
 }
 
 /// Transfers a terminal Zirk task outcome into caller-owned, already-rooted

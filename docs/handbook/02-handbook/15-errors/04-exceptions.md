@@ -34,6 +34,37 @@ contract Loader {
 }
 ```
 
+## Callbacks of collection operations
+
+A collection operation throws exactly what the function it is given declares,
+and it does so at the call that receives the function. Handle it there or
+declare it, as for a direct call of the function. A function that throws
+nothing adds nothing; a named function brings its declared errors, and a lambda
+the ones its body can throw.
+
+```zirk
+fn inverse(value: Int32): Int32 throws DivisionByZeroError {
+    return 12 %value;
+}
+
+fn inverses(values: List<Int32>): List<Int32> throws DivisionByZeroError {
+    return values.map(inverse);
+}
+```
+
+This holds for every operation that takes a function (`map`, `filter`,
+`for_each`, `reduce`, `flat_map`, `any`, `all`, `find`, `position`,
+`partition`, `group_by`, `take_while`, `skip_while`, `inspect`, `sort_by`,
+`sort_with`, `map_values`, `get_or_insert_with`, `.parallel`,
+`Parallel.each` and `Concurrent.each`). `Concurrent.each_settled` keeps each
+failure in its own outcome.
+The same holds for the other built-in operations that run a function for their
+caller: `Thread.run`, `Concurrent.protect`, the `with`, `read` and `write` of a
+lock and `Once.get_or_init`. A lock the function held is released. For a lazy adapter such as
+`values.iterator().map(inverse)`, the call that creates it is the one checked.
+An operation that throws leaves its source collection as it was; a sort works
+on a copy.
+
 > **Implementation status:** declared exception sets participating in `Fn`
 > compatibility is normative but not applicable yet — `Fn(...) => T` has no
 > writable syntax in Zirk today (function-type annotations are rejected by

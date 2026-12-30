@@ -11,12 +11,16 @@
 use crate::ir::*;
 use crate::lower::is_reference;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use zirk_diagnostics::Span;
 
 /// A violation of the IR invariants.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IrError {
     pub function: String,
     pub detail: String,
+    /// Set when the source did something a live lock view does not allow,
+    /// rather than the compiler building invalid IR.
+    pub lock_view_boundary: Option<Span>,
 }
 
 impl std::fmt::Display for IrError {
@@ -79,6 +83,7 @@ fn module_error(errors: &mut Vec<IrError>, detail: impl Into<String>) {
     errors.push(IrError {
         function: "<module>".into(),
         detail: detail.into(),
+        lock_view_boundary: None,
     });
 }
 
@@ -386,6 +391,7 @@ fn has_intrinsic_borrow_boundary(kind: &InstKind) -> bool {
             | InstKind::ScopeExit { .. }
             | InstKind::ScopeExitCollectAll { .. }
             | InstKind::JobWait { .. }
+            | InstKind::BranchJoin { .. }
             | InstKind::JobWaitAny { .. }
             | InstKind::JobWaitAnyWithTimer { .. }
             | InstKind::JobOutcomeWaitTake { .. }
@@ -1050,10 +1056,12 @@ fn verify_function(
     mutex_callback_functions: &HashSet<String>,
     errors: &mut Vec<IrError>,
 ) {
+    let mut boundaries = Vec::new();
     let mut report = |detail: String| {
         errors.push(IrError {
             function: function.name.clone(),
             detail,
+            lock_view_boundary: None,
         })
     };
 
@@ -1244,9 +1252,13 @@ fn verify_function(
                 && !raising.contains(&block.id)
                 && may_suspend_or_spawn(&inst.kind, direct_effects)
             {
-                report(format!(
-                    "{position}: possibly suspending, blocking, spawning, performing host I/O, or crossing a GC/runtime boundary is forbidden while a BorrowedView is live"
-                ));
+                boundaries.push(IrError {
+                    function: function.name.clone(),
+                    detail: format!(
+                        "{position}: possibly suspending, blocking, spawning, performing host I/O, or crossing a GC/runtime boundary is forbidden while a BorrowedView is live"
+                    ),
+                    lock_view_boundary: Some(inst.span),
+                });
             }
 
             for operand in operands_of(&inst.kind) {
@@ -1326,6 +1338,7 @@ fn verify_function(
         report("function return type cannot be BorrowedView".into());
     }
     verify_mutex_lock_dataflow(module, function, &mut report);
+    errors.append(&mut boundaries);
 }
 
 /// Enforces consistent lock ownership over every reachable control-flow path.
@@ -9272,6 +9285,17 @@ fn verify_instruction(
             }
             if !matches!(type_of(job), Some(IrType::Job)) {
                 report(format!("{position}: JobWait operand is not a Job"));
+            }
+        }
+        InstKind::BranchJoin { scope, job } => {
+            if inst.ty != IrType::Boolean {
+                report(format!("{position}: BranchJoin yields a Boolean"));
+            }
+            if !matches!(type_of(scope), Some(IrType::Int(IntWidth::I64))) {
+                report(format!("{position}: BranchJoin's scope is not a scope id"));
+            }
+            if !matches!(type_of(job), Some(IrType::Job)) {
+                report(format!("{position}: BranchJoin operand is not a Job"));
             }
         }
         InstKind::JobWaitAny { jobs } => {

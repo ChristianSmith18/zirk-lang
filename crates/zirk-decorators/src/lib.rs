@@ -1622,10 +1622,14 @@ fn lower_decorator_callable(
             .collect();
         let call_span = application.application_span;
         let mut call_arguments = call_arguments;
-        call_arguments.push(Arg::positional(Expr::Path(Ident::new(
-            target_parameter_name,
-            call_span,
-        ))));
+        // Named, so that it does not fill a defaulted parameter that the
+        // application left out.
+        call_arguments.push(Arg {
+            name: Some(Ident::new(target_parameter_name, call_span)),
+            value: Expr::Path(Ident::new(target_parameter_name, call_span)),
+            is_spread: false,
+            span: call_span,
+        });
         let call = Expr::Call(CallExpr {
             callee: Box::new(Expr::Path(Ident::new(body_entry, target.span))),
             type_args: Vec::new(),

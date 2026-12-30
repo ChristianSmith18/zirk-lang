@@ -341,6 +341,121 @@ fn zirk_check_with_arg(source: &Path, name: &str, arg: &str) -> (bool, String, S
 }
 
 #[test]
+fn a_generic_call_through_a_file_module_alias_runs() {
+    let dir = workspace("generic-call-through-module-alias");
+    for (file, text) in [
+        (
+            "helpers.zrk",
+            "share fn identity<T>(value: T): T {\n    return value;\n}\n",
+        ),
+        ("api.zrk", "share mod tools from \"./helpers\";\n"),
+        (
+            "main.zrk",
+            "import { stdout } from std.io;\nimport { tools } from \"./api\";\n\n\
+             stdout.println(tools.identity<Int32>(1));\nstdout.println(tools.identity(\"two\"));\n",
+        ),
+    ] {
+        std::fs::write(dir.join(file), text).expect("write the program");
+    }
+
+    let output = Command::new(compiler())
+        .args(["run", "main.zrk"])
+        .current_dir(&dir)
+        .output()
+        .expect("run the compiler");
+
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n"),
+        "1\ntwo\n"
+    );
+}
+
+#[test]
+fn a_method_on_an_intersection_that_cannot_be_compiled_is_a_diagnostic() {
+    let dir = workspace("method-on-uncompilable-intersection");
+    let source = dir.join("main.zrk");
+    std::fs::write(
+        &source,
+        "class A { public construct() {} public a(): Int32 { return 1; } }\n\
+         class B { public construct() {} }\n\
+         fn f(value: A & B): Int32 {\n    return value.a();\n}\n",
+    )
+    .expect("write the program");
+
+    let (success, _, stderr) = zirk_check(&source, "method-on-uncompilable-intersection-run");
+
+    assert!(!success, "{stderr}");
+    assert!(
+        stderr.contains("an intersection type is not compilable yet"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("panicked"), "{stderr}");
+}
+
+/// Checks `source` and returns the diagnostics of its expected rejection.
+fn rejection_of(name: &str, source: &str) -> String {
+    let dir = workspace(name);
+    let path = dir.join("main.zrk");
+    std::fs::write(&path, source).expect("write the program");
+
+    let (success, _, stderr) = zirk_check(&path, &format!("{name}-run"));
+
+    assert!(!success, "{stderr}");
+    stderr
+}
+
+#[test]
+fn a_type_parameter_satisfies_only_what_its_bounds_promise() {
+    let stderr = rejection_of(
+        "bounds-not-promised",
+        "contract Named { name(): String; }\n\
+         contract Other { other(): String; }\n\
+         fn label<T from Named>(value: T): String { return value.name(); }\n\
+         fn unbounded<U>(value: U): String { return label(value); }\n\
+         fn unrelated<V from Other>(value: V): String { return label<V>(value); }\n",
+    );
+
+    assert!(stderr.contains("`U` does not satisfy `T`"), "{stderr}");
+    assert!(stderr.contains("`V` does not satisfy `T`"), "{stderr}");
+}
+
+#[test]
+fn a_constructor_cannot_assign_its_strict_field() {
+    let stderr = rejection_of(
+        "strict-field-in-constructor",
+        "class Holder {\n\
+         public inmut::strict name: String;\n\
+         public construct(value: String) { this.name = value; }\n\
+         }\n",
+    );
+
+    assert!(stderr.contains("E0456"), "{stderr}");
+    assert!(
+        stderr.contains("from its declaration or a promoted constructor parameter"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn a_list_of_different_capturing_closures_says_why() {
+    let stderr = rejection_of(
+        "list-of-capturing-closures",
+        "inmut k = 1;\n\
+         inmut a: List<Fn(Int32) => Int32> = [(n: Int32): Int32 => n + k];\n",
+    );
+
+    assert!(
+        stderr.contains("a closure that captures cannot be an element here"),
+        "{stderr}"
+    );
+}
+
+#[test]
 fn a_valid_program_passes_check() {
     let path = corpus("valid").join("hello.zrk");
     let (success, stdout, stderr) = zirk_check(&path, "valid_hello");
@@ -3374,4 +3489,120 @@ fn pathless_check_validates_a_package_from_its_root_and_build_refuses_it() {
         !success && stderr.contains("cannot build a package project"),
         "{stderr}"
     );
+}
+
+#[test]
+fn an_imported_alias_that_is_also_a_class_name_is_still_the_function() {
+    let dir = workspace("alias_named_like_class");
+    std::fs::write(
+        dir.join("helpers.zrk"),
+        "share fn fill(values: List<Int32>): Void { values.add(2); }\n",
+    )
+    .expect("write the module");
+    let path = dir.join("main.zrk");
+    std::fs::write(
+        &path,
+        "import { fill -> Extra } from \"./helpers\";\n\
+         class Extra { }\n\
+         mut values: List<Int32> = [1];\n\
+         concurrent { spawn { Extra(values); }; }\n\
+         inmut n = Thread.run((): Int32 => values.length as Int32);\n",
+    )
+    .expect("write the program");
+
+    let output = Command::new(compiler())
+        .arg("check")
+        .arg("main.zrk")
+        .current_dir(&dir)
+        .output()
+        .expect("run the compiler");
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(stderr.contains("E0430"), "{stderr}");
+}
+
+#[test]
+fn what_a_lock_view_forbids_is_reported_at_the_source() {
+    let root = workspace("lock_view_boundary");
+    let source = root.join("main.zrk");
+    std::fs::write(
+        &source,
+        "fn main(): Void {\n    mut count: Mutex<Int32> = Mutex(1);\n    count.with((view: Int32): Void => { inmut half: Decimal = 1.5; inmut all = half + half; });\n}\nmain();\n",
+    )
+    .expect("write source");
+    let output = Command::new(compiler())
+        .args(["build", "main.zrk"])
+        .current_dir(&root)
+        .output()
+        .expect("run zirk build");
+    let report = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{report}");
+    assert!(report.contains("E0403"), "{report}");
+    assert!(report.contains("while a lock view is live"), "{report}");
+    assert!(report.contains("main.zrk:3:"), "{report}");
+    assert!(!report.contains("E0508"), "{report}");
+}
+
+#[test]
+fn a_codec_default_that_uses_a_parameter_is_reported_once_at_the_source() {
+    let dir = workspace("codec_default_sibling");
+    std::fs::write(
+        dir.join("main.zrk"),
+        "import { JSONCodec } from std.json;\n\
+         class P implements JSONCodec<P> { construct(public a: Int32, public b: Int32 = a) {} }\n\
+         fn main(): Void { _ = P(1); }\n",
+    )
+    .expect("write the program");
+    let output = Command::new(compiler())
+        .args(["check", "main.zrk"])
+        .current_dir(&dir)
+        .output()
+        .expect("run the compiler");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("a default value cannot use the parameter `a`"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("is not declared"), "{stderr}");
+}
+
+#[test]
+fn a_lambda_whose_types_nothing_gives_is_rejected() {
+    let path = corpus("invalid").join("lambda_without_context.zrk");
+    let (success, _, stderr) = zirk_check(&path, "lambda_without_context");
+
+    assert!(!success);
+    assert!(
+        stderr.contains("cannot infer the type of `x`")
+            && stderr.contains("cannot infer the result of this lambda"),
+        "got: {stderr}"
+    );
+}
+
+#[test]
+fn a_union_over_another_modules_class_means_the_same_as_its_contract() {
+    let dir = workspace("union_across_modules");
+    std::fs::write(
+        dir.join("shapes.zrk"),
+        "share contract Named { name(): Int32; }\n\
+         share class Holder { public v: Named | Circle; construct(v: Named | Circle) { this.v = v; } }\n\
+         share class Circle implements Named { construct() {} name(): Int32 { return 1; } }\n",
+    )
+    .expect("write the module");
+    std::fs::write(
+        dir.join("main.zrk"),
+        "import { Named, Holder, Circle -> Round } from \"./shapes\";\n\
+         fn take(v: Named | Round): Int32 { inmut n: Named = v; return n.name(); }\n\
+         fn main(): Void { _ = take(Holder(Round()).v); }\n",
+    )
+    .expect("write the program");
+    let output = Command::new(compiler())
+        .args(["build", "main.zrk"])
+        .current_dir(&dir)
+        .output()
+        .expect("run the compiler");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
 }

@@ -153,18 +153,18 @@ impl FunctionLowering<'_> {
         }
         let op = match ir {
             IrType::Object(id) => {
-                if let Some((callee, parameter)) = self.equals_method(id) {
+                if let Some((callee, parameter, slot)) = self.equals_method(id) {
                     let right = match self.ir_type(parameter) {
                         expected @ IrType::Nullable(base) => {
                             self.emit(InstKind::Wrap { base, value: right }, expected, span)
                         }
                         _ => right,
                     };
-                    return self.emit(
-                        InstKind::Call {
-                            callee,
-                            args: vec![left, right],
-                        },
+                    return self.emit_operator_call(
+                        callee,
+                        slot,
+                        left,
+                        right,
                         IrType::Boolean,
                         span,
                     );
@@ -179,8 +179,9 @@ impl FunctionLowering<'_> {
         self.emit(InstKind::Binary { op, left, right }, IrType::Boolean, span)
     }
 
-    /// The `_equals` of an object layout and the type it takes.
-    fn equals_method(&self, object: u32) -> Option<(String, Type)> {
+    /// The `_equals` of an object layout, the type it takes, and its slot in
+    /// the object's table when a subclass overrides it.
+    fn equals_method(&self, object: u32) -> Option<(String, Type, Option<u32>)> {
         let class = match self.checked.classes.get(object as usize) {
             Some(_) => object,
             None => {
@@ -190,7 +191,11 @@ impl FunctionLowering<'_> {
         };
         let method = self.checked.classes[class as usize].method("_equals")?;
         let parameter = method.params.first()?.ty;
-        Some((class_body_symbol(self.checked, class, method), parameter))
+        Some((
+            class_body_symbol(self.checked, class, method),
+            parameter,
+            method.overridden.then_some(method.index as u32),
+        ))
     }
 
     /// The symbol of the function comparing two values of `ty`, building it

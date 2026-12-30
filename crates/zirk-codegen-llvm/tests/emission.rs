@@ -911,7 +911,14 @@ fn bundled_standard_modules(sources: &mut SourceMap, sink: &mut DiagnosticSink) 
     ]
     .into_iter()
     .map(|(name, source)| {
-        let file = sources.add(SourceFile::new(format!("std.io/{name}.zrk"), source));
+        let mut file = SourceFile::new(format!("std.io/{name}.zrk"), source);
+        file.set_identity(zirk_diagnostics::SourceIdentity {
+            package: "std.io".into(),
+            canonical_module_path: name.into(),
+            written_path: format!("std.io/{name}.zrk"),
+            package_root: "std.io".into(),
+        });
+        let file = sources.add(file);
         let tokens = tokenize(sources.file(file), sink);
         let body = parse(sources.file(file), &tokens, sink);
         ModuleDecl {

@@ -4,7 +4,7 @@
 //! least one valid and one invalid case. Tests are grouped by rule so that
 //! correspondence is verifiable at a glance.
 
-use zirk_diagnostics::{DiagnosticSink, Phase, SourceFile};
+use zirk_diagnostics::{DiagnosticSink, SourceFile};
 use zirk_lexer::{DurationUnit, Keyword, NumberLit, StrPart, TokenKind, codes, tokenize};
 
 /// Tokenizes expecting no errors.
@@ -439,8 +439,8 @@ fn valid_nullability_and_pipe_operators() {
 
 #[test]
 fn valid_pending_operators_declare_their_phase() {
-    // The pipe belongs to the functional style, not to the objects of Phase 3.
-    assert_eq!(TokenKind::PipeGt.phase(), Some(Phase::SEVEN_B));
+    // The pipe is implemented.
+    assert_eq!(TokenKind::PipeGt.phase(), None);
     // Subset operators declare no pending phase.
     assert_eq!(TokenKind::Plus.phase(), None);
     assert_eq!(TokenKind::Eq.phase(), None);

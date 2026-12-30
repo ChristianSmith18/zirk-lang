@@ -603,6 +603,49 @@ fn unions_with_unlowered_payload_identities_fail_before_backend() {
 }
 
 #[test]
+fn a_piped_value_with_no_place_in_the_call_says_where_it_goes() {
+    let source = corpus("invalid").join("pipe_argument_given_twice.zrk");
+    let output = zirk("check", &source, "pipe_argument_given_twice", &[]);
+    assert_ne!(output.status, 0);
+    assert!(
+        output
+            .stderr
+            .contains("`|>` passes its left side as the first argument of this call"),
+        "{}",
+        output.stderr
+    );
+}
+
+#[test]
+fn the_longest_chain_compiles_and_a_longer_one_is_an_error() {
+    let dir = workspace("chain_limit_sources");
+    for (name, step) in [("plus", " + 1"), ("pipe", " |> inc")] {
+        for (links, compiles) in [(1_000, true), (20_000, false)] {
+            let source = dir.join(format!("{name}{links}.zrk"));
+            let program = format!(
+                "fn inc(v: Int32): Int32 {{\n    return v + 1;\n}}\n\
+                 fn main(): Void {{\n    inmut x = 0{};\n}}\nmain();\n",
+                step.repeat(links)
+            );
+            std::fs::write(&source, program).expect("write the program");
+            let output = zirk("build", &source, "chain_limit", &[]);
+            assert_eq!(
+                output.status == 0,
+                compiles,
+                "{name} x {links}: {}",
+                output.stderr
+            );
+            assert_eq!(
+                output.stderr.contains("chains more than 1000 operators"),
+                !compiles,
+                "{name} x {links}: {}",
+                output.stderr
+            );
+        }
+    }
+}
+
+#[test]
 fn a_value_that_fits_two_union_members_is_reported() {
     let source = corpus("invalid").join("union_ambiguous_member.zrk");
     let output = zirk("check", &source, "union_ambiguous_member", &[]);
@@ -1545,8 +1588,10 @@ fn the_executable_stays_small() {
     // every platform by several times over, not by a rounding error).
     #[cfg(target_os = "linux")]
     const SIZE_LIMIT: u64 = 24 * 1024 * 1024;
+    // Over half of this unoptimized program is its symbol table, which grows
+    // with every function of the runtime it reaches.
     #[cfg(not(target_os = "linux"))]
-    const SIZE_LIMIT: u64 = 5 * 1024 * 1024;
+    const SIZE_LIMIT: u64 = 6 * 1024 * 1024;
     let source = corpus("valid").join("hello.zrk");
     let dir = workspace("binary_size");
     let copied = dir.join("hello.zrk");

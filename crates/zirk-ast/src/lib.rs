@@ -137,6 +137,15 @@ pub fn module_initializer(statements: Vec<Stmt>, span: Span) -> (FnDecl, Stmt) {
     (generated_function(name, statements, true, span), call)
 }
 
+/// Whether the function called `name` runs the top-level statements of the
+/// application: the entry point, or the initializer of the entry file.
+pub fn is_entry_body(name: &str) -> bool {
+    name == GENERATED_ENTRYPOINT
+        || name
+            .strip_prefix(MODULE_INITIALIZER_PREFIX)
+            .is_some_and(|file| file == zirk_diagnostics::FileId::ENTRY.0.to_string())
+}
+
 /// The entry point of an application, which runs `statements` in order.
 pub fn entry_point(statements: Vec<Stmt>, span: Span) -> FnDecl {
     generated_function(GENERATED_ENTRYPOINT.to_owned(), statements, false, span)
@@ -914,6 +923,10 @@ pub struct TypeRef {
     /// stable encoded spelling for existing semantic consumers while this
     /// field preserves each fixed fragment, interpolation identity, and span.
     pub template: Option<Box<TemplateLiteralType>>,
+    /// Stands where no type was written: a lambda parameter or result left to
+    /// be inferred. No written name means this.
+    #[serde(default)]
+    pub omitted: bool,
     pub span: Span,
 }
 
@@ -930,8 +943,17 @@ pub enum TemplateTypePart {
 }
 
 impl TypeRef {
+    /// The reference of a type that was not written.
+    pub fn omitted(span: Span) -> Self {
+        Self {
+            omitted: true,
+            ..Self::new("", span)
+        }
+    }
+
     pub fn new(name: impl Into<String>, span: Span) -> Self {
         Self {
+            omitted: false,
             name: name.into(),
             arguments: Vec::new(),
             nullable: false,
@@ -949,6 +971,7 @@ impl TypeRef {
 
     pub fn nullable(name: impl Into<String>, span: Span) -> Self {
         Self {
+            omitted: false,
             name: name.into(),
             arguments: Vec::new(),
             nullable: true,
@@ -967,6 +990,7 @@ impl TypeRef {
     /// `Fn(P...) => R`, written as `name` (`"Fn"` or `"Function"`).
     pub fn function(name: impl Into<String>, function: FnTypeRef, span: Span) -> Self {
         Self {
+            omitted: false,
             name: name.into(),
             arguments: Vec::new(),
             nullable: false,
@@ -985,6 +1009,7 @@ impl TypeRef {
     /// A direct literal singleton written in type position.
     pub fn literal(value: TypeValue, span: Span) -> Self {
         Self {
+            omitted: false,
             name: String::new(),
             arguments: Vec::new(),
             nullable: false,

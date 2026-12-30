@@ -1,0 +1,53 @@
+// A constructor builds what its written type arguments say, with no annotation.
+import { stdout } from std.io;
+
+fn pair<T>(first: T, second: T): List<T> {
+    inmut values = List<T>();
+    values.add(first);
+    values.add(second);
+    return values;
+}
+
+fn main(): Void {
+    // Too large for the element type a literal would give on its own.
+    inmut large: Int64 = 5000000000;
+
+    inmut list = List<Int64>();
+    list.add(large);
+    inmut small = List<Int8>(1, 2);
+    stdout.println(list, small, List<Int64>(1));
+
+    inmut array = Array<Int64>(2);
+    array[0] = large;
+    stdout.println(array, Array<Int64>(1, 2));
+
+    inmut nested = List<List<Int64 >>();
+    nested.add(List<Int64>());
+    nested[0].add(3);
+    stdout.println(nested);
+
+    inmut map = Map<String, Int64>();
+    map.set("a", large);
+    inmut set = Set<Int64>();
+    set.add(large);
+    stdout.println(map, set);
+
+    mut deque = Deque<Int64>();
+    deque.push_back(1);
+    mut queue = Queue<Int64>();
+    queue.enqueue(2);
+    mut stack = Stack<Int64>();
+    stack.push(3);
+    mut priority = PriorityQueue<Int64>();
+    priority.enqueue(4);
+    stdout.println(deque.length, queue.length, stack.length, priority.length);
+
+    mut channel = Channel<Int64>(capacity: 1);
+    channel.send(large);
+    mut counter = Atomic<Int64>(1);
+    stdout.println(channel.receive(), counter.load());
+    channel.close();
+
+    stdout.println(pair<String>("x", "y"), pair<Int64>(9, 10));
+}
+main();

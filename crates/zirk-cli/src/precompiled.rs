@@ -800,6 +800,7 @@ fn is_native_memory_operation(kind: &InstKind) -> bool {
         | InstKind::ServiceReady { .. }
         | InstKind::ParallelForStart { .. }
         | InstKind::JobWait { .. }
+        | InstKind::BranchJoin { .. }
         | InstKind::JobWaitAny { .. }
         | InstKind::JobWaitAnyWithTimer { .. }
         | InstKind::JobOutcomeWaitTake { .. }

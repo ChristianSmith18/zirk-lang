@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use zirk_diagnostics::Span;
 
-use super::Checker;
+use super::{Checker, codes};
 use crate::flow::{FlowPath, FlowState};
 use crate::scope::MoveSnapshot;
 use crate::types::{Base, Type};
@@ -17,12 +17,36 @@ use crate::types::{Base, Type};
 /// How many times a body is checked before every narrowing is dropped.
 const ROUNDS: usize = 4;
 
+/// Where a checked branch goes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Exit {
+    Falls,
+    /// A `return`, a `throw`, or a value that never completes.
+    Returns,
+    /// A `break` or a `continue`.
+    Jumps,
+}
+
+/// A `wait()` or a `transfer` written inside a loop.
+#[derive(Clone)]
+struct Consumed {
+    name: String,
+    declared: Span,
+    at: Span,
+}
+
 /// The places the enclosing loop relies on, and the ways out of the turn.
 #[derive(Default)]
 pub(super) struct LoopFrame {
     facts: Vec<FlowPath>,
     breaks: Vec<FlowState>,
     continues: Vec<FlowState>,
+    /// What was moved on the `break`s and `continue`s that a join left out.
+    left_moves: Vec<MoveSnapshot>,
+    /// What had been moved where another turn follows.
+    turn_moves: Vec<MoveSnapshot>,
+    /// What the body consumes.
+    consumed: Vec<Consumed>,
     /// What can reach the next turn wrote, once the body is checked.
     back_edge: Option<HashMap<FlowPath, Option<Type>>>,
 }
@@ -35,6 +59,9 @@ pub(super) struct TryFrame {
     broken: Vec<FlowPath>,
     /// The facts whose place was written at all, whatever was written.
     touched: HashSet<FlowPath>,
+    /// What was moved on the paths that left and that a join left out; a
+    /// `catch` or the `finally` still follows them.
+    left_moves: Vec<MoveSnapshot>,
 }
 
 impl TryFrame {
@@ -43,7 +70,12 @@ impl TryFrame {
             facts: state.narrowed(),
             broken: Vec::new(),
             touched: HashSet::new(),
+            left_moves: Vec::new(),
         }
+    }
+
+    pub(super) fn left_moves(&self) -> &[MoveSnapshot] {
+        &self.left_moves
     }
 
     pub(super) fn broken(&self) -> &[FlowPath] {
@@ -91,6 +123,7 @@ impl Checker<'_> {
         let mut header = self.flow_state.checkpoint();
         let outer_written = self.flow_state.take_written();
         let outer_dead = self.flow_state.is_dead();
+        let entry = self.scopes.move_snapshot();
         let mut round = 1;
         let (result, frame) = loop {
             let facts = header.narrowed();
@@ -134,6 +167,12 @@ impl Checker<'_> {
             round += 1;
         };
 
+        self.report_repeated_consumption(&entry, &frame);
+
+        let mut moves = vec![self.scopes.move_snapshot()];
+        moves.extend(frame.left_moves);
+        self.scopes.join_moves(&moves);
+
         // The ways out of the loop carry what was written to the loops
         // around it. A loop may run no turn at all.
         let mut exits = vec![outer_written];
@@ -143,6 +182,67 @@ impl Checker<'_> {
         self.flow_state.set_written(joined);
         self.flow_state.set_dead(outer_dead);
         result
+    }
+
+    pub(super) fn record_consumption(&mut self, name: &str, at: Span) {
+        let Some(declared) = self.scopes.lookup(name).map(|binding| binding.span) else {
+            return;
+        };
+        for frame in &mut self.loops {
+            frame.consumed.push(Consumed {
+                name: name.to_owned(),
+                declared,
+                at,
+            });
+        }
+    }
+
+    /// A turn that follows another starts from what that one moved, so what
+    /// was declared outside and is still moved there is consumed again.
+    fn report_repeated_consumption(&mut self, entry: &MoveSnapshot, frame: &LoopFrame) {
+        for consumed in &frame.consumed {
+            let Some(binding) = self.scopes.lookup(&consumed.name) else {
+                continue;
+            };
+            // Declared inside the loop, or already consumed before it.
+            if binding.span != consumed.declared || self.scopes.moved_in(entry, &consumed.name) {
+                continue;
+            }
+            let is_job = matches!(binding.ty.base, Base::Job(_));
+            if !frame
+                .turn_moves
+                .iter()
+                .any(|moves| self.scopes.moved_in(moves, &consumed.name))
+            {
+                continue;
+            }
+            // The loops around this one hold the same site.
+            for outer in &mut self.loops {
+                outer.consumed.retain(|other| other.at != consumed.at);
+            }
+            let name = &consumed.name;
+            let cause = "a turn of this loop that runs again reaches this a second time";
+            if is_job {
+                self.error(
+                    codes::SECOND_WAIT,
+                    consumed.at,
+                    format!("Job `{name}` was already consumed"),
+                    cause,
+                    Some("wait once outside the loop and use the result, or leave the loop after waiting".into()),
+                );
+            } else {
+                self.error(
+                    codes::USE_OF_TRANSFERRED_RESOURCE,
+                    consumed.at,
+                    format!("use of transferred resource `{name}`"),
+                    cause,
+                    Some(
+                        "transfer it outside the loop, or leave the loop after transferring it"
+                            .into(),
+                    ),
+                );
+            }
+        }
     }
 
     /// Records what reaches the next turn once the body is checked: its end,
@@ -158,6 +258,10 @@ impl Checker<'_> {
             .collect();
         if !body_returns && !self.flow_state.is_dead() {
             edges.push(self.flow_state.written().clone());
+            let moves = self.scopes.move_snapshot();
+            if let Some(frame) = self.loops.last_mut() {
+                frame.turn_moves.push(moves);
+            }
         }
         let back_edge = (!edges.is_empty()).then(|| self.join_written(&edges, span));
         // What runs next, the step, is checked on top of it.
@@ -183,11 +287,13 @@ impl Checker<'_> {
             return;
         }
         let state = self.flow_state.checkpoint();
+        let moves = self.scopes.move_snapshot();
         if let Some(frame) = self.loops.last_mut() {
             if leaves_loop {
                 frame.breaks.push(state);
             } else {
                 frame.continues.push(state);
+                frame.turn_moves.push(moves);
             }
         }
         self.flow_state.set_dead(true);
@@ -279,6 +385,46 @@ impl Checker<'_> {
                 frame.touched.insert(fact.clone());
                 frame.broken.push(fact.clone());
             }
+        }
+    }
+
+    /// Joins the moves of alternative branches. One that never reaches what
+    /// follows is left out, and remembered for where its path does lead.
+    pub(super) fn join_branch_moves(&mut self, branches: &[(MoveSnapshot, Exit)]) {
+        let mut reaching = Vec::new();
+        for (moves, exit) in branches {
+            match exit {
+                Exit::Falls => reaching.push(moves.clone()),
+                Exit::Returns => self.leave_moves(moves),
+                Exit::Jumps => {
+                    self.leave_moves(moves);
+                    if let Some(frame) = self.loops.last_mut() {
+                        frame.left_moves.push(moves.clone());
+                    }
+                }
+            }
+        }
+        // Nothing follows: what comes next is unreachable, and stays strict.
+        if reaching.is_empty() {
+            reaching.extend(branches.iter().map(|(moves, _)| moves.clone()));
+        }
+        self.scopes.join_moves(&reaching);
+    }
+
+    fn leave_moves(&mut self, moves: &MoveSnapshot) {
+        for frame in &mut self.tries {
+            frame.left_moves.push(moves.clone());
+        }
+    }
+
+    /// How the branch just checked was left.
+    pub(super) fn branch_exit(&self, returns: bool) -> Exit {
+        if returns {
+            Exit::Returns
+        } else if self.flow_state.is_dead() {
+            Exit::Jumps
+        } else {
+            Exit::Falls
         }
     }
 

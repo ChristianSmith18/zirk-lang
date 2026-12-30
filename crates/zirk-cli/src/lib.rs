@@ -5,9 +5,20 @@
 //! driver (lower, emit, link) is only compiled when the `backend` feature is
 //! enabled.
 
+/// What `--version` reports: the version, and the commit it was built from.
+pub const VERSION: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    " (commit ",
+    env!("ZIRK_COMMIT"),
+    ", ",
+    env!("ZIRK_COMMIT_DATE"),
+    ")"
+);
+
 #[cfg(not(target_arch = "wasm32"))]
 pub mod approvals;
 pub mod build_record;
+pub mod bundled;
 pub mod codes;
 pub mod component_templates;
 pub mod dependencies;
@@ -46,3 +57,21 @@ pub mod test_command;
 mod test_report;
 #[cfg(all(feature = "backend", unix))]
 mod test_snapshot;
+
+/// Stack for a thread that compiles. What walks a program is recursive, and
+/// this holds a chain of `zirk_parser::MAX_CHAIN_LINKS` operators, in an
+/// unoptimized build too. Only the pages a program reaches are committed.
+pub const COMPILER_STACK_BYTES: usize = 256 << 20;
+
+/// Runs `work` on a thread with the compiler's stack and returns what it
+/// returned.
+pub fn on_compiler_stack<T: Send>(work: impl FnOnce() -> T + Send) -> T {
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .stack_size(COMPILER_STACK_BYTES)
+            .spawn_scoped(scope, work)
+            .expect("start the compiler thread")
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    })
+}

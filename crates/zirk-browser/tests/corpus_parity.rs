@@ -96,6 +96,7 @@ const EXCLUDED: &[(&str, &str)] = &[
         "managed completion outcomes",
     ),
     ("concurrent_settled_success", "managed completion outcomes"),
+    ("concurrent_binding_failure", "timers"),
     ("concurrent_sibling_failure", "timers"),
     ("concurrent_spawn_loop", "structured concurrency"),
     ("concurrent_task_capacity_ceiling", "structured concurrency"),
@@ -115,6 +116,8 @@ const EXCLUDED: &[(&str, &str)] = &[
     ("parallel_cores_option", "`parallel` regions"),
     ("parallel_errors", "`parallel` regions"),
     ("parallel_for", "`parallel` regions"),
+    ("parallel_plain_captures", "`parallel` regions"),
+    ("collections_callback_throws_parallel", "`parallel` regions"),
     ("application_spawn_service_capacity_catch", "ServiceReady"),
     ("application_spawn_service_lambda", "ServiceStart"),
     ("application_spawn_service_named", "ServiceReady"),
@@ -140,6 +143,7 @@ const EXCLUDED: &[(&str, &str)] = &[
     ),
     ("timer_every_stops", "structured concurrency"),
     ("timer_sleep_yields", "timers"),
+    ("top_level_branches", "structured concurrency"),
     ("thread_run_managed_result", "managed native threads"),
     ("thread_run_throwable", "managed native threads"),
     ("transfer_resource", "resource transfer"),
@@ -207,6 +211,12 @@ const EXCLUDED: &[(&str, &str)] = &[
     ("handbook_time_zones", "zirk_rt_date_today"),
     ("task_stack_large_frames", "managed completion outcomes"),
     ("union_storage_under_collection", "type Channel"),
+    ("builtin_callback_throws", "managed native threads"),
+    ("concurrent_dropped_handles", "type Atomic"),
+    ("concurrent_job_after_block", "structured concurrency"),
+    ("concurrent_nested_start", "structured concurrency"),
+    ("concurrent_top_level", "job handles"),
+    ("written_type_arguments", "type Channel"),
 ];
 
 fn corpus_dir() -> PathBuf {
