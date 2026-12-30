@@ -204,7 +204,7 @@ const EXCLUDED: &[(&str, &str)] = &[
     ("handbook_time_zones", "zirk_rt_date_today"),
     ("task_stack_large_frames", "managed completion outcomes"),
     ("union_storage_under_collection", "type Channel"),
-    ("concurrent_top_level", "managed completion outcomes"),
+    ("concurrent_top_level", "job handles"),
 ];
 
 fn corpus_dir() -> PathBuf {
