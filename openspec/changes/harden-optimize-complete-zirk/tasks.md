@@ -72,7 +72,7 @@ Every implementation task includes a regression test that fails without the chan
 - [x] 8.10 Honor `?` on built-in generic types such as `List<Int32>?` and `Tuple<..>?` instead of dropping it; verify assignment, narrowing, and rejection of unhandled null.
 - [x] 8.11 Accept `Int64` literal patterns beyond the `Int32` range and bare literals inside variant payloads, reject adjacent string literals in an expression, and stop the cascading E0415 after a wrong-arity tuple pattern; verify each with a check test.
 - [x] 8.12 Reconcile the `#override to_string` diagnostics for `Printable` classes and the printing of `Dynamic` values with the string-rendering specification.
-- [ ] 8.13 Verify the demo 60 consumer with a locally published, signed package.
+- [x] 8.13 Verify the demo 60 consumer with a locally published, signed package.
 - [x] 8.14 Compile a `Void` static method called as a statement, in functions, loops, and `match` arms; verify native and interpreted runs.
 - [x] 8.15 Unwrap the receiver when `?.` reads a property of a runtime type, for every temporal type and for null and non-null values; verify the result and that no program passes a nullable value where the runtime expects the bare one.
 - [x] 8.16 Recognize the library contracts `JSONCodec`, `EnvironmentParsable`, and `Stringifiable` by package identity instead of by name, and isolate clashing names in precompiled packages; verify a program that declares its own contract with each name.
@@ -90,17 +90,17 @@ Every implementation task includes a regression test that fails without the chan
 - [x] 8.28 Run every top-level statement of the entry file in the interpreter in source order, with or without a function named `main`; verify against native output.
 - [x] 8.29 Convert floating-point values with `String(...)`, also into a typed local and interpolated; verify natively and interpreted. List slices and sorting of strings arrive with `complete-standard-libraries`.
 - [x] 8.30 Raise a catchable `IndexOutOfBoundsError` for direct indexing of strings, arrays, and lists, as the collections specification requires, instead of ending the program; verify the uncaught report too.
-- [ ] 8.31 Describe tuple element access in the grammar summary as the language accepts it; verify with a compiled example.
+- [x] 8.31 Describe tuple element access in the grammar summary as the language accepts it; verify with a compiled example.
 - [x] 8.32 Print the result of a generic function through an imported `println` as through `stdout.println`; verify with inferred and explicit type arguments, and with the result stored first in a typed variable.
 - [x] 8.33 Compile a list literal of function values in a typed context and a generic call through a `share mod` alias; verify both natively and interpreted.
-- [ ] 8.34 Accept `Ok()` for `Result<Void, E>`, as the tutorials and the decorator semantics write it; verify construction and matching natively and interpreted.
+- [x] 8.34 Accept `Ok()` for `Result<Void, E>`, as the tutorials and the decorator semantics write it; verify construction and matching natively and interpreted.
 - [x] 8.35 Treat a value narrowed to a literal as its base type when it is printed, combined, converted, passed, or used as a receiver; verify integers, strings, and booleans natively and interpreted, and that exhaustiveness still uses the literal.
 - [x] 8.36 Read `a < b` followed by a later `c > (d)` as two comparisons and not as type arguments; verify together with explicit type arguments on calls.
 - [x] 8.37 Reverse an empty list or array without failing; verify natively and interpreted.
 - [x] 8.38 Report a diagnostic, instead of a checker panic, for a method called on a value of an intersection that cannot be compiled.
-- [ ] 8.39 Let the checker record how each union reduces and lowering read that decision, as intersections do, so that both agree on classes that implement a contract; verify natively and interpreted.
-- [ ] 8.40 Dispatch `==` through an overridden `_equals` by the runtime class of the left operand, also inside records, tuples, enums and collections; verify natively and interpreted.
-- [ ] 8.41 Carry the bound of a type parameter into the generic calls made with it, so that `build<T>()` accepts a `T` with the same constraint; decide from the specification whether a constructor may assign its own `inmut::strict` field, and make code and text agree.
+- [x] 8.39 Let the checker record how each union reduces and lowering read that decision, as intersections do, so that both agree on classes that implement a contract; verify natively and interpreted.
+- [x] 8.40 Dispatch `==` through an overridden `_equals` by the runtime class of the left operand, also inside records, tuples, enums and collections; verify natively and interpreted.
+- [x] 8.41 Carry the bound of a type parameter into the generic calls made with it, so that `build<T>()` accepts a `T` with the same constraint; decide from the specification whether a constructor may assign its own `inmut::strict` field, and make code and text agree.
 - [x] 8.42 Compile a `Never` value returned where another type is declared, and a literal union returned as its base type, instead of producing invalid IR; verify natively and interpreted.
 - [x] 8.43 Resolve an import alias as a type, and accept `null` as the default of a nullable collection parameter; verify natively and interpreted.
 - [x] 8.44 Accept `#override to_string()` in a program that does not import `std.io`.
@@ -119,7 +119,7 @@ Every implementation task includes a regression test that fails without the chan
 - [x] 8.57 Make the diagnostics for a `Job` read inside and after its `concurrent` block agree: following the help of E0469 must not lead to E0471.
 - [x] 8.58 Keep closing parentheses, type arguments, and comments when `zirk format` breaks a long call, and refuse to write a result whose tokens differ from the source.
 - [x] 8.59 Accept `null` from a function that declares a nullable collection such as `List<Int32>?`.
-- [ ] 8.60 Infer the parameter types of a lambda from the callable type its context expects, as the specification allows.
+- [x] 8.60 Infer the parameter types of a lambda from the callable type its context expects, as the specification allows.
 - [x] 8.61 Accept `Array`, `List`, `Range`, and `Iterator` values where `Iterable<T>` is expected.
 - [ ] 8.62 Where `T[n]` is declared, accept a shorter array, fill the missing elements with the default of `T`, and warn; reject a longer one. A length known only at run time follows the same rule, with a catchable error instead of a diagnostic. Verify natively and interpreted.
 - [x] 8.63 Report out-of-range bounds of a string slice as the collections specification requires, together with 8.30.
@@ -128,12 +128,12 @@ Every implementation task includes a regression test that fails without the chan
 - [x] 8.66 Accept a `Set<T>` or `Map<K, V>` field in a generic class, with the requirement checked where the class is used.
 - [x] 8.67 Trace the member a union holds wherever a value is stored, including channels, and copy it in a deep clone; verify while every allocation collects.
 - [x] 8.68 Report printing a list or tuple that holds a record typed by a contract, as printing the record directly already does, instead of failing during code generation.
-- [ ] 8.69 Accept `as` to a contract the value implements, so the advice given for an ambiguous union member works; until then the diagnostic must suggest a typed variable.
+- [x] 8.69 Accept `as` to a contract the value implements, so the advice given for an ambiguous union member works; until then the diagnostic must suggest a typed variable.
 - [x] 8.70 Read and write a union field after `is` narrows it, as a narrowed local already allows.
 - [x] 8.71 Report an unknown member on a `spawn` binding instead of failing inside the checker.
 - [x] 8.72 Read a union held by a `Mutex` inside `with`: return it, test it with `is`, and call functions that allocate.
 - [x] 8.73 Fix a generic method called through a contract. The call passes fewer arguments than the implementation takes: a default build prints wrong values without an error, and `--release` is refused by the LLVM verifier (demo 42). Run the LLVM verifier in every build, not only in optimized ones, and run every corpus program and demo with `--release` as part of the tests.
-- [ ] 8.74 Make an artifact built against a path dependency usable: its manifest keeps a relative path that a consumer cannot resolve, and the consumer cannot declare that package from another source. Say so when the artifact is created, or carry what the consumer needs.
+- [x] 8.74 Make an artifact built against a path dependency usable: its manifest keeps a relative path that a consumer cannot resolve, and the consumer cannot declare that package from another source. Say so when the artifact is created, or carry what the consumer needs.
 - [x] 8.75 Keep `inmut::strict` guarantees through function parameters, loop elements, and aliases of `inmut` bindings, for every reference type, by recording in each function's effect summary which parameters it modifies.
 - [x] 8.76 Treat captures of `parallel` regions, `.parallel` callbacks, and `Thread.run` as `inmut::strict` inside, without a declaration, for every reference type; avoid a silent copy proportional to the size, and measure each type before enabling it.
 - [x] 8.77 Make collection `clone()` match the documented independent logical copy.

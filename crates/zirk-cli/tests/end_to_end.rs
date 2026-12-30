@@ -8222,7 +8222,8 @@ fn bundled_http1_server_interoperates_with_independent_hyper_peer() {
         format!(
             r#"import {{ HTTPError, HTTPMethod, HTTPNext, HTTPRequest, HTTPResponse, HTTPRouteHandler, HTTPRouteParameters, HTTPRouter, HTTPServer }} from std.http;
 import {{ stdout }} from std.io;
-fn reply(_request: HTTPRequest, _parameters: HTTPRouteParameters): HTTPResponse {{
+fn reply(request: HTTPRequest, _parameters: HTTPRouteParameters): HTTPResponse {{
+    stdout.println(request);
     return HTTPResponse.from_text(200, "zirk-http1-server");
 }}
 fn main(): Void {{
@@ -8280,7 +8281,7 @@ fn main(): Void {{
             let driver = tokio::spawn(connection);
             let request = hyper::Request::builder()
                 .method(hyper::Method::GET)
-                .uri(format!("http://{address}/interop"))
+                .uri(format!("http://{address}/interop?token=hidden"))
                 .body(http_body_util::Empty::<bytes::Bytes>::new())
                 .map_err(|error| error.to_string())?;
             let response = sender
@@ -8312,7 +8313,7 @@ fn main(): Void {{
     );
     assert_eq!(
         normalize(&String::from_utf8_lossy(&output.stdout)),
-        "served\n"
+        "HTTPRequest(method: GET, target: /interop?redacted)\nserved\n"
     );
 }
 
@@ -25423,5 +25424,81 @@ fn a_union_held_by_a_mutex_is_read_inside_with_while_collecting() {
             include_str!("views/mutex_union_in_with.out"),
             "{name}"
         );
+    }
+}
+
+#[test]
+fn a_service_that_throws_is_reported_exactly_once() {
+    let failures = "failed while running\nfailed while stopping\n";
+    for profile in [&[][..], &["--release"][..]] {
+        for (fixture, stdout, reports) in [
+            ("service_failure_reaches_handler", failures, &[][..]),
+            (
+                "service_failure_default_report",
+                "",
+                &[
+                    "service 1 failed: Failure: failed while running",
+                    "service 0 failed: Failure: failed while stopping",
+                ][..],
+            ),
+            (
+                "service_failure_handler_throws",
+                failures,
+                &[
+                    "background error handler failed for service 1: ",
+                    "background error handler failed for service 0: ",
+                ][..],
+            ),
+            (
+                "service_returns_after_ready",
+                "service returned after it was ready\n",
+                &[][..],
+            ),
+            (
+                "service_returns_default_report",
+                "",
+                &["service 0 failed: ServiceLifecycleError: service returned after it was ready"][..],
+            ),
+            (
+                "service_returns_before_ready",
+                "service returned before it was ready\n",
+                &[][..],
+            ),
+            (
+                "service_throws_before_ready",
+                "failed before ready\n",
+                &[][..],
+            ),
+            (
+                "background_failure_default_report",
+                "",
+                &["failed: Failure: failed in the background"][..],
+            ),
+        ] {
+            let source = corpus("valid").join(format!("{fixture}.zrk"));
+            let output = zirk("run", &source, fixture, profile);
+            assert_eq!(output.status, 0, "{fixture}: {}", output.stderr);
+            assert_eq!(normalize(&output.stdout), stdout, "{fixture}");
+            // A warning may quote the source, so only the runtime's own
+            // reports are counted.
+            assert_eq!(
+                output
+                    .stderr
+                    .lines()
+                    .filter(|line| line.starts_with("service ") || line.starts_with("background "))
+                    .count(),
+                reports.len(),
+                "{fixture}: {}",
+                output.stderr
+            );
+            for report in reports {
+                assert_eq!(
+                    output.stderr.matches(report).count(),
+                    1,
+                    "{fixture}: {}",
+                    output.stderr
+                );
+            }
+        }
     }
 }

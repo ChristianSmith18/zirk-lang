@@ -791,6 +791,8 @@ fn is_native_memory_operation(kind: &InstKind) -> bool {
         | InstKind::ScopeExit { .. }
         | InstKind::ScopeExitCollectAll { .. }
         | InstKind::ScopeCancel { .. }
+        | InstKind::JobDiscard { .. }
+        | InstKind::OfferPendingException
         | InstKind::ScopeOutcomeWaitTake { .. }
         | InstKind::BranchStart { .. }
         | InstKind::BackgroundStart { .. }
@@ -798,6 +800,7 @@ fn is_native_memory_operation(kind: &InstKind) -> bool {
         | InstKind::ServiceReady { .. }
         | InstKind::ParallelForStart { .. }
         | InstKind::JobWait { .. }
+        | InstKind::BranchJoin { .. }
         | InstKind::JobWaitAny { .. }
         | InstKind::JobWaitAnyWithTimer { .. }
         | InstKind::JobOutcomeWaitTake { .. }

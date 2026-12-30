@@ -1,0 +1,51 @@
+// What a method added by a decorator returns can be used like any result.
+import { stdout } from std.io;
+
+class MethodDescriptor {
+    construct(public name: String, public function_name: String) { }
+}
+
+fn describe_user(): String {
+    return "user";
+}
+
+fn dec Described() {
+    class(target) {
+        match target.transform {
+            Augment(builder) => {
+                builder.add_method(MethodDescriptor("describe", "describe_user"));
+            }
+            _ => { }
+        }
+    }
+}
+
+@Described
+class User {
+}
+
+fn name(): String {
+    inmut user: User = User();
+    return user.describe();
+}
+
+fn shout(user: User): String {
+    return user.describe() + "!";
+}
+
+fn greet(text: String = User().describe()): Void {
+    stdout.println(text);
+}
+
+fn main(): Void {
+    stdout.println(name());
+    stdout.println(shout(User()));
+    greet();
+    inmut length = User().describe().length;
+    stdout.println(length);
+    if User().describe() == "user" {
+        stdout.println("equal");
+    }
+}
+
+main();

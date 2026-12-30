@@ -1,0 +1,3 @@
+https://example.com/search?redacted
+see http://example.com/docs
+HTTPResponse(status: 201)

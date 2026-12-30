@@ -7,4 +7,5 @@ written
 note
 copy: 2/2
 scan: 7 done
+TerminalResourceError(reason: Busy)
 end

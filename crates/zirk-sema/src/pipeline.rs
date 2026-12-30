@@ -380,11 +380,53 @@ impl Checker<'_> {
             );
         }
         // A literal argument takes its type from the receiver.
+        let receiver = match iterator_element {
+            Some(_) => "iter",
+            None => family.expect("a known call has a family"),
+        };
+        // The declaration whose parameters type the lambdas of the call.
+        let declared = self
+            .functions
+            .get(&format!("__zirk_{receiver}_{name}"))
+            .or_else(|| {
+                self.functions
+                    .get(&format!("__zirk_{receiver}_{name}_list"))
+            })
+            .cloned();
+        let mut solved = HashMap::new();
+        let types_a_lambda = expr
+            .args
+            .iter()
+            .any(|argument| lambda_context::needs_context(&argument.value));
+        if types_a_lambda && let Some(parameter) = declared.as_ref().and_then(|s| s.params.first())
+        {
+            let actual = match iterator_element {
+                Some(element) => self.iterator_type(element),
+                None => object,
+            };
+            self.unify_declared_with_actual(
+                parameter.ty,
+                actual,
+                &mut solved,
+                field.object.span(),
+                name,
+            );
+        }
         let mut arguments: Vec<Type> = expr
             .args
             .iter()
             .enumerate()
             .map(|(index, argument)| {
+                let parameter = declared
+                    .as_ref()
+                    .and_then(|signature| Some((signature, signature.params.get(index + 1)?)));
+                if lambda_context::needs_context(&argument.value)
+                    && let Some((signature, parameter)) = parameter
+                    && let Some(context) =
+                        self.expected_callable(parameter.ty, &solved, &signature.type_params)
+                {
+                    self.lambda_contexts.insert(argument.value.span(), context);
+                }
                 if matches!(argument.value, Expr::Collection(_)) {
                     match (name, index) {
                         ("splice", 2) => self.expected_type = Some(object),
@@ -392,7 +434,26 @@ impl Checker<'_> {
                         _ => {}
                     }
                 }
-                self.check_expr(&argument.value)
+                let actual = self.check_expr(&argument.value);
+                // Only to solve what a later lambda is typed by: a parameter
+                // already solved is left to the check of the whole call.
+                if types_a_lambda
+                    && let Some((signature, parameter)) = parameter
+                    && !matches!(argument.value, Expr::Lambda(_))
+                    && signature.type_params.iter().any(|type_param| {
+                        !solved.contains_key(type_param)
+                            && self.type_references_any_param(parameter.ty, &[*type_param])
+                    })
+                {
+                    self.unify_declared_with_actual(
+                        parameter.ty,
+                        actual,
+                        &mut solved,
+                        argument.value.span(),
+                        name,
+                    );
+                }
+                actual
             })
             .collect();
         if arguments.iter().any(|ty| ty.is_unknown()) {

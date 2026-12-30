@@ -1,0 +1,50 @@
+import { stdout } from std.io;
+
+// A branch whose handle is dropped where it starts still belongs to its scope:
+// it runs, the close waits for it, and its failure reaches the close. A handle
+// the program keeps reports that its task ended long after it did.
+class Failure implements Throwable {
+    inmut label: String;
+    construct(label: String) { this.label = label; }
+    message(): String { return this.label; }
+    code(): String { return "FAILURE"; }
+    cause(): Error? { return null; }
+    stack_trace(): StackTrace { return StackTrace(); }
+}
+
+fn add(total: Atomic<Int64>, value: Int64): Void {
+    total.fetch_add(value);
+}
+
+fn fail(message: String, turns: Int32): Void throws Failure {
+    for mut i: Int32 = 0; i < turns; i ++ {
+        Timer.sleep(1ms);
+    }
+    throw Failure(message);
+}
+
+fn main(): Void {
+    inmut::strict total: Atomic<Int64> = Atomic(0);
+    mut kept: List<Job<Void >> = List();
+    concurrent {
+        kept.add(spawn add(total, 0));
+        for round in 1 ..= 50 {
+            for i in 1 ..= 100 {
+                spawn add(total, i);
+            }
+            Timer.sleep(1ms);
+        }
+    }
+    inmut first = kept[0];
+    stdout.println(total.load(), first.done);
+    try {
+        concurrent {
+            spawn fail("registered first", 3);
+            spawn fail("failed first", 1);
+        }
+    } catch Failure(error) {
+        stdout.println(error.message());
+    }
+}
+
+main();

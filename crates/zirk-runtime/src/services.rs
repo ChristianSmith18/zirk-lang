@@ -339,7 +339,11 @@ impl ServiceSupervisor {
         message: impl Into<String>,
     ) -> Result<Vec<ServiceId>, ServiceError> {
         let mut state = self.lock();
-        if state.lifecycle != ServiceState::Ready {
+        // A ready service can fail while a later one is still starting.
+        if !matches!(
+            state.lifecycle,
+            ServiceState::Starting | ServiceState::Ready
+        ) {
             return Err(invalid(ServiceOperation::FailRuntime, state.lifecycle));
         }
         let index = find_service(&state, id)?;
@@ -498,6 +502,16 @@ mod tests {
         supervisor.begin_service(first).unwrap();
         supervisor.begin_service(second).unwrap();
         (supervisor, first, second)
+    }
+
+    #[test]
+    fn a_ready_service_can_fail_while_a_later_one_is_starting() {
+        let (supervisor, first, second) = started(true);
+        supervisor.report_ready(first).unwrap();
+        assert_eq!(
+            supervisor.fail_runtime(first, "gone").unwrap(),
+            vec![second, first]
+        );
     }
 
     #[test]

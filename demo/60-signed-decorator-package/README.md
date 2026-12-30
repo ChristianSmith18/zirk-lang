@@ -26,3 +26,6 @@ The script validates the source-free producer/consumer path for the local
 directory registry transport. Bare Git publication/resolution is covered by
 the focused `registry_delivery` integration test. Hosted HTTPS interoperability
 and yanking are not demonstrated or claimed.
+
+The same flow runs from an empty home, with a changed artifact refused, in
+`cargo test -p zirk-cli --test demo_signed_package`.

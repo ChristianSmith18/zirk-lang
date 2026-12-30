@@ -1,0 +1,63 @@
+import { HostName, HostPortAddress, IPAddress, IPv4Address, IPv6Address, NetworkPrefix, Port, SocketAddress } from std.net::address;
+import { MXRecord, SRVRecord, TXTRecord } from std.net::dns;
+import { Path } from std.path;
+import { FileError, FileResourceError } from std.fs;
+import { stdout } from std.io;
+
+class LabelledPort extends Port {
+    construct() {
+        super(8 as UInt16);
+    }
+
+    #override to_string(): String {
+        return "labelled {this.number()}";
+    }
+}
+
+fn show(port: Port): Void {
+    stdout.println("{port}");
+}
+
+fn addresses(): Void {
+    match IPAddress.parse("10.0.0.1") {
+        Ok(ip) => stdout.println(ip);
+        Error(error) => stdout.println(error);
+    };
+    match IPv4Address.parse("127.0.0.1") {
+        Ok(ip) => stdout.println(ip);
+        Error(error) => stdout.println(error);
+    };
+    match IPv6Address.parse("0:0:0:0:0:0:0:1") {
+        Ok(ip) => stdout.println(ip);
+        Error(error) => stdout.println(error);
+    };
+    match SocketAddress.parse("::1", 80 as UInt16) {
+        Ok(address) => stdout.println(address);
+        Error(error) => stdout.println(error);
+    };
+    match HostPortAddress.parse("example.com", 443 as UInt16) {
+        Ok(address) => stdout.println(address);
+        Error(error) => stdout.println(error);
+    };
+    match HostName.parse("Example.COM") {
+        Ok(host) => stdout.println(host);
+        Error(error) => stdout.println(error);
+    };
+    match NetworkPrefix.parse("10.0.0.0/8") {
+        Ok(prefix) => stdout.println(prefix);
+        Error(error) => stdout.println(error);
+    };
+}
+
+fn main(): Void {
+    addresses();
+    show(Port(443 as UInt16));
+    show(LabelledPort());
+    stdout.println(MXRecord(10 as UInt16, "mail.example.com"));
+    stdout.println(SRVRecord(1 as UInt16, 2 as UInt16, 3 as UInt16, "target.example.com"));
+    stdout.println(TXTRecord("104.105"));
+    stdout.println(Path.of("dir/file.txt"));
+    stdout.println(FileResourceError(FileError.NotFound));
+}
+
+main();

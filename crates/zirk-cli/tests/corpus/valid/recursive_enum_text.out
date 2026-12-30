@@ -1,0 +1,7 @@
+Link(holder: Holder(next: Link(holder: Holder(next: End))))
+Holder(next: Link(holder: Holder(next: End)))
+Branch(children: [Leaf(1), Branch(children: [Leaf(2), Leaf(3)])])
+Over(other: [Back(other: (1, [Stop])), Halt])
+chain: Link(holder: Holder(next: Link(holder: Holder(next: Link(holder: Holder(next: End))))))
+Link(holder: Holder(next: Link(holder: <cycle>)))
+Holder(next: Link(holder: <cycle>))

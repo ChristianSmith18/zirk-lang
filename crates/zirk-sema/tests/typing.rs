@@ -543,7 +543,13 @@ fn suspension_summary(source_text: &str, function_name: &str) -> zirk_sema::Effe
     let source = sources.entry();
     let mut sink = DiagnosticSink::new();
     let tokens = tokenize(source, &mut sink);
-    let program = parse(source, &tokens, &mut sink);
+    let mut program = parse(source, &tokens, &mut sink);
+    let body = std::mem::take(&mut program.body);
+    if !body.is_empty() {
+        program
+            .functions
+            .push(zirk_ast::entry_point(body, program.span));
+    }
     let function = program
         .functions
         .iter()
@@ -606,20 +612,20 @@ fn suspension_summary_tracks_timer_callback_separately_from_registration() {
     let source_text = "extern \"C\" fn host_wait(): Void;\n\
                       fn pause(): Void { Timer.sleep(1s); }\n\
                       fn block(): Void { unsafe { commit { host_wait(); } } }\n\
-                      fn schedule(): Void { Timer.after(1s, (): Void => { }); }\n\
+                      fn schedule(): Void { concurrent { _ = Timer.after(1s, (): Void => { }); } }\n\
                       fn transitively_effectful(): Void { pause(); block(); schedule(); }\n\
-                      fn main(): Void { Timer.after(1s, (): Void => transitively_effectful()); }";
+                      Timer.after(1s, (): Void => transitively_effectful());";
     let mut sources = SourceMap::new();
     sources.add(SourceFile::new("suspension.zrk", source_text));
     let source = sources.entry();
     let mut sink = DiagnosticSink::new();
     let tokens = tokenize(source, &mut sink);
-    let program = parse(source, &tokens, &mut sink);
-    let main = program
+    let mut program = parse(source, &tokens, &mut sink);
+    let body = std::mem::take(&mut program.body);
+    program
         .functions
-        .iter()
-        .find(|function| function.name.name == "main")
-        .unwrap();
+        .push(zirk_ast::entry_point(body, program.span));
+    let main = program.functions.last().expect("pushed above");
     let main_span = main.name.span;
     let callback_span = main
         .body
@@ -650,8 +656,8 @@ fn suspension_summary_tracks_timer_callback_separately_from_registration() {
 
 #[test]
 fn suspension_summary_does_not_treat_timer_registration_as_a_wait() {
-    let source = "fn main(): Void { Timer.after(1s, (): Void => { }); }";
-    let main = suspension_summary(source, "main");
+    let source = "Timer.after(1s, (): Void => { });";
+    let main = suspension_summary(source, zirk_ast::GENERATED_ENTRYPOINT);
     assert!(!main.may_suspend);
     assert!(!main.may_block);
     assert!(main.complete);
@@ -1033,9 +1039,11 @@ fn valid_job_spawn_wait_and_timer_static_members() {
              inmut value: Int32 = h.wait();\n\
            }\n\
            Timer.sleep(1s);\n\
-           inmut later: Job<Int32> = Timer.after(1s, (): Int32 => 9);\n\
+           concurrent {\n\
+             inmut later: Job<Int32> = Timer.after(1s, (): Int32 => 9);\n\
+             _ = Timer.every(1s, (): Void => { });\n\
+           }\n\
            inmut answer: Int32 = later.wait();\n\
-           Timer.every(1s, (): Void => { });\n\
          }",
     );
 }
@@ -1343,6 +1351,152 @@ fn invalid_job_handle_unused_after_its_block() {
          }",
     );
     assert!(output.contains(codes::UNUSED_JOB.as_str()), "{output}");
+}
+
+/// A branch that never reaches what follows consumes nothing there.
+#[test]
+fn valid_handle_consumed_only_on_paths_that_leave() {
+    accepted(
+        "fn work(): Int32 { return 1; }\n\
+         class Bad implements Throwable { message(): String { return \"b\"; } code(): String { return \"B\"; } cause(): Error? { return null; } stack_trace(): StackTrace { return StackTrace(); } }\n\
+         fn run(c: Boolean, n: Int32): Void throws Bad {\n\
+           concurrent { inmut job = spawn work(); }\n\
+           if c { inmut v: Int32 = job.wait(); return; }\n\
+           inmut w: Int32 = job.wait();\n\
+         }",
+    );
+    accepted(
+        "fn work(): Int32 { return 1; }\n\
+         class Bad implements Throwable { message(): String { return \"b\"; } code(): String { return \"B\"; } cause(): Error? { return null; } stack_trace(): StackTrace { return StackTrace(); } }\n\
+         fn run(c: Boolean, n: Int32): Void throws Bad {\n\
+           concurrent { inmut job = spawn work(); }\n\
+           if c { inmut v: Int32 = job.wait(); throw Bad(); } else { inmut x = 1; }\n\
+           inmut w: Int32 = job.wait();\n\
+         }",
+    );
+    accepted(
+        "fn work(): Int32 { return 1; }\n\
+         class Bad implements Throwable { message(): String { return \"b\"; } code(): String { return \"B\"; } cause(): Error? { return null; } stack_trace(): StackTrace { return StackTrace(); } }\n\
+         fn run(c: Boolean, n: Int32): Void throws Bad {\n\
+           concurrent { inmut job = spawn work(); }\n\
+           if c { if n > 0 { inmut v: Int32 = job.wait(); return; } }\n\
+           inmut w: Int32 = job.wait();\n\
+         }",
+    );
+    accepted(
+        "fn work(): Int32 { return 1; }\n\
+         class Bad implements Throwable { message(): String { return \"b\"; } code(): String { return \"B\"; } cause(): Error? { return null; } stack_trace(): StackTrace { return StackTrace(); } }\n\
+         fn run(c: Boolean, n: Int32): Void throws Bad {\n\
+           concurrent { inmut job = spawn work(); }\n\
+           match n { 1 => { inmut v: Int32 = job.wait(); return; }, _ => { } }\n\
+           inmut w: Int32 = job.wait();\n\
+         }",
+    );
+    accepted(
+        "fn work(): Int32 { return 1; }\n\
+         class Bad implements Throwable { message(): String { return \"b\"; } code(): String { return \"B\"; } cause(): Error? { return null; } stack_trace(): StackTrace { return StackTrace(); } }\n\
+         fn run(c: Boolean, n: Int32): Void throws Bad {\n\
+           concurrent { inmut job = spawn work(); }\n\
+           try { inmut x = 1; } catch Bad(e) { inmut v: Int32 = job.wait(); return; }\n\
+           inmut w: Int32 = job.wait();\n\
+         }",
+    );
+    accepted(
+        "fn work(): Int32 { return 1; }\n\
+         class Bad implements Throwable { message(): String { return \"b\"; } code(): String { return \"B\"; } cause(): Error? { return null; } stack_trace(): StackTrace { return StackTrace(); } }\n\
+         fn run(c: Boolean, n: Int32): Void throws Bad {\n\
+           concurrent { inmut job = spawn work(); }\n\
+           try { if c { inmut v: Int32 = job.wait(); return; } } finally { inmut x = 1; }\n\
+           inmut w: Int32 = job.wait();\n\
+         }",
+    );
+}
+
+/// Arms of a `match` are alternatives.
+#[test]
+fn valid_handle_consumed_once_by_each_match_arm() {
+    accepted(
+        "fn work(): Int32 { return 1; }\n\
+         fn run(n: Int32): Void {\n\
+           concurrent { inmut job = spawn work(); }\n\
+           match n { 1 => { inmut v: Int32 = job.wait(); }, _ => { inmut w: Int32 = job.wait(); } }\n\
+         }",
+    );
+}
+
+/// The same consumption still counts wherever the path does lead.
+#[test]
+fn invalid_handle_consumed_on_a_path_that_arrives() {
+    {
+        let output = rejected(
+            "fn work(): Int32 { return 1; }\n\
+         class Bad implements Throwable { message(): String { return \"b\"; } code(): String { return \"B\"; } cause(): Error? { return null; } stack_trace(): StackTrace { return StackTrace(); } }\n\
+         fn run(c: Boolean, n: Int32): Void throws Bad {\n\
+           concurrent { inmut job = spawn work(); }\n\
+           if c { inmut v: Int32 = job.wait(); }\n\
+           inmut w: Int32 = job.wait();\n\
+         }",
+        );
+        assert!(output.contains(codes::SECOND_WAIT.as_str()), "{output}");
+    }
+    {
+        let output = rejected(
+            "fn work(): Int32 { return 1; }\n\
+         class Bad implements Throwable { message(): String { return \"b\"; } code(): String { return \"B\"; } cause(): Error? { return null; } stack_trace(): StackTrace { return StackTrace(); } }\n\
+         fn run(c: Boolean, n: Int32): Void throws Bad {\n\
+           concurrent { inmut job = spawn work(); }\n\
+           for mut i = 0; i < n; i += 1 { if c { inmut v: Int32 = job.wait(); break; } }\n\
+           inmut w: Int32 = job.wait();\n\
+         }",
+        );
+        assert!(output.contains(codes::SECOND_WAIT.as_str()), "{output}");
+    }
+    {
+        let output = rejected(
+            "fn work(): Int32 { return 1; }\n\
+         class Bad implements Throwable { message(): String { return \"b\"; } code(): String { return \"B\"; } cause(): Error? { return null; } stack_trace(): StackTrace { return StackTrace(); } }\n\
+         fn run(c: Boolean, n: Int32): Void throws Bad {\n\
+           concurrent { inmut job = spawn work(); }\n\
+           for mut i = 0; i < n; i += 1 { if c { inmut v: Int32 = job.wait(); continue; } break; }\n\
+           inmut w: Int32 = job.wait();\n\
+         }",
+        );
+        assert!(output.contains(codes::SECOND_WAIT.as_str()), "{output}");
+    }
+    {
+        let output = rejected(
+            "fn work(): Int32 { return 1; }\n\
+         class Bad implements Throwable { message(): String { return \"b\"; } code(): String { return \"B\"; } cause(): Error? { return null; } stack_trace(): StackTrace { return StackTrace(); } }\n\
+         fn run(c: Boolean, n: Int32): Void throws Bad {\n\
+           concurrent { inmut job = spawn work(); }\n\
+           try { if c { inmut v: Int32 = job.wait(); throw Bad(); } } catch Bad(e) { inmut w: Int32 = job.wait(); }\n\
+         }",
+        );
+        assert!(output.contains(codes::SECOND_WAIT.as_str()), "{output}");
+    }
+    {
+        let output = rejected(
+            "fn work(): Int32 { return 1; }\n\
+         class Bad implements Throwable { message(): String { return \"b\"; } code(): String { return \"B\"; } cause(): Error? { return null; } stack_trace(): StackTrace { return StackTrace(); } }\n\
+         fn run(c: Boolean, n: Int32): Void throws Bad {\n\
+           concurrent { inmut job = spawn work(); }\n\
+           try { if c { inmut v: Int32 = job.wait(); return; } } finally { inmut w: Int32 = job.wait(); }\n\
+         }",
+        );
+        assert!(output.contains(codes::SECOND_WAIT.as_str()), "{output}");
+    }
+    {
+        let output = rejected(
+            "fn work(): Int32 { return 1; }\n\
+         class Bad implements Throwable { message(): String { return \"b\"; } code(): String { return \"B\"; } cause(): Error? { return null; } stack_trace(): StackTrace { return StackTrace(); } }\n\
+         fn run(c: Boolean, n: Int32): Void throws Bad {\n\
+           concurrent { inmut job = spawn work(); }\n\
+           try { inmut x = 1; } finally { inmut v: Int32 = job.wait(); }\n\
+           inmut w: Int32 = job.wait();\n\
+         }",
+        );
+        assert!(output.contains(codes::SECOND_WAIT.as_str()), "{output}");
+    }
 }
 
 #[test]
@@ -3361,7 +3515,7 @@ fn union_flow_composes_with_result_resources_exceptions_cancellation_and_nullabl
          try {{ throw BoomError(); }}\n\
          catch BoomError(error) {{ output = error.message(); }}\n\
              finally {{ output = output + \"!\"; }}\n\
-         inmut job: Job<Int32> = Timer.after(1s, (): Int32 => 42);\n\
+         concurrent {{ inmut job: Job<Int32> = Timer.after(1s, (): Int32 => 42); }}\n\
          job.cancel();\n\
          }}"
     );
@@ -8613,12 +8767,11 @@ fn valid_cast_between_a_class_and_its_base() {
 
 #[test]
 fn valid_cast_between_a_class_and_a_contract() {
-    let output = rejected(
+    accepted(
         "contract Shape {  area(): Int32; }
          class Circle implements Shape { construct() { }  area(): Int32 { return 1; } }
          fn main(): Void { mut c = Circle(); mut s = c as Shape; mut back = <Circle>s; }",
     );
-    assert!(!output.contains(codes::TYPE_MISMATCH.as_str()), "{output}");
 }
 
 #[test]
@@ -13502,8 +13655,8 @@ fn a_strict_value_is_not_modified_through_callbacks_results_or_implicit_calls() 
          fn main(): Void { inmut::strict h = Holder(); inmut other = Holder();
              inmut t = h.text; t[0] = \"X\"; }",
         "fn main(): Void { inmut::strict name = \"abc\";
-             class Holder { text: String = name; }
-             inmut t = Holder().text; t[0] = \"X\"; }",
+             class Holder { text: String; construct(text: String) { this.text = text; } }
+             inmut t = Holder(name).text; t[0] = \"X\"; }",
     ];
     for program in programs {
         let output = rejected(program);
@@ -13595,9 +13748,9 @@ fn a_strict_value_is_followed_into_the_body_that_actually_runs() {
              _equals(other: Key): Boolean { other.text[0] = \"X\"; return true; } }
          fn main(): Void { inmut::strict a = Key(\"abc\"); inmut same = (Key(\"b\"), 1) == (a, 1); }",
         "fn main(): Void { inmut::strict name = \"abc\";
-             class Base { text: String = name; }
-             class Sub extends Base { }
-             inmut t = Sub().text; t[0] = \"X\"; }",
+             class Base { text: String; construct(text: String) { this.text = text; } }
+             class Sub extends Base { construct(text: String) { super(text); } }
+             inmut t = Sub(name).text; t[0] = \"X\"; }",
     ];
     for program in programs {
         let output = rejected(program);
@@ -14362,7 +14515,7 @@ fn a_write_that_another_thread_could_see_is_named() {
         "mut values: List<Int32> = [1];
          concurrent { spawn { values.add(2); }; inmut n = parallel { values.length }; }",
         "mut values: List<Int32> = [1];
-         inmut timer = Timer.every(1ms, (): Void => { values.add(2); });
+         concurrent { _ = Timer.every(1ms, (): Void => { values.add(2); }); }
          inmut n = Thread.run((): Int32 => values.length as Int32);",
     ] {
         let output = rejected_body(body);
@@ -14389,11 +14542,11 @@ fn a_task_may_not_write_what_a_thread_reads() {
         "inmut::strict k: List<Int32> = [1];
          inmut r = Concurrent.each(k, (x: Int32): Int32 => { bump(); return x; });",
         "Concurrent.detach((): Void => { bump(); });",
-        "inmut t = Timer.every(1ms, (): Void => { mut held = Store.items; held.add(2); });",
-        "inmut t = Timer.after(1ms, (): Void => { bump(); });",
-        "inmut t = Timer.after(1ms, (): Void => { mut other = Store.items; other.add(2); });",
+        "concurrent { _ = Timer.every(1ms, (): Void => { mut held = Store.items; held.add(2); }); }",
+        "concurrent { _ = Timer.after(1ms, (): Void => { bump(); }); }",
+        "concurrent { _ = Timer.after(1ms, (): Void => { mut other = Store.items; other.add(2); }); }",
         "mut act: Fn() => Void = (): Void => { bump(); };
-         inmut t = Timer.after(1ms, (): Void => { act(); });",
+         concurrent { _ = Timer.after(1ms, (): Void => { act(); }); }",
         "application.spawn_service(serve);",
     ] {
         let program = format!("{prelude}\nfn main(): Void {{ {start} {read} }}");
@@ -14407,9 +14560,9 @@ fn a_task_may_not_write_what_a_thread_reads() {
 
     for body in [
         // through the parameter of the function that starts the thread
-        "inmut t = Timer.after(1ms, (): Void => { bump(); }); inmut n = count(Store.items);",
+        "concurrent { _ = Timer.after(1ms, (): Void => { bump(); }); } inmut n = count(Store.items);",
         // by a region
-        "inmut t = Timer.after(1ms, (): Void => { bump(); });
+        "concurrent { _ = Timer.after(1ms, (): Void => { bump(); }); }
          inmut n = parallel { Store.items.length };",
         // as the handler for background errors
         "App.on_background_error = report; inmut n = Thread.run((): Int32 => Store.items.length as Int32);",
@@ -14445,7 +14598,7 @@ fn writes_before_and_after_a_thread_are_accepted() {
              mut held = Store.items; held.add(4);
              inmut c = Thread.run((): Int32 => Store.items.length as Int32);
              mut other = Store.items; other.add(5);
-             inmut t = Timer.after(1ms, (): Void => { });
+             concurrent { _ = Timer.after(1ms, (): Void => { }); }
              list.add(6);
              concurrent {
                  spawn { work(); };
@@ -14467,7 +14620,7 @@ fn a_launcher_may_not_write_what_an_outliving_task_reads_on_a_thread() {
     for start in [
         "Concurrent.detach(look);",
         "Concurrent.detach((): Void => { look(); });",
-        "inmut t = Timer.after(1ms, (): Void => { look(); });",
+        "concurrent { _ = Timer.after(1ms, (): Void => { look(); }); }",
         "application.spawn_service(serve);",
     ] {
         let program = format!(
@@ -14490,7 +14643,7 @@ fn a_launcher_may_not_write_what_an_outliving_task_reads_on_a_thread() {
 #[test]
 fn a_named_lambda_called_from_a_task_keeps_its_captures() {
     for start in [
-        "inmut t = Timer.after(1ms, (): Void => { act(); });",
+        "concurrent { _ = Timer.after(1ms, (): Void => { act(); }); }",
         "concurrent { spawn { act(); }; spawn { again(); }; }",
         "concurrent { act(); again(); }",
         "Concurrent.detach((): Void => { again(); });",
@@ -14527,8 +14680,8 @@ fn a_function_named_like_a_task_starter_does_not_hide_it() {
         "Concurrent.detach((): Void => { bump(); });",
         "inmut::strict k: List<Int32> = [1];
          inmut r = Concurrent.each(k, (x: Int32): Int32 => { bump(); return x; });",
-        "inmut t = Timer.after(1ms, (): Void => { bump(); });",
-        "inmut t = Timer.every(1ms, (): Void => { bump(); });",
+        "concurrent { _ = Timer.after(1ms, (): Void => { bump(); }); }",
+        "concurrent { _ = Timer.every(1ms, (): Void => { bump(); }); }",
         "application.spawn_service(serve);",
     ] {
         let program = format!(
@@ -14700,4 +14853,301 @@ fn a_default_cannot_use_a_parameter_of_its_own_callable() {
         );
         assert!(!report.contains("is not declared"), "{program}: {report}");
     }
+}
+
+#[test]
+fn a_return_inside_an_inferred_expression_body_asks_for_the_result_type() {
+    for body in [
+        "inmut f = (n: Int32) => match n { 1 => { if n > 0 { return \"text\"; } 5 }, _ => 6 };",
+        "inmut f = (n: Int32) => if n > 0 { return \"text\"; } else { 6 };",
+    ] {
+        let output = rejected(&in_main(body));
+        assert!(
+            output.contains("cannot infer the result of this lambda"),
+            "{body}: {output}"
+        );
+    }
+    accepted_body(
+        "inmut f = (n: Int32): Int32 => match n { 1 => { if n > 0 { return 2; } 5 }, _ => 6 };",
+    );
+}
+
+#[test]
+fn a_local_class_cannot_name_a_local_of_the_body_around_it() {
+    for member in [
+        "m(): Int32 { return base; }",
+        "m(b: Int32 = base): Int32 { return b; }",
+        "construct(b: Int32 = base) { _ = b; }",
+        "public v: Int32 = base;",
+    ] {
+        let report = rejected(&format!(
+            "fn main(): Void {{ inmut base: Int32 = 3; class C {{ {member} }} _ = base; }}"
+        ));
+        assert!(
+            report.contains("a local class cannot use the local `base`"),
+            "{member}: {report}"
+        );
+    }
+    accepted_body(
+        "inmut base: Int32 = 3;
+         class C { construct() {} m(b: Int32 = 5): Int32 { inmut base2 = b; return base2; } }
+         _ = C().m() + base;",
+    );
+}
+
+#[test]
+fn a_long_chain_of_lambda_steps_is_checked_once_per_link() {
+    // Each link nests one call in the next, so the walk needs more stack than
+    // a test thread has.
+    std::thread::Builder::new()
+        .stack_size(256 * 1024 * 1024)
+        .spawn(|| {
+            let chain = " |> ((a) => a + 1)".repeat(200);
+            accepted_body(&format!(
+                "inmut start: Int32 = 1;\ninmut end = start{chain};"
+            ));
+        })
+        .expect("a thread for the check")
+        .join()
+        .expect("the chain checks");
+}
+
+#[test]
+fn a_written_type_named_unknown_is_not_an_omitted_one() {
+    let output = rejected(&in_main("inmut f = (value: Unknown) => 1;"));
+    assert!(output.contains("unknown type"), "{output}");
+}
+
+/// A turn that runs again cannot wait for the same handle.
+#[test]
+fn invalid_handle_waited_in_a_turn_that_repeats() {
+    for program in [
+        "fn work(): Int32 { return 1; }\n\
+         fn run(c: Boolean, n: Int32): Void {\n\
+           concurrent { inmut job = spawn work(); }\n\
+           for mut i = 0; i < n; i += 1 { inmut v: Int32 = job.wait(); }\n\
+         }",
+        "fn work(): Int32 { return 1; }\n\
+         fn run(c: Boolean, n: Int32): Void {\n\
+           concurrent { inmut job = spawn work(); }\n\
+           for i in 0..n { inmut v: Int32 = job.wait(); }\n\
+         }",
+        "fn work(): Int32 { return 1; }\n\
+         fn run(c: Boolean, n: Int32): Void {\n\
+           concurrent { inmut job = spawn work(); }\n\
+           for mut i = 0; i < n; i += 1 { if c { inmut v: Int32 = job.wait(); continue; } break; }\n\
+         }",
+        "fn work(): Int32 { return 1; }\n\
+         fn run(c: Boolean, n: Int32): Void {\n\
+           concurrent { inmut job = spawn work(); }\n\
+           for mut i = 0; i < n; i += 1 { if c { inmut v: Int32 = job.wait(); } }\n\
+         }",
+        "fn work(): Int32 { return 1; }\n\
+         fn run(c: Boolean, n: Int32): Void {\n\
+           concurrent { inmut job = spawn work(); }\n\
+           for mut i = 0; i < n; i += 1 { loop { inmut v: Int32 = job.wait(); break; } }\n\
+         }",
+    ] {
+        let output = rejected(program);
+        assert_eq!(
+            output.matches(codes::SECOND_WAIT.as_str()).count(),
+            1,
+            "{program}\n{output}"
+        );
+    }
+}
+
+/// A turn that cannot repeat, or a handle of the turn itself, is one wait.
+#[test]
+fn valid_handle_waited_once_by_a_loop() {
+    for program in [
+        "fn work(): Int32 { return 1; }\n\
+         fn run(c: Boolean, n: Int32): Void {\n\
+           concurrent { inmut job = spawn work(); }\n\
+           for mut i = 0; i < n; i += 1 { inmut v: Int32 = job.wait(); break; }\n\
+         }",
+        "fn work(): Int32 { return 1; }\n\
+         fn run(c: Boolean, n: Int32): Void {\n\
+           concurrent { inmut job = spawn work(); }\n\
+           for mut i = 0; i < n; i += 1 { inmut v: Int32 = job.wait(); return; }\n\
+         }",
+        "fn work(): Int32 { return 1; }\n\
+         fn run(c: Boolean, n: Int32): Void {\n\
+           concurrent { inmut job = spawn work(); }\n\
+           for mut i = 0; i < n; i += 1 { if c { inmut v: Int32 = job.wait(); break; } }\n\
+         }",
+        "fn work(): Int32 { return 1; }\n\
+         fn run(c: Boolean, n: Int32): Void {\n\
+           concurrent { inmut job = spawn work(); }\n\
+           for mut i = 0; i < n; i += 1 { concurrent { inmut own = spawn work(); } inmut v: Int32 = own.wait(); } inmut w: Int32 = job.wait();\n\
+         }",
+    ] {
+        accepted(program);
+    }
+}
+
+#[test]
+fn invalid_timer_outside_a_concurrent_scope() {
+    for program in [
+        "fn main(): Void { Timer.after(1ms, (): Void => {}); }",
+        "fn go(): Void { Timer.every(1ms, (): Void => {}); }",
+        "fn go(): Void { concurrent { inmut f = (): Void => { Timer.after(1ms, (): Void => {}); }; } }",
+    ] {
+        let output = rejected(program);
+        assert!(
+            output.contains(codes::SPAWN_OUTSIDE_SCOPE.as_str()),
+            "{output}"
+        );
+    }
+}
+
+#[test]
+fn a_union_means_the_same_wherever_it_is_first_written() {
+    let parts = [
+        "contract Named { name(): Int32; }",
+        "class Circle implements Named { construct() {} name(): Int32 { return 1; } }",
+        "class Holder { public v: Named | Circle; construct(v: Named | Circle) { this.v = v; } }",
+        "type Either = Named | Circle;",
+        "class Both { public v: Named & Circle; construct(v: Named & Circle) { this.v = v; } }",
+    ];
+    // With the class covered by the contract, the union is `Named` alone and
+    // its member can be called.
+    // The intersection is `Circle` alone, so it is read as one.
+    for order in [
+        [0, 1, 2, 3, 4],
+        [4, 2, 0, 1, 3],
+        [3, 2, 1, 4, 0],
+        [0, 4, 2, 3, 1],
+    ] {
+        let mut program: Vec<&str> = order.iter().map(|&i| parts[i]).collect();
+        program.push(
+            "fn main(): Void { inmut h = Holder(Circle()); inmut e: Either = h.v;
+                 inmut n: Named = e; _ = n.name();
+                 inmut c: Circle = Both(Circle()).v; _ = c.name(); }",
+        );
+        accepted(&program.join("\n"));
+    }
+}
+
+/// A `Void` success has nothing to write; any other payload is still required.
+#[test]
+fn a_void_payload_may_be_left_out() {
+    let prelude = "enum Failure { Full }";
+    accepted(&format!(
+        "{prelude}
+         fn save(): Result<Void, Failure> {{ return Ok(); }}
+         fn main(): Void {{ match save() {{ Ok() => {{ }} Error(e) => {{ }} }} }}"
+    ));
+    for body in [
+        "fn count(): Result<Int32, Failure> { return Ok(); }",
+        "fn main(): Void { inmut unknown = Ok(); }",
+        "fn count(r: Result<Int32, Failure>): Void { match r { Ok() => { } Error(e) => { } } }",
+        "fn save(): Result<Void, Failure> { return Error(); }",
+    ] {
+        rejected(&format!("{prelude}\n{body}"));
+    }
+}
+
+#[test]
+fn a_contract_is_assignable_only_to_what_it_implements() {
+    accepted(
+        "contract Held<T> { held(): T; }
+         contract Sub<T> implements Held<T> { other(): T; }
+         fn f(s: Sub<Int32>): Held<Int32> { return s; }
+         fn main(): Void { }",
+    );
+    for program in [
+        "contract Root { id(): Int32; } contract Named implements Root { name(): String; }
+         fn f(r: Root): Named { return r; } fn main(): Void { }",
+        "contract Held<T> { held(): T; } contract Sub<T> implements Held<T> { }
+         fn f(s: Sub<Int32>): Held<String> { return s; } fn main(): Void { }",
+        "contract Root { id(): Int32; } contract Named implements Root { }
+         fn f(n: Named?): Root { return n; } fn main(): Void { }",
+    ] {
+        let output = rejected(program);
+        assert!(output.contains(codes::TYPE_MISMATCH.as_str()), "{output}");
+    }
+}
+
+#[test]
+fn an_object_literal_provides_what_the_contract_extends() {
+    let contracts = "contract Root { mut id: Int32; } contract Named implements Root { }";
+    accepted(&format!(
+        "{contracts} fn main(): Void {{ inmut n: Named = {{ id: 1 }}; inmut r: Root = n; _ = r.id; }}"
+    ));
+    let output = rejected(&format!(
+        "{contracts} fn main(): Void {{ inmut n: Named = {{ other: 1 }}; _ = n; }}"
+    ));
+    assert!(
+        output.contains("missing contract property `id`"),
+        "{output}"
+    );
+}
+
+#[test]
+fn a_choice_between_a_function_and_null_is_rejected() {
+    for body in [
+        "inmut f = true ? ((x: Int32): Int32 => x) : null;",
+        "inmut f = if true { (x: Int32): Int32 => x; } else { null; };",
+        "inmut f = match 1 { 1 => (x: Int32): Int32 => x, _ => null };",
+    ] {
+        let report = rejected(&in_main(body));
+        assert!(
+            report.contains("a function cannot be `null`"),
+            "{body}: {report}"
+        );
+    }
+}
+
+const BOOM: &str = "class Boom implements Throwable {
+    construct() {}
+    message(): String { return \"boom\"; }
+    code(): String { return \"BOOM\"; }
+    cause(): Error? { return null; }
+    stack_trace(): StackTrace { return StackTrace(); }
+}
+fn fail_now(): Int64 throws Boom { throw Boom(); }
+";
+
+#[test]
+fn what_leaves_a_concurrent_scope_is_caught_or_declared() {
+    for program in [
+        "fn f(): Void { concurrent { _ = spawn fail_now(); } }",
+        "fn f(): Void { concurrent { inmut a = fail_now(); } }",
+        "fn f(): Void { concurrent { _ = fail_now(); } }",
+        "fn f(): Void { concurrent { concurrent { _ = spawn fail_now(); } } }",
+        "fn f(): Void { concurrent { try { _ = spawn fail_now(); } catch Boom(e) {} } }",
+    ] {
+        let report = rejected(&format!("{BOOM}{program}"));
+        assert!(
+            report.contains(codes::UNCAUGHT_THROW.as_str()),
+            "{program}: {report}"
+        );
+    }
+    for program in [
+        "fn f(): Void throws Boom { concurrent { _ = spawn fail_now(); inmut a = fail_now(); } }",
+        "fn f(): Void { try { concurrent { _ = spawn fail_now(); } } catch Boom(e) {} }",
+    ] {
+        accepted(&format!("{BOOM}{program}"));
+    }
+}
+
+#[test]
+fn what_a_field_initializer_throws_is_declared_by_every_construct() {
+    for program in [
+        "class A { public x: Int64 = fail_now(); construct() {} }",
+        "class A { public x: Int64 = fail_now(); construct() { this.x = 2; } }",
+        "class A { public x: Int64 = fail_now(); }",
+        "class A { public x: Int64 = fail_now(); construct() throws Boom {} construct(n: Int32) {} }",
+        "class A { public static y: Int64 = fail_now(); }",
+    ] {
+        let report = rejected(&format!("{BOOM}{program}"));
+        assert!(
+            report.contains(codes::UNCAUGHT_THROW.as_str()),
+            "{program}: {report}"
+        );
+    }
+    accepted(&format!(
+        "{BOOM}class A {{ public x: Int64 = fail_now(); construct() throws Boom {{}} }}"
+    ));
 }

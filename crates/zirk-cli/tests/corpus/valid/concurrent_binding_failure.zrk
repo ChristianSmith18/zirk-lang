@@ -1,0 +1,209 @@
+import { stdout } from std.io;
+
+class Boom implements Throwable {
+    construct() { }
+
+    message(): String { return "boom"; }
+
+    code(): String { return "BOOM"; }
+
+    cause(): Error? { return null; }
+
+    stack_trace(): StackTrace { return StackTrace(); }
+}
+
+class Held {
+    public name: String;
+
+    construct(name: String) { this.name = name; }
+}
+
+fn fail_now(): Int64 throws Boom {
+    throw Boom();
+}
+
+fn fail_later(): String throws Boom {
+    Timer.sleep(1ms);
+    throw Boom();
+}
+
+fn fail_object(): Held throws Boom {
+    throw Boom();
+}
+
+fn slow(name: String): String {
+    mut kept = "";
+    try {
+        Timer.sleep(10s);
+        kept = name;
+    } finally {
+        stdout.println("released " + name);
+    }
+    return kept;
+}
+
+fn quick(name: String): String {
+    return "value " + name;
+}
+
+fn first_binding_fails(): Void {
+    try {
+        concurrent {
+            inmut a = fail_now();
+        }
+        stdout.println("not reached", a);
+    } catch Boom(e) {
+        stdout.println("caught: " + e.message());
+    }
+}
+
+fn a_suspended_sibling_is_cancelled(): Void {
+    try {
+        concurrent {
+            inmut a = slow("one");
+            inmut b = fail_later();
+            inmut c = slow("two");
+        }
+        stdout.println("not reached", a, b, c);
+    } catch Boom(e) {
+        stdout.println("caught: " + e.message());
+    }
+}
+
+fn a_dependent_binding_never_starts(): Void {
+    try {
+        concurrent {
+            inmut held = fail_object();
+            inmut name = quick(held.name);
+        }
+        stdout.println("not reached", name);
+    } catch Boom(e) {
+        stdout.println("caught: " + e.message());
+    }
+}
+
+fn leaves_the_function(): Int64 throws Boom {
+    concurrent {
+        inmut ready = quick("ready");
+        inmut a = fail_now();
+    }
+    stdout.println(ready);
+    return a;
+}
+
+fn waited_job(): Void {
+    // The block answers for what its tasks throw, also when one is waited
+    // for inside it; the waiter receives it here.
+    try {
+        concurrent {
+            if true {
+                inmut number = spawn fail_now();
+                try {
+                    stdout.println(number.wait());
+                } catch Boom(e) {
+                    stdout.println("waited: " + e.message());
+                }
+                inmut object = spawn fail_object();
+                try {
+                    stdout.println(object.wait().name);
+                } catch Boom(e) {
+                    stdout.println("waited: " + e.message());
+                }
+            }
+            stdout.println("block goes on");
+        }
+    } catch Boom(e) {
+        stdout.println("left the block");
+    }
+}
+
+fn count(label: String): Int32 {
+    concurrent {
+        inmut name = slow(label);
+    }
+    return 1;
+}
+
+fn a_cancelled_owner_leaves_its_bindings(): Void {
+    try {
+        mut value: Int32 = Concurrent.of(
+            (): Int32 => count("inner"),
+            (): Int32 => count("other"),
+        ).within(1ms).first();
+        stdout.println(value);
+    } catch TimeoutError(e) {
+        stdout.println("timeout");
+    }
+}
+
+fn made(name: String): Held {
+    Timer.sleep(2ms);
+    return Held("made " + name);
+}
+
+fn cleans_up_with_bindings(name: String): Int32 {
+    try {
+        Timer.sleep(5s);
+    } finally {
+        concurrent {
+            inmut first = made(name);
+            inmut second = made(first.name);
+        }
+        stdout.println(second.name);
+    }
+    return 1;
+}
+
+fn a_cancelled_owner_still_runs_the_block_in_its_cleanup(): Void {
+    try {
+        mut value: Int32 = Concurrent.of(
+            (): Int32 => cleans_up_with_bindings("x"),
+            (): Int32 => cleans_up_with_bindings("y"),
+        ).within(1ms).first();
+        stdout.println(value);
+    } catch TimeoutError(e) {
+        stdout.println("timeout");
+    }
+}
+
+fn a_waited_failure_stays_with_the_waiter(): Void {
+    // The block answers for what its tasks throw, also when one is waited
+    // for inside it; the waiter receives it here.
+    try {
+        concurrent {
+            inmut early = quick("early");
+            if true {
+                inmut job = spawn fail_now();
+                try {
+                    stdout.println(job.wait());
+                } catch Boom(e) {
+                    stdout.println("waited: " + e.message());
+                }
+            }
+            inmut late = quick(early);
+        }
+        stdout.println(late);
+    } catch Boom(e) {
+        stdout.println("left the block");
+    }
+}
+
+fn main(): Void {
+    a_cancelled_owner_still_runs_the_block_in_its_cleanup();
+    a_waited_failure_stays_with_the_waiter();
+    a_cancelled_owner_leaves_its_bindings();
+    for round in 0 .. 3 {
+        first_binding_fails();
+        a_suspended_sibling_is_cancelled();
+        a_dependent_binding_never_starts();
+        try {
+            stdout.println(leaves_the_function());
+        } catch Boom(e) {
+            stdout.println("from the caller: " + e.message());
+        }
+        waited_job();
+    }
+    stdout.println("done");
+}
+
+main();

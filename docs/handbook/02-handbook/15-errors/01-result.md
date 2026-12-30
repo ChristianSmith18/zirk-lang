@@ -2,6 +2,9 @@
 
 `Result<T, E>` represents either `Ok(T)` or `Error(E)` and keeps expected failure in the return type. Any `E` is valid; it need not implement the throwable `Error` contract.
 
+A `Void` success carries nothing, so it is written and matched as `Ok()`:
+`return Ok();` and `Ok() => ...`.
+
 There are two ways to consume it. A direct `match`, or a value context explicitly typed `Result<T,E>`, retains both variants. In every other value-demanding context the compiler projects `Ok(value)` to `value` and `Error(_)` to `null`, producing `T?`. This projection intentionally discards the error payload.
 
 ```zirk

@@ -82,6 +82,12 @@ pub struct ScopeControlBlock {
     /// The task parked in the close of the scope. It resumes when no branch is
     /// unfinished, and when a branch of a fail-fast scope fails.
     pub closing: Option<TaskId>,
+    /// Records of this scope's branches and timers that were freed while the
+    /// scope was open, and may still be listed.
+    pub released: usize,
+    /// The failure the close reports on behalf of the branches nobody holds a
+    /// handle to: the one registered first.
+    pub unheld_failure: Option<TaskId>,
 }
 
 /// A generational slab of scope control blocks, parallel to [`TaskRegistry`].
@@ -326,6 +332,12 @@ pub struct TaskControlBlock {
     /// Set by `await` when it takes `outcome`; a second `await` is a fatal
     /// use-after-consume.
     pub result_consumed: bool,
+    /// A `wait` raised what this task threw, so the failure is the waiter's
+    /// and no longer the scope's.
+    pub failure_delivered: bool,
+    /// The program was never given the handle of this task, so nothing can ask
+    /// for its outcome once it ends.
+    pub unheld: bool,
     /// The single task blocked in `await` on this one, woken on completion.
     pub waiter: Option<TaskId>,
     pub wait: WaitReason,
@@ -368,6 +380,8 @@ impl TaskControlBlock {
             outcome: None,
             completion_sequence: None,
             result_consumed: false,
+            failure_delivered: false,
+            unheld: false,
             waiter: None,
             wait: WaitReason::None,
             cancel_requested: false,
@@ -419,6 +433,12 @@ impl TaskRegistry {
             free: Vec::new(),
             live: 0,
         }
+    }
+
+    /// Slots ever allocated, which is the registry's footprint.
+    #[cfg(test)]
+    pub(crate) fn slot_count(&self) -> usize {
+        self.slots.len()
     }
 
     /// Number of live tasks.

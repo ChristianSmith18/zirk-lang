@@ -407,6 +407,7 @@ fn has_intrinsic_borrow_boundary(kind: &InstKind) -> bool {
             | InstKind::ScopeExit { .. }
             | InstKind::ScopeExitCollectAll { .. }
             | InstKind::JobWait { .. }
+            | InstKind::BranchJoin { .. }
             | InstKind::JobWaitAny { .. }
             | InstKind::JobWaitAnyWithTimer { .. }
             | InstKind::JobOutcomeWaitTake { .. }
@@ -1064,6 +1065,40 @@ fn verify_module_layouts(module: &Module, errors: &mut Vec<IrError>) {
     }
 }
 
+/// An open object is read as a contract only after it was checked against it,
+/// which the conversion does on the slot it then reads the object from.
+fn unchecked_contract_views(function: &Function, report: &mut impl FnMut(String)) {
+    let instructions = || function.blocks.iter().flat_map(|b| &b.instructions);
+    let values: HashMap<ValueId, &Instruction> = instructions()
+        .filter_map(|inst| inst.result.map(|result| (result, inst)))
+        .collect();
+    let slot_of = |operand: &Operand| match values.get(&operand.0)?.kind {
+        InstKind::Load(slot) => Some(slot),
+        _ => None,
+    };
+    let checked: HashSet<(SlotId, u32)> = instructions()
+        .filter_map(|inst| match &inst.kind {
+            InstKind::ObjectConform {
+                object, contract, ..
+            } => Some((slot_of(object)?, *contract)),
+            _ => None,
+        })
+        .collect();
+    for inst in instructions() {
+        if let InstKind::Retype(operand) = &inst.kind
+            && let IrType::Contract(contract) = inst.ty
+            && values
+                .get(&operand.0)
+                .is_some_and(|source| source.ty == IrType::ObjectAny)
+            && !slot_of(operand).is_some_and(|slot| checked.contains(&(slot, contract)))
+        {
+            report(format!(
+                "an open object is read as contract {contract} without being checked"
+            ));
+        }
+    }
+}
+
 fn verify_function(
     module: &Module,
     function: &Function,
@@ -1150,6 +1185,8 @@ fn verify_function(
     // skipping SSA and phi nodes.
     let mut values: HashMap<ValueId, (BlockId, IrType)> = HashMap::new();
     let mut borrow_regions = HashSet::new();
+
+    unchecked_contract_views(function, &mut report);
 
     let raising = stack_overflow_blocks(function);
     for block in &function.blocks {
@@ -2408,10 +2445,14 @@ fn verify_instruction(
 
         InstKind::Retype(operand) => {
             if let Some(ty) = type_of(operand)
-                && !matches!(
+                && !(matches!(
                     ty,
                     IrType::Object(_) | IrType::Contract(_) | IrType::ObjectAny
-                )
+                ) || inst.ty == IrType::ObjectAny
+                    && matches!(
+                        ty,
+                        IrType::Array(_) | IrType::List(_) | IrType::Map(_) | IrType::Set(_)
+                    ))
             {
                 report(format!(
                     "{position}: retypes {}, which is neither an object nor a contract",
@@ -9001,6 +9042,26 @@ fn verify_instruction(
                 ));
             }
         }
+        InstKind::OfferPendingException => {
+            expect(
+                inst.ty,
+                IrType::Void,
+                position,
+                "OfferPendingException",
+                report,
+            );
+        }
+        InstKind::JobDiscard { job } => {
+            expect(inst.ty, IrType::Void, position, "JobDiscard", report);
+            if let Some(ty) = type_of(job)
+                && ty != IrType::Job
+            {
+                report(format!(
+                    "{position}: JobDiscard's operand is {}, expected Job",
+                    ty.as_str()
+                ));
+            }
+        }
         InstKind::ScopeOutcomeWaitTake {
             scope,
             ordinal_slot,
@@ -9280,6 +9341,17 @@ fn verify_instruction(
             }
             if !matches!(type_of(job), Some(IrType::Job)) {
                 report(format!("{position}: JobWait operand is not a Job"));
+            }
+        }
+        InstKind::BranchJoin { scope, job } => {
+            if inst.ty != IrType::Boolean {
+                report(format!("{position}: BranchJoin yields a Boolean"));
+            }
+            if !matches!(type_of(scope), Some(IrType::Int(IntWidth::I64))) {
+                report(format!("{position}: BranchJoin's scope is not a scope id"));
+            }
+            if !matches!(type_of(job), Some(IrType::Job)) {
+                report(format!("{position}: BranchJoin operand is not a Job"));
             }
         }
         InstKind::JobWaitAny { jobs } => {

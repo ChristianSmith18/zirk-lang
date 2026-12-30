@@ -1,0 +1,42 @@
+import { stdout } from std.io;
+
+class Failure implements Throwable {
+    inmut label: String;
+    construct(label: String) { this.label = label; }
+    message(): String { return this.label; }
+    code(): String { return "FAILURE"; }
+    cause(): Error? { return null; }
+    stack_trace(): StackTrace { return StackTrace(); }
+}
+
+fn report(error: Throwable): Void {
+    stdout.println(error.message());
+}
+
+fn give_up(): Void throws Failure {
+    throw Failure("failed while stopping");
+}
+
+fn stop_badly(context: ServiceContext): Void throws Failure {
+    context.ready();
+    try {
+        while true {
+            Timer.sleep(1ms);
+        }
+    } finally {
+        give_up();
+    }
+}
+
+fn break_down(context: ServiceContext): Void throws Failure {
+    context.ready();
+    Timer.sleep(3ms);
+    throw Failure("failed while running");
+}
+
+fn main(): Void {
+    App.on_background_error = report;
+    application.spawn_service(stop_badly);
+    application.spawn_service(break_down);
+    Timer.sleep(20ms);
+}

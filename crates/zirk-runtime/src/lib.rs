@@ -636,7 +636,26 @@ pub unsafe extern "C" fn zirk_rt_background_spawn(
 /// [`zirk_rt_spawn`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn zirk_rt_job_wait(id: u64) -> usize {
-    executor::await_task(task::TaskId::from_bits(id))
+    let target = task::TaskId::from_bits(id);
+    executor::await_task_outcome(target).unwrap_or_else(|thrown| {
+        executor::mark_failure_delivered(target);
+        // SAFETY: a branch failure carries the exception object the branch
+        // threw, which the caller's own check picks up after this returns.
+        unsafe { exceptions::zirk_rt_throw(thrown as *const std::ffi::c_void) };
+        0
+    })
+}
+
+/// Waits for a binding's branch before reading it. `true` means the owner must
+/// close `scope` instead: a branch of it failed or the owner was cancelled.
+///
+/// # Safety
+///
+/// Must be called inside a running task, by the owner of `scope`, with a job
+/// of one of its branches that has not been awaited.
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn zirk_rt_branch_join(scope: u64, id: u64) -> bool {
+    executor::join_branch_current(task::ScopeId::from_bits(scope), task::TaskId::from_bits(id))
 }
 
 /// Cooperatively waits for one of `count` tasks to become terminal and returns
@@ -942,6 +961,42 @@ pub unsafe extern "C" fn zirk_rt_branch_register(scope: u64, branch: u64) {
         task::ScopeId::from_bits(scope),
         task::TaskId::from_bits(branch),
     );
+}
+
+/// Registers how the program words an uncaught Throwable, for the report of a
+/// background failure that no handler takes.
+///
+/// # Safety
+///
+/// `report` must accept a live Throwable and answer a live `String`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zirk_rt_set_failure_report(report: executor::FailureReportThunk) {
+    executor::set_failure_report(report);
+}
+
+/// Why the service callback that just returned should not have; see
+/// `executor::service_returned_current`.
+#[unsafe(no_mangle)]
+pub extern "C" fn zirk_rt_service_returned_current() -> i32 {
+    executor::service_returned_current()
+}
+
+/// Offers the pending exception, which cancellation is about to discard. It
+/// stays pending.
+#[unsafe(no_mangle)]
+pub extern "C" fn zirk_rt_offer_pending_exception() {
+    executor::offer_pending_exception_current();
+}
+
+/// Records that the program dropped the handle of `job` where it created it.
+///
+/// # Safety
+///
+/// Must be called from inside a running task, after the branch was registered,
+/// and `job` must not be used again.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zirk_rt_job_discard(job: u64) {
+    executor::job_discard_current(task::TaskId::from_bits(job));
 }
 
 /// Requests cooperative cancellation of `job`, idempotently.

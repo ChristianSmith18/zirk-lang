@@ -737,11 +737,18 @@ pub struct ObjectConformanceRequirement {
     pub tag: u32,
 }
 
+/// A type whose default text is a function of its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum RenderNode {
+    Class(u32),
+    Enum(u32),
+}
+
 /// The default-text functions of a module while it is being lowered.
 #[derive(Debug, Clone, Default)]
 pub struct RenderFunctions {
-    pub(crate) requested: std::collections::BTreeSet<u32>,
-    pub(crate) pending: Vec<u32>,
+    pub(crate) requested: std::collections::BTreeSet<RenderNode>,
+    pub(crate) pending: Vec<RenderNode>,
 }
 
 /// The content-equality functions of a module while it is being lowered.
@@ -3041,6 +3048,14 @@ pub enum InstKind {
     ScopeCancel {
         scope: Operand,
     },
+    /// Drops the handle of the branch just started, which the program never
+    /// receives: the runtime frees its record when it ends.
+    JobDiscard {
+        job: Operand,
+    },
+    /// Offers the runtime the pending exception, which cancellation takes
+    /// precedence over and is about to discard.
+    OfferPendingException,
     /// Waits for the earliest terminal branch in a collect-all scope and
     /// transfers its managed payload and Throwable into caller-provided GC
     /// root slots. `ordinal_slot` receives the registration ordinal; the
@@ -3119,6 +3134,14 @@ pub enum InstKind {
     JobWait {
         job: Operand,
         result: IrType,
+    },
+    /// Suspends the owner of `scope` until the branch named by `job` ends,
+    /// leaving its result in place. Yields `true` when the owner has to close
+    /// the scope instead of reading it: a branch of the scope failed, or the
+    /// owner was cancelled.
+    BranchJoin {
+        scope: Operand,
+        job: Operand,
     },
     /// Cooperatively waits for the first terminal state among 2..=8 jobs.
     /// Produces the winning index as `UInt64`; `u64::MAX` means that the
@@ -4008,8 +4031,11 @@ impl InstKind {
             | InstKind::ScopeExit { .. }
             | InstKind::ScopeExitCollectAll { .. }
             | InstKind::ScopeCancel { .. }
+            | InstKind::JobDiscard { .. }
+            | InstKind::OfferPendingException
             | InstKind::ParallelForStart { .. }
             | InstKind::JobWait { .. }
+            | InstKind::BranchJoin { .. }
             | InstKind::JobWaitAny { .. }
             | InstKind::JobWaitAnyWithTimer { .. }
             | InstKind::JobResultLoad { .. }
@@ -4155,7 +4181,8 @@ impl InstKind {
             | InstKind::StackExhausted
             | InstKind::CancelShieldEnter
             | InstKind::CancelShieldExit
-            | InstKind::TakePendingException => Vec::new(),
+            | InstKind::TakePendingException
+            | InstKind::OfferPendingException => Vec::new(),
             InstKind::Load(_) => Vec::new(),
             InstKind::Store(_, operand) => vec![operand],
             InstKind::AtomicNew { value, .. } => vec![value],
@@ -4983,6 +5010,7 @@ impl InstKind {
             InstKind::ScopeExit { scope }
             | InstKind::ScopeExitCollectAll { scope }
             | InstKind::ScopeCancel { scope } => vec![scope],
+            InstKind::JobDiscard { job } => vec![job],
             InstKind::ScopeOutcomeWaitTake { scope, .. } => vec![scope],
             InstKind::BranchStart {
                 body, scope, delay, ..
@@ -4994,6 +5022,7 @@ impl InstKind {
             InstKind::BackgroundStart { body, .. } => vec![body],
             InstKind::ServiceStart { body, .. } => vec![body],
             InstKind::ServiceReady { context, .. } => vec![context],
+            InstKind::BranchJoin { scope, job } => vec![scope, job],
             InstKind::JobWait { job, .. }
             | InstKind::JobOutcomeWaitTake { job, .. }
             | InstKind::JobOutcomeTake { job, .. }

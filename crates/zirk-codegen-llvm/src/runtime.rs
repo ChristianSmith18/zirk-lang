@@ -100,6 +100,9 @@ pub mod symbols {
     /// This provisional symbol is reused and renamed by
     /// `concurrent-blocks-and-timers`.
     pub const JOB_WAIT: &str = "zirk_rt_job_wait";
+    /// Waits for a `concurrent` binding's branch without taking its result:
+    /// `i1 (i64 scope, i64 job)`, `true` when the scope has to close.
+    pub const BRANCH_JOIN: &str = "zirk_rt_branch_join";
     /// Runs one verified zero-argument Zirk callback on a registered managed
     /// native worker and joins it before returning: `i32 (ptr, ptr, ptr, ptr, ptr)`.
     pub const THREAD_RUN: &str = "zirk_rt_thread_run";
@@ -131,6 +134,14 @@ pub mod symbols {
     pub const SCOPE_CANCEL: &str = "zirk_rt_scope_cancel";
     /// Registers a joinable branch with a scope.
     pub const BRANCH_REGISTER: &str = "zirk_rt_branch_register";
+    /// Registers how an uncaught Throwable is worded.
+    pub const SET_FAILURE_REPORT: &str = "zirk_rt_set_failure_report";
+    /// Why the service callback that just returned should not have.
+    pub const SERVICE_RETURNED_CURRENT: &str = "zirk_rt_service_returned_current";
+    /// Offers the pending exception that cancellation is about to discard.
+    pub const OFFER_PENDING_EXCEPTION: &str = "zirk_rt_offer_pending_exception";
+    /// Drops the handle of a branch at the expression that started it.
+    pub const JOB_DISCARD: &str = "zirk_rt_job_discard";
     /// Requests cooperative cancellation of a job.
     pub const CANCEL: &str = "zirk_rt_cancel";
     /// Cancels a `Concurrent.first()` loser and promotes cleanup failures.
@@ -857,6 +868,7 @@ pub struct Runtime<'ctx> {
     pub spawn: FunctionValue<'ctx>,
     pub background_spawn: FunctionValue<'ctx>,
     pub job_wait: FunctionValue<'ctx>,
+    pub branch_join: FunctionValue<'ctx>,
     pub thread_run: FunctionValue<'ctx>,
     pub job_wait_any: FunctionValue<'ctx>,
     pub job_wait_any_with_timer: FunctionValue<'ctx>,
@@ -872,6 +884,10 @@ pub struct Runtime<'ctx> {
     pub scope_outcome_wait_take: FunctionValue<'ctx>,
     pub scope_cancel: FunctionValue<'ctx>,
     pub branch_register: FunctionValue<'ctx>,
+    pub job_discard: FunctionValue<'ctx>,
+    pub offer_pending_exception: FunctionValue<'ctx>,
+    pub set_failure_report: FunctionValue<'ctx>,
+    pub service_returned_current: FunctionValue<'ctx>,
     pub cancel: FunctionValue<'ctx>,
     pub cancel_with_cleanup_failure: FunctionValue<'ctx>,
     pub timer_after: FunctionValue<'ctx>,
@@ -1538,6 +1554,13 @@ pub fn declare<'ctx>(context: &'ctx Context, module: &Module<'ctx>) -> Runtime<'
         i64.fn_type(&[i64.into()], false),
         external,
     );
+    let branch_join = module.add_function(
+        symbols::BRANCH_JOIN,
+        context
+            .bool_type()
+            .fn_type(&[i64.into(), i64.into()], false),
+        external,
+    );
     let thread_run = module.add_function(
         symbols::THREAD_RUN,
         context.i32_type().fn_type(
@@ -1623,6 +1646,26 @@ pub fn declare<'ctx>(context: &'ctx Context, module: &Module<'ctx>) -> Runtime<'
     let branch_register = module.add_function(
         symbols::BRANCH_REGISTER,
         void.fn_type(&[i64.into(), i64.into()], false),
+        external,
+    );
+    let set_failure_report = module.add_function(
+        symbols::SET_FAILURE_REPORT,
+        void.fn_type(&[ptr.into()], false),
+        external,
+    );
+    let service_returned_current = module.add_function(
+        symbols::SERVICE_RETURNED_CURRENT,
+        context.i32_type().fn_type(&[], false),
+        external,
+    );
+    let offer_pending_exception = module.add_function(
+        symbols::OFFER_PENDING_EXCEPTION,
+        void.fn_type(&[], false),
+        external,
+    );
+    let job_discard = module.add_function(
+        symbols::JOB_DISCARD,
+        void.fn_type(&[i64.into()], false),
         external,
     );
     let cancel = module.add_function(
@@ -4366,6 +4409,7 @@ pub fn declare<'ctx>(context: &'ctx Context, module: &Module<'ctx>) -> Runtime<'
         spawn,
         background_spawn,
         job_wait,
+        branch_join,
         thread_run,
         job_wait_any,
         job_wait_any_with_timer,
@@ -4381,6 +4425,10 @@ pub fn declare<'ctx>(context: &'ctx Context, module: &Module<'ctx>) -> Runtime<'
         scope_outcome_wait_take,
         scope_cancel,
         branch_register,
+        job_discard,
+        offer_pending_exception,
+        set_failure_report,
+        service_returned_current,
         cancel,
         cancel_with_cleanup_failure,
         timer_after,

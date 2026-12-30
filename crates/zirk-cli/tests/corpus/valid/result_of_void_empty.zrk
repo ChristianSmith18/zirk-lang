@@ -1,0 +1,42 @@
+// A `Void` success is written and matched as `Ok()`.
+import { stdout } from std.io;
+
+enum Failure {
+    Full,
+}
+
+fn save(full: Boolean): Result<Void, Failure> {
+    if full {
+        return Error(Failure.Full);
+    }
+    return Ok();
+}
+
+fn pick(number: Int32): Result<Void, Failure> {
+    return match number {
+        0 => Ok(),
+        _ => Error(Failure.Full),
+    };
+}
+
+fn twice<T>(value: T): Result<Void, T> {
+    return Ok();
+}
+
+fn report(result: Result<Void, Failure>): Void {
+    match result {
+        Ok() => stdout.println("saved"),
+        Error(_) => stdout.println("failed"),
+    }
+}
+
+report(save(false));
+report(save(true));
+report(pick(0));
+report(pick(1));
+mut held: Result<Void, Failure> = Ok();
+report(held);
+match twice(3) {
+    Ok() => stdout.println("generic"),
+    Error(value) => stdout.println(value),
+}

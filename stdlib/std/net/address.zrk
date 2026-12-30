@@ -123,6 +123,8 @@ share class IPAddress {
     private static parse_error(error: AddressError): Result<IPAddress, AddressError> {
         return Error(error);
     }
+
+    #override to_string(): String { return this.as_string(); }
 }
 
 share class IPv4Address {
@@ -150,6 +152,8 @@ share class IPv4Address {
     private static parse_error(error: AddressError): Result<IPv4Address, AddressError> {
         return Error(error);
     }
+
+    #override to_string(): String { return this.as_string(); }
 }
 
 share class IPv6Address {
@@ -177,6 +181,8 @@ share class IPv6Address {
     private static parse_error(error: AddressError): Result<IPv6Address, AddressError> {
         return Error(error);
     }
+
+    #override to_string(): String { return this.as_string(); }
 }
 
 // A link-local IPv6 address together with the interface it belongs to, written
@@ -211,6 +217,8 @@ share class ScopedIPv6Address {
     private static parse_error(error: AddressError): Result<ScopedIPv6Address, AddressError> {
         return Error(error);
     }
+
+    #override to_string(): String { return this.as_string(); }
 }
 
 // A host name in its IDNA2008 ASCII form.
@@ -237,6 +245,8 @@ share class HostName {
     private static parse_error(error: AddressError): Result<HostName, AddressError> {
         return Error(error);
     }
+
+    #override to_string(): String { return this.as_string(); }
 }
 
 // A transport port, 0 through 65535. Connecting operations reject 0, which
@@ -271,6 +281,8 @@ share class Port {
     private static create_error(error: AddressError): Result<Port, AddressError> {
         return Error(error);
     }
+
+    #override to_string(): String { return this.as_string(); }
 }
 
 // A network in CIDR notation, such as `10.0.0.0/8`. It never matches an
@@ -312,6 +324,8 @@ share class NetworkPrefix {
     private static parse_error(error: AddressError): Result<NetworkPrefix, AddressError> {
         return Error(error);
     }
+
+    #override to_string(): String { return this.as_string(); }
 }
 
 // A canonical TCP socket endpoint assembled from a validated IP literal and
@@ -367,6 +381,12 @@ share class SocketAddress {
     private static parse_error(error: AddressError): Result<SocketAddress, AddressError> {
         return Error(error);
     }
+
+    // The host and port, without the transport's scheme.
+    #override to_string(): String {
+        inmut origin = this.as_tcp_origin();
+        return origin[6 : origin.length as Int32];
+    }
 }
 
 // An outbound TCP authority whose host may be a DNS name or an IP literal.
@@ -415,5 +435,11 @@ share class HostPortAddress {
 
     private static parse_error(error: AddressError): Result<HostPortAddress, AddressError> {
         return Error(error);
+    }
+
+    // The host and port, without the transport's scheme.
+    #override to_string(): String {
+        inmut origin = this.as_tcp_origin();
+        return origin[6 : origin.length as Int32];
     }
 }

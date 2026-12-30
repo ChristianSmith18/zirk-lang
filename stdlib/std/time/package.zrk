@@ -68,6 +68,8 @@ share class ManualClock extends Clock {
     advance(by: Duration): Void {
         this.current = this.current + by;
     }
+
+    #override to_string(): String { return "ManualClock(current: {this.current})"; }
 }
 
 // A reading of the monotonic clock. It has no calendar meaning: it can only be
@@ -108,6 +110,8 @@ share class MonotonicInstant {
     private static now_native(): Int64 {
         return 0;
     }
+
+    #override to_string(): String { return "MonotonicInstant(nanoseconds: {this.nanoseconds})"; }
 }
 
 // The value a measured callback returned and how long it took.
