@@ -259,14 +259,34 @@ mod imp {
     }
 
     /// A suspendable unit of execution with its own stack.
+    ///
+    /// The stack is taken at the first resume, not at creation: a task that
+    /// runs to its end without suspending hands it straight to the next one, so
+    /// only the tasks that are suspended at the same time hold one each.
     pub struct TaskContext {
-        coroutine: Coroutine<(), (), usize, TaskStack>,
-        /// The stack-exhaustion limit installed while the task runs.
-        limit: usize,
+        state: State,
+    }
+
+    type Body = Box<dyn FnOnce(&Suspender<'_>) -> usize + Send>;
+
+    enum State {
+        /// Not yet resumed. A task runs on behalf of whoever created it.
+        New {
+            stack_bytes: usize,
+            requester: requester::Requester,
+            body: Body,
+        },
+        Started {
+            coroutine: Coroutine<(), (), usize, TaskStack>,
+            /// The stack-exhaustion limit installed while the task runs.
+            limit: usize,
+        },
+        /// Only while a `New` context is being started.
+        Starting,
     }
 
     impl TaskContext {
-        /// Creates a task context that will run `body` on a fresh
+        /// Creates a task context that will run `body` on its own
         /// `stack_bytes`-byte stack (clamped up to the platform minimum). The
         /// body does not start until the first [`resume`](Self::resume); its
         /// `usize` result is delivered by the final [`Run::Finished`].
@@ -274,12 +294,33 @@ mod imp {
         where
             F: FnOnce(&Suspender<'_>) -> usize + Send + 'static,
         {
+            TaskContext {
+                state: State::New {
+                    stack_bytes,
+                    requester: requester::capture(),
+                    body: Box::new(body),
+                },
+            }
+        }
+
+        fn start(&mut self) {
+            if !matches!(self.state, State::New { .. }) {
+                return;
+            }
+            let State::New {
+                stack_bytes,
+                requester,
+                body,
+            } = std::mem::replace(&mut self.state, State::Starting)
+            else {
+                unreachable!("the state was just checked");
+            };
             let size = stack_bytes.max(MIN_STACK_SIZE);
-            let stack = TaskStack::new(size).expect("task stack allocation failed");
+            // The process cannot go on without the stack of an admitted task.
+            let stack = TaskStack::new(size)
+                .unwrap_or_else(|_| crate::failure::fatal("task stack allocation failed"));
             let low = stack.limit().get();
             let limit = crate::stack_limit::floor(low, stack.base().get() - low);
-            // A task runs on behalf of whoever created it.
-            let requester = requester::capture();
             let coroutine = Coroutine::with_stack(stack, move |yielder, ()| {
                 requester::restore(requester);
                 let previous = ARMED.replace(yielder as *const Yielder);
@@ -287,15 +328,19 @@ mod imp {
                 ARMED.set(previous);
                 out
             });
-            TaskContext { coroutine, limit }
+            self.state = State::Started { coroutine, limit };
         }
 
         /// Runs the task until it next suspends or returns.
         pub fn resume(&mut self) -> Run {
-            let _limit = crate::stack_limit::enter(self.limit);
+            self.start();
+            let State::Started { coroutine, limit } = &mut self.state else {
+                unreachable!("a context is started before it runs");
+            };
+            let _limit = crate::stack_limit::enter(*limit);
             // The task's requester must not leak back into the resumer.
             let requester = requester::capture();
-            requester::with(requester, || match self.coroutine.resume(()) {
+            requester::with(requester, || match coroutine.resume(()) {
                 CoroutineResult::Yield(()) => Run::Suspended,
                 CoroutineResult::Return(value) => Run::Finished(value),
             })
@@ -303,7 +348,7 @@ mod imp {
 
         /// Whether the body has returned.
         pub fn is_finished(&self) -> bool {
-            self.coroutine.done()
+            matches!(&self.state, State::Started { coroutine, .. } if coroutine.done())
         }
     }
 
@@ -534,7 +579,20 @@ mod tests {
             drop(suspended);
             assert_eq!(free(), 1);
 
-            let many: Vec<_> = (0..MOST + 5).map(|_| spawn_default(|_| 0)).collect();
+            // A context takes its stack at its first resume, so one that has
+            // not run leaves the free ones alone.
+            let waiting = spawn_default(|_| 0);
+            assert_eq!(free(), 1);
+            drop(waiting);
+            assert_eq!(free(), 1);
+
+            let many: Vec<_> = (0..MOST + 5)
+                .map(|_| {
+                    let mut context = spawn_default(|_| 0);
+                    assert_eq!(context.resume(), Run::Finished(0));
+                    context
+                })
+                .collect();
             assert_eq!(free(), 0);
             drop(many);
             assert_eq!(free(), MOST);
