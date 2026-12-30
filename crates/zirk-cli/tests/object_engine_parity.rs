@@ -3301,3 +3301,32 @@ main();
         "hi\nyo\n",
     );
 }
+
+#[test]
+fn literals_take_the_type_a_collection_or_union_expects() {
+    assert_parity(
+        "literals_in_expected_types",
+        r#"
+import { stdout } from std.io;
+type Color = "red" | "blue";
+fn pick(pair: Tuple<Color, Int32> | Boolean): Tuple<Color, Int32> | Boolean { return pair; }
+fn make(): Tuple<Color, Int32> | String { return ("blue", 2); }
+fn exact(): Tuple<Color, Int32> { return ("blue", 2); }
+fn main(): Void {
+    mut list: List<Color> = [];
+    list.add("red");
+    list.insert(0, "blue");
+    stdout.println(list);
+    stdout.println(list.contains("red"));
+    mut map: Map<Int32, Color> = Map();
+    map.set(1, "blue");
+    stdout.println(map[1]);
+    _ = pick(("red", 1));
+    _ = make();
+    stdout.println(exact());
+}
+main();
+"#,
+        "[blue, red]\ntrue\nblue\n(blue, 2)\n",
+    );
+}

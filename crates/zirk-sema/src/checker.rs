@@ -26865,6 +26865,24 @@ impl<'a> Checker<'a> {
 
     /// `(a, b, ...)` — a tuple literal (roadmap Phase 3b).
     fn check_tuple_literal(&mut self, tuple: &TupleExpr, expected: Option<Type>) -> Type {
+        // A union with one tuple member of this length gives the elements
+        // that member's types, and accepts what that member accepts.
+        let expected = expected.map(|ty| match ty.base {
+            Base::Union(union) => {
+                let mut members = self.unions[union as usize]
+                    .iter()
+                    .copied()
+                    .filter(|member| {
+                        matches!(member, Base::Tuple(id)
+                        if self.tuple_types[*id as usize].elements.len() == tuple.elements.len())
+                    });
+                match (members.next(), members.next()) {
+                    (Some(member), None) => Type::of(member),
+                    _ => ty,
+                }
+            }
+            _ => ty,
+        });
         let expected_elements = expected.and_then(|ty| match ty.base {
             Base::Tuple(id) => Some(self.tuple_types.get(id as usize)?.elements.clone()),
             _ => None,
@@ -26885,20 +26903,31 @@ impl<'a> Checker<'a> {
         if let Some(expected) = expected
             && let Base::Tuple(_) = expected.base
         {
+            // Each element is assigned to its declared type, and the literal
+            // is then a value of the declared tuple.
+            if let Some(declared) = expected_elements
+                .as_ref()
+                .filter(|declared| declared.len() == elements.len())
+            {
+                for ((&target, &actual), element) in
+                    declared.iter().zip(&elements).zip(&tuple.elements)
+                {
+                    self.expect_assignable(target, actual, element.span(), "the tuple element");
+                }
+                return expected.without_null();
+            }
             let actual = Type::of(Base::Tuple(self.intern_tuple_type(TupleType {
                 elements: elements.clone(),
             })));
-            if !actual.without_null().accepts(expected.without_null()) {
-                let found = self.name(actual);
-                let exp_name = self.name(expected);
-                self.error(
-                    codes::TYPE_MISMATCH,
-                    tuple.span,
-                    format!("expected `{exp_name}`, found `{found}`"),
-                    "the tuple's elements do not match the declared type",
-                    None,
-                );
-            }
+            let found = self.name(actual);
+            let exp_name = self.name(expected);
+            self.error(
+                codes::TYPE_MISMATCH,
+                tuple.span,
+                format!("expected `{exp_name}`, found `{found}`"),
+                "the tuple's elements do not match the declared type",
+                None,
+            );
         }
 
         let id = self.intern_tuple_type(TupleType { elements });
@@ -35883,6 +35912,7 @@ impl<'a> Checker<'a> {
                     return Some(Type::BOOLEAN);
                 }
                 self.expected_type = Some(element);
+                self.expected_type = Some(element);
                 let value = self.check_expr(&expr.args[0].value);
                 if !value.is_unknown() && !element.accepts(value) {
                     self.expect_assignable(element, value, expr.args[0].value.span(), "the value");
@@ -35932,6 +35962,7 @@ impl<'a> Checker<'a> {
                     }
                     return Some(Type::VOID);
                 }
+                self.expected_type = Some(element);
                 let arg = self.check_expr(&expr.args[0].value);
                 if !arg.is_unknown() && !element.accepts(arg) {
                     self.expect_assignable(element, arg, expr.args[0].value.span(), "the argument");
@@ -35962,6 +35993,7 @@ impl<'a> Checker<'a> {
                         None,
                     );
                 }
+                self.expected_type = Some(element);
                 let arg = self.check_expr(&expr.args[1].value);
                 if !arg.is_unknown() && !element.accepts(arg) {
                     self.expect_assignable(element, arg, expr.args[1].value.span(), "the argument");
@@ -36551,10 +36583,12 @@ impl<'a> Checker<'a> {
                     }
                     return Some(Type::VOID);
                 }
+                self.expected_type = Some(key);
                 let k = self.check_expr(&expr.args[0].value);
                 if !k.is_unknown() && !key.accepts(k) {
                     self.expect_assignable(key, k, expr.args[0].value.span(), "the key");
                 }
+                self.expected_type = Some(value);
                 let v = self.check_expr(&expr.args[1].value);
                 if !v.is_unknown() && !value.accepts(v) {
                     self.expect_assignable(value, v, expr.args[1].value.span(), "the value");
@@ -36575,6 +36609,7 @@ impl<'a> Checker<'a> {
                     }
                     return Some(Type::BOOLEAN);
                 }
+                self.expected_type = Some(key);
                 let k = self.check_expr(&expr.args[0].value);
                 if !k.is_unknown() && !key.accepts(k) {
                     self.expect_assignable(key, k, expr.args[0].value.span(), "the key");
@@ -36595,6 +36630,7 @@ impl<'a> Checker<'a> {
                     }
                     return Some(Type::BOOLEAN);
                 }
+                self.expected_type = Some(element);
                 let v = self.check_expr(&expr.args[0].value);
                 if !v.is_unknown() && !element.accepts(v) {
                     self.expect_assignable(element, v, expr.args[0].value.span(), "the argument");
@@ -36615,6 +36651,7 @@ impl<'a> Checker<'a> {
                     }
                     return Some(Type::BOOLEAN);
                 }
+                self.expected_type = Some(element);
                 let v = self.check_expr(&expr.args[0].value);
                 if !v.is_unknown() && !element.accepts(v) {
                     self.expect_assignable(element, v, expr.args[0].value.span(), "the argument");
@@ -36642,6 +36679,7 @@ impl<'a> Checker<'a> {
                         ),
                     );
                 }
+                self.expected_type = Some(key);
                 let k = self.check_expr(&expr.args[0].value);
                 if !k.is_unknown() && !key.accepts(k) {
                     self.expect_assignable(key, k, expr.args[0].value.span(), "the key");
@@ -36682,6 +36720,7 @@ impl<'a> Checker<'a> {
                     }
                     return Some(Type::BOOLEAN);
                 }
+                self.expected_type = Some(key);
                 let k = self.check_expr(&expr.args[0].value);
                 if !k.is_unknown() && !key.accepts(k) {
                     self.expect_assignable(key, k, expr.args[0].value.span(), "the key");
@@ -36702,6 +36741,7 @@ impl<'a> Checker<'a> {
                     }
                     return Some(Type::BOOLEAN);
                 }
+                self.expected_type = Some(element);
                 let v = self.check_expr(&expr.args[0].value);
                 if !v.is_unknown() && !element.accepts(v) {
                     self.expect_assignable(element, v, expr.args[0].value.span(), "the argument");
@@ -42333,10 +42373,17 @@ impl<'a> Checker<'a> {
                     && matches!(&arg.value, Expr::Collection(_))
                     && !self.type_contains_symbolic_param(t, &mut HashSet::new())
             });
+            // A tuple literal types its elements by the tuple it becomes.
+            let tuple_hint = hint.is_some_and(|t| {
+                matches!(t.base, Base::Tuple(_) | Base::Union(_))
+                    && matches!(&arg.value, Expr::Tuple(_))
+                    && !self.type_contains_symbolic_param(t, &mut HashSet::new())
+            });
             self.expected_type = hint.filter(|t| {
                 !defer_symbolic_enum_hint && {
-                    arg_is_numeric_literal
-                        && matches!(t.base, Base::Int(_) | Base::Float(_) | Base::Decimal)
+                    tuple_hint
+                        || arg_is_numeric_literal
+                            && matches!(t.base, Base::Int(_) | Base::Float(_) | Base::Decimal)
                         || (matches!(t.base, Base::Union(_))
                             && matches!(
                                 &arg.value,

@@ -14309,3 +14309,19 @@ fn mutex_with_rejects_direct_and_transitive_output() {
         );
     }
 }
+
+#[test]
+fn a_literal_outside_the_expected_literal_union_is_rejected() {
+    for body in [
+        "mut list: List<Color> = []; list.add(\"green\");",
+        "inmut pair: Tuple<Color, Int32> | Boolean = (\"green\", 1);",
+    ] {
+        let report = rejected(&format!(
+            "type Color = \"red\" | \"blue\";\nfn main(): Void {{ {body} }}"
+        ));
+        assert!(
+            report.contains(codes::TYPE_MISMATCH.as_str()),
+            "{body}: {report}"
+        );
+    }
+}
