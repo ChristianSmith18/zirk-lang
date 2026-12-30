@@ -1513,8 +1513,64 @@ fn parameter_list(tokens: &[Token], limit: usize) -> Option<(usize, usize)> {
     None
 }
 
+/// The byte ranges of the tokens of a fragment. What they hold, literals
+/// included, is never layout.
+fn token_ranges(value: &str) -> Vec<(TokenKind, Range<usize>)> {
+    let file = SourceFile::new("<formatter>".to_owned(), value.to_owned());
+    let mut sink = DiagnosticSink::new();
+    zirk_lexer::tokenize(&file, &mut sink)
+        .into_iter()
+        .map(|token| {
+            (
+                token.kind,
+                token.span.start as usize..token.span.end as usize,
+            )
+        })
+        .filter(|(_, range)| !range.is_empty())
+        .collect()
+}
+
 fn collapse_inline_whitespace(value: &str) -> String {
-    value.split_whitespace().collect::<Vec<_>>().join(" ")
+    let collapse = |gap: &str, out: &mut String| {
+        let words = gap.split_whitespace().collect::<Vec<_>>().join(" ");
+        if words.is_empty() {
+            if !gap.is_empty() {
+                out.push(' ');
+            }
+            return;
+        }
+        if gap.starts_with(char::is_whitespace) {
+            out.push(' ');
+        }
+        out.push_str(&words);
+        if gap.ends_with(char::is_whitespace) {
+            out.push(' ');
+        }
+    };
+    let mut out = String::new();
+    let mut end = 0;
+    for (_, range) in token_ranges(value) {
+        collapse(&value[end..range.start], &mut out);
+        out.push_str(&value[range.clone()]);
+        end = range.end;
+    }
+    collapse(&value[end..], &mut out);
+    out.trim().to_owned()
+}
+
+/// The fragment with its literals blanked, so that punctuation inside them is
+/// not read as punctuation of the program. Byte offsets stay the same.
+fn mask_literals(value: &str) -> String {
+    let mut masked = value.as_bytes().to_vec();
+    for (kind, range) in token_ranges(value) {
+        if matches!(
+            kind,
+            TokenKind::Str(_) | TokenKind::InterpolatedStr(_) | TokenKind::Char(_)
+        ) {
+            masked[range].fill(b'_');
+        }
+    }
+    String::from_utf8(masked).unwrap_or_else(|_| value.to_owned())
 }
 
 fn normalize_header(value: &str) -> String {
@@ -1524,17 +1580,30 @@ fn normalize_header(value: &str) -> String {
 }
 fn format_parameter_text(value: &str) -> String {
     let value = collapse_inline_whitespace(value);
-    let Some((name, rest)) = value.split_once(':') else {
+    // The colon of the parameter itself, not one inside a decorator's arguments.
+    let mut nesting = 0usize;
+    let colon = mask_literals(&value)
+        .char_indices()
+        .find(|(_, character)| {
+            match character {
+                '(' | '[' | '{' => nesting += 1,
+                ')' | ']' | '}' => nesting = nesting.saturating_sub(1),
+                _ => {}
+            }
+            *character == ':' && nesting == 0
+        })
+        .map(|(offset, _)| offset);
+    let Some(colon) = colon else {
         return value;
     };
-    format!("{}: {}", name.trim(), rest.trim())
+    format!("{}: {}", value[..colon].trim(), value[colon + 1..].trim())
 }
 
 fn split_top_level_commas(value: &str) -> Vec<&str> {
     let mut pieces = Vec::new();
     let mut start = 0;
     let mut nesting = 0usize;
-    for (offset, character) in value.char_indices() {
+    for (offset, character) in mask_literals(value).char_indices() {
         match character {
             '<' | '(' | '[' | '{' => nesting += 1,
             '>' | ')' | ']' | '}' => nesting = nesting.saturating_sub(1),
@@ -1993,6 +2062,12 @@ mod tests {
             .render()
             .contains("\n")
         );
+    }
+
+    #[test]
+    fn literals_in_a_declaration_header_keep_their_text() {
+        let source = "fn item(\n    @Path(\"id\", [\"min:1\"]) id: Int32,\n    @Note(\"two  spaces, and a ) paren\") b: String = \"x:  y,z\",\n    @Inject application: ApplicationVisits,\n): Void { }\n";
+        assert_eq!(format("header.zrk", source).unwrap(), source);
     }
 
     #[test]
