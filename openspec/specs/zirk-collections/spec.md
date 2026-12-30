@@ -184,10 +184,10 @@ and returning `Boolean` when `T` supports equality, alongside the existing
 
 ### Requirement: Tuple value product type
 
-The language SHALL provide a `Tuple(A, B, ...)` value type constructed with `(a, b, ...)` and indexed only by a compile-time constant. Tuples SHALL copy as independent values and SHALL support destructuring and direct pattern matching.
+The language SHALL provide a `Tuple<A, B, ...>` value type constructed with `(a, b, ...)` and indexed only by a compile-time constant. Tuples SHALL copy as independent values and SHALL support destructuring and direct pattern matching.
 
 #### Scenario: Tuple construction and indexing
-- **WHEN** `inmut t: Tuple(Int32, String) = (42, "x");` is declared
+- **WHEN** `inmut t: Tuple<Int32, String> = (42, "x");` is declared
 - **THEN** `t[0]` is `Int32` and `t[1]` is `String`
 
 #### Scenario: Tuple destructuring

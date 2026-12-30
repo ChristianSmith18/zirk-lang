@@ -618,7 +618,7 @@ Additional data types:
 - aliases via `type`;
 - unions `A | B`;
 - open reference objects with dynamic string-keyed properties and identity;
-- immutable heterogeneous tuples typed `Tuple(A, B)`, constructed `(a, b)` and
+- immutable heterogeneous tuples typed `Tuple<A, B>`, constructed `(a, b)` and
   indexed only by compile-time integer literal `tuple.n`;
 - fixed-length arrays written as `T[]`, canonically sized as `T[n]`, or
   constructed as `Array<T>(n)`; resizable `List<T>`; `Map<K,V>` and `Set<T>`.
