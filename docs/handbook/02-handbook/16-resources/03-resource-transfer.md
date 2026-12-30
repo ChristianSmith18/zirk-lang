@@ -1,6 +1,6 @@
 # Resource Transfer
 
-> **Implementation status:** `TransferableResource`, `transfer()`, and
+> **Implementation status:** `TransferableResource`, `transfer(resource)`, and
 > use-after-transfer rejection are delivered for supported resource types.
 > Moving extraction such as `take(index)` for non-cloneable collection
 > elements remains specified work; see the [feature-status
@@ -11,7 +11,7 @@ A resource cannot escape a `match with` scope directly or indirectly through a c
 Transfer requires `TransferableResource` and is explicit:
 
 ```zirk
-inmut moved = file.transfer();
+inmut moved = transfer(file);
 file.read_all(); // error: responsibility transferred
 ```
 

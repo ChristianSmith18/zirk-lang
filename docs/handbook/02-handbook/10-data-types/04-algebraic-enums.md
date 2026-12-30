@@ -4,10 +4,10 @@ An algebraic enum defines variants that may carry different typed data.
 
 ```zirk
 enum LoadState {
-    Idle;
-    Loading(progress: Decimal);
-    Ready(value: String);
-    Failed(error: String);
+    Idle,
+    Loading(progress: Decimal),
+    Ready(value: String),
+    Failed(error: String),
 }
 ```
 
@@ -39,10 +39,10 @@ document. The algebraic enum makes impossible combinations unrepresentable.
 import { println } from std.io::stdout;
 
 enum LoadState {
-    Idle;
-    Loading(progress: Decimal);
-    Ready(value: String);
-    Failed(error: String);
+    Idle,
+    Loading(progress: Decimal),
+    Ready(value: String),
+    Failed(error: String),
 }
 
 fn render(state: LoadState): String {

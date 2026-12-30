@@ -623,7 +623,7 @@ import { println } from std.io::stdout;
 match LocalListener.bind("unix:///tmp/zirk.sock", LocalStaleEndpointPolicy.RejectExisting) {
     Ok(listener) => {
         match listener.accept() {
-            Ok(stream) => _ = stream.close();
+            Ok(stream) => { _ = stream.close(); }
             Error(error) => println(error.to_string());
         }
         _ = listener.close();

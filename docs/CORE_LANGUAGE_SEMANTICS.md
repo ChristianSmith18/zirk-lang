@@ -52,7 +52,7 @@ mut users = [User(name: "Ada")]
 mut alias = users // shared whole reference
 mut first = users[0] // the same User as users[0]
 users[0].name = "Grace" // place write
-stdout.println(first.name) // Grace
+println(first.name) // Grace
 ```
 
 A slice is a new collection that holds the same elements. `inmut` prevents
@@ -240,8 +240,11 @@ Array/list equality is ordered, map equality compares mappings, and set
 equality compares membership. Required element/key contracts control whether
 an operation exists.
 
+These are the language's own declarations, shown for reference; a program does
+not declare them again.
+
 ```zirk
-enum Iteration<T> { Item(T), Done }
+enum Iteration<T> { Item(value: T), Done }
 contract Iterable<out T> { iterator(): Iterator<T> }
 contract Iterator<out T> { next(): Iteration<T> }
 ```

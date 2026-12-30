@@ -27,8 +27,16 @@ replace fundamental behavior.
 
 ```zirk
 class Vector implements Addable<Vector, Vector> {
+    x: Decimal;
+    y: Decimal;
+
+    construct(x: Decimal, y: Decimal) {
+        this.x = x;
+        this.y = y;
+    }
+
     _add(other: Vector): Vector {
-        return Vector(x + other.x, y + other.y);
+        return Vector(this.x + other.x, this.y + other.y);
     }
 }
 ```

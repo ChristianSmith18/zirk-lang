@@ -27,12 +27,14 @@ match File.open(Path.of("data.txt"), OpenOptions.read_only()) with file {
 cache entries, listeners, and other non-owning relationships.
 
 ```zirk
-mut cache = "expensive";
+class Cache {}
+
+mut cache = Cache();
 mut weak = Weak.from(cache);
 
 match weak.upgrade() {
     null => println("gone"),
-    live => println(live),
+    live => println("alive"),
 }
 ```
 
@@ -108,12 +110,14 @@ the referent is freed.
 #### Examples
 
 ```zirk
-mut cache = "expensive";
+class Cache {}
+
+mut cache = Cache();
 mut weak = Weak.from(cache);
 
 match weak.upgrade() {
     null => println("gone"),
-    live => println(live),
+    live => println("alive"),
 }
 ```
 

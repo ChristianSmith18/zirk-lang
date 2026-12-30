@@ -4,9 +4,9 @@ A value pattern selects a branch when the subject equals a literal or constant a
 
 ```zirk
 match exit_code {
-    0 { println("success"); }
-    1 { println("general failure"); }
-    _ { println("other failure"); }
+    0 => { println("success"); }
+    1 => { println("general failure"); }
+    _ => { println("other failure"); }
 }
 ```
 

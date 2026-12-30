@@ -10,10 +10,15 @@ text until a checked numeric conversion is requested.
 
 ```zirk
 import { JSON } from std.json;
+import { println } from std.io::stdout;
 
-inmut value: Dynamic = JSON.parse("\\{\\\"name\\\":\\\"Ada\\\",\\\"active\\\":true\\}");
-inmut json: String = JSON.stringify(value);
-inmut pretty: String = JSON.stringify_pretty(value);
+try {
+    inmut value: Dynamic = JSON.parse("\{\"name\":\"Ada\",\"active\":true\}");
+    inmut json: String = JSON.stringify(value);
+    inmut pretty: String = JSON.stringify_pretty(value);
+} catch JsonConversionError(error) {
+    println(error.message());
+}
 ```
 
 `JSON.parse(document)` returns `Dynamic`. Object properties can be read through
@@ -77,7 +82,7 @@ ordinary JSON-compatible `Dynamic` value and returns the selected value as
 `Dynamic`:
 
 ```zirk
-inmut document: Dynamic = JSON.parse("\{\"users\":[{\"name\":\"Ada\"}]\}");
+inmut document: Dynamic = JSON.parse("\{\"users\":[\{\"name\":\"Ada\"\}]\}");
 inmut name: Dynamic = JSON.pointer(document, "/users/0/name");
 ```
 

@@ -19,9 +19,9 @@ application can describe a normal recovery path. Ignoring a `Result` is a
 compile-time error.
 
 ```zirk
-match File.read_text(path) {
+match File.read_text(path, 1048576) {
     Ok(content) => parse(content),
-    Error(FileError.NotFound(_)) => use_defaults(),
+    Error(FileError.NotFound) => use_defaults(),
     Error(error) => report(error),
 }
 ```
@@ -81,6 +81,9 @@ for module availability.
 ## Resources
 
 Handles with deterministic cleanup implement `Resource<E>`:
+
+This is the language's own declaration, shown for reference; a program does
+not declare it again.
 
 ```zirk
 contract Resource<E from Error> {

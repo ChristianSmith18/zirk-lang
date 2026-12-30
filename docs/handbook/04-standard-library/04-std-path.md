@@ -86,7 +86,7 @@ current task and otherwise behave like their blocking forms.
 
 ```zirk
 match source.canonicalize() {
-    Ok(real_path) => use(real_path);
+    Ok(real_path) => open(real_path);
     Error(error) => report(error);
 }
 ```
