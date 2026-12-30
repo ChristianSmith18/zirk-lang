@@ -47,7 +47,9 @@ set_balance(value: Decimal): Void { ... }
 ```
 
 They are called with parentheses. `inmut` fixes an attribute binding;
-`inmut::strict` is required for transitive immutability.
+`inmut::strict` is required for transitive immutability. A strict field takes its
+value from its declaration or from a promoted constructor parameter, never from
+an assignment in the constructor body.
 
 ---
 
