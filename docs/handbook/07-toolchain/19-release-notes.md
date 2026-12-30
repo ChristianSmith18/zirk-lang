@@ -64,6 +64,7 @@ Fixed arrays:
   default of `T`; the compiler warns (`W0498`) where it can tell the lengths
   apart. A longer one is an error: a diagnostic, or `IndexOutOfBoundsError`
   where the length is known only as the program runs.
+- A fixed array that may be absent is written `T[n]?`.
 
 Commands and permissions:
 
