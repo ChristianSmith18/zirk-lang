@@ -43,6 +43,10 @@ mod places;
 /// allocator favour that path so strongly that a floating-point loop loses.
 const INDEX_CHECK_HOLDS: u64 = 16;
 
+/// How many polls find nothing for each one that parks, as the optimizer is
+/// told. Not larger, for the reason above.
+const POLL_PASSES: u64 = 64;
+
 /// Tells the optimizer how often `branch` takes its first target against its
 /// second.
 fn weigh_branch(
@@ -21104,9 +21108,14 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
             .builder
             .build_int_compare(IntPredicate::NE, value, byte.const_zero(), "requested")
             .expect("compare the runtime flag");
-        self.builder
+        let branch = self
+            .builder
             .build_conditional_branch(requested, park, done)
             .expect("branch on the runtime flag");
+        // Almost every poll finds nothing to wait for. Without this, LLVM may
+        // lay the call out between two turns of a loop, which then jumps over
+        // it at each one.
+        weigh_branch(self.context, branch, 1, POLL_PASSES);
         self.builder.position_at_end(park);
         self.builder
             .build_call(self.runtime.safepoint_poll, &[], "")
