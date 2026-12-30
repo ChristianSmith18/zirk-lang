@@ -59,7 +59,13 @@ class Leaf extends Node {
 }
 
 fn show(node: Node): Void {
-    stdout.println(node.before, node.after, node.text ?? "none", node.next == null, node.items == null);
+    stdout.println(
+        node.before,
+        node.after,
+        node.text ?? "none",
+        node.next == null,
+        node.items == null,
+    );
     stdout.println(node.named?.name() ?? "unnamed");
 }
 
