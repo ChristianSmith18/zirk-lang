@@ -24909,7 +24909,16 @@ impl<'a> Checker<'a> {
             Expr::Unary(e) => self.check_unary(e, expected),
             Expr::Binary(e) => self.check_binary(e, expected),
             Expr::Call(e) => {
-                let ty = self.check_call(e, expected);
+                let mut ty = self.check_call(e, expected);
+                // A method a decorator has yet to add has no type to check:
+                // the program is checked again once it exists.
+                if let Expr::Field(field) = &*e.callee
+                    && self
+                        .decorator_provisional_member_accesses
+                        .contains(&field.span)
+                {
+                    ty = expected.unwrap_or(ty);
+                }
                 self.reject_adapter_mutex_captures(e);
                 // Calls may retain or mutate values passed across the call
                 // boundary. Invalidate only paths that actually escape into
@@ -26457,6 +26466,11 @@ impl<'a> Checker<'a> {
         {
             self.expected_type = Some(hint);
             left = self.check_expr(&expr.left);
+        }
+        if self.decorator_expansion_mode
+            && (left.base == Base::Dynamic || right.base == Base::Dynamic)
+        {
+            return outer_expected.unwrap_or(Type::DYNAMIC);
         }
         let left = if is_borrowed_scalar_value(left) {
             without_borrowed_scope(left)
@@ -43292,7 +43306,9 @@ impl<'a> Checker<'a> {
         // The question is whether a `Boolean` slot could hold this value, not
         // whether this value's type could hold a `Boolean`: the second is the
         // widening direction, and it answers yes for `Boolean?`.
-        if Type::BOOLEAN.accepts(actual) {
+        if Type::BOOLEAN.accepts(actual)
+            || (self.decorator_expansion_mode && actual.base == Base::Dynamic)
+        {
             return;
         }
 
