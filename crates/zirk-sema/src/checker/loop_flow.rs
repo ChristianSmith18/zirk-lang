@@ -17,12 +17,24 @@ use crate::types::{Base, Type};
 /// How many times a body is checked before every narrowing is dropped.
 const ROUNDS: usize = 4;
 
+/// Where a checked branch goes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Exit {
+    Falls,
+    /// A `return`, a `throw`, or a value that never completes.
+    Returns,
+    /// A `break` or a `continue`.
+    Jumps,
+}
+
 /// The places the enclosing loop relies on, and the ways out of the turn.
 #[derive(Default)]
 pub(super) struct LoopFrame {
     facts: Vec<FlowPath>,
     breaks: Vec<FlowState>,
     continues: Vec<FlowState>,
+    /// What was moved on the `break`s and `continue`s that a join left out.
+    left_moves: Vec<MoveSnapshot>,
     /// What can reach the next turn wrote, once the body is checked.
     back_edge: Option<HashMap<FlowPath, Option<Type>>>,
 }
@@ -35,6 +47,9 @@ pub(super) struct TryFrame {
     broken: Vec<FlowPath>,
     /// The facts whose place was written at all, whatever was written.
     touched: HashSet<FlowPath>,
+    /// What was moved on the paths that left and that a join left out; a
+    /// `catch` or the `finally` still follows them.
+    left_moves: Vec<MoveSnapshot>,
 }
 
 impl TryFrame {
@@ -43,7 +58,12 @@ impl TryFrame {
             facts: state.narrowed(),
             broken: Vec::new(),
             touched: HashSet::new(),
+            left_moves: Vec::new(),
         }
+    }
+
+    pub(super) fn left_moves(&self) -> &[MoveSnapshot] {
+        &self.left_moves
     }
 
     pub(super) fn broken(&self) -> &[FlowPath] {
@@ -133,6 +153,10 @@ impl Checker<'_> {
             }
             round += 1;
         };
+
+        let mut moves = vec![self.scopes.move_snapshot()];
+        moves.extend(frame.left_moves);
+        self.scopes.join_moves(&moves);
 
         // The ways out of the loop carry what was written to the loops
         // around it. A loop may run no turn at all.
@@ -279,6 +303,46 @@ impl Checker<'_> {
                 frame.touched.insert(fact.clone());
                 frame.broken.push(fact.clone());
             }
+        }
+    }
+
+    /// Joins the moves of alternative branches. One that never reaches what
+    /// follows is left out, and remembered for where its path does lead.
+    pub(super) fn join_branch_moves(&mut self, branches: &[(MoveSnapshot, Exit)]) {
+        let mut reaching = Vec::new();
+        for (moves, exit) in branches {
+            match exit {
+                Exit::Falls => reaching.push(moves.clone()),
+                Exit::Returns => self.leave_moves(moves),
+                Exit::Jumps => {
+                    self.leave_moves(moves);
+                    if let Some(frame) = self.loops.last_mut() {
+                        frame.left_moves.push(moves.clone());
+                    }
+                }
+            }
+        }
+        // Nothing follows: what comes next is unreachable, and stays strict.
+        if reaching.is_empty() {
+            reaching.extend(branches.iter().map(|(moves, _)| moves.clone()));
+        }
+        self.scopes.join_moves(&reaching);
+    }
+
+    fn leave_moves(&mut self, moves: &MoveSnapshot) {
+        for frame in &mut self.tries {
+            frame.left_moves.push(moves.clone());
+        }
+    }
+
+    /// How the branch just checked was left.
+    pub(super) fn branch_exit(&self, returns: bool) -> Exit {
+        if returns {
+            Exit::Returns
+        } else if self.flow_state.is_dead() {
+            Exit::Jumps
+        } else {
+            Exit::Falls
         }
     }
 

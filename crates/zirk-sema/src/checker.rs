@@ -23486,6 +23486,7 @@ impl<'a> Checker<'a> {
         let incoming_flow = self.flow_state.checkpoint();
         self.apply_condition_refinement(&stmt.condition, true);
         let then_returns = self.check_block(&stmt.then_branch);
+        let then_exit = self.branch_exit(then_returns);
         let then_moves = self.scopes.move_snapshot();
         let then_flow = self.flow_state.checkpoint();
         self.scopes.restore_moves(&incoming);
@@ -23521,7 +23522,15 @@ impl<'a> Checker<'a> {
                 (false, incoming.clone(), false, else_flow)
             }
         };
-        self.scopes.join_moves(&[then_moves, else_moves]);
+        // `else_flow` was taken from the state the `else` branch ended with.
+        let else_exit = if else_returns {
+            loop_flow::Exit::Returns
+        } else if else_flow.is_dead() {
+            loop_flow::Exit::Jumps
+        } else {
+            loop_flow::Exit::Falls
+        };
+        self.join_branch_moves(&[(then_moves, then_exit), (else_moves, else_exit)]);
         // Preserve facts from the sole reachable successor when the other
         // branch always returns, throws, or diverges. When both successors
         // continue, the general type join is handled by the next flow task.
@@ -24435,7 +24444,8 @@ impl<'a> Checker<'a> {
         }
         let body_moves = self.scopes.move_snapshot();
         let body_escapees = std::mem::replace(&mut self.pending_throws, outer_pending);
-        let mut exit_moves = vec![body_moves.clone()];
+        let body_exit = self.branch_exit(body_always_returns);
+        let mut exit_moves = vec![(body_moves.clone(), body_exit)];
         let mut exit_flows = Vec::new();
         if !body_always_returns {
             exit_flows.push(body_flow.clone());
@@ -24485,8 +24495,9 @@ impl<'a> Checker<'a> {
                 pinned: false,
             });
             self.scopes.restore_moves(&incoming_moves);
-            self.scopes
-                .join_moves(&[incoming_moves.clone(), body_moves.clone()]);
+            let mut entries = vec![incoming_moves.clone(), body_moves.clone()];
+            entries.extend_from_slice(self.tries.last().expect("pushed above").left_moves());
+            self.scopes.join_moves(&entries);
             self.join_flow_states(
                 &entry_flow,
                 &[entry_flow.clone(), thrown_flow.clone()],
@@ -24494,10 +24505,11 @@ impl<'a> Checker<'a> {
             );
             let previous_catch = self.catch_type.replace(ty);
             let catch_always_returns = self.check_block(&catch.body);
+            let catch_exit = self.branch_exit(catch_always_returns);
             let catch_flow = self.flow_state.checkpoint();
             self.catch_type = previous_catch;
             self.scopes.pop();
-            exit_moves.push(self.scopes.move_snapshot());
+            exit_moves.push((self.scopes.move_snapshot(), catch_exit));
             if !catch_always_returns {
                 exit_flows.push(catch_flow);
             }
@@ -24508,7 +24520,7 @@ impl<'a> Checker<'a> {
             catch_types.push(ty);
         }
 
-        self.scopes.join_moves(&exit_moves);
+        self.join_branch_moves(&exit_moves);
         if exit_flows.is_empty() {
             self.flow_state.restore(incoming_flow.clone());
         } else {
@@ -24526,6 +24538,12 @@ impl<'a> Checker<'a> {
 
         let left_early = self.tries.pop().expect("the frame pushed above");
         if let Some(finally) = &stmt.finally {
+            // It also follows the paths that left.
+            let before = self.scopes.move_snapshot();
+            let mut entries = vec![before.clone()];
+            entries.extend_from_slice(left_early.left_moves());
+            self.scopes.join_moves(&entries);
+            let entry = self.scopes.move_snapshot();
             self.reject_outcome_in_finally(finally);
             // A `finally` also runs while an exception leaves the body or a
             // handler, so it starts with only what holds on those paths too.
@@ -24539,6 +24557,7 @@ impl<'a> Checker<'a> {
             self.flow_state.set_dead(after.is_dead());
             self.tries.push(loop_flow::TryFrame::new(&after));
             self.check_block(finally);
+            self.scopes.keep_moves_since(&before, &entry);
             let ran = self.tries.pop().expect("the frame pushed above");
             // Past it only the paths that did not throw go on, so what held
             // there and was not written still holds.
@@ -28260,6 +28279,7 @@ impl<'a> Checker<'a> {
         self.expected_type = expected.filter(|ty| self.result_type_arguments(*ty).is_some());
         let then_type = self.check_block_value(&stmt.then_branch);
         self.expected_type = saved_expected;
+        let then_exit = self.branch_exit(then_type.base == Base::Never);
         let then_moves = self.scopes.move_snapshot();
         self.scopes.restore_moves(&incoming);
 
@@ -28290,7 +28310,8 @@ impl<'a> Checker<'a> {
             }
         };
 
-        self.scopes.join_moves(&[then_moves, else_moves]);
+        let else_exit = self.branch_exit(else_type.base == Base::Never);
+        self.join_branch_moves(&[(then_moves, then_exit), (else_moves, else_exit)]);
 
         match then_type.unify(else_type) {
             Some(ty) => ty,
@@ -28698,7 +28719,7 @@ impl<'a> Checker<'a> {
         // If exhaustiveness is not proven below, the unmatched path retains
         // the incoming state. Including it unconditionally is conservative
         // and also handles unknown/open scrutinee types safely.
-        arm_moves.push(incoming_moves);
+        arm_moves.push((incoming_moves.clone(), loop_flow::Exit::Falls));
 
         if let Some(with_binding) = &expr.with_binding {
             self.check_resource_match_scrutinee(with_binding, scrutinee);
@@ -28753,6 +28774,8 @@ impl<'a> Checker<'a> {
                 );
             }
             self.flow_state.restore(incoming_flow.clone());
+            // Each arm starts where the `match` does, not where the last ended.
+            self.scopes.restore_moves(&incoming_moves);
             let arm_scrutinee = self.match_arm_scrutinee(&arm.pattern, remaining, scrutinee);
             self.match_arm_types
                 .insert(arm.pattern.span(), arm_scrutinee);
@@ -28863,8 +28886,9 @@ impl<'a> Checker<'a> {
                     (Type::VOID, returns)
                 }
             };
+            let exit = self.branch_exit(arm_returns);
             self.scopes.pop();
-            arm_moves.push(self.scopes.move_snapshot());
+            arm_moves.push((self.scopes.move_snapshot(), exit));
             if !arm_returns {
                 arm_flows.push(self.flow_state.checkpoint());
             }
@@ -28872,7 +28896,7 @@ impl<'a> Checker<'a> {
             arm_types.push((ty, arm.body.span()));
         }
 
-        self.scopes.join_moves(&arm_moves);
+        self.join_branch_moves(&arm_moves);
 
         let exhaustive = if tuple_shaped {
             let exhaustive = self.check_tuple_match(expr, scrutinee);
