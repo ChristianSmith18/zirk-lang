@@ -21,7 +21,7 @@ use inkwell::module::{FlagBehavior, Linkage, Module as LlvmModule};
 use inkwell::types::{BasicMetadataTypeEnum, BasicType, BasicTypeEnum, FloatType, IntType};
 use inkwell::values::{
     AsValueRef, BasicMetadataValueEnum, BasicValue, BasicValueEnum, CallSiteValue, FloatValue,
-    FunctionValue, GlobalValue, InstructionOpcode, IntValue, PointerValue,
+    FunctionValue, GlobalValue, InstructionOpcode, IntValue, PointerValue, VectorValue,
 };
 use inkwell::{AddressSpace, AtomicOrdering, FloatPredicate, IntPredicate};
 use llvm_sys::core::LLVMSetIsNewDbgInfoFormat;
@@ -366,11 +366,16 @@ fn emit_inner<'ctx>(
 
     let mut passing = HashMap::new();
     if pass_stack_limits {
-        for (name, cycle) in crate::recursion::cycles(module) {
-            passing.insert(
-                name,
-                (cycle, takes_stack_limit(context, &llvm, functions[name])),
-            );
+        let cycles = crate::recursion::cycles(module);
+        // Each of these declares a function, so in the order of the module.
+        for function in &module.functions {
+            let name = function.name.as_str();
+            if let Some(&cycle) = cycles.get(name) {
+                passing.insert(
+                    name,
+                    (cycle, takes_stack_limit(context, &llvm, functions[name])),
+                );
+            }
         }
     }
 
@@ -2251,6 +2256,15 @@ fn emit_c_entrypoint<'ctx>(
     builder
         .build_call(runtime.init, &[], "")
         .expect("call to the runtime initializer");
+    let describe = failure_report_thunk(context, builder, llvm, runtime, report);
+    builder.position_at_end(entry);
+    builder
+        .build_call(
+            runtime.set_failure_report,
+            &[describe.as_global_value().as_pointer_value().into()],
+            "",
+        )
+        .expect("call registering the failure report");
     for (elements, name, register) in [
         (
             &module.list_types,
@@ -2289,6 +2303,39 @@ fn emit_c_entrypoint<'ctx>(
     builder
         .build_return(Some(&i32_type.const_int(0, false)))
         .expect("exit code");
+}
+
+/// Words a Throwable no handler takes as `main`'s own would be.
+fn failure_report_thunk<'ctx>(
+    context: &'ctx Context,
+    builder: &Builder<'ctx>,
+    llvm: &LlvmModule<'ctx>,
+    runtime: &runtime::Runtime<'ctx>,
+    report: FunctionValue<'ctx>,
+) -> FunctionValue<'ctx> {
+    let ptr = context.ptr_type(AddressSpace::default());
+    let thunk = llvm.add_function(
+        "zk.failure_report",
+        ptr.fn_type(&[ptr.into()], false),
+        Some(Linkage::Internal),
+    );
+    set_uwtable(context, thunk);
+    let entry = context.append_basic_block(thunk, "entry");
+    builder.position_at_end(entry);
+    let throwable = thunk.get_nth_param(0).expect("Throwable");
+    builder
+        .build_call(runtime.throw, &[throwable.into()], "")
+        .expect("call making the exception pending");
+    let line = builder
+        .build_call(report, &[], "")
+        .expect("call to the report of the exception")
+        .try_as_basic_value()
+        .basic()
+        .expect("the report answers a String");
+    builder
+        .build_return(Some(&line))
+        .expect("return of the report");
+    thunk
 }
 
 /// The body of the root task: `zirk_main`, then the report of what escaped
@@ -5155,34 +5202,15 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
             .expect("load callable")
             .into_struct_value();
         let fn_ptr = builder
-            .build_extract_value(callable, CALLABLE_FUNCTION_FIELD, "once.callback.fn")
+            .build_extract_value(callable, CALLABLE_DISPATCH_FIELD, "once.callback.dispatch")
             .expect("extract callable function")
             .into_pointer_value();
         let captures = builder
             .build_extract_value(callable, CALLABLE_CAPTURE_FIELD, "once.callback.captures")
             .expect("extract callable captures")
             .into_pointer_value();
-        let mut arguments: Vec<BasicMetadataValueEnum> = Vec::with_capacity(layout.captures.len());
-        for (index, capture_ty) in layout.captures.iter().enumerate() {
-            let offset = self.closure_capture_offset(layout, index);
-            let address = unsafe {
-                builder.build_gep(
-                    self.context.i8_type(),
-                    captures,
-                    &[offset],
-                    "once.capture.addr",
-                )
-            }
-            .expect("capture address");
-            let ty = self.llvm_type(*capture_ty).expect("capture has LLVM type");
-            arguments.push(
-                builder
-                    .build_load(ty, address, "once.capture")
-                    .expect("load capture")
-                    .into(),
-            );
-        }
-        let signature = closure_signature(
+        let arguments: Vec<BasicMetadataValueEnum> = vec![captures.into()];
+        let signature = callable_dispatch_signature(
             self.context,
             layout,
             &self.module.closures,
@@ -6006,11 +6034,71 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
             .build_return(Some(&i64_type.const_int(1, false)))
             .expect("return failed service status");
         self.builder.position_at_end(returned);
+        self.raise_unasked_service_return(thunk, failed);
         self.builder
             .build_return(Some(&i64_type.const_zero()))
             .expect("return successful service status");
         self.builder.position_at_end(resume);
         thunk
+    }
+
+    /// Branches to `failed`, with an exception pending, when the callback
+    /// that returned was not being stopped. Leaves the builder where it was.
+    fn raise_unasked_service_return(
+        &self,
+        thunk: FunctionValue<'ctx>,
+        failed: inkwell::basic_block::BasicBlock<'ctx>,
+    ) {
+        // A package prefixes the names of its functions. Of several, always
+        // the same one, so that a program builds to the same bytes.
+        let raiser = |suffix: &str| {
+            self.functions
+                .iter()
+                .filter(|(name, _)| name.ends_with(suffix))
+                .min_by_key(|(name, _)| (name.len(), *name))
+                .map(|(_, function)| *function)
+        };
+        let (Some(early), Some(late)) = (
+            raiser(ir::SERVICE_RETURNED_EARLY),
+            raiser(ir::SERVICE_RETURNED),
+        ) else {
+            return;
+        };
+        let why = self
+            .builder
+            .build_call(self.runtime.service_returned_current, &[], "why_returned")
+            .expect("zirk_rt_service_returned_current")
+            .try_as_basic_value()
+            .basic()
+            .expect("service return reason")
+            .into_int_value();
+        let asked = self.context.append_basic_block(thunk, "asked");
+        let i32_type = self.context.i32_type();
+        let mut cases = Vec::new();
+        for (code, name, raise) in [(1, "early", early), (2, "late", late)] {
+            let block = self.context.append_basic_block(thunk, name);
+            cases.push((i32_type.const_int(code, false), block, raise));
+        }
+        self.builder
+            .build_switch(
+                why,
+                asked,
+                &cases
+                    .iter()
+                    .map(|&(code, block, _)| (code, block))
+                    .collect::<Vec<_>>(),
+            )
+            .expect("switch on the service return reason");
+        for (_, block, raise) in cases {
+            self.builder.position_at_end(block);
+            self.builder
+                .build_call(raise, &[], "")
+                .expect("call raising the lifecycle failure");
+            self.builder
+                .build_unconditional_branch(failed)
+                .expect("branch to the failure");
+        }
+        self.builder.position_at_end(asked);
     }
 
     /// Builds a C ABI adapter for one verified zero-argument callable. The
@@ -6045,27 +6133,8 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
             .expect("thread exception slot")
             .into_pointer_value();
 
-        let mut arguments = Vec::with_capacity(layout.captures.len());
-        for (index, capture_ty) in layout.captures.iter().enumerate() {
-            let offset = self.closure_capture_offset(layout, index);
-            // SAFETY: the callable's verified layout bounds every capture
-            // offset, and `captures` points to its GC-header-prefixed block.
-            let address = unsafe {
-                builder.build_gep(
-                    self.context.i8_type(),
-                    captures,
-                    &[offset],
-                    "capture.address",
-                )
-            }
-            .expect("capture address");
-            let llvm_ty = self.llvm_type(*capture_ty).expect("capture LLVM type");
-            let value = builder
-                .build_load(llvm_ty, address, "capture.value")
-                .expect("load capture");
-            arguments.push(value.into());
-        }
-        let signature = closure_signature(
+        let arguments: Vec<BasicMetadataValueEnum> = vec![captures.into()];
+        let signature = callable_dispatch_signature(
             self.context,
             layout,
             &self.module.closures,
@@ -6129,6 +6198,27 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
         match ty {
             ir::IrType::Void | ir::IrType::Never => None,
             _ => {
+                // A branch that threw has no result: its word is zero, and
+                // the value read in its place is never used, since the
+                // caller's check of the pending exception comes first.
+                let result_type = self.llvm_type(ty).expect("task result type");
+                let start = self.builder.get_insert_block().expect("inside a function");
+                let function = start.get_parent().expect("a block of a function");
+                let load = self.context.append_basic_block(function, "job_load");
+                let done = self.context.append_basic_block(function, "job_read");
+                let threw = self
+                    .builder
+                    .build_int_compare(
+                        inkwell::IntPredicate::EQ,
+                        raw,
+                        raw.get_type().const_zero(),
+                        "job_threw",
+                    )
+                    .expect("compare the job result word");
+                self.builder
+                    .build_conditional_branch(threw, done, load)
+                    .expect("skip a missing result");
+                self.builder.position_at_end(load);
                 let pointer = self
                     .builder
                     .build_int_to_ptr(
@@ -6142,15 +6232,21 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     .builder
                     .build_struct_gep(box_type, pointer, OBJECT_HEADER_FIELDS, "job_payload")
                     .expect("job payload field");
-                Some(
-                    self.builder
-                        .build_load(
-                            self.llvm_type(ty).expect("task result type"),
-                            payload,
-                            "job_value",
-                        )
-                        .expect("load task result"),
-                )
+                let value = self
+                    .builder
+                    .build_load(result_type, payload, "job_value")
+                    .expect("load task result");
+                self.builder
+                    .build_unconditional_branch(done)
+                    .expect("join the job result");
+                self.builder.position_at_end(done);
+                let joined = self
+                    .builder
+                    .build_phi(result_type, "job_result")
+                    .expect("job result");
+                let none = result_type.const_zero();
+                joined.add_incoming(&[(&none, start), (&value, load)]);
+                Some(joined.as_basic_value())
             }
         }
     }
@@ -6182,29 +6278,9 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
             .expect("capture block")
             .into_pointer_value();
         let throwable = thunk.get_nth_param(2).expect("Throwable");
-        let mut arguments: Vec<BasicMetadataValueEnum> =
-            Vec::with_capacity(layout.captures.len() + 1);
-        for (index, capture_ty) in layout.captures.iter().enumerate() {
-            let offset = self.closure_capture_offset(layout, index);
-            let address = unsafe {
-                self.builder.build_gep(
-                    self.context.i8_type(),
-                    capture,
-                    &[offset],
-                    "error_handler_capture",
-                )
-            }
-            .expect("capture address");
-            let ty = self.llvm_type(*capture_ty).expect("capture LLVM type");
-            arguments.push(
-                self.builder
-                    .build_load(ty, address, "capture")
-                    .expect("capture load")
-                    .into(),
-            );
-        }
+        let mut arguments: Vec<BasicMetadataValueEnum> = vec![capture.into()];
         arguments.push(throwable.into());
-        let signature = closure_signature(
+        let signature = callable_dispatch_signature(
             self.context,
             layout,
             &self.module.closures,
@@ -8009,6 +8085,50 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                         "is_instance",
                     )
                     .expect("test the instance");
+                call.try_as_basic_value().basic()
+            }
+
+            ir::InstKind::ClassIndex {
+                object,
+                classes,
+                open,
+            } => {
+                let receiver = self.operand(*object).into_pointer_value();
+                let ptr = self.context.ptr_type(AddressSpace::default());
+                let descriptor = self
+                    .builder
+                    .build_load(ptr, receiver, "descriptor")
+                    .expect("load the descriptor");
+                // The classes are told apart by the address of their own
+                // descriptor, which no other module shares.
+                let known: Vec<PointerValue> = classes
+                    .iter()
+                    .map(|&class| self.descriptors[class as usize])
+                    .collect();
+                let table = self.llvm.add_global(
+                    ptr.array_type(known.len() as u32),
+                    None,
+                    "zk.reflect.classes",
+                );
+                table.set_initializer(&ptr.const_array(&known));
+                table.set_constant(true);
+                table.set_linkage(Linkage::Private);
+                let word = self.context.i64_type();
+                let count = word.const_int(known.len() as u64, false);
+                let open = word.const_int(u64::from(*open), false);
+                let call = self
+                    .builder
+                    .build_call(
+                        self.runtime.class_index,
+                        &[
+                            descriptor.into(),
+                            table.as_pointer_value().into(),
+                            count.into(),
+                            open.into(),
+                        ],
+                        "class_index",
+                    )
+                    .expect("find the class");
                 call.try_as_basic_value().basic()
             }
 
@@ -15996,6 +16116,17 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     .expect("array/list store");
                 None
             }
+            ir::InstKind::ScanSelect { receiver, length } => {
+                Some(self.scan_select(*receiver, *length))
+            }
+            ir::InstKind::ScanBlock {
+                receiver,
+                index,
+                value,
+                op,
+                down,
+                lanes,
+            } => Some(self.scan_block(*receiver, *index, *value, *op, *down, *lanes)),
             ir::InstKind::ArrayLoadInBounds { receiver, index } => {
                 let element = instruction.ty;
                 let ptr = self.element_in_bounds(
@@ -17232,7 +17363,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     .into_struct_value();
                 let target = self
                     .builder
-                    .build_extract_value(callable, CALLABLE_FUNCTION_FIELD, "thread.target")
+                    .build_extract_value(callable, CALLABLE_DISPATCH_FIELD, "thread.target")
                     .expect("thread target pointer")
                     .into_pointer_value();
                 let captures = self
@@ -17313,6 +17444,18 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                         "",
                     )
                     .expect("zirk_rt_scope_cancel");
+                None
+            }
+            ir::InstKind::OfferPendingException => {
+                self.builder
+                    .build_call(self.runtime.offer_pending_exception, &[], "")
+                    .expect("zirk_rt_offer_pending_exception");
+                None
+            }
+            ir::InstKind::JobDiscard { job } => {
+                self.builder
+                    .build_call(self.runtime.job_discard, &[self.operand(*job).into()], "")
+                    .expect("zirk_rt_job_discard");
                 None
             }
             ir::InstKind::ScopeOutcomeWaitTake {
@@ -17717,6 +17860,32 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                         .expect("wait-any returns a u64 index"),
                 )
             }
+            ir::InstKind::ScopeAbandon { scope, thrown } => {
+                let thrown = match thrown {
+                    Some(value) => self.operand(*value).into_pointer_value(),
+                    None => self.context.ptr_type(AddressSpace::default()).const_null(),
+                };
+                self.builder
+                    .build_call(
+                        self.runtime.scope_abandon,
+                        &[self.operand(*scope).into(), thrown.into()],
+                        "",
+                    )
+                    .expect("zirk_rt_scope_abandon");
+                None
+            }
+            ir::InstKind::BranchJoin { scope, job } => Some(
+                self.builder
+                    .build_call(
+                        self.runtime.branch_join,
+                        &[self.operand(*scope).into(), self.operand(*job).into()],
+                        "close",
+                    )
+                    .expect("zirk_rt_branch_join")
+                    .try_as_basic_value()
+                    .basic()
+                    .expect("close flag"),
+            ),
             ir::InstKind::JobDone { job } => Some(
                 self.builder
                     .build_call(self.runtime.job_done, &[self.operand(*job).into()], "done")
@@ -17765,7 +17934,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 let value = self.operand(*callable).into_struct_value();
                 let target = self
                     .builder
-                    .build_extract_value(value, CALLABLE_FUNCTION_FIELD, "background_error_target")
+                    .build_extract_value(value, CALLABLE_DISPATCH_FIELD, "background_error_target")
                     .expect("background handler function")
                     .into_pointer_value();
                 let capture = self
@@ -20928,6 +21097,221 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
             .basic()
             .expect("element pointer")
             .into_pointer_value()
+    }
+
+    /// Which copy of a recursive sort to take: the runtime samples the array.
+    fn scan_select(&self, receiver: ir::Operand, length: ir::Operand) -> BasicValueEnum<'ctx> {
+        let ir::IrType::Array(id) = self.value_types[&receiver.0] else {
+            unreachable!("verified: a scan selects on an Array")
+        };
+        let element = self.module.array_types[id as usize];
+        let class = match element {
+            ir::IrType::Float(_) => 2,
+            ir::IrType::Int(width) if width.signed() => 1,
+            _ => 0,
+        };
+        let size = self.byte_size_of(element);
+        let array = self.operand(receiver).into_pointer_value();
+        let data = self.element_in_bounds(array, self.context.i64_type().const_zero(), size);
+        let word = self.context.i32_type();
+        let answer = self
+            .builder
+            .build_call(
+                self.runtime.scan_select,
+                &[
+                    data.into(),
+                    self.operand(length).into(),
+                    self.builder
+                        .build_int_truncate_or_bit_cast(size, word, "scan.size")
+                        .expect("an element size")
+                        .into(),
+                    word.const_int(class, false).into(),
+                ],
+                "scan.select",
+            )
+            .expect("call zirk_rt_scan_select")
+            .try_as_basic_value()
+            .basic()
+            .expect("zirk_rt_scan_select returns a byte")
+            .into_int_value();
+        self.builder
+            .build_int_truncate(answer, self.context.bool_type(), "scan.blocks")
+            .expect("the answer as a condition")
+            .into()
+    }
+
+    /// The number of leading elements that pass, of the `lanes` from
+    /// `receiver[index]` on, or down from it, all inside the array.
+    fn scan_block(
+        &self,
+        receiver: ir::Operand,
+        index: ir::Operand,
+        value: ir::Operand,
+        op: ir::BinaryOp,
+        down: bool,
+        lanes: u32,
+    ) -> BasicValueEnum<'ctx> {
+        use ir::BinaryOp as Op;
+        let word = self.context.i64_type();
+        let element_ty = self.value_types[&value.0];
+        let size = self.byte_size_of(element_ty);
+        let mut first = self.operand(index).into_int_value();
+        if down {
+            let below = word.const_int(u64::from(lanes) - 1, false);
+            first = self
+                .builder
+                .build_int_sub(first, below, "scan.first")
+                .expect("the lowest element of the block");
+        }
+        let array = self.operand(receiver).into_pointer_value();
+        let address = self.element_in_bounds(array, first, size);
+        let value = self.operand(value);
+        let block_ty = match value {
+            BasicValueEnum::IntValue(value) => value.get_type().vec_type(lanes),
+            BasicValueEnum::FloatValue(value) => value.get_type().vec_type(lanes),
+            other => panic!("a scan compares numbers, got {other:?}"),
+        };
+        let block = self
+            .builder
+            .build_load(block_ty, address, "scan.block")
+            .expect("load the block")
+            .into_vector_value();
+        // The array only aligns its elements to their own size.
+        let bytes = match value {
+            BasicValueEnum::IntValue(value) => value.get_type().get_bit_width() / 8,
+            BasicValueEnum::FloatValue(value) if value.get_type() == self.context.f32_type() => 4,
+            _ => 8,
+        };
+        block
+            .as_instruction()
+            .expect("a load is an instruction")
+            .set_alignment(bytes)
+            .expect("align the block");
+        let lane = word.const_zero();
+        let undefined = block_ty.get_undef();
+        let single = match value {
+            BasicValueEnum::IntValue(value) => {
+                self.builder
+                    .build_insert_element(undefined, value, lane, "scan.value")
+            }
+            BasicValueEnum::FloatValue(value) => {
+                self.builder
+                    .build_insert_element(undefined, value, lane, "scan.value")
+            }
+            _ => unreachable!("matched above"),
+        }
+        .expect("place the value");
+        let first_lane = self.context.i32_type().vec_type(lanes).const_zero();
+        let against = self
+            .builder
+            .build_shuffle_vector(single, undefined, first_lane, "scan.against")
+            .expect("repeat the value");
+        let passed = if value.is_int_value() {
+            let signed = matches!(element_ty, ir::IrType::Int(width) if width.signed());
+            let predicate = match (op, signed) {
+                (Op::Eq, _) => IntPredicate::EQ,
+                (Op::NotEq, _) => IntPredicate::NE,
+                (Op::Lt, true) => IntPredicate::SLT,
+                (Op::Lt, false) => IntPredicate::ULT,
+                (Op::LtEq, true) => IntPredicate::SLE,
+                (Op::LtEq, false) => IntPredicate::ULE,
+                (Op::Gt, true) => IntPredicate::SGT,
+                (Op::Gt, false) => IntPredicate::UGT,
+                (Op::GtEq, true) => IntPredicate::SGE,
+                (Op::GtEq, false) => IntPredicate::UGE,
+                _ => panic!("a scan compares, got {op:?}"),
+            };
+            self.builder
+                .build_int_compare(predicate, block, against, "scan.passed")
+        } else {
+            // Ordered: a `NaN` stops the block, and the loop raises for it.
+            let predicate = match op {
+                Op::Eq => FloatPredicate::OEQ,
+                Op::NotEq => FloatPredicate::ONE,
+                Op::Lt => FloatPredicate::OLT,
+                Op::LtEq => FloatPredicate::OLE,
+                Op::Gt => FloatPredicate::OGT,
+                Op::GtEq => FloatPredicate::OGE,
+                _ => panic!("a scan compares, got {op:?}"),
+            };
+            return self.count_passed(
+                self.builder
+                    .build_float_compare(predicate, block, against, "scan.passed")
+                    .expect("compare the block"),
+                down,
+                lanes,
+            );
+        }
+        .expect("compare the block");
+        self.count_passed(passed, down, lanes)
+    }
+
+    /// How many lanes of `passed` are set before the first that is not, from
+    /// the lowest or, `down`, from the highest. Little-endian targets only, as
+    /// every one Zirk builds for is.
+    fn count_passed(
+        &self,
+        passed: VectorValue<'ctx>,
+        down: bool,
+        lanes: u32,
+    ) -> BasicValueEnum<'ctx> {
+        // A lane widened so that the whole mask is one integer: 64 bits, or
+        // 128 for 16 lanes.
+        let width = (64 / lanes).max(8);
+        let lane_ty = self
+            .context
+            .custom_width_int_type(std::num::NonZeroU32::new(width).expect("a lane has bits"))
+            .expect("a lane of the mask");
+        let wide = self
+            .builder
+            .build_int_s_extend(passed, lane_ty.vec_type(lanes), "scan.lanes")
+            .expect("widen the mask");
+        let whole = self
+            .context
+            .custom_width_int_type(
+                std::num::NonZeroU32::new(width * lanes).expect("a mask has bits"),
+            )
+            .expect("the mask as one integer");
+        let mask = self
+            .builder
+            .build_bit_cast(wide, whole, "scan.mask")
+            .expect("the mask as one integer")
+            .into_int_value();
+        let failed = self
+            .builder
+            .build_not(mask, "scan.failed")
+            .expect("the lanes that did not pass");
+        let intrinsic =
+            inkwell::intrinsics::Intrinsic::find(if down { "llvm.ctlz" } else { "llvm.cttz" })
+                .expect("a bit count intrinsic");
+        let count = intrinsic
+            .get_declaration(self.llvm, &[whole.into()])
+            .expect("declare the bit count");
+        let bits = self
+            .builder
+            .build_call(
+                count,
+                &[failed.into(), self.bool_const(false).into()],
+                "scan.bits",
+            )
+            .expect("count the lanes that passed")
+            .try_as_basic_value()
+            .basic()
+            .expect("a count")
+            .into_int_value();
+        let count = self
+            .builder
+            .build_right_shift(
+                bits,
+                whole.const_int(u64::from(width.trailing_zeros()), false),
+                false,
+                "scan.count",
+            )
+            .expect("bits to lanes");
+        self.builder
+            .build_int_truncate_or_bit_cast(count, self.context.i64_type(), "scan.passing")
+            .expect("the count as Int64")
+            .into()
     }
 
     /// The address of an element of an array, for an index already known to be

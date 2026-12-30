@@ -13,8 +13,9 @@ stage implements them.
 `Map` keys and `Set` elements are admitted by capability: nullable, tuple, enum,
 union, and intersection compositions of components with canonical
 equality and hashing work in both engines. Resources, callables, `Dynamic`, and
-records, at any depth, are rejected with a diagnostic. A `Set<T>` field in a
-generic class does not compile yet. `Map` and `Set` render with their entries
+records, at any depth, are rejected with a diagnostic. A generic class may hold
+`Array`, `List`, `Set`, and `Map` fields of its type parameters; `Deque`, `Queue`,
+`Stack`, and `PriorityQueue` fields of them do not compile yet. `Map` and `Set` render with their entries
 sorted, while iteration follows insertion order. Map exposes typed
 key/value/entry snapshots, Set exposes ordered algebra and `for … in`,
 `Map.set` returns `Void`, and `Set.add` returns whether it inserted a new item.
@@ -76,7 +77,8 @@ Current high-impact delivery limits include:
   implementation of locks, watchers, temporary resources, no-replace moves,
   single-file operations, `Path.same_file`, and `std.terminal` type-checks but
   has not been run on Windows. Permission grants cannot name a path that is not
-  valid Unicode. Process APIs are not available. Target-specific filesystem evidence is
+  valid Unicode. `std.process` starts native programs on macOS and Linux, without
+  stream pipes, redirection, detached children, or a shell API. Target-specific filesystem evidence is
   recorded in the status catalog. See the
   [feature status catalog](../../init/ZIRK_FEATURE_STATUS.md) and project
   chapters for the current tested surface and its target-specific evidence.
@@ -98,6 +100,46 @@ Current high-impact delivery limits include:
   package IR linking, and complete collision resolution across opened module
   members remain unavailable or unverified.
 
+- One chain of operators, `|>` included, holds at most 1,000 of them.
+
+- Some ordinary forms are reported as errors for now:
+  - a closure cannot write a local variable of the function around it. The
+    specification lets closures share it; until then keep the state in an object;
+  - a static field holds no state: it is evaluated at each read, and writing to
+    it, or changing a collection through it, is an error;
+  - `...` does not spread a `String`, a `Set`, or a `Map`;
+  - a union of literals, such as `"red" | "blue"`, cannot be the element of a
+    `Set` or the key of a `Map`;
+  - `pick([1])` cannot infer the `T` of `fn pick<T>(xs: List<T>)` from a literal.
+    Write `pick<Int32>([1])` or pass a variable of the list type;
+  - `match` has no grouped alternatives, union member patterns, object or list
+    patterns, or literal and variant patterns inside a variant's field;
+  - a direct object pattern needs a `...rest` binding, and cannot rename with
+    `->`;
+  - a default of a lambda parameter cannot be omitted at the call (`E0406`);
+  - a lambda parameter cannot reuse a captured name, so `this.name` cannot select
+    the capture;
+  - a function value cannot be used as a function type with a wider result,
+    such as `Object` in place of `String`;
+  - a slice of a `String` cannot be replaced;
+  - `unsafe {}` is accepted inside a function, not among the top-level statements
+    of a file.
+
+- Generators (`fn gen`, `yield`) and `std.crypto` with its `crypto { }`
+  setting are planned, not available.
+
+- `export extern "C"` is not available: a Zirk function cannot be exported to C.
+
+- `private` on a constructor is accepted but not enforced.
+
+- An instance of a class inside an `Object` prints as `<object>`, without the
+  text its class defines.
+
+- On Windows, ending `zirk run` from outside does not end the program it started.
+
+- A function of the application that a dependency receives and calls runs with
+  the identity and the approvals of the application.
+
 - Decorators remain a partial implementation of the normative contract. The
   [support matrix](../../DECORATOR_SUPPORT_MATRIX.md) lists the closed typed
   builder/validator catalog and tested backend cells. Arbitrary source/body
@@ -107,13 +149,19 @@ Current high-impact delivery limits include:
   excluded cases fail with diagnostics.
 
 - `zirk format` is canonical for the delivered source grammar, but it does not
-  format `.zkinit` manifests, accept style configuration, or support
-  range-formatting. Use `fmt off` / `fmt on` for deliberate exceptions.
+  format `.zkinit` manifests or accept style configuration. Use `fmt off` / `fmt on` for deliberate exceptions.
 
 - `Fn(P...) => R` is parseable, type-checked, and lowered in every position
   (Phase 4d). A named function, capture-less lambda, or captured closure works
-  as a callable value, including return, local assignment, field storage, and
-  parameter passing. `.clone()` on callables is supported when every captured
+  as a callable value, including return, local assignment, field storage,
+  collection elements, and parameter passing. One position, and one collection,
+  holds closures of the same signature whatever each of them captures, as long
+  as every captured value can be cloned and none is a borrowed view; any other
+  closure keeps a type of its own, and putting it where another one can go is
+  rejected by the checker. A function type cannot be optional yet (`Action?`),
+  and an explicit generic argument naming a callable type does not yet accept a
+  capturing closure (`Box<Fn(Int32) => Int32>(closure)`). A call through such a
+  value forgets what the surrounding code had narrowed. `.clone()` on callables is supported when every captured
   value is `Clone`, producing an independent capture block, and capture blocks
   are GC-tracked.
 - Phase 4a–4c implement expected errors, explicit exceptions, and single- and
@@ -149,9 +197,11 @@ Current high-impact delivery limits include:
   calls to inferred-mutating methods on a strict reference (the diagnostic
   shows the mutation chain). `unsafe fn`/`unsafe {}`/
   `commit {}` parse and are context-checked; `Pointer<T>` (an ABI-safe
-  element-type subset) supports construction/read/write/offset/cast with a
-  conservative escape rule; `extern "C" fn` declares and calls a native
-  function under a narrow ABI-safe signature. The transactional
+  element-type subset) supports construction/read/write/offset and `as` casts
+  with a conservative escape rule. `*p`, pointer `+`/`-`, `cast<T>()`, a null
+  pointer value, constructing `NativeSlice` by name, `as_view()`, `as_bytes()`
+  and `Pin.address()` are not available. `extern "C" fn` declares and calls a
+  native function under a narrow ABI-safe signature. The transactional
   journal/rollback contract is delivered: `unsafe {}` journals every managed
   write to state declared outside the block, commits durably on normal
   exit, and rolls back every recorded write in reverse order when an
@@ -173,14 +223,22 @@ Current high-impact delivery limits include:
   `record`/`interface` model and are historical. Those declarations were
   removed; current language and pipeline status is in the feature catalog.
   Current type-system gaps include broader union/intersection alternative and
-  container combinations and construction of recursively self-referential
-  enum payloads. Generic enum dispatch, user-defined generic bodies/defaults,
+  container combinations, recursively self-referential enum payloads, `Box<T>`,
+  and an `out T` result wrapped in another generic type. Of the capability
+  contracts, only `Clone`, `Iterable` and `Iterator` are declared: `Equatable`,
+  `Comparable`, `Hashable`, the arithmetic ones and `Temporal` cannot be named.
+  Generic enum dispatch, user-defined generic bodies/defaults,
   substituted trait defaults, and nested generic contract applications now
-  have local semantic/lowering/interpreter/native cases; their complete
-  the named five-host cases passed in [run 41114248962](https://github.com/ChristianSmith18/zirk-lang/actions/runs/41114248962). Unsupported lowering combinations must
+  have local semantic/lowering/interpreter/native cases; the named five-host
+  cases passed in [run 41114248962](https://github.com/ChristianSmith18/zirk-lang/actions/runs/41114248962). Unsupported lowering combinations must
   diagnose at the documented source or pre-backend stage. See the feature
   catalog for host, target, and verification scope; those named fixtures do not
   establish every theoretical type combination.
+- A cast cannot go down from a contract or from `Object` to a contract, nor
+  start from a nullable class value. Go up to a contract with a typed variable
+  or an argument, which also accept a nullable value. A list literal of a
+  contract type does not take a value whose type is a narrower contract; build
+  the list with `add`.
 - The core tuple, Array/List/Range, String/Char/Regex, and sequence collection
   families are delivered for their scoped contracts. `Deque`, `Queue`, `Stack`,
   and `PriorityQueue` are implemented with native/interpreter parity. Map/Set
@@ -230,8 +288,15 @@ Current high-impact delivery limits include:
   target. Background and service APIs are public and tested. Shutdown drains
   and reports unfinished work according to the owning runtime component; it
   does not forcibly terminate arbitrary running native work. `Thread<T>` and
-  `ConditionVariable` remain unavailable as source APIs. Windows execution evidence covers x86_64 CI only; other
+  `ConditionVariable` remain unavailable as source APIs, as does the
+  `thread "name" { }` form. Windows execution evidence covers x86_64 CI only; other
   non-host target builds remain compile-only unless separately recorded.
+- The callback of `Mutex.with`, `RwLock.read` and `RwLock.write` cannot call
+  the runtime or the host. Printing is reported by `zirk check`; other such
+  operations, among them `Decimal` arithmetic, ranges, string slicing,
+  `Instant.now()` and `Weak.from`, are refused by `zirk build` and `zirk run`
+  but not by `zirk check`. The fields of a class payload cannot be read or
+  written through the view yet.
 - Other standard-library, packaging, developer-tooling, decorator, and public
   documentation surfaces are specified ahead of full compiler/runtime
   delivery.

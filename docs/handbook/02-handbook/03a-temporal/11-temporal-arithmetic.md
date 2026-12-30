@@ -8,13 +8,13 @@ movement.
 Duration always means a fixed nanosecond quantity:
 
 ```zirk
-import { stdout } from std.io;
+import { println } from std.io::stdout;
 import { Instant } from std.time;
 
 fn main(): Void {
     inmut instant = Instant.now();
     inmut later = instant + 24h;
-    stdout.println(later - instant);
+    println(later - instant);
 }
 main();
 ```
@@ -29,12 +29,12 @@ exact `Duration` with explicit DST policies.
 the day to the last one of the target month, and then weeks and days:
 
 ```zirk
-import { stdout } from std.io;
+import { println } from std.io::stdout;
 import { Date, Period } from std.time;
 
 fn main(): Void {
-    stdout.println(Date(2028, 1, 31) + Period.months(1)); // 2028-02-29
-    stdout.println(Date(2028, 2, 29) - Period.years(1)); // 2027-02-28
+    println(Date(2028, 1, 31) + Period.months(1)); // 2028-02-29
+    println(Date(2028, 2, 29) - Period.years(1)); // 2027-02-28
 }
 main();
 ```
@@ -42,19 +42,19 @@ main();
 For zoned calendar movement, use:
 
 ```zirk
-import { stdout } from std.io;
+import { println } from std.io::stdout;
 import { Period, TimeShift, ZonedDateTime } from std.time;
 
 fn main(): Void {
     match ZonedDateTime.parse("2024-03-09T02:30:00-05:00[America/New_York]") {
         Ok(zoned) => match TimeShift.calendar(Period.days(1), 0ns, "later", "forward") {
             Ok(shift) => match shift.apply_to(zoned) {
-                Ok(result) => stdout.println(result.local_datetime.to_iso_string());
-                Error(_) => stdout.println("calendar shift failed");
+                Ok(result) => println(result.local_datetime.to_iso_string());
+                Error(_) => println("calendar shift failed");
             };
-            Error(_) => stdout.println("invalid calendar shift");
+            Error(_) => println("invalid calendar shift");
         };
-        Error(_) => stdout.println("invalid zoned date-time");
+        Error(_) => println("invalid zoned date-time");
     };
 }
 main();

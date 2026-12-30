@@ -26,10 +26,10 @@ repeatable fn dec Summary(values: List<Int32>, label: String = "fallback") {
                             stdout.println("empty");
                         }
                     }
-                    _ => {}
+                    _ => { }
                 }
             }
-            _ => {}
+            _ => { }
         }
     }
 }

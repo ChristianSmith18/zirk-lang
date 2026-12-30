@@ -13,8 +13,13 @@ class Vector2 {
     x: Decimal;
     y: Decimal;
 
+    construct(x: Decimal, y: Decimal) {
+        this.x = x;
+        this.y = y;
+    }
+
     _add(other: Vector2): Vector2 {
-        return Vector2(x + other.x, y + other.y);
+        return Vector2(this.x + other.x, this.y + other.y);
     }
 }
 

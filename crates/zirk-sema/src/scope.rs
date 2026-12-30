@@ -47,6 +47,8 @@ struct Level {
 #[derive(Debug, Default)]
 pub struct Scopes {
     levels: Vec<Level>,
+    /// The depth at which each local class body being checked began.
+    sealed: Vec<usize>,
 }
 
 /// Move flags for the currently visible bindings, used to conservatively join
@@ -117,6 +119,29 @@ impl Scopes {
         self.levels.pop();
     }
 
+    /// Starts a local class body, which captures nothing: until `unseal`,
+    /// the locals of the bodies around it cannot be named.
+    pub(crate) fn seal(&mut self) {
+        self.sealed.push(self.levels.len());
+    }
+
+    pub(crate) fn unseal(&mut self) {
+        self.sealed.pop();
+    }
+
+    /// Whether the level at `depth` can be named from here. The outermost one
+    /// always can: it is not the body of anything.
+    fn reaches(&self, depth: usize) -> bool {
+        depth == 0 || self.sealed.last().is_none_or(|&from| depth >= from)
+    }
+
+    /// Whether `name` is a local that a local class cannot reach.
+    pub(crate) fn is_sealed_off(&self, name: &str) -> bool {
+        self.levels.iter().enumerate().any(|(depth, level)| {
+            !self.reaches(depth) && level.bindings.iter().any(|b| b.name == name)
+        })
+    }
+
     /// Declares a binding in the innermost scope.
     ///
     /// An inner block may shadow an outer name: `LANGUAGE_SPEC` section 2 allows
@@ -132,8 +157,10 @@ impl Scopes {
     pub fn lookup(&self, name: &str) -> Option<&Binding> {
         self.levels
             .iter()
+            .enumerate()
             .rev()
-            .find_map(|level| level.bindings.iter().rev().find(|b| b.name == name))
+            .filter(|(depth, _)| self.reaches(*depth))
+            .find_map(|(_, level)| level.bindings.iter().rev().find(|b| b.name == name))
     }
 
     /// Every binding a name written here could be taken for.
@@ -145,8 +172,10 @@ impl Scopes {
     pub fn resolve(&self, name: &str) -> Option<Resolution> {
         let mut crossed = false;
 
-        for level in self.levels.iter().rev() {
-            if let Some(binding) = level.bindings.iter().rev().find(|b| b.name == name) {
+        for (depth, level) in self.levels.iter().enumerate().rev() {
+            if self.reaches(depth)
+                && let Some(binding) = level.bindings.iter().rev().find(|b| b.name == name)
+            {
                 return Some(Resolution {
                     binding: binding.clone(),
                     captured: crossed,
@@ -193,6 +222,38 @@ impl Scopes {
         for (level, moved) in self.levels.iter_mut().zip(&snapshot.0) {
             for (binding, moved) in level.bindings.iter_mut().zip(moved) {
                 binding.moved = *moved;
+            }
+        }
+    }
+
+    /// Whether the binding `name` stands for was moved in `snapshot`.
+    pub(crate) fn moved_in(&self, snapshot: &MoveSnapshot, name: &str) -> bool {
+        self.levels
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(level, scope)| {
+                let binding = scope.bindings.iter().rposition(|b| b.name == name)?;
+                Some((level, binding))
+            })
+            .and_then(|(level, binding)| snapshot.0.get(level)?.get(binding))
+            .copied()
+            .unwrap_or(false)
+    }
+
+    /// Keeps what was moved in `before`, plus what has been moved since `mid`.
+    pub(crate) fn keep_moves_since(&mut self, before: &MoveSnapshot, mid: &MoveSnapshot) {
+        for (level_index, level) in self.levels.iter_mut().enumerate() {
+            for (binding_index, binding) in level.bindings.iter_mut().enumerate() {
+                let at = |snapshot: &MoveSnapshot| {
+                    snapshot
+                        .0
+                        .get(level_index)
+                        .and_then(|bindings| bindings.get(binding_index))
+                        .copied()
+                };
+                let since = binding.moved && !at(mid).unwrap_or(false);
+                binding.moved = since || at(before).unwrap_or(false);
             }
         }
     }

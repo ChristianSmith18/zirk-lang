@@ -1,12 +1,12 @@
 # Tuples
 
-A tuple is a fixed-size heterogeneous value. Its type uses `Tuple(...)`; its
+A tuple is a fixed-size heterogeneous value. Its type uses `Tuple<...>`; its
 literal uses parentheses. Elements are accessed with the same `[N]` syntax as
 arrays and lists, but the index must be a compile-time integer literal so the
 checker knows the result type.
 
 ```zirk
-inmut result: Tuple(String, Int, Bool) = ("Ada", 37, true)
+inmut result: Tuple<String, Int32, Boolean> = ("Ada", 37, true)
 inmut name = result[0]
 inmut active = result[2]
 ```
@@ -23,7 +23,7 @@ inmut part = result[0: 2] // error: tuples do not slice
 Tuple destructuring works both at binding sites and inside `match`:
 
 ```zirk
-inmut (name, score) =("Ada", 100)
+inmut (name, score) = ("Ada", 100)
 
 match result {
     ("", 0, false) => show_empty();
@@ -70,7 +70,7 @@ the corresponding contract. Destructuring works at binding sites and inside
 ### Examples
 
 ```zirk
-inmut result: Tuple(String, Int, Bool) = ("Ada", 37, true);
+inmut result: Tuple<String, Int32, Boolean> = ("Ada", 37, true);
 inmut name = result[0];
 inmut (label, score) = ("Ada", 100);
 

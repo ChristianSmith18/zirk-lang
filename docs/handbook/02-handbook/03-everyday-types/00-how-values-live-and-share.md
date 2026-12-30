@@ -24,7 +24,7 @@ mut first: Int32 = 3;
 mut second = first;
 second += 1; // first is still 3
 
-inmut point: Tuple(Decimal, Decimal) = (1.0, 2.0);
+inmut point: Tuple<Decimal, Decimal> = (1.0, 2.0);
 inmut copy = point; // independent value
 ```
 
@@ -41,7 +41,7 @@ alias[0] = 'H'; // both names see "Hello"
 
 mut child: Object = { value: 1 };
 mut parent: Object = { child: child };
-mut copied: Object = { ... parent };
+mut copied: Object = { ...parent };
 inmut original_child: Object = parent.child as Object;
 inmut copied_child: Object = copied.child as Object;
 original_child is copied_child; // true: object spread is shallow

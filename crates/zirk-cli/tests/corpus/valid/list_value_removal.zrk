@@ -15,7 +15,7 @@ fn main(): Void {
     stdout.println(
         e.remove(E.T("a")).to_string() + " " + e.remove(E.T("a")).to_string() + " " + e.length.to_string(),
     );
-    mut t: List<Tuple<Int32, String >> = List((1, "a"),(2, "b" + "c"));
+    mut t: List<Tuple<Int32, String>> = List((1, "a"), (2, "b" + "c"));
     stdout.println(t.remove((2, "bc")).to_string() + " " + t.length.to_string());
     mut r: List<P> = List({ x: 1, name: "a" }, { x: 2, name: "b" });
     mut wanted: P = { x: 2, name: "b" };
@@ -27,7 +27,7 @@ fn main(): Void {
     );
     mut one: List<Int32> = List(1);
     mut two: List<Int32> = List(2, 3);
-    mut n: List<List<Int32 >> = List(one, two);
+    mut n: List<List<Int32>> = List(one, two);
     stdout.println(n.remove(two.clone()).to_string() + " " + n.length.to_string());
     mut c: List<C> = List(C(1), C(2));
     stdout.println(

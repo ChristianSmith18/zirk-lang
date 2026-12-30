@@ -4,13 +4,11 @@
 //! on the backend and can be built without LLVM. It reuses the same frontend
 //! driver so `zirk-check` and `zirk check` cannot drift.
 
-use zirk_cli::{codes, frontend};
-
-const VERSION: &str = env!("CARGO_PKG_VERSION");
+use zirk_cli::{VERSION, frontend};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    std::process::exit(dispatch(&args));
+    std::process::exit(zirk_cli::on_compiler_stack(|| dispatch(&args)));
 }
 
 fn dispatch(args: &[String]) -> i32 {
@@ -19,28 +17,30 @@ fn dispatch(args: &[String]) -> i32 {
             println!("zirk-check {VERSION}");
             0
         }
-        Some("--help" | "-h") | None => {
+        Some("--help" | "-h") => {
             help();
             0
         }
-        Some(path) => check(path, args),
+        _ => check(args),
     }
 }
 
-fn check(path: &str, args: &[String]) -> i32 {
-    if path == "--json" || path.starts_with("--color=") {
-        return fail(
-            codes::INVALID_USAGE,
-            "no source file was given",
-            "`zirk-check` needs a source file",
-            Some("write `zirk-check program` or `zirk-check program.zrk`"),
-        );
-    }
-
+/// Checks the file named first, or the project the current directory is in.
+fn check(args: &[String]) -> i32 {
     let json = args.iter().any(|a| a == "--json");
     let types = args.iter().any(|a| a == "--types");
     let color = frontend::resolve_color(color_choice(args).as_deref());
-    let file = frontend::resolve_source_path(path);
+    let file = match args.iter().find(|argument| !argument.starts_with("--")) {
+        Some(path) => frontend::resolve_source_path(path),
+        // A package has no entry: its root, and what that reaches, is checked.
+        None => match frontend::project_manifest("zirk-check", std::path::Path::new(".")) {
+            Ok((manifest, _)) => manifest,
+            Err(diagnostic) => {
+                eprint!("{}", diagnostic.render_colored(color));
+                return 1;
+            }
+        },
+    };
     let mut sink = zirk_diagnostics::DiagnosticSink::new();
     let result = if types {
         frontend::run_frontend_lenient(&file, &mut sink)
@@ -67,24 +67,13 @@ fn color_choice(args: &[String]) -> Option<String> {
         .find_map(|a| a.strip_prefix("--color=").map(|c| c.to_string()))
 }
 
-fn fail(code: zirk_diagnostics::Code, message: &str, cause: &str, help: Option<&str>) -> i32 {
-    let mut diagnostic = zirk_diagnostics::Diagnostic::error(code, message).with_cause(cause);
-    if let Some(help) = help {
-        diagnostic = diagnostic.with_help(help);
-    }
-    eprint!(
-        "{}",
-        diagnostic.render_colored(frontend::resolve_color(None))
-    );
-    1
-}
-
 fn help() {
     println!("zirk-check {VERSION}");
     println!();
-    println!("Usage: zirk-check <file>");
+    println!("Usage: zirk-check [file]");
     println!();
-    println!("Validate a `.zrk` file using only the frontend (no LLVM).");
+    println!("Validate a `.zrk` file, or the project of the current directory, using");
+    println!("only the frontend (no LLVM).");
     println!();
     println!("The `.zrk` extension is optional: `main` and `main.zrk` are equivalent.");
     println!();

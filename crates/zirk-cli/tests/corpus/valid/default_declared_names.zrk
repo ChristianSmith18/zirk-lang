@@ -1,0 +1,82 @@
+import { stdout } from std.io;
+
+// A default means what it says where it is declared, whatever the names of the
+// place that evaluates it.
+class Missing implements Throwable {
+    construct() { }
+
+    message(): String {
+        return "missing";
+    }
+
+    code(): String {
+        return "MISSING";
+    }
+
+    cause(): Error? {
+        return null;
+    }
+
+    stack_trace(): StackTrace {
+        return StackTrace();
+    }
+}
+
+fn base(): Int32 {
+    return 1;
+}
+
+fn failing(): Int32 throws Missing {
+    throw Missing();
+}
+
+fn from_function(value: Int32 = base()): Int32 {
+    return value;
+}
+
+fn from_failure(value: Int32 = failing()): Int32 throws Missing {
+    return value;
+}
+
+class Defaults {
+    public field: Int32 = base();
+
+    method(value: Int32 = base()): Int32 {
+        return value;
+    }
+
+    static of(value: Int32 = base()): Int32 {
+        return value;
+    }
+}
+
+class Built {
+    public value: Int32;
+
+    construct(value: Int32 = base()) {
+        this.value = value;
+    }
+
+    read(): Int32 {
+        return this.value;
+    }
+}
+
+fn main(): Void {
+    inmut base = (): Int32 => 99;
+    stdout.println(from_function());
+    stdout.println(Defaults().method());
+    stdout.println(Defaults.of());
+    stdout.println(Built().read());
+    stdout.println(Defaults().field);
+    stdout.println(base());
+    try {
+        stdout.println(from_failure());
+    } catch Missing(error) {
+        stdout.println("caught");
+    } finally {
+        stdout.println(base());
+    }
+}
+
+main();

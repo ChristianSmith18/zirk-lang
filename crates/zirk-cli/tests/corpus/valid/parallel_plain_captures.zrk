@@ -1,0 +1,75 @@
+// What another thread reads needs no declaration: a plain reference is shared,
+// and the region takes it as immutable while it runs.
+import { stdout } from std.io;
+
+class Box {
+    public items: List<Int32>;
+
+    construct(items: List<Int32>) {
+        this.items = items;
+    }
+}
+
+enum Shape {
+    Dot(points: List<Int32>)
+}
+
+fn weight(n: Int32): Int32 {
+    return n * 2;
+}
+
+// A `parallel` block is a file-scope statement and a file-scope value too.
+mut sizes: List<Int32> = [1, 2, 3];
+parallel {
+    for n in sizes {
+        weight(n);
+    }
+}
+inmut first: Int32 = parallel { sizes.length as Int32 };
+stdout.println(first);
+
+fn main(): Void {
+    mut list: List<Int32> = [1, 2, 3];
+    mut map: Map<String, Int32> = Map<String, Int32>();
+    map.set("a", 1);
+    mut text: String = "abc";
+    mut pair = (1, [2]);
+    mut shape = Shape.Dot([4]);
+    mut box = Box([5]);
+    list.add(4);
+    box.items.add(6);
+
+    parallel {
+        for n in list {
+            weight(n);
+        }
+    }
+    inmut total = parallel { list.length + map.length + text.length + pair[1].length + box.items.length };
+    stdout.println(total.to_string());
+    stdout.println(list.parallel.map((n: Int32): Int32 => n + box.items.length as Int32).to_list());
+    stdout.println(Parallel.each(list, (n: Int32): Int32 => n + text.length as Int32));
+    inmut held = list.clone();
+    stdout.println(Thread.run((): Int32 => held.length as Int32));
+    mut fixed: List<Int32> = [7, 8];
+    stdout.println(Thread.run((): Int32 => fixed[0] + fixed[1]));
+
+    mut numbers: Array<Int32> = [1, 2, 3];
+    mut seen: Set<Int32> = Set<Int32>();
+    seen.add(7);
+    stdout.println(parallel { numbers.length + seen.length });
+    stdout.println(Thread.run((): Int32 => numbers[0] + seen.length as Int32));
+    numbers[0] = 10;
+    seen.add(8);
+    stdout.println("{numbers} {seen.length}");
+
+    // Once the region or the thread has ended the values are writable again.
+    fixed.add(9);
+    stdout.println(fixed);
+    list.add(9);
+    box.items.add(9);
+    text = "changed";
+    stdout.println(shape);
+    stdout.println("{list} {box.items} {text}");
+}
+
+main();

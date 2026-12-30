@@ -4,22 +4,22 @@ import { stdout } from std.io;
 fn main(): Void {
     // Growth and removal keep insertion order.
     inmut numbers: Map<Int64, Int64> = Map();
-    for mut i: Int64 = 0; i < 2000; i ++ {
-        numbers.set(i,(numbers.get(i) ?? 0) + i);
+    for mut i: Int64 = 0; i < 2000; i++ {
+        numbers.set(i, (numbers.get(i) ?? 0) + i);
     }
-    for mut i: Int64 = 0; i < 2000; i ++ {
+    for mut i: Int64 = 0; i < 2000; i++ {
         if i % 500 != 7 {
             _ = numbers.remove(i);
         }
     }
-    numbers.set(7,(numbers.get(7) ?? 0) + 1);
-    numbers.set(3,(numbers.get(3) ?? 100) + 1);
+    numbers.set(7, (numbers.get(7) ?? 0) + 1);
+    numbers.set(3, (numbers.get(3) ?? 100) + 1);
     stdout.println(numbers.length, numbers.keys(), numbers.values());
 
     // Text keys, short and long, are equal by content.
     inmut words: Map<String, Int64> = Map();
     words.set("é", 1);
-    words.set("e\u{301}",(words.get("e\u{301}") ?? 0) + 1);
+    words.set("e\u{301}", (words.get("e\u{301}") ?? 0) + 1);
     words.set("a key longer than sixteen bytes", 3);
     words.set("a key longer than " + "sixteen bytes", 4);
     words.set("", 5);

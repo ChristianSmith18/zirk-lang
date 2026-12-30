@@ -1,0 +1,43 @@
+import { stdout } from std.io;
+
+enum Color { Red, Green }
+
+class Box {
+    public n: Int32 = 1;
+    public items: List<Int32> = List();
+    public next: Box? = null;
+    public text: String = "t";
+
+    bump(by: Int32): Box { this.n += by; return this; }
+}
+
+fn make(): Box { stdout.println("make"); return Box(); }
+fn maybe(): Box? { stdout.println("maybe"); return Box(); }
+fn nothing(): Box? { stdout.println("nothing"); return null; }
+fn index(): Int32 { stdout.println("index"); return 0; }
+fn one(): Int32 { stdout.println("one"); return 1; }
+fn color(): Color { stdout.println("color"); return Color.Green; }
+fn twice(n: Int32): Int32 { return n * 2; }
+
+make().n += one();
+make().n = one();
+make().n++;
+make().text += "x";
+make().items.add(one());
+stdout.println(make().items.length);
+stdout.println(make().bump(one()).n);
+stdout.println(make().text.length);
+stdout.println(maybe()?.n);
+stdout.println(maybe()?.bump(one())?.n);
+stdout.println(nothing()?.n ?? one());
+stdout.println((maybe() ?? make()).n);
+stdout.println(color().name);
+stdout.println(color().value);
+stdout.println(color().to_string());
+stdout.println(color() == Color.Red);
+match color() { Color.Green => stdout.println("green"), _ => stdout.println("other") }
+match make().n { 1 => stdout.println("uno"), _ => stdout.println("other") }
+stdout.println(one() |> twice);
+stdout.println("{make().n} {make().text}");
+stdout.println(make().type);
+stdout.println(make().n.to_string());

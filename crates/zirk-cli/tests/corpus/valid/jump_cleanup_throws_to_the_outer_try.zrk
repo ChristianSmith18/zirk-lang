@@ -1,0 +1,24 @@
+import { println } from std.io::stdout;
+
+// What a `finally` throws while a jump leaves it reaches the `try` outside the loop.
+fn c(): Void {
+    try {
+        for i in 0 .. 2 {
+            try { break; } finally { mut z: Int32 = 0; _ = 1 % z; }
+        }
+        println("wrong");
+    } catch DivisionByZeroError(e) { println("caught c"); }
+}
+fn d(): Int32 {
+    mut total: Int32 = 0;
+    for i in 0 .. 3 {
+        try {
+            for j in 0 .. 2 {
+                try { continue; } finally { mut z: Int32 = 0; if i == 1 { _ = 1 % z; } total += 1; }
+            }
+        } catch DivisionByZeroError(e) { total += 100; } finally { total += 1000; }
+    }
+    return total;
+}
+c();
+println(d());

@@ -80,6 +80,17 @@ review `zirk.lock`. The logical import path and package API do not change.
 Normal `install`, `check`, and `build` keep the pinned version, registry
 identity, digest, and signing-key ID.
 
+## Dependencies named by a path
+
+An artifact carries only the package's own files. `zirk package create` and
+`zirk publish` warn about each dependency the package names by a path:
+
+- a `.zpkg` path works for a consumer whose own manifest declares that
+  package with the same `from`;
+- a directory path cannot be resolved from the artifact, so `zirk install`
+  refuses the artifact. Name a `.zpkg` instead, or publish the dependency and
+  declare it from a registry or Git.
+
 ---
 
 **Previous:** [← Lockfile Verification](06-lockfile-verification.md) · **Next:** [ Native Dependencies](08-native-dependencies.md)

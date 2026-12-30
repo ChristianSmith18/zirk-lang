@@ -2,6 +2,9 @@
 
 Several alternatives can share behavior when the pattern grammar groups them into one branch.
 
+> **Implementation status:** grouped alternatives are not available yet, with
+> commas or with `|`. Write one arm per pattern.
+
 ```zirk
 match status_code {
     200, 201, 204 => handle_success();

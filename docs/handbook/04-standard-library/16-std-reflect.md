@@ -11,11 +11,29 @@ factories, accessors, or registries during decorator expansion. Generated values
 obey the same typing, visibility, compatibility, permissions, and dead-code
 rules as handwritten code.
 
-> **Implementation status:** this chapter defines the target Zirk 1.x
-> reflection boundary. Basic `type()` identity is delivered as a type-name
-> string. The `Type` object, `TypeKind`, and importable `std.reflect` package
-> remain specified only; examples below describe that target API. Descriptor
-> shapes belong to the libraries that generate them.
+> **Implementation status:** delivered in the native compiler and in the
+> interpreter. A type written with `<...>` cannot be the argument of `is`,
+> `extends` or `implements`. A generic class can neither be extended nor extend
+> another class. The older member `.type`, without parentheses,
+> still answers the type's name as a `String`. Descriptor shapes belong to the
+> libraries that generate them.
+
+## What `type()` answers
+
+| The value's static type | Answer |
+| --- | --- |
+| number, `Boolean`, `String`, `Char`, enum, tuple, collection | that type |
+| class | the class the value was built as |
+| `Object`, contract, object type | the class the value was built as, or `Object` for a plain object |
+| type parameter | decided by the type argument of that instantiation |
+| nullable, union, `Dynamic`, `Stringifiable` | rejected: narrow the value first |
+
+Inside a generic function, a type argument that is itself a union or nullable
+type answers that type. A precompiled package and the program that imports it
+each identify only their own classes: asking for the other's stops the program
+with an internal error instead of answering wrongly. So does asking a number or
+other scalar that reached `Object` through a `Stringifiable` view, which keeps
+only its text.
 
 ## Import
 
@@ -27,8 +45,8 @@ Values and declared types expose `type()` directly, so ordinary identity checks
 do not require importing a global reflection object:
 
 ```zirk
-inmut runtime_type = user.type ();
-inmut declared_type = User.type ();
+inmut runtime_type = user.type();
+inmut declared_type = User.type();
 ```
 
 `value.type()` returns the concrete runtime type. `T.type()` returns the
@@ -37,9 +55,9 @@ identity of the declared type `T`:
 ```zirk
 inmut account: Account = AdminAccount();
 
-account.type (); // AdminAccount.type()
-Account.type (); // TypeKind.Contract
-AdminAccount.type (); // TypeKind.Class
+account.type(); // AdminAccount.type()
+Account.type(); // TypeKind.Contract
+AdminAccount.type(); // TypeKind.Class
 ```
 
 This distinction supports contract-typed values without hiding their concrete
@@ -52,11 +70,11 @@ express the same identity test:
 
 ```zirk
 if user.type().is(User) {
-    stdout.println("concrete User");
+    println("concrete User");
 }
 
 if user.type() == User.type() {
-    stdout.println("same type identity");
+    println("same type identity");
 }
 ```
 
@@ -85,8 +103,8 @@ shop-api/
 the values are conceptually:
 
 ```zirk
-User.type ().name; // "User"
-User.type ().qualified_name; // "shop-api::domain.user::User"
+User.type().name; // "User"
+User.type().qualified_name; // "shop-api::domain.user::User"
 ```
 
 The qualified form is diagnostic/reflection text, not import syntax. Source
@@ -108,17 +126,17 @@ declare an explicit versioned domain name.
 
 ```zirk
 enum TypeKind {
-    Primitive;
-    Class;
-    AbstractClass;
-    Contract;
-    Trait;
-    Enum;
-    Tuple;
-    Union;
-    Function;
-    Collection;
-    Native;
+    Primitive,
+    Class,
+    AbstractClass,
+    Contract,
+    Trait,
+    Enum,
+    Tuple,
+    Union,
+    Function,
+    Collection,
+    Native,
 }
 ```
 
@@ -126,10 +144,10 @@ The compiler derives the case from the declaration and constructed type; an
 application does not instantiate or assign a kind manually:
 
 ```zirk
-User.type ().kind; // TypeKind.Class
-Repository.type ().kind; // TypeKind.Contract
-Point.type ().kind; // TypeKind.Tuple
-Status.type ().kind; // TypeKind.Enum
+User.type().kind; // TypeKind.Class
+Repository.type().kind; // TypeKind.Contract
+Point.type().kind; // TypeKind.Tuple
+Status.type().kind; // TypeKind.Enum
 ```
 
 Classification is intentionally broad. It is useful for diagnostics, tooling,
@@ -141,11 +159,13 @@ contracts or pattern matching over application values.
 Constructed generic types preserve their arguments:
 
 ```zirk
-List<String>.type() != List<Int>.type();
+mut names: List<String> = List();
+mut numbers: List<Int> = List();
+names.type() != numbers.type();
 
-inmut list_type = List<String>.type();
-list_type.is_generic;                  // true
-list_type.generic_arguments[0];        // String.type()
+inmut list_type = names.type();
+list_type.is_generic; // true
+list_type.generic_arguments[0]; // String.type()
 ```
 
 `generic_arguments` is an immutable list of `Type` values in declaration order.
@@ -163,11 +183,11 @@ system:
 
 ```zirk
 if user.type().implements(Serializable) {
-    stdout.println("serializable contract");
+    println("serializable contract");
 }
 
 if AdminAccount.type().extends(BaseAccount) {
-    stdout.println("class inheritance");
+    println("class inheritance");
 }
 ```
 
@@ -183,7 +203,7 @@ Reflection observes identity; casts perform checked conversion or narrowing:
 ```zirk
 if value.type().is(User) {
     inmut user = value as User;
-    stdout.println(user.name);
+    println(user.name);
 }
 ```
 

@@ -352,4 +352,4 @@ by focused browser tests.
 
 ---
 
-**Previous:** [← std.io](02-std-io.md) · **Next:** [std.path →](04-std-path.md)
+**Previous:** [← std.terminal](02a-std-terminal.md) · **Next:** [std.path →](04-std-path.md)

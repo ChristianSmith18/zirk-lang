@@ -579,11 +579,15 @@ fn check_isolated_source(
     let uses_pipeline = sources
         .files()
         .any(|(_, source)| zirk_sema::stdlib::uses_collection_pipeline(source.text()));
+    let uses_reflect = sources
+        .files()
+        .any(|(_, source)| zirk_sema::stdlib::uses_reflect(source.text()));
     let (standard_packages, standard_modules) = bundled_standard_sources(
         &mut sources,
         &mut sink,
         &program.imports,
         uses_pipeline,
+        uses_reflect,
         isolated,
     );
     if isolated.is_empty() {
@@ -624,6 +628,16 @@ fn check_isolated_source(
     program.modules.extend(standard_modules);
     if sink.has_errors() {
         return (None, sink);
+    }
+    // Top-level statements run in order from a generated entry point, as they
+    // do natively. A file that has none starts at its `main`.
+    if !program.body.is_empty() {
+        let (function, call) =
+            zirk_ast::module_initializer(std::mem::take(&mut program.body), program.span);
+        program.functions.push(function);
+        program
+            .functions
+            .push(zirk_ast::entry_point(vec![call], program.span));
     }
     let expanded = zirk_decorators::expand(&mut sources, &program, &mut sink);
     attach_browser_package_origins(packages, &sources, &mut sink);
@@ -926,6 +940,7 @@ fn bundled_standard_sources(
     sink: &mut DiagnosticSink,
     imports: &[zirk_ast::ImportDecl],
     uses_pipeline: bool,
+    uses_reflect: bool,
     isolated: &IsolatedNames,
 ) -> (Vec<zirk_ast::Program>, Vec<ModuleDecl>) {
     let mut required_packages = std::collections::HashSet::from(["io".to_string()]);
@@ -975,109 +990,75 @@ fn bundled_standard_sources(
     if uses_pipeline {
         required_packages.insert("collections".into());
     }
+    if uses_reflect {
+        required_packages.insert("reflect".into());
+    }
     let packages = [
         (
             "collections",
-            include_str!("../../../stdlib/std/collections/package.zrk"),
-            vec![(
-                "pipeline",
-                include_str!("../../../stdlib/std/collections/pipeline.zrk"),
-            )],
+            bundled_text("collections/package.zrk"),
+            vec![("pipeline", bundled_text("collections/pipeline.zrk"))],
         ),
         (
             "io",
-            include_str!("../../../stdlib/std/io/package.zrk"),
+            bundled_text("io/package.zrk"),
             vec![
-                ("stdin", include_str!("../../../stdlib/std/io/stdin.zrk")),
-                ("stdout", include_str!("../../../stdlib/std/io/stdout.zrk")),
-                ("stderr", include_str!("../../../stdlib/std/io/stderr.zrk")),
+                ("stdin", bundled_text("io/stdin.zrk")),
+                ("stdout", bundled_text("io/stdout.zrk")),
+                ("stderr", bundled_text("io/stderr.zrk")),
             ],
         ),
         (
             "environment",
-            include_str!("../../../stdlib/std/environment/package.zrk"),
-            vec![(
-                "environment",
-                include_str!("../../../stdlib/std/environment/environment.zrk"),
-            )],
+            bundled_text("environment/package.zrk"),
+            vec![("environment", bundled_text("environment/environment.zrk"))],
         ),
         (
             "fs",
-            include_str!("../../../stdlib/std/fs/package.zrk"),
-            vec![("fs", include_str!("../../../stdlib/std/fs/fs.zrk"))],
+            bundled_text("fs/package.zrk"),
+            vec![("fs", bundled_text("fs/fs.zrk"))],
         ),
         (
             "http",
-            include_str!("../../../stdlib/std/http/package.zrk"),
-            vec![("http", include_str!("../../../stdlib/std/http/http.zrk"))],
+            bundled_text("http/package.zrk"),
+            vec![("http", bundled_text("http/http.zrk"))],
         ),
         (
             "json",
-            include_str!("../../../stdlib/std/json/package.zrk"),
-            vec![("json", include_str!("../../../stdlib/std/json/json.zrk"))],
+            bundled_text("json/package.zrk"),
+            vec![("json", bundled_text("json/json.zrk"))],
         ),
         (
             "net",
-            include_str!("../../../stdlib/std/net/package.zrk"),
+            bundled_text("net/package.zrk"),
             vec![
-                ("tcp", include_str!("../../../stdlib/std/net/tcp.zrk")),
-                ("dns", include_str!("../../../stdlib/std/net/dns.zrk")),
-                (
-                    "address",
-                    include_str!("../../../stdlib/std/net/address.zrk"),
-                ),
-                ("tls", include_str!("../../../stdlib/std/net/tls.zrk")),
-                ("udp", include_str!("../../../stdlib/std/net/udp.zrk")),
-                ("local", include_str!("../../../stdlib/std/net/local.zrk")),
-                (
-                    "options",
-                    include_str!("../../../stdlib/std/net/options.zrk"),
-                ),
-                ("cause", include_str!("../../../stdlib/std/net/cause.zrk")),
-                (
-                    "interfaces",
-                    include_str!("../../../stdlib/std/net/interfaces.zrk"),
-                ),
+                ("tcp", bundled_text("net/tcp.zrk")),
+                ("dns", bundled_text("net/dns.zrk")),
+                ("address", bundled_text("net/address.zrk")),
+                ("tls", bundled_text("net/tls.zrk")),
+                ("udp", bundled_text("net/udp.zrk")),
+                ("local", bundled_text("net/local.zrk")),
+                ("options", bundled_text("net/options.zrk")),
+                ("cause", bundled_text("net/cause.zrk")),
+                ("interfaces", bundled_text("net/interfaces.zrk")),
             ],
         ),
         (
             "path",
-            include_str!("../../../stdlib/std/path/package.zrk"),
-            vec![("path", include_str!("../../../stdlib/std/path/path.zrk"))],
+            bundled_text("path/package.zrk"),
+            vec![("path", bundled_text("path/path.zrk"))],
         ),
         (
             "terminal",
-            include_str!("../../../stdlib/std/terminal/package.zrk"),
-            vec![(
-                "terminal",
-                include_str!("../../../stdlib/std/terminal/terminal.zrk"),
-            )],
+            bundled_text("terminal/package.zrk"),
+            vec![("terminal", bundled_text("terminal/terminal.zrk"))],
         ),
-        (
-            "time",
-            include_str!("../../../stdlib/std/time/package.zrk"),
-            Vec::new(),
-        ),
-        (
-            "process",
-            include_str!("../../../stdlib/std/process/package.zrk"),
-            vec![],
-        ),
-        (
-            "sync",
-            include_str!("../../../stdlib/std/sync/package.zrk"),
-            vec![],
-        ),
-        (
-            "system",
-            include_str!("../../../stdlib/std/system/package.zrk"),
-            vec![],
-        ),
-        (
-            "testing",
-            include_str!("../../../stdlib/std/testing/package.zrk"),
-            vec![],
-        ),
+        ("time", bundled_text("time/package.zrk"), Vec::new()),
+        ("reflect", bundled_text("reflect/package.zrk"), vec![]),
+        ("process", bundled_text("process/package.zrk"), vec![]),
+        ("sync", bundled_text("sync/package.zrk"), vec![]),
+        ("system", bundled_text("system/package.zrk"), vec![]),
+        ("testing", bundled_text("testing/package.zrk"), vec![]),
     ];
 
     let mut package_programs = Vec::with_capacity(packages.len());
@@ -1101,10 +1082,7 @@ fn bundled_standard_sources(
 
         let mut package_modules = package_modules;
         if package == "json" && json_stream {
-            package_modules.push((
-                "stream",
-                include_str!("../../../stdlib/std/json/stream.zrk"),
-            ));
+            package_modules.push(("stream", bundled_text("json/stream.zrk")));
         }
         for (name, source) in package_modules {
             let module_path = format!("/stdlib/std/{package}/{name}.zrk");
@@ -1128,6 +1106,11 @@ fn bundled_standard_sources(
     (package_programs, modules)
 }
 
+/// A file of the library that travels inside the toolchain.
+fn bundled_text(relative: &str) -> &'static str {
+    zirk_sema::bundled::source(relative).expect("the toolchain carries this file")
+}
+
 fn add_bundled_source(
     sources: &mut SourceMap,
     path: String,
@@ -1144,18 +1127,6 @@ fn add_bundled_source(
         package_root: package_root.into(),
     });
     sources.add(file)
-}
-
-fn bundled_standard_source_ids(sources: &SourceMap) -> Vec<zirk_diagnostics::FileId> {
-    sources
-        .files()
-        .filter_map(|(id, source)| {
-            source
-                .identity()
-                .is_some_and(|identity| identity.package.starts_with("std."))
-                .then_some(id)
-        })
-        .collect()
 }
 
 fn portable_module_target(source_file: &str, source_path: &str) -> Option<String> {
@@ -1216,6 +1187,11 @@ fn verify_browser_package_graph(
             return Err(
                 "browser package graph has duplicate or incomplete package identities".into(),
             );
+        }
+        // These names identify the program and the standard library, whose
+        // authority a package must never take.
+        if package.package == "local" || package.package.starts_with("std.") {
+            return Err("browser package graph names a reserved package".into());
         }
     }
     let mut trust_roots = std::collections::BTreeMap::new();
@@ -1681,14 +1657,13 @@ pub fn run(request: contract::Request) -> contract::Response {
         response.completion = None;
         return response;
     }
-    if module.function("main").is_none() {
+    if module.function("main").is_none() && module.function(zirk_ir::ENTRYPOINT).is_none() {
         response.failure = Some(Failure {
             kind: FailureKind::Capability,
             code: "ZB004".into(),
-            message: "file-body entrypoints are unavailable in the browser runtime".into(),
+            message: "the program has no statement to run and no `main`".into(),
             limit: None,
         });
-        response.completion = None;
         return response;
     }
     let limits = zirk_interpreter::InterpreterLimits {
@@ -1709,7 +1684,7 @@ pub fn run(request: contract::Request) -> contract::Response {
         response.completion = None;
         return response;
     };
-    interpreter.set_bundled_standard_sources(bundled_standard_source_ids(&frontend.sources));
+    interpreter.set_bundled_standard_sources(frontend.sources.standard_library_files());
     let trace_limits = trace_options.as_ref().map(|options| {
         let defaults = zirk_interpreter::TraceLimits::DEFAULT;
         zirk_interpreter::TraceLimits {
@@ -1890,7 +1865,7 @@ async fn run_with_fetch_async(
         response.completion = None;
         return response;
     };
-    let standard_sources = bundled_standard_source_ids(&frontend.sources);
+    let standard_sources = frontend.sources.standard_library_files();
     let module = zirk_ir::lower_for_host(&frontend.program, &frontend.checked);
     if zirk_ir::verify(&module).is_err() {
         response.failure = Some(Failure {
@@ -2409,8 +2384,8 @@ fn diagnostic_start(source: &str, location: &zirk_diagnostics::Location) -> u32 
 #[cfg(test)]
 mod tests {
     use super::{
-        API_VERSION, BrowserApi, bundled_standard_source_ids, check, check_source, format,
-        preflight_encoded_package_lengths, run, verify_browser_package_graph,
+        API_VERSION, BrowserApi, check, check_source, format, preflight_encoded_package_lengths,
+        run, verify_browser_package_graph,
     };
     use crate::contract::{FailureKind, Limits, Request};
 
@@ -2536,6 +2511,40 @@ mod tests {
             verify_browser_package_graph(Some(&graph)).unwrap_err(),
             "package artifact is not valid base64"
         );
+    }
+
+    #[test]
+    fn package_graph_rejects_reserved_package_names() {
+        for name in ["std.io", "std.anything", "local"] {
+            let graph = crate::contract::PackageGraph {
+                schema_version: 1,
+                packages: vec![crate::contract::PackageArtifactInput {
+                    package: name.into(),
+                    version: "1.0.0".into(),
+                    artifact_base64: "".into(),
+                    signature: crate::contract::PackageSignature {
+                        schema_version: 1,
+                        registry_identity: "https://packages.example.test".into(),
+                        package: name.into(),
+                        version: "1.0.0".into(),
+                        artifact_digest: String::new(),
+                        signing_key_id: "fixture".into(),
+                        signature: String::new(),
+                    },
+                    lock: crate::contract::PackageLockBinding {
+                        registry_identity: "https://packages.example.test".into(),
+                        version: "1.0.0".into(),
+                        artifact_digest: String::new(),
+                        signing_key_id: "fixture".into(),
+                    },
+                }],
+                trust_roots: Vec::new(),
+            };
+            assert_eq!(
+                verify_browser_package_graph(Some(&graph)).unwrap_err(),
+                "browser package graph names a reserved package"
+            );
+        }
     }
 
     #[test]
@@ -3068,7 +3077,7 @@ mod tests {
             diagnostics.diagnostics()
         );
         let frontend = frontend.expect("valid HTTP fixture");
-        let standard_sources = bundled_standard_source_ids(&frontend.sources);
+        let standard_sources = frontend.sources.standard_library_files();
         let module = zirk_ir::lower(&frontend.program, &frontend.checked);
         let mut interpreter = zirk_interpreter::Interpreter::new(
             &module,
@@ -3205,7 +3214,7 @@ mod tests {
             diagnostics.diagnostics()
         );
         let frontend = frontend.expect("valid HTTP request fixture");
-        let standard_sources = bundled_standard_source_ids(&frontend.sources);
+        let standard_sources = frontend.sources.standard_library_files();
         let module = zirk_ir::lower(&frontend.program, &frontend.checked);
         let mut interpreter = zirk_interpreter::Interpreter::new(
             &module,
@@ -3270,7 +3279,7 @@ fn main(): Void {
             diagnostics.diagnostics()
         );
         let frontend = frontend.expect("valid HTTP convenience fixture");
-        let standard_sources = bundled_standard_source_ids(&frontend.sources);
+        let standard_sources = frontend.sources.standard_library_files();
         let module = zirk_ir::lower(&frontend.program, &frontend.checked);
         let mut interpreter = zirk_interpreter::Interpreter::new(
             &module,
@@ -4148,7 +4157,7 @@ fn main(): Void {
             zirk_interpreter::InterpreterLimits::default(),
         )
         .expect("compatible fixture");
-        interpreter.set_bundled_standard_sources(bundled_standard_source_ids(&frontend.sources));
+        interpreter.set_bundled_standard_sources(frontend.sources.standard_library_files());
         let mut host = zirk_interpreter::CapturedHost::default();
         let result = interpreter.run_main_with_host(&mut host);
         assert!(matches!(
@@ -4221,8 +4230,7 @@ fn main(): Void {
                 zirk_interpreter::InterpreterLimits::default(),
             )
             .unwrap();
-            interpreter
-                .set_bundled_standard_sources(bundled_standard_source_ids(&frontend.sources));
+            interpreter.set_bundled_standard_sources(frontend.sources.standard_library_files());
             let mut host = zirk_interpreter::CapturedHost::default();
             let host_result = interpreter.run_main_with_host(&mut host);
             let browser = run(Request {
@@ -4425,7 +4433,7 @@ main();
             diagnostics.diagnostics()
         );
         let frontend = frontend.expect("valid secret fixture");
-        let standard_sources = bundled_standard_source_ids(&frontend.sources);
+        let standard_sources = frontend.sources.standard_library_files();
         let module = zirk_ir::lower(&frontend.program, &frontend.checked);
         let mut interpreter = zirk_interpreter::Interpreter::new(
             &module,
@@ -4435,7 +4443,7 @@ main();
         interpreter.set_bundled_standard_sources(standard_sources);
         let mut host = zirk_interpreter::CapturedHost::default();
         interpreter
-            .prepare_main_for_debug(&host)
+            .prepare_main_for_debug(&mut host)
             .expect("the fixture can be debugged");
         let mut secret_frames = 0;
         for _ in 0..20_000 {

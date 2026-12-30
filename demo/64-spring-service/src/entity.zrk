@@ -5,11 +5,11 @@ class PersistenceFieldDescriptor {
         public codec: String,
         public key: Boolean,
         public relation: String,
-    ) {}
+    ) { }
 }
 
 class PersistenceConstraintDescriptor {
-    construct(public name: String, public kind: String, public fields: Array<String>) {}
+    construct(public name: String, public kind: String, public fields: Array<String>) { }
 }
 
 class PersistenceDescriptor {
@@ -18,7 +18,7 @@ class PersistenceDescriptor {
         public table: String,
         public fields: List<PersistenceFieldDescriptor>,
         public constraints: List<PersistenceConstraintDescriptor>,
-    ) {}
+    ) { }
 }
 
 fn user_fields(): List<PersistenceFieldDescriptor> {
@@ -43,7 +43,7 @@ fn dec Entity(table: String) {
                     PersistenceDescriptor(target.name, table, user_fields(), user_constraints()),
                 );
             }
-            _ => {}
+            _ => { }
         }
     }
 }

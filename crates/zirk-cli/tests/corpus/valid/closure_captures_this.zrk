@@ -10,7 +10,7 @@ class Counter {
 
     makeAdder(): Int32 {
         mut extra: Int32 = 100;
-        inmut add =(n: Int32): Int32 => n + this.value + extra;
+        inmut add = (n: Int32): Int32 => n + this.value + extra;
         return add(1);
     }
 }

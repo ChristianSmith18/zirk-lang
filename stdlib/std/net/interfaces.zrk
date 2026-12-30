@@ -31,9 +31,16 @@ share class NetworkInterfaceAddress {
     address: IPAddress;
     prefix_length: UInt8;
     scope_id: UInt32?;
-    construct(name: String, index: UInt32?, status: NetworkInterfaceStatus,
-        is_loopback: Boolean, is_point_to_point: Boolean, address: IPAddress,
-        prefix_length: UInt8, scope_id: UInt32?) {
+    construct(
+        name: String,
+        index: UInt32?,
+        status: NetworkInterfaceStatus,
+        is_loopback: Boolean,
+        is_point_to_point: Boolean,
+        address: IPAddress,
+        prefix_length: UInt8,
+        scope_id: UInt32?,
+    ) {
         this.name = name;
         this.index = index;
         this.status = status;
@@ -69,7 +76,9 @@ share class NetworkInterfaces {
         };
     }
 
-    private static decode(row: List<String>): Result<NetworkInterfaceAddress, NetworkInterfaceError> {
+    private static decode(
+        row: List<String>,
+    ): Result<NetworkInterfaceAddress, NetworkInterfaceError> {
         if row.length != 8 { return NetworkInterfaces.decode_error(NetworkInterfaceError.InvalidMetadata); }
         return match NetworkInterfaces.parse_optional_u32(row[1]) {
             Error(error) => NetworkInterfaces.decode_error(error);
@@ -105,7 +114,9 @@ share class NetworkInterfaces {
         };
     }
 
-    private static parse_status(text: String): Result<NetworkInterfaceStatus, NetworkInterfaceError> {
+    private static parse_status(
+        text: String,
+    ): Result<NetworkInterfaceStatus, NetworkInterfaceError> {
         return match text {
             "up" => NetworkInterfaces.status_ok(NetworkInterfaceStatus.Up);
             "down" => NetworkInterfaces.status_ok(NetworkInterfaceStatus.Down);
@@ -129,37 +140,55 @@ share class NetworkInterfaces {
     private static snapshot_native(): Result<List<List<String>>, NetworkInterfaceError> {
         return NetworkInterfaces.snapshot_native_error(NetworkInterfaceError.PermissionDenied);
     }
-    private static snapshot_ok(value: List<NetworkInterfaceAddress>): Result<List<NetworkInterfaceAddress>, NetworkInterfaceError> {
+    private static snapshot_ok(
+        value: List<NetworkInterfaceAddress>,
+    ): Result<List<NetworkInterfaceAddress>, NetworkInterfaceError> {
         return Ok<List<NetworkInterfaceAddress>, NetworkInterfaceError>(value);
     }
-    private static snapshot_error(error: NetworkInterfaceError): Result<List<NetworkInterfaceAddress>, NetworkInterfaceError> {
+    private static snapshot_error(
+        error: NetworkInterfaceError,
+    ): Result<List<NetworkInterfaceAddress>, NetworkInterfaceError> {
         return Error<List<NetworkInterfaceAddress>, NetworkInterfaceError>(error);
     }
-    private static snapshot_native_error(error: NetworkInterfaceError): Result<List<List<String>>, NetworkInterfaceError> {
+    private static snapshot_native_error(
+        error: NetworkInterfaceError,
+    ): Result<List<List<String>>, NetworkInterfaceError> {
         return Error<List<List<String>>, NetworkInterfaceError>(error);
     }
-    private static decode_ok(value: NetworkInterfaceAddress): Result<NetworkInterfaceAddress, NetworkInterfaceError> {
+    private static decode_ok(
+        value: NetworkInterfaceAddress,
+    ): Result<NetworkInterfaceAddress, NetworkInterfaceError> {
         return Ok<NetworkInterfaceAddress, NetworkInterfaceError>(value);
     }
-    private static decode_error(error: NetworkInterfaceError): Result<NetworkInterfaceAddress, NetworkInterfaceError> {
+    private static decode_error(
+        error: NetworkInterfaceError,
+    ): Result<NetworkInterfaceAddress, NetworkInterfaceError> {
         return Error<NetworkInterfaceAddress, NetworkInterfaceError>(error);
     }
     private static optional_u32_ok(value: UInt32?): Result<UInt32?, NetworkInterfaceError> {
         return Ok<UInt32?, NetworkInterfaceError>(value);
     }
-    private static optional_u32_error(error: NetworkInterfaceError): Result<UInt32?, NetworkInterfaceError> {
+    private static optional_u32_error(
+        error: NetworkInterfaceError,
+    ): Result<UInt32?, NetworkInterfaceError> {
         return Error<UInt32?, NetworkInterfaceError>(error);
     }
-    private static status_ok(value: NetworkInterfaceStatus): Result<NetworkInterfaceStatus, NetworkInterfaceError> {
+    private static status_ok(
+        value: NetworkInterfaceStatus,
+    ): Result<NetworkInterfaceStatus, NetworkInterfaceError> {
         return Ok<NetworkInterfaceStatus, NetworkInterfaceError>(value);
     }
-    private static status_error(error: NetworkInterfaceError): Result<NetworkInterfaceStatus, NetworkInterfaceError> {
+    private static status_error(
+        error: NetworkInterfaceError,
+    ): Result<NetworkInterfaceStatus, NetworkInterfaceError> {
         return Error<NetworkInterfaceStatus, NetworkInterfaceError>(error);
     }
     private static boolean_ok(value: Boolean): Result<Boolean, NetworkInterfaceError> {
         return Ok<Boolean, NetworkInterfaceError>(value);
     }
-    private static boolean_error(error: NetworkInterfaceError): Result<Boolean, NetworkInterfaceError> {
+    private static boolean_error(
+        error: NetworkInterfaceError,
+    ): Result<Boolean, NetworkInterfaceError> {
         return Error<Boolean, NetworkInterfaceError>(error);
     }
 }

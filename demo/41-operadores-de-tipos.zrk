@@ -16,7 +16,7 @@ type ProfileWithoutAge = Omit<Profile, "age">;
 type StringRecord = Record<"primary" | "backup", String>;
 
 type Element<T> = T extends Array<infer Item> ? Item : Boolean;
-type NameFromArray = Element<Array<String >>;
+type NameFromArray = Element<Array<String>>;
 type ValueOf<T> = T[keyof T];
 type ProfileFields = ValueOf<Profile>;
 

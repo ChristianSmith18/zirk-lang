@@ -603,6 +603,49 @@ fn unions_with_unlowered_payload_identities_fail_before_backend() {
 }
 
 #[test]
+fn a_piped_value_with_no_place_in_the_call_says_where_it_goes() {
+    let source = corpus("invalid").join("pipe_argument_given_twice.zrk");
+    let output = zirk("check", &source, "pipe_argument_given_twice", &[]);
+    assert_ne!(output.status, 0);
+    assert!(
+        output
+            .stderr
+            .contains("`|>` passes its left side as the first argument of this call"),
+        "{}",
+        output.stderr
+    );
+}
+
+#[test]
+fn the_longest_chain_compiles_and_a_longer_one_is_an_error() {
+    let dir = workspace("chain_limit_sources");
+    for (name, step) in [("plus", " + 1"), ("pipe", " |> inc")] {
+        for (links, compiles) in [(1_000, true), (20_000, false)] {
+            let source = dir.join(format!("{name}{links}.zrk"));
+            let program = format!(
+                "fn inc(v: Int32): Int32 {{\n    return v + 1;\n}}\n\
+                 fn main(): Void {{\n    inmut x = 0{};\n}}\nmain();\n",
+                step.repeat(links)
+            );
+            std::fs::write(&source, program).expect("write the program");
+            let output = zirk("build", &source, "chain_limit", &[]);
+            assert_eq!(
+                output.status == 0,
+                compiles,
+                "{name} x {links}: {}",
+                output.stderr
+            );
+            assert_eq!(
+                output.stderr.contains("chains more than 1000 operators"),
+                !compiles,
+                "{name} x {links}: {}",
+                output.stderr
+            );
+        }
+    }
+}
+
+#[test]
 fn a_value_that_fits_two_union_members_is_reported() {
     let source = corpus("invalid").join("union_ambiguous_member.zrk");
     let output = zirk("check", &source, "union_ambiguous_member", &[]);
@@ -1157,6 +1200,171 @@ fn a_drained_channel_list_survives_collection() {
 }
 
 #[test]
+fn a_program_nothing_can_wake_ends_with_a_fatal_error() {
+    let output = crate_of(
+        "deadlock_is_a_fatal_error",
+        &[(
+            "main.zrk",
+            r#"import { stdout } from std.io;
+
+fn pass(input: Channel<Int32>, output: Channel<Int32>): Void {
+    input.receive();
+    output.send(1);
+}
+
+mut first: Channel<Int32> = Channel(1);
+mut second: Channel<Int32> = Channel(1);
+stdout.println("start");
+try {
+    concurrent {
+        spawn pass(first, second);
+        spawn pass(second, first);
+    }
+} finally {
+    stdout.println("finally");
+}
+"#,
+        )],
+    );
+
+    assert_eq!(output.status, 70, "stderr:\n{}", output.stderr);
+    assert_eq!(normalize(&output.stdout), "start\n");
+    assert_eq!(
+        normalize(&output.stderr),
+        "fatal error: deadlock: nothing can wake the program; 3 tasks wait \
+         (1 for a `concurrent` block to end, 2 to receive from a channel)\n"
+    );
+}
+
+#[test]
+fn a_wait_that_a_timer_or_a_connection_will_end_is_not_a_deadlock() {
+    use std::io::Write;
+
+    let timer = crate_of(
+        "timer_wait_is_not_a_deadlock",
+        &[(
+            "main.zrk",
+            r#"import { stdout } from std.io;
+
+fn late(channel: Channel<Int32>): Void {
+    Timer.sleep(100ms);
+    channel.send(7);
+}
+
+fn read(channel: Channel<Int32>): Void {
+    inmut value: Int32? = channel.receive();
+    if value != null {
+        stdout.println(value);
+    }
+}
+
+mut channel: Channel<Int32> = Channel(1);
+concurrent {
+    spawn read(channel);
+    spawn late(channel);
+}
+"#,
+        )],
+    );
+    assert_eq!(timer.status, 0, "stderr:\n{}", timer.stderr);
+    assert_eq!(normalize(&timer.stdout), "7\n");
+
+    // A server waiting for its client, and a task waiting for the server.
+    let address = free_loopback_address();
+    let fixture = run_network_fixture(
+        "server_wait_is_not_a_deadlock",
+        &format!("listen: {{ addresses: [\"{address}\"]; during: runtime; }}"),
+        format!(
+            r#"import {{ TCPListener }} from std.net;
+import {{ stdout }} from std.io;
+
+fn serve(served: Channel<Int32>): Void {{
+    match TCPListener.bind("tcp://{address}") {{
+        Ok(listener) => match listener.accept() {{
+            Ok(_) => served.send(1);
+            Error(_) => served.send(2);
+        }};
+        Error(_) => served.send(3);
+    }}
+}}
+
+fn report(served: Channel<Int32>): Void {{
+    inmut how: Int32? = served.receive();
+    if how != null {{
+        stdout.println(how);
+    }}
+}}
+
+fn main(): Void {{
+    mut served: Channel<Int32> = Channel(1);
+    concurrent {{
+        spawn report(served);
+        spawn serve(served);
+    }}
+}}
+"#
+        ),
+    );
+    let child = run_command(&fixture)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let started = std::time::Instant::now();
+    let mut client = loop {
+        match std::net::TcpStream::connect(address) {
+            Ok(client) => break client,
+            Err(error) if started.elapsed() < STARTUP_TIMEOUT => {
+                assert!(listener_is_not_ready(&error), "{error}");
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(error) => panic!("the server never listened: {error}"),
+        }
+    };
+    let _ = client.write_all(b"hello");
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(normalize(&String::from_utf8_lossy(&output.stdout)), "1\n");
+}
+
+#[test]
+fn a_callback_value_that_needs_a_task_ends_with_a_fatal_error() {
+    // A callback value built elsewhere is checked when it runs.
+    let output = crate_of(
+        "callback_value_needs_a_task",
+        &[(
+            "main.zrk",
+            r#"import { stdout } from std.io;
+
+fn main(): Void {
+    mut channel: Channel<Int32> = Channel(1000);
+    inmut::strict input: List<Int32> = [1, 2, 3, 4, 5, 6, 7, 8];
+    inmut put = (v: Int32): Int32 => {
+        _ = channel.try_send(v);
+        return v;
+    };
+    inmut mapped: List<Int32> = input.parallel.map(put);
+    stdout.println(mapped.length);
+}
+"#,
+        )],
+    );
+
+    assert_eq!(output.status, 70, "stderr:\n{}", output.stderr);
+    assert!(
+        output
+            .stderr
+            .contains("fatal error: this operation needs a task"),
+        "stderr:\n{}",
+        output.stderr
+    );
+}
+
+#[test]
 fn the_parallel_examples_program_runs() {
     // `examples/parallel_examples.zrk` — the normative showcase for
     // `parallel-cpu-regions`.
@@ -1545,8 +1753,10 @@ fn the_executable_stays_small() {
     // every platform by several times over, not by a rounding error).
     #[cfg(target_os = "linux")]
     const SIZE_LIMIT: u64 = 24 * 1024 * 1024;
+    // Over half of this unoptimized program is its symbol table, which grows
+    // with every function of the runtime it reaches.
     #[cfg(not(target_os = "linux"))]
-    const SIZE_LIMIT: u64 = 5632 * 1024;
+    const SIZE_LIMIT: u64 = 6 * 1024 * 1024;
     let source = corpus("valid").join("hello.zrk");
     let dir = workspace("binary_size");
     let copied = dir.join("hello.zrk");
@@ -7661,10 +7871,10 @@ fn close_listener(listener: TLSListener): Result<Void, TLSResourceError> { retur
 fn listener_is_closed(listener: TLSListener): Boolean { return listener.is_closed(); }
 fn peer_address(stream: TLSStream): Result<String, TLSError> { return stream.peer_address(); }
 fn main(): Void {
-    mut certificate_chain: Array<Array<Byte>> = Array(1);
+    mut certificate_chain: Array<Array<Byte>> = [[]];
     mut certificate: Array<Byte> = Array(1);
     mut private_key: Array<Byte> = Array(1);
-    mut client_roots: Array<Array<Byte>> = Array(1);
+    mut client_roots: Array<Array<Byte>> = [[]];
     certificate[0] = 1 as Byte;
     private_key[0] = 1 as Byte;
     certificate_chain[0] = certificate;
@@ -8177,7 +8387,8 @@ fn bundled_http1_server_interoperates_with_independent_hyper_peer() {
         format!(
             r#"import {{ HTTPError, HTTPMethod, HTTPNext, HTTPRequest, HTTPResponse, HTTPRouteHandler, HTTPRouteParameters, HTTPRouter, HTTPServer }} from std.http;
 import {{ stdout }} from std.io;
-fn reply(_request: HTTPRequest, _parameters: HTTPRouteParameters): HTTPResponse {{
+fn reply(request: HTTPRequest, _parameters: HTTPRouteParameters): HTTPResponse {{
+    stdout.println(request);
     return HTTPResponse.from_text(200, "zirk-http1-server");
 }}
 fn main(): Void {{
@@ -8235,7 +8446,7 @@ fn main(): Void {{
             let driver = tokio::spawn(connection);
             let request = hyper::Request::builder()
                 .method(hyper::Method::GET)
-                .uri(format!("http://{address}/interop"))
+                .uri(format!("http://{address}/interop?token=hidden"))
                 .body(http_body_util::Empty::<bytes::Bytes>::new())
                 .map_err(|error| error.to_string())?;
             let response = sender
@@ -8267,7 +8478,7 @@ fn main(): Void {{
     );
     assert_eq!(
         normalize(&String::from_utf8_lossy(&output.stdout)),
-        "served\n"
+        "HTTPRequest(method: GET, target: /interop?redacted)\nserved\n"
     );
 }
 
@@ -12986,7 +13197,9 @@ fn main(): Void {
     mut queue: Queue<Item> = Queue();
     mut stack: Stack<Item> = Stack();
     mut list: List<Item> = List();
-    mut array: Array<Item> = Array(96);
+    mut seed: List<Item> = List();
+    while seed.length < 96 { seed.add(0); }
+    mut array: Array<Item> = Array(... seed);
     mut index: Int32 = 0;
     while index < 96 {
         deque.push_back(Payload("deque-" + index.to_string()));
@@ -13393,7 +13606,9 @@ fn fill(array: Array<Payload>, list: List<Payload>): Void {
     }
 }
 fn main(): Void {
-    mut array: Array<Payload> = Array(64);
+    mut seed: List<Payload> = List();
+    while seed.length < 64 { seed.add(Payload(0)); }
+    mut array: Array<Payload> = Array(... seed);
     mut list: List<Payload> = List();
     fill(array, list);
     mut churn_index: Int32 = 0;
@@ -19673,6 +19888,15 @@ fn edit_precompiled_dependency(
     home: &Path,
     edit: impl FnOnce(&mut serde_json::Value, &mut String),
 ) {
+    expect_success(&install_edited_dependency(root, home, edit));
+}
+
+/// The same, for an edit that may make the install fail.
+fn install_edited_dependency(
+    root: &Path,
+    home: &Path,
+    edit: impl FnOnce(&mut serde_json::Value, &mut String),
+) -> std::process::Output {
     let artifact = zirk_cli::zpkg::decode(&std::fs::read(root.join("pre.zpkg")).unwrap()).unwrap();
     let mut envelope: serde_json::Value =
         serde_json::from_slice(&artifact.entries["portable.ir.json"]).unwrap();
@@ -19701,7 +19925,66 @@ fn edit_precompiled_dependency(
         .unwrap()
         .replace("path:../pre.zpkg", "path:../edited.zpkg");
     std::fs::write(&app, source).unwrap();
-    expect_success(&run_zirk(&root.join("app"), home, &["install"]));
+    run_zirk(&root.join("app"), home, &["install"])
+}
+
+/// A precompiled module answers `type()` for its own classes, and its class
+/// lookup takes nothing but an object.
+#[test]
+fn a_precompiled_package_identifies_only_objects() {
+    let (root, home) = precompiled_package_fixture(
+        "precompiled_type_identity",
+        "",
+        "import { Type } from std.reflect;\nclass Hidden { }\nshare fn name(): String { inmut held: Object = Hidden(); return held.type().name; }\n",
+        "import { name } from acme.pre;\nimport { stdout } from std.io;\nstdout.println(name());\n",
+    );
+    let output = run_zirk(&root.join("app"), &home, &["run", "."]);
+    expect_success(&output);
+    assert_eq!(
+        normalize(&String::from_utf8_lossy(&output.stdout)),
+        "Hidden\n"
+    );
+
+    // Turn what the lookup reads into a number.
+    let output = install_edited_dependency(&root, &home, |envelope, _| {
+        let mut edited = 0;
+        for function in envelope["module"]["functions"].as_array_mut().unwrap() {
+            let Some(number) = function["blocks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .flat_map(|block| block["instructions"].as_array().unwrap())
+                .find(|instruction| instruction["kind"].get("ConstInt").is_some())
+                .cloned()
+            else {
+                continue;
+            };
+            for block in function["blocks"].as_array_mut().unwrap() {
+                let instructions = block["instructions"].as_array_mut().unwrap();
+                let Some(read) = instructions
+                    .iter()
+                    .find_map(|it| it["kind"].get("ClassIndex"))
+                    .map(|lookup| lookup["object"].clone())
+                else {
+                    continue;
+                };
+                for instruction in instructions.iter_mut() {
+                    if instruction["result"] == read {
+                        instruction["kind"] = number["kind"].clone();
+                        instruction["ty"] = number["ty"].clone();
+                        edited += 1;
+                    }
+                }
+            }
+        }
+        assert!(edited > 0, "the package has no class lookup to edit");
+    });
+    assert!(!output.status.success());
+    let errors = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        errors.contains("neither an object nor a contract"),
+        "{errors}"
+    );
 }
 
 /// The functions raising native failures are named per module, so two
@@ -25635,4 +25918,158 @@ fn json_reads_each_list_element_as_its_own_type_through_collections() {
     let expected = std::fs::read_to_string(corpus("valid").join("json_list_fields.out"))
         .expect("expected output");
     assert_eq!(normalize(&output.stdout), normalize(&expected));
+}
+
+#[test]
+fn an_enum_of_a_thousand_variants_builds_and_runs_in_both_profiles() {
+    let variants = (0..1000).map(|i| format!("V{i}")).collect::<Vec<_>>();
+    let arms = variants
+        .iter()
+        .enumerate()
+        .map(|(i, variant)| format!("        E.{variant} => {i};\n"))
+        .collect::<String>();
+    let program = format!(
+        "import {{ stdout }} from std.io;\n\
+         enum E {{ {} }}\n\
+         fn index(e: E): Int32 {{\n    return match e {{\n{arms}    }};\n}}\n\
+         fn main(): Void {{\n    inmut a = E.V7;\n    inmut b = E.V999;\n    \
+         stdout.println(a == b);\n    stdout.println(a == E.V7);\n    \
+         stdout.println(index(a) + index(b));\n}}\n",
+        variants.join(", ")
+    );
+    let dir = workspace("thousand_variants_source");
+    let source = dir.join("variants.zrk");
+    std::fs::write(&source, program).expect("write the program");
+    for (name, extra) in [
+        ("thousand_variants_debug", &[][..]),
+        ("thousand_variants_release", &["--release"][..]),
+    ] {
+        let output = zirk("run", &source, name, extra);
+        assert_eq!(output.status, 0, "{name}: {}", output.stderr);
+        assert_eq!(normalize(&output.stdout), "false\ntrue\n1006\n", "{name}");
+    }
+}
+
+// The program is not in the corpus: a union read through a view is rooted slot
+// by slot in a release build, and the list of such corpus programs may only
+// shrink. The interpreter has no `Mutex`.
+#[test]
+fn a_union_held_by_a_mutex_is_read_inside_with_while_collecting() {
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/views/mutex_union_in_with.zrk");
+    for (name, extra) in [
+        ("mutex_union_in_with", &[][..]),
+        ("mutex_union_in_with_release", &["--release"][..]),
+    ] {
+        let output = zirk_with_runtime_env(
+            "run",
+            &source,
+            name,
+            "mutex_union_in_with.zrk",
+            extra,
+            &COLLECT_ALWAYS,
+        );
+        assert_eq!(output.status, 0, "{name}\nstderr:\n{}", output.stderr);
+        assert_eq!(
+            normalize(&output.stdout),
+            include_str!("views/mutex_union_in_with.out"),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn a_service_that_throws_is_reported_exactly_once() {
+    let failures = "failed while running\nfailed while stopping\n";
+    for profile in [&[][..], &["--release"][..]] {
+        for (fixture, stdout, reports) in [
+            ("service_failure_reaches_handler", failures, &[][..]),
+            (
+                "service_failure_default_report",
+                "",
+                &[
+                    "service 1 failed: Failure: failed while running",
+                    "service 0 failed: Failure: failed while stopping",
+                ][..],
+            ),
+            (
+                "service_failure_handler_throws",
+                failures,
+                &[
+                    "background error handler failed for service 1: ",
+                    "background error handler failed for service 0: ",
+                ][..],
+            ),
+            (
+                "service_returns_after_ready",
+                "service returned after it was ready\n",
+                &[][..],
+            ),
+            (
+                "service_returns_default_report",
+                "",
+                &["service 0 failed: ServiceLifecycleError: service returned after it was ready"][..],
+            ),
+            (
+                "service_returns_before_ready",
+                "service returned before it was ready\n",
+                &[][..],
+            ),
+            (
+                "service_throws_before_ready",
+                "failed before ready\n",
+                &[][..],
+            ),
+            (
+                "background_failure_default_report",
+                "",
+                &["failed: Failure: failed in the background"][..],
+            ),
+        ] {
+            let source = corpus("valid").join(format!("{fixture}.zrk"));
+            let output = zirk("run", &source, fixture, profile);
+            assert_eq!(output.status, 0, "{fixture}: {}", output.stderr);
+            assert_eq!(normalize(&output.stdout), stdout, "{fixture}");
+            // A warning may quote the source, so only the runtime's own
+            // reports are counted.
+            assert_eq!(
+                output
+                    .stderr
+                    .lines()
+                    .filter(|line| line.starts_with("service ") || line.starts_with("background "))
+                    .count(),
+                reports.len(),
+                "{fixture}: {}",
+                output.stderr
+            );
+            for report in reports {
+                assert_eq!(
+                    output.stderr.matches(report).count(),
+                    1,
+                    "{fixture}: {}",
+                    output.stderr
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_chain_of_25_optional_calls_costs_what_its_links_cost() {
+    // Kept out of the corpus: the browser runner's threads have small stacks.
+    let source = format!(
+        "import {{ stdout }} from std.io;\n\
+         class Node {{\n\
+         public construct() {{ }}\n\
+         public next(): Node? {{ return this; }}\n\
+         public size(): Int32 {{ return 1; }}\n\
+         }}\n\
+         inmut start: Node? = Node();\n\
+         stdout.println(start{}?.size());\n",
+        "?.next()".repeat(25)
+    );
+
+    assert_eq!(
+        debug_and_release("optional_chain_of_25", &source).trim(),
+        "1"
+    );
 }

@@ -19,7 +19,7 @@ fn main(): Void {
     mut withoutEngine: Car? = Car(null);
     mut noCar: Car? = null;
 
-    stdout.println(withEngine?.engine?.power() ?? - 1);
-    stdout.println(withoutEngine?.engine?.power() ?? - 1);
-    stdout.println(noCar?.engine?.power() ?? - 1);
+    stdout.println(withEngine?.engine?.power() ?? -1);
+    stdout.println(withoutEngine?.engine?.power() ?? -1);
+    stdout.println(noCar?.engine?.power() ?? -1);
 }

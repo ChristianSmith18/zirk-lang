@@ -169,6 +169,34 @@ fn compile_internal(
     // A malformed IR is a compiler bug, not a user error. It is reported as
     // such so nobody wastes time looking for the mistake in their own code.
     if let Err(errors) = zirk_ir::verify(&ir) {
+        // What a lock view forbids is partly known only from the lowered
+        // program: those are mistakes in the source, reported where they are.
+        if errors
+            .iter()
+            .all(|error| error.lock_view_boundary.is_some())
+        {
+            let mut spans: Vec<_> = errors
+                .iter()
+                .filter_map(|error| error.lock_view_boundary)
+                .collect();
+            spans.sort_by_key(|span| (span.file.0, span.start));
+            spans.dedup();
+            for span in spans {
+                sink.emit(
+                    Diagnostic::error(
+                        zirk_sema::codes::TYPE_MISMATCH,
+                        "this operation is not available while a lock view is live",
+                    )
+                    .at(sources.location(span))
+                    .with_snippet(sources.snippet(span))
+                    .with_cause(
+                        "it calls the runtime or the host, and a lock view cannot be held across that",
+                    )
+                    .with_help("compute the value outside the callback"),
+                );
+            }
+            return Compilation::failed(sink);
+        }
         let detail = errors
             .iter()
             .map(|e| e.to_string())
@@ -768,7 +796,7 @@ pub(crate) fn load_portable_package_links(
             .map_err(|error| format!("portable API for `{package_name}` is invalid: {error}"))?;
         let manifest = crate::project::read_manifest(&package_root.join(".zkinit"))
             .map_err(|error| format!("manifest for `{package_name}` is invalid: {error}"))?;
-        if envelope.schema_version != 1
+        if envelope.schema_version != zirk_package_core::PORTABLE_IR_SCHEMA_VERSION
             || api.schema_version != 1
             || envelope.package != *package_name
             || api.package != *package_name
@@ -1056,7 +1084,7 @@ fn wire_portable_package_dependencies(packages: &mut [PortablePackageLink]) -> R
 
 fn linker_help() -> &'static str {
     if cfg!(target_os = "macos") {
-        "install Xcode or the Command Line Tools to provide Apple clang and the macOS SDK; see docs/TOOLCHAIN.md"
+        "run `xcode-select --install` to install the Command Line Tools, which provide the Apple clang and macOS SDK that native builds need"
     } else {
         "check the native linker toolchain; see docs/TOOLCHAIN.md"
     }
@@ -1082,7 +1110,7 @@ fn write_native_debug_symbols(executable: &Path) -> Result<(), Box<Diagnostic>> 
                 "could not generate native debug symbols",
             )
             .with_cause(format!("could not invoke `xcrun dsymutil`: {error}"))
-            .with_help("install Xcode or the Command Line Tools to provide `dsymutil`")
+            .with_help("run `xcode-select --install` to install the Command Line Tools, which provide `dsymutil`")
             .boxed()
         })?;
     if !output.status.success() {

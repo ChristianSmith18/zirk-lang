@@ -28,7 +28,7 @@ trait Loggable {
     log_prefix(): String;
 
     log(message: String): Void {
-        stdout.println("[{this.log_prefix()}] {message}");
+        println("[{this.log_prefix()}] {message}");
     }
 }
 

@@ -38,13 +38,13 @@ fn dec AddMethods() {
                 builder.add_method(MethodDescriptor("first", "first_helper"));
                 builder.add_method(MethodDescriptor("checked", "checked_helper"));
             }
-            _ => {}
+            _ => { }
         }
     }
 }
 
 @AddMethods
-class Factory {}
+class Factory { }
 
 fn main(): Void {
     inmut factory: Factory = Factory();

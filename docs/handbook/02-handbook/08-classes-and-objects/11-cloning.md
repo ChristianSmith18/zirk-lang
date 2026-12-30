@@ -13,7 +13,7 @@ mut first = User(name: "Ada");
 mut second = first;
 
 second.name = "Grace";
-stdout.println(first.name); // "Grace"
+println(first.name); // "Grace"
 first is second; // true
 ```
 
@@ -53,7 +53,7 @@ function the type parameter needs `T from Clone`.
 mut users: List<User> = [User(name: "Ada")];
 mut copy = users.clone();
 copy[0].name = "Grace";
-stdout.println(users[0].name); // "Ada"
+println(users[0].name); // "Ada"
 ```
 
 Map keys and set elements that are matched by identity, such as class

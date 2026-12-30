@@ -403,6 +403,9 @@ pub struct SourceMap {
     /// Packages whose manifest does not require `native.call`, so their code
     /// may neither declare nor call native functions.
     pub packages_without_native_call: std::collections::BTreeSet<String>,
+    /// The manifest name of the project being built, whose own files are
+    /// identified as `local`. Absent for a file outside any project.
+    pub project_name: Option<String>,
 }
 
 impl SourceMap {
@@ -434,6 +437,19 @@ impl SourceMap {
             .iter()
             .enumerate()
             .map(|(index, file)| (FileId(index as u32), file))
+    }
+
+    /// The bundled standard library files among the sources, whose host
+    /// declarations an interpreter accepts until a program reaches them.
+    pub fn standard_library_files(&self) -> Vec<FileId> {
+        self.files()
+            .filter(|(_, source)| {
+                source
+                    .identity()
+                    .is_some_and(|identity| identity.package.starts_with("std."))
+            })
+            .map(|(id, _)| id)
+            .collect()
     }
 
     pub fn is_empty(&self) -> bool {

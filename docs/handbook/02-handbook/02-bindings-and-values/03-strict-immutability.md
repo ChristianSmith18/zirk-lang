@@ -44,6 +44,19 @@ as `inmut::strict` only when nothing writes to it.
 The check does not follow the order of execution, so a write that happens
 before the strict binding is rejected too.
 
+An `inmut::strict` field takes its value from its declaration or from a
+promoted constructor parameter. A constructor body cannot assign it:
+
+```zirk
+class Settings {
+    public inmut::strict name: String = "default";
+}
+
+class User {
+    public construct(public inmut::strict name: String) {}
+}
+```
+
 Prefer ordinary `inmut` for stable references to intentionally mutable services. Prefer `inmut::strict` for values passed across concurrency boundaries or treated as durable configuration.
 
 ---

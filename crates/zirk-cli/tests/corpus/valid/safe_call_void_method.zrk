@@ -16,5 +16,5 @@ fn main(): Void {
     mut absent: Counter? = null;
     present?.bump();
     absent?.bump();
-    stdout.println(present?.value ?? - 1);
+    stdout.println(present?.value ?? -1);
 }

@@ -52,7 +52,7 @@ mut users = [User(name: "Ada")]
 mut alias = users // shared whole reference
 mut first = users[0] // the same User as users[0]
 users[0].name = "Grace" // place write
-stdout.println(first.name) // Grace
+println(first.name) // Grace
 ```
 
 A slice is a new collection that holds the same elements. `inmut` prevents
@@ -104,7 +104,7 @@ binding type. Closures may escape and the compiler chooses efficient storage:
 - callable identity uses `is`; callables do not implement `==`.
 
 A bound method retains its receiver; an unbound method receives it first.
-Receiver-mutation metadata stays compiler-internal. Generators use `fn gen`,
+Receiver-mutation metadata stays compiler-internal. Generators (planned, not available) use `fn gen`,
 start lazily, suspend at `yield`, clean up deterministically when abandoned, and
 expose failures through their declared `Result`-shaped contract rather than
 hiding them in completion. `value |> f(a)` lowers to `f(value, a)` and performs
@@ -158,6 +158,10 @@ fn max<T from Comparable<T> & Clone>(left: T, right: T): T
 class Cache<K from Hashable & Equatable, out V> { ... }
 ```
 
+> **Implementation status:** `Comparable`, `Hashable` and `Equatable` cannot
+> be named as constraints yet; `Clone` can. Operators come from the class's
+> operator methods.
+
 Constraints may name contracts, traits, abstract requirement classes,
 concrete bases, or native contracts. Inference uses arguments, receiver,
 expected result, callable context, and constraints, but never guesses between
@@ -173,9 +177,11 @@ once against constraints; final code may be monomorphized and equivalent code
 shared without erasing observable identity. Associated and higher-kinded types
 are deferred. A generic API that returns an element needs no `Clone`.
 
+> **Implementation status:** `Box<T>` is not available yet.
+
 ## 5. Algebraic data and matching
 
-`Tuple(A, B)` is the type of `(a, b)`. Access is `result.n`, where `n` is a
+`Tuple<A, B>` is the type of `(a, b)`. Access is `result[n]`, where `n` is a
 compile-time integer literal. Tuples do not slice. Contracts derive component-wise.
 
 Dynamic objects are reference values and use identity; contracts declare their
@@ -197,6 +203,10 @@ matched values; a reference binding shares the object. Direct destructuring supp
 object rest binding (`{ field, ...rest }`), and ordered collections with a rest
 binding (`[first, ...rest]`);
 enum destructuring remains invalid. `Never` unifies with every branch result type.
+
+> **Implementation status:** grouped alternatives, and object or list patterns
+> inside `match`, are not available yet. A direct object pattern needs a
+> `...rest` binding.
 
 Unions and intersections are recursive n-ary type expressions; intersection
 binds more tightly, and explicit grouping overrides precedence. Canonical
@@ -240,8 +250,11 @@ Array/list equality is ordered, map equality compares mappings, and set
 equality compares membership. Required element/key contracts control whether
 an operation exists.
 
+These are the language's own declarations, shown for reference; a program does
+not declare them again.
+
 ```zirk
-enum Iteration<T> { Item(T), Done }
+enum Iteration<T> { Item(value: T), Done }
 contract Iterable<out T> { iterator(): Iterator<T> }
 contract Iterator<out T> { next(): Iteration<T> }
 ```

@@ -31,7 +31,7 @@ fn main(): Void {
     inmut box: Box = boxes.remove(0);
     stdout.println("{box.id} {boxes.length}");
 
-    mut pairs: List<Tuple<String, Int32 >> = List((text(4), 4),(text(5), 5));
+    mut pairs: List<Tuple<String, Int32>> = List((text(4), 4), (text(5), 5));
     inmut pair = pairs.remove(0);
     inmut gone: Boolean = pairs.remove((text(5), 5));
     stdout.println("{pair.to_string()} {gone} {pairs.length}");

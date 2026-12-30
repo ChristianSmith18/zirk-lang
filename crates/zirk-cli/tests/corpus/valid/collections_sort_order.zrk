@@ -17,7 +17,7 @@ fn by_key(left: Item, right: Item): Int32 {
 }
 
 fn checked(left: Int32, right: Int32): Int32 throws DivisionByZeroError {
-    if left == 0 { return 1 %(right - right); }
+    if left == 0 { return 1 % (right - right); }
     return left - right;
 }
 
@@ -52,7 +52,7 @@ fn join(values: List<Int32>): String {
 
 fn large(): Void {
     mut items: List<Item> = [];
-    for mut i: Int32 = 0; i < 90; i ++ {
+    for mut i: Int32 = 0; i < 90; i++ {
         items.add(Item((i * 7919) % 13, i));
     }
     items.sort_by(by_key);
@@ -61,7 +61,7 @@ fn large(): Void {
     mut mixed: List<Int32> = [];
     mut reversed: List<Int32> = [];
     mut equal: List<Int32> = [];
-    for mut i: Int32 = 0; i < 100; i ++ {
+    for mut i: Int32 = 0; i < 100; i++ {
         mixed.add((i * 7919) % 101);
         reversed.add(100 - i);
         equal.add(7);
@@ -91,7 +91,7 @@ fn natural(): Void {
 
 fn raising(): Void {
     mut numbers: List<Int32> = [];
-    for mut i: Int32 = 40; i >= 0; i -- {
+    for mut i: Int32 = 40; i >= 0; i-- {
         numbers.add(i);
     }
     inmut before: String = join(numbers);

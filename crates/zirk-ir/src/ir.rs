@@ -737,11 +737,18 @@ pub struct ObjectConformanceRequirement {
     pub tag: u32,
 }
 
+/// A type whose default text is a function of its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum RenderNode {
+    Class(u32),
+    Enum(u32),
+}
+
 /// The default-text functions of a module while it is being lowered.
 #[derive(Debug, Clone, Default)]
 pub struct RenderFunctions {
-    pub(crate) requested: std::collections::BTreeSet<u32>,
-    pub(crate) pending: Vec<u32>,
+    pub(crate) requested: std::collections::BTreeSet<RenderNode>,
+    pub(crate) pending: Vec<RenderNode>,
 }
 
 /// The content-equality functions of a module while it is being lowered.
@@ -861,6 +868,11 @@ pub struct Module {
     /// `ADR-015`) — lowered to an LLVM `declare`, never a `define`: there is
     /// no Zirk-authored body.
     pub externs: Vec<ExternFn>,
+    /// Set when lowering gave up on a program that asks for more
+    /// instantiations of generic classes than it allows. Verification rejects
+    /// such a module.
+    #[serde(skip)]
+    pub too_many_instances: bool,
 }
 
 /// One `extern "C" fn` declaration (roadmap Phase 4e, design D7).
@@ -1747,6 +1759,15 @@ pub enum InstKind {
     IsInstance {
         object: Operand,
         target_class: u32,
+    },
+    /// The position in `classes` of the class `object` was built as
+    /// (`std.reflect`), as an `Int32`. A value that is no class instance is
+    /// `-1` when `open`. Any other value outside `classes` stops the program:
+    /// its identity is not known here.
+    ClassIndex {
+        object: Operand,
+        classes: Vec<u32>,
+        open: bool,
     },
     /// Reinterprets an object or contract reference as a different, wider
     /// static type the checker already proved it fits — a subclass accepted
@@ -3027,6 +3048,14 @@ pub enum InstKind {
     ScopeCancel {
         scope: Operand,
     },
+    /// Drops the handle of the branch just started, which the program never
+    /// receives: the runtime frees its record when it ends.
+    JobDiscard {
+        job: Operand,
+    },
+    /// Offers the runtime the pending exception, which cancellation takes
+    /// precedence over and is about to discard.
+    OfferPendingException,
     /// Waits for the earliest terminal branch in a collect-all scope and
     /// transfers its managed payload and Throwable into caller-provided GC
     /// root slots. `ordinal_slot` receives the registration ordinal; the
@@ -3105,6 +3134,21 @@ pub enum InstKind {
     JobWait {
         job: Operand,
         result: IrType,
+    },
+    /// Suspends the owner of `scope` until the branch named by `job` ends,
+    /// leaving its result in place. Yields `true` when the owner has to close
+    /// the scope instead of reading it: a branch of the scope failed, or the
+    /// owner was cancelled.
+    BranchJoin {
+        scope: Operand,
+        job: Operand,
+    },
+    /// Closes `scope` when its owner leaves it by an exception or by being
+    /// cancelled: cancels its branches and waits for their cleanup. What a
+    /// branch failed with is attached to `thrown` as suppressed.
+    ScopeAbandon {
+        scope: Operand,
+        thrown: Option<Operand>,
     },
     /// Cooperatively waits for the first terminal state among 2..=8 jobs.
     /// Produces the winning index as `UInt64`; `u64::MAX` means that the
@@ -3512,6 +3556,25 @@ pub enum InstKind {
         receiver: Operand,
         index: Operand,
     },
+    /// How many of the `lanes` elements of an `Array` from `receiver[index]`
+    /// on, going down when `down`, pass `element op value` before the first
+    /// that does not. A `NaN` on either side does not pass. All of them are
+    /// known to be inside the array. Only [`crate::version_loops`] writes it.
+    ScanBlock {
+        receiver: Operand,
+        index: Operand,
+        value: Operand,
+        op: BinaryOp,
+        down: bool,
+        lanes: u32,
+    },
+    /// Whether a recursive function should take its copy that scans in blocks,
+    /// from a sample of the array it gets. Only [`crate::version_loops`]
+    /// writes it.
+    ScanSelect {
+        receiver: Operand,
+        length: Operand,
+    },
     /// [`InstKind::ArrayListLoad`] of an array, at an index already known to
     /// be inside it and not negative. Only [`crate::version_loops`] writes it.
     ArrayLoadInBounds {
@@ -3789,6 +3852,7 @@ impl InstKind {
             | InstKind::Undefined
             | InstKind::Keep { .. }
             | InstKind::IsInstance { .. }
+            | InstKind::ClassIndex { .. }
             | InstKind::Retype { .. }
             | InstKind::IntCast { .. }
             | InstKind::WordCast { .. }
@@ -3981,8 +4045,12 @@ impl InstKind {
             | InstKind::ScopeExit { .. }
             | InstKind::ScopeExitCollectAll { .. }
             | InstKind::ScopeCancel { .. }
+            | InstKind::JobDiscard { .. }
+            | InstKind::OfferPendingException
             | InstKind::ParallelForStart { .. }
             | InstKind::JobWait { .. }
+            | InstKind::BranchJoin { .. }
+            | InstKind::ScopeAbandon { .. }
             | InstKind::JobWaitAny { .. }
             | InstKind::JobWaitAnyWithTimer { .. }
             | InstKind::JobResultLoad { .. }
@@ -4050,6 +4118,8 @@ impl InstKind {
             | InstKind::IndexOutside { .. }
             | InstKind::ArrayListStore { .. }
             | InstKind::ArrayLoadInBounds { .. }
+            | InstKind::ScanBlock { .. }
+            | InstKind::ScanSelect { .. }
             | InstKind::ArrayStoreInBounds { .. }
             | InstKind::ListAdd { .. }
             | InstKind::ListInsert { .. }
@@ -4127,7 +4197,8 @@ impl InstKind {
             | InstKind::StackExhausted
             | InstKind::CancelShieldEnter
             | InstKind::CancelShieldExit
-            | InstKind::TakePendingException => Vec::new(),
+            | InstKind::TakePendingException
+            | InstKind::OfferPendingException => Vec::new(),
             InstKind::Load(_) => Vec::new(),
             InstKind::Store(_, operand) => vec![operand],
             InstKind::AtomicNew { value, .. } => vec![value],
@@ -4182,6 +4253,7 @@ impl InstKind {
             InstKind::Discriminant(operand) => vec![operand],
             InstKind::CheckedCast { object, .. } => vec![object],
             InstKind::IsInstance { object, .. } => vec![object],
+            InstKind::ClassIndex { object, .. } => vec![object],
             InstKind::Undefined | InstKind::JsonNullDynamic => vec![],
             InstKind::Retype(operand) => vec![operand],
             InstKind::IntCast(operand) => vec![operand],
@@ -4864,6 +4936,13 @@ impl InstKind {
             InstKind::ArrayListLoad { receiver, index }
             | InstKind::ArrayLoadInBounds { receiver, index }
             | InstKind::IndexOutside { receiver, index } => vec![receiver, index],
+            InstKind::ScanBlock {
+                receiver,
+                index,
+                value,
+                ..
+            } => vec![receiver, index, value],
+            InstKind::ScanSelect { receiver, length } => vec![receiver, length],
             InstKind::DequeLength(receiver)
             | InstKind::DequeIsEmpty(receiver)
             | InstKind::DequeVersion(receiver)
@@ -4948,6 +5027,7 @@ impl InstKind {
             InstKind::ScopeExit { scope }
             | InstKind::ScopeExitCollectAll { scope }
             | InstKind::ScopeCancel { scope } => vec![scope],
+            InstKind::JobDiscard { job } => vec![job],
             InstKind::ScopeOutcomeWaitTake { scope, .. } => vec![scope],
             InstKind::BranchStart {
                 body, scope, delay, ..
@@ -4959,6 +5039,10 @@ impl InstKind {
             InstKind::BackgroundStart { body, .. } => vec![body],
             InstKind::ServiceStart { body, .. } => vec![body],
             InstKind::ServiceReady { context, .. } => vec![context],
+            InstKind::BranchJoin { scope, job } => vec![scope, job],
+            InstKind::ScopeAbandon { scope, thrown } => {
+                std::iter::once(scope).chain(thrown).collect()
+            }
             InstKind::JobWait { job, .. }
             | InstKind::JobOutcomeWaitTake { job, .. }
             | InstKind::JobOutcomeTake { job, .. }

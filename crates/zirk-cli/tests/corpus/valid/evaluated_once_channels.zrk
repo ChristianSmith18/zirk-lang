@@ -1,0 +1,20 @@
+import { stdout } from std.io;
+import { JSON, JsonConversionError } from std.json;
+
+fn channel(): Channel<Int32> { stdout.println("channel"); return Channel(4); }
+fn text(): String { stdout.println("text"); return "1,2"; }
+fn value(): Int32 { stdout.println("value"); return 5; }
+fn pattern(): Regex { stdout.println("pattern"); return re','; }
+
+channel().send(value());
+_ = channel().try_send(value());
+_ = channel().try_receive();
+channel().close();
+stdout.println(channel().length);
+stdout.println(channel().capacity);
+stdout.println(channel().is_closed);
+stdout.println(pattern().matches(text()));
+stdout.println(pattern().replace(text(), text()));
+stdout.println(pattern().split(text()).length);
+try { _ = JSON.parse(text()); } catch JsonConversionError(e) { stdout.println("bad json"); }
+

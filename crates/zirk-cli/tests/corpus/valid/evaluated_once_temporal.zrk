@@ -1,0 +1,44 @@
+import { Weekday, ZonedDateTime, TimeZone, TimeShift } from std.time;
+import { stdout } from std.io;
+
+fn date(): Date { stdout.println("date"); return Date(2026, 3, 4); }
+fn time(): Time { stdout.println("time"); return Time(1, 2, 3); }
+fn moment(): DateTime {
+    stdout.println("moment"); return DateTime(Date(2026, 3, 4), Time(1, 2, 3));
+}
+fn period(): Period { stdout.println("period"); return Period(1, 2, 3, 4); }
+fn one(): Int32 { stdout.println("one"); return 1; }
+
+stdout.println(date().year);
+stdout.println(date().weekday);
+stdout.println(date().to_string());
+stdout.println(date().with_month(one()));
+stdout.println(date() < date());
+stdout.println(time().hour);
+stdout.println(time().to_string());
+stdout.println(moment().date);
+stdout.println(moment().millisecond);
+stdout.println(moment().to_string());
+stdout.println(period().months);
+stdout.println(period().to_string());
+
+fn panic_zone(): ZonedDateTime throws InvalidArgumentError { throw InvalidArgumentError("zone"); }
+fn zoned(): ZonedDateTime throws InvalidArgumentError {
+    stdout.println("zoned");
+    return match ZonedDateTime.parse("2024-03-10T03:30:00-04:00[America/New_York]") {
+        Ok(found) => found;
+        Error(_) => panic_zone();
+    };
+}
+
+fn utc(): TimeZone { stdout.println("utc"); return TimeZone.UTC; }
+
+try {
+    stdout.println(zoned().local_datetime);
+    stdout.println(zoned().offset_seconds);
+    stdout.println(zoned().is_dst);
+    stdout.println(zoned().abbreviation);
+    stdout.println(zoned().zone.canonical_identifier);
+    _ = zoned().instant;
+    stdout.println(utc().canonical_identifier);
+} catch InvalidArgumentError(e) { stdout.println(e.message()); }

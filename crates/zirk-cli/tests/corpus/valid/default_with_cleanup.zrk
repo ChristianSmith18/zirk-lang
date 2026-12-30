@@ -1,0 +1,128 @@
+import { stdout } from std.io;
+
+// A default may hold cleanup of its own, and may be evaluated inside the
+// cleanup of its caller. Each cleanup runs among the names it was written with.
+class Failed implements Throwable {
+    construct() { }
+
+    message(): String {
+        return "failed";
+    }
+
+    code(): String {
+        return "FAILED";
+    }
+
+    cause(): Error? {
+        return null;
+    }
+
+    stack_trace(): StackTrace {
+        return StackTrace();
+    }
+}
+
+class OpenError implements Error {
+    construct() { }
+
+    message(): String {
+        return "cannot open";
+    }
+
+    code(): String {
+        return "OPEN";
+    }
+
+    cause(): Error? {
+        return null;
+    }
+}
+
+class File implements Resource<OpenError> {
+    inmut name: String;
+    mut closed: Boolean;
+
+    construct(name: String) {
+        this.name = name;
+        this.closed = false;
+    }
+
+    nothing(): Void {
+        return;
+    }
+
+    close(): Result<Void, OpenError> {
+        this.closed = true;
+        stdout.println("closed " + this.name);
+        return Ok(this.nothing());
+    }
+
+    is_closed(): Boolean {
+        return this.closed;
+    }
+}
+
+fn open(name: String): Result<File, OpenError> {
+    return Ok(File(name));
+}
+
+fn failing(): Int32 throws Failed {
+    throw Failed();
+}
+
+fn ending(
+    value: Int32 = match open("ending") with file { Ok(file) => 1,
+    Error(error) => 0 },
+): Int32 {
+    return value;
+}
+
+fn throwing(
+    value: Int32 = match open("throwing") with file { Ok(file) => failing(),
+    Error(error) => 0 },
+): Int32 throws Failed {
+    return value;
+}
+
+fn inner (value: Int32 = failing()): Int32 throws Failed {
+    return value;
+}
+
+fn outer(value: Int32 = inner ()): Int32 throws Failed {
+    return value;
+}
+
+fn use_them(): Void throws Failed {
+    inmut label = "caller";
+    match open(label) with file {
+        Ok(file) => {
+            stdout.println(ending());
+            try {
+                stdout.println(throwing());
+            } finally {
+                stdout.println(label);
+            }
+        }
+        Error(error) => {
+            stdout.println("unreachable");
+        }
+    }
+}
+
+fn main(): Void {
+    inmut label = "main";
+    try {
+        use_them();
+    } catch Failed(error) {
+        stdout.println("caught");
+    }
+    try {
+        stdout.println(outer());
+    } catch Failed(error) {
+        stdout.println("caught");
+    } finally {
+        stdout.println(label);
+    }
+}
+
+main();

@@ -1,0 +1,9 @@
+fn generic<T>(change: Fn(T) => T): Void {}
+
+fn main(): Void {
+    inmut a = (x) => x;
+    inmut b = (x: Int64) => { return x; };
+    generic((x) => x);
+}
+
+main();

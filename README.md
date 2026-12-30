@@ -9,15 +9,15 @@ Zirk's structured concurrency surface uses `concurrent` blocks, `spawn`,
 channels for cooperative communication. Explicit thread and synchronization
 APIs remain planned; scalar atomics currently exist only as an internal
 runtime/ABI foundation, not as Zirk source types. See the
-[concurrency implementation status](docs/init/ZIRK_FEATURE_STATUS.md#phase-5-concurrency-and-parallelism)
+[concurrency implementation status](docs/init/ZIRK_FEATURE_STATUS.md#phase-5--concurrency-and-parallelism)
 and [runtime limits](docs/ZIRK_RUNTIME_SPEC.md) for exact guarantees.
 Binaries are standalone:
 they require no Node.js, Python, Java, or any other installation.
 
 ```zirk
-import { stdout } from std.io;
+import { println } from std.io::stdout;
 
-stdout.println("Hello from Zirk");
+println("Hello from Zirk");
 ```
 
 ---

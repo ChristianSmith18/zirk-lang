@@ -47,8 +47,8 @@ fn main(): Void {
     show("take none", list.take(0));
     show_array("array take", array.take(1));
     show_array("array skip", array.skip(1));
-    show("range take",(0 .. 10).take(3));
-    show("range skip",(0 .. 10:3).skip(1));
+    show("range take", (0 .. 10).take(3));
+    show("range skip", (0 .. 10:3).skip(1));
     try {
         show("unreachable", list.take(-1));
     } catch InvalidArgumentError(error) {
@@ -60,7 +60,7 @@ fn main(): Void {
         stdout.println("negative skip");
     }
     try {
-        show("unreachable",(0 .. 3).skip(-1));
+        show("unreachable", (0 .. 3).skip(-1));
     } catch InvalidArgumentError(error) {
         stdout.println("negative range skip");
     }

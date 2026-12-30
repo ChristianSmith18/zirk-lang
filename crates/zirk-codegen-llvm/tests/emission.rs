@@ -911,7 +911,14 @@ fn bundled_standard_modules(sources: &mut SourceMap, sink: &mut DiagnosticSink) 
     ]
     .into_iter()
     .map(|(name, source)| {
-        let file = sources.add(SourceFile::new(format!("std.io/{name}.zrk"), source));
+        let mut file = SourceFile::new(format!("std.io/{name}.zrk"), source);
+        file.set_identity(zirk_diagnostics::SourceIdentity {
+            package: "std.io".into(),
+            canonical_module_path: name.into(),
+            written_path: format!("std.io/{name}.zrk"),
+            package_root: "std.io".into(),
+        });
+        let file = sources.add(file);
         let tokens = tokenize(sources.file(file), sink);
         let body = parse(sources.file(file), &tokens, sink);
         ModuleDecl {
@@ -2571,7 +2578,7 @@ fn array_and_list_constructors_emit_managed_class_references() {
         "class Inner { text: String; construct(text: String) { this.text = text; } }\n\
          class Outer { prefix: Int64; inner: Inner; construct(prefix: Int64, inner: Inner) { this.prefix = prefix; this.inner = inner; } }\n\
          fn main(): Void {\n\
-           mut arrays: Array<Outer> = Array(2);\n\
+           mut arrays: Array<Outer?> = Array(2);\n\
            mut lists: List<Outer> = List();\n\
          }",
     );
@@ -2599,9 +2606,9 @@ fn array_clone_and_slice_preserve_managed_class_references() {
          class Outer { prefix: Int64; inner: Inner; construct(prefix: Int64, inner: Inner) { this.prefix = prefix; this.inner = inner; } }\n\
          class Declared { text: String; construct(text: String) { this.text = text; } clone(): Declared { return Declared(this.text); } }\n\
          fn main(): Void {\n\
-           mut arrays: Array<Outer> = Array(2);\n\
+           mut arrays: Array<Outer?> = Array(2);\n\
            mut cloned = arrays.clone();\n\
-           mut declared: Array<Declared> = Array(2);\n\
+           mut declared: Array<Declared?> = Array(2);\n\
            mut each = declared.clone();\n\
            mut sliced = arrays[0: 1];\n\
          }",
@@ -3263,4 +3270,18 @@ fn an_index_from_the_start_is_the_straight_path_of_a_checked_access() {
             "{branches:?}"
         );
     }
+}
+
+#[test]
+fn a_job_handle_dropped_where_it_is_created_is_discarded() {
+    let call = format!("call void @{}", symbols::JOB_DISCARD);
+    let dropped = llvm_ir(
+        "fn work(): Void {}\n         fn main(): Void {\n           concurrent {\n             spawn work();\n             _ = spawn work();\n             Timer.after(1ms, (): Void => work());\n           }\n         }",
+    );
+    assert_eq!(dropped.matches(&call).count(), 3, "{dropped}");
+
+    let held = llvm_ir(
+        "fn work(): Void {}\n         fn main(): Void {\n           mut jobs: List<Job<Void>> = List();\n           concurrent {\n             jobs.add(spawn work());\n           }\n         }",
+    );
+    assert!(!held.contains(&call), "{held}");
 }

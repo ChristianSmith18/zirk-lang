@@ -496,6 +496,9 @@ share class URL {
 
     as_string(): String { return this.value; }
 
+    // Safe to log: no user information, query values or fragment.
+    #override to_string(): String { return HTTPRedirectHop.redact(this.value); }
+
     // Component access. Every accessor reads the canonical form held by this
     // value; path, query, and fragment text stay percent-encoded.
     scheme(): String { return this.value.split("://")[0]; }
@@ -1634,6 +1637,11 @@ share class HTTPResponse {
         this.hop_text = null;
     }
 
+    // Never the headers, cookies or body.
+    #override to_string(): String {
+        return "HTTPResponse(status: " + this.status_code_value.to_string() + ")";
+    }
+
     // The URL that produced this response, after any followed redirects. It is
     // null for a response a program built itself. Its `as_string()` keeps the
     // query; use `trace_json()` to record it.
@@ -2620,6 +2628,13 @@ share class HTTPRequest {
 
     method(): String { return this.method_value; }
     target(): String { return this.target_value; }
+
+    // Never the query values, headers, cookies or body.
+    #override to_string(): String {
+        mut shown: String = this.path();
+        if this.target_value.contains("?") { shown = shown + "?redacted"; }
+        return "HTTPRequest(method: " + this.method_value + ", target: " + shown + ")";
+    }
     body(): Array<Byte> { return this.body_value; }
 
     // Strictly decodes a bounded request body as UTF-8 for typed JSON and
@@ -2632,7 +2647,10 @@ share class HTTPRequest {
     }
 
     // The server routes on the origin-form path and keeps the query separate.
-    path(): String { return this.target_value.split("?")[0]; }
+    path(): String {
+        if ! this.target_value.contains("?") { return this.target_value; }
+        return this.target_value.split("?")[0];
+    }
 
     query(): String? {
         mut parts = this.target_value.split("?");

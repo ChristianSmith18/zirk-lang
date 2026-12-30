@@ -39,7 +39,14 @@ fn bundled_standard_modules(sources: &mut SourceMap, sink: &mut DiagnosticSink) 
     ]
     .into_iter()
     .map(|(name, source)| {
-        let file = sources.add(SourceFile::new(format!("std.io/{name}.zrk"), source));
+        let mut file = SourceFile::new(format!("std.io/{name}.zrk"), source);
+        file.set_identity(zirk_diagnostics::SourceIdentity {
+            package: "std.io".into(),
+            canonical_module_path: name.into(),
+            written_path: format!("std.io/{name}.zrk"),
+            package_root: "std.io".into(),
+        });
+        let file = sources.add(file);
         let tokens = tokenize(sources.file(file), sink);
         let body = parse(sources.file(file), &tokens, sink);
         ModuleDecl {
@@ -5994,4 +6001,152 @@ fn a_loop_around_a_conditional_one_is_proved_by_itself() {
         ),
         4
     );
+}
+
+/// How many block scans the versioned `f` of `body` has.
+fn block_scans(body: &str) -> usize {
+    let source = format!(
+        "fn g(): Void {{}}\n\
+         fn f(a: Array<Int32>, b: Array<Int32>, x: Int32, n: Int64, s: Int64): Int64 {{\n\
+         mut i: Int64 = s; mut j: Int64 = 0;\n\
+         {body}\n\
+         return i; }}\n\
+         fn main(): Void {{}}"
+    );
+    let lowered = compile(&source);
+    let module = version_loops(&lowered).unwrap_or(lowered);
+    verify(&module).expect("the scan stays well formed");
+    module
+        .function("f")
+        .expect("f lowered")
+        .blocks
+        .iter()
+        .flat_map(|block| &block.instructions)
+        .filter(|instruction| matches!(instruction.kind, InstKind::ScanBlock { .. }))
+        .count()
+}
+
+#[test]
+fn loops_that_search_an_array_go_through_blocks_of_it() {
+    for body in [
+        "while i < n && a[i] != x { i++; }",
+        "while i <= n && a[i] >= x { i++; }",
+        "while i >= 0 && a[i] > x { i = i - 1; }",
+        "while i < n && x != a[i] { i = i + 1; }",
+        "while i < n && a[i] == 0 { i += 1; }",
+        "while i < n && i < Int64(a.length) && a[i] != x { i++; }",
+        "while i < n { if a[i] == x { break; } i++; }",
+        "while i < n { if a[i] == x { return i; } i++; }",
+        "while i < n && a[i] <= x { i++; } while i >= 0 && a[i] >= x { i = i - 1; }",
+    ] {
+        let found = block_scans(body);
+        let loops = body.matches("while").count();
+        assert_eq!(found, loops, "{body}");
+    }
+}
+
+#[test]
+fn loops_that_do_more_than_search_are_left_alone() {
+    for body in [
+        // No bound on the index: where such a loop ends early and predictably,
+        // a block costs more than the turns it replaces.
+        "while a[i] < x { i = i + 1; }",
+        "while a[i] > x { i = i - 1; }",
+        // Another variable changes with the index.
+        "while a[i] < x { i++; j++; } i = i + j;",
+        "mut last: Int32 = 0; while a[i] < x { last = a[i]; i++; } i = i + Int64(last);",
+        // A step of more than one.
+        "while a[i] < x { i += 2; }",
+        // What is compared with changes, or is not one value.
+        "while a[i] < b[i] { i++; }",
+        "while a[i] < a[0] { i++; }",
+        "while a[i] < x && a[i] > 0 { i++; }",
+        "while a[i] < x || a[i] > 10 { i++; }",
+        // Another element than the one at the index.
+        "while a[i + 1] < x { i++; }",
+        "while i < n && a[j] < x { i++; }",
+        // A call, or a write to an array.
+        "while a[i] < x { g(); i++; }",
+        "while a[i] < x { b[0] = 1; i++; }",
+        // A bound the index moves away from.
+        "while i > n && a[i] < x { i++; }",
+        "while i != n && a[i] < x { i++; }",
+    ] {
+        assert_eq!(block_scans(body), 0, "{body}");
+    }
+}
+
+#[test]
+fn a_bound_instantiated_with_a_class_calls_it_directly() {
+    let module = compile(
+        "contract Root { id(): Int32; size: Int32; }\n\
+         contract Named implements Root { name(): Int32; }\n\
+         class C implements Named {\n\
+             public size: Int32 = 1;\n\
+             construct() {}\n\
+             id(): Int32 { return 2; }\n\
+             name(): Int32 { return 3; }\n\
+         }\n\
+         fn all<T from Named>(v: T): Int32 { return v.id() + v.name() + v.size; }\n\
+         fn main(): Void { _ = all(C()); }",
+    );
+    let through_the_contract = module
+        .functions
+        .iter()
+        .flat_map(|function| &function.blocks)
+        .flat_map(|block| &block.instructions)
+        .filter(|instruction| matches!(instruction.kind, InstKind::CallContract { .. }))
+        .count();
+    assert_eq!(through_the_contract, 0);
+}
+
+/// The functions of the versioned module of a sort over elements of `ty`, with
+/// whether each scans in blocks.
+fn sort_copies(ty: &str, call: &str) -> Vec<(String, bool)> {
+    let source = format!(
+        "fn f(a: Array<{ty}>, b: Array<{ty}>, low: Int64, high: Int64): Void {{\n\
+         if low >= high {{ return; }}\n\
+         inmut pivot: {ty} = a[(low + high) >> 1];\n\
+         mut i: Int64 = low; mut j: Int64 = high;\n\
+         while i <= j {{\n\
+         while a[i] < pivot {{ i++; }}\n\
+         while a[j] > pivot {{ j = j - 1; }}\n\
+         if i <= j {{ inmut s: {ty} = a[i]; a[i] = a[j]; a[j] = s; i++; j = j - 1; }}\n\
+         }}\n\
+         {call} }}\n\
+         fn main(): Void {{}}"
+    );
+    let lowered = compile(&source);
+    let module = version_loops(&lowered).unwrap_or(lowered);
+    verify(&module).expect("the copies stay well formed");
+    module
+        .functions
+        .iter()
+        .filter(|function| function.name == "f" || function.name.starts_with("f$"))
+        .map(|function| {
+            let blocks = function
+                .blocks
+                .iter()
+                .flat_map(|block| &block.instructions)
+                .any(|instruction| matches!(instruction.kind, InstKind::ScanBlock { .. }));
+            (function.name.clone(), blocks)
+        })
+        .collect()
+}
+
+#[test]
+fn a_recursive_scan_with_no_bound_gets_a_copy_in_blocks() {
+    let itself = "f(a, b, low, j); f(a, b, i, high);";
+    let copies = [("f", false), ("f$plain", false), ("f$blocks", true)];
+    let copies = copies.map(|(name, blocks)| (name.to_string(), blocks));
+    for ty in ["Int32", "UInt64", "Float64"] {
+        assert_eq!(sort_copies(ty, itself), copies, "{ty}");
+    }
+    let alone = vec![("f".to_string(), false)];
+    // Elements too narrow to be sampled, no call to itself and a call that
+    // passes another array.
+    assert_eq!(sort_copies("Int16", itself), alone);
+    assert_eq!(sort_copies("Float16", itself), alone);
+    assert_eq!(sort_copies("Int32", ""), alone);
+    assert_eq!(sort_copies("Int32", "f(b, a, low, j);"), alone);
 }

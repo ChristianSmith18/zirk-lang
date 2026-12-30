@@ -27,8 +27,8 @@ class Lists {
     public maybeTexts: List<String?>;
     public items: List<Item>;
     public maybeItems: List<Item?>;
-    public nested: List<List<Int16 >>;
-    public nestedTexts: List<List<String >>;
+    public nested: List<List<Int16>>;
+    public nestedTexts: List<List<String>>;
     public empty: List<Int64>;
     public present: List<Int32>?;
     public absent: List<Int32>?;

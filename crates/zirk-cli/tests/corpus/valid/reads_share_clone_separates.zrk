@@ -29,7 +29,7 @@ fn main(): Void {
     left.name = "copy";
     stdout.println("class: {pair.left.name}, {copy.right.name}");
 
-    mut tuple =(User("original"), 1);
+    mut tuple = (User("original"), 1);
     mut tupleCopy = tuple.clone();
     mut member = tupleCopy[0];
     member.name = "copy";

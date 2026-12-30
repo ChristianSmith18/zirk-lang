@@ -113,7 +113,7 @@ fn show_collections(): Void {
     inmut words: List<String> = ["a", "b"];
     stdout.println(words.to_string()); // Expected: [a, b]
 
-    inmut t =("Ada", 37, true);
+    inmut t = ("Ada", 37, true);
     stdout.println(t.to_string()); // Expected: (Ada, 37, true)
 }
 
@@ -151,11 +151,11 @@ fn show_handles(): Void {
     // Named functions render with their name, lambdas without one.
     stdout.println(helper.to_string()); // Expected: <Function helper>
     stdout.println("fn: {helper}"); // Expected: fn: <Function helper>
-    inmut lam =(x: Int32): Int32 => x + 1;
+    inmut lam = (x: Int32): Int32 => x + 1;
     stdout.println(lam.to_string()); // Expected: <Function>
 
     mut live = Doc("target");
-    mut w: Weak<Doc> = Weak.from (live);
+    mut w: Weak<Doc> = Weak.from(live);
     stdout.println(w.to_string()); // Expected: <Weak>
 }
 

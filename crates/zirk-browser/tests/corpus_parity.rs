@@ -9,8 +9,9 @@
 
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
-use zirk_browser::contract::{Completion, FailureKind, Request};
+use zirk_browser::contract::{Completion, FailureKind, Request, Response};
 
 /// Programs that fill the heap to make the native collector run, past what the
 /// browser allows.
@@ -31,7 +32,10 @@ const EXCLUDED: &[(&str, &str)] = &[
         "background_error_handler_receives_throwable",
         "managed background work",
     ),
-    ("std_system", "process information"),
+    ("capturing_closures_once", "type Mutex"),
+    ("evaluated_once_channels", "type Channel"),
+    ("sequence_sum_overflow_parallel", "`parallel` regions"),
+    ("std_system", "instruction FilesystemCall"),
     ("sync_barrier", "type Job"),
     ("sync_once", "type Mutex"),
     ("sync_rwlock", "type Mutex"),
@@ -51,6 +55,7 @@ const EXCLUDED: &[(&str, &str)] = &[
         "concurrent_detach_runs_and_drains",
         "managed background work",
     ),
+    ("concurrent_dropped_handles", "type Atomic"),
     ("concurrent_fanout", "job handles"),
     ("generics_lifted_bodies", "job handles"),
     ("concurrent_each_caller_cancel_joins", "type Job"),
@@ -94,7 +99,11 @@ const EXCLUDED: &[(&str, &str)] = &[
         "managed completion outcomes",
     ),
     ("concurrent_settled_success", "managed completion outcomes"),
+    ("concurrent_binding_failure", "timers"),
+    ("concurrent_body_leaves", "timers"),
+    ("concurrent_jump_failure_reaches_the_outer_try", "timers"),
     ("concurrent_sibling_failure", "timers"),
+    ("concurrent_top_level_leaves", "structured concurrency"),
     ("concurrent_spawn_loop", "structured concurrency"),
     ("concurrent_task_capacity_ceiling", "structured concurrency"),
     ("dependent_local_only", "type Dependent"),
@@ -113,6 +122,8 @@ const EXCLUDED: &[(&str, &str)] = &[
     ("parallel_cores_option", "`parallel` regions"),
     ("parallel_errors", "`parallel` regions"),
     ("parallel_for", "`parallel` regions"),
+    ("parallel_plain_captures", "`parallel` regions"),
+    ("collections_callback_throws_parallel", "`parallel` regions"),
     ("application_spawn_service_capacity_catch", "ServiceReady"),
     ("application_spawn_service_lambda", "ServiceStart"),
     ("application_spawn_service_named", "ServiceReady"),
@@ -120,6 +131,17 @@ const EXCLUDED: &[(&str, &str)] = &[
         "application_spawn_service_ready_lifecycle_error",
         "ServiceStart",
     ),
+    ("service_failure_default_report", "ServiceReady"),
+    ("service_failure_handler_throws", "ServiceReady"),
+    ("service_failure_reaches_handler", "ServiceReady"),
+    (
+        "background_failure_default_report",
+        "managed background work",
+    ),
+    ("service_returns_after_ready", "ServiceReady"),
+    ("service_returns_before_ready", "managed background work"),
+    ("service_returns_default_report", "ServiceReady"),
+    ("service_throws_before_ready", "managed background work"),
     ("phase_4e_surface", "type Dependent"),
     ("pin_automatic_unpin", "type Pin"),
     ("pointer_from_class_field", "`unsafe` journal blocks"),
@@ -135,18 +157,15 @@ const EXCLUDED: &[(&str, &str)] = &[
     ),
     ("timer_every_stops", "structured concurrency"),
     ("timer_sleep_yields", "timers"),
+    ("top_level_branches", "structured concurrency"),
     ("thread_run_managed_result", "managed native threads"),
     ("thread_run_throwable", "managed native threads"),
+    ("optional_call_consumes_once", "resource transfer"),
     ("transfer_resource", "resource transfer"),
     ("typed_channel_basic", "type Channel"),
     ("universal_to_string", "type Channel"),
-    ("no_entrypoint", "file-body entrypoints"),
-    ("collection_literal_arguments", "file-body entrypoints"),
-    ("local_class_in_written_types", "file-body entrypoints"),
-    ("multiple_assignment_into_elements", "file-body entrypoints"),
     ("recursion_levels", "managed native threads"),
     ("recursion_levels_cancel", "timers"),
-    ("string_of_fractional_numbers", "file-body entrypoints"),
     ("typed_thread_run_result", "managed native threads"),
     (
         "unsafe_field_pointer_keeps_its_object",
@@ -198,6 +217,7 @@ const EXCLUDED: &[(&str, &str)] = &[
     ),
     ("std_net_address_operations", "instruction NetworkOperation"),
     ("std_net_address_values", "instruction NetworkOperation"),
+    ("library_value_text", "instruction NetworkOperation"),
     ("std_net_namespace", "IP address parsing"),
     ("mutex_map_values", "type Mutex"),
     ("temporal_timers", "timers"),
@@ -205,12 +225,55 @@ const EXCLUDED: &[(&str, &str)] = &[
     ("handbook_path", "native filesystem access"),
     ("handbook_time_duration", "timers"),
     ("handbook_time_zones", "zirk_rt_date_today"),
-    ("task_stack_large_frames", "file-body entrypoints"),
-    ("union_storage_under_collection", "file-body entrypoints"),
+    ("task_stack_large_frames", "managed completion outcomes"),
+    ("union_storage_under_collection", "type Channel"),
+    ("builtin_callback_throws", "managed native threads"),
+    ("concurrent_job_after_block", "structured concurrency"),
+    ("concurrent_nested_start", "structured concurrency"),
+    ("concurrent_top_level", "job handles"),
+    ("written_type_arguments", "type Channel"),
 ];
 
 fn corpus_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../zirk-cli/tests/corpus/valid")
+}
+
+/// Runs the programs that have an expected output, several at a time, and
+/// answers in the order they were given.
+fn run_side_by_side(programs: &[PathBuf]) -> Vec<(String, String, Response)> {
+    let next = AtomicUsize::new(0);
+    let work = || {
+        let mut done = Vec::new();
+        while let Some((at, path)) = {
+            let at = next.fetch_add(1, Ordering::Relaxed);
+            programs.get(at).map(|path| (at, path))
+        } {
+            let name = path.file_stem().unwrap().to_string_lossy().into_owned();
+            let Ok(expected) = fs::read_to_string(path.with_extension("out")) else {
+                continue; // Not a runnable end-to-end program.
+            };
+            let response = zirk_browser::run(Request {
+                api_version: zirk_browser::API_VERSION,
+                trace: None,
+                package_graph: None,
+                source: fs::read_to_string(path).expect("corpus source"),
+                virtual_name: format!("corpus/{name}.zrk"),
+                limits: None,
+            });
+            done.push((at, (name, expected, response)));
+        }
+        done
+    };
+    let workers = std::thread::available_parallelism().map_or(1, |cores| cores.get().min(6));
+    let mut done: Vec<_> = std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..workers).map(|_| scope.spawn(work)).collect();
+        workers
+            .into_iter()
+            .flat_map(|worker| worker.join().expect("a worker finishes"))
+            .collect()
+    });
+    done.sort_by_key(|(at, _)| *at);
+    done.into_iter().map(|(_, answer)| answer).collect()
 }
 
 #[test]
@@ -225,21 +288,7 @@ fn native_corpus_runs_in_the_browser_or_is_explicitly_excluded() {
     let mut problems = Vec::new();
     let mut passed = 0usize;
     let mut excluded_seen = 0usize;
-    for path in programs {
-        let name = path.file_stem().unwrap().to_string_lossy().into_owned();
-        let expected_path = path.with_extension("out");
-        let Ok(expected) = fs::read_to_string(&expected_path) else {
-            continue; // Not a runnable end-to-end program.
-        };
-        let source = fs::read_to_string(&path).expect("corpus source");
-        let response = zirk_browser::run(Request {
-            api_version: zirk_browser::API_VERSION,
-            trace: None,
-            package_graph: None,
-            source,
-            virtual_name: format!("corpus/{name}.zrk"),
-            limits: None,
-        });
+    for (name, expected, response) in run_side_by_side(&programs) {
         let output: String = response
             .output
             .iter()

@@ -23,10 +23,10 @@ repeatable fn dec Client(options: ClientOptions) {
                         stdout.println(options.retry.delays[0].to_string());
                         stdout.println((options.retry.labels.get("primary") ?? "missing"));
                     }
-                    _ => {}
+                    _ => { }
                 }
             }
-            _ => {}
+            _ => { }
         }
     }
 }

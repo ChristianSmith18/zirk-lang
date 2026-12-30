@@ -219,6 +219,11 @@ pub extern "C" fn zirk_rt_has_pending_exception() -> bool {
     PENDING.with(|cell| !cell.get().is_null())
 }
 
+/// The pending exception, left in place.
+pub(crate) fn pending_exception() -> *const c_void {
+    PENDING.with(std::cell::Cell::get)
+}
+
 /// Takes the pending exception, clearing the slot (roadmap Phase 4b) — a
 /// `catch` that matches calls this to bind the value it caught; clearing it
 /// is what keeps the same exception from being seen as still-propagating

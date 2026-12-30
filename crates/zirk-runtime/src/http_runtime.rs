@@ -141,7 +141,12 @@ fn http2_header_list_size(limits: &ServerLimits) -> Option<u32> {
 
 /// Waits for the handler task of a request. A cancelled owner passes the
 /// cancellation on and still waits, so the handler's captures stay rooted.
-fn join_handler_task(task: crate::task::TaskId) {
+///
+/// `finished` resolves when the handler's task ends. Waiting for it counts as
+/// waiting for the network, whose reactor enforces the handler's time: the
+/// executor then never takes a handler that waits forever for a deadlock.
+fn join_handler_task(task: crate::task::TaskId, finished: tokio::sync::oneshot::Receiver<()>) {
+    let _ = crate::network_future::block_on_current(finished);
     while !crate::executor::task_is_terminal(task) {
         if crate::executor::current_task_cancel_requested() {
             crate::executor::cancel_current(task);
@@ -158,6 +163,16 @@ fn join_handler_task(task: crate::task::TaskId) {
     {
         std::panic::resume_unwind(payload);
     }
+}
+
+/// What cancels a handler that runs out of time.
+enum HandlerDeadline {
+    /// A task of its own, for a dispatcher that does not wait for the handler
+    /// through the network.
+    Watchdog,
+    /// The protocol side, which always watches the time as well. See
+    /// [`join_handler_task`].
+    Reactor,
 }
 
 /// The handler side of one dispatched request: what runs in its task.
@@ -179,21 +194,28 @@ impl RequestDispatch {
         self,
         request: HttpRequestValues,
         handler: impl FnOnce(HttpRequestValues) -> HttpResponseValues,
+        deadline: HandlerDeadline,
     ) -> Result<(), HttpRuntimeError> {
         if self.cancellation.is_cancelled() {
             return Err(HttpRuntimeError::Cancelled);
         }
-        let response =
-            match run_server_handler_with_deadline(request, handler, self.limits.handler_timeout) {
-                Ok(response) => response,
-                Err(HttpRuntimeError::Timeout) => {
-                    self.expired
-                        .store(true, std::sync::atomic::Ordering::Release);
-                    let _ = self.response_tx.send(handler_expired());
-                    return Err(HttpRuntimeError::Timeout);
-                }
-                Err(error) => return Err(error),
-            };
+        let timeout = self.limits.handler_timeout;
+        let answered = match deadline {
+            HandlerDeadline::Watchdog => {
+                run_server_handler_with_deadline(request, handler, timeout)
+            }
+            HandlerDeadline::Reactor => self.run_handler(request, handler, timeout),
+        };
+        let response = match answered {
+            Ok(response) => response,
+            Err(HttpRuntimeError::Timeout) => {
+                self.expired
+                    .store(true, std::sync::atomic::Ordering::Release);
+                let _ = self.response_tx.send(handler_expired());
+                return Err(HttpRuntimeError::Timeout);
+            }
+            Err(error) => return Err(error),
+        };
         let response = match &self.accepted {
             Some(accepted) => {
                 crate::network_future::block_on_current(prepare_server_response(response, accepted))
@@ -212,6 +234,31 @@ impl RequestDispatch {
         Ok(())
     }
 
+    /// Calls the handler while [`await_handler_response`] watches its time.
+    fn run_handler(
+        &self,
+        request: HttpRequestValues,
+        handler: impl FnOnce(HttpRequestValues) -> HttpResponseValues,
+        timeout: Duration,
+    ) -> Result<HttpResponseValues, HttpRuntimeError> {
+        if timeout.is_zero() || !crate::executor::in_executor_task() {
+            return Err(HttpRuntimeError::InvalidRequest);
+        }
+        let started = std::time::Instant::now();
+        let response = handler(request);
+        if started.elapsed() >= timeout {
+            return Err(HttpRuntimeError::Timeout);
+        }
+        if crate::executor::current_task_cancel_requested() {
+            return Err(if self.expired.load(std::sync::atomic::Ordering::Acquire) {
+                HttpRuntimeError::Timeout
+            } else {
+                HttpRuntimeError::Cancelled
+            });
+        }
+        Ok(response)
+    }
+
     /// Runs the handler in its own task and waits for it, so an expired or
     /// disconnected request cancels the handler and not the serving task.
     fn run_in_task(
@@ -224,8 +271,11 @@ impl RequestDispatch {
         let expired = Arc::clone(&self.expired);
         let failure = Arc::new(std::sync::Mutex::new(None));
         let task_failure = Arc::clone(&failure);
+        let (running, finished) = tokio::sync::oneshot::channel();
         let task = crate::executor::try_spawn(move || {
-            if let Err(error) = self.respond(request, handler) {
+            // Dropped when the task ends, however it ends.
+            let _running: tokio::sync::oneshot::Sender<()> = running;
+            if let Err(error) = self.respond(request, handler, HandlerDeadline::Reactor) {
                 *task_failure
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(error);
@@ -234,7 +284,7 @@ impl RequestDispatch {
         })
         .map_err(|_| HttpRuntimeError::Transport)?;
         cancellation.register(executor, task);
-        join_handler_task(task);
+        join_handler_task(task, finished);
         if expired.load(std::sync::atomic::Ordering::Acquire) {
             return Err(HttpRuntimeError::Timeout);
         }
@@ -6849,7 +6899,7 @@ fn serve_http2_many_offloaded(
             transfer_timeout,
         };
         let task = crate::executor::spawn(move || {
-            let outcome = dispatch.respond(request, handler);
+            let outcome = dispatch.respond(request, handler, HandlerDeadline::Watchdog);
             let error = if expired.load(std::sync::atomic::Ordering::Acquire) {
                 Some(HttpRuntimeError::Timeout)
             } else {

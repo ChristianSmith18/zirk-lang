@@ -131,12 +131,12 @@ fn validate_const_expression(
         }
         #[cfg(not(feature = "timezone"))]
         Expr::Field(field) if !field.safe && expression_name(expression) == "TimeZone.UTC" => {
-            return Err(ConstEvalError::at(
+            Err(ConstEvalError::at(
                 field.span,
                 ConstEvalErrorKind::DisallowedEffect(
                     "time-zone evaluation is excluded from the browser interpreter",
                 ),
-            ));
+            ))
         }
         Expr::Call(call) => {
             let callee = expression_name(&call.callee);

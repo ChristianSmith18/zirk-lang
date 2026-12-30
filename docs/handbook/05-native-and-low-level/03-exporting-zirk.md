@@ -2,6 +2,9 @@
 
 An exported function exposes a stable C-compatible symbol and signature. It cannot leak Zirk-specific generics, exceptions, object layout, or automatic-memory internals across the boundary.
 
+> **Implementation status:** `export extern "C"` is not available yet. `extern
+> "C" fn` declarations call into C; a Zirk function cannot be exported to it.
+
 Catch exceptions before crossing into C, translate failure to the declared ABI, and document who owns every returned buffer or handle.
 
 An exported declaration uses an explicit C symbol and only C-compatible types.

@@ -243,3 +243,19 @@ The `zirk check` subcommand SHALL present diagnostics in the same format as `zir
 #### Scenario: Structured output from `zirk check`
 - **WHEN** `zirk check` is invoked with a structured-output flag
 - **THEN** the output is the same machine-readable format as `zirk build`
+
+### Requirement: Check and build without a source file use the project entry
+Inside a project, `zirk check` and `zirk build` given no source file SHALL work on the nearest `.zkinit` from the current directory, resolving it and reporting a missing manifest or entry as `zirk run` does.
+
+#### Scenario: Application project from a subfolder
+- **WHEN** `zirk check` or `zirk build` is invoked without a file in any folder of an application project
+- **THEN** the manifest's `entry` is checked or built
+
+#### Scenario: Package project
+- **WHEN** `zirk check` is invoked without a file in a package project
+- **THEN** the package root and the sources it reaches are checked
+- **AND** `zirk build` without a file refuses, saying to provide a source file
+
+#### Scenario: No project
+- **WHEN** `zirk check` or `zirk build` is invoked without a file and no `.zkinit` is found
+- **THEN** the command fails saying that no project manifest was found and that a source path can be given

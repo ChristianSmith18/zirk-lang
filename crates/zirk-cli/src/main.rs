@@ -23,14 +23,14 @@ use zirk_runtime_core::display::escape_display;
 #[cfg(feature = "backend")]
 use zirk_cli::driver::{self, Action};
 
-const VERSION: &str = env!("CARGO_PKG_VERSION");
+use zirk_cli::VERSION;
 
 /// Directory the artifacts are written to.
 const OUTPUT_DIR: &str = "build";
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    std::process::exit(dispatch(&args));
+    std::process::exit(zirk_cli::on_compiler_stack(|| dispatch(&args)));
 }
 
 fn dispatch(args: &[String]) -> i32 {
@@ -869,15 +869,6 @@ fn check(args: &[String]) -> i32 {
     let color = frontend::resolve_color(color_choice(args).as_deref());
     let files: Vec<&String> = args.iter().filter(|a| !a.starts_with("--")).collect();
 
-    if files.is_empty() {
-        return fail(
-            codes::INVALID_USAGE,
-            "no source file was given",
-            "`zirk check` needs a source file",
-            Some("write `zirk check program` or `zirk check program.zrk`"),
-        );
-    }
-
     if files.len() > 1 {
         return fail(
             codes::NOT_IMPLEMENTED,
@@ -887,11 +878,23 @@ fn check(args: &[String]) -> i32 {
         );
     }
 
-    let raw = std::path::Path::new(files[0]);
-    let path = if raw.is_dir() || raw.file_name().is_some_and(|name| name == ".zkinit") {
-        raw.to_path_buf()
-    } else {
-        frontend::resolve_source_path(files[0].as_str())
+    let path = match files.first() {
+        Some(file) => {
+            let raw = std::path::Path::new(file);
+            if raw.is_dir() || raw.file_name().is_some_and(|name| name == ".zkinit") {
+                raw.to_path_buf()
+            } else {
+                frontend::resolve_source_path(file.as_str())
+            }
+        }
+        // A package has no entry: its root, and what that reaches, is checked.
+        None => match frontend::project_manifest("zirk check", std::path::Path::new(".")) {
+            Ok((manifest, _)) => manifest,
+            Err(diagnostic) => {
+                eprint!("{}", diagnostic.render_colored(color));
+                return 1;
+            }
+        },
     };
     let mut sink = zirk_diagnostics::DiagnosticSink::new();
     let result = if types {
@@ -1134,16 +1137,7 @@ fn compile(args: &[String], action: Action) -> i32 {
         let path = std::path::Path::new(file);
         path.is_dir() || path.file_name().is_some_and(|name| name == ".zkinit")
     });
-    let pathless_run = action == Action::Run && (files.is_empty() || directory_argument);
-
-    if files.is_empty() && !pathless_run {
-        return fail(
-            codes::INVALID_USAGE,
-            "no source file was given",
-            "`zirk build` needs a source file or project entry",
-            Some("write `zirk build program` or `zirk build program.zrk`"),
-        );
-    }
+    let pathless = files.is_empty() || (action == Action::Run && directory_argument);
 
     if files.len() > 1 {
         return fail(
@@ -1164,35 +1158,32 @@ fn compile(args: &[String], action: Action) -> i32 {
     } else {
         std::path::Path::new(".")
     };
-    let path = if pathless_run {
-        let Some(manifest_path) = zirk_cli::project::discover(project_start) else {
-            return fail(
-                codes::INVALID_PROJECT,
-                "pathless `zirk run` requires an application `.zkinit` entry",
-                "no project manifest was found from the current directory",
-                Some("run `zirk init` or provide an explicit source path"),
-            );
+    let path = if pathless {
+        let command = if action == Action::Run {
+            "zirk run"
+        } else {
+            "zirk build"
         };
-        match zirk_cli::project::read_manifest(&manifest_path) {
-            Ok(manifest) if manifest.kind == zirk_cli::project::ProjectKind::Application => {}
+        match frontend::project_manifest(command, project_start) {
+            Ok((manifest_path, zirk_cli::project::ProjectKind::Application)) => manifest_path,
             Ok(_) => {
+                let verb = if action == Action::Run {
+                    "start"
+                } else {
+                    "build"
+                };
                 return fail(
                     codes::INVALID_PROJECT,
-                    "pathless `zirk run` cannot start a package project",
+                    &format!("pathless `{command}` cannot {verb} a package project"),
                     "a package has a reusable root, not an application entry",
                     Some("provide an explicit source file to run within the package context"),
                 );
             }
-            Err(error) => {
-                return fail(
-                    codes::INVALID_PROJECT,
-                    "could not read the project manifest",
-                    &error.to_string(),
-                    Some("repair `.zkinit` or run `zirk migrate --check`"),
-                );
+            Err(diagnostic) => {
+                eprint!("{}", diagnostic.render_colored(color));
+                return 1;
             }
         }
-        manifest_path
     } else {
         let raw = std::path::Path::new(files[0]);
         if raw.is_dir() || raw.file_name().is_some_and(|name| name == ".zkinit") {
@@ -1609,7 +1600,7 @@ fn help() {
     println!("Usage: zirk <subcommand> [file]");
     println!();
     println!("Subcommands:");
-    println!("  check <file>       validate the frontend only");
+    println!("  check [file]       validate the frontend only (the project without a file)");
     println!("  info FILE:LINE:COLUMN [--references]  describe the symbol at a source position");
     println!("  api <target> [name]  list the public API of a file, project, or std package");
     println!("  lint [path]...     report likely mistakes (--json, --fail-on=error)");
@@ -1641,11 +1632,13 @@ fn help() {
     println!("  uninstall          remove the managed per-user Zirk installation");
     #[cfg(feature = "backend")]
     {
-        println!("  build <file>       compile to a native executable");
+        println!(
+            "  build [file]       compile to a native executable (the project without a file)"
+        );
         println!("      --debug-info   include source-level DWARF for native debugging");
         println!("      --target NAME  select one supported build target");
         println!("      --release      optimize the generated code");
-        println!("  run <file>         compile and run");
+        println!("  run [file]         compile and run");
         println!("      --release      optimize the generated code");
     }
     println!("  new <name>         create an application with a test");

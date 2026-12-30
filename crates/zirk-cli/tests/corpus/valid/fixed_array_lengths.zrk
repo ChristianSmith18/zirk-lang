@@ -1,0 +1,149 @@
+// A shorter array taken as `T[n]` is copied into a new one of `n` elements,
+// the rest holding the default of `T`; one of the same length is shared.
+import { println } from std.io::stdout;
+
+class Frame {
+    header: Int32[3] = [1];
+    names: String[2];
+
+    construct(names: Array<String>) {
+        this.names = names;
+    }
+}
+
+enum Packet {
+    Body(items: Int32[4]),
+}
+
+class Box<T> {
+    value: T;
+
+    construct(value: T) {
+        this.value = value;
+    }
+}
+
+fn show(values: Array<Int32>): Void {
+    mut text = "";
+    for (value in values) {
+        text = text + "{value},";
+    }
+    println(text);
+}
+
+fn take(values: Int32[3]): Void {
+    show(values);
+}
+
+fn pass(values: Array<Int32>): Int32[3] {
+    return values;
+}
+
+fn second<T>(values: T[2]): T {
+    return values[1];
+}
+
+fn either<T>(first: T, other: T): T {
+    return other;
+}
+
+inmut one: Array<Int32> = [7];
+mut filled: Int32[3] = one;
+filled[0] = 9;
+show(one);
+show(filled);
+
+inmut same: Array<Int32> = [1, 2, 3];
+mut shared: Int32[3] = same;
+shared[0] = 100;
+show(same);
+
+mut literal: Int32[4] = [1, 2];
+show(literal);
+literal = [5];
+show(literal);
+
+take([1]);
+show(pass([8, 8]));
+
+inmut frame = Frame(["a"]);
+show(frame.header);
+println("{frame.names[0]}|{frame.names[1]}|");
+frame.header = one;
+show(frame.header);
+
+match Packet.Body(one) {
+    Packet.Body(items) => show(items),
+}
+
+inmut pair: Tuple<Int32[2], String> = (one, "x");
+show(pair[0]);
+
+mut rows: List<Int32[2]> = [one, [4]];
+rows.add(one);
+rows.add([5]);
+rows.insert(0, [6]);
+for (row in rows) {
+    show(row);
+}
+rows[0] = one;
+show(rows[0]);
+
+inmut boxed = Box<Int32[3]>(one);
+show(boxed.value);
+
+println(second<Int32>(one));
+inmut three: Int32[3] = [1, 2, 3];
+show(either(three, [9]));
+
+inmut four: Int32[4] = [1, 2, 3, 0];
+println(three == four);
+println(three != four);
+
+inmut converted = one as Int32[2];
+show(converted);
+inmut spread: Int32[3] = [...one];
+show(spread);
+inmut chosen: Int32[3] = if true { one } else { [1, 2] };
+show(chosen);
+
+inmut longer: Array<Int32> = four;
+try {
+    take(longer);
+} catch IndexOutOfBoundsError(error) {
+    println(error.message());
+}
+
+class Dog { }
+
+fn dogs(values: Dog[2]): Void {
+    println(values.length);
+}
+
+inmut single: Array<Dog> = [Dog()];
+try {
+    dogs(single);
+} catch IndexOutOfBoundsError(error) {
+    println(error.message());
+}
+
+// A question converts nothing: an array of another length is simply not there.
+mut held: List<Int32[2]> = [[1, 0]];
+println(held.contains(one));
+println(held.contains([1, 0, 9]));
+println(held.remove(one));
+println(held.length);
+
+fn push<T>(list: List<T>, value: T): Void {
+    list.add(value);
+}
+
+push(held, one);
+show(held[1]);
+
+fn given(values: Int32[3]?): Boolean {
+    return values == null;
+}
+
+println(given(null));
+println(given(one));

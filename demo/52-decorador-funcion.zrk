@@ -15,10 +15,10 @@ fn dec TraceOuter() {
                         transform(result + "!");
                         stdout.println("outer after " + result);
                     }
-                    _ => {}
+                    _ => { }
                 }
             }
-            _ => {}
+            _ => { }
         }
     }
 }
@@ -34,10 +34,10 @@ fn dec TraceAround() {
                         stdout.println("around after " + item.name);
                         return result;
                     }
-                    _ => {}
+                    _ => { }
                 }
             }
-            _ => {}
+            _ => { }
         }
     }
 }

@@ -15,17 +15,17 @@ repeatable fn dec Numeric(values: NumericOptions) {
                         stdout.println(values.ratio.to_string());
                         stdout.println(values.cost.to_string());
                     }
-                    _ => {}
+                    _ => { }
                 }
             }
-            _ => {}
+            _ => { }
         }
     }
 }
 
 @Numeric(make_options(0.25f32, 1.25))
 @Numeric(make_options(0.5f32, 2.5))
-fn target(): Void {}
+fn target(): Void { }
 
 fn main(): Void { target(); }
 main();

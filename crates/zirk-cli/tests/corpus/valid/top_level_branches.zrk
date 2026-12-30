@@ -1,0 +1,23 @@
+// The top-level statements of the entry file own what they start: `spawn` and
+// the timers need no `concurrent` block there.
+import { stdout } from std.io;
+
+fn label(number: Int32): String {
+    return "item {number}";
+}
+
+inmut job = spawn label(1);
+stdout.println(job.wait());
+match 1 {
+    1 => {
+        inmut other = spawn label(2);
+        stdout.println(other.wait());
+    },
+    _ => { },
+}
+Timer.after(1ms, (): Void => { });
+Timer.after(1ms, (): Void => {
+    stdout.println("fired");
+});
+Timer.sleep(50ms);
+stdout.println("end");

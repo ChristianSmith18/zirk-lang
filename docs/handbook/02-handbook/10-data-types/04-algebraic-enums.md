@@ -4,10 +4,10 @@ An algebraic enum defines variants that may carry different typed data.
 
 ```zirk
 enum LoadState {
-    Idle;
-    Loading(progress: Decimal);
-    Ready(value: String);
-    Failed(error: String);
+    Idle,
+    Loading(progress: Decimal),
+    Ready(value: String),
+    Failed(error: String),
 }
 ```
 
@@ -17,7 +17,7 @@ A dynamic `Object` can model an open payload shape, but it does not enforce
 that only one state is present:
 
 ```zirk
-import { stdout } from std.io;
+import { println } from std.io::stdout;
 
 fn main(): Void {
     inmut document = "report contents";
@@ -27,7 +27,7 @@ fn main(): Void {
         document: document,
         error: "none"
     };
-    stdout.println("dynamic object fields can form contradictory states");
+    println("dynamic object fields can form contradictory states");
 }
 main();
 ```
@@ -36,13 +36,13 @@ It permits contradictory states: loading and failed at once, or ready without a
 document. The algebraic enum makes impossible combinations unrepresentable.
 
 ```zirk
-import { stdout } from std.io;
+import { println } from std.io::stdout;
 
 enum LoadState {
-    Idle;
-    Loading(progress: Decimal);
-    Ready(value: String);
-    Failed(error: String);
+    Idle,
+    Loading(progress: Decimal),
+    Ready(value: String),
+    Failed(error: String),
 }
 
 fn render(state: LoadState): String {
@@ -55,7 +55,7 @@ fn render(state: LoadState): String {
 }
 
 fn main(): Void {
-    stdout.println(render(LoadState.Ready("report contents")));
+    println(render(LoadState.Ready("report contents")));
 }
 main();
 ```

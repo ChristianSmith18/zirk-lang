@@ -913,7 +913,7 @@ fn a_streamed_response_without_room_to_be_sent_closes_the_connection() {
 
 #[test]
 fn a_streamed_response_that_ends_while_the_socket_is_not_read_closes_the_connection() {
-    let (served, ()) = serve_handling(
+    let (served, _unread) = serve_handling(
         3,
         BOUND,
         Some(4 * 1024),
@@ -928,7 +928,8 @@ fn a_streamed_response_that_ends_while_the_socket_is_not_read_closes_the_connect
                 .write_all(&frame(WINDOW_UPDATE, 0, 0, &(most - 65_535).to_be_bytes()))
                 .unwrap();
             stream.write_all(&unencoded_request(1)).unwrap();
-            std::thread::sleep(Duration::from_secs(12));
+            // Kept open and unread until the server has returned.
+            stream
         },
     );
     assert_eq!(served.outcome, Err(HttpRuntimeError::Timeout));

@@ -4,15 +4,14 @@ A lambda creates a callable value without a declaration name.
 
 ```zirk
 inmut add = (a: Int32, b: Int32): Int32 => a + b;
-inmut subtract = fn(a: Int32, b: Int32): Int32 => a - b;
+inmut subtract = (a: Int32, b: Int32): Int32 => a - b;
 inmut log = (message: String): Void => {
-    stdout.println(message);
+    println(message);
 };
 ```
 
-The leading `fn` is optional for a function expression. Both forms create the
-same kind of callable value; use `fn` when it makes a dense expression easier
-to recognize as a function.
+A lambda is written without `fn`: the parameter list and `=>` are what make it
+a function expression.
 
 Expression and block bodies follow the same parameter and result typing as declared functions. Context may infer parts of a lambda only when the answer is unambiguous.
 

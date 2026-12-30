@@ -7,6 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Component, Path, PathBuf};
 use zirk_diagnostics::{FileId, SourceFile, SourceMap, Span};
+use zirk_sema::bundled;
 use zirk_sema::{
     Base, CanonicalConst, CheckedProgram, ReferenceRole, SemanticIndex, SemanticSymbol,
     SemanticSymbolKind, SemanticVisibility, StructuralProperty, SymbolId, Type,
@@ -204,6 +205,22 @@ impl ModuleIndex {
                 &mut index.package_modules,
             );
         }
+        for (relative, _) in bundled::SOURCES {
+            let Some((package, module)) = relative
+                .strip_suffix(".zrk")
+                .and_then(|module| module.split_once('/'))
+            else {
+                continue;
+            };
+            index
+                .package_modules
+                .entry(format!("std.{package}"))
+                .or_default()
+                .insert(
+                    module.replace('/', "."),
+                    PathBuf::from(bundled::name(relative)),
+                );
+        }
         index.local_files.sort();
         index.local_files.dedup();
         index
@@ -258,21 +275,28 @@ impl ModuleIndex {
     }
 }
 
+/// The text of a module on disk, when it is a plain file of a sensible size.
+fn read_module(path: &Path) -> Option<String> {
+    const MAX_SOURCE_BYTES: u64 = 1_048_576;
+    if std::fs::canonicalize(path).ok().as_deref() != Some(path) {
+        return None;
+    }
+    let metadata = std::fs::metadata(path).ok()?;
+    if !metadata.is_file() || metadata.len() > MAX_SOURCE_BYTES {
+        return None;
+    }
+    std::fs::read_to_string(path).ok()
+}
+
 fn parse_exported_names(path: &Path) -> Vec<CompletionCandidate> {
     use zirk_diagnostics::{DiagnosticSink, SourceFile};
     use zirk_lexer::tokenize;
 
-    const MAX_SOURCE_BYTES: u64 = 1_048_576;
-    if std::fs::canonicalize(path).ok().as_deref() != Some(path) {
-        return Vec::new();
-    }
-    if std::fs::metadata(path)
-        .ok()
-        .is_none_or(|metadata| !metadata.is_file() || metadata.len() > MAX_SOURCE_BYTES)
-    {
-        return Vec::new();
-    }
-    let Ok(text) = std::fs::read_to_string(path) else {
+    let text = match path.to_str().and_then(bundled::relative) {
+        Some(relative) => bundled::source(relative).map(str::to_owned),
+        None => read_module(path),
+    };
+    let Some(text) = text else {
         return Vec::new();
     };
     let source = SourceFile::new(path.to_string_lossy().to_string(), text);
@@ -1186,7 +1210,8 @@ impl<'a> IdeSnapshot<'a> {
             ),
         };
 
-        let mut active_parameter = 0u32;
+        let callee_index = tokens[..open_index].len() - 1;
+        let mut active_parameter = u32::from(follows_pipe(&tokens, callee_index));
         let mut nested_parens = 0u32;
         let mut nested_brackets = 0u32;
         let mut nested_braces = 0u32;
@@ -1287,7 +1312,8 @@ impl<'a> IdeSnapshot<'a> {
             };
             let argument_starts = top_level_argument_starts(&tokens, open_index);
             let mut consumed = std::collections::HashSet::new();
-            let mut next_positional = 0usize;
+            // The value `|>` passes takes the first parameter.
+            let mut next_positional = usize::from(follows_pipe(&tokens, callee_index));
             for argument_start in argument_starts {
                 let token = &tokens[argument_start];
                 if let (TokenKind::Identifier(name), Some(TokenKind::Colon)) = (
@@ -1610,6 +1636,26 @@ fn balanced_signature_end(text: &str) -> Option<usize> {
     None
 }
 
+/// Whether the callee ending at `callee` is a step of `|>`: the pipe comes
+/// before its receiver chain.
+fn follows_pipe(tokens: &[zirk_lexer::Token], callee: usize) -> bool {
+    use zirk_lexer::TokenKind;
+    let mut depth = 0usize;
+    let mut after_dot = false;
+    for token in tokens[..callee].iter().rev() {
+        match token.kind {
+            TokenKind::RParen | TokenKind::RBracket => depth += 1,
+            TokenKind::LParen | TokenKind::LBracket if depth > 0 => depth -= 1,
+            _ if depth > 0 => {}
+            TokenKind::Dot => after_dot = true,
+            TokenKind::Identifier(_) | TokenKind::Keyword(_) if after_dot => after_dot = false,
+            TokenKind::PipeGt => return !after_dot,
+            _ => return false,
+        }
+    }
+    false
+}
+
 fn top_level_argument_starts(tokens: &[zirk_lexer::Token], open_index: usize) -> Vec<usize> {
     use zirk_lexer::TokenKind;
 
@@ -1912,6 +1958,12 @@ mod tests {
 
         let packages = HashMap::from([("acme.net".to_owned(), package_root)]);
         let index = ModuleIndex::from_authorized_roots(&local_root, &packages);
+        // The bundled library is offered without a directory to walk.
+        assert!(
+            index
+                .exported_names("main.zrk", "std.path::path")
+                .is_some_and(|names| names.iter().any(|name| name.label == "Path"))
+        );
         assert!(index.package_modules.contains_key("acme.net"));
         assert!(!index.package_modules.contains_key("rogue.package"));
         assert!(

@@ -20,7 +20,7 @@ share class Path {
     }
 
     as_string(): String {
-        if ! this.value.starts_with("\0") { return this.value; }
+        if !this.value.starts_with("\0") { return this.value; }
         return Path.display_native(this.value);
     }
 
@@ -29,7 +29,7 @@ share class Path {
     native_spelling(): String { return this.value; }
 
     to_text(): String? {
-        if ! this.value.starts_with("\0") { return this.value; }
+        if !this.value.starts_with("\0") { return this.value; }
         return Path.to_text_native(this.value);
     }
 
@@ -151,32 +151,56 @@ share class Path {
     private static from_native_bytes_native(bytes: Array<Byte>): Result<String, PathError> {
         return Error(PathError.Io);
     }
-    private static join_native(base: String, segment: String, style: UInt32): String { return base; }
+    private static join_native(base: String, segment: String, style: UInt32): String {
+        return base;
+    }
     private static components_native(value: String, style: UInt32): List<String> { return []; }
     private static parent_native(value: String, style: UInt32): String? { return null; }
     private static name_native(value: String, style: UInt32): String? { return null; }
     private static stem_native(value: String, style: UInt32): String? { return null; }
     private static extension_native(value: String, style: UInt32): String? { return null; }
-    private static with_name_native(value: String, name: String, style: UInt32): Result<String, PathError> {
+    private static with_name_native(
+        value: String,
+        name: String,
+        style: UInt32,
+    ): Result<String, PathError> {
         return Error(PathError.Io);
     }
-    private static with_stem_native(value: String, stem: String, style: UInt32): Result<String, PathError> {
+    private static with_stem_native(
+        value: String,
+        stem: String,
+        style: UInt32,
+    ): Result<String, PathError> {
         return Error(PathError.Io);
     }
-    private static with_extension_native(value: String, extension: String, style: UInt32): Result<String, PathError> {
+    private static with_extension_native(
+        value: String,
+        extension: String,
+        style: UInt32,
+    ): Result<String, PathError> {
         return Error(PathError.Io);
     }
     private static normalize_native(value: String, style: UInt32): String { return value; }
-    private static absolute_native(value: String): Result<String, PathError> { return Error(PathError.Io); }
-    private static absolute_async_native(value: String): Result<String, PathError> { return Error(PathError.Io); }
-    private static canonicalize_native(value: String): Result<String, PathError> { return Error(PathError.Io); }
-    private static canonicalize_async_native(value: String): Result<String, PathError> { return Error(PathError.Io); }
+    private static absolute_native(value: String): Result<String, PathError> {
+        return Error(PathError.Io);
+    }
+    private static absolute_async_native(value: String): Result<String, PathError> {
+        return Error(PathError.Io);
+    }
+    private static canonicalize_native(value: String): Result<String, PathError> {
+        return Error(PathError.Io);
+    }
+    private static canonicalize_async_native(value: String): Result<String, PathError> {
+        return Error(PathError.Io);
+    }
     private static same_file_native(left: String, right: String): Result<Boolean, PathError> {
         return Error(PathError.Io);
     }
     private static same_file_async_native(left: String, right: String): Result<Boolean, PathError> {
         return Error(PathError.Io);
     }
+
+    #override to_string(): String { return this.as_string(); }
 }
 
 share enum PathError { InvalidPath, PermissionDenied, NotFound, Unsupported, Io }

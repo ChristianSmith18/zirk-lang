@@ -15,7 +15,7 @@ fn main(): Void {
     stdout.println((z == null).to_string());
     mut d: { inmut a: Int32 } | String = s;
     if d is String { stdout.println("string"); } else { stdout.println("shape"); }
-    mut l: List<Or<{ inmut a: Int32 } >> = List();
+    mut l: List<Or<{ inmut a: Int32 }>> = List();
     l.add("s");
     l.add(s);
     stdout.println(l.length.to_string());

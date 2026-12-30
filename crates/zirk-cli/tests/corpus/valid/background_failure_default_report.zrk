@@ -1,0 +1,21 @@
+import { stdout } from std.io;
+
+class Failure implements Throwable {
+    inmut label: String;
+    construct(label: String) { this.label = label; }
+    message(): String { return this.label; }
+    code(): String { return "FAILURE"; }
+    cause(): Error? { return null; }
+    stack_trace(): StackTrace { return StackTrace(); }
+}
+
+fn give_up(): Void throws Failure {
+    throw Failure("failed in the background");
+}
+
+fn main(): Void {
+    Concurrent.detach(give_up);
+    Timer.sleep(20ms);
+}
+
+main();

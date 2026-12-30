@@ -3,12 +3,10 @@
 The 1.x module catalog includes `std.io`, `std.terminal`, `std.fs`, `std.path`, `std.process`, `std.net`,
 `std.http`, `std.json`, `std.crypto`, `std.time`, `std.thread`, `std.sync`,
 `std.collections`, `std.testing`, `std.reflect`, `std.system`, and
-`std.environment` (`Environment`, preferred alias `Env`). This is the target
-module catalog, not a claim that each name is an importable package. For
-example, synchronization is a compiler-known language surface without an
-importable `std.sync` package. Structured task
-operations and CPU parallelism are language surfaces, not importable
-`std.task` or `std.parallel` modules.
+`std.environment` (`Environment`, preferred alias `Env`). `std.crypto` and
+`std.thread` are not importable packages yet; the others are. Structured task
+operations and CPU parallelism are language surfaces, not `std.task` or
+`std.parallel` modules.
 
 See the [Standard Library](../04-standard-library/README.md) for module chapters
 and the [Standard Library Indexes](../04-standard-library/19-standard-library-indexes.md)

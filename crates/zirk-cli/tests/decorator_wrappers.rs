@@ -119,6 +119,20 @@ fn abstract_method_inspection_succeeds_while_unsupported_targets_fail_explicitly
 }
 
 #[test]
+fn a_wrapper_body_instantiates_what_it_uses_for_each_generic_target() {
+    let output = run(&["run", "demo/fixtures/52-around-clase-generica.zrk"]);
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output.stdout).expect("CLI output is UTF-8"),
+        "pair 2\nkept 1\ntext\npair 2\nkept 1\n7\npair 2\nkept 1\ntrue\n"
+    );
+}
+
+#[test]
 fn before_and_around_wrappers_preserve_generic_default_and_variadic_parameters() {
     let output = run(&["run", "demo/fixtures/52-wrapper-firma-completa.zrk"]);
     assert!(

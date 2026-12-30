@@ -7,7 +7,7 @@ fn second<T>(value: T, other: T): T {
     mut both: List<T> = [];
     both.add(value);
     both.add(other);
-    inmut keep: Fn(List<T>) => T =(items: List<T>): T => items[1];
+    inmut keep: Fn(List<T>) => T = (items: List<T>): T => items[1];
     return keep(both);
 }
 
@@ -17,15 +17,15 @@ fn keep<T>(value: T): T {
 }
 
 fn captured<T>(value: T): T {
-    inmut read: Fn() => T =(): T => value;
+    inmut read: Fn() => T = (): T => value;
     return read();
 }
 
 fn nested<T>(value: T): T {
-    inmut inner: Fn() => T =(): T => value;
-    inmut outer: Fn() => T =(): T => inner ();
-    inmut deeper: Fn() => T =(): T => {
-        inmut again: Fn(T) => T =(x: T): T => x;
+    inmut inner: Fn() => T = (): T => value;
+    inmut outer: Fn() => T = (): T => inner ();
+    inmut deeper: Fn() => T = (): T => {
+        inmut again: Fn(T) => T = (x: T): T => x;
         return again(outer());
     };
     return deeper();
@@ -33,7 +33,7 @@ fn nested<T>(value: T): T {
 
 fn counted<T>(value: T, times: Int32): Int32 {
     mut seen: List<T> = [];
-    inmut add: Fn(Int32) => Int32 =(n: Int32): Int32 => {
+    inmut add: Fn(Int32) => Int32 = (n: Int32): Int32 => {
         seen.add(value);
         return n + Int32(seen.length);
     };
@@ -41,7 +41,7 @@ fn counted<T>(value: T, times: Int32): Int32 {
 }
 
 fn recursive<T>(value: T, depth: Int32): T {
-    inmut down: Fn(Int32) => T =(left: Int32): T => {
+    inmut down: Fn(Int32) => T = (left: Int32): T => {
         if left == 0 {
             return value;
         }
@@ -53,7 +53,7 @@ fn recursive<T>(value: T, depth: Int32): T {
 fn matched<T>(value: T, which: Int32): T {
     return match which {
         0 => {
-            inmut read: Fn() => T =(): T => value;
+            inmut read: Fn() => T = (): T => value;
             read()
         },
         _ => value,
@@ -63,14 +63,14 @@ fn matched<T>(value: T, which: Int32): T {
 class Plain {
     public construct() { }
     public own<U>(value: U): U {
-        inmut read: Fn() => U =(): U => value;
+        inmut read: Fn() => U = (): U => value;
         return read();
     }
 }
 
 class Tools {
     public static wrap<T>(value: T): T {
-        inmut read: Fn() => T =(): T => value;
+        inmut read: Fn() => T = (): T => value;
         return read();
     }
 }
@@ -79,19 +79,19 @@ class Box<T> {
     private mut item: T;
 
     public construct(item: T) {
-        inmut same: Fn(T) => T =(value: T): T => value;
+        inmut same: Fn(T) => T = (value: T): T => value;
         this.item = same(item);
     }
 
     public get(): T {
-        inmut read: Fn() => T =(): T => this.item;
+        inmut read: Fn() => T = (): T => this.item;
         return read();
     }
 
     public pick(other: T): T {
-        inmut choose: Fn(T) => T =(candidate: T): T => candidate;
+        inmut choose: Fn(T) => T = (candidate: T): T => candidate;
         inmut held: T = this.item;
-        inmut both: Fn() => T =(): T => choose(held);
+        inmut both: Fn() => T = (): T => choose(held);
         return both();
     }
 }

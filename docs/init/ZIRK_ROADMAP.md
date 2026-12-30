@@ -396,11 +396,12 @@ analysis, and `Pin<T>` automatic pin/unpin are delivered.**
   isolation. Early `return`/`break`/`continue` out of an `unsafe {}` block
   now also rolls the active journal back before the jump, closing the
   `phase-4e-pending-closeout` follow-up.
-- [ ] Finish `Dependent<T>` lifetime/escape analysis, `Pin<T>` automatic bounded
-  native pinning, and throwable cleanup interactions (suppressed failures,
-  fully materialized traces, deep thrown-object immutability) that require the
-  complete memory model. **Partial; `transfer(r)` and surface types are in,
-  full analysis and runtime semantics remain.**
+- [ ] Finish the failure and memory items that require the complete memory
+  model. **Partial.** Delivered: `transfer(r)`, the scoped `Dependent<T>` escape
+  analysis, `Pin<T>` with automatic unpin, suppressed failures (including those
+  of sibling branches), and immutability of caught objects. Remaining: real
+  stack traces (`stack_trace()` returns a placeholder), automatic suppression of
+  a close failure while another exception propagates, and `Pin.address()`.
 
 **Output:** complete failure and memory behavior, with no use-after-free,
 uncontrolled null dereference, silent cleanup loss, or undefined behavior in
@@ -441,9 +442,9 @@ function coloring.
    supervised background work and services, scalar source `Atomic<T>`, and
    `Mutex<T>.with`. The Linux x86_64/aarch64, macOS aarch64, and Windows
    x86_64 CI matrix passed; the Windows job executed the focused GC/thread
-   lifecycle checks and full workspace tests. `Thread<T>`, `RwLock<T>`,
-   `Semaphore`, `Barrier`, and `Once<T>` remain explicitly gated with
-   diagnostics. Cancellation is cooperative, native work is not forcibly
+   lifecycle checks and full workspace tests. `RwLock`, `Once`,
+   `Semaphore`, and `Barrier` were added later in `std.sync`; `Thread<T>` and
+   `ConditionVariable` remain unavailable. Cancellation is cooperative, native work is not forcibly
    terminated, and current `Transfer`/`Share` and effect rules do not establish
    general end-to-end race freedom. Other target claims remain limited to
    their recorded compile/build evidence.
@@ -456,8 +457,9 @@ removed constructs. Their parser diagnostic names the applicable replacement.
 completion and collection combinators, managed `Thread.run`, background and
 service supervision, scalar `Atomic<T>`, and `Mutex<T>.with`. This does not
 establish general data-race freedom or complete `Transfer`/`Share` enforcement.
-`Thread<T>`, `RwLock`, `Semaphore`, `Barrier`, and `Once<T>` remain gated and
-unavailable as source APIs; `task`, `await`, and `select` remain removed.
+`std.sync` adds `RwLock`, `Once`, `Semaphore`, and `Barrier`. `Thread<T>` and
+`ConditionVariable` remain unavailable as source APIs; `task`, `await`, and
+`select` remain removed.
 See the feature-status catalog and archived `concurrency-completion` evidence
 for target-specific validation and limitations.
 
@@ -475,7 +477,7 @@ for target-specific validation and limitations.
 - Applications select `entry`; packages select importable `root`. The selected file executes top-level statements, so source `fn main` is not required.
 - Exact user consent is stored outside the repository and checked at each protected operation; no permission phase or application `permissions` block exists.
 - CLI includes `zirk init` prompts and `zirk init -y`, project-aware `run`, dependency resolution/migration, and consent inspection/revocation.
-- Local/vendored package graphs and the current native network/environment APIs are implemented. `deliver-std-fs-core` and `complete-std-fs-advanced` deliver exact-resource permissions plus bounded core and advanced filesystem APIs. Signed package acquisition/publication is implemented for local-directory, Git, and HTTPS transports; loopback TLS fixtures cover HTTPS faults and yank/unyank. Independently hosted HTTPS interoperability and process permission APIs remain open.
+- Local/vendored package graphs and the current native network/environment APIs are implemented. `deliver-std-fs-core` and `complete-std-fs-advanced` deliver exact-resource permissions plus bounded core and advanced filesystem APIs. Signed package acquisition/publication is implemented for local-directory, Git, and HTTPS transports; loopback TLS fixtures cover HTTPS faults and yank/unyank. `std.process` asks for consent before it starts a program. Independently hosted HTTPS interoperability remains unverified.
 
 **Output:** real multi-file projects, with a manifest and cross-compilation.
 
@@ -483,13 +485,13 @@ for target-specific validation and limitations.
 
 ## Phase 7 — Stdlib
 
-Order suggested by real dependency, not by the order they appear in the spec:
-
-`std.io` (synchronous standard streams delivered; async and terminal work remains) → `std.collections` → `std.fs`/`std.path` →
-`std.time` → `std.process` → `std.thread`/`std.sync` (wrapping
-Phase 5) → `std.json` → `std.net`/`std.http` (the largest of them all) →
-`std.crypto` → `std.testing` (`@test`/`@e2e`/`@bench`) → `std.reflect` →
-`std.system`.
+Delivered with the compiler, each as a bundled package: `std.io` (synchronous,
+asynchronous and terminal streams), `std.collections`, `std.fs`, `std.path`,
+`std.time`, `std.json`, `std.environment`, `std.net`, `std.http`, `std.process`,
+`std.sync`, `std.testing` (`@test`/`@e2e`/`@bench`), `std.reflect` (type
+identity) and `std.system`. The [feature status](ZIRK_FEATURE_STATUS.md) records
+the tested subset of each one and what is missing. `std.crypto` has not been
+started, and the process and terminal suites have not been run on Windows.
 
 `std.environment`, `std.net`, `std.http`, and `std.json` have compiler-bundled
 source packages and native runtime previews; their delivery changes are
@@ -543,38 +545,9 @@ available and validated through compiled Zirk code; its parser retains bounded
 state and closes the response on EOF, cancellation, or error. The feature status
 catalog and module handbook chapters track the verified subset and current gaps.
 
-Current target evidence (2026-10-18): the full compiled-Zirk CLI E2E suite passes
-155/155 on native macOS ARM64 and 155/155 on Linux ARM64 Docker on the
-immediately preceding source revision. The subsequent typed `Env.get_or<T>`
-evidence is historical: that API was removed by `contextual-result-value-projection`
-and does not validate the current source. The focused signed approval E2E passes
-after rebuilding the runtime static archive, and the fail-closed environment
-E2E passes. A focused parity case confirms Result projection across native LLVM
-and the browser interpreter. Linux/Windows native parity remains unverified;
-the full current-source `cargo test -p zirk-cli` run was interrupted after
-producing no output for several minutes and remains inconclusive.
-The earlier Linux run was rebuilt with the current runtime archive and included
-the QUERY wildcard rejection and structured runtime-diagnostic cases. The combined native
-macOS runtime/runtime-core package run passes 1,019 tests with 12 ignored across
-28 suites. On Linux ARM64 Docker, runtime passes 498/3 ignored and runtime-core
-163/1 ignored; all package integration targets and doc tests exit successfully,
-including 309 passing optimization-benchmark tests. The reusable-client redirect
-matrix checks JSON, bytes, form, multipart, and deterministic stream replay across
-301/302/307/308, 303 handling, cross-origin credential stripping, and SameOrigin
-behavior. The updated IPv4/IPv6 IANA hostname-address policy matrix also passes
-on Linux x86_64 Docker emulation. Windows runtime-core and frontend CLI test
-targets compile through `cargo xwin`, but Windows execution remains unverified.
-Docker execution does not count as native Linux x86_64 evidence. The full native
-target gate remains open.
-The latest native macOS ARM64 full-workspace rerun passes 2,791 tests with 16
-ignored across 75 suites; this count supersedes earlier same-day workspace
-totals in the task log. Windows remains compile-only, and native Linux x86_64
-execution remains unverified.
-
-The current Linux x86_64 Docker-emulated run passes the CLI end-to-end suite
-155/155 (834.21 seconds), `zirk-runtime` 498 tests with 3 ignored, and
-`zirk-runtime-core` 164 tests with 1 ignored. This is an emulated target run;
-native Linux x86_64 execution and Windows execution remain unverified.
+The [feature status catalog](ZIRK_FEATURE_STATUS.md) names the tests behind each
+capability. A result counts for a target only when the tests ran on it: code that
+was only compiled for Windows, or that ran under emulation, does not count.
 
 Two families in this phase are **not** ordinary library objects, and the
 distinction changes who implements them:
@@ -651,7 +624,7 @@ standard-library surface remains incomplete.
 
 - Generators: `fn gen` with `yield`, preserving locals between yield points and
   implementing both `Iterator<T>` and `Iterable<T>`.
-- The pipe operator `|>`.
+- The pipe operator `|>` (delivered; generators are not).
 - `map`, `filter` and `reduce` over collections, without mutating the source.
 
 It lands after the collections it operates on and after the iteration contracts
@@ -707,6 +680,17 @@ stable, because decorators touch nearly every layer (parser, types, IR).
 - Fuzzing, differential debug/release testing, a public benchmark suite
   (`COMPILER_SPEC.md` section 1).
 - Full coverage of the target matrix.
+- Recursive sorts of numbers sample the array once and scan it in blocks when it
+  is in no order and has few repeats. The quicksort of five million integers
+  went from 1,411 to 1,107 million cycles, against 1,312 in Rust 1.97.1 and 1,327
+  in C++ with the same LLVM, measured on Apple silicon on 2026-12-30. What is
+  left:
+  - Partly sorted input and short runs keep the plain scan, although blocks would
+    take 6 to 9 % off.
+  - Each call from outside the recursion costs about 20 cycles more. It shows in
+    many calls over tiny ranges of one large sorted array: 7.5 % slower.
+  - Test a function's early exit before preparing its frame. Estimated, not
+    measured: 4 to 6 % off quicksort. It would help every recursive function.
 
 ---
 

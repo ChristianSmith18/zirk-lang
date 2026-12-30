@@ -100,6 +100,12 @@ pub mod symbols {
     /// This provisional symbol is reused and renamed by
     /// `concurrent-blocks-and-timers`.
     pub const JOB_WAIT: &str = "zirk_rt_job_wait";
+    /// Waits for a `concurrent` binding's branch without taking its result:
+    /// `i1 (i64 scope, i64 job)`, `true` when the scope has to close.
+    pub const BRANCH_JOIN: &str = "zirk_rt_branch_join";
+    /// Cancels the branches of a scope its owner is leaving and waits for
+    /// them: `void (i64 scope, ptr thrown)`, `thrown` null on cancellation.
+    pub const SCOPE_ABANDON: &str = "zirk_rt_scope_abandon";
     /// Runs one verified zero-argument Zirk callback on a registered managed
     /// native worker and joins it before returning: `i32 (ptr, ptr, ptr, ptr, ptr)`.
     pub const THREAD_RUN: &str = "zirk_rt_thread_run";
@@ -131,6 +137,14 @@ pub mod symbols {
     pub const SCOPE_CANCEL: &str = "zirk_rt_scope_cancel";
     /// Registers a joinable branch with a scope.
     pub const BRANCH_REGISTER: &str = "zirk_rt_branch_register";
+    /// Registers how an uncaught Throwable is worded.
+    pub const SET_FAILURE_REPORT: &str = "zirk_rt_set_failure_report";
+    /// Why the service callback that just returned should not have.
+    pub const SERVICE_RETURNED_CURRENT: &str = "zirk_rt_service_returned_current";
+    /// Offers the pending exception that cancellation is about to discard.
+    pub const OFFER_PENDING_EXCEPTION: &str = "zirk_rt_offer_pending_exception";
+    /// Drops the handle of a branch at the expression that started it.
+    pub const JOB_DISCARD: &str = "zirk_rt_job_discard";
     /// Requests cooperative cancellation of a job.
     pub const CANCEL: &str = "zirk_rt_cancel";
     /// Cancels a `Concurrent.first()` loser and promotes cleanup failures.
@@ -462,6 +476,7 @@ pub mod symbols {
     /// terminating when it does not match (roadmap Phase 4b) — a `catch`
     /// clause's own coverage test.
     pub const IS_INSTANCE: &str = "zirk_rt_is_instance";
+    pub const CLASS_INDEX: &str = "zirk_rt_class_index";
     /// Returns the lazily-built `String` stack trace of an exception
     /// (roadmap Phase 4b).
     pub const STACK_TRACE: &str = "zirk_rt_stack_trace";
@@ -856,6 +871,8 @@ pub struct Runtime<'ctx> {
     pub spawn: FunctionValue<'ctx>,
     pub background_spawn: FunctionValue<'ctx>,
     pub job_wait: FunctionValue<'ctx>,
+    pub branch_join: FunctionValue<'ctx>,
+    pub scope_abandon: FunctionValue<'ctx>,
     pub thread_run: FunctionValue<'ctx>,
     pub job_wait_any: FunctionValue<'ctx>,
     pub job_wait_any_with_timer: FunctionValue<'ctx>,
@@ -871,6 +888,10 @@ pub struct Runtime<'ctx> {
     pub scope_outcome_wait_take: FunctionValue<'ctx>,
     pub scope_cancel: FunctionValue<'ctx>,
     pub branch_register: FunctionValue<'ctx>,
+    pub job_discard: FunctionValue<'ctx>,
+    pub offer_pending_exception: FunctionValue<'ctx>,
+    pub set_failure_report: FunctionValue<'ctx>,
+    pub service_returned_current: FunctionValue<'ctx>,
     pub cancel: FunctionValue<'ctx>,
     pub cancel_with_cleanup_failure: FunctionValue<'ctx>,
     pub timer_after: FunctionValue<'ctx>,
@@ -1108,6 +1129,7 @@ pub struct Runtime<'ctx> {
     pub has_pending_exception: FunctionValue<'ctx>,
     pub take_pending_exception: FunctionValue<'ctx>,
     pub is_instance: FunctionValue<'ctx>,
+    pub class_index: FunctionValue<'ctx>,
     pub uncaught_exception: FunctionValue<'ctx>,
     pub hold_uncaught_report: FunctionValue<'ctx>,
     pub push_frame: FunctionValue<'ctx>,
@@ -1124,6 +1146,8 @@ pub struct Runtime<'ctx> {
     pub clone: FunctionValue<'ctx>,
     /// `zirk_rt_alloc_callable` (roadmap Phase 4d, `phase-4d-callables`).
     pub alloc_callable: FunctionValue<'ctx>,
+    /// `zirk_rt_scan_select`: which copy of a recursive sort to take.
+    pub scan_select: FunctionValue<'ctx>,
     /// `zirk_rt_clone_callable` (roadmap Phase 4d, `phase-4d-callables`).
     pub clone_callable: FunctionValue<'ctx>,
     /// `zirk_rt_journal_begin` (roadmap Phase 4e, `fase-4e-unsafe-journal`,
@@ -1536,6 +1560,20 @@ pub fn declare<'ctx>(context: &'ctx Context, module: &Module<'ctx>) -> Runtime<'
         i64.fn_type(&[i64.into()], false),
         external,
     );
+    let branch_join = module.add_function(
+        symbols::BRANCH_JOIN,
+        context
+            .bool_type()
+            .fn_type(&[i64.into(), i64.into()], false),
+        external,
+    );
+    let scope_abandon = module.add_function(
+        symbols::SCOPE_ABANDON,
+        context
+            .void_type()
+            .fn_type(&[i64.into(), ptr.into()], false),
+        external,
+    );
     let thread_run = module.add_function(
         symbols::THREAD_RUN,
         context.i32_type().fn_type(
@@ -1621,6 +1659,26 @@ pub fn declare<'ctx>(context: &'ctx Context, module: &Module<'ctx>) -> Runtime<'
     let branch_register = module.add_function(
         symbols::BRANCH_REGISTER,
         void.fn_type(&[i64.into(), i64.into()], false),
+        external,
+    );
+    let set_failure_report = module.add_function(
+        symbols::SET_FAILURE_REPORT,
+        void.fn_type(&[ptr.into()], false),
+        external,
+    );
+    let service_returned_current = module.add_function(
+        symbols::SERVICE_RETURNED_CURRENT,
+        context.i32_type().fn_type(&[], false),
+        external,
+    );
+    let offer_pending_exception = module.add_function(
+        symbols::OFFER_PENDING_EXCEPTION,
+        void.fn_type(&[], false),
+        external,
+    );
+    let job_discard = module.add_function(
+        symbols::JOB_DISCARD,
+        void.fn_type(&[i64.into()], false),
         external,
     );
     let cancel = module.add_function(
@@ -2983,6 +3041,19 @@ pub fn declare<'ctx>(context: &'ctx Context, module: &Module<'ctx>) -> Runtime<'
         ptr.fn_type(&[ptr.into(), i64.into()], false),
         external,
     );
+    let scan_select = module.add_function(
+        "zirk_rt_scan_select",
+        context.i8_type().fn_type(
+            &[
+                ptr.into(),
+                i64.into(),
+                context.i32_type().into(),
+                context.i32_type().into(),
+            ],
+            false,
+        ),
+        external,
+    );
     let clone_callable = module.add_function(
         symbols::CLONE_CALLABLE,
         ptr.fn_type(&[ptr.into()], false),
@@ -4245,6 +4316,19 @@ pub fn declare<'ctx>(context: &'ctx Context, module: &Module<'ctx>) -> Runtime<'
         ptr.fn_type(&[], false),
         external,
     );
+    let class_index = module.add_function(
+        symbols::CLASS_INDEX,
+        context.i32_type().fn_type(
+            &[
+                context.ptr_type(Default::default()).into(),
+                context.ptr_type(Default::default()).into(),
+                context.i64_type().into(),
+                context.i64_type().into(),
+            ],
+            false,
+        ),
+        None,
+    );
     let is_instance = module.add_function(
         symbols::IS_INSTANCE,
         bool_ty.fn_type(&[ptr.into(), i64.into()], false),
@@ -4351,6 +4435,8 @@ pub fn declare<'ctx>(context: &'ctx Context, module: &Module<'ctx>) -> Runtime<'
         spawn,
         background_spawn,
         job_wait,
+        branch_join,
+        scope_abandon,
         thread_run,
         job_wait_any,
         job_wait_any_with_timer,
@@ -4366,6 +4452,10 @@ pub fn declare<'ctx>(context: &'ctx Context, module: &Module<'ctx>) -> Runtime<'
         scope_outcome_wait_take,
         scope_cancel,
         branch_register,
+        job_discard,
+        offer_pending_exception,
+        set_failure_report,
+        service_returned_current,
         cancel,
         cancel_with_cleanup_failure,
         timer_after,
@@ -4603,6 +4693,7 @@ pub fn declare<'ctx>(context: &'ctx Context, module: &Module<'ctx>) -> Runtime<'
         has_pending_exception,
         take_pending_exception,
         is_instance,
+        class_index,
         uncaught_exception,
         hold_uncaught_report,
         push_frame,
@@ -4613,6 +4704,7 @@ pub fn declare<'ctx>(context: &'ctx Context, module: &Module<'ctx>) -> Runtime<'
         clone,
         alloc_callable,
         clone_callable,
+        scan_select,
         journal_begin,
         journal_record,
         journal_keep,

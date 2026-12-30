@@ -45,7 +45,7 @@ fn main(): Void {
     mut methods: List<String> = List();
     add(HTTPResponse.method_not_allowed(patterns, methods, "/"), "method_not_allowed");
     checked(
-        HTTPResponse.from_stream(200, HTTPHeaders.create(),(size: UInt64): Array<Byte> => {
+        HTTPResponse.from_stream(200, HTTPHeaders.create(), (size: UInt64): Array<Byte> => {
         mut chunk: Array<Byte> = Array(0);
         return chunk;
     }),

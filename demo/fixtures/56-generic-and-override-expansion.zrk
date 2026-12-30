@@ -7,7 +7,7 @@ class MemberDescriptor {
         public visibility: String,
         public mutability: String,
         public is_static: Boolean,
-    ) {}
+    ) { }
 }
 
 fn dec AddGeneratedId() {
@@ -18,7 +18,7 @@ fn dec AddGeneratedId() {
                     MemberDescriptor("generatedId", "Int32", "public", "immutable", false),
                 );
             }
-            _ => {}
+            _ => { }
         }
     }
 }
@@ -40,24 +40,22 @@ fn dec TraceBaseMethod() {
                     Before() => {
                         stdout.println("base wrapper");
                     }
-                    _ => {}
+                    _ => { }
                 }
             }
-            _ => {}
+            _ => { }
         }
     }
 }
 
 class Base {
-    @TraceBaseMethod
-    read(): String {
+    @TraceBaseMethod read(): String {
         return "base";
     }
 }
 
 class Child extends Base {
-    #override
-    read(): String {
+    #override read(): String {
         return "child";
     }
 }

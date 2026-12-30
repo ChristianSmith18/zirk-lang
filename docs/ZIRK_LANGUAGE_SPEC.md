@@ -379,6 +379,10 @@ calls and collection literals is supported.
 Commas group alternative patterns before one `=>` body. A regex literal is a
 string pattern, and nested patterns compose:
 
+> **Implementation status:** grouped alternatives, object and list patterns
+> inside `match`, and literal or variant patterns inside a variant's field are
+> not available yet. A direct object pattern needs a `...rest` binding.
+
 ```text
 match input {
     re'^[0-9]+$' => parse_number(input);
@@ -434,12 +438,12 @@ used instead.
 Lambdas are equivalent to function values:
 
 ```text
-import { stdout } from std.io;
+import { println } from std.io::stdout;
 
 inmut ADD = (a: Int32, b: Int32): Int32 => a + b;
-inmut SUBTRACT = fn(a: Int32, b: Int32): Int32 => a - b;
+inmut SUBTRACT = (a: Int32, b: Int32): Int32 => a - b;
 inmut ACTION = (): Void => {
-    stdout.println("ok");
+    println("ok");
 };
 ```
 
@@ -455,8 +459,9 @@ behavior. Assignment shares a closure environment; `clone()` deep-clones it
 when all captures are cloneable. Callables have identity through `is` and no
 structural equality.
 
-The leading `fn` is optional on a lambda. When a lambda-local name collides with
-a capture, `this.name` selects the capture. Naming a function produces its
+A lambda is written without `fn`. When a lambda-local name collides with
+a capture, `this.name` selects the capture (not available yet: give the local a
+different name). Naming a function produces its
 callable directly. `receiver.method` binds the evaluated receiver;
 `Type.method` exposes an unbound receiver as the first parameter. A bound
 callable preserves receiver mutation requirements internally. Partial
@@ -485,7 +490,9 @@ is `this`. Visibility is `public`, `private` or `protected`. An unmodified class
 attribute is `public mut`; either modifier may be written explicitly. Every
 omitted attribute receives its type default before explicit initializers and
 constructor execution. A constructor may finalize an `inmut` attribute before
-the instance becomes available. There is no property declaration or implicit
+the instance becomes available. An `inmut::strict` attribute takes its value
+only from its declaration or from a promoted constructor parameter; a
+constructor body cannot assign it. There is no property declaration or implicit
 accessor dispatch; APIs use ordinary `get_` and `set_` methods.
 
 `contract` is the structural declaration for required properties and
@@ -607,6 +614,9 @@ not initially included. Generic bodies are checked once against constraints;
 portable IR retains complete instantiation identity and final builds may
 monomorphize or share code only without observable or ABI change.
 
+> **Implementation status:** `Box<T>` and self-referential enums are not
+> available yet.
+
 Additional data types:
 
 - traditional enums, whose unmapped cases expose their exact names as default
@@ -616,7 +626,7 @@ Additional data types:
 - aliases via `type`;
 - unions `A | B`;
 - open reference objects with dynamic string-keyed properties and identity;
-- immutable heterogeneous tuples typed `Tuple(A, B)`, constructed `(a, b)` and
+- immutable heterogeneous tuples typed `Tuple<A, B>`, constructed `(a, b)` and
   indexed only by compile-time integer literal `tuple.n`;
 - fixed-length arrays written as `T[]`, canonically sized as `T[n]`, or
   constructed as `Array<T>(n)`; resizable `List<T>`; `Map<K,V>` and `Set<T>`.
@@ -642,7 +652,7 @@ operation raises a controlled invalidation error. Explicit `view(slice)` is a
 read-only bounded-lifetime shared view; a slice is a new collection that holds
 the same elements.
 
-Generators use `fn gen`,
+Generators (planned, not available) use `fn gen`,
 produce values in a suspendable way, preserve locals between `yield` points,
 and implement both iteration contracts. `String` is iterable over its public
 character units. Collections offer `map`, `filter` and `reduce` without
@@ -889,6 +899,9 @@ arithmetic/casts, unsafe native calls, unchecked native construction, untagged
 native-union access, weak atomic ordering, and manual internal safety contracts.
 An `unsafe fn` requires unsafe at the call site and still uses visible unsafe
 blocks around dangerous expressions in its body.
+
+> **Implementation status:** `unsafe {}` is accepted inside a function, not
+> yet among the top-level statements of a file.
 
 Ordinary unsafe blocks transactionally isolate writes to managed state and
 validated `NativeSliceMut<T>` ranges. Controlled `Error`, exception, checked

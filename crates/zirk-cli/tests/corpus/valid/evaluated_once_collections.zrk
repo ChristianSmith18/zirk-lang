@@ -1,0 +1,44 @@
+import { stdout } from std.io;
+
+fn list(): List<Int32> { stdout.println("list"); return [1, 2, 3]; }
+fn arr(): Array<Int32> { stdout.println("arr"); return Array(1, 2, 3); }
+fn map(): Map<String, Int32> {
+    stdout.println("map"); mut m: Map<String, Int32> = Map(); m.set(
+        "a",
+        1,
+    ); return m;
+}
+fn set(): Set<Int32> { stdout.println("set"); mut s: Set<Int32> = Set(); s.add(1); return s; }
+fn index(): Int32 { stdout.println("index"); return 1; }
+fn key(): String { stdout.println("key"); return "a"; }
+fn value(): Int32 { stdout.println("value"); return 5; }
+fn range(): Range<Int32> { stdout.println("range"); return 1 .. 4; }
+
+stdout.println(list().length);
+stdout.println(list().is_empty);
+stdout.println(list()[index()]);
+stdout.println(list().contains(value()));
+stdout.println(list().to_string());
+stdout.println(list().map((n: Int32): Int32 => n * 2).to_string());
+stdout.println(list().clone().length);
+stdout.println(arr().length);
+stdout.println(arr()[index()]);
+stdout.println(arr().to_string());
+stdout.println(map().length);
+stdout.println(map()[key()]);
+stdout.println(map().get(key()) ?? value());
+stdout.println(set().length);
+stdout.println(set().contains(value()));
+stdout.println(range().start);
+stdout.println(range().end);
+stdout.println(range().is_empty);
+stdout.println(range().contains(value()));
+stdout.println(range().collect().length);
+for n in list() { stdout.println(n); }
+for n in range() { stdout.println(n); }
+match value() { 5 => stdout.println("five"), _ => stdout.println("other") }
+list()[index()] = value();
+list()[index()] += value();
+arr()[index()] += value();
+list().add(value());
+map().remove(key());

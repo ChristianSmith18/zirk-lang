@@ -21,7 +21,7 @@ fn churn(): Int32 {
 fn main(): Void {
     mut owner: Cell = Cell(7);
     unsafe {
-        mut p: Pointer<Int32> = Pointer.from (owner.value);
+        mut p: Pointer<Int32> = Pointer.from(owner.value);
         match p.as_slice_mut(1) {
             Ok(view) => {
                 stdout.println(churn());

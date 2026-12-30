@@ -240,6 +240,24 @@ fn formatting_edit(name: &str, text: &str) -> Option<TextEdit> {
     })
 }
 
+/// Builds the edit of `textDocument/rangeFormatting`: the statements and
+/// declarations the range touches, and nothing else.
+fn range_formatting_edit(name: &str, text: &str, range: Range) -> Option<TextEdit> {
+    let file = zirk_diagnostics::SourceFile::new(name.to_owned(), text.to_owned());
+    let offset =
+        |position: Position| file.offset_at_utf16(position.line, position.character) as usize;
+    let edit =
+        zirk_format::format_range(name, text, offset(range.start)..offset(range.end)).ok()??;
+    let position = |offset: usize| {
+        let (line, character) = file.line_column_utf16(offset as u32);
+        Position::new(line, character)
+    };
+    Some(TextEdit {
+        range: Range::new(position(edit.range.start), position(edit.range.end)),
+        new_text: edit.text,
+    })
+}
+
 #[derive(Clone)]
 struct ReferenceExpectation {
     source_path: String,
@@ -383,6 +401,9 @@ fn workspace_edit(
 ) -> Option<WorkspaceEdit> {
     let mut grouped: HashMap<Url, Vec<TextEdit>> = HashMap::new();
     for edit in edits {
+        if zirk_sema::bundled::relative(&edit.location.path).is_some() {
+            return None;
+        }
         grouped
             .entry(Url::from_file_path(edit.location.path).ok()?)
             .or_default()
@@ -478,7 +499,7 @@ fn completion_items(
                 Some(serde_json::json!({
                     "originUri": origin_uri,
                     "originVersion": document_version,
-                    "declarationUri": Url::from_file_path(&declaration.path).ok()?,
+                    "declarationUri": source_url(&declaration.path)?,
                     "start": declaration.span.start,
                     "end": declaration.span.end,
                 }))
@@ -875,7 +896,7 @@ fn workspace_symbols(
                 tags: None,
                 deprecated: None,
                 location: Location {
-                    uri: Url::from_file_path(source.name()).ok()?,
+                    uri: source_url(source.name())?,
                     range: source_range(source, symbol.selection_span),
                 },
                 container_name: None,
@@ -941,10 +962,24 @@ fn inferred_type_hints(
         .collect()
 }
 
+/// The URL of a source by its name. A bundled file is not on disk, so it opens
+/// as its read-only copy.
+fn source_url(name: impl AsRef<Path>) -> Option<Url> {
+    let name = name.as_ref();
+    match name.to_str() {
+        Some(name) => Url::from_file_path(zirk_cli::bundled::path_to_open(name)).ok(),
+        None => Url::from_file_path(name).ok(),
+    }
+}
+
+fn is_library_copy(uri: &Url) -> bool {
+    uri.to_file_path()
+        .is_ok_and(|path| zirk_cli::bundled::is_copy(&path))
+}
+
 fn file_id_for_uri(sources: &SourceMap, uri: &Url) -> Option<FileId> {
     sources.files().find_map(|(id, file)| {
-        Url::from_file_path(file.name())
-            .ok()
+        source_url(file.name())
             .filter(|candidate| candidate == uri)
             .map(|_| id)
     })
@@ -1206,7 +1241,7 @@ fn to_lsp_diagnostic(diag: &ZirkDiagnostic) -> (Option<String>, Diagnostic) {
                 let uri = if related.location.file.starts_with("zirk-package://") {
                     Url::parse(&related.location.file).ok()?
                 } else {
-                    Url::from_file_path(&related.location.file).ok()?
+                    source_url(&related.location.file)?
                 };
                 let snippet = related.snippet.as_ref();
                 let line = related.location.line.saturating_sub(1);
@@ -2129,9 +2164,9 @@ impl Backend {
         for diagnostic in &fallback.diagnostics {
             let (file, lsp) = to_lsp_diagnostic(diagnostic);
             let target = file
-                .and_then(|file| Url::from_file_path(&file).ok())
+                .and_then(|file| source_url(&file))
                 .unwrap_or_else(|| uri.clone());
-            if target == *uri {
+            if target == *uri && !is_library_copy(&target) {
                 diagnostics.push(lsp);
             }
         }
@@ -2376,8 +2411,13 @@ impl Backend {
         for diagnostic in &analysis.diagnostics {
             let (file, lsp) = to_lsp_diagnostic(diagnostic);
             let target = file
-                .and_then(|file| Url::from_file_path(&file).ok())
+                .and_then(|file| source_url(&file))
                 .unwrap_or_else(|| uri.clone());
+            // A copy of the bundled library opened by itself is not a program
+            // of the user's, so it has nothing to report.
+            if is_library_copy(&target) {
+                continue;
+            }
             by_uri.entry(target).or_default().push(lsp);
         }
 
@@ -2540,6 +2580,7 @@ impl LanguageServer for Backend {
                     InlayHintOptions::default(),
                 ))),
                 document_formatting_provider: Some(OneOf::Left(true)),
+                document_range_formatting_provider: Some(OneOf::Left(true)),
                 definition_provider: Some(OneOf::Left(true)),
                 type_definition_provider: Some(TypeDefinitionProviderCapability::Simple(true)),
                 references_provider: Some(OneOf::Left(true)),
@@ -3008,7 +3049,7 @@ impl LanguageServer for Backend {
         let Some(location) = result else {
             return Ok(None);
         };
-        let Ok(uri) = Url::from_file_path(location.path) else {
+        let Ok(uri) = source_url(location.path).ok_or(()) else {
             return Ok(None);
         };
         Ok(Some(GotoDefinitionResponse::Scalar(Location {
@@ -3054,7 +3095,7 @@ impl LanguageServer for Backend {
         let Some(location) = result else {
             return Ok(None);
         };
-        let Ok(uri) = Url::from_file_path(location.path) else {
+        let Ok(uri) = source_url(location.path).ok_or(()) else {
             return Ok(None);
         };
         Ok(Some(GotoTypeDefinitionResponse::Scalar(Location {
@@ -3265,7 +3306,7 @@ impl LanguageServer for Backend {
             .into_iter()
             .filter_map(|item| {
                 Some(Location {
-                    uri: Url::from_file_path(item.location.path).ok()?,
+                    uri: source_url(item.location.path)?,
                     range: lsp_range(item.location.range),
                 })
             })
@@ -3533,6 +3574,26 @@ impl LanguageServer for Backend {
 
         Ok(formatting_edit(&name, &text).map(|edit| vec![edit]))
     }
+
+    async fn range_formatting(
+        &self,
+        params: DocumentRangeFormattingParams,
+    ) -> RpcResult<Option<Vec<TextEdit>>> {
+        let uri = &params.text_document.uri;
+        let (name, text) = {
+            let state = self.state.lock().unwrap();
+            let Some(document) = state.documents.get(uri) else {
+                return Ok(None);
+            };
+            let name = uri
+                .to_file_path()
+                .map(|path| path.display().to_string())
+                .unwrap_or_else(|_| uri.to_string());
+            (name, document.text.clone())
+        };
+
+        Ok(range_formatting_edit(&name, &text, params.range).map(|edit| vec![edit]))
+    }
 }
 
 /// Builds the `(service, socket)` pair `main` serves over stdio.
@@ -3573,6 +3634,19 @@ mod tests {
     }
 
     const EXAMPLE: &str = "import { stdout } from std.io;\n\nfn square(n: Int32) {\n    return n * n;\n}\n\nfn main() {\n    stdout.println(square(7));\n}\nmain();\n";
+
+    #[test]
+    fn a_bundled_source_opens_as_a_file_with_the_same_text() {
+        // Writes the user's cache: the same read-only, content-addressed copy
+        // that go-to-definition of this compiler writes.
+        let url = source_url(zirk_sema::bundled::name("io/stdout.zrk")).unwrap();
+        assert!(is_library_copy(&url));
+        let text = std::fs::read_to_string(url.to_file_path().unwrap()).unwrap();
+        assert_eq!(
+            Some(text.as_str()),
+            zirk_sema::bundled::source("io/stdout.zrk")
+        );
+    }
 
     #[test]
     fn lsp_resolves_the_std_net_namespace_form() {
@@ -4038,6 +4112,19 @@ mod tests {
     }
 
     #[test]
+    fn range_formatting_edits_only_the_lines_of_the_touched_statements() {
+        let text = "fn main(): Void {\n  one(  \"😀\" );\n  two(  );\n}\n";
+        let at = Range::new(Position::new(1, 10), Position::new(1, 12));
+        let edit = range_formatting_edit("memory.zrk", text, at).expect("an edit");
+        assert_eq!(
+            edit.range,
+            Range::new(Position::new(1, 0), Position::new(2, 0))
+        );
+        assert_eq!(edit.new_text, "    one(\"😀\");\n");
+        assert!(range_formatting_edit("broken.zrk", "fn main(: Void {\n", at).is_none());
+    }
+
+    #[test]
     fn document_formatting_returns_one_full_edit_or_no_edit_for_invalid_text() {
         let text = "fn main(): Void {  stdout.println(  1 ); }\n";
         let edit = formatting_edit("memory.zrk", text).expect("formatting edit");
@@ -4272,6 +4359,20 @@ mod tests {
         assert_eq!(hover_text(entry), "fn square(n: Int32): Int32");
         assert!(entry.inferred);
         assert_eq!(entry.span.file, file.id());
+    }
+
+    #[test]
+    fn hover_names_the_length_of_a_fixed_array() {
+        let dir = scratch("hover-fixed-array");
+        let path = dir.join("ok.zrk");
+        let source = "fn first(values: Int32[3]): Int32 {\n    return values[0];\n}\n";
+        let analysis = analyze(&path, source);
+        let result = analysis.frontend.as_ref().unwrap();
+
+        let offset = source.find("values").unwrap() as u32;
+        let entry = best_hover_entry(&result.checked.type_map, offset).unwrap();
+        assert_eq!(hover_text(entry), "values: Int32[3]");
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -5629,6 +5730,47 @@ mod tests {
             tower_lsp::jsonrpc::ErrorCode::RequestCancelled
         );
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_piped_value_takes_the_first_parameter_in_hints_and_signature_help() {
+        let path = scratch("piped-call-signature").join("main.zrk");
+        let source = "fn add(value: Int32, extra: Int32): Int32 { return value + extra; }\n\
+                      fn main(): Void { inmut total = 1 |> add(2); }\n";
+        fs::write(&path, source).unwrap();
+        let analysis = analyze(&path, source);
+        let frontend = analysis
+            .frontend
+            .as_ref()
+            .expect("a piped call checks like any call");
+        let query = IdeSnapshot::new(1, &frontend.sources, &frontend.checked.semantic_index);
+        let offset = source.find("add(2)").unwrap() as u32 + "add(".len() as u32;
+        let (line, character) = frontend.sources.entry().line_column_utf16(offset);
+        let position = IdePosition { line, character };
+
+        let help = query
+            .signature_help(FileId::ENTRY, position)
+            .expect("signature help inside a piped call");
+        assert_eq!(help.active_parameter, 1);
+
+        let hints = query.parameter_hints(
+            FileId::ENTRY,
+            zirk_ide::TextRange {
+                start: IdePosition {
+                    line: 0,
+                    character: 0,
+                },
+                end: IdePosition {
+                    line: 2,
+                    character: 0,
+                },
+            },
+        );
+        let labels = hints
+            .iter()
+            .map(|hint| hint.label.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(labels, ["extra:"]);
     }
 
     #[test]

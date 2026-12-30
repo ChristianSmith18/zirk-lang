@@ -6,9 +6,7 @@ fn parsed(text: String): String {
     return match Duration.parse(text) { Ok(d) => d.to_iso_string(); Error(_) => "error"; };
 }
 
-fn basics(
-
-): Void throws LocaleError | ArithmeticOverflowError | InvalidArgumentError | DivisionByZeroError {
+fn basics(): Void throws LocaleError | ArithmeticOverflowError | InvalidArgumentError | DivisionByZeroError {
     stdout.println(10ns);
     stdout.println(10us);
     stdout.println(500ms);
@@ -187,8 +185,8 @@ fn refresh_status(): Void { stdout.println("refresh"); }
 
 fn ambient(): Void {
     concurrent {
-        Timer.after(10ms,(): Void => report_timeout());
-        Timer.every(1s,(): Void => refresh_status());
+        Timer.after(10ms, (): Void => report_timeout());
+        Timer.every(1s, (): Void => refresh_status());
         Timer.sleep(300ms);
     }
 }

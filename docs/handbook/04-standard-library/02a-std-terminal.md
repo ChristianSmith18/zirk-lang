@@ -6,11 +6,11 @@ from [`std.io`](02-std-io.md), which never writes control sequences. It needs no
 capability.
 
 ```zirk
-import { stdout } from std.io;
+import { println } from std.io::stdout;
 import { Color, StandardStream, Style, Terminal } from std.terminal;
 
-stdout.println(Style().bold().fg(Color.Green).apply("ready").render(StandardStream.Stdout));
-stdout.println(Terminal.is_terminal(StandardStream.Stdin));
+println(Style().bold().fg(Color.Green).apply("ready").render(StandardStream.Stdout));
+println(Terminal.is_terminal(StandardStream.Stdin));
 ```
 
 ## Capabilities
@@ -66,21 +66,21 @@ standard input is not one, `Busy` when raw mode is already active. `RawMode` is 
 resource; take it with `match with`:
 
 ```zirk
-import { stdout } from std.io;
+import { println } from std.io::stdout;
 import { Key, RawMode } from std.terminal;
 
 match RawMode.enter() with mode {
     Ok(mode) => {
         match mode.read_key() {
             Ok(event) => match event.key {
-                Key.Character(value) => stdout.println(value);
-                Key.Escape => stdout.println("escape");
-                _ => stdout.println("another key");
+                Key.Character(value) => println(value);
+                Key.Escape => println("escape");
+                _ => println("another key");
             };
-            Error(error) => stdout.println(error.to_string());
+            Error(error) => println(error.to_string());
         };
     }
-    Error(error) => stdout.println(error.to_string());
+    Error(error) => println(error.to_string());
 }
 ```
 

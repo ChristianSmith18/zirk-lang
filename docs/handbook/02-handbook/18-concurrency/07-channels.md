@@ -5,7 +5,7 @@ available in bounded, rendezvous (`capacity: 0`) and growable forms.
 
 ```zirk
 mut messages: Channel<String> = Channel();
-mut jobs: Channel<Job> = Channel(8);
+mut jobs: Channel<Job<String>> = Channel(8);
 
 messages.send("ok");
 mut message = messages.receive();

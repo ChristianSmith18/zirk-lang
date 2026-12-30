@@ -8,10 +8,10 @@ repeatable fn dec Replace(value: Int32 = 7) {
                     Around(next) => {
                         return next(value);
                     }
-                    _ => {}
+                    _ => { }
                 }
             }
-            _ => {}
+            _ => { }
         }
     }
 }

@@ -341,6 +341,394 @@ fn zirk_check_with_arg(source: &Path, name: &str, arg: &str) -> (bool, String, S
 }
 
 #[test]
+fn a_generic_call_through_a_file_module_alias_runs() {
+    let dir = workspace("generic-call-through-module-alias");
+    for (file, text) in [
+        (
+            "helpers.zrk",
+            "share fn identity<T>(value: T): T {\n    return value;\n}\n",
+        ),
+        ("api.zrk", "share mod tools from \"./helpers\";\n"),
+        (
+            "main.zrk",
+            "import { stdout } from std.io;\nimport { tools } from \"./api\";\n\n\
+             stdout.println(tools.identity<Int32>(1));\nstdout.println(tools.identity(\"two\"));\n",
+        ),
+    ] {
+        std::fs::write(dir.join(file), text).expect("write the program");
+    }
+
+    let output = Command::new(compiler())
+        .args(["run", "main.zrk"])
+        .current_dir(&dir)
+        .output()
+        .expect("run the compiler");
+
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n"),
+        "1\ntwo\n"
+    );
+}
+
+#[test]
+fn a_method_on_an_intersection_that_cannot_be_compiled_is_a_diagnostic() {
+    let dir = workspace("method-on-uncompilable-intersection");
+    let source = dir.join("main.zrk");
+    std::fs::write(
+        &source,
+        "class A { public construct() {} public a(): Int32 { return 1; } }\n\
+         class B { public construct() {} }\n\
+         fn f(value: A & B): Int32 {\n    return value.a();\n}\n",
+    )
+    .expect("write the program");
+
+    let (success, _, stderr) = zirk_check(&source, "method-on-uncompilable-intersection-run");
+
+    assert!(!success, "{stderr}");
+    assert!(
+        stderr.contains("an intersection type is not compilable yet"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("panicked"), "{stderr}");
+}
+
+/// Checks `source` and returns the diagnostics of its expected rejection.
+fn rejection_of(name: &str, source: &str) -> String {
+    let dir = workspace(name);
+    let path = dir.join("main.zrk");
+    std::fs::write(&path, source).expect("write the program");
+
+    let (success, _, stderr) = zirk_check(&path, &format!("{name}-run"));
+
+    assert!(!success, "{stderr}");
+    stderr
+}
+
+#[test]
+fn a_type_parameter_satisfies_only_what_its_bounds_promise() {
+    let stderr = rejection_of(
+        "bounds-not-promised",
+        "contract Named { name(): String; }\n\
+         contract Other { other(): String; }\n\
+         fn label<T from Named>(value: T): String { return value.name(); }\n\
+         fn unbounded<U>(value: U): String { return label(value); }\n\
+         fn unrelated<V from Other>(value: V): String { return label<V>(value); }\n\
+         fn nullable<W from Named?>(value: W): String { return label(value); }\n",
+    );
+
+    assert!(stderr.contains("`U` does not satisfy `T`"), "{stderr}");
+    assert!(stderr.contains("`V` does not satisfy `T`"), "{stderr}");
+    assert!(stderr.contains("`W` does not satisfy `T`"), "{stderr}");
+}
+
+#[test]
+fn a_constructor_cannot_assign_its_strict_field() {
+    let stderr = rejection_of(
+        "strict-field-in-constructor",
+        "class Holder {\n\
+         public inmut::strict name: String;\n\
+         public construct(value: String) { this.name = value; }\n\
+         }\n",
+    );
+
+    assert!(stderr.contains("E0456"), "{stderr}");
+    assert!(
+        stderr.contains("from its declaration or a promoted constructor parameter"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn a_list_of_closures_of_different_shapes_is_rejected() {
+    let stderr = rejection_of(
+        "list-of-different-shapes",
+        "inmut k = 1;\n\
+         inmut a = [(n: Int32): Int32 => n + k, (n: Int32): String => \"x\"];\n",
+    );
+
+    assert!(stderr.contains("collection element has type"), "{stderr}");
+}
+
+#[test]
+fn a_static_method_that_receives_no_class_type_argument_cannot_name_it() {
+    let stderr = rejection_of(
+        "static-without-type-argument",
+        "class Box<T> {\n\
+         public construct() {}\n\
+         public static count(): Void { mut none: T? = null; }\n\
+         }\n",
+    );
+
+    assert!(
+        stderr.contains("static method `count` has no type argument for its class"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn growth_through_a_generic_class_is_rejected() {
+    let stderr = rejection_of(
+        "growth-through-a-class",
+        "class Box<T> {\n\
+         public construct(public value: T) {}\n\
+         public more(n: Int32): Int32 { return grow<Box<T>>(Box<T>(this.value), n); }\n\
+         }\n\
+         fn grow<T>(value: T, n: Int32): Int32 {\n\
+         if n <= 0 { return 0; }\n\
+         return 1 + Box<T>(value).more(n - 1);\n\
+         }\n\
+         inmut x = grow<Int32>(1, 3);\n",
+    );
+
+    assert!(stderr.contains("type-growing specialization"), "{stderr}");
+}
+
+#[test]
+fn growth_through_a_generic_method_is_rejected() {
+    let stderr = rejection_of(
+        "growth-through-a-method",
+        "class Box<T> {\n\
+         public construct(public value: T) {}\n\
+         public own<U>(other: U, n: Int32): Int32 {\n\
+         if n <= 0 { return 0; }\n\
+         return this.own<Box<U>>(Box<U>(other), n - 1);\n\
+         }\n\
+         }\n\
+         inmut x = Box<Int32>(1).own<Int32>(2, 3);\n",
+    );
+
+    assert!(stderr.contains("type-growing specialization"), "{stderr}");
+}
+
+#[test]
+fn growth_through_an_inherited_method_is_rejected() {
+    let stderr = rejection_of(
+        "growth-through-an-inherited-method",
+        "class Base {\n\
+         public grow<T>(value: T, n: Int32): Int32 {\n\
+         if n == 0 { return 0; }\n\
+         return Sub().grow<Array<T>>([value], n - 1);\n\
+         }\n\
+         }\n\
+         class Sub extends Base { }\n\
+         inmut x = Base().grow<Int32>(1, 3);\n",
+    );
+    assert!(stderr.contains("type-growing specialization"), "{stderr}");
+}
+
+#[test]
+fn growth_through_a_contract_call_is_rejected() {
+    let stderr = rejection_of(
+        "growth-through-a-contract",
+        "trait Show { show<T>(x: T, n: Int32): Int32; }\n\
+         class Plain implements Show {\n\
+         public construct() {}\n\
+         show<T>(x: T, n: Int32): Int32 {\n\
+         if n <= 0 { return 0; }\n\
+         inmut again: Show = Plain();\n\
+         mut list = List<T>(); list.add(x);\n\
+         return again.show<List<T>>(list, n - 1) + 1;\n\
+         }\n\
+         }\n\
+         inmut s: Show = Plain();\n\
+         inmut x = s.show<Int32>(1, 3);\n",
+    );
+
+    assert!(stderr.contains("type-growing specialization"), "{stderr}");
+}
+
+#[test]
+fn growth_that_comes_back_through_a_trait_in_steps_is_rejected() {
+    for (name, source) in [
+        (
+            "trait-defaults",
+            "trait Deep {\n\
+             one<T>(value: T, n: Int32): Int32 { return this.two<List<T>>(List<T>(), n); }\n\
+             two<T>(value: T, n: Int32): Int32 {\n\
+             if n <= 0 { return 0; }\n\
+             return this.one<T>(value, n - 1);\n\
+             }\n\
+             }\n\
+             class D implements Deep { public construct() {} }\n\
+             inmut x = D().one<Int32>(1, 3);\n",
+        ),
+        (
+            "trait-class-function",
+            "trait Show { show<T>(value: T, n: Int32): Int32; }\n\
+             class Step {\n\
+             public construct() {}\n\
+             public go<T>(show: Show, value: T, n: Int32): Int32 {\n\
+             return show.show<List<T>>(List<T>(), n);\n\
+             }\n\
+             }\n\
+             fn back<T>(show: Show, value: T, n: Int32): Int32 {\n\
+             return Step().go<T>(show, value, n);\n\
+             }\n\
+             class Plain implements Show {\n\
+             public construct() {}\n\
+             public show<T>(value: T, n: Int32): Int32 {\n\
+             if n <= 0 { return 0; }\n\
+             return back<T>(Plain(), value, n - 1);\n\
+             }\n\
+             }\n\
+             inmut x = back<Int32>(Plain(), 1, 3);\n",
+        ),
+        (
+            "class-call-of-a-default",
+            "trait Deep {\n\
+             go<T>(value: T, n: Int32): Int32 {\n\
+             if n <= 0 { return 0; }\n\
+             return D().go<List<T>>(List<T>(), n - 1);\n\
+             }\n\
+             }\n\
+             class D implements Deep { public construct() {} }\n\
+             inmut x = D().go<Int32>(1, 3);\n",
+        ),
+    ] {
+        let stderr = rejection_of(&format!("growth-{name}"), source);
+
+        assert!(
+            stderr.contains("type-growing specialization"),
+            "{name}: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn a_static_method_names_only_the_class_parameters_its_signature_does() {
+    let stderr = rejection_of(
+        "static-partial-signature",
+        "class Pair<K, V> {\n\
+         public construct() {}\n\
+         public static some(key: K): Void { mut v: V? = null; }\n\
+         }\n",
+    );
+
+    assert!(
+        stderr.contains("static method `some` has no type argument for its class"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn a_static_call_that_cannot_supply_a_class_argument_says_so() {
+    let stderr = rejection_of(
+        "static-call-from-outside",
+        "class Box<T> {\n\
+         public construct() {}\n\
+         public static same(value: T): T { return value; }\n\
+         }\n\
+         inmut x = Box.same(2);\n",
+    );
+
+    assert!(
+        stderr.contains("a call from outside the class cannot supply `T`"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn a_strict_value_is_not_modified_through_an_optional_call() {
+    let stderr = rejection_of(
+        "optional-call-on-strict",
+        "mut base: List<Int32> = [1];\n\
+         inmut::strict kept: List<Int32>? = base.clone();\n\
+         kept?.add(2);\n",
+    );
+
+    assert!(stderr.contains("E0457"), "{stderr}");
+}
+
+#[test]
+fn growth_behind_every_kind_of_type_is_rejected() {
+    for (name, argument) in [
+        ("tuple", "Tuple<T, Int32>"),
+        ("enum", "Res<Box<T>, Int32>"),
+        ("function", "Fn(Box<T>) => Int32"),
+        ("contract", "Holder<Box<T>>"),
+        ("list", "List<Box<T>>"),
+    ] {
+        let stderr = rejection_of(
+            &format!("growth-{name}"),
+            &format!(
+                "class Box<T> {{ public construct(public value: T) {{}} }}\n\
+                 enum Res<A, B> {{ Good(value: A), Bad(error: B) }}\n\
+                 contract Holder<T> {{ held(): T; }}\n\
+                 fn grow<T>(n: Int32): Int32 {{\n\
+                 if n <= 0 {{ return 0; }}\n\
+                 return grow<{argument}>(n - 1);\n\
+                 }}\n\
+                 inmut a = grow<Int32>(3);\n"
+            ),
+        );
+
+        assert!(stderr.contains("type-growing specialization"), "{stderr}");
+    }
+}
+
+#[test]
+fn growth_through_a_local_class_is_rejected() {
+    let stderr = rejection_of(
+        "growth-local-class",
+        "class Box<T> { public construct(public value: T) {} }\n\
+         fn grow<T>(value: T, n: Int32): Int32 {\n\
+         class Inner<U> {\n\
+         public construct() {}\n\
+         public go(value: U, n: Int32): Int32 { return grow<Box<U>>(Box<U>(value), n); }\n\
+         }\n\
+         if n <= 0 { return 0; }\n\
+         return Inner<T>().go(value, n - 1);\n\
+         }\n\
+         inmut a = grow<Int32>(1, 3);\n",
+    );
+
+    assert!(stderr.contains("type-growing specialization"), "{stderr}");
+}
+
+#[test]
+fn growth_through_a_trait_default_is_rejected() {
+    let stderr = rejection_of(
+        "growth-trait-default",
+        "class Box<T> { public construct(public value: T) {} }\n\
+         trait Growing<T> {\n\
+         again(value: T, n: Int32): Int32 {\n\
+         if n <= 0 { return 0; }\n\
+         return grow<Box<T>>(Box<T>(value), n - 1);\n\
+         }\n\
+         }\n\
+         class G<T> implements Growing<T> { public construct() {} }\n\
+         fn grow<T>(value: T, n: Int32): Int32 { return G<T>().again(value, n); }\n\
+         inmut a = grow<Int32>(1, 3);\n",
+    );
+
+    assert!(stderr.contains("type-growing specialization"), "{stderr}");
+}
+
+#[test]
+fn an_optional_call_receiver_is_checked_once() {
+    let stderr = rejection_of(
+        "optional-receiver-once",
+        "class Item {\n\
+         public construct() {}\n\
+         public run(): Int32 { return 1; }\n\
+         }\n\
+         fn take(value: Item): Item? { return value; }\n\
+         inmut a = take(missing)?.run();\n",
+    );
+
+    assert_eq!(
+        stderr.matches("`missing` is not declared").count(),
+        1,
+        "{stderr}"
+    );
+}
+
+#[test]
 fn a_valid_program_passes_check() {
     let path = corpus("valid").join("hello.zrk");
     let (success, stdout, stderr) = zirk_check(&path, "valid_hello");
@@ -591,6 +979,19 @@ fn an_invalid_program_is_rejected_with_diagnostics() {
 }
 
 #[test]
+fn an_array_element_without_a_default_is_refused_where_nobody_writes_it() {
+    let path = corpus("invalid").join("array_elements_without_default.zrk");
+    let (success, _, stderr) = zirk_check(&path, "array_elements_without_default");
+
+    assert!(!success);
+    assert_eq!(
+        stderr.matches("there is nothing to fill with").count(),
+        14,
+        "got: {stderr}"
+    );
+}
+
+#[test]
 fn generated_json_codec_partial_implementation_has_a_focused_diagnostic() {
     let path = corpus("invalid").join("json_generated_codec_partial.zrk");
     let (success, stdout, stderr) = zirk_check(&path, "json_codec_partial");
@@ -610,6 +1011,18 @@ fn generated_json_codec_partial_implementation_has_a_focused_diagnostic() {
         !stderr.contains("compiler produced invalid IR")
             && !stderr.contains("internal compiler error"),
         "the partial form must fail before lowering:\n{stderr}"
+    );
+}
+
+#[test]
+fn a_decorator_added_method_is_checked_once_it_exists() {
+    let path = corpus("invalid").join("decorator_added_method_wrong_type.zrk");
+    let (success, _, stderr) = zirk_check(&path, "decorator_added_method_wrong_type");
+
+    assert!(!success, "a String is not an Int32");
+    assert!(
+        stderr.contains("this returns `String`"),
+        "the final program decides the type:\n{stderr}"
     );
 }
 
@@ -3260,4 +3673,243 @@ fn send(client: HTTPClient, url: URL): Void {
     std::fs::write(&path, source).expect("write the program");
     let (success, _, stderr) = zirk_check(&path, "strict_url_request_check");
     assert!(success, "{stderr}");
+}
+
+/// An application project whose entry is `src/start.zrk`, and its `src`.
+fn application_project(name: &str) -> (PathBuf, PathBuf) {
+    let dir = workspace(name);
+    let source = dir.join("src");
+    std::fs::create_dir_all(&source).unwrap();
+    std::fs::write(
+        dir.join(".zkinit"),
+        "project { name: \"demo.entry\"; version: \"0.1.0\"; type: application; entry: \"src/start.zrk\"; }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        source.join("start.zrk"),
+        "import { stdout } from std.io;\nstdout.println(\"from-entry\");\n",
+    )
+    .unwrap();
+    (dir, source)
+}
+
+fn pathless(executable: impl AsRef<std::ffi::OsStr>, args: &[&str], dir: &Path) -> (bool, String) {
+    let output = Command::new(executable)
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .expect("run the compiler");
+    (
+        output.status.success(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+#[test]
+fn pathless_check_validates_the_manifest_entry_from_any_folder_of_the_project() {
+    let (root, source) = application_project("pathless_check_entry");
+    for (executable, args) in [
+        (compiler(), &["check"][..]),
+        (env!("CARGO_BIN_EXE_zirk-check").into(), &[][..]),
+    ] {
+        for dir in [&root, &source] {
+            let (success, stderr) = pathless(&executable, args, dir);
+            assert!(success, "{dir:?}: {stderr}");
+        }
+    }
+    std::fs::write(source.join("start.zrk"), "inmut x: Int32 = \"text\";\n").unwrap();
+    let (success, stderr) = pathless(compiler(), &["check"], &source);
+    assert!(!success && stderr.contains("start.zrk"), "{stderr}");
+}
+
+#[test]
+fn pathless_build_compiles_the_manifest_entry_from_any_folder_of_the_project() {
+    let (root, source) = application_project("pathless_build_entry");
+    for dir in [&root, &source] {
+        let (success, stderr) = pathless(compiler(), &["build"], dir);
+        assert!(success, "{dir:?}: {stderr}");
+    }
+}
+
+#[test]
+fn pathless_check_and_build_report_a_missing_manifest_or_entry_as_run_does() {
+    let empty = workspace("pathless_missing_manifest");
+    for command in ["check", "build"] {
+        let (success, stderr) = pathless(compiler(), &[command], &empty);
+        assert!(
+            !success && stderr.contains("no project manifest was found"),
+            "{command}: {stderr}"
+        );
+    }
+    let (root, source) = application_project("pathless_missing_entry");
+    std::fs::remove_file(source.join("start.zrk")).unwrap();
+    let (_, run) = pathless(compiler(), &["run"], &root);
+    for command in ["check", "build"] {
+        let (success, stderr) = pathless(compiler(), &[command], &root);
+        assert!(
+            !success && stderr.contains("start.zrk"),
+            "{command}: {stderr}"
+        );
+        assert_eq!(stderr, run, "{command}");
+    }
+}
+
+#[test]
+fn pathless_check_validates_a_package_from_its_root_and_build_refuses_it() {
+    let dir = workspace("pathless_check_package");
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(
+        dir.join(".zkinit"),
+        "project { name: \"demo.package\"; version: \"1.0.0\"; type: package; }",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("src/package.zrk"),
+        "package demo.package;\nshare mod text from \"./text\";\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("src/text.zrk"),
+        "share fn twice(value: String): String { return value + value; }\n",
+    )
+    .unwrap();
+    let (success, stderr) = pathless(compiler(), &["check"], &dir.join("src"));
+    assert!(success, "{stderr}");
+    std::fs::write(
+        dir.join("src/text.zrk"),
+        "share fn twice(value: String): Int32 { return value; }\n",
+    )
+    .unwrap();
+    let (success, stderr) = pathless(compiler(), &["check"], &dir);
+    assert!(!success && stderr.contains("text.zrk"), "{stderr}");
+    let (success, stderr) = pathless(compiler(), &["build"], &dir);
+    assert!(
+        !success && stderr.contains("cannot build a package project"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn an_imported_alias_that_is_also_a_class_name_is_still_the_function() {
+    let dir = workspace("alias_named_like_class");
+    std::fs::write(
+        dir.join("helpers.zrk"),
+        "share fn fill(values: List<Int32>): Void { values.add(2); }\n",
+    )
+    .expect("write the module");
+    let path = dir.join("main.zrk");
+    std::fs::write(
+        &path,
+        "import { fill -> Extra } from \"./helpers\";\n\
+         class Extra { }\n\
+         mut values: List<Int32> = [1];\n\
+         concurrent { spawn { Extra(values); }; }\n\
+         inmut n = Thread.run((): Int32 => values.length as Int32);\n",
+    )
+    .expect("write the program");
+
+    let output = Command::new(compiler())
+        .arg("check")
+        .arg("main.zrk")
+        .current_dir(&dir)
+        .output()
+        .expect("run the compiler");
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(stderr.contains("E0430"), "{stderr}");
+}
+
+#[test]
+fn what_a_lock_view_forbids_is_reported_at_the_source() {
+    let root = workspace("lock_view_boundary");
+    let source = root.join("main.zrk");
+    std::fs::write(
+        &source,
+        "fn main(): Void {\n    mut count: Mutex<Int32> = Mutex(1);\n    count.with((view: Int32): Void => { inmut half: Decimal = 1.5; inmut all = half + half; });\n}\nmain();\n",
+    )
+    .expect("write source");
+    let output = Command::new(compiler())
+        .args(["build", "main.zrk"])
+        .current_dir(&root)
+        .output()
+        .expect("run zirk build");
+    let report = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{report}");
+    assert!(report.contains("E0403"), "{report}");
+    assert!(report.contains("while a lock view is live"), "{report}");
+    assert!(report.contains("main.zrk:3:"), "{report}");
+    assert!(!report.contains("E0508"), "{report}");
+}
+
+#[test]
+fn a_codec_default_that_uses_a_parameter_is_reported_once_at_the_source() {
+    let dir = workspace("codec_default_sibling");
+    std::fs::write(
+        dir.join("main.zrk"),
+        "import { JSONCodec } from std.json;\n\
+         class P implements JSONCodec<P> { construct(public a: Int32, public b: Int32 = a) {} }\n\
+         fn main(): Void { _ = P(1); }\n",
+    )
+    .expect("write the program");
+    let output = Command::new(compiler())
+        .args(["check", "main.zrk"])
+        .current_dir(&dir)
+        .output()
+        .expect("run the compiler");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("a default value cannot use the parameter `a`"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("is not declared"), "{stderr}");
+}
+
+#[test]
+fn a_lambda_whose_types_nothing_gives_is_rejected() {
+    let path = corpus("invalid").join("lambda_without_context.zrk");
+    let (success, _, stderr) = zirk_check(&path, "lambda_without_context");
+
+    assert!(!success);
+    assert!(
+        stderr.contains("cannot infer the type of `x`")
+            && stderr.contains("cannot infer the result of this lambda"),
+        "got: {stderr}"
+    );
+}
+
+#[test]
+fn a_union_over_another_modules_class_means_the_same_as_its_contract() {
+    let dir = workspace("union_across_modules");
+    std::fs::write(
+        dir.join("shapes.zrk"),
+        "share contract Named { name(): Int32; }\n\
+         share class Holder { public v: Named | Circle; construct(v: Named | Circle) { this.v = v; } }\n\
+         share class Circle implements Named { construct() {} name(): Int32 { return 1; } }\n",
+    )
+    .expect("write the module");
+    std::fs::write(
+        dir.join("main.zrk"),
+        "import { Named, Holder, Circle -> Round } from \"./shapes\";\n\
+         fn take(v: Named | Round): Int32 { inmut n: Named = v; return n.name(); }\n\
+         fn main(): Void { _ = take(Holder(Round()).v); }\n",
+    )
+    .expect("write the program");
+    let output = Command::new(compiler())
+        .args(["build", "main.zrk"])
+        .current_dir(&dir)
+        .output()
+        .expect("run the compiler");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+}
+
+#[test]
+fn a_top_level_task_failure_that_nothing_handles_is_rejected() {
+    let path = corpus("invalid").join("uncaught_task_failure.zrk");
+    let (success, _, stderr) = zirk_check(&path, "uncaught_task_failure");
+
+    assert!(!success);
+    assert!(stderr.contains("E0434"), "got: {stderr}");
 }

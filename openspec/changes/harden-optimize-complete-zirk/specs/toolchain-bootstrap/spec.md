@@ -23,3 +23,31 @@ A known miscompilation in the pinned LLVM or Rust version that can affect a supp
 #### Scenario: Defect in a pinned version
 - **WHEN** a miscompilation that affects a supported target is confirmed in the pinned LLVM version
 - **THEN** the pin moves to a corrected version or a decision record states the exposure
+
+### Requirement: An installed compiler needs no source checkout
+
+An installed compiler SHALL check, build, and run programs that import the
+standard library from any folder, without the sources it was built from. The
+bundled library SHALL be identified by the compiler and never by a path or
+package name that a project can declare. `--version` SHALL report the version,
+the commit, and the commit date.
+
+#### Scenario: Installation in another folder
+
+- **WHEN** the installed files are copied to another path and the source checkout is not reachable
+- **THEN** a program that imports `std.io` SHALL check, build, and run
+
+#### Scenario: Project folder that imitates the library
+
+- **WHEN** a project contains a folder or link with the layout of the bundled library
+- **THEN** its files SHALL stay under the project's own import root and permissions
+
+### Requirement: Compilation is reproducible
+
+Compiling the same source with the same compiler and options SHALL produce the
+same object code.
+
+#### Scenario: Repeated compilation of generic code
+
+- **WHEN** a program with several generic instantiations is compiled three times
+- **THEN** the three objects SHALL be identical

@@ -14,17 +14,16 @@ fn dec InspectMethod() {
                     After(result) => {
                         stdout.println("after " + result);
                     }
-                    _ => {}
+                    _ => { }
                 }
             }
-            _ => {}
+            _ => { }
         }
     }
 }
 
 class Greeter {
-    @InspectMethod
-    greet(name: String): String {
+    @InspectMethod greet(name: String): String {
         return "hello " + name;
     }
 }

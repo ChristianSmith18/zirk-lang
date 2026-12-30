@@ -71,5 +71,5 @@ fn refuses(name: &str, body: &str, code: &str) {
 
 #[test]
 fn what_a_program_reads_cannot_be_changed() {
-    refuses("list", "System.arguments.add(\"x\");", "E0430");
+    refuses("list", "System.arguments.add(\"x\");", "E0404");
 }

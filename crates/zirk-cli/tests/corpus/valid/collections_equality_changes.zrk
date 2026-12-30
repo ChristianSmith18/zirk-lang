@@ -10,8 +10,8 @@ class Bag {
     public mut second: List<Item>;
     public mut mode: Int32;
     public construct() {
-        this.left = Map((1, Item()),(2, Item()));
-        this.right = Map((1, Item()),(2, Item()));
+        this.left = Map((1, Item()), (2, Item()));
+        this.right = Map((1, Item()), (2, Item()));
         this.first = [Item(), Item()];
         this.second = [Item(), Item()];
         this.mode = 0;
@@ -53,9 +53,9 @@ fn run(mode: Int32): Void {
     attach(bag);
     bag.mode = mode;
     if mode < 3 {
-        stdout.println("map " + mode.to_string() + " " +(bag.left == bag.right).to_string());
+        stdout.println("map " + mode.to_string() + " " + (bag.left == bag.right).to_string());
     } else {
-        stdout.println("list " + mode.to_string() + " " +(bag.first == bag.second).to_string());
+        stdout.println("list " + mode.to_string() + " " + (bag.first == bag.second).to_string());
     }
 }
 

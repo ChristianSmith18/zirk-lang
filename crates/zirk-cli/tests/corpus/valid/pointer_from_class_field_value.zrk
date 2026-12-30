@@ -8,7 +8,7 @@ class UserId {
 fn main(): Void {
     mut u: UserId = UserId(5);
     unsafe {
-        mut p: Pointer<Int32> = Pointer.from (u.value);
+        mut p: Pointer<Int32> = Pointer.from(u.value);
         stdout.println(p.read());
     }
 }

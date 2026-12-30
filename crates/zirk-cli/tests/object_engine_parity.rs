@@ -1624,8 +1624,7 @@ fn show(item: Item): Void {
     else { stdout.println(item.to_string()); }
 }
 fn main(): Void {
-    mut array: Array<Item> = Array(1);
-    array[0] = Payload("array");
+    mut array: Array<Item> = [Payload("array")];
     mut list: List<Item> = List();
     list.add(Payload("list"));
     mut deque: Deque<Item> = Deque();
@@ -3156,4 +3155,885 @@ fn uncaught_exceptions_are_reported_alike_by_both_engines() {
             "interpreter `{name}`: {shown}"
         );
     }
+}
+
+#[test]
+fn top_level_statements_run_in_source_order_alike() {
+    assert_parity(
+        "top_level_order",
+        r#"
+import { stdout } from std.io;
+stdout.println("one");
+fn main(): Void { stdout.println("in main"); }
+mut count = 1;
+stdout.println(count);
+count = count + 1;
+main();
+stdout.println(count);
+"#,
+        "one\n1\nin main\n2\n",
+    );
+    assert_parity(
+        "top_level_without_a_main",
+        r#"
+import { stdout } from std.io;
+mut total = 0;
+for mut i = 1; i <= 3; i = i + 1 {
+    total = total + i;
+}
+stdout.println(total);
+"#,
+        "6\n",
+    );
+    assert_parity(
+        "a_main_no_statement_reaches",
+        r#"
+import { stdout } from std.io;
+fn main(): Void { stdout.println("in main"); }
+if false { main(); }
+stdout.println("top");
+"#,
+        "top\n",
+    );
+}
+
+#[test]
+fn a_local_passed_to_a_call_stays_narrowed_from_null() {
+    assert_parity(
+        "narrowed_across_calls",
+        r#"
+import { stdout } from std.io;
+fn square(x: Int32): Int32 { return x * x; }
+fn main(): Void {
+    mut job: Int32? = 3;
+    while job != null {
+        stdout.println(Int64(job) * Int64(job));
+        stdout.println(square(job) + square(job));
+        job = null;
+    }
+}
+main();
+"#,
+        "9\n18\n",
+    );
+}
+
+#[test]
+fn a_codec_of_promoted_constructor_parameters_reads_and_writes_its_fields() {
+    assert_parity(
+        "codec_promoted_parameters",
+        r#"
+import { stdout } from std.io;
+import { JSON, JSONCodec } from std.json;
+class Point implements JSONCodec<Point> {
+    construct(public x: Int32, public label: String = "origin") {}
+}
+fn main(): Void {
+    try {
+        inmut given = Point.decode_json(JSON.parse("\{\"x\": 4, \"label\": \"here\"}"));
+        stdout.println(JSON.stringify(given));
+        inmut defaulted = Point.decode_json(JSON.parse("\{\"x\": 5}"));
+        stdout.println(JSON.stringify(defaulted));
+        stdout.println(JSON.stringify(Point(7)));
+    } catch JsonConversionError(error) {
+        stdout.println("rejected");
+    }
+}
+main();
+"#,
+        "{\"x\":4,\"label\":\"here\"}\n{\"x\":5,\"label\":\"origin\"}\n{\"x\":7,\"label\":\"origin\"}\n",
+    );
+}
+
+#[test]
+fn a_nullable_field_may_default_to_null() {
+    assert_parity(
+        "nullable_field_null_default",
+        r#"
+import { stdout } from std.io;
+class Box {
+    public x: Int64? = null;
+    static y: Int64? = null;
+}
+class Built {
+    public x: Int32? = null;
+    construct() {}
+}
+fn main(): Void {
+    inmut box = Box();
+    stdout.println(box.x == null);
+    stdout.println(Box.y == null);
+    stdout.println(Built().x == null);
+}
+main();
+"#,
+        "true\ntrue\ntrue\n",
+    );
+}
+
+#[test]
+fn a_decorator_parameter_keeps_its_default_when_applied_bare() {
+    assert_parity(
+        "decorator_bare_default",
+        r#"
+import { stdout } from std.io;
+fn dec Say(label: String = "hi") {
+    function(target) {
+        match target.transform {
+            Wrap(wrapper) => {
+                match target.wrap {
+                    Before() => { stdout.println(label); }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+}
+@Say
+fn work(): Void {}
+@Say("yo")
+fn other(): Void {}
+fn main(): Void { work(); other(); }
+main();
+"#,
+        "hi\nyo\n",
+    );
+}
+
+#[test]
+fn literals_take_the_type_a_collection_or_union_expects() {
+    assert_parity(
+        "literals_in_expected_types",
+        r#"
+import { stdout } from std.io;
+type Color = "red" | "blue";
+fn pick(pair: Tuple<Color, Int32> | Boolean): Tuple<Color, Int32> | Boolean { return pair; }
+fn make(): Tuple<Color, Int32> | String { return ("blue", 2); }
+fn exact(): Tuple<Color, Int32> { return ("blue", 2); }
+fn main(): Void {
+    mut list: List<Color> = [];
+    list.add("red");
+    list.insert(0, "blue");
+    stdout.println(list);
+    stdout.println(list.contains("red"));
+    mut map: Map<Int32, Color> = Map();
+    map.set(1, "blue");
+    stdout.println(map[1]);
+    _ = pick(("red", 1));
+    _ = make();
+    stdout.println(exact());
+}
+main();
+"#,
+        "[blue, red]\ntrue\nblue\n(blue, 2)\n",
+    );
+}
+
+#[test]
+fn narrowed_scalars_returned_closures_and_match_arms_ending_in_a_call() {
+    assert_parity(
+        "narrowed_closures_and_arms",
+        r#"
+import { stdout } from std.io;
+fn make(): Fn() => Int32 {
+    mut base: Int32 = 1;
+    return (): Int32 => base + 1;
+}
+fn shout(): Int32 { stdout.println("called"); return 1; }
+fn main(): Void {
+    mut n: Int32? = 3;
+    if n != null { stdout.println(n.to_string()); }
+    stdout.println(make()());
+    match 2 {
+        2 => { shout(); },
+        _ => {},
+    }
+}
+main();
+"#,
+        "3\n2\ncalled\n",
+    );
+}
+
+#[test]
+fn a_declared_to_string_and_a_dynamic_value_are_rendered() {
+    assert_parity(
+        "declared_and_dynamic_text",
+        r#"
+import { stdout } from std.io;
+contract Printable { to_string(): String; }
+class A implements Printable {
+    #override
+    public to_string(): String { return "A!"; }
+}
+class B {
+    #override
+    public to_string(): String { return "B!"; }
+}
+fn main(): Void {
+    inmut number: Dynamic = 4;
+    inmut text: Dynamic = "four";
+    stdout.println(number);
+    stdout.println("{number} {text}");
+    stdout.println(A());
+    stdout.println("{B()}");
+}
+main();
+"#,
+        "4\n4 four\nA!\nB!\n",
+    );
+}
+
+#[test]
+fn objects_unions_and_generic_classes_have_a_text_form() {
+    assert_parity(
+        "text_of_objects_and_unions",
+        r#"
+import { stdout } from std.io;
+class Box<T> { construct() {} }
+fn main(): Void {
+    inmut object: Object = { a: 1 };
+    stdout.println(object);
+    stdout.println("{object}");
+    stdout.println(object.to_string());
+    inmut either: Int32 | String = 3;
+    stdout.println(either);
+    stdout.println("{either}");
+    stdout.println(either.to_string());
+    stdout.println(Box<Int32>());
+    stdout.println("{Box<String>()}");
+}
+main();
+"#,
+        "{a: 1}\n{a: 1}\n{a: 1}\n3\n3\n3\nBox()\nBox()\n",
+    );
+}
+
+#[test]
+fn tuple_elements_are_converted_to_the_expected_member_types() {
+    assert_parity(
+        "tuple_element_conversions",
+        r#"
+import { stdout } from std.io;
+class Box {}
+fn make(a: Int32): Tuple<Int64, Int64?> { return (a, a); }
+fn main(): Void {
+    inmut a: Int32 = 1;
+    inmut t: Tuple<Int64, Int64?> = (a, a);
+    stdout.println(t);
+    stdout.println(t[0] + 2);
+    stdout.println(make(a));
+    mut u: Tuple<Int64?, String> | Boolean = (a, "y");
+    stdout.println(u);
+    u = (2, "z");
+    stdout.println(u);
+    u = (null, "w");
+    stdout.println(u);
+    inmut n: Tuple<Int64?, Tuple<Int64, Int64?>> = (a, (a, null));
+    stdout.println(n);
+    mut list: List<Tuple<Int64, Int64?>> = [(a, a)];
+    list.add((a, null));
+    stdout.println(list);
+    mut m: Tuple<Object?, Int8> | Boolean = (null, 3);
+    stdout.println(m);
+    m = (Box(), 4);
+    stdout.println(m);
+}
+main();
+"#,
+        "(1, 1)\n3\n(1, 1)\n(1, y)\n(2, z)\n(<Null>, w)\n(1, (1, <Null>))\n[(1, 1), (1, <Null>)]\n(<Null>, 3)\n(<object>, 4)\n",
+    );
+}
+
+/// A member that another one covers through a contract leaves the union, and
+/// both engines see the type the checker decided.
+#[test]
+fn a_union_reduced_through_a_contract_has_one_type_in_both_engines() {
+    assert_parity(
+        "union_reduced_through_a_contract",
+        r#"
+import { stdout } from std.io;
+contract Named { name(): String; }
+class Circle implements Named { construct() {} name(): String { return "circle"; } }
+type Either = Named | Circle | String;
+class Holder { private v: Either; construct(v: Either) { this.v = v; }
+    show(): Void { inmut v = this.v; if v is String { stdout.println(v); } else { stdout.println("named"); } } }
+fn show(n: Named | Circle): Void { stdout.println(n.name()); }
+fn main(): Void {
+    show(Circle());
+    inmut v: Circle | Named = Circle();
+    stdout.println(v.name());
+    Holder(Circle()).show();
+    Holder("text").show();
+    mut l: List<Named | Circle> = [];
+    l.add(Circle());
+    l.add(Circle());
+    stdout.println(l.length);
+    stdout.println(l[1].name());
+}
+main();
+"#,
+        "circle\ncircle\nnamed\ntext\n2\ncircle\n",
+    );
+}
+
+/// An operator reaches the override of the left operand's own class, also when
+/// the operand is held by a tuple, an enum or a collection.
+#[test]
+fn operators_dispatch_by_the_class_of_the_left_operand() {
+    assert_parity(
+        "operators_dispatch_by_runtime_class",
+        r#"
+import { stdout } from std.io;
+class Base {
+    public id: Int32;
+    construct(id: Int32) { this.id = id; }
+    _equals(other: Base): Boolean { return this.id == other.id; }
+    _less(other: Base): Boolean { return this.id < other.id; }
+}
+class Loose extends Base {
+    construct(id: Int32) { super(id); }
+    #override _equals(other: Base): Boolean { return true; }
+    #override _less(other: Base): Boolean { return true; }
+}
+enum Holder { Of(value: Base) }
+fn main(): Void {
+    inmut a: Base = Loose(3);
+    inmut b: Base = Base(2);
+    stdout.println(a == b);
+    stdout.println(a != b);
+    stdout.println(b == a);
+    stdout.println(a < b);
+    inmut t: Tuple<Base, Int32> = (a, 1);
+    inmut u: Tuple<Base, Int32> = (b, 1);
+    stdout.println(t == u);
+    stdout.println(Holder.Of(a) == Holder.Of(b));
+    inmut l: List<Base> = [a];
+    inmut m: List<Base> = [b];
+    stdout.println(l == m);
+    stdout.println(l.contains(b));
+}
+main();
+"#,
+        "true\nfalse\nfalse\ntrue\ntrue\ntrue\ntrue\ntrue\n",
+    );
+}
+
+#[test]
+fn a_default_runs_its_own_cleanup_among_its_own_names() {
+    assert_parity(
+        "default_with_cleanup",
+        include_str!("corpus/valid/default_with_cleanup.zrk"),
+        include_str!("corpus/valid/default_with_cleanup.out"),
+    );
+    assert_parity(
+        "default_declared_names",
+        include_str!("corpus/valid/default_declared_names.zrk"),
+        include_str!("corpus/valid/default_declared_names.out"),
+    );
+}
+
+#[test]
+fn as_takes_a_value_up_to_a_contract_it_implements() {
+    assert_parity(
+        "as_to_a_contract",
+        r#"
+import { stdout } from std.io;
+contract Named { name(): String; }
+contract Sized { size(): Int32; }
+contract Holds<T> { held(): T; }
+class Base implements Named, Sized {
+    construct() {}
+    name(): String { return "base"; }
+    size(): Int32 { return 2; }
+    held(): Int32 { return 3; }
+}
+class Child extends Base implements Holds<Int32> {
+    construct() { super(); }
+}
+fn pick(value: Named | Sized): Void {
+    if value is Named { stdout.println(value.name()); } else { stdout.println("sized"); }
+}
+fn main(): Void {
+    inmut child = Child();
+    pick(child as Named);
+    pick(child as Sized);
+    inmut named: Named = child as Named;
+    stdout.println(named.name());
+    stdout.println((child as Holds<Int32>).held());
+    inmut maybe = child as? Sized;
+    if maybe != null { stdout.println(maybe.size()); }
+}
+main();
+"#,
+        "base\nsized\nbase\n3\n2\n",
+    );
+}
+
+#[test]
+fn a_contract_is_read_as_one_it_implements() {
+    assert_parity(
+        "contract_upcast",
+        r#"
+import { stdout } from std.io;
+contract Root { id(): Int32; }
+contract Named implements Root { name(): String; }
+contract Held<T> { held(): T; }
+contract Sub<T> implements Held<T> { other(): Int32; }
+class B implements Named, Sub<Int32> {
+    construct() {}
+    id(): Int32 { return 7; }
+    name(): String { return "b"; }
+    held(): Int32 { return 3; }
+    other(): Int32 { return 4; }
+}
+contract Sized { size(): Int32; }
+fn show(r: Root): Void { stdout.println(r.id()); }
+fn up(n: Named): Root { return n; }
+fn read(h: Held<Int32>): Void { stdout.println(h.held()); }
+fn maybe(n: Named?): Void { inmut r: Root? = n; if r != null { show(r); } else { stdout.println("none"); } }
+fn pick(v: Root | Sized): Void { if v is Root { show(v); } else { stdout.println("sized"); } }
+fn both(v: Named & Root): Void { show(v); stdout.println(v.name()); }
+fn main(): Void {
+    inmut n: Named = B();
+    inmut r: Root = n;
+    show(r);
+    show(n);
+    show(up(n));
+    show(n as Root);
+    inmut s: Sub<Int32> = B();
+    read(s);
+    read(s as Held<Int32>);
+    maybe(n);
+    maybe(null);
+    pick(n);
+    both(n);
+    inmut either: Named | Root = n;
+    if either is Root { show(either); }
+    mut l: List<Root> = List<Root>();
+    l.add(n);
+    show(l[0]);
+}
+main();
+"#,
+        "7\n7\n7\n7\n3\n3\n7\nnone\n7\n7\nb\n7\n7\n",
+    );
+    assert_parity(
+        "nullable_reference_widening",
+        r#"
+import { stdout } from std.io;
+contract Shape { area(): Int32; }
+class Circle implements Shape { construct() {} area(): Int32 { return 1; } }
+fn optional(x: Circle?): Void {
+    inmut s: Shape? = x;
+    if s != null { stdout.println(s.area()); } else { stdout.println("none"); }
+}
+class Animal { construct() {} legs(): Int32 { return 4; } }
+class Dog extends Animal { construct() { super(); } }
+fn animal(d: Dog?): Animal? { return d; }
+fn shape(x: Circle?): Shape? { return x; }
+fn take(s: Shape?): Void { if s != null { stdout.println(s.area()); } else { stdout.println("none"); } }
+fn main(): Void {
+    optional(Circle()); optional(null); take(shape(null)); inmut c: Circle? = Circle(); take(c);
+    inmut a = animal(Dog()); if a != null { stdout.println(a.legs()); }
+    inmut b = animal(null); if b == null { stdout.println("no dog"); }
+}
+main();
+"#,
+        "1\nnone\nnone\n1\n4\nno dog\n",
+    );
+}
+
+#[test]
+fn an_open_object_is_required_to_have_what_the_contract_extends() {
+    assert_parity(
+        "object_inherited_members",
+        r#"
+import { stdout } from std.io;
+contract Root { mut id: Int32; }
+contract Named implements Root { mut name: String; }
+fn main(): Void {
+    mut raw: Object = { name: "no id" };
+    try { inmut n: Named = raw; stdout.println("unexpected"); }
+    catch ContractViolationError(error) { stdout.println("refused"); }
+    mut full: Object = { name: "both", id: 9 };
+    inmut n: Named = full;
+    inmut r: Root = n;
+    stdout.println(r.id);
+}
+main();
+"#,
+        "refused\n9\n",
+    );
+}
+
+#[test]
+fn an_open_object_is_checked_against_a_contract_that_may_be_absent() {
+    assert_parity(
+        "object_to_nullable_contract",
+        r#"
+import { stdout } from std.io;
+
+contract Named {
+    name: String;
+}
+
+fn as_named(value: Object?): Named? {
+    return value;
+}
+
+mut good: Object = { name: "Ana" };
+mut bad: Object = { other: 1 };
+stdout.println(as_named(null) == null);
+inmut first = as_named(good);
+stdout.println(first?.name);
+try {
+    inmut second = as_named(bad);
+    stdout.println("accepted");
+    stdout.println(second?.name);
+} catch ContractViolationError(_) {
+    stdout.println("refused");
+}
+fn plain(value: Object): Named? {
+    return value;
+}
+try {
+    inmut third = plain(bad);
+    stdout.println("accepted plain");
+    stdout.println(third?.name);
+} catch ContractViolationError(_) {
+    stdout.println("refused plain");
+}
+"#,
+        "true\nAna\nrefused\nrefused plain\n",
+    );
+    assert_parity(
+        "object_to_nullable_contract_places",
+        r#"
+import { stdout } from std.io;
+
+contract Named {
+    name: String;
+}
+class Person implements Named {
+    public mut name: String = "class";
+    construct() {}
+}
+class Box {
+    public mut held: Named? = null;
+    construct() {}
+}
+fn show(value: Named?): Void {
+    if value != null { stdout.println(value.name); } else { stdout.println("none"); }
+}
+fn two(a: Named?, b: Named?): Void { show(a); show(b); }
+fn raw(name: String): Object { mut o: Object = { name: name }; return o; }
+fn absent(): Object? { return null; }
+fn from_class(p: Person): Named? { return p; }
+fn from_maybe(p: Person?): Named? { return p; }
+fn attempt(value: Object?): Void {
+    try { show(value); } catch ContractViolationError(_) { stdout.println("refused argument"); }
+    try { mut l: List<Named?> = List<Named?>(); l.add(value); show(l[0]); }
+    catch ContractViolationError(_) { stdout.println("refused element"); }
+    try { mut b = Box(); b.held = value; show(b.held); }
+    catch ContractViolationError(_) { stdout.println("refused field"); }
+    try { inmut n: Named? = value ?? null; show(n); }
+    catch ContractViolationError(_) { stdout.println("refused coalescing"); }
+    try { inmut f = (v: Object?): Named? => v; show(f(value)); }
+    catch ContractViolationError(_) { stdout.println("refused lambda"); }
+}
+fn main(): Void {
+    attempt(null);
+    attempt(raw("open"));
+    mut bad: Object = { other: 1 };
+    attempt(bad);
+    mut maybe: Object? = raw("direct");
+    two(maybe, raw("second"));
+    two(raw("first"), absent());
+    show(from_class(Person()));
+    show(from_maybe(Person()));
+    show(from_maybe(null));
+}
+main();
+"#,
+        "none\nnone\nnone\nnone\nnone\nopen\nopen\nopen\nopen\nopen\n\
+         refused argument\nrefused element\nrefused field\nrefused coalescing\nrefused lambda\n\
+         direct\nsecond\nfirst\nnone\nclass\nclass\nnone\n",
+    );
+}
+
+#[test]
+fn an_inherited_member_is_reached_through_the_contract_that_extends_it() {
+    assert_parity(
+        "inherited_contract_members",
+        r#"
+import { stdout } from std.io;
+contract Root { id(): Int32; tag(): String; mut size: Int32; }
+contract Middle implements Root { middle(): Int32; }
+contract Named implements Middle { name(): String; }
+contract Held<T> { held(): T; mut last: T; }
+contract Sub<T> implements Held<T> { other(): T; }
+contract Fixed implements Held<String> { fixed(): Int32; }
+contract Near implements Root { id(): Int32; }
+contract Marked { mark(): Int32; }
+class B implements Named, Marked {
+    mark(): Int32 { return 0; }
+    public mut size: Int32 = 5;
+    construct() {}
+    id(): Int32 { return 1; }
+    tag(): String { return "tag"; }
+    middle(): Int32 { return 2; }
+    name(): String { return "b"; }
+}
+class H implements Sub<Int32> {
+    public mut last: Int32 = 11;
+    construct() {}
+    held(): Int32 { return 3; }
+    other(): Int32 { return 4; }
+}
+class F implements Fixed {
+    public mut last: String = "last";
+    construct() {}
+    held(): String { return "held"; }
+    fixed(): Int32 { return 6; }
+}
+class N implements Near {
+    public mut size: Int32 = 0;
+    construct() {}
+    id(): Int32 { return 8; }
+    tag(): String { return "near"; }
+}
+fn maybe(n: Named?): Void {
+    stdout.println(n?.id());
+    stdout.println(n?.tag());
+    stdout.println(n?.size);
+    if n != null { stdout.println(n.id()); stdout.println(n.size); }
+}
+fn generic(s: Sub<Int32>): Void { stdout.println(s.held() + s.other()); stdout.println(s.last); }
+fn absent(s: Sub<Int32>?): Void { stdout.println(s?.held()); stdout.println(s?.last); }
+fn fixed(f: Fixed): Void { stdout.println(f.held().length); stdout.println(f.held()); }
+fn both(v: Named & Marked): Void { stdout.println(v.id()); }
+fn main(): Void {
+    mut n: Named = B();
+    stdout.println(n.id());
+    stdout.println(n.tag());
+    stdout.println(n.size);
+    n.size = 9;
+    n.size += 1;
+    stdout.println(n.size);
+    maybe(n);
+    maybe(null);
+    generic(H());
+    absent(H());
+    absent(null);
+    both(B());
+    fixed(F());
+    inmut near: Near = N();
+    stdout.println(near.id());
+    stdout.println(near.tag());
+}
+main();
+"#,
+        "1\ntag\n5\n10\n1\ntag\n10\n1\n10\n<Null>\n<Null>\n<Null>\n7\n11\n3\n11\n<Null>\n<Null>\n1\n4\nheld\n8\nnear\n",
+    );
+}
+
+#[test]
+fn a_generic_bound_reaches_what_its_contract_implements() {
+    assert_parity(
+        "bound_inherited_members",
+        r#"
+import { stdout } from std.io;
+contract Root { id(): Int32; mut size: Int32; }
+contract Middle implements Root { middle(): Int32; }
+contract Named implements Middle { name(): String; }
+contract Held<T> { held(): T; mut last: T; }
+contract Sub<T> implements Held<T> { other(): Int32; }
+contract Marked { mark(): Int32; }
+class B implements Named, Sub<Int32>, Marked {
+    public mut size: Int32 = 5;
+    public mut last: Int32 = 11;
+    construct() {}
+    id(): Int32 { return 1; }
+    middle(): Int32 { return 2; }
+    name(): String { return "b"; }
+    held(): Int32 { return 3; }
+    other(): Int32 { return 4; }
+    mark(): Int32 { return 9; }
+}
+fn inherited<T from Named>(v: T): Void {
+    stdout.println(v.id() + v.middle());
+    stdout.println(v.name());
+    stdout.println(v.size);
+    v.size += 1;
+    stdout.println(v.size);
+}
+fn own<T from Root>(v: T): Int32 { return v.id() + v.size; }
+fn generic<T from Held<Int32>>(v: T): Int32 { return v.held() + v.last; }
+fn through<T from Sub<Int32>>(v: T): Int32 { return v.held() + v.last + v.other(); }
+fn several<T from Marked & Named>(v: T): Int32 { return v.mark() + v.id(); }
+fn main(): Void {
+    inherited(B());
+    inmut n: Named = B();
+    inherited(n);
+    stdout.println(own(B()));
+    stdout.println(own(n));
+    inmut m: Middle = B();
+    stdout.println(own(m));
+    inmut r: Root = B();
+    stdout.println(own(r));
+    stdout.println(generic(B()));
+    inmut h: Held<Int32> = B();
+    stdout.println(generic(h));
+    inmut s: Sub<Int32> = B();
+    stdout.println(generic(s));
+    stdout.println(through(s));
+    stdout.println(several(B()));
+}
+main();
+"#,
+        "3\nb\n5\n6\n3\nb\n5\n6\n6\n7\n6\n6\n14\n14\n14\n18\n10\n",
+    );
+}
+
+#[test]
+fn a_member_read_after_a_safe_read_keeps_its_own_type() {
+    assert_parity(
+        "member_type_after_safe_read",
+        r#"
+import { stdout } from std.io;
+class C {
+    public size: Int32 = 5;
+    public note: String? = "n";
+    construct() {}
+    get(): Int32 { return 8; }
+}
+contract P { size: Int32; get(): Int32; }
+class Q implements P { public size: Int32 = 6; construct() {} get(): Int32 { return 9; } }
+fn classes(n: C?): Void {
+    inmut a = n?.size;
+    inmut g = n?.get();
+    inmut t = n?.note;
+    if n != null {
+        inmut b: Int32 = n.size;
+        inmut h: Int32 = n.get();
+        stdout.println(b + h);
+    }
+    inmut c: Int32? = n?.size;
+    stdout.println(c);
+    if n != null && n.note != null { inmut s: String = n.note; stdout.println(s); }
+}
+fn contracts(n: P?): Void {
+    inmut a = n?.size;
+    inmut g = n?.get();
+    if n != null {
+        inmut b: Int32 = n.size;
+        inmut h: Int32 = n.get();
+        stdout.println(b + h);
+    }
+    inmut c: Int32? = n?.size;
+    stdout.println(c);
+}
+fn main(): Void { classes(C()); classes(null); contracts(Q()); contracts(null); }
+main();
+"#,
+        "13\n5\nn\n<Null>\n15\n6\n<Null>\n",
+    );
+}
+
+#[test]
+fn a_bound_instantiated_with_a_class_reaches_the_class_members() {
+    assert_parity(
+        "bound_instantiated_with_a_class",
+        r#"
+import { stdout } from std.io;
+contract Root { id(): Int32; mut size: Int32; }
+contract Named implements Root { name(): String; }
+class Plain implements Named {
+    public mut size: Int32 = 1;
+    construct() {}
+    id(): Int32 { return 40; }
+    name(): String { return "plain"; }
+}
+class Own implements Named {
+    public mut size: Int32 = 2;
+    construct() {}
+    id(): Int32 { return 7; }
+    name(): String { return "own"; }
+}
+class Base implements Named { public mut size: Int32 = 3; construct() {}
+    id(): Int32 { return 8; }
+    name(): String { return "base"; }
+}
+class Child extends Base { construct() { super(); } 
+    #override
+    id(): Int32 { return 9; }
+}
+class Holder<V> implements Named {
+    public mut size: Int32 = 4;
+    public value: V;
+    construct(value: V) { this.value = value; }
+    id(): Int32 { return 50; }
+    name(): String { return "holder"; }
+}
+fn show<T from Named>(v: T): Void {
+    v.size += 10;
+    stdout.println(v.id());
+    stdout.println(v.name());
+    stdout.println(v.size);
+}
+class Use<T from Named> {
+    construct() {}
+    both(v: T): Int32 { return v.id() + v.size; }
+}
+fn main(): Void {
+    show(Plain());
+    show(Own());
+    inmut b: Base = Child();
+    show(b);
+    show(Holder("x"));
+    stdout.println(Use<Own>().both(Own()));
+    inmut n: Named = Own();
+    stdout.println(Use<Named>().both(n));
+}
+main();
+"#,
+        "40\nplain\n11\n7\nown\n12\n9\nbase\n13\n50\nholder\n14\n9\n9\n",
+    );
+}
+
+#[test]
+fn a_tested_safe_read_is_read_again_as_present() {
+    assert_parity(
+        "tested_safe_read",
+        r#"
+import { stdout } from std.io;
+class C {
+    public size: Int32 = 5;
+    public note: String? = "n";
+    public mut other: String? = "o";
+    construct() {}
+}
+contract P { size: Int32; note: String?; }
+class Q implements P { public size: Int32 = 6; public note: String? = null; construct() {} }
+fn tested(n: C?): Void {
+    if n?.note != null { inmut s: String = n?.note; stdout.println(s); }
+    if n?.size != null { inmut v: Int32 = n?.size; stdout.println(v); }
+    if n?.other != null { inmut s: String = n?.other; stdout.println(s); }
+    inmut again: Int32? = n?.size;
+    stdout.println(again);
+}
+fn narrowed_both(n: C?): Void {
+    if n?.note != null && n != null { inmut s: String = n.note; stdout.println(s); }
+}
+fn contracts(n: P?): Void {
+    if n?.note != null { inmut s: String = n?.note; stdout.println(s); }
+    if n?.size != null { inmut v: Int32 = n?.size; stdout.println(v); }
+}
+fn main(): Void { tested(C()); tested(null); narrowed_both(C()); contracts(Q()); contracts(null); }
+main();
+"#,
+        "n\n5\no\n5\n<Null>\nn\n6\n",
+    );
 }

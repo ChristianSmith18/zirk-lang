@@ -828,7 +828,9 @@ impl<'a> Parser<'a> {
                 continue;
             }
 
-            if self.report_if_from_another_phase() {
+            // A `parallel` block is a file-scope statement like any other,
+            // though its keyword is still listed under a later phase.
+            if !self.check_keyword(Keyword::Parallel) && self.report_if_from_another_phase() {
                 continue;
             }
 
@@ -1946,10 +1948,8 @@ impl<'a> Parser<'a> {
 
         // A method is `ident (` or `ident <`; a field is `ident :`. `spawn` can
         // name a method: a declaration is never a `spawn` expression.
-        if matches!(
-            self.peek(),
-            TokenKind::Identifier(_) | TokenKind::Keyword(Keyword::Spawn)
-        ) && matches!(self.peek_at(1), TokenKind::LParen | TokenKind::Lt)
+        if (matches!(self.peek(), TokenKind::Identifier(_)) || self.keyword_method_name().is_some())
+            && matches!(self.peek_at(1), TokenKind::LParen | TokenKind::Lt)
         {
             if is_override && is_static {
                 self.error(
@@ -2097,6 +2097,17 @@ impl<'a> Parser<'a> {
         })
     }
 
+    /// A keyword that a method may still be called: a declaration is never
+    /// read as the construct the keyword introduces.
+    fn keyword_method_name(&self) -> Option<Keyword> {
+        match self.peek() {
+            TokenKind::Keyword(
+                keyword @ (Keyword::Spawn | Keyword::Is | Keyword::Extends | Keyword::Implements),
+            ) => Some(*keyword),
+            _ => None,
+        }
+    }
+
     fn parse_method(
         &mut self,
         visibility: Visibility,
@@ -2106,10 +2117,10 @@ impl<'a> Parser<'a> {
         is_static: bool,
         start: Span,
     ) -> Option<MethodDecl> {
-        let name = if self.check_keyword(Keyword::Spawn) {
+        let name = if let Some(keyword) = self.keyword_method_name() {
             let span = self.peek_span();
             self.pos += 1;
-            Ident::new(Keyword::Spawn.as_str().to_string(), span)
+            Ident::new(keyword.as_str().to_string(), span)
         } else {
             self.expect_identifier("as the name of a method")?
         };
@@ -2542,7 +2553,7 @@ impl<'a> Parser<'a> {
                 let Some(ty) = self.parse_type() else { break };
                 ty
             } else if allow_inference {
-                TypeRef::new("Unknown", name.span)
+                TypeRef::omitted(name.span)
             } else {
                 self.error(
                     codes::UNEXPECTED_TOKEN,
@@ -2994,6 +3005,12 @@ impl<'a> Parser<'a> {
                 span: size_span,
             });
             array.arguments = vec![element];
+            // `T[n]?` is `T[n] | Null`.
+            if self.conditional_constraint == 0 && matches!(self.peek(), TokenKind::Question) {
+                array.span = span.to(self.peek_span());
+                array.nullable = true;
+                self.pos += 1;
+            }
             return Some(array);
         }
 
@@ -3547,6 +3564,37 @@ impl<'a> Parser<'a> {
     /// `<Int32, String>` in `Map<Int32, String>`, the `<` already consumed by
     /// the caller having peeked it.
     fn parse_type_args(&mut self) -> Option<Vec<TypeRef>> {
+        let arguments = if self.enter() {
+            self.parse_type_arg_list()
+        } else {
+            self.skip_type_tokens();
+            None
+        };
+        self.leave();
+        arguments
+    }
+
+    /// Drops the rest of a type that nests too deeply, so that the levels
+    /// already open end without reading it again.
+    fn skip_type_tokens(&mut self) {
+        self.pending_gt = None;
+        while matches!(
+            self.peek(),
+            TokenKind::Identifier(_)
+                | TokenKind::Lt
+                | TokenKind::Gt
+                | TokenKind::Shr
+                | TokenKind::Comma
+                | TokenKind::Dot
+                | TokenKind::Question
+                | TokenKind::Pipe
+                | TokenKind::Amp
+        ) {
+            self.pos += 1;
+        }
+    }
+
+    fn parse_type_arg_list(&mut self) -> Option<Vec<TypeRef>> {
         self.pos += 1; // `<`
 
         let mut arguments = Vec::new();
@@ -4626,7 +4674,131 @@ impl<'a> Parser<'a> {
             return self.parse_spawn();
         }
 
-        self.parse_ternary()
+        let first = self.parse_ternary()?;
+        self.parse_pipe_steps(first)
+    }
+
+    /// `value |> step`, left-associative and looser than every operator except
+    /// assignment. A step is an ordinary call, which receives the value as its
+    /// first argument, or a callable, which is called with it: nothing after
+    /// the parser knows a pipe was written.
+    fn parse_pipe_steps(&mut self, mut value: Expr) -> Option<Expr> {
+        let mut links = 0;
+        while self.peek() == &TokenKind::PipeGt {
+            let pipe = self.peek_span();
+            self.pos += 1;
+            links += 1;
+            if self.chain_is_too_long(links, pipe) {
+                // Read on without building, so that one error is reported.
+                self.parse_ternary()?;
+                continue;
+            }
+            if self.at_lambda() {
+                self.error(
+                    codes::UNEXPECTED_TOKEN,
+                    self.peek_span(),
+                    "a lambda written as a step of `|>` needs parentheses",
+                    "its body would otherwise take the steps that follow",
+                    Some("write `value |> (lambda)`".into()),
+                );
+                self.parse_lambda()?;
+                continue;
+            }
+            let grouped = self.peek() == &TokenKind::LParen;
+            let step = self.parse_ternary()?;
+            let end = self.tokens[self.pos - 1].span.end;
+            value = self.pipe_into(value, step, grouped, end, pipe)?;
+        }
+        Some(value)
+    }
+
+    /// Every operator of a chain nests the tree one level, and what walks it
+    /// afterwards is recursive. Reports the first link past the limit, and
+    /// says whether this one is past it.
+    fn chain_is_too_long(&mut self, links: usize, at: Span) -> bool {
+        if links == MAX_CHAIN_LINKS + 1 {
+            self.error(
+                codes::UNEXPECTED_TOKEN,
+                at,
+                format!("this expression chains more than {MAX_CHAIN_LINKS} operators"),
+                "each operator of a chain nests the expression one level deeper",
+                Some("bind part of the chain to a name and continue from it".into()),
+            );
+        }
+        links > MAX_CHAIN_LINKS
+    }
+
+    fn pipe_into(
+        &mut self,
+        value: Expr,
+        step: Expr,
+        grouped: bool,
+        end: u32,
+        pipe: Span,
+    ) -> Option<Expr> {
+        let span = value.span();
+        let argument = Arg {
+            name: None,
+            span,
+            value,
+            is_spread: false,
+        };
+        // A step that ends before the last token read is inside parentheses.
+        let parenthesized = grouped && step.span().end < end;
+        let (callee, type_args, mut args, last) = match step {
+            Expr::Call(call) if !parenthesized => {
+                (call.callee, call.type_args, call.args, call.span)
+            }
+            Expr::Println(mut print) if !parenthesized => {
+                print.args.insert(0, argument.value);
+                print.span = span.to(print.span);
+                return Some(Expr::Println(print));
+            }
+            Expr::Path(name) if matches!(name.name.as_str(), "print" | "println") => {
+                return Some(Expr::Println(PrintlnExpr {
+                    args: vec![argument.value],
+                    newline: name.name == "println",
+                    requires_import: true,
+                    stream: None,
+                    span: span.to(name.span),
+                }));
+            }
+            callable @ (Expr::Path(_) | Expr::Field(_) | Expr::Index(_)) => {
+                let last = callable.span();
+                (Box::new(callable), Vec::new(), Vec::new(), last)
+            }
+            callable if parenthesized => {
+                let last = callable.span();
+                (Box::new(callable), Vec::new(), Vec::new(), last)
+            }
+            other => {
+                self.error(
+                    codes::UNEXPECTED_TOKEN,
+                    other.span(),
+                    "the right side of `|>` must be a call or a callable",
+                    "`|>` binds looser than every operator except assignment",
+                    Some("write `(value |> step)` to use the result of a step".into()),
+                );
+                return Some(argument.value);
+            }
+        };
+        if skips_on_null(&callee) {
+            self.error(
+                codes::UNEXPECTED_TOKEN,
+                pipe,
+                "a step of `|>` cannot be reached through `?.`",
+                "the value on the left is always evaluated, and `?.` would drop it",
+                Some("narrow the receiver before the pipe".into()),
+            );
+            return Some(argument.value);
+        }
+        args.insert(0, argument);
+        Some(Expr::Call(CallExpr {
+            callee,
+            type_args,
+            args,
+            span: span.to(last),
+        }))
     }
 
     /// `spawn expr` or `spawn { ... }`.
@@ -4651,9 +4823,10 @@ impl<'a> Parser<'a> {
     /// Whether the tokens ahead start a lambda rather than a parenthesized
     /// expression.
     ///
-    /// Both begin with `(`, and only the matching `)` followed by `:` tells
-    /// them apart — the return type is mandatory, which is what makes this
-    /// decidable with a scan instead of backtracking.
+    /// Both begin with `(`, and only the matching `)` followed by `:` or `=>`
+    /// tells them apart, which a scan decides without backtracking. Neither
+    /// follows a parenthesized expression: the arms of a `match` are read as
+    /// patterns, not expressions.
     fn at_lambda(&self) -> bool {
         if !matches!(self.peek(), TokenKind::LParen) {
             return false;
@@ -4670,7 +4843,7 @@ impl<'a> Parser<'a> {
                     if depth == 0 {
                         return matches!(
                             self.tokens.get(i + 1).map(|t| &t.kind),
-                            Some(TokenKind::Colon)
+                            Some(TokenKind::Colon | TokenKind::FatArrow)
                         );
                     }
                 }
@@ -4690,8 +4863,11 @@ impl<'a> Parser<'a> {
         let params = self.parse_params(false, true);
         self.expect(&TokenKind::RParen, "to close the lambda parameters");
 
-        self.expect(&TokenKind::Colon, "before the lambda return type");
-        let return_type = self.parse_type()?;
+        let return_type = if self.eat(&TokenKind::Colon) {
+            self.parse_type()?
+        } else {
+            TypeRef::omitted(self.tokens[self.pos - 1].span)
+        };
 
         self.expect(&TokenKind::FatArrow, "before the lambda body");
 
@@ -4719,7 +4895,9 @@ impl<'a> Parser<'a> {
         self.eat_keyword(Keyword::Match);
 
         self.block_follows += 1;
-        let first_expr = self.parse_range();
+        let first_expr = self
+            .parse_range()
+            .and_then(|first| self.parse_pipe_steps(first));
         self.block_follows -= 1;
         let first_expr = first_expr?;
 
@@ -4866,6 +5044,7 @@ impl<'a> Parser<'a> {
 
         while self.eat(&TokenKind::Comma) {
             let expr = self.parse_range()?;
+            let expr = self.parse_pipe_steps(expr)?;
             self.expect(
                 &TokenKind::Keyword(Keyword::With),
                 "between the expression and its binding in a grouped `match with`",
@@ -5731,6 +5910,7 @@ impl<'a> Parser<'a> {
     /// right-hand side is always `level + 1`.
     fn parse_binary(&mut self, min_level: u8) -> Option<Expr> {
         let mut left = self.parse_unary()?;
+        let mut links = 0;
 
         while let Some((op, level)) = precedence(self.peek()) {
             if level < min_level {
@@ -5741,6 +5921,10 @@ impl<'a> Parser<'a> {
             self.pos += 1;
 
             let right = self.parse_binary(level + 1)?;
+            links += 1;
+            if self.chain_is_too_long(links, op_span) {
+                continue;
+            }
             let span = left.span().to(right.span());
 
             left = Expr::Binary(BinaryExpr {
@@ -6266,6 +6450,8 @@ impl<'a> Parser<'a> {
                         | Keyword::Parallel
                         | Keyword::Spawn
                         | Keyword::Throws
+                        | Keyword::Is
+                        | Keyword::Extends
                         | Keyword::With,
                     ) = self.peek()
                     {
@@ -6289,6 +6475,19 @@ impl<'a> Parser<'a> {
                 }
                 TokenKind::Lt if self.generic_call_ahead() => {
                     let type_args = self.parse_type_args()?;
+                    // `List<Int32>.type()`: the arguments belong to the type
+                    // the member is asked of.
+                    if self.eat(&TokenKind::Dot) {
+                        let span = self.peek_span();
+                        self.pos += 1;
+                        object = Expr::Field(FieldExpr {
+                            span: object.span().to(span),
+                            object: Box::new(object),
+                            name: Ident::new(Keyword::Type.as_str().to_string(), span),
+                            safe: false,
+                            access: FieldAccess::Dot,
+                        });
+                    }
                     let args = self.parse_args(None)?;
                     let end = self.peek_span();
                     self.expect(&TokenKind::RParen, "to close the argument list");
@@ -6416,27 +6615,90 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// A postfix `<...>(...)` is an explicit generic call only when its
-    /// balanced type-argument list is immediately followed by `(`. This
-    /// leaves ordinary comparisons such as `left < right` in the expression
-    /// parser, while allowing nested forms such as `decode<Map<String, Int32>>`.
+    /// A postfix `<...>(...)` is an explicit generic call only when what
+    /// follows the `<` reads as a type-argument list and `(` comes right after
+    /// it. Anything else, such as `a < b && c > (d)`, is left to the
+    /// comparison operators.
     fn generic_call_ahead(&self) -> bool {
-        if !matches!(self.peek(), TokenKind::Lt) {
+        if !matches!(self.peek(), TokenKind::Lt) || !self.angles_close_ahead() {
             return false;
         }
-        let mut depth = 1_i32;
-        let mut offset = 1;
-        while depth > 0 {
+        // The list is read by the type grammar itself, on a copy of the parser
+        // that reports to nobody.
+        let mut ignored = DiagnosticSink::new();
+        let mut probe = Parser {
+            source: self.source,
+            tokens: self.tokens,
+            sink: &mut ignored,
+            pos: self.pos,
+            renames: self.renames,
+            decorator_syntax_spans: Vec::new(),
+            depth: self.depth,
+            pending_gt: None,
+            block_follows: self.block_follows,
+            range_step_suppressed: self.range_step_suppressed,
+            conditional_constraint: self.conditional_constraint,
+            decorator_scope: self.decorator_scope.clone(),
+            decorator_match: self.decorator_match,
+            around_bindings: Vec::new(),
+        };
+        let listed = probe.parse_type_args().is_some();
+        // A list that nests too deeply is still a list: reading it for real
+        // is what reports the limit.
+        if probe
+            .sink
+            .diagnostics()
+            .iter()
+            .any(|diagnostic| diagnostic.code == codes::NESTING_TOO_DEEP)
+        {
+            return true;
+        }
+        listed
+            && probe.pending_gt.is_none()
+            && (matches!(probe.peek(), TokenKind::LParen)
+                || (matches!(probe.peek(), TokenKind::Dot)
+                    && matches!(probe.peek_at(1), TokenKind::Keyword(Keyword::Type))
+                    && matches!(probe.peek_at(2), TokenKind::LParen)))
+            && !probe.sink.has_errors()
+    }
+
+    /// Whether the `<` here has its `>` within reach. Without one there is
+    /// no list to read, and finding that out stays linear in the length of the
+    /// file even where every `<` is a comparison.
+    fn angles_close_ahead(&self) -> bool {
+        let (mut angles, mut groups) = (0_i32, 0_usize);
+        // Nothing but `name <` so far: a run of those past the nesting limit
+        // is reported as such, whether or not it ever closes.
+        let mut only_openers = true;
+        for offset in 0..LONGEST_TYPE_ARGUMENT_LIST {
+            only_openers &= matches!(
+                self.peek_at(offset),
+                TokenKind::Lt | TokenKind::Identifier(_)
+            );
+            if only_openers && angles > MAX_NESTING as i32 {
+                return true;
+            }
             match self.peek_at(offset) {
-                TokenKind::Lt => depth += 1,
-                TokenKind::Gt => depth -= 1,
-                TokenKind::Shr => depth -= 2,
+                TokenKind::Lt => angles += 1,
+                TokenKind::Gt => angles -= 1,
+                TokenKind::Shr => angles -= 2,
+                TokenKind::LParen | TokenKind::LBracket | TokenKind::LBrace => groups += 1,
+                TokenKind::RParen | TokenKind::RBracket | TokenKind::RBrace => {
+                    // A list cannot close what was opened before it.
+                    let Some(open) = groups.checked_sub(1) else {
+                        return false;
+                    };
+                    groups = open;
+                }
+                TokenKind::Semicolon if groups == 0 => return false,
                 TokenKind::Eof => return false,
                 _ => {}
             }
-            offset += 1;
+            if angles <= 0 {
+                return true;
+            }
         }
-        depth == 0 && matches!(self.peek_at(offset), TokenKind::LParen)
+        false
     }
 
     /// The `end` and `step` of a slice after the first `:` was consumed:
@@ -6654,6 +6916,23 @@ enum ClassMember {
     Method(MethodDecl),
     /// A nested class: `class` (static) or `inner class`.
     Class(ClassDecl),
+}
+
+/// How many tokens a type argument list written in an expression may span.
+const LONGEST_TYPE_ARGUMENT_LIST: usize = 4_096;
+
+/// How many operators one chain may have. The tools that compile run with a
+/// stack that holds this many levels.
+pub const MAX_CHAIN_LINKS: usize = 1_000;
+
+/// Whether calling `callee` is skipped when a receiver on the way is null.
+fn skips_on_null(callee: &Expr) -> bool {
+    match callee {
+        Expr::Field(field) => field.safe || skips_on_null(&field.object),
+        Expr::Call(call) => skips_on_null(&call.callee),
+        Expr::Index(index) => skips_on_null(&index.receiver),
+        _ => false,
+    }
 }
 
 /// Binary operator and its precedence level.

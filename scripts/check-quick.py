@@ -7,9 +7,13 @@ to the runtime, the IR or the code generator also runs the sample with a
 collection at every allocation. It never replaces the full suite, which runs
 once for each group of changes: ./scripts/check-local.sh
 
-Usage: ./scripts/check-quick.py [BASE]   (default: develop)
+Usage: ./scripts/check-quick.py [--part tests|programs] [BASE]   (default: develop)
+
+--part runs only the tests of the crates, or only the sample programs, so that
+both can run side by side.
 """
 
+import argparse
 import os
 import subprocess
 import sys
@@ -61,7 +65,14 @@ def test_crate(crate, files):
 
 
 def main():
-    files = changed(sys.argv[1] if len(sys.argv) > 1 else "develop")
+    parser = argparse.ArgumentParser(
+        description=__doc__.split("\n\nUsage")[0],
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument("--part", choices=["tests", "programs"], help="run only this part")
+    parser.add_argument("base", nargs="?", default="develop", help="default: develop")
+    options = parser.parse_args()
+    files = changed(options.base)
     crates = {}
     for name in files:
         parts = name.split("/")
@@ -76,22 +87,24 @@ def main():
     start = time.monotonic()
     step("format", "cargo", "fmt", "--all", "--check")
     step("build", "cargo", "build", "-p", "zirk-runtime", "-p", "zirk-cli")
-    for crate, names in sorted(crates.items()):
-        test_crate(crate, names)
-    sample = {"ZIRK_CORPUS_SAMPLE": ",".join(programs)}
-    run = ["cargo", "test", "-p", "zirk-cli", "--test", "end_to_end", "--"]
-    step("sample programs, debug and release", *run, "the_valid_corpus", **sample)
-    if programs:
-        # Each program runs in the browser too, or says why it cannot.
-        step("corpus in the browser",
-             "cargo", "test", "-p", "zirk-browser", "--test", "corpus_parity")
-    if EXPANDS & crates.keys():
-        step("decorator programs, native and browser",
-             "cargo", "test", "-p", "zirk-browser", "--test", "decorator_parity")
-    if STRESSED & crates.keys():
-        stress = {**sample, "ZIRK_GC_THRESHOLD": "1"}
-        step("sample programs, collecting at every allocation",
-             *run, "the_valid_corpus_matches_in_release_builds", **stress)
+    if options.part != "programs":
+        for crate, names in sorted(crates.items()):
+            test_crate(crate, names)
+        if programs:
+            # Each program runs in the browser too, or says why it cannot.
+            step("corpus in the browser",
+                 "cargo", "test", "-p", "zirk-browser", "--test", "corpus_parity")
+        if EXPANDS & crates.keys():
+            step("decorator programs, native and browser",
+                 "cargo", "test", "-p", "zirk-browser", "--test", "decorator_parity")
+    if options.part != "tests":
+        sample = {"ZIRK_CORPUS_SAMPLE": ",".join(programs)}
+        run = ["cargo", "test", "-p", "zirk-cli", "--test", "end_to_end", "--"]
+        step("sample programs, debug and release", *run, "the_valid_corpus", **sample)
+        if STRESSED & crates.keys():
+            stress = {**sample, "ZIRK_GC_THRESHOLD": "1"}
+            step("sample programs, collecting at every allocation",
+                 *run, "the_valid_corpus_matches_in_release_builds", **stress)
     print(f"[quick] all passed in {time.monotonic() - start:.0f} s")
 
 

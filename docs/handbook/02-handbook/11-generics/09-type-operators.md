@@ -28,7 +28,7 @@ inside the true branch:
 
 ```zirk
 type Element<T> = T extends Array<infer Item> ? Item : Boolean;
-type Found = Element<Array<String >>;
+type Found = Element<Array<String>>;
 ```
 
 `Found` is `String`; an `infer` name cannot escape its true branch. Distribution
@@ -71,7 +71,7 @@ supports event APIs that connect an event name to the type of the property it
 announces:
 
 ```zirk
-import { stdout } from std.io;
+import { println } from std.io::stdout;
 
 fn on<T, K from String & keyof T>(
     value: T,
@@ -83,8 +83,8 @@ fn on<T, K from String & keyof T>(
 }
 
 inmut person: { age: Int32; name: String } = { age: 42, name: "Ada" };
-on(person, "ageChanged", person.age,(age): Void => {
-    stdout.println(age.to_string());
+on(person, "ageChanged", person.age, (age): Void => {
+    println(age.to_string());
 }); // K is "age"; age is Int32
 ```
 

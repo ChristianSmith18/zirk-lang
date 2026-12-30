@@ -5,16 +5,16 @@ It does not have an exact nanosecond length until applied to calendar/zone
 context.
 
 ```zirk
-import { stdout } from std.io;
+import { println } from std.io::stdout;
 import { Period } from std.time;
 
 fn main(): Void {
-    stdout.println(Period.years(1).to_iso_string());
-    stdout.println(Period.months(2).to_iso_string());
-    stdout.println(Period.days(10).to_iso_string());
+    println(Period.years(1).to_iso_string());
+    println(Period.months(2).to_iso_string());
+    println(Period.days(10).to_iso_string());
     match Period.parse("P1Y2M3D") {
-        Ok(value) => stdout.println(value.to_iso_string());
-        Error(_) => stdout.println("invalid period");
+        Ok(value) => println(value.to_iso_string());
+        Error(_) => println("invalid period");
     };
 }
 main();
@@ -33,14 +33,14 @@ leaves the `Int32` range throws `ArithmeticOverflowError`.
 time `start` in `zone`, so the answer includes month lengths and clock changes:
 
 ```zirk
-import { stdout } from std.io;
+import { println } from std.io::stdout;
 import { Period, TimeZone } from std.time;
 
 fn main(): Void {
     inmut start = DateTime(Date(2028, 2, 1), Time(0, 0));
     match Period.months(1).to_duration(start, TimeZone.UTC, "reject", "reject") {
-        Ok(length) => { stdout.println(length.total_days()); } // 29
-        Error(_) => { stdout.println("unresolved local time"); }
+        Ok(length) => { println(length.total_days()); } // 29
+        Error(_) => { println("unresolved local time"); }
     };
 }
 main();
@@ -74,15 +74,15 @@ until applied to a calendar/zone context.
 ### Examples
 
 ```zirk
-import { stdout } from std.io;
+import { println } from std.io::stdout;
 import { Period } from std.time;
 
 fn main(): Void {
     inmut period = Period.days(10);
-    stdout.println(period.to_iso_string());
+    println(period.to_iso_string());
     match Period.parse("P1Y2M3D") {
-        Ok(parsed) => stdout.println(parsed.to_iso_string());
-        Error(_) => stdout.println("invalid period");
+        Ok(parsed) => println(parsed.to_iso_string());
+        Error(_) => println("invalid period");
     };
 }
 main();

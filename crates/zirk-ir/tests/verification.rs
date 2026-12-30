@@ -52,6 +52,7 @@ fn module_with(blocks: Vec<Block>, return_type: IrType, slots: Vec<Slot>) -> Mod
         map_types: Vec::new(),
         set_types: Vec::new(),
         externs: Vec::new(),
+        too_many_instances: false,
     }
 }
 
@@ -1134,8 +1135,10 @@ fn borrowed_view_rejects_calls_until_transitive_effects_are_available() {
 }
 
 #[test]
-fn borrowed_view_rejects_safepoints_and_host_blocking_io() {
-    let safepoint = borrowed_view_module(
+fn borrowed_view_allows_collecting_but_not_host_blocking_io() {
+    // The collector moves nothing and the cell stays rooted, so building a
+    // value and polling a safepoint leave the view valid.
+    let collecting = borrowed_view_module(
         vec![
             borrow_source(),
             borrow_start(
@@ -1147,6 +1150,15 @@ fn borrowed_view_rejects_safepoints_and_host_blocking_io() {
                     mutex_type: 0,
                 },
             ),
+            value(2, InstKind::Undefined, IrType::String),
+            value(
+                3,
+                InstKind::Concat {
+                    left: Operand(ValueId(2)),
+                    right: Operand(ValueId(2)),
+                },
+                IrType::String,
+            ),
             Instruction {
                 result: None,
                 kind: InstKind::SafepointPoll,
@@ -1157,12 +1169,7 @@ fn borrowed_view_rejects_safepoints_and_host_blocking_io() {
         ],
         IrType::Void,
     );
-    let errors = verify(&safepoint).expect_err("a live view cannot cross a collector safepoint");
-    assert!(
-        errors
-            .iter()
-            .any(|error| { error.detail.contains("crossing a GC/runtime boundary") })
-    );
+    verify(&collecting).expect("a view survives a collection");
 
     let host_io = borrowed_view_module(
         vec![
@@ -1339,7 +1346,7 @@ fn borrowed_view_runtime_leaf_requires_its_exact_declared_abi() {
 }
 
 #[test]
-fn borrowed_view_rejects_direct_calls_with_transitive_gc_boundary() {
+fn borrowed_view_rejects_direct_calls_with_transitive_host_io() {
     let mut module = borrowed_view_module(
         vec![
             borrow_source(),
@@ -1395,9 +1402,10 @@ fn borrowed_view_rejects_direct_calls_with_transitive_gc_boundary() {
         blocks: vec![Block {
             id: BlockId(0),
             instructions: vec![
+                value(0, InstKind::Undefined, IrType::String),
                 Instruction {
                     result: None,
-                    kind: InstKind::SafepointPoll,
+                    kind: InstKind::Println(Operand(ValueId(0))),
                     ty: IrType::Void,
                     span: S,
                 },
@@ -1419,7 +1427,7 @@ fn borrowed_view_rejects_direct_calls_with_transitive_gc_boundary() {
     });
 
     let errors = verify(&module)
-        .expect_err("recursive transitive safepoint must not occur under a borrowed view");
+        .expect_err("recursive transitive host output must not occur under a borrowed view");
     assert!(
         errors
             .iter()
@@ -2975,6 +2983,7 @@ fn a_binary_operation_between_different_types_is_rejected() {
         map_types: Vec::new(),
         set_types: Vec::new(),
         externs: Vec::new(),
+        too_many_instances: false,
     };
 
     let errors = errors_of(&module);
@@ -3294,4 +3303,40 @@ fn verifier_rejects_a_call_argument_of_another_type() {
             .any(|error| error.contains("argument 0 of `g`")),
         "{errors:?}"
     );
+}
+
+#[test]
+fn verifier_rejects_a_class_index_of_a_value_that_is_no_object() {
+    let int64 = IrType::Int(IntWidth::I64);
+    let module = module_with(
+        vec![Block {
+            id: BlockId(0),
+            instructions: vec![
+                value(0, InstKind::ConstInt(8), int64),
+                value(
+                    1,
+                    InstKind::ClassIndex {
+                        object: Operand(ValueId(0)),
+                        classes: vec![7],
+                        open: true,
+                    },
+                    int64,
+                ),
+            ],
+            terminator: Some(Terminator::Return(None)),
+        }],
+        IrType::Void,
+        Vec::new(),
+    );
+    let errors = errors_of(&module);
+    for expected in [
+        "neither an object nor a contract",
+        "not in the module table",
+        "ClassIndex",
+    ] {
+        assert!(
+            errors.iter().any(|error| error.contains(expected)),
+            "{expected}: {errors:?}"
+        );
+    }
 }

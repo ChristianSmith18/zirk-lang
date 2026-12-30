@@ -1,0 +1,79 @@
+// Searches of an array by one comparison a turn, which an optimized build
+// makes several elements at a time: they end at the same element, and raise
+// for the same index, as one turn at a time.
+import { stdout } from std.io;
+
+fn find(values: Array<Int32>, wanted: Int32): Int64 {
+    inmut length: Int64 = Int64(values.length);
+    mut i: Int64 = 0;
+    while i < length && values[i] != wanted {
+        i = i + 1;
+    }
+    return i;
+}
+
+fn first_not_less(values: Array<Int8>, start: Int64, pivot: Int8): Int64 {
+    mut i: Int64 = start;
+    while values[i] < pivot {
+        i++;
+    }
+    return i;
+}
+
+fn last_not_greater(values: Array<Int64>, start: Int64, pivot: Int64): Int64 {
+    mut i: Int64 = start;
+    while values[i] > pivot {
+        i = i - 1;
+    }
+    return i;
+}
+
+// The search runs off the array: the error names the turn it happened in.
+fn run_off(values: Array<Int64>, wanted: Int64): Int64 {
+    mut i: Int64 = 0;
+    try {
+        while values[i] != wanted {
+            i = i + 1;
+        }
+    } catch IndexOutOfBoundsError(e) {
+        stdout.println(e.message());
+        return -i;
+    }
+    return i;
+}
+
+fn weight(values: Array<Float64>, limit: Float64): Int64 {
+    mut i: Int64 = Int64(values.length) - 1;
+    while i >= 0 {
+        if values[i] >= limit {
+            return i;
+        }
+        i = i - 1;
+    }
+    return -1;
+}
+
+fn main(): Void {
+    inmut narrow: Array<Int32> = [
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
+    ];
+    inmut small: Array<Int8> = [
+        1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 9, 1,
+    ];
+    inmut wide: Array<Int64> = [2, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9];
+    inmut real: Array<Float64> = [
+        8.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f,
+    ];
+
+    stdout.println(find(narrow, 1));
+    stdout.println(find(narrow, 18));
+    stdout.println(find(narrow, 40));
+    stdout.println(first_not_less(small, 0, 5));
+    stdout.println(first_not_less(small, -21, 5));
+    stdout.println(last_not_greater(wide, 15, 5));
+    stdout.println(run_off(wide, 2));
+    stdout.println(run_off(wide, 3));
+    stdout.println(weight(real, 5.0f));
+    stdout.println(weight(real, 9.0f));
+}
+main();

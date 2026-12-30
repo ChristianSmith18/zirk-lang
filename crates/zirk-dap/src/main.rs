@@ -9,7 +9,7 @@ use zirk_cli::frontend::{self, FrontendResult};
 use zirk_diagnostics::{DiagnosticSink, SourceMap, Span};
 use zirk_interpreter::{
     DebugVariable, ExecutionResult, HostOutputError, Interpreter, InterpreterHost,
-    InterpreterLimits, OutputDestination, OutputEvent,
+    InterpreterLimits, OutputDestination, OutputEvent, is_module_initializer,
 };
 use zirk_ir::Module;
 
@@ -20,7 +20,7 @@ const DEBUG_MAX_DEPTH: usize = 4;
 const EXECUTION_SLICE: u64 = 1;
 
 fn main() {
-    if let Err(error) = serve(io::stdin(), io::stdout()) {
+    if let Err(error) = zirk_cli::on_compiler_stack(|| serve(io::stdin(), io::stdout())) {
         eprintln!("zirk-dap: {error}");
         std::process::exit(1);
     }
@@ -399,9 +399,10 @@ impl<W: Write> Session<W> {
         let executable_lines = executable_lines(&module, &sources);
         let mut interpreter = Interpreter::new_owned(module, InterpreterLimits::default())
             .map_err(|failure| format!("cannot create interpreter: {}", failure.message))?;
+        interpreter.set_bundled_standard_sources(sources.standard_library_files());
         self.host = DebugHost::default();
         interpreter
-            .prepare_main_for_debug(&self.host)
+            .prepare_main_for_debug(&mut self.host)
             .map_err(|failure| format!("cannot start interpreter: {failure:?}"))?;
 
         let name = path
@@ -512,7 +513,12 @@ impl<W: Write> Session<W> {
                 .unwrap_or_else(|| (program.path.clone(), 1, 1));
             frames.push(json!({
                 "id": frame_id,
-                "name": frame.function,
+                // A file's top-level statements run in a generated function.
+                "name": if is_module_initializer(&frame.function) {
+                    source.file_name().and_then(|name| name.to_str()).unwrap_or("<source>")
+                } else {
+                    &frame.function
+                },
                 "source": {"name": source.file_name().and_then(|name| name.to_str()).unwrap_or("<source>"), "path": source},
                 "line": line,
                 "column": column
@@ -684,16 +690,18 @@ impl<W: Write> Session<W> {
                     .program
                     .as_ref()
                     .map_or(0, |program| program.interpreter.debug_frame_depth());
-                let should_stop = match &self.mode {
-                    RunMode::StepIn { location, depth } => {
-                        next_location != *location || next_depth > *depth
-                    }
-                    RunMode::StepOver { location, depth } => {
-                        next_depth <= *depth && next_location != *location
-                    }
-                    RunMode::StepOut { depth } => next_depth < *depth,
-                    RunMode::Continue | RunMode::Paused | RunMode::Terminated => false,
-                };
+                // No step ends where there is no source to show.
+                let should_stop = next_location.is_some()
+                    && match &self.mode {
+                        RunMode::StepIn { location, depth } => {
+                            next_location != *location || next_depth > *depth
+                        }
+                        RunMode::StepOver { location, depth } => {
+                            next_depth <= *depth && next_location != *location
+                        }
+                        RunMode::StepOut { depth } => next_depth < *depth,
+                        RunMode::Continue | RunMode::Paused | RunMode::Terminated => false,
+                    };
                 if should_stop {
                     self.stop("step")?;
                 } else if start_location.is_none() {
@@ -821,6 +829,9 @@ fn executable_lines(module: &Module, sources: &SourceMap) -> HashSet<(String, u3
     module
         .functions
         .iter()
+        // The entry point's calls carry the start of each file, where no
+        // statement is.
+        .filter(|function| function.name != zirk_ir::ENTRYPOINT)
         .flat_map(|function| function.blocks.iter())
         .flat_map(|block| block.instructions.iter())
         .filter_map(|instruction| {
@@ -834,7 +845,7 @@ fn source_location(sources: &SourceMap, span: Span) -> Option<(PathBuf, u32, u32
     let source = sources.file(span.file);
     let (line, column) = source.line_column_utf16(span.start);
     Some((
-        PathBuf::from(source.name()),
+        zirk_cli::bundled::path_to_open(source.name()),
         line.saturating_add(1),
         column.saturating_add(1),
     ))
@@ -897,7 +908,7 @@ mod tests {
         let file = root.join("main.zrk");
         std::fs::write(
             &file,
-            "fn main(): Void {\n    inmut value: Int32 = 41;\n    inmut copy = value;\n}\n",
+            "fn main(): Void {\n    inmut value: Int32 = 41;\n    inmut copy = value;\n}\nmain();\n",
         )
         .unwrap();
         let file = file.canonicalize().unwrap();
@@ -970,6 +981,27 @@ mod tests {
             .find(|variable| variable["name"] == "copy")
             .unwrap();
         assert_eq!(copy["value"], "<unavailable>");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_program_importing_a_standard_module_launches() {
+        let root = scratch().join("standard");
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("main.zrk");
+        std::fs::write(
+            &file,
+            "import { stdout } from std.io;\n\
+             import { Environment } from std.environment;\n\
+             fn main(): Void { stdout.println(\"ready\"); }\n\
+             main();\n",
+        )
+        .unwrap();
+        let file = file.canonicalize().unwrap();
+        let mut session = Session::new(Vec::new());
+        session
+            .launch(&json!({"program": file, "cwd": root, "stopOnEntry": false}))
+            .expect("unused standard host declarations are not a capability request");
         let _ = std::fs::remove_dir_all(root);
     }
 

@@ -17,6 +17,7 @@
 //! becomes [`Type::Unknown`], which is compatible with everything, so one real
 //! error does not produce a dozen derived ones.
 
+pub mod bundled;
 mod checker;
 mod confusables;
 pub mod const_eval;
@@ -26,9 +27,11 @@ pub mod decorators;
 mod flow;
 mod ide;
 pub mod isolation;
+mod reflect;
 mod scope;
 pub mod stdlib;
 mod synth;
+pub mod task_sources;
 pub mod testing;
 pub mod type_budget;
 mod types;
@@ -41,7 +44,7 @@ pub use checker::{
     SettledPlan, TypeMapEntry, TypeMapKind, check, check_for_decorator_expansion,
     check_for_decorator_expansion_with_globals,
     check_for_decorator_expansion_with_globals_cancellable, check_with_globals,
-    check_with_globals_cancellable, flatten_intersection, substitute_alias_type_ref,
+    check_with_globals_cancellable, flatten_intersection, present_call, substitute_alias_type_ref,
 };
 pub use constant_value::{CanonicalConst, ConstValue};
 pub use decorators::{
@@ -59,6 +62,7 @@ pub use ide::{
     ReferenceRole, SemanticIndex, SemanticReference, SemanticSymbol, SemanticSymbolKind,
     SemanticVisibility, SymbolId,
 };
+pub use reflect::{Reflect, ReflectQuery};
 pub use scope::{Binding, ParamInfo, Scopes, Signature};
 pub use types::{
     AssociatedFieldInfo, Base, ClassType, ContractMethod, ContractType, EnumType, EnumVariantInfo,
@@ -365,6 +369,8 @@ pub mod codes {
     /// Two names visible in the same scope that differ only by confusable
     /// characters.
     pub const CONFUSABLE_NAMES: Code = Code::new("W0497");
+    /// A shorter array taken as `T[n]`, the rest filled with defaults.
+    pub const ARRAY_FILLED_WITH_DEFAULTS: Code = Code::new("W0498");
     /// A package declares or calls native code without requiring `native.call`.
     pub const NATIVE_CALL_UNDECLARED: Code = Code::new("E0514");
     /// An `extern` declaration takes a name the Zirk runtime owns.

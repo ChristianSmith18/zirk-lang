@@ -1,0 +1,33 @@
+// A handle bound by a `concurrent` block is waited on or cancelled after the
+// block, where its name is in scope.
+import { stdout } from std.io;
+
+fn label(number: Int32): String {
+    return "item {number}";
+}
+
+fn run(late: Boolean): Void {
+    concurrent {
+        inmut first = spawn label(1);
+        inmut second = spawn label(2);
+        inmut spare = spawn label(3);
+    }
+    spare.cancel();
+    if late {
+        stdout.println(first.wait());
+        stdout.println(second.wait());
+    } else {
+        stdout.println(second.wait());
+        stdout.println(first.wait());
+    }
+}
+
+fn main(): Void {
+    run(false);
+    run(true);
+    concurrent {
+        inmut job = spawn label(4);
+    }
+    stdout.println(job.wait());
+}
+main();

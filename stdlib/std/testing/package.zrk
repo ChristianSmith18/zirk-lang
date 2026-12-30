@@ -25,6 +25,10 @@ share class AssertionError implements Throwable {
     location(): String { return this._location; }
     actual(): String { return this._actual; }
     expected(): String { return this._expected; }
+
+    #override to_string(): String {
+        return "AssertionError(message: {this._message}, location: {this._location})";
+    }
 }
 
 // The members of `assert` and the matchers that follow `expect(...)` are

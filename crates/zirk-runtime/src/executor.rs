@@ -34,8 +34,8 @@ use crate::context::{self, TaskContext};
 use crate::failure::fatal;
 use crate::services::{ServiceContext, ServiceError, ServiceId, ServiceState, ServiceSupervisor};
 use crate::task::{
-    CleanupState, ScopeId, ScopeMode, ScopeRegistry, TaskId, TaskOutcome, TaskRegistry, TaskState,
-    WaitReason,
+    CleanupState, ScopeId, ScopeMode, ScopeRegistry, TaskControlBlock, TaskId, TaskOutcome,
+    TaskRegistry, TaskState, WaitReason,
 };
 
 /// Stack size for the root task — it runs the program's `main`, which used to
@@ -71,11 +71,27 @@ thread_local! {
     static CURRENT_TASK: Cell<Option<TaskId>> = const { Cell::new(None) };
 }
 
+/// Ends the program when an operation that belongs to a task is reached on a
+/// thread that runs none, such as a `parallel` worker. A panic here would cross
+/// the generated code, which cannot report it.
+fn outside_task() -> ! {
+    fatal(
+        "this operation needs a task: it cannot run on a worker thread, \
+         such as inside a `parallel` region",
+    )
+}
+
+fn task_on_this_thread() -> TaskId {
+    CURRENT_TASK.get().unwrap_or_else(|| outside_task())
+}
+
 /// Runs `f` with a fresh, short-lived `&mut Executor`. The closure must not
 /// resume or suspend a task, so no second `&mut Executor` is ever live.
 fn with_exec<R>(f: impl FnOnce(&mut Executor) -> R) -> R {
     let ptr = EXEC.get();
-    assert!(!ptr.is_null(), "no executor is running on this thread");
+    if ptr.is_null() {
+        outside_task();
+    }
     // SAFETY: single-threaded; `f` runs to completion without re-entering the
     // executor (it never calls `resume`), so this is the only live `&mut`.
     f(unsafe { &mut *ptr })
@@ -187,7 +203,7 @@ pub(crate) fn wake_timer_signals() {
 /// ordinary executor timer, so expiry and cancellation behave as for a sleep.
 /// Returns at once when a signal was sent since `epoch` was read.
 pub(crate) fn try_park_timer(epoch: i64, delay_nanos: i64) -> Result<(), crate::timer::TimerError> {
-    let me = CURRENT_TASK.get().expect("timer wait outside a task body");
+    let me = task_on_this_thread();
     if current_task_cancel_requested() {
         return Ok(());
     }
@@ -285,7 +301,9 @@ pub fn notify_pool_event() {
 
 pub(crate) fn current_executor_id() -> u64 {
     let ptr = EXEC.get();
-    assert!(!ptr.is_null(), "network operation outside an executor");
+    if ptr.is_null() {
+        outside_task();
+    }
     // SAFETY: executor identity is immutable while its run is active.
     unsafe { (*ptr).id }
 }
@@ -336,7 +354,7 @@ pub(crate) fn network_event_epoch() -> usize {
 /// completion-before-registration race; the scheduler drains wakeups only
 /// after this task has yielded back to it.
 pub(crate) fn park_current_for_pool_event_if_unchanged(epoch: usize) -> bool {
-    let task = CURRENT_TASK.get().expect("pool wait outside a task");
+    let task = task_on_this_thread();
     let mut waiters = POOL_TASK_WAITERS.lock().unwrap_or_else(|e| e.into_inner());
     if POOL_EVENT_EPOCH.load(Ordering::Acquire) != epoch {
         return false;
@@ -352,7 +370,7 @@ pub(crate) fn park_current_for_pool_event_if_unchanged(epoch: usize) -> bool {
 /// Registers a network waiter before parking. The shared event epoch closes
 /// the wake-before-registration race without waking unrelated I/O tasks.
 pub(crate) fn park_current_for_network_event_if_unchanged(epoch: usize) -> NetworkPark {
-    let task = CURRENT_TASK.get().expect("network wait outside a task");
+    let task = task_on_this_thread();
     let executor_id = current_executor_id();
     let mut waiters = NETWORK_WAITERS
         .lock()
@@ -453,6 +471,12 @@ pub struct Executor {
     next_completion_sequence: u64,
     /// Non-terminal tasks, independent of terminal outcomes retained in registry.
     active_tasks: usize,
+    /// Terminal tasks whose result is consumed, waiting to leave the registry.
+    reclaimable: Vec<TaskId>,
+    /// Tasks suspended on a managed-pool event.
+    pool_waiting: usize,
+    /// Tasks suspended on a network event.
+    network_waiting: usize,
     timers: crate::timer::TimerService,
     root: Option<TaskId>,
     /// Branches suspended inside a `parallel` region: each entry is the
@@ -480,6 +504,10 @@ pub struct Executor {
     service_tasks: HashMap<TaskId, ServiceId>,
     service_task_ids: HashMap<ServiceId, TaskId>,
     service_drain: VecDeque<ServiceId>,
+    /// The task building the text of the queued failure.
+    background_report_task: Option<TaskId>,
+    /// Services whose failure is already queued or delivered.
+    reported_services: HashSet<ServiceId>,
     services_started: bool,
 }
 
@@ -489,12 +517,19 @@ struct ServiceCallback {
     callback: Option<Box<dyn FnOnce(ServiceContext) -> usize + Send + 'static>>,
 }
 
+/// What failed with nobody to take the failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FailedWork {
+    Job(BackgroundJobId),
+    Service(ServiceId),
+}
+
 /// A failed detached task awaiting supervisor delivery. `throwable` remains
 /// part of the executor root set until the diagnostic/handler callback has
 /// returned, even if the task's TCB is reclaimed first.
 #[derive(Clone)]
 struct PendingBackgroundFailure {
-    job: BackgroundJobId,
+    work: FailedWork,
     message: String,
     throwable: Option<usize>,
 }
@@ -582,6 +617,9 @@ impl Executor {
             any_waiters: HashMap::new(),
             next_completion_sequence: 0,
             active_tasks: 0,
+            reclaimable: Vec::new(),
+            pool_waiting: 0,
+            network_waiting: 0,
             timers: crate::timer::TimerService::new(),
             root: None,
             parallel_regions: Vec::new(),
@@ -606,6 +644,8 @@ impl Executor {
             service_tasks: HashMap::new(),
             service_task_ids: HashMap::new(),
             service_drain: VecDeque::new(),
+            background_report_task: None,
+            reported_services: HashSet::new(),
             services_started: false,
         }
     }
@@ -680,6 +720,20 @@ impl Executor {
         let scope = self.scopes.get_mut(scope).expect("scope was checked above");
         scope.branches.push(task);
         scope.unfinished += usize::from(unfinished);
+    }
+
+    /// Records that the program dropped the handle of `task` where it created
+    /// it: its record is freed when it ends. A scope that keeps outcomes for
+    /// collection keeps this one too.
+    pub fn job_discard(&mut self, task: TaskId) {
+        let Some(tcb) = self.registry.get_mut(task) else {
+            return;
+        };
+        let fail_fast = tcb
+            .parent
+            .and_then(|id| self.scopes.get(id))
+            .is_some_and(|scope| scope.mode == ScopeMode::FailFast);
+        tcb.unheld = fail_fast && !tcb.state.is_terminal();
     }
 
     /// Makes a timer job owned by `scope`. Ambient timers receive parent
@@ -836,6 +890,12 @@ impl Executor {
 
     /// Advances the join-or-cancel-and-clean protocol for `scope`.
     pub fn scope_exit(&mut self, scope: ScopeId) -> ScopeExit {
+        self.scope_exit_with_branches(scope).0
+    }
+
+    /// `scope_exit`, handing over the branches of the scope it closed. They
+    /// are moved out of the closed scope, so asking for them costs nothing.
+    fn scope_exit_with_branches(&mut self, scope: ScopeId) -> (ScopeExit, Vec<TaskId>) {
         let (branches, ambient_timers, mode) = {
             let scope_tcb = self.scopes.get(scope).expect("unknown scope");
             (
@@ -858,7 +918,7 @@ impl Executor {
             .filter(|branch| {
                 self.registry
                     .get(*branch)
-                    .is_some_and(|tcb| tcb.state == TaskState::Failed)
+                    .is_some_and(|tcb| tcb.state == TaskState::Failed && !tcb.failure_delivered)
             })
             .collect();
 
@@ -878,6 +938,13 @@ impl Executor {
             if should_cancel {
                 for branch in &branches {
                     if *branch != primary {
+                        // A cleanup that throws while being cancelled is a
+                        // failure too.
+                        if let Some(tcb) = self.registry.get_mut(*branch)
+                            && !tcb.state.is_terminal()
+                        {
+                            tcb.promote_cancel_cleanup_failure = true;
+                        }
                         self.request_cancel(*branch);
                     }
                 }
@@ -893,14 +960,15 @@ impl Executor {
             })
         });
         if !all_clean {
-            return ScopeExit::Pending;
+            return (ScopeExit::Pending, Vec::new());
         }
 
         let scope_tcb = self.scopes.remove(scope).expect("scope exists");
-        ScopeExit::Complete {
+        let exit = ScopeExit::Complete {
             primary_failure: scope_tcb.primary_failure,
             suppressed: scope_tcb.suppressed,
-        }
+        };
+        (exit, scope_tcb.branches)
     }
 
     /// Spawns `body` as the root task, runs the loop until the root and every
@@ -1012,8 +1080,46 @@ impl Executor {
         let Some(scope) = self.scopes.get_mut(id) else {
             return;
         };
+        let unheld_failure =
+            state == TaskState::Failed && self.registry.get(task).is_some_and(|tcb| tcb.unheld);
         if scope.ambient_timers.contains(&task) {
+            // The close never reads a timer's outcome.
+            if unheld_failure {
+                self.consume(task);
+            }
             return;
+        }
+        // The close reports the failed branch registered first, so of those
+        // nobody holds a handle to only that one has to be kept, and none once
+        // the failure to report is chosen.
+        let mut superseded = None;
+        if unheld_failure {
+            superseded = match scope.unheld_failure {
+                _ if scope.primary_failure.is_some() => Some(task),
+                Some(kept) => {
+                    let first = scope
+                        .branches
+                        .iter()
+                        .find(|&&branch| branch == kept || branch == task);
+                    if first == Some(&task) {
+                        scope.unheld_failure = Some(task);
+                        Some(kept)
+                    } else {
+                        Some(task)
+                    }
+                }
+                None => {
+                    scope.unheld_failure = Some(task);
+                    None
+                }
+            };
+        }
+        // A failure the close will not see is attached now to the one it will
+        // report, up to a bound that keeps a spawning loop's memory flat.
+        let holder = scope.primary_failure.or(scope.unheld_failure);
+        let attach = superseded.is_some() && scope.attached_early < SUPPRESSED_BEFORE_CLOSE;
+        if attach {
+            scope.attached_early += 1;
         }
         scope.unfinished = scope.unfinished.saturating_sub(1);
         let failed = scope.mode == ScopeMode::FailFast && state == TaskState::Failed;
@@ -1021,6 +1127,52 @@ impl Executor {
             && let Some(owner) = scope.closing.take()
         {
             self.make_ready(owner);
+        }
+        if let Some(superseded) = superseded {
+            if attach && let Some(holder) = holder {
+                self.suppress_failure(holder, superseded);
+            }
+            self.consume(superseded);
+        }
+    }
+
+    /// What the branch `task` threw, while its outcome still holds it.
+    fn thrown_by(&self, task: TaskId) -> Option<usize> {
+        match &self.registry.get(task)?.outcome {
+            Some(TaskOutcome::Panicked(payload)) => payload
+                .downcast_ref::<BranchFailure>()
+                .map(|failure| failure.0),
+            _ => None,
+        }
+    }
+
+    fn suppress_failure(&self, under: TaskId, suppressed: TaskId) {
+        if let (Some(under), Some(suppressed)) = (self.thrown_by(under), self.thrown_by(suppressed))
+        {
+            suppress(under, suppressed);
+        }
+    }
+
+    /// Accounts for a freed record of the scope `id`, and drops the freed ids
+    /// from its lists once they are half of them.
+    fn forget_branch(&mut self, id: ScopeId) {
+        let registry = &self.registry;
+        let Some(scope) = self.scopes.get_mut(id) else {
+            return;
+        };
+        // A collecting scope names its branches by position.
+        if scope.mode != ScopeMode::FailFast {
+            return;
+        }
+        scope.released += 1;
+        if scope.released >= 64
+            && scope.released * 2 >= scope.branches.len() + scope.ambient_timers.len()
+        {
+            scope.branches.retain(|&task| registry.get(task).is_some());
+            scope
+                .ambient_timers
+                .retain(|&task| registry.get(task).is_some());
+            scope.released = 0;
         }
     }
 
@@ -1068,7 +1220,21 @@ impl Executor {
             .next_completion_sequence
             .checked_add(1)
             .expect("task completion sequence exhausted");
-        let (waiter, release_timer_reservation) = {
+        // Nobody joins a detached job. A cancelled one keeps its stack until
+        // shutdown: a native callback may still point into it.
+        let report_task = self.background_report_task == Some(task);
+        if report_task {
+            self.background_report_task = None;
+            self.background_delivery_active = false;
+            // Delivered from here as text, built or not.
+            if let Some(pending) = self.pending_background_failures.front_mut() {
+                pending.throwable = None;
+            }
+        }
+        let detached =
+            background_job.is_some() || managed_handler_delivery.is_some() || report_task;
+        let keep_stack = detached && state == TaskState::Cancelled;
+        let (waiter, release_timer_reservation, parked, consumed) = {
             let tcb = self.registry.get_mut(task).unwrap();
             tcb.outcome = Some(outcome);
             // The terminal outcome now owns and traces any promoted cleanup
@@ -1076,17 +1242,33 @@ impl Executor {
             tcb.cancel_cleanup_failure = None;
             tcb.pending_cancel = None;
             tcb.completion_sequence = Some(completion_sequence);
+            let parked = (tcb.state == TaskState::Suspended).then_some(tcb.wait);
             tcb.state = state;
-            // Nobody joins a detached job. A cancelled one keeps its stack
-            // until shutdown: a native callback may still point into it.
-            if (background_job.is_some() || managed_handler_delivery.is_some())
-                && state != TaskState::Cancelled
-            {
+            if (detached && !keep_stack) || (tcb.unheld && state != TaskState::Failed) {
                 tcb.result_consumed = true;
             }
+            if !keep_stack {
+                // A finished task needs only its outcome. Its record may stay
+                // until the executor stops, so its stack, the frames that
+                // point into it and its captures are given up now.
+                tcb.context = None;
+                tcb.roots = crate::collector::FrameChain::new();
+                tcb.capture_root = None;
+            }
             let release_timer_reservation = std::mem::replace(&mut tcb.timer_reservation, false);
-            (tcb.waiter.take(), release_timer_reservation)
+            (
+                tcb.waiter.take(),
+                release_timer_reservation,
+                parked,
+                tcb.result_consumed && was_nonterminal,
+            )
         };
+        if let Some(wait) = parked {
+            self.count_parked(wait, false);
+        }
+        if consumed {
+            self.reclaimable.push(task);
+        }
         if release_timer_reservation {
             self.timers.release_reservation();
         }
@@ -1109,7 +1291,7 @@ impl Executor {
         {
             self.pending_background_failures
                 .push_back(PendingBackgroundFailure {
-                    job,
+                    work: FailedWork::Job(job),
                     message,
                     throwable: background_throwable,
                 });
@@ -1124,7 +1306,7 @@ impl Executor {
                 .pending_background_failures
                 .pop_front()
                 .expect("managed handler delivery retains its pending failure");
-            debug_assert_eq!(removed.job, delivery.job);
+            debug_assert_eq!(removed.work, delivery.work);
             self.background_delivery_active = false;
             let handler_failure = self.background_handler_failures.contains_key(&task);
             if state == TaskState::Failed || state == TaskState::Cancelled || handler_failure {
@@ -1135,17 +1317,21 @@ impl Executor {
                 } else {
                     "managed background error handler failed internally"
                 };
-                self.background
-                    .report_error_handler_failure(delivery.job, message.to_owned());
+                let work = match delivery.work {
+                    FailedWork::Job(job) => {
+                        self.background
+                            .report_error_handler_failure(job, message.to_owned());
+                        format!("job {job:?}")
+                    }
+                    FailedWork::Service(id) => format!("service {}", id.0),
+                };
                 crate::io::flush_stdout_at_exit();
-                eprintln!(
-                    "background error handler failed for job {:?}: {message}",
-                    delivery.job
-                );
+                eprintln!("background error handler failed for {work}: {message}");
             }
             self.background_handler_failures.remove(&task);
-            self.background
-                .complete_handled(delivery.job, delivery.message);
+            if let FailedWork::Job(job) = delivery.work {
+                self.background.complete_handled(job, delivery.message);
+            }
         }
         self.wake_any_waiters(task);
         self.reclaim();
@@ -1324,9 +1510,13 @@ impl Executor {
             .get(&task)
             .copied()
             .ok_or(ServiceError::WrongExecutorTask)?;
-        if crate::exceptions::zirk_rt_take_pending_exception().is_null() {
+        let exception = crate::exceptions::zirk_rt_take_pending_exception();
+        if exception.is_null() {
             return Err(ServiceError::ServiceNotStarting(id));
         }
+        // Whatever state the supervisor is in, the exception has no other
+        // taker.
+        self.report_service_failure(id, exception as usize);
         let state = self.services.service_state(id)?;
         let order = match state {
             ServiceState::Starting => self
@@ -1335,6 +1525,8 @@ impl Executor {
             ServiceState::Ready => self
                 .services
                 .fail_runtime(id, "service callback raised a Zirk exception"),
+            // It failed while stopping: the shutdown is already under way.
+            ServiceState::Draining => return Ok(()),
             _ => return Err(ServiceError::ServiceNotStarting(id)),
         }?;
         self.service_drain = order.into();
@@ -1391,6 +1583,11 @@ impl Executor {
             return;
         };
         self.service_task_ids.remove(&id);
+        if let TaskOutcome::Panicked(payload) = outcome
+            && let Some(failure) = payload.downcast_ref::<BranchFailure>()
+        {
+            self.report_service_failure(id, failure.0);
+        }
         let service_state = self.services.service_state(id).ok();
         match service_state {
             Some(ServiceState::Starting) => {
@@ -1416,6 +1613,20 @@ impl Executor {
             }
             _ => {}
         }
+    }
+
+    /// Queues the exception a service callback did not handle for the
+    /// application's background error handler.
+    fn report_service_failure(&mut self, id: ServiceId, throwable: usize) {
+        if !self.reported_services.insert(id) {
+            return;
+        }
+        self.pending_background_failures
+            .push_back(PendingBackgroundFailure {
+                work: FailedWork::Service(id),
+                message: "service callback raised a Zirk exception".to_owned(),
+                throwable: Some(throwable),
+            });
     }
 
     /// Deliver one queued notification without holding `&mut Executor` across
@@ -1458,6 +1669,30 @@ impl Executor {
                 exec.active_tasks += 1;
                 return Some(Dispatch::Managed);
             }
+            // With no handler, the report names the class and message of the
+            // Throwable, which takes a task to ask for.
+            if let (None, Some(throwable), Some(report)) = (
+                exec.background_error_handler,
+                pending.throwable,
+                failure_report(),
+            ) && exec.background_report_task.is_none()
+            {
+                if exec.ensure_task_capacity().is_err() {
+                    return None;
+                }
+                exec.background_delivery_active = true;
+                let task = exec.registry.insert_with_capture_root(
+                    TaskContext::new(crate::context::DEFAULT_TASK_STACK_BYTES, move |_| {
+                        describe_queued_failure(report, throwable);
+                        0
+                    }),
+                    None,
+                );
+                exec.background_report_task = Some(task);
+                exec.ready.push_back(task);
+                exec.active_tasks += 1;
+                return Some(Dispatch::Managed);
+            }
             // Native-only failures (without a managed Throwable) cannot be
             // passed to the source callback; preserve the documented stderr
             // diagnostic and release the queue entry after reporting it.
@@ -1473,13 +1708,21 @@ impl Executor {
         match dispatch {
             Dispatch::Managed => {}
             Dispatch::Fallback(pending, supervisor) => {
-                supervisor.complete(pending.job, Some(pending.message.clone()));
+                match pending.work {
+                    FailedWork::Job(job) => {
+                        supervisor.complete(job, Some(pending.message.clone()));
+                    }
+                    FailedWork::Service(id) => {
+                        crate::io::flush_stdout_at_exit();
+                        eprintln!("service {} failed: {}", id.0, pending.message);
+                    }
+                }
                 with_exec(|exec| {
                     let removed = exec
                         .pending_background_failures
                         .pop_front()
                         .expect("the in-flight background failure remains queued");
-                    debug_assert_eq!(removed.job, pending.job);
+                    debug_assert_eq!(removed.work, pending.work);
                     exec.background_delivery_active = false;
                 });
             }
@@ -1520,7 +1763,14 @@ impl Executor {
             .filter_map(|(task, job)| jobs.contains(job).then_some(*task))
             .collect::<Vec<_>>();
         let mut tasks = tasks;
-        tasks.extend(self.background_handler_tasks.keys().copied());
+        // A service's failure reaches the handler however late it comes; the
+        // grace period still bounds the handler.
+        tasks.extend(
+            self.background_handler_tasks
+                .iter()
+                .filter(|(_, pending)| matches!(pending.work, FailedWork::Job(_)))
+                .map(|(task, _)| *task),
+        );
         for task in tasks {
             self.request_cancel(task);
         }
@@ -1557,6 +1807,7 @@ impl Executor {
                 .filter(|task| {
                     !self.background_tasks.contains_key(task)
                         && !self.background_handler_tasks.contains_key(task)
+                        && self.background_report_task != Some(*task)
                         && !self.service_tasks.contains_key(task)
                 })
                 .map(|task| task.to_bits())
@@ -1626,56 +1877,149 @@ impl Executor {
         if let Some(tcb) = self.registry.get_mut(task)
             && tcb.state == TaskState::Suspended
         {
-            tcb.wait = WaitReason::None;
+            let wait = std::mem::replace(&mut tcb.wait, WaitReason::None);
             tcb.state = TaskState::Ready;
             self.ready.push_back(task);
+            self.count_parked(wait, false);
         }
     }
 
+    /// Keeps the number of tasks parked on the events an idle executor has to
+    /// wait for.
+    fn count_parked(&mut self, wait: WaitReason, parked: bool) {
+        let count = match wait {
+            WaitReason::PoolEvent => &mut self.pool_waiting,
+            WaitReason::Network => &mut self.network_waiting,
+            _ => return,
+        };
+        if parked {
+            *count += 1;
+        } else {
+            *count -= 1;
+        }
+    }
+
+    /// Says how many tasks wait, and on what, when none of them can be woken.
+    fn deadlock_report(&self) -> String {
+        let mut waits = std::collections::BTreeMap::<&str, usize>::new();
+        for id in self.registry.live_ids() {
+            let Some(tcb) = self.registry.get(id) else {
+                continue;
+            };
+            if tcb.state != TaskState::Suspended {
+                continue;
+            }
+            let on = match tcb.wait {
+                WaitReason::AwaitingTask(_) | WaitReason::AwaitingAny => "for another task",
+                WaitReason::ScopeExit => "for a `concurrent` block to end",
+                WaitReason::ChannelSend => "to send on a channel",
+                WaitReason::ChannelReceive => "to receive from a channel",
+                WaitReason::Mutex | WaitReason::RwLock => "for a lock",
+                WaitReason::Semaphore => "for a permit",
+                WaitReason::Barrier => "at a barrier",
+                WaitReason::Once => "for a one-time initialization",
+                _ => "for an event that cannot arrive",
+            };
+            *waits.entry(on).or_default() += 1;
+        }
+        let total: usize = waits.values().sum();
+        let detail = waits
+            .iter()
+            .map(|(on, count)| format!("{count} {on}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let tasks = if total == 1 {
+            "task waits"
+        } else {
+            "tasks wait"
+        };
+        format!("deadlock: nothing can wake the program; {total} {tasks} ({detail})")
+    }
+
     fn all_tasks_terminal(&self) -> bool {
-        self.registry
-            .live_ids()
-            .all(|id| self.registry.get(id).unwrap().state.is_terminal())
+        debug_assert_eq!(
+            self.active_tasks,
+            self.count_tasks(|tcb| !tcb.state.is_terminal()),
+        );
+        self.active_tasks == 0
     }
 
     fn has_external_pool_waiters(&self) -> bool {
-        self.registry.live_ids().any(|id| {
-            self.registry.get(id).is_some_and(|tcb| {
-                tcb.state == TaskState::Suspended && tcb.wait == WaitReason::PoolEvent
-            })
-        })
+        debug_assert_eq!(
+            self.pool_waiting,
+            self.count_suspended(WaitReason::PoolEvent)
+        );
+        self.pool_waiting > 0
     }
 
     fn has_network_waiters(&self) -> bool {
-        self.registry.live_ids().any(|id| {
-            self.registry.get(id).is_some_and(|tcb| {
-                tcb.state == TaskState::Suspended && tcb.wait == WaitReason::Network
-            })
-        })
+        debug_assert_eq!(
+            self.network_waiting,
+            self.count_suspended(WaitReason::Network)
+        );
+        self.network_waiting > 0
     }
 
-    /// Free the slot (and stack) of every terminal task whose result has been
-    /// consumed. A terminal task with an un-woken waiter, or a completed task
-    /// nobody has awaited yet, stays until it is consumed (or until the
-    /// executor is dropped). Full detach / structured cleanup arrives with the
-    /// language surface — `cleanup_state` is already the gate.
+    /// The scan the counters stand for, used to check them.
+    fn count_tasks(&self, matches: impl Fn(&TaskControlBlock) -> bool) -> usize {
+        self.registry
+            .live_ids()
+            .filter(|&id| self.registry.get(id).is_some_and(&matches))
+            .count()
+    }
+
+    fn count_suspended(&self, wait: WaitReason) -> usize {
+        self.count_tasks(|tcb| tcb.state == TaskState::Suspended && tcb.wait == wait)
+    }
+
+    /// Records that the result of a terminal task was taken, so that the next
+    /// [`reclaim`](Self::reclaim) frees it.
+    fn consume(&mut self, task: TaskId) {
+        if let Some(tcb) = self.registry.get_mut(task) {
+            tcb.result_consumed = true;
+            self.reclaimable.push(task);
+        }
+    }
+
+    /// Frees the slot of every terminal task whose result has been consumed.
+    /// The root and the running task stay. A completed task nobody has awaited
+    /// yet stays until it is consumed, or until the executor is dropped;
+    /// it has already given up its stack.
     fn reclaim(&mut self) {
         let current = CURRENT_TASK.get();
-        let dead: Vec<TaskId> = self
-            .registry
-            .live_ids()
-            .filter(|&id| {
-                if Some(id) == self.root || Some(id) == current {
-                    return false;
-                }
-                let tcb = self.registry.get(id).unwrap();
-                tcb.state.is_terminal()
-                    && tcb.result_consumed
-                    && tcb.cleanup_state == CleanupState::Done
-            })
-            .collect();
+        // The scan this list stands for, checked while the registry is small:
+        // at every completion it costs the square of the number of records.
+        #[cfg(debug_assertions)]
+        if self.registry.len() <= 256 {
+            let mut listed = self.reclaimable.clone();
+            listed.sort_unstable_by_key(|id| id.to_bits() as u32);
+            listed.dedup();
+            listed.retain(|&id| self.registry.get(id).is_some());
+            let scanned: Vec<TaskId> = self
+                .registry
+                .live_ids()
+                .filter(|&id| {
+                    self.registry
+                        .get(id)
+                        .is_some_and(|tcb| tcb.state.is_terminal() && tcb.result_consumed)
+                })
+                .collect();
+            debug_assert_eq!(listed, scanned, "a consumed task was not listed");
+        }
+        if self.reclaimable.is_empty() {
+            return;
+        }
+        let mut dead = std::mem::take(&mut self.reclaimable);
+        // Slot order, which decides the order in which slots are reused.
+        dead.sort_unstable_by_key(|id| id.to_bits() as u32);
         for id in dead {
-            self.registry.remove(id);
+            if Some(id) == self.root || Some(id) == current {
+                self.reclaimable.push(id);
+            } else if let Some(tcb) = self.registry.remove(id)
+                && let Some(scope) = tcb.parent
+            {
+                self.forget_branch(scope);
+            }
         }
     }
 }
@@ -1727,6 +2071,9 @@ impl Drop for Restore {
 /// and it holds no executor borrow while it does.
 fn drive(terminate_on_deadline: bool) {
     let mut managed_pool_shutdown: Option<std::thread::JoinHandle<()>> = None;
+    // Since when there has been nothing to run.
+    let mut idle_since = None;
+    let mut turns = 0u32;
     loop {
         if let Some(signal) = crate::host_signal::take() {
             with_exec(|exec| exec.request_host_shutdown(signal));
@@ -1844,6 +2191,25 @@ fn drive(terminate_on_deadline: bool) {
         ) {
             let _ = crate::io::flush_stdout();
         }
+        // Free task stacks that nothing has needed for a while. An idle
+        // thread is woken for it once.
+        let mut trim_at = None;
+        match next {
+            NextStep::Run(_) => {
+                idle_since = None;
+                turns = turns.wrapping_add(1);
+                if turns.is_multiple_of(256) {
+                    context::trim_stacks(Instant::now(), None);
+                }
+            }
+            NextStep::SleepUntil(_) | NextStep::WaitNetwork(_) | NextStep::WaitPool(_) => {
+                let now = Instant::now();
+                let idle = *idle_since.get_or_insert(now);
+                trim_at = context::trim_stacks(now, Some(idle))
+                    .map(|at| at.saturating_duration_since(now));
+            }
+            _ => {}
+        }
         match next {
             NextStep::Run(task) => run_one_turn(task),
             NextStep::Done => {
@@ -1881,8 +2247,9 @@ fn drive(terminate_on_deadline: bool) {
             // A `parallel` region is running on the worker pool and no I/O
             // branch is ready. Wait for a chunk to join (or a GC request);
             // the 1 ms is only a backstop, `notify_pool_event` wakes us.
-            NextStep::WaitPool(timeout) => wait_pool_event(timeout),
-            NextStep::WaitNetwork(timeout) => wait_pool_event(timeout),
+            NextStep::WaitPool(timeout) | NextStep::WaitNetwork(timeout) => {
+                wait_pool_event(trim_at.map_or(timeout, |at| at.min(timeout)));
+            }
             NextStep::SleepUntil(deadline) => {
                 let now = Instant::now();
                 if deadline > now {
@@ -1892,12 +2259,9 @@ fn drive(terminate_on_deadline: bool) {
                     std::thread::sleep((deadline - now).min(Duration::from_millis(10)));
                 }
             }
-            // A real program bug (a deadlock), not a fatal-error check: unwind
-            // out of the executor so the process exits nonzero, never hangs.
-            NextStep::Unresolvable => panic!(
-                "executor: unresolvable wait — every remaining task is blocked \
-                 and no timer is armed"
-            ),
+            // A deadlock in the program: end it, never hang. Nothing unwinds,
+            // so no `finally` block runs.
+            NextStep::Unresolvable => fatal(&with_exec(|exec| exec.deadlock_report())),
         }
     }
 }
@@ -1942,6 +2306,54 @@ struct DrainExpiredReport {
     jobs: Vec<u64>,
     services: Vec<u64>,
     other_tasks: Vec<u64>,
+}
+
+/// Takes a Throwable and answers the line that reports it as uncaught.
+pub type FailureReportThunk =
+    unsafe extern "C" fn(*const std::ffi::c_void) -> *const std::ffi::c_void;
+
+static FAILURE_REPORT: std::sync::OnceLock<FailureReportThunk> = std::sync::OnceLock::new();
+
+pub(crate) fn set_failure_report(report: FailureReportThunk) {
+    let _ = FAILURE_REPORT.set(report);
+}
+
+fn failure_report() -> Option<FailureReportThunk> {
+    FAILURE_REPORT.get().copied()
+}
+
+/// Replaces the text of the queued failure with its class and message. Runs as
+/// a task: `message()` is program code.
+fn describe_queued_failure(report: FailureReportThunk, throwable: usize) {
+    // SAFETY: the Throwable stays rooted in the queue until this returns, and
+    // the thunk is the one the program registered.
+    let line = unsafe { report(throwable as *const std::ffi::c_void) };
+    // SAFETY: the thunk answers a live `String`, read before anything else
+    // can allocate.
+    let line =
+        unsafe { crate::string::borrow(line) }.map(|line| failure_text(unsafe { line.as_str() }));
+    if let Some(line) = line {
+        with_exec(|exec| {
+            if let Some(pending) = exec.pending_background_failures.front_mut() {
+                pending.message = line;
+            }
+        });
+    }
+}
+
+/// `Class: message`, from the line the program builds for an uncaught one.
+fn failure_text(uncaught: &str) -> String {
+    const ESCAPED: &str = " escaped `main` uncaught";
+    if uncaught.starts_with("stack overflow: ") {
+        return "StackOverflowError: stack overflow".to_owned();
+    }
+    match uncaught
+        .strip_prefix('`')
+        .and_then(|rest| rest.split_once(&format!("`{ESCAPED}")))
+    {
+        Some((class, message)) => format!("{class}{message}"),
+        None => uncaught.to_owned(),
+    }
 }
 
 fn service_outcome_message(state: TaskState, outcome: &TaskOutcome) -> String {
@@ -2201,12 +2613,16 @@ pub fn scope_exit_current(scope: ScopeId) -> bool {
 /// next does not mistake it for its own failure.
 pub struct BranchFailure(pub usize);
 
+/// How many failures of handle-less branches are kept as suppressed before
+/// their scope closes.
+const SUPPRESSED_BEFORE_CLOSE: usize = 32;
+
 /// One turn of the scope-close protocol. `None` means the scope is still
 /// waiting on a branch; `Some(exception)` means it is done, carrying the
 /// primary failure's exception pointer (as bits) to re-raise, or `None` inside
 /// the `Some` when every branch finished normally.
 pub fn scope_exit_poll(scope: ScopeId) -> Option<Option<usize>> {
-    match with_exec(|exec| {
+    let (exit, branches) = with_exec(|exec| {
         let scope_state = exec
             .scopes
             .get(scope)
@@ -2214,12 +2630,79 @@ pub fn scope_exit_poll(scope: ScopeId) -> Option<Option<usize>> {
         if scope_state.mode != ScopeMode::FailFast {
             fatal("fail-fast scope exit used with a collect-all scope");
         }
-        exec.scope_exit(scope)
-    }) {
+        exec.scope_exit_with_branches(scope)
+    });
+    match exit {
         ScopeExit::Pending => None,
         ScopeExit::Complete {
             primary_failure, ..
-        } => Some(primary_failure.and_then(take_branch_failure)),
+        } => Some(primary_failure.and_then(|primary| {
+            let thrown = take_branch_failure(primary)?;
+            for other in take_failures(&branches) {
+                suppress(thrown, other);
+            }
+            Some(thrown)
+        })),
+    }
+}
+
+/// Takes what the branches that failed had thrown, in the order they were
+/// started. A failure a `wait` already raised belongs to its waiter.
+fn take_failures(branches: &[TaskId]) -> Vec<usize> {
+    branches
+        .iter()
+        .copied()
+        .filter(|&branch| {
+            with_exec(|exec| {
+                exec.registry
+                    .get(branch)
+                    .is_some_and(|tcb| !tcb.failure_delivered)
+            })
+        })
+        .filter_map(take_branch_failure)
+        .collect()
+}
+
+/// Attaches `other` to `thrown` as suppressed. Both are the exception objects
+/// of failed branches or of the frame leaving their scope.
+pub(crate) fn suppress(thrown: usize, other: usize) {
+    // SAFETY: both are live Throwable objects, rooted by the outcome or the
+    // frame that holds them.
+    unsafe {
+        crate::exceptions::zirk_rt_set_suppressed(
+            thrown as *const std::ffi::c_void,
+            other as *const std::ffi::c_void,
+        );
+    }
+}
+
+/// Closes a fail-fast scope whose owner is leaving it: cancels every branch,
+/// waits for their cleanup and returns what those that failed had thrown, in
+/// the order they were started.
+pub(crate) fn scope_abandon_current(scope: ScopeId) -> Vec<usize> {
+    loop {
+        with_exec(|exec| {
+            let state = exec
+                .scopes
+                .get(scope)
+                .unwrap_or_else(|| fatal("unknown scope"));
+            let branches = state.branches.clone();
+            // A cleanup that throws while being cancelled is a failure too.
+            for &branch in &branches {
+                if let Some(tcb) = exec.registry.get_mut(branch)
+                    && !tcb.state.is_terminal()
+                {
+                    tcb.promote_cancel_cleanup_failure = true;
+                }
+            }
+            exec.request_scope_cancel(scope);
+        });
+        if let (ScopeExit::Complete { .. }, branches) =
+            with_exec(|exec| exec.scope_exit_with_branches(scope))
+        {
+            return take_failures(&branches);
+        }
+        park_in_scope_exit(scope);
     }
 }
 
@@ -2481,6 +2964,45 @@ pub fn service_failed_current() -> Result<(), ServiceError> {
     with_exec(|exec| exec.service_failed(task))
 }
 
+/// Why the service callback that just returned should not have: `0` when the
+/// application is stopping it, `1` before `ready()`, `2` after.
+pub(crate) fn service_returned_current() -> i32 {
+    let Some(task) = CURRENT_TASK.get() else {
+        return 0;
+    };
+    with_exec(|exec| {
+        let Some(&id) = exec.service_tasks.get(&task) else {
+            return 0;
+        };
+        let stopping = exec
+            .registry
+            .get(task)
+            .is_some_and(|tcb| tcb.cancel_requested);
+        if stopping {
+            return 0;
+        }
+        match exec.services.service_state(id) {
+            Ok(ServiceState::Starting) => 1,
+            Ok(ServiceState::Ready) => 2,
+            _ => 0,
+        }
+    })
+}
+
+/// An exception that cancellation takes precedence over. A service that is
+/// being stopped has nobody else to take it.
+pub(crate) fn offer_pending_exception_current() {
+    let exception = crate::exceptions::pending_exception();
+    let Some(task) = CURRENT_TASK.get() else {
+        return;
+    };
+    with_exec(|exec| {
+        if let Some(&id) = exec.service_tasks.get(&task) {
+            exec.report_service_failure(id, exception as usize);
+        }
+    });
+}
+
 pub(crate) fn service_ready_current(id: ServiceId) -> Result<ServiceState, ServiceError> {
     with_exec(|exec| exec.service_ready(id))
 }
@@ -2564,7 +3086,7 @@ pub(crate) fn report_current_background_handler_failure(throwable: usize) {
 /// Attempts to suspend the current task until a monotonic deadline. Capacity
 /// exhaustion is returned before the task is parked.
 pub fn try_sleep(delay_nanos: i64) -> Result<(), crate::timer::TimerError> {
-    let me = CURRENT_TASK.get().expect("sleep outside a task body");
+    let me = task_on_this_thread();
     // Do not park a task whose cancellation has already been requested. The
     // generated caller observes the cancellation predicate after this call.
     // Cleanup shields defer delivery, but must not make cleanup block on a
@@ -2733,9 +3255,7 @@ impl Drop for CancellationShieldGuard {
 
 /// Identifies the branch currently executing a runtime operation.
 pub(crate) fn current_task() -> TaskId {
-    CURRENT_TASK
-        .get()
-        .expect("channel operation outside a task body")
+    task_on_this_thread()
 }
 
 /// The running task, or `None` on a thread that is not inside one.
@@ -2773,13 +3293,12 @@ pub(crate) fn task_is_terminal(task: TaskId) -> bool {
 /// Records `reason` on the current task and suspends it. The executor decides
 /// (from `reason`) whether to re-enqueue it or leave it parked.
 pub fn suspend_current(reason: WaitReason) {
-    let me = CURRENT_TASK
-        .get()
-        .expect("suspend_current outside a task body");
+    let me = task_on_this_thread();
     with_exec(|exec| {
         let tcb = exec.registry.get_mut(me).expect("the current task");
         tcb.wait = reason;
         tcb.state = TaskState::Suspended;
+        exec.count_parked(reason, true);
     });
     // Control leaves the task here; no executor borrow is held.
     context::suspend_current();
@@ -2789,7 +3308,13 @@ pub fn suspend_current(reason: WaitReason) {
 /// until `target` is terminal. A second `await` of the same task, or an
 /// `await` of a task that is already gone, is a fatal error.
 pub fn await_task(target: TaskId) -> usize {
-    let me = CURRENT_TASK.get().expect("await_task outside a task body");
+    await_task_outcome(target).unwrap_or_else(|thrown| std::panic::panic_any(BranchFailure(thrown)))
+}
+
+/// [`await_task`] for a caller that can raise what the task threw: `Err`
+/// carries the pointer to the exception that ended it.
+pub(crate) fn await_task_outcome(target: TaskId) -> Result<usize, usize> {
+    let me = task_on_this_thread();
     assert_ne!(Some(target), Some(me), "a task cannot await itself");
 
     let ready_now = with_exec(|exec| match exec.registry.get_mut(target) {
@@ -2818,16 +3343,86 @@ pub fn await_task(target: TaskId) -> usize {
             .registry
             .get_mut(target)
             .expect("an awaited task is kept alive until its result is taken");
-        tcb.result_consumed = true;
-        match tcb
+        let outcome = tcb
             .outcome
             .take()
-            .expect("a terminal task always has an outcome")
-        {
-            TaskOutcome::Value(value) => value,
-            TaskOutcome::Panicked(payload) => std::panic::resume_unwind(payload),
+            .expect("a terminal task always has an outcome");
+        exec.consume(target);
+        match outcome {
+            TaskOutcome::Value(value) => Ok(value),
+            TaskOutcome::Panicked(payload) => match payload.downcast::<BranchFailure>() {
+                Ok(failure) => Err(failure.0),
+                Err(payload) => std::panic::resume_unwind(payload),
+            },
         }
     })
+}
+
+/// Records that a `wait` raised what `target` threw.
+pub(crate) fn mark_failure_delivered(target: TaskId) {
+    with_exec(|exec| {
+        if let Some(tcb) = exec.registry.get_mut(target) {
+            tcb.failure_delivered = true;
+        }
+    });
+}
+
+/// Waits, on behalf of the owner of `scope`, for the branch `target` to end
+/// without taking its result. Returns `true` when the owner has to close the
+/// scope instead of going on: a branch of it failed, or the owner was
+/// cancelled.
+pub(crate) fn join_branch_current(scope: ScopeId, target: TaskId) -> bool {
+    let me = current_task();
+    loop {
+        let close = with_exec(|exec| {
+            let state = exec
+                .scopes
+                .get(scope)
+                .unwrap_or_else(|| fatal("unknown scope"));
+            let failed = state.branches.iter().any(|branch| {
+                exec.registry
+                    .get(*branch)
+                    .is_some_and(|tcb| tcb.state == TaskState::Failed && !tcb.failure_delivered)
+            });
+            // The check after the block asks the same: under a cleanup
+            // shield the cancellation is not delivered, so the owner waits.
+            let cancelled = exec
+                .registry
+                .get(me)
+                .is_some_and(|tcb| tcb.cancel_requested && tcb.shield_depth == 0);
+            if failed || cancelled {
+                return Some(true);
+            }
+            let tcb = exec
+                .registry
+                .get_mut(target)
+                .unwrap_or_else(|| fatal("await of a task that no longer exists"));
+            if tcb.state.is_terminal() {
+                return Some(false);
+            }
+            // The end of the awaited branch wakes its waiter; the failure of
+            // any other wakes the owner of the scope.
+            tcb.waiter = Some(me);
+            if let Some(state) = exec.scopes.get_mut(scope) {
+                state.closing = Some(me);
+            }
+            None
+        });
+        if let Some(close) = close {
+            return close;
+        }
+        suspend_current(WaitReason::ScopeExit);
+        with_exec(|exec| {
+            if let Some(state) = exec.scopes.get_mut(scope) {
+                state.closing = None;
+            }
+            if let Some(tcb) = exec.registry.get_mut(target)
+                && tcb.waiter == Some(me)
+            {
+                tcb.waiter = None;
+            }
+        });
+    }
 }
 
 /// Transfers a terminal Zirk task outcome into caller-owned, already-rooted
@@ -2838,11 +3433,10 @@ pub(crate) fn job_outcome_take_current(
     value_out: *mut *mut std::ffi::c_void,
     throwable_out: *mut *mut std::ffi::c_void,
 ) -> crate::task::JobOutcomeStatus {
-    assert!(
-        in_task_context(),
-        "job outcome take outside an executor task"
-    );
-    let me = CURRENT_TASK.get().expect("task context has a task id");
+    if !in_task_context() {
+        outside_task();
+    }
+    let me = task_on_this_thread();
     if value_out.is_null()
         || throwable_out.is_null()
         || value_out == throwable_out
@@ -2923,8 +3517,8 @@ pub(crate) fn job_outcome_take_current(
             *value_out = value;
             *throwable_out = throwable;
         }
-        tcb.result_consumed = true;
         tcb.outcome.take();
+        exec.consume(target);
         status
     })
 }
@@ -2937,13 +3531,10 @@ pub(crate) fn job_outcome_wait_take_current(
     value_out: *mut *mut std::ffi::c_void,
     throwable_out: *mut *mut std::ffi::c_void,
 ) -> crate::task::JobOutcomeStatus {
-    let me = CURRENT_TASK
-        .get()
-        .expect("job outcome wait outside an executor task");
-    assert!(
-        in_task_context(),
-        "job outcome wait outside an executor task"
-    );
+    let me = task_on_this_thread();
+    if !in_task_context() {
+        outside_task();
+    }
 
     // Validate and claim the result before parking. This prevents another
     // waiter from consuming it while this caller's stack is suspended.
@@ -3036,13 +3627,10 @@ pub(crate) fn scope_outcome_wait_take_current(
 ) -> crate::task::ScopeOutcomeStatus {
     use crate::task::ScopeOutcomeStatus as Status;
 
-    assert!(
-        in_task_context(),
-        "scope outcome wait outside an executor task"
-    );
-    let me = CURRENT_TASK
-        .get()
-        .expect("scope outcome wait has a current task");
+    if !in_task_context() {
+        outside_task();
+    }
+    let me = task_on_this_thread();
     enum Selection {
         Pending(Vec<TaskId>),
         Ready(usize, TaskId),
@@ -3239,8 +3827,8 @@ pub(crate) fn scope_outcome_wait_take_current(
                         *value_out = value;
                         *throwable_out = throwable;
                     }
-                    tcb.result_consumed = true;
                     tcb.outcome.take();
+                    exec.consume(target);
                     Some(status)
                 });
                 let Some(status) = taken else {
@@ -3299,19 +3887,27 @@ pub(crate) fn registered_tasks() -> usize {
 /// (returns `false`).
 pub fn is_done(target: TaskId) -> bool {
     with_exec(|exec| {
+        // A record is only freed after its task ended.
         exec.registry
             .get(target)
-            .is_some_and(|tcb| tcb.state.is_terminal())
+            .is_none_or(|tcb| tcb.state.is_terminal())
     })
+}
+
+/// Drops the handle of `task`: see [`Executor::job_discard`].
+pub(crate) fn job_discard_current(task: TaskId) {
+    with_exec(|exec| exec.job_discard(task));
 }
 
 /// Waits cooperatively until at least one target completes. Targets remain
 /// registered by their outstanding join handles, so callers can inspect the
 /// serialized completion order after waking.
 pub(crate) fn wait_any_current(targets: &[TaskId]) {
-    assert!(in_task_context(), "wait_any outside an executor task");
+    if !in_task_context() {
+        outside_task();
+    }
     assert!(!targets.is_empty(), "wait_any requires at least one target");
-    let me = CURRENT_TASK.get().expect("task context has a task id");
+    let me = task_on_this_thread();
     let ready_now = with_exec(|exec| {
         if exec
             .registry
@@ -3349,8 +3945,10 @@ pub(crate) fn wait_any_current(targets: &[TaskId]) {
 /// programming errors: returning from this check guarantees the subsequent
 /// wait has at least one live, independently joinable target.
 pub(crate) fn validate_wait_any_current(targets: &[TaskId]) {
-    assert!(in_task_context(), "wait_any outside an executor task");
-    let me = CURRENT_TASK.get().expect("task context has a task id");
+    if !in_task_context() {
+        outside_task();
+    }
+    let me = task_on_this_thread();
     with_exec(|exec| {
         for (index, target) in targets.iter().copied().enumerate() {
             if target == me {
@@ -3470,6 +4068,224 @@ mod tests {
             TaskOutcome::Value(v) => v,
             TaskOutcome::Panicked(p) => std::panic::resume_unwind(p),
         }
+    }
+
+    /// A branch of `scope` as a statement `spawn` starts it.
+    fn unheld_branch(scope: ScopeId, body: impl FnOnce() -> usize + Send + 'static) {
+        let task = spawn(body);
+        branch_register_current(scope, task);
+        job_discard_current(task);
+    }
+
+    /// The registry's slots and the ids the scope lists.
+    fn footprint(scope: ScopeId) -> (usize, usize) {
+        with_exec(|exec| {
+            let scope = exec.scopes.get(scope).expect("the scope is open");
+            (
+                exec.registry.slot_count(),
+                scope.branches.len() + scope.ambient_timers.len(),
+            )
+        })
+    }
+
+    #[test]
+    fn a_million_tasks_in_batches_leave_no_records() {
+        run(|| {
+            let scope = scope_enter_current();
+            for batch in 0..1000 {
+                let joined: Vec<TaskId> = (0..500)
+                    .map(|value| {
+                        let task = spawn(move || value);
+                        branch_register_current(scope, task);
+                        task
+                    })
+                    .collect();
+                for _ in 0..500 {
+                    unheld_branch(scope, || 0);
+                }
+                for (value, task) in joined.into_iter().enumerate() {
+                    assert_eq!(await_task(task), value);
+                    assert!(is_done(task), "a freed record still reads as ended");
+                }
+                yield_now();
+                let (slots, listed) = footprint(scope);
+                // The joined half of a batch is freed when the next task ends.
+                assert!(slots <= 1501, "batch {batch}: {slots} slots");
+                assert!(listed <= 2002, "batch {batch}: {listed} ids listed");
+            }
+            while !scope_exit_current(scope) {
+                yield_now();
+            }
+            0
+        });
+    }
+
+    #[test]
+    fn a_dropped_handle_per_iteration_leaves_no_records() {
+        run(|| {
+            let scope = scope_enter_current();
+            for iteration in 0..1_000_000 {
+                unheld_branch(scope, || 0);
+                spawn_background(|| 0).expect("one detached task at a time");
+                yield_now();
+                let (slots, listed) = footprint(scope);
+                assert!(slots <= 4, "iteration {iteration}: {slots} slots");
+                assert!(listed <= 128, "iteration {iteration}: {listed} ids listed");
+            }
+            while !scope_exit_current(scope) {
+                yield_now();
+            }
+            0
+        });
+    }
+
+    #[test]
+    fn failed_unheld_branches_keep_only_the_first_registered() {
+        run(|| {
+            let scope = scope_enter_current();
+            for batch in 0..10 {
+                // Later branches fail first: the earlier one waits a turn more.
+                for turns in [2, 1] {
+                    unheld_branch(scope, move || {
+                        for _ in 0..turns {
+                            yield_now();
+                        }
+                        std::panic::resume_unwind(Box::new(BranchFailure(100 * batch + 3 - turns)))
+                    });
+                }
+                for _ in 0..4 {
+                    yield_now();
+                }
+                let records = with_exec(|exec| exec.registry.len());
+                assert_eq!(records, 2, "the root and the failure to report");
+            }
+            let reported = loop {
+                if let Some(primary) = scope_exit_poll(scope) {
+                    break primary;
+                }
+                yield_now();
+            };
+            assert_eq!(reported, Some(1), "the failure of the first branch");
+            0
+        });
+    }
+
+    #[cfg(all(task_context_native, unix))]
+    #[test]
+    fn the_loop_frees_unused_task_stacks_while_idle_and_while_busy() {
+        use crate::context::reused::{KEPT, UNUSED_FOR, free};
+
+        fn use_stacks_at_once() {
+            let tasks: Vec<TaskId> = (0..KEPT + 100)
+                .map(|_| {
+                    spawn(|| {
+                        yield_now();
+                        0
+                    })
+                })
+                .collect();
+            for task in tasks {
+                await_task(task);
+            }
+            assert!(free() >= KEPT + 100);
+        }
+
+        run(|| {
+            use_stacks_at_once();
+            sleep(i64::try_from((UNUSED_FOR * 3 / 2).as_nanos()).unwrap());
+            assert!(free() <= KEPT, "idle: {} free", free());
+
+            use_stacks_at_once();
+            let start = Instant::now();
+            while start.elapsed() < UNUSED_FOR * 5 / 2 {
+                yield_now();
+            }
+            assert!(free() <= KEPT, "busy: {} free", free());
+            0
+        });
+    }
+
+    #[test]
+    fn a_finished_task_nobody_joins_keeps_only_its_outcome() {
+        run(|| {
+            let finished = spawn_with_capture_root(|| 7, std::ptr::dangling_mut());
+            let panicked = spawn(|| panic!("boom"));
+            let cancelled = spawn(|| 0);
+            cancel_current(cancelled);
+            yield_now();
+            with_exec(|exec| {
+                for task in [finished, panicked, cancelled] {
+                    let tcb = exec.registry.get(task).expect("kept for its join");
+                    assert!(tcb.state.is_terminal());
+                    assert!(tcb.context.is_none(), "the stack is given up");
+                    assert!(tcb.capture_root.is_none());
+                    assert!(tcb.roots.is_empty());
+                }
+            });
+            assert_eq!(await_task(finished), 7);
+            0
+        });
+    }
+
+    #[test]
+    fn a_consumed_task_leaves_at_the_next_completion() {
+        run(|| {
+            let tasks: Vec<TaskId> = (0..64).map(|value| spawn(move || value)).collect();
+            yield_now();
+            for (value, task) in tasks.iter().enumerate() {
+                assert_eq!(await_task(*task), value);
+            }
+            // The next one to end frees them, also while another is created.
+            let last = spawn(|| {
+                spawn_unjoined(|| 0);
+                0
+            });
+            await_task(last);
+            yield_now();
+            with_exec(|exec| {
+                exec.reclaim();
+                assert!(exec.reclaimable.is_empty());
+                assert_eq!(exec.registry.len(), 1, "only the root is left");
+            });
+            0
+        });
+    }
+
+    #[test]
+    fn parked_task_counts_follow_cancellation() {
+        run(|| {
+            let pool = spawn(|| {
+                while !current_task_cancel_requested() {
+                    park_current_for_pool_event_if_unchanged(pool_event_epoch());
+                }
+                0
+            });
+            let network = spawn(|| {
+                while !current_task_cancel_requested() {
+                    park_current_for_network_event_if_unchanged(network_event_epoch());
+                }
+                0
+            });
+            // Other tests publish events too, so wait for both to be parked.
+            loop {
+                yield_now();
+                let parked = with_exec(|exec| (exec.pool_waiting, exec.network_waiting));
+                if parked == (1, 1) {
+                    break;
+                }
+            }
+            cancel_current(pool);
+            cancel_current(network);
+            with_exec(|exec| {
+                assert_eq!((exec.pool_waiting, exec.network_waiting), (0, 0));
+                assert!(!exec.has_external_pool_waiters());
+                assert!(!exec.has_network_waiters());
+                assert!(!exec.all_tasks_terminal());
+            });
+            yield_now();
+            with_exec(|exec| assert_eq!(exec.active_tasks, 1));
+            0
+        });
     }
 
     #[test]
@@ -4142,6 +4958,20 @@ mod tests {
     }
 
     #[test]
+    fn a_background_failure_is_worded_by_class_and_message() {
+        for (uncaught, expected) in [
+            ("`Boom` escaped `main` uncaught: boom", "Boom: boom"),
+            ("`Boom` escaped `main` uncaught", "Boom"),
+            (
+                "stack overflow: a `StackOverflowError` escaped `main` uncaught",
+                "StackOverflowError: stack overflow",
+            ),
+        ] {
+            assert_eq!(failure_text(uncaught), expected);
+        }
+    }
+
+    #[test]
     fn pending_cancellation_wins_over_return_with_unbalanced_cleanup_shield() {
         let outcome = std::panic::catch_unwind(|| {
             run(|| {
@@ -4336,7 +5166,7 @@ mod tests {
                         exec.background.admit(BackgroundJobId(2)).unwrap();
                         exec.pending_background_failures
                             .push_back(PendingBackgroundFailure {
-                                job: BackgroundJobId(2),
+                                work: FailedWork::Job(BackgroundJobId(2)),
                                 message: "second deferred failure".to_owned(),
                                 throwable: None,
                             });
@@ -4739,19 +5569,119 @@ mod tests {
     }
 
     #[test]
-    fn an_unresolvable_wait_aborts_instead_of_hanging() {
-        let outcome = std::panic::catch_unwind(|| {
-            run(|| {
-                // Park forever awaiting a sibling that never finishes because
-                // it, too, parks forever. No timer is armed.
-                let a = spawn(|| {
-                    suspend_current(WaitReason::AwaitingTask(TaskId::from_bits(u64::MAX)));
+    fn a_deadlock_ends_the_program_with_a_fatal_error() {
+        let stderr = fatal_child(
+            "executor::tests::a_deadlock_ends_the_program_with_a_fatal_error",
+            || {
+                run(|| {
+                    // Park forever awaiting a sibling that never finishes because
+                    // it, too, parks forever. No timer is armed.
+                    let a = spawn(|| {
+                        suspend_current(WaitReason::ChannelReceive);
+                        0
+                    });
+                    await_task(a)
+                });
+            },
+        );
+        assert!(
+            stderr.contains(
+                "fatal error: deadlock: nothing can wake the program; 2 tasks wait \
+                 (1 for another task, 1 to receive from a channel)"
+            ),
+            "unexpected stderr: {stderr}"
+        );
+        assert!(!stderr.contains("panicked"), "unexpected stderr: {stderr}");
+    }
+
+    #[test]
+    fn waits_that_something_outside_can_end_are_not_a_deadlock() {
+        // A wrong report ends the test process.
+        run(|| {
+            let timer = spawn(|| {
+                sleep(20_000_000);
+                1
+            });
+            let pool = spawn(|| {
+                let epoch = pool_event_epoch();
+                let outside = std::thread::spawn(|| {
+                    std::thread::sleep(Duration::from_millis(50));
+                    notify_pool_event();
+                });
+                park_current_for_pool_event_if_unchanged(epoch);
+                outside.join().unwrap();
+                2
+            });
+            let network = spawn(|| {
+                let epoch = network_event_epoch();
+                let (executor, task) = (current_executor_id(), current_task());
+                let outside = std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(80));
+                    notify_network_task(executor, task);
+                });
+                let _ = park_current_for_network_event_if_unchanged(epoch);
+                outside.join().unwrap();
+                3
+            });
+            assert_eq!(await_task(pool), 2);
+            assert_eq!(await_task(network), 3);
+            assert_eq!(await_task(timer), 1);
+            0
+        });
+    }
+
+    #[test]
+    fn a_task_operation_on_a_worker_thread_is_a_fatal_error() {
+        let stderr = fatal_child(
+            "executor::tests::a_task_operation_on_a_worker_thread_is_a_fatal_error",
+            || {
+                run(|| {
+                    std::thread::spawn(|| sleep(1)).join().unwrap();
                     0
                 });
-                await_task(a)
-            })
+            },
+        );
+        assert!(
+            stderr.contains("fatal error: this operation needs a task"),
+            "unexpected stderr: {stderr}"
+        );
+        assert!(!stderr.contains("panicked"), "unexpected stderr: {stderr}");
+    }
+
+    #[test]
+    fn channel_operations_need_a_task() {
+        let stderr = fatal_child("executor::tests::channel_operations_need_a_task", || {
+            run(|| {
+                // The check comes before the channel is looked at.
+                std::thread::spawn(|| unsafe {
+                    crate::channel::zirk_rt_chan_try_send(std::ptr::null_mut(), std::ptr::null())
+                })
+                .join()
+                .unwrap();
+                0
+            });
         });
-        assert!(outcome.is_err(), "the executor must abort, not hang");
+        assert!(
+            stderr.contains("fatal error: this operation needs a task"),
+            "unexpected stderr: {stderr}"
+        );
+    }
+
+    /// Runs `body` in a child process that must end with a fatal error, and
+    /// answers what it wrote to stderr.
+    fn fatal_child(test: &str, body: impl FnOnce()) -> String {
+        const CHILD: &str = "ZIRK_TEST_EXECUTOR_FATAL_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            body();
+            std::process::exit(0);
+        }
+        let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
+            .args(["--exact", test, "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .expect("run the failure in a subprocess");
+        assert_eq!(output.status.code(), Some(70));
+        String::from_utf8_lossy(&output.stderr).into_owned()
     }
 
     #[test]

@@ -5,7 +5,7 @@ use sha2::{Digest, Sha256};
 
 pub const UNION_METADATA_SCHEMA_VERSION: u16 = 2;
 /// Major schema version for the portable IR envelope used in union identity.
-pub const PORTABLE_IR_SCHEMA_MAJOR: u16 = 1;
+pub const PORTABLE_IR_SCHEMA_MAJOR: u16 = 2;
 const MAGIC: &[u8; 4] = b"ZKUN";
 const PACKAGE_MAGIC: &[u8; 4] = b"ZKPM";
 const LAYOUT_MAGIC: &[u8; 4] = b"ZKUL";

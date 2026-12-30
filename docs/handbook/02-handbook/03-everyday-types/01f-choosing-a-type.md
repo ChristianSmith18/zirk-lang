@@ -22,8 +22,8 @@ If a value is a date, use `Date`; if it measures elapsed time, use `Duration`.
 Use a tuple for a compact positional value:
 
 ```zirk
-inmut origin: Tuple(Decimal, Decimal) = (0.0, 0.0);
-inmut offset: Tuple(Decimal, Decimal) = (1.0, 2.0);
+inmut origin: Tuple<Decimal, Decimal> = (0.0, 0.0);
+inmut offset: Tuple<Decimal, Decimal> = (1.0, 2.0);
 ```
 
 For named data, define a contract and use an ordinary object:
@@ -66,9 +66,9 @@ class Session {
 }
 
 enum ResultState {
-    pending;
-    ok(Int32);
-    error(String);
+    pending,
+    ok(value: Int32),
+    error(message: String),
 }
 ```
 

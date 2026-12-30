@@ -1,0 +1,36 @@
+// The callbacks of parallel and concurrent collection operations throw at the
+// call too.
+import { List } from std.collections;
+import { stdout } from std.io;
+
+fn inverse(value: Int32): Int32 throws DivisionByZeroError {
+    return 12 % value;
+}
+
+fn main(): Void {
+    inmut::strict shared: List<Int32> = [1, 2, 0, 4];
+    try {
+        shared.parallel.map(inverse);
+    } catch DivisionByZeroError(error) {
+        stdout.println("parallel map raised");
+    }
+    try {
+        Parallel.each(shared, (value: Int32): Int32 => inverse(value));
+    } catch DivisionByZeroError(error) {
+        stdout.println("Parallel.each raised");
+    }
+    try {
+        Concurrent.each(shared, (value: Int32): Int32 => inverse(value));
+    } catch DivisionByZeroError(error) {
+        stdout.println("Concurrent.each raised");
+    }
+    try {
+        parallel {
+            inmut::strict own: List<Int32> = [0];
+            own.map(inverse);
+        }
+    } catch DivisionByZeroError(error) {
+        stdout.println("region raised");
+    }
+}
+main();

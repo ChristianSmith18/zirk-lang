@@ -11,12 +11,29 @@
 use crate::ir::*;
 use crate::lower::is_reference;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use zirk_diagnostics::Span;
 
 /// A violation of the IR invariants.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IrError {
     pub function: String,
     pub detail: String,
+    /// Set when the source did something a live lock view does not allow,
+    /// rather than the compiler building invalid IR.
+    pub lock_view_boundary: Option<Span>,
+}
+
+impl IrError {
+    /// The rejection of a module lowering did not finish building.
+    fn too_many_instances() -> Self {
+        IrError {
+            function: "generic classes".into(),
+            detail: "the program asks for more instantiations of generic classes than \
+                     the compiler allows"
+                .into(),
+            lock_view_boundary: None,
+        }
+    }
 }
 
 impl std::fmt::Display for IrError {
@@ -42,6 +59,9 @@ pub fn verify_functions(
     module: &Module,
     function_names: &std::collections::HashSet<String>,
 ) -> Result<(), Vec<IrError>> {
+    if module.too_many_instances {
+        return Err(vec![IrError::too_many_instances()]);
+    }
     let mut errors = Vec::new();
 
     verify_module_layouts(module, &mut errors);
@@ -79,6 +99,7 @@ fn module_error(errors: &mut Vec<IrError>, detail: impl Into<String>) {
     errors.push(IrError {
         function: "<module>".into(),
         detail: detail.into(),
+        lock_view_boundary: None,
     });
 }
 
@@ -230,9 +251,14 @@ fn stack_overflow_blocks(function: &Function) -> HashSet<BlockId> {
         .collect()
 }
 
-/// Whether an instruction may cross a scheduler, host-blocking, shared-runtime,
-/// or GC/safepoint boundary while a BorrowedView is live. Direct calls to
-/// module functions are handled by `direct_call_effects` below.
+/// Whether an instruction may suspend, block, spawn or reach the host while a
+/// BorrowedView is live. Direct calls to module functions are handled by
+/// `direct_call_effects` below.
+///
+/// Building a value is not one of them, although it may collect: the collector
+/// moves nothing, the caller keeps the cell that holds the payload rooted for
+/// the whole callback, and whoever waits for the lock is parked or blocked
+/// where a collection does not wait for it.
 fn has_intrinsic_borrow_boundary(kind: &InstKind) -> bool {
     matches!(
         kind,
@@ -257,17 +283,8 @@ fn has_intrinsic_borrow_boundary(kind: &InstKind) -> bool {
             | InstKind::ProjectGlobalWatchNext { .. }
             | InstKind::ProjectGlobalWatchClose { .. }
             | InstKind::ThreadRun { .. }
-            | InstKind::SafepointPoll
-            | InstKind::Alloc(_)
-            | InstKind::ObjectNew
             | InstKind::AtomicNew { .. }
-            | InstKind::MakeClosure { .. }
             | InstKind::MakeCallable { .. }
-            | InstKind::Concat { .. }
-            | InstKind::ConcatParts(_)
-            | InstKind::Repeat { .. }
-            | InstKind::ToString(_)
-            | InstKind::Float128Format { .. }
             | InstKind::Println(_)
             | InstKind::Print(_)
             | InstKind::PrintlnStderr(_)
@@ -390,6 +407,8 @@ fn has_intrinsic_borrow_boundary(kind: &InstKind) -> bool {
             | InstKind::ScopeExit { .. }
             | InstKind::ScopeExitCollectAll { .. }
             | InstKind::JobWait { .. }
+            | InstKind::BranchJoin { .. }
+            | InstKind::ScopeAbandon { .. }
             | InstKind::JobWaitAny { .. }
             | InstKind::JobWaitAnyWithTimer { .. }
             | InstKind::JobOutcomeWaitTake { .. }
@@ -408,33 +427,20 @@ fn has_intrinsic_borrow_boundary(kind: &InstKind) -> bool {
             | InstKind::WeakFrom(_)
             | InstKind::WeakUpgrade(_)
             | InstKind::Clone(_)
-            | InstKind::ArrayNew { .. }
-            | InstKind::ListNew { .. }
-            | InstKind::DequeNew { .. }
-            | InstKind::DequePushFront { .. }
-            | InstKind::DequePushBack { .. }
             | InstKind::DequePopFront(_)
             | InstKind::DequePopBack(_)
             | InstKind::DequeClear(_)
-            | InstKind::MapNew { .. }
-            | InstKind::SetNew { .. }
             | InstKind::MapKeys(_)
             | InstKind::MapSortedKeys(_)
             | InstKind::MapValues(_)
             | InstKind::MapEntries(_)
-            | InstKind::ListAdd { .. }
-            | InstKind::ListInsert { .. }
             | InstKind::ListRemove { .. }
             | InstKind::ListRemoveValue { .. }
-            | InstKind::ArrayClone { .. }
-            | InstKind::ListClone { .. }
-            | InstKind::MapSet { .. }
             | InstKind::MapRemove { .. }
             | InstKind::MapClear(_)
             | InstKind::SetValues(_)
             | InstKind::SetSortedElements(_)
             | InstKind::SetRemove { .. }
-            | InstKind::SetAdd { .. }
             | InstKind::SetClear(_)
             | InstKind::SetOperation { .. }
             | InstKind::ArraySlice { .. }
@@ -1060,6 +1066,40 @@ fn verify_module_layouts(module: &Module, errors: &mut Vec<IrError>) {
     }
 }
 
+/// An open object is read as a contract only after it was checked against it,
+/// which the conversion does on the slot it then reads the object from.
+fn unchecked_contract_views(function: &Function, report: &mut impl FnMut(String)) {
+    let instructions = || function.blocks.iter().flat_map(|b| &b.instructions);
+    let values: HashMap<ValueId, &Instruction> = instructions()
+        .filter_map(|inst| inst.result.map(|result| (result, inst)))
+        .collect();
+    let slot_of = |operand: &Operand| match values.get(&operand.0)?.kind {
+        InstKind::Load(slot) => Some(slot),
+        _ => None,
+    };
+    let checked: HashSet<(SlotId, u32)> = instructions()
+        .filter_map(|inst| match &inst.kind {
+            InstKind::ObjectConform {
+                object, contract, ..
+            } => Some((slot_of(object)?, *contract)),
+            _ => None,
+        })
+        .collect();
+    for inst in instructions() {
+        if let InstKind::Retype(operand) = &inst.kind
+            && let IrType::Contract(contract) = inst.ty
+            && values
+                .get(&operand.0)
+                .is_some_and(|source| source.ty == IrType::ObjectAny)
+            && !slot_of(operand).is_some_and(|slot| checked.contains(&(slot, contract)))
+        {
+            report(format!(
+                "an open object is read as contract {contract} without being checked"
+            ));
+        }
+    }
+}
+
 fn verify_function(
     module: &Module,
     function: &Function,
@@ -1067,10 +1107,12 @@ fn verify_function(
     mutex_callback_functions: &HashSet<String>,
     errors: &mut Vec<IrError>,
 ) {
+    let mut boundaries = Vec::new();
     let mut report = |detail: String| {
         errors.push(IrError {
             function: function.name.clone(),
             detail,
+            lock_view_boundary: None,
         })
     };
 
@@ -1144,6 +1186,8 @@ fn verify_function(
     // skipping SSA and phi nodes.
     let mut values: HashMap<ValueId, (BlockId, IrType)> = HashMap::new();
     let mut borrow_regions = HashSet::new();
+
+    unchecked_contract_views(function, &mut report);
 
     let raising = stack_overflow_blocks(function);
     for block in &function.blocks {
@@ -1261,9 +1305,13 @@ fn verify_function(
                 && !raising.contains(&block.id)
                 && may_suspend_or_spawn(&inst.kind, direct_effects)
             {
-                report(format!(
-                    "{position}: possibly suspending, blocking, spawning, performing host I/O, or crossing a GC/runtime boundary is forbidden while a BorrowedView is live"
-                ));
+                boundaries.push(IrError {
+                    function: function.name.clone(),
+                    detail: format!(
+                        "{position}: possibly suspending, blocking, spawning, performing host I/O, or crossing a GC/runtime boundary is forbidden while a BorrowedView is live"
+                    ),
+                    lock_view_boundary: Some(inst.span),
+                });
             }
 
             for operand in operands_of(&inst.kind) {
@@ -1343,6 +1391,7 @@ fn verify_function(
         report("function return type cannot be BorrowedView".into());
     }
     verify_mutex_lock_dataflow(module, function, &mut report);
+    errors.append(&mut boundaries);
 }
 
 /// Enforces consistent lock ownership over every reachable control-flow path.
@@ -1468,6 +1517,28 @@ fn verify_mutex_lock_dataflow(
                 Some(_) => {}
             }
         }
+    }
+}
+
+/// Reads of an object's class descriptor take an object or a contract view:
+/// any other value holds no descriptor. An undefined operand is reported where
+/// operands are.
+fn expect_object(
+    ty: Option<IrType>,
+    action: &str,
+    position: &str,
+    report: &mut impl FnMut(String),
+) {
+    if let Some(ty) = ty
+        && !matches!(
+            ty,
+            IrType::Object(_) | IrType::Contract(_) | IrType::ObjectAny
+        )
+    {
+        report(format!(
+            "{position}: {action} {}, which is neither an object nor a contract",
+            ty.as_str()
+        ));
     }
 }
 
@@ -2340,6 +2411,26 @@ fn verify_instruction(
             }
         },
 
+        InstKind::ClassIndex {
+            object, classes, ..
+        } => {
+            expect_object(type_of(object), "indexes the class of", position, report);
+            if classes
+                .iter()
+                .any(|&class| module.objects.get(class as usize).is_none())
+            {
+                report(format!(
+                    "{position}: indexes an object layout which is not in the module table"
+                ));
+            }
+            expect(
+                inst.ty,
+                IrType::Int(IntWidth::I32),
+                position,
+                "ClassIndex",
+                report,
+            );
+        }
         InstKind::IsInstance {
             object,
             target_class,
@@ -2350,25 +2441,27 @@ fn verify_instruction(
                 ));
             }
             expect(inst.ty, IrType::Boolean, position, "IsInstance", report);
-            if let Some(ty) = type_of(object)
-                && !matches!(
-                    ty,
-                    IrType::Object(_) | IrType::Contract(_) | IrType::ObjectAny
-                )
-            {
-                report(format!(
-                    "{position}: tests {}, which is neither an object nor a contract",
-                    ty.as_str()
-                ));
-            }
+            expect_object(type_of(object), "tests", position, report);
         }
+
+        // A function value is one shape for a given signature, whatever it
+        // captures: the capture block describes itself.
+        InstKind::Retype(operand)
+            if type_of(operand).is_some_and(|ty| {
+                matches!((ty, inst.ty), (IrType::Callable(_), IrType::Callable(_)))
+                    && types_compatible(module, ty, inst.ty)
+            }) => {}
 
         InstKind::Retype(operand) => {
             if let Some(ty) = type_of(operand)
-                && !matches!(
+                && !(matches!(
                     ty,
                     IrType::Object(_) | IrType::Contract(_) | IrType::ObjectAny
-                )
+                ) || inst.ty == IrType::ObjectAny
+                    && matches!(
+                        ty,
+                        IrType::Array(_) | IrType::List(_) | IrType::Map(_) | IrType::Set(_)
+                    ))
             {
                 report(format!(
                     "{position}: retypes {}, which is neither an object nor a contract",
@@ -8174,6 +8267,49 @@ fn verify_instruction(
                 ));
             }
         }
+        InstKind::ScanSelect { receiver, length } => {
+            expect(inst.ty, IrType::Boolean, position, "ScanSelect", report);
+            let element = match type_of(receiver) {
+                Some(IrType::Array(id)) => module.array_types.get(id as usize).copied(),
+                _ => None,
+            };
+            if !matches!(
+                element,
+                Some(
+                    IrType::Int(IntWidth::I32 | IntWidth::U32 | IntWidth::I64 | IntWidth::U64)
+                        | IrType::Float(FloatWidth::F32 | FloatWidth::F64)
+                )
+            ) || type_of(length) != Some(IrType::Int(IntWidth::I64))
+            {
+                report(format!(
+                    "{position}: ScanSelect needs an Array of numbers and its Int64 length"
+                ));
+            }
+        }
+        InstKind::ScanBlock {
+            receiver,
+            index,
+            value,
+            lanes,
+            ..
+        } => {
+            let int64 = IrType::Int(IntWidth::I64);
+            expect(inst.ty, int64, position, "ScanBlock", report);
+            let element = match type_of(receiver) {
+                Some(IrType::Array(id)) => module.array_types.get(id as usize).copied(),
+                _ => None,
+            };
+            if !matches!(element, Some(IrType::Int(_) | IrType::Float(_)))
+                || type_of(value) != element
+                || type_of(index) != Some(int64)
+                || !lanes.is_power_of_two()
+            {
+                report(format!(
+                    "{position}: ScanBlock needs an Array of numbers, one of its element \
+                     type to compare with and an Int64 index"
+                ));
+            }
+        }
         InstKind::ArrayListLoad { receiver, index }
         | InstKind::ArrayLoadInBounds { receiver, index } => {
             let element = match type_of(receiver).unwrap_or(IrType::Void) {
@@ -8934,6 +9070,26 @@ fn verify_instruction(
                 ));
             }
         }
+        InstKind::OfferPendingException => {
+            expect(
+                inst.ty,
+                IrType::Void,
+                position,
+                "OfferPendingException",
+                report,
+            );
+        }
+        InstKind::JobDiscard { job } => {
+            expect(inst.ty, IrType::Void, position, "JobDiscard", report);
+            if let Some(ty) = type_of(job)
+                && ty != IrType::Job
+            {
+                report(format!(
+                    "{position}: JobDiscard's operand is {}, expected Job",
+                    ty.as_str()
+                ));
+            }
+        }
         InstKind::ScopeOutcomeWaitTake {
             scope,
             ordinal_slot,
@@ -9213,6 +9369,33 @@ fn verify_instruction(
             }
             if !matches!(type_of(job), Some(IrType::Job)) {
                 report(format!("{position}: JobWait operand is not a Job"));
+            }
+        }
+        InstKind::ScopeAbandon { scope, thrown } => {
+            expect(inst.ty, IrType::Void, position, "ScopeAbandon", report);
+            if type_of(scope) != Some(IrType::Int(IntWidth::I64)) {
+                report(format!(
+                    "{position}: ScopeAbandon's scope is not a scope id"
+                ));
+            }
+            if thrown
+                .as_ref()
+                .is_some_and(|value| !matches!(type_of(value), Some(IrType::Object(_))))
+            {
+                report(format!(
+                    "{position}: ScopeAbandon throws what is not an object"
+                ));
+            }
+        }
+        InstKind::BranchJoin { scope, job } => {
+            if inst.ty != IrType::Boolean {
+                report(format!("{position}: BranchJoin yields a Boolean"));
+            }
+            if !matches!(type_of(scope), Some(IrType::Int(IntWidth::I64))) {
+                report(format!("{position}: BranchJoin's scope is not a scope id"));
+            }
+            if !matches!(type_of(job), Some(IrType::Job)) {
+                report(format!("{position}: BranchJoin operand is not a Job"));
             }
         }
         InstKind::JobWaitAny { jobs } => {
@@ -9758,7 +9941,12 @@ fn verify_terminator(
                 },
             };
 
-            if returned != function.return_type {
+            // Two closures of one signature are one shape as values.
+            let same_shape = matches!(
+                (returned, function.return_type),
+                (IrType::Callable(_), IrType::Callable(_))
+            ) && types_compatible(module, function.return_type, returned);
+            if returned != function.return_type && !same_shape {
                 report(format!(
                     "{position}: returns {} in a function declared {}",
                     returned.as_str(),

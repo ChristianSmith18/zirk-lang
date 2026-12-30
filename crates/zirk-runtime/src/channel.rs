@@ -215,6 +215,11 @@ pub unsafe extern "C" fn zirk_rt_chan_new(
 /// point to an initialized element of that channel's configured size.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zirk_rt_chan_try_send(channel: *mut c_void, source: *const u8) -> i32 {
+    executor::current_task();
+    unsafe { try_send(channel, source) }
+}
+
+pub(crate) unsafe fn try_send(channel: *mut c_void, source: *const u8) -> i32 {
     let body = unsafe { &mut *body(channel) };
     if body.closed {
         return CHAN_CLOSED;
@@ -240,6 +245,11 @@ pub unsafe extern "C" fn zirk_rt_chan_try_send(channel: *mut c_void, source: *co
 /// one configured element whenever a value can be received.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zirk_rt_chan_try_recv(channel: *mut c_void, destination: *mut u8) -> i32 {
+    executor::current_task();
+    unsafe { try_recv(channel, destination) }
+}
+
+pub(crate) unsafe fn try_recv(channel: *mut c_void, destination: *mut u8) -> i32 {
     let body = unsafe { &mut *body(channel) };
     if let Some(value) = body.queue.pop_front() {
         unsafe { copy_to_slot(&value, destination) };
@@ -349,6 +359,11 @@ pub unsafe extern "C-unwind" fn zirk_rt_chan_recv(
 ///
 /// `channel` must be a live channel handle created by this runtime.
 pub unsafe extern "C" fn zirk_rt_chan_close(channel: *mut c_void) {
+    executor::current_task();
+    unsafe { close(channel) }
+}
+
+pub(crate) unsafe fn close(channel: *mut c_void) {
     let body = unsafe { &mut *body(channel) };
     if body.closed {
         return;
@@ -367,6 +382,11 @@ pub unsafe extern "C" fn zirk_rt_chan_close(channel: *mut c_void) {
 ///
 /// `channel` must be a live channel handle created by this runtime.
 pub unsafe extern "C" fn zirk_rt_chan_len(channel: *mut c_void) -> usize {
+    executor::current_task();
+    unsafe { len(channel) }
+}
+
+unsafe fn len(channel: *mut c_void) -> usize {
     unsafe { (&*body(channel)).queue.len() }
 }
 
@@ -375,6 +395,7 @@ pub unsafe extern "C" fn zirk_rt_chan_len(channel: *mut c_void) -> usize {
 ///
 /// `channel` must be a live channel handle created by this runtime.
 pub unsafe extern "C" fn zirk_rt_chan_is_closed(channel: *mut c_void) -> bool {
+    executor::current_task();
     unsafe { (&*body(channel)).closed }
 }
 
@@ -383,6 +404,7 @@ pub unsafe extern "C" fn zirk_rt_chan_is_closed(channel: *mut c_void) -> bool {
 ///
 /// `channel` must be a live channel handle created by this runtime.
 pub unsafe extern "C" fn zirk_rt_chan_capacity(channel: *mut c_void) -> usize {
+    executor::current_task();
     unsafe { (&*body(channel)).capacity.unwrap_or(usize::MAX) }
 }
 
@@ -488,39 +510,39 @@ mod tests {
         let two = 2_i32;
         let three = 3_i32;
         assert_eq!(
-            unsafe { zirk_rt_chan_try_send(channel, (&raw const one).cast()) },
+            unsafe { try_send(channel, (&raw const one).cast()) },
             CHAN_SENT
         );
         assert_eq!(
-            unsafe { zirk_rt_chan_try_send(channel, (&raw const two).cast()) },
+            unsafe { try_send(channel, (&raw const two).cast()) },
             CHAN_SENT
         );
         assert_eq!(
-            unsafe { zirk_rt_chan_try_send(channel, (&raw const three).cast()) },
+            unsafe { try_send(channel, (&raw const three).cast()) },
             CHAN_FULL
         );
         let mut received = 0_i32;
         assert_eq!(
-            unsafe { zirk_rt_chan_try_recv(channel, (&raw mut received).cast()) },
+            unsafe { try_recv(channel, (&raw mut received).cast()) },
             CHAN_RECEIVED
         );
         assert_eq!(received, 1);
         assert_eq!(
-            unsafe { zirk_rt_chan_try_recv(channel, (&raw mut received).cast()) },
+            unsafe { try_recv(channel, (&raw mut received).cast()) },
             CHAN_RECEIVED
         );
         assert_eq!(received, 2);
         assert_eq!(
-            unsafe { zirk_rt_chan_try_recv(channel, (&raw mut received).cast()) },
+            unsafe { try_recv(channel, (&raw mut received).cast()) },
             CHAN_EMPTY
         );
-        unsafe { zirk_rt_chan_close(channel) };
+        unsafe { close(channel) };
         assert_eq!(
-            unsafe { zirk_rt_chan_try_send(channel, (&raw const one).cast()) },
+            unsafe { try_send(channel, (&raw const one).cast()) },
             CHAN_CLOSED
         );
         assert_eq!(
-            unsafe { zirk_rt_chan_try_recv(channel, (&raw mut received).cast()) },
+            unsafe { try_recv(channel, (&raw mut received).cast()) },
             CHAN_CLOSED
         );
     }
@@ -531,23 +553,17 @@ mod tests {
         let value = 7_i32;
         for _ in 0..DEFAULT_UNBOUNDED_LIMIT {
             assert_eq!(
-                unsafe { zirk_rt_chan_try_send(channel, (&raw const value).cast()) },
+                unsafe { try_send(channel, (&raw const value).cast()) },
                 CHAN_SENT
             );
         }
 
+        assert_eq!(unsafe { len(channel) }, DEFAULT_UNBOUNDED_LIMIT);
         assert_eq!(
-            unsafe { zirk_rt_chan_len(channel) },
-            DEFAULT_UNBOUNDED_LIMIT
-        );
-        assert_eq!(
-            unsafe { zirk_rt_chan_try_send(channel, (&raw const value).cast()) },
+            unsafe { try_send(channel, (&raw const value).cast()) },
             CHAN_FULL
         );
-        assert_eq!(
-            unsafe { zirk_rt_chan_len(channel) },
-            DEFAULT_UNBOUNDED_LIMIT
-        );
+        assert_eq!(unsafe { len(channel) }, DEFAULT_UNBOUNDED_LIMIT);
     }
 
     #[test]
@@ -596,7 +612,7 @@ mod tests {
         let second = 0x2000usize as *mut c_void;
         let value = [first, second];
         assert_eq!(
-            unsafe { zirk_rt_chan_try_send(channel, value.as_ptr().cast()) },
+            unsafe { try_send(channel, value.as_ptr().cast()) },
             CHAN_SENT
         );
         let mut marked = Vec::new();
@@ -610,11 +626,11 @@ mod tests {
             let channel = unsafe { int_channel(4) };
             for value in [1_i32, 2, 3] {
                 assert_eq!(
-                    unsafe { zirk_rt_chan_try_send(channel, (&raw const value).cast()) },
+                    unsafe { try_send(channel, (&raw const value).cast()) },
                     CHAN_SENT
                 );
             }
-            unsafe { zirk_rt_chan_close(channel) };
+            unsafe { close(channel) };
             let list = unsafe { crate::list::zirk_rt_list_new(4, 4, false) };
             unsafe { zirk_rt_chan_drain(channel, list, 4, 4) };
             assert_eq!(unsafe { crate::list::zirk_rt_list_length(list) }, 3);
@@ -646,15 +662,15 @@ mod tests {
         let two = 2_i32;
         let three = 3_i32;
         assert_eq!(
-            unsafe { zirk_rt_chan_try_send(channel, (&raw const one).cast()) },
+            unsafe { try_send(channel, (&raw const one).cast()) },
             CHAN_SENT
         );
         assert_eq!(
-            unsafe { zirk_rt_chan_try_send(channel, (&raw const two).cast()) },
+            unsafe { try_send(channel, (&raw const two).cast()) },
             CHAN_SENT
         );
         assert_eq!(
-            unsafe { zirk_rt_chan_try_send(channel, (&raw const three).cast()) },
+            unsafe { try_send(channel, (&raw const three).cast()) },
             CHAN_FULL
         );
     }
@@ -691,7 +707,7 @@ mod tests {
         let outcome = executor::Executor::new().run_with_root(move || {
             let first = 1_i32;
             assert_eq!(
-                unsafe { zirk_rt_chan_try_send(channel as *mut c_void, (&raw const first).cast()) },
+                unsafe { try_send(channel as *mut c_void, (&raw const first).cast()) },
                 CHAN_SENT
             );
             let sender_channel = channel;
@@ -728,7 +744,7 @@ mod tests {
         let outcome = executor::Executor::new().run_with_root(move || {
             let first = 1_i32;
             assert_eq!(
-                unsafe { zirk_rt_chan_try_send(channel as *mut c_void, (&raw const first).cast()) },
+                unsafe { try_send(channel as *mut c_void, (&raw const first).cast()) },
                 CHAN_SENT
             );
             let sender_channel = channel;
@@ -743,7 +759,7 @@ mod tests {
                 0
             });
             executor::yield_now();
-            unsafe { zirk_rt_chan_close(channel as *mut c_void) };
+            unsafe { close(channel as *mut c_void) };
             executor::yield_now();
             0
         });
@@ -756,7 +772,7 @@ mod tests {
         let outcome = executor::Executor::new().run_with_root(move || {
             let first = 1_i32;
             assert_eq!(
-                unsafe { zirk_rt_chan_try_send(channel as *mut c_void, (&raw const first).cast()) },
+                unsafe { try_send(channel as *mut c_void, (&raw const first).cast()) },
                 CHAN_SENT
             );
             let sender_channel = channel;
@@ -841,14 +857,14 @@ mod tests {
         let mut roots = [(&raw mut channel).cast::<c_void>()];
         unsafe { crate::collector::zirk_rt_push_frame(roots.as_mut_ptr(), 1) };
         assert_eq!(
-            unsafe { zirk_rt_chan_try_send(channel, (&raw const leaf).cast()) },
+            unsafe { try_send(channel, (&raw const leaf).cast()) },
             CHAN_SENT
         );
         crate::collector::set_threshold_for_tests(1);
         unsafe { crate::memory::zirk_rt_alloc(HEADER_BYTES, std::mem::align_of::<usize>()) };
         let mut received: *mut c_void = std::ptr::null_mut();
         assert_eq!(
-            unsafe { zirk_rt_chan_try_recv(channel, (&raw mut received).cast()) },
+            unsafe { try_recv(channel, (&raw mut received).cast()) },
             CHAN_RECEIVED
         );
         assert_eq!(received, leaf, "the queued reference survived collection");

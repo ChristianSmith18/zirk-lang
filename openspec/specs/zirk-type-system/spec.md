@@ -344,6 +344,10 @@ The checker SHALL infer the type of a lambda from its parameters and its body, S
 - **WHEN** the body of a lambda attempts to reassign a captured variable from the enclosing scope
 - **THEN** a diagnostic indicating that the capture is immutable is emitted
 
+#### Scenario: Closures with different captures share a position
+- **WHEN** closures of one signature that capture different values are returned by one function, or stored in one field or one collection declared with that `Fn` type
+- **THEN** the check succeeds and each call runs with the captures of the closure it calls
+
 ### Requirement: Exhaustiveness of `match`
 
 The checker SHALL require every `match` over an `enum` to cover all its constructors, or include the `_` wildcard. `match` over types without a closed set of values SHALL require the `_` wildcard as the final arm.
@@ -775,38 +779,6 @@ The checker SHALL resolve an operator by looking up the contract implemented by 
 #### Scenario: Operand without the contract
 - **WHEN** an operand does not implement the operator's contract
 - **THEN** the diagnostic names the missing contract, not a list of allowed types
-
-### Requirement: The final function type syntax is not delivered in Phase 3
-
-The Phase 3 checker SHALL reject any position that requires annotating the
-type of a closure —parameter, return or attribute— with a diagnostic indicating
-that `Function(P...) => R` / `Fn(P...) => R` arrives in a later phase.
-
-This is an implementation limit, not the final semantics. The language already
-defines compatibility by signature, escapable closures and automatic storage
-per `docs/CORE_LANGUAGE_SEMANTICS.md`.
-
-#### Scenario: Closure in a local variable
-- **WHEN** `inmut F = (a: Int32): Int32 => a + 1;` is declared and `F(1)` is called
-- **THEN** the check succeeds
-- **AND** the type of `F` is inferred without being written
-
-#### Scenario: Closure as parameter type
-- **WHEN** a function declares a parameter whose type attempts to be a function
-- **THEN** a diagnostic is emitted indicating that function types arrive in a later phase
-- **AND** it is NOT reported as an unknown type
-
-#### Scenario: Closure as return type
-- **WHEN** a function declares that it returns a closure
-- **THEN** the same diagnostic is emitted
-
-#### Scenario: Closure as attribute type
-- **WHEN** a class declares an attribute whose type attempts to be a function
-- **THEN** the same diagnostic is emitted
-
-#### Scenario: Returning a locally created closure
-- **WHEN** a function builds a closure and returns it
-- **THEN** a diagnostic is emitted indicating that a closure cannot escape the function that creates it
 
 ### Requirement: `to_string()` contract
 

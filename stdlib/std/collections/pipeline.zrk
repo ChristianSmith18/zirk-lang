@@ -10,10 +10,10 @@ package std.collections.pipeline;
 
 // Placeholder bodies: the compiler lowers these operations itself.
 fn __zirk_version<C>(source: C): UInt64 { return 0; }
-fn __zirk_fail_invalidated(): Void {}
-fn __zirk_fail_view(): Void {}
-fn __zirk_fail_argument(message: String): Void {}
-fn __zirk_remove_index<T>(source: List<T>, index: Int64): Void {}
+fn __zirk_fail_invalidated(): Void { }
+fn __zirk_fail_view(): Void { }
+fn __zirk_fail_argument(message: String): Void { }
+fn __zirk_remove_index<T>(source: List<T>, index: Int64): Void { }
 fn __zirk_list_length<T>(source: List<T>): Int64 { return 0; }
 fn __zirk_range_length<T>(source: Range<T>): Int64 { return 0; }
 fn __zirk_range_at<T>(source: Range<T>, index: Int64): T { return source.start; }
@@ -335,6 +335,59 @@ fn __zirk_range_iterator<T>(source: Range<T>): Iterator<T> {
     return __ZirkRangeSource<T>(source);
 }
 
+// An `Array`, `List`, `Range` or `Iterator` held where an `Iterable<T>` is
+// expected. The source is shared, and read as `for` reads it.
+
+class __ZirkListIterable<T> implements Iterable<T> {
+    private mut source: List<T>;
+    public construct(source: List<T>) { this.source = source; }
+    public iterator(): Iterator<T> {
+        return __ZirkListSource<T>(this.source, __zirk_version<List<T>>(this.source));
+    }
+}
+
+class __ZirkArrayIterable<T> implements Iterable<T> {
+    private mut source: Array<T>;
+    public construct(source: Array<T>) { this.source = source; }
+    public iterator(): Iterator<T> { return __ZirkArraySource<T>(this.source); }
+}
+
+class __ZirkRangeIterable<T> implements Iterable<T> {
+    private mut source: Range<T>;
+    public construct(source: Range<T>) { this.source = source; }
+    public iterator(): Iterator<T> { return __ZirkRangeSource<T>(this.source); }
+}
+
+// An iterator goes on from where it is, as `for` over it does.
+class __ZirkIteratorIterable<T> implements Iterable<T> {
+    private mut source: Iterator<T>;
+    public construct(source: Iterator<T>) { this.source = source; }
+    public iterator(): Iterator<T> { return this.source; }
+}
+
+// What a spread copies from an `Iterable<T>`.
+fn __zirk_list_of_iterable<T>(source: Iterable<T>): List<T> {
+    mut values = List<T>();
+    for value in source { values.add(value); }
+    return values;
+}
+
+fn __zirk_iterable_of_list<T>(source: List<T>): Iterable<T> {
+    return __ZirkListIterable<T>(source);
+}
+
+fn __zirk_iterable_of_array<T>(source: Array<T>): Iterable<T> {
+    return __ZirkArrayIterable<T>(source);
+}
+
+fn __zirk_iterable_of_range<T>(source: Range<T>): Iterable<T> {
+    return __ZirkRangeIterable<T>(source);
+}
+
+fn __zirk_iterable_of_iterator<T>(source: Iterator<T>): Iterable<T> {
+    return __ZirkIteratorIterable<T>(source);
+}
+
 class __ZirkMap<T, U> implements Iterator<U> {
     private mut source: Iterator<T>;
     private mut transform: Fn(T) => U;
@@ -354,7 +407,7 @@ class __ZirkMap<T, U> implements Iterator<U> {
                 inmut apply = this.transform;
                 return Iteration.Item(apply(value));
             },
-            Iteration.Done => {},
+            Iteration.Done => { },
         }
         this.done = true;
         return Iteration.Done;
@@ -409,7 +462,7 @@ class __ZirkEnumerate<T> implements Iterator<Tuple<UInt64, T>> {
                 this.index = at + 1;
                 return Iteration.Item((at, value));
             },
-            Iteration.Done => {},
+            Iteration.Done => { },
         }
         this.done = true;
         return Iteration.Done;
@@ -435,10 +488,10 @@ class __ZirkZip<T, U> implements Iterator<Tuple<T, U>> {
                 inmut second: Iteration<U> = this.right.next();
                 match second {
                     Iteration.Item(b) => { return Iteration.Item((a, b)); },
-                    Iteration.Done => {},
+                    Iteration.Done => { },
                 }
             },
-            Iteration.Done => {},
+            Iteration.Done => { },
         }
         this.done = true;
         return Iteration.Done;
@@ -472,7 +525,7 @@ class __ZirkChain<T> implements Iterator<T> {
             Iteration.Item(value) => {
                 return Iteration.Item(value);
             },
-            Iteration.Done => {},
+            Iteration.Done => { },
         }
         this.done = true;
         return Iteration.Done;
@@ -531,7 +584,7 @@ class __ZirkTake<T> implements Iterator<T> {
             inmut step: Iteration<T> = this.source.next();
             match step {
                 Iteration.Item(value) => { return Iteration.Item(value); },
-                Iteration.Done => {},
+                Iteration.Done => { },
             }
         }
         this.done = true;
@@ -567,7 +620,7 @@ class __ZirkSkip<T> implements Iterator<T> {
             Iteration.Item(value) => {
                 return Iteration.Item(value);
             },
-            Iteration.Done => {},
+            Iteration.Done => { },
         }
         this.done = true;
         return Iteration.Done;
@@ -593,7 +646,7 @@ class __ZirkTakeWhile<T> implements Iterator<T> {
                 inmut keep = this.predicate;
                 if keep(value) { return Iteration.Item(value); }
             },
-            Iteration.Done => {},
+            Iteration.Done => { },
         }
         this.done = true;
         return Iteration.Done;
@@ -654,7 +707,7 @@ class __ZirkInspect<T> implements Iterator<T> {
                 look(value);
                 return Iteration.Item(value);
             },
-            Iteration.Done => {},
+            Iteration.Done => { },
         }
         this.done = true;
         return Iteration.Done;
@@ -799,11 +852,21 @@ fn __zirk_iter_flatten<T>(source: Iterator<Iterator<T>>): Iterator<T> {
 }
 
 fn __zirk_iter_flatten_list<T>(source: Iterator<List<T>>): Iterator<T> {
-    return __ZirkFlatten<T>(__ZirkMap<List<T>, Iterator<T>>(source, (inner: List<T>): Iterator<T> => __zirk_list_iterator<T>(inner)));
+    return __ZirkFlatten<T>(
+        __ZirkMap<List<T>, Iterator<T>>(
+        source,
+        (inner: List<T>): Iterator<T> => __zirk_list_iterator<T>(inner),
+    ),
+    );
 }
 
 fn __zirk_iter_flatten_array<T>(source: Iterator<Array<T>>): Iterator<T> {
-    return __ZirkFlatten<T>(__ZirkMap<Array<T>, Iterator<T>>(source, (inner: Array<T>): Iterator<T> => __zirk_array_iterator<T>(inner)));
+    return __ZirkFlatten<T>(
+        __ZirkMap<Array<T>, Iterator<T>>(
+        source,
+        (inner: Array<T>): Iterator<T> => __zirk_array_iterator<T>(inner),
+    ),
+    );
 }
 
 fn __zirk_iter_flat_map<T, U>(source: Iterator<T>, transform: Fn(T) => Iterator<U>): Iterator<U> {
@@ -814,7 +877,10 @@ fn __zirk_iter_flat_map_list<T, U>(source: Iterator<T>, transform: Fn(T) => List
     return __zirk_iter_flatten_list<U>(__ZirkMap<T, List<U>>(source, transform));
 }
 
-fn __zirk_iter_flat_map_array<T, U>(source: Iterator<T>, transform: Fn(T) => Array<U>): Iterator<U> {
+fn __zirk_iter_flat_map_array<T, U>(
+    source: Iterator<T>,
+    transform: Fn(T) => Array<U>,
+): Iterator<U> {
     return __zirk_iter_flatten_array<U>(__ZirkMap<T, Array<U>>(source, transform));
 }
 
@@ -922,13 +988,16 @@ fn __zirk_iter_fold<T, U>(source: Iterator<T>, initial: U, combine: Fn(U, T) => 
     return total;
 }
 
-fn __zirk_iter_reduce<T>(source: Iterator<T>, combine: Fn(T, T) => T): Result<T, EmptyIterationError> {
+fn __zirk_iter_reduce<T>(
+    source: Iterator<T>,
+    combine: Fn(T, T) => T,
+): Result<T, EmptyIterationError> {
     inmut head: Iteration<T> = source.next();
     match head {
         Iteration.Item(first) => {
             return Result.Ok(__zirk_iter_fold<T, T>(source, first, combine));
         },
-        Iteration.Done => {},
+        Iteration.Done => { },
     }
     return Result.Error(EmptyIterationError("reduce of an empty iterator needs an initial value"));
 }
@@ -1020,7 +1089,10 @@ fn __zirk_iter_sum<T>(source: Iterator<T>): T {
         inmut step: Iteration<T> = source.next();
         match step {
             Iteration.Item(value) => {
-                if total.length == 0 { total.add(value); } else { total[0] = __zirk_add<T>(total[0], value); }
+                if total.length == 0 { total.add(value); } else { total[0] = __zirk_add<T>(
+                        total[0],
+                        value,
+                    ); }
             },
             Iteration.Done => { break; },
         }
@@ -1063,7 +1135,7 @@ fn __zirk_iter_first<T>(source: Iterator<T>): T? {
     inmut step: Iteration<T> = source.next();
     match step {
         Iteration.Item(value) => { return value; },
-        Iteration.Done => {},
+        Iteration.Done => { },
     }
     return null;
 }
@@ -1098,7 +1170,10 @@ fn __zirk_iter_nth<T>(source: Iterator<T>, index: Int64): T? {
     return null;
 }
 
-fn __zirk_iter_partition<T>(source: Iterator<T>, predicate: Fn(T) => Boolean): Tuple<List<T>, List<T>> {
+fn __zirk_iter_partition<T>(
+    source: Iterator<T>,
+    predicate: Fn(T) => Boolean,
+): Tuple<List<T>, List<T>> {
     mut matching: List<T> = List();
     mut rest: List<T> = List();
     while true {
@@ -1138,7 +1213,10 @@ fn __zirk_iter_group_by<T, K>(source: Iterator<T>, key: Fn(T) => K): Map<K, List
     return groups;
 }
 
-fn __zirk_iter_zip_exact<T, U>(source: Iterator<T>, other: Iterator<U>): Result<List<Tuple<T, U>>, UnequalLengthError> {
+fn __zirk_iter_zip_exact<T, U>(
+    source: Iterator<T>,
+    other: Iterator<U>,
+): Result<List<Tuple<T, U>>, UnequalLengthError> {
     mut pairs: List<Tuple<T, U>> = List();
     while true {
         inmut first: Iteration<T> = source.next();
@@ -1481,12 +1559,12 @@ fn __zirk_set_clone<T>(source: Set<T>): Set<T> {
     return __zirk_iter_to_set<T>(__zirk_set_iterator<T>(source));
 }
 
-fn __zirk_map_to_list<K, V>(source: Map<K, V>): List<Tuple<K, V >> {
-    return __zirk_iter_to_list<Tuple<K, V >>(__zirk_map_iterator<K, V>(source));
+fn __zirk_map_to_list<K, V>(source: Map<K, V>): List<Tuple<K, V>> {
+    return __zirk_iter_to_list<Tuple<K, V>>(__zirk_map_iterator<K, V>(source));
 }
 
-fn __zirk_map_to_array<K, V>(source: Map<K, V>): Array<Tuple<K, V >> {
-    return __zirk_iter_to_array<Tuple<K, V >>(__zirk_map_iterator<K, V>(source));
+fn __zirk_map_to_array<K, V>(source: Map<K, V>): Array<Tuple<K, V>> {
+    return __zirk_iter_to_array<Tuple<K, V>>(__zirk_map_iterator<K, V>(source));
 }
 
 fn __zirk_map_filter<K, V>(source: Map<K, V>, predicate: Fn(K, V) => Boolean): Map<K, V> {
@@ -1543,7 +1621,12 @@ class __ZirkListView<T> implements Iterable<T> {
 
     public iterator(): Iterator<T> {
         this.check();
-        return __ZirkListViewSource<T>(this.source, this.version, this.start, this.start + this.length);
+        return __ZirkListViewSource<T>(
+            this.source,
+            this.version,
+            this.start,
+            this.start + this.length,
+        );
     }
 
     public to_list(): List<T> {
@@ -1602,7 +1685,9 @@ class __ZirkListWindows<T> implements Iterator<__ZirkListView<T>> {
         if this.start + this.size > Int64(this.source.length) { return Iteration.Done; }
         inmut at: Int64 = this.start;
         this.start = at + 1;
-        return Iteration.Item(__ZirkListView<T>(this.source, this.version, UInt64(at), UInt64(this.size)));
+        return Iteration.Item(
+            __ZirkListView<T>(this.source, this.version, UInt64(at), UInt64(this.size)),
+        );
     }
 }
 
@@ -1610,7 +1695,12 @@ fn __zirk_list_view<T>(source: List<T>, start: Int64, end: Int64): __ZirkListVie
     if start < 0 || end < start || end > Int64(source.length) {
         __zirk_fail_argument("view bounds are out of range");
     }
-    return __ZirkListView<T>(source, __zirk_version<List<T>>(source), UInt64(start), UInt64(end - start));
+    return __ZirkListView<T>(
+        source,
+        __zirk_version<List<T>>(source),
+        UInt64(start),
+        UInt64(end - start),
+    );
 }
 
 fn __zirk_list_windows_view<T>(source: List<T>, size: Int64): Iterator<__ZirkListView<T>> {
@@ -1732,23 +1822,33 @@ fn __zirk_list_position<T>(source: List<T>, predicate: Fn(T) => Boolean): UInt64
 }
 
 fn __zirk_list_flat_map_list<T, U>(source: List<T>, transform: Fn(T) => List<U>): List<U> {
-    return __zirk_iter_to_list<U>(__zirk_iter_flat_map_list<T, U>(__zirk_list_iterator<T>(source), transform));
+    return __zirk_iter_to_list<U>(
+        __zirk_iter_flat_map_list<T, U>(__zirk_list_iterator<T>(source), transform),
+    );
 }
 
 fn __zirk_list_flat_map_array<T, U>(source: List<T>, transform: Fn(T) => Array<U>): List<U> {
-    return __zirk_iter_to_list<U>(__zirk_iter_flat_map_array<T, U>(__zirk_list_iterator<T>(source), transform));
+    return __zirk_iter_to_list<U>(
+        __zirk_iter_flat_map_array<T, U>(__zirk_list_iterator<T>(source), transform),
+    );
 }
 
 fn __zirk_list_zip_list<T, U>(source: List<T>, other: List<U>): List<Tuple<T, U>> {
-    return __zirk_iter_to_list<Tuple<T, U>>(__zirk_iter_zip<T, U>(__zirk_list_iterator<T>(source), __zirk_list_iterator<U>(other)));
+    return __zirk_iter_to_list<Tuple<T, U>>(
+        __zirk_iter_zip<T, U>(__zirk_list_iterator<T>(source), __zirk_list_iterator<U>(other)),
+    );
 }
 
 fn __zirk_list_zip_array<T, U>(source: List<T>, other: Array<U>): List<Tuple<T, U>> {
-    return __zirk_iter_to_list<Tuple<T, U>>(__zirk_iter_zip<T, U>(__zirk_list_iterator<T>(source), __zirk_array_iterator<U>(other)));
+    return __zirk_iter_to_list<Tuple<T, U>>(
+        __zirk_iter_zip<T, U>(__zirk_list_iterator<T>(source), __zirk_array_iterator<U>(other)),
+    );
 }
 
 fn __zirk_list_zip_range<T, U>(source: List<T>, other: Range<U>): List<Tuple<T, U>> {
-    return __zirk_iter_to_list<Tuple<T, U>>(__zirk_iter_zip<T, U>(__zirk_list_iterator<T>(source), __zirk_range_iterator<U>(other)));
+    return __zirk_iter_to_list<Tuple<T, U>>(
+        __zirk_iter_zip<T, U>(__zirk_list_iterator<T>(source), __zirk_range_iterator<U>(other)),
+    );
 }
 
 fn __zirk_array_take<T>(source: Array<T>, count: Int64): Array<T> {
@@ -1776,23 +1876,33 @@ fn __zirk_array_position<T>(source: Array<T>, predicate: Fn(T) => Boolean): UInt
 }
 
 fn __zirk_array_flat_map_list<T, U>(source: Array<T>, transform: Fn(T) => List<U>): Array<U> {
-    return __zirk_iter_to_array<U>(__zirk_iter_flat_map_list<T, U>(__zirk_array_iterator<T>(source), transform));
+    return __zirk_iter_to_array<U>(
+        __zirk_iter_flat_map_list<T, U>(__zirk_array_iterator<T>(source), transform),
+    );
 }
 
 fn __zirk_array_flat_map_array<T, U>(source: Array<T>, transform: Fn(T) => Array<U>): Array<U> {
-    return __zirk_iter_to_array<U>(__zirk_iter_flat_map_array<T, U>(__zirk_array_iterator<T>(source), transform));
+    return __zirk_iter_to_array<U>(
+        __zirk_iter_flat_map_array<T, U>(__zirk_array_iterator<T>(source), transform),
+    );
 }
 
 fn __zirk_array_zip_list<T, U>(source: Array<T>, other: List<U>): Array<Tuple<T, U>> {
-    return __zirk_iter_to_array<Tuple<T, U>>(__zirk_iter_zip<T, U>(__zirk_array_iterator<T>(source), __zirk_list_iterator<U>(other)));
+    return __zirk_iter_to_array<Tuple<T, U>>(
+        __zirk_iter_zip<T, U>(__zirk_array_iterator<T>(source), __zirk_list_iterator<U>(other)),
+    );
 }
 
 fn __zirk_array_zip_array<T, U>(source: Array<T>, other: Array<U>): Array<Tuple<T, U>> {
-    return __zirk_iter_to_array<Tuple<T, U>>(__zirk_iter_zip<T, U>(__zirk_array_iterator<T>(source), __zirk_array_iterator<U>(other)));
+    return __zirk_iter_to_array<Tuple<T, U>>(
+        __zirk_iter_zip<T, U>(__zirk_array_iterator<T>(source), __zirk_array_iterator<U>(other)),
+    );
 }
 
 fn __zirk_array_zip_range<T, U>(source: Array<T>, other: Range<U>): Array<Tuple<T, U>> {
-    return __zirk_iter_to_array<Tuple<T, U>>(__zirk_iter_zip<T, U>(__zirk_array_iterator<T>(source), __zirk_range_iterator<U>(other)));
+    return __zirk_iter_to_array<Tuple<T, U>>(
+        __zirk_iter_zip<T, U>(__zirk_array_iterator<T>(source), __zirk_range_iterator<U>(other)),
+    );
 }
 
 fn __zirk_range_take<T>(source: Range<T>, count: Int64): List<T> {
@@ -1820,30 +1930,43 @@ fn __zirk_range_position<T>(source: Range<T>, predicate: Fn(T) => Boolean): UInt
 }
 
 fn __zirk_range_flat_map_list<T, U>(source: Range<T>, transform: Fn(T) => List<U>): List<U> {
-    return __zirk_iter_to_list<U>(__zirk_iter_flat_map_list<T, U>(__zirk_range_iterator<T>(source), transform));
+    return __zirk_iter_to_list<U>(
+        __zirk_iter_flat_map_list<T, U>(__zirk_range_iterator<T>(source), transform),
+    );
 }
 
 fn __zirk_range_flat_map_array<T, U>(source: Range<T>, transform: Fn(T) => Array<U>): List<U> {
-    return __zirk_iter_to_list<U>(__zirk_iter_flat_map_array<T, U>(__zirk_range_iterator<T>(source), transform));
+    return __zirk_iter_to_list<U>(
+        __zirk_iter_flat_map_array<T, U>(__zirk_range_iterator<T>(source), transform),
+    );
 }
 
 fn __zirk_range_zip_list<T, U>(source: Range<T>, other: List<U>): List<Tuple<T, U>> {
-    return __zirk_iter_to_list<Tuple<T, U>>(__zirk_iter_zip<T, U>(__zirk_range_iterator<T>(source), __zirk_list_iterator<U>(other)));
+    return __zirk_iter_to_list<Tuple<T, U>>(
+        __zirk_iter_zip<T, U>(__zirk_range_iterator<T>(source), __zirk_list_iterator<U>(other)),
+    );
 }
 
 fn __zirk_range_zip_array<T, U>(source: Range<T>, other: Array<U>): List<Tuple<T, U>> {
-    return __zirk_iter_to_list<Tuple<T, U>>(__zirk_iter_zip<T, U>(__zirk_range_iterator<T>(source), __zirk_array_iterator<U>(other)));
+    return __zirk_iter_to_list<Tuple<T, U>>(
+        __zirk_iter_zip<T, U>(__zirk_range_iterator<T>(source), __zirk_array_iterator<U>(other)),
+    );
 }
 
 fn __zirk_range_zip_range<T, U>(source: Range<T>, other: Range<U>): List<Tuple<T, U>> {
-    return __zirk_iter_to_list<Tuple<T, U>>(__zirk_iter_zip<T, U>(__zirk_range_iterator<T>(source), __zirk_range_iterator<U>(other)));
+    return __zirk_iter_to_list<Tuple<T, U>>(
+        __zirk_iter_zip<T, U>(__zirk_range_iterator<T>(source), __zirk_range_iterator<U>(other)),
+    );
 }
 
 fn __zirk_iter_zip_list<T, U>(source: Iterator<T>, other: List<U>): Iterator<Tuple<T, U>> {
     return __zirk_iter_zip<T, U>(source, __zirk_list_iterator<U>(other));
 }
 
-fn __zirk_iter_zip_exact_list<T, U>(source: Iterator<T>, other: List<U>): Result<List<Tuple<T, U>>, UnequalLengthError> {
+fn __zirk_iter_zip_exact_list<T, U>(
+    source: Iterator<T>,
+    other: List<U>,
+): Result<List<Tuple<T, U>>, UnequalLengthError> {
     return __zirk_iter_zip_exact<T, U>(source, __zirk_list_iterator<U>(other));
 }
 
@@ -1855,7 +1978,10 @@ fn __zirk_iter_zip_array<T, U>(source: Iterator<T>, other: Array<U>): Iterator<T
     return __zirk_iter_zip<T, U>(source, __zirk_array_iterator<U>(other));
 }
 
-fn __zirk_iter_zip_exact_array<T, U>(source: Iterator<T>, other: Array<U>): Result<List<Tuple<T, U>>, UnequalLengthError> {
+fn __zirk_iter_zip_exact_array<T, U>(
+    source: Iterator<T>,
+    other: Array<U>,
+): Result<List<Tuple<T, U>>, UnequalLengthError> {
     return __zirk_iter_zip_exact<T, U>(source, __zirk_array_iterator<U>(other));
 }
 
@@ -1867,7 +1993,10 @@ fn __zirk_iter_zip_range<T, U>(source: Iterator<T>, other: Range<U>): Iterator<T
     return __zirk_iter_zip<T, U>(source, __zirk_range_iterator<U>(other));
 }
 
-fn __zirk_iter_zip_exact_range<T, U>(source: Iterator<T>, other: Range<U>): Result<List<Tuple<T, U>>, UnequalLengthError> {
+fn __zirk_iter_zip_exact_range<T, U>(
+    source: Iterator<T>,
+    other: Range<U>,
+): Result<List<Tuple<T, U>>, UnequalLengthError> {
     return __zirk_iter_zip_exact<T, U>(source, __zirk_range_iterator<U>(other));
 }
 
@@ -2033,7 +2162,12 @@ class __ZirkDequeView<T> implements Iterable<T> {
 
     public iterator(): Iterator<T> {
         this.check();
-        return __ZirkDequeViewSource<T>(this.source, this.version, this.start, this.start + this.length);
+        return __ZirkDequeViewSource<T>(
+            this.source,
+            this.version,
+            this.start,
+            this.start + this.length,
+        );
     }
 
     public to_list(): List<T> {
@@ -2092,10 +2226,16 @@ class __ZirkDequeWindows<T> implements Iterator<__ZirkDequeView<T>> {
         if this.start + this.size > Int64(this.source.length) { return Iteration.Done; }
         inmut at: Int64 = this.start;
         this.start = at + 1;
-        return Iteration.Item(__ZirkDequeView<T>(this.source, this.version, UInt64(at), UInt64(this.size)));
+        return Iteration.Item(
+            __ZirkDequeView<T>(this.source, this.version, UInt64(at), UInt64(this.size)),
+        );
     }
 }
 
 fn __zirk_deque_windows_view<T>(source: Deque<T>, size: Int64): Iterator<__ZirkDequeView<T>> {
-    return __ZirkDequeWindows<T>(source, __zirk_version<Deque<T>>(source), __zirk_size_argument(size));
+    return __ZirkDequeWindows<T>(
+        source,
+        __zirk_version<Deque<T>>(source),
+        __zirk_size_argument(size),
+    );
 }

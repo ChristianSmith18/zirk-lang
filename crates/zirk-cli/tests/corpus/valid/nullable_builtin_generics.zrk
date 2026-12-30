@@ -32,7 +32,7 @@ fn main(): Void {
     mut box = Box();
     stdout.println("{box.items == null} {box.pair?.length}");
     box.items = some;
-    box.pair =(1, "a");
+    box.pair = (1, "a");
     stdout.println("{box.items?.length} {box.pair == null}");
     mut t = box.pair;
     if t != null { stdout.println("{t[0]} {t[1]}"); }

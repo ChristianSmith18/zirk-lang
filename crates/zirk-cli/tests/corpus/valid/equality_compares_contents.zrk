@@ -39,7 +39,7 @@ fn main(): Void {
     inmut one_three: Span = { lo: 1, hi: 3 };
     say(Shape.Path("p", one_two) == Shape.Path("p", one_two));
     say(Shape.Path("p", one_two) == Shape.Path("p", one_three));
-    say((here, "a") ==(there, "a"));
+    say((here, "a") == (there, "a"));
 
     // `contains` compares elements as `==` does.
     mut paths: List<Shape> = List(Shape.Path("p", one_two));
@@ -55,13 +55,13 @@ fn main(): Void {
     say(holes == full);
     inmut zero: Float64 = 0.0;
     inmut minus: Float64 = -0.0;
-    say((zero, 1) ==(minus, 1));
-    inmut decimals =(1.50, 2);
-    inmut same_value =(1.5, 2);
+    say((zero, 1) == (minus, 1));
+    inmut decimals = (1.50, 2);
+    inmut same_value = (1.5, 2);
     say(decimals == same_value);
 
     // Members that are class references compare with `_equals`.
-    say((Id(1), 2) ==(Id(1), 2));
+    say((Id(1), 2) == (Id(1), 2));
 
     // Through type parameters.
     say(same(one_two, one_two));

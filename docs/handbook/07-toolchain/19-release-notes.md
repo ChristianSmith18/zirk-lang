@@ -2,6 +2,143 @@
 
 ## Unreleased
 
+### Changes existing programs may notice
+
+Errors and nullability:
+
+- A collection operation such as `map`, `filter`, or `sort_by` throws what the
+  function it is given can throw. Handle or declare it at that call.
+- An implementation throws only what its contract method declares.
+- A class that implements `Throwable` or extends `RuntimeError` defines
+  `message`, `code`, `cause`, and `stack_trace`.
+- Nullable built-in values are checked for `null` before use, and a narrowing
+  that a loop turn, a handler, or `finally` can undo no longer holds there.
+- An index, slice, or insertion out of range is a catchable error. A slice with
+  a step of zero raises `InvalidStepError`.
+- An uncaught error names its class and message.
+
+Classes and collections:
+
+- `clone()` on a collection is deep. A class can be cloned only when all its
+  subclasses can, and `clone()` returns its own type.
+- The default text and JSON of a class show only its public fields, and a cycle
+  prints `<cycle>`.
+- `sum()` raises `ArithmeticOverflowError` when a total does not fit the element
+  type, where it gave a wrapped number. `.parallel.sum()` raises it when the final
+  total does not fit.
+- Sorts are stable and work on a copy, so a comparison that throws leaves the
+  collection as it was.
+- Adjacent string literals are rejected; join them with `+`.
+- Addresses, ports, paths, DNS records, and the errors of the library print their
+  own text, such as `10.0.0.1`, where they printed only a class name.
+- A write to a static field, or a change to a collection held in one, is an
+  error: the field held no state, so the write was lost.
+- A default value cannot name a parameter of its own callable.
+- A default value uses the names of the place that declares it, whatever the
+  caller has under the same name.
+- An operator method is chosen by the class of the left object, as every other
+  method is.
+- Closures that capture different values can share a local, a field, a collection,
+  or a return type. One that captures a value that cannot be cloned cannot.
+- A generic function, method, or trait default forwards its type arguments to any
+  other. A cycle of calls that enlarges them at each step is an error.
+- A local class cannot use the locals of the function around it; pass them to its
+  constructor.
+- `make().text` runs `make()` once, as does `make().count += 1` and
+  `list[next()] += 1` with each part of the place. They ran twice.
+- A value of a contract, or of a type parameter bound to one, gives access to the
+  members the contract inherits.
+
+Concurrency:
+
+- What a `parallel` region, a `.parallel` operation, `Parallel.each`, or
+  `Thread.run` captures is immutable inside it. Plain lists and texts need no
+  annotation: only a write that another task could observe is an error.
+- The functions, methods, and callbacks that a `parallel` region, a `.parallel`
+  operation, `Parallel.each`, or `Thread.run` calls follow the rules of code
+  written there. Channel operations, waits, and `spawn` need a task.
+- `parallel` and `concurrent` are accepted as file-level statements.
+- `Mutex` and `RwLock` may cross `spawn`, not `Thread.run` or `parallel`.
+- `Timer.after` and `Timer.every`, like `spawn`, are written inside a
+  `concurrent` block or in the top-level statements of the entry file.
+- What a task throws is caught in a `try` around its `concurrent` block, or
+  declared with `throws`. Each `construct` declares what the initializers of the
+  fields throw, and the initializer of a static field throws nothing.
+- An exception thrown by a statement of a `concurrent` block cancels its branches
+  and waits for their cleanup before it leaves; `return`, `break` and `continue`
+  wait for the branches.
+- A program whose tasks can never be woken ends with status 70 and a line that
+  says how many tasks wait and on what, instead of aborting.
+- An error a service or a detached task does not handle is always reported, with
+  its class and message. A service that returns while nothing is stopping it
+  counts as failed.
+- A handle that a `concurrent` block binds can be waited for or cancelled after
+  the block. Waiting for it, or transferring a resource, in a loop turn that may
+  run again is an error.
+
+Fixed arrays:
+
+- `T[n]` is a type that knows its length. A shorter array taken where `T[n]` is
+  declared is copied into a new one of `n` elements, the rest holding the
+  default of `T`; the compiler warns (`W0498`) where it can tell the lengths
+  apart. A longer one is an error: a diagnostic, or `IndexOutOfBoundsError`
+  where the length is known only as the program runs.
+- A fixed array that may be absent is written `T[n]?`.
+- `Array<T>(n)` and `T[n]` without a value need an element type with a default.
+
+Commands and permissions:
+
+- A standalone script holds its own approvals, copying over an existing file
+  asks for approval, and a permission nobody can be asked about, because standard
+  error is redirected, is denied.
+- `zirk check`, `zirk-check`, and `zirk build` without a file use the entry of
+  the project.
+- `zirk generate` does not write into a folder that holds other content.
+- A program whose `main` is declared and never called is reported as `W0467`.
+- Importing `print` or `println` from `std.io` is reported at the import; import
+  them from `std.io::stdout`.
+- A second interrupt ends a program that is still shutting down.
+- Programs for macOS on ARM need an M1 or later.
+- `zirk package create` and `zirk publish` warn about a dependency named by a
+  path, which does not travel with the package. `zirk install` refuses a package
+  that names a directory it cannot reach.
+- A `.zpkg` built by an earlier version is refused; build the package again.
+
+### Added
+
+- `std.process`, `std.sync`, `std.system`, `std.testing` with `zirk test` and
+  `zirk bench`, and type identity in `std.reflect`.
+- Printing a URL, an HTTP request, or a response leaves out its query values,
+  user information, headers, and body.
+- Lazy iterators and the full sequence, set, and map operations. An `Array`,
+  `List`, `Range`, or `Iterator` is accepted where `Iterable<T>` is expected, and
+  a generic class may hold `Array`, `List`, `Set`, and `Map` fields of its type
+  parameters.
+- The pipe operator: `value |> step(argument)`.
+- `Ok()` builds and matches a `Result` whose success is `Void`.
+- `value as Shape` takes a class value up to a contract it implements, and a
+  contract value is accepted where a contract it implements is expected. An
+  object literal typed as a contract must provide the inherited members too.
+- A lambda may omit the types that its context gives:
+  `list.map((x) => x * 2)`.
+- The formatter and the language server format a range of a file.
+- The formatter puts a space between an operator and a parenthesis, gives a
+  one-line body its own lines when it does not fit, and never changes the text
+  of a literal.
+- `spawn` names a method where a member name is expected.
+- An installable folder for macOS with the compiler and its library.
+- The debugger starts at the first statement of the file.
+- Building the same source twice writes the same object files.
+
+### Performance
+
+- A finished task gives its memory back at once: starting and joining tasks in
+  large numbers takes a small fraction of the time and memory it took.
+- With `--release`, a recursive sort of an `Array` of 32- or 64-bit numbers is
+  about 20% faster when the values are in no order and few repeat.
+- Loops over arrays and lists, integer arithmetic, and field access compile to
+  much shorter machine code, with overflow and index checks in place.
+
 ### Type algebra and narrowing
 
 - Added recursive n-ary unions and intersections, canonical singleton values,

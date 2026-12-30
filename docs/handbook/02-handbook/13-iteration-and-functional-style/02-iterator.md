@@ -6,8 +6,11 @@ Consumers must respect whether iteration can fail, block, or be cancelled. Concu
 
 Completion is explicit and cannot be confused with a nullable item:
 
+These are the language's own declarations, shown for reference; a program does
+not declare them again.
+
 ```zirk
-enum Iteration<T> { Item(T), Done }
+enum Iteration<T> { Item(value: T), Done }
 
 contract Iterator<out T> {
     next(): Iteration<T>;

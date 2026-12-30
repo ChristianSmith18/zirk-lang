@@ -437,6 +437,35 @@ pub fn run_frontend_ide_with_overlay_cancellable(
     })
 }
 
+/// The manifest that `command`, given no source file, works on: the nearest
+/// `.zkinit` from `start`, with the kind of project it declares.
+pub fn project_manifest(
+    command: &str,
+    start: &Path,
+) -> Result<(PathBuf, crate::project::ProjectKind), Box<zirk_diagnostics::Diagnostic>> {
+    let invalid = |message: String, cause: String, help: &str| {
+        zirk_diagnostics::Diagnostic::error(crate::codes::INVALID_PROJECT, message)
+            .with_cause(cause)
+            .with_help(help)
+            .boxed()
+    };
+    let Some(manifest_path) = crate::project::discover(start) else {
+        return Err(invalid(
+            format!("pathless `{command}` requires an application `.zkinit` entry"),
+            "no project manifest was found from the current directory".to_string(),
+            "run `zirk init` or provide an explicit source path",
+        ));
+    };
+    match crate::project::read_manifest(&manifest_path) {
+        Ok(manifest) => Ok((manifest_path, manifest.kind)),
+        Err(error) => Err(invalid(
+            "could not read the project manifest".to_string(),
+            error.to_string(),
+            "repair `.zkinit` or run `zirk migrate --check`",
+        )),
+    }
+}
+
 fn load_target(path: &Path, sink: &mut DiagnosticSink) -> Option<crate::modules::Crate> {
     if path.is_dir() || path.file_name().is_some_and(|name| name == ".zkinit") {
         crate::modules::load_project(path, sink)
@@ -3076,53 +3105,17 @@ fn merge(loaded: &mut crate::modules::Crate, sink: &mut DiagnosticSink) -> zirk_
         if !unit.program.body.is_empty()
             && !loaded.type_only_files.contains(&unit.program.span.file)
         {
-            let name = format!("$zirk.module.{}", unit.program.span.file.0);
-            let span = unit.program.span;
-            program.functions.push(zirk_ast::FnDecl {
-                name: zirk_ast::Ident::new(name.clone(), span),
-                type_params: Vec::new(),
-                params: Vec::new(),
-                decorators: Vec::new(),
-                return_type: Some(zirk_ast::TypeRef::new("Void", span)),
-                throws: None,
-                body: zirk_ast::Block {
-                    statements: unit.program.body.clone(),
-                    span,
-                },
-                shared: true,
-                is_unsafe: false,
-                is_const: false,
-                span,
-            });
-            initializer_calls.push(zirk_ast::Stmt::Expr(zirk_ast::ExprStmt {
-                expr: zirk_ast::Expr::Call(zirk_ast::CallExpr {
-                    callee: Box::new(zirk_ast::Expr::Path(zirk_ast::Ident::new(name, span))),
-                    type_args: Vec::new(),
-                    args: Vec::new(),
-                    span,
-                }),
-                span,
-            }));
+            let (function, call) =
+                zirk_ast::module_initializer(unit.program.body.clone(), unit.program.span);
+            program.functions.push(function);
+            initializer_calls.push(call);
         }
     }
 
     let entry_span = loaded.sources.entry().span(0, 0);
-    program.functions.push(zirk_ast::FnDecl {
-        name: zirk_ast::Ident::new(zirk_ast::GENERATED_ENTRYPOINT, entry_span),
-        type_params: Vec::new(),
-        params: Vec::new(),
-        decorators: Vec::new(),
-        return_type: Some(zirk_ast::TypeRef::new("Void", entry_span)),
-        throws: None,
-        body: zirk_ast::Block {
-            statements: initializer_calls,
-            span: entry_span,
-        },
-        shared: false,
-        is_unsafe: false,
-        is_const: false,
-        span: entry_span,
-    });
+    program
+        .functions
+        .push(zirk_ast::entry_point(initializer_calls, entry_span));
 
     append_project_global_defaults(loaded, &mut program, sink);
 

@@ -18,7 +18,9 @@ share fn read_char(): ReadResult<Char> { return ReadResult.End; }
 
 share fn read_bytes(max: UInt64): ReadResult<Array<Byte>> { return ReadResult.End; }
 
-share fn read_exact(count: UInt64): Result<Array<Byte>, IoError> { return Error(IoError.EndOfStream); }
+share fn read_exact(count: UInt64): Result<Array<Byte>, IoError> {
+    return Error(IoError.EndOfStream);
+}
 
 // The suspending forms wait without blocking other tasks. They share one
 // buffer with the forms above and are answered in request order. Input that
@@ -37,4 +39,6 @@ share fn read_char_async(): ReadResult<Char> { return ReadResult.End; }
 
 share fn read_bytes_async(max: UInt64): ReadResult<Array<Byte>> { return ReadResult.End; }
 
-share fn read_exact_async(count: UInt64): Result<Array<Byte>, IoError> { return Error(IoError.EndOfStream); }
+share fn read_exact_async(count: UInt64): Result<Array<Byte>, IoError> {
+    return Error(IoError.EndOfStream);
+}

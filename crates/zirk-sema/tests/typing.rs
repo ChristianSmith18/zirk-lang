@@ -470,7 +470,14 @@ fn bundled_standard_modules(sources: &mut SourceMap, sink: &mut DiagnosticSink) 
     ]
     .into_iter()
     .map(|(name, source)| {
-        let file = sources.add(SourceFile::new(format!("std.io/{name}.zrk"), source));
+        let mut file = SourceFile::new(format!("std.io/{name}.zrk"), source);
+        file.set_identity(zirk_diagnostics::SourceIdentity {
+            package: "std.io".into(),
+            canonical_module_path: name.into(),
+            written_path: format!("std.io/{name}.zrk"),
+            package_root: "std.io".into(),
+        });
+        let file = sources.add(file);
         let tokens = tokenize(sources.file(file), sink);
         let body = parse(sources.file(file), &tokens, sink);
         ModuleDecl {
@@ -536,7 +543,13 @@ fn suspension_summary(source_text: &str, function_name: &str) -> zirk_sema::Effe
     let source = sources.entry();
     let mut sink = DiagnosticSink::new();
     let tokens = tokenize(source, &mut sink);
-    let program = parse(source, &tokens, &mut sink);
+    let mut program = parse(source, &tokens, &mut sink);
+    let body = std::mem::take(&mut program.body);
+    if !body.is_empty() {
+        program
+            .functions
+            .push(zirk_ast::entry_point(body, program.span));
+    }
     let function = program
         .functions
         .iter()
@@ -599,20 +612,20 @@ fn suspension_summary_tracks_timer_callback_separately_from_registration() {
     let source_text = "extern \"C\" fn host_wait(): Void;\n\
                       fn pause(): Void { Timer.sleep(1s); }\n\
                       fn block(): Void { unsafe { commit { host_wait(); } } }\n\
-                      fn schedule(): Void { Timer.after(1s, (): Void => { }); }\n\
+                      fn schedule(): Void { concurrent { _ = Timer.after(1s, (): Void => { }); } }\n\
                       fn transitively_effectful(): Void { pause(); block(); schedule(); }\n\
-                      fn main(): Void { Timer.after(1s, (): Void => transitively_effectful()); }";
+                      Timer.after(1s, (): Void => transitively_effectful());";
     let mut sources = SourceMap::new();
     sources.add(SourceFile::new("suspension.zrk", source_text));
     let source = sources.entry();
     let mut sink = DiagnosticSink::new();
     let tokens = tokenize(source, &mut sink);
-    let program = parse(source, &tokens, &mut sink);
-    let main = program
+    let mut program = parse(source, &tokens, &mut sink);
+    let body = std::mem::take(&mut program.body);
+    program
         .functions
-        .iter()
-        .find(|function| function.name.name == "main")
-        .unwrap();
+        .push(zirk_ast::entry_point(body, program.span));
+    let main = program.functions.last().expect("pushed above");
     let main_span = main.name.span;
     let callback_span = main
         .body
@@ -643,8 +656,8 @@ fn suspension_summary_tracks_timer_callback_separately_from_registration() {
 
 #[test]
 fn suspension_summary_does_not_treat_timer_registration_as_a_wait() {
-    let source = "fn main(): Void { Timer.after(1s, (): Void => { }); }";
-    let main = suspension_summary(source, "main");
+    let source = "Timer.after(1s, (): Void => { });";
+    let main = suspension_summary(source, zirk_ast::GENERATED_ENTRYPOINT);
     assert!(!main.may_suspend);
     assert!(!main.may_block);
     assert!(main.complete);
@@ -795,7 +808,7 @@ fn thread_run_rejects_callable_values_without_a_known_summary() {
 fn thread_run_checks_capture_and_result_ownership() {
     let captured = rejected_body(
         "mut rows: List<Int32> = [1];
-         Thread.run((): Int32 => rows[0]);",
+         Thread.run((): Void => { rows.add(2); });",
     );
     assert!(
         captured.contains("E0430") || captured.contains("mutable alias"),
@@ -1026,9 +1039,11 @@ fn valid_job_spawn_wait_and_timer_static_members() {
              inmut value: Int32 = h.wait();\n\
            }\n\
            Timer.sleep(1s);\n\
-           inmut later: Job<Int32> = Timer.after(1s, (): Int32 => 9);\n\
+           concurrent {\n\
+             inmut later: Job<Int32> = Timer.after(1s, (): Int32 => 9);\n\
+             _ = Timer.every(1s, (): Void => { });\n\
+           }\n\
            inmut answer: Int32 = later.wait();\n\
-           Timer.every(1s, (): Void => { });\n\
          }",
     );
 }
@@ -1303,6 +1318,185 @@ fn invalid_unused_job_handle_is_diagnosed() {
          }",
     );
     assert!(output.contains(codes::UNUSED_JOB.as_str()), "{output}");
+}
+
+#[test]
+fn valid_job_handle_waited_or_cancelled_after_its_block() {
+    accepted(
+        "fn work(): Int32 { return 1; }\n\
+         fn main(): Void {\n\
+           concurrent {\n\
+             inmut job = spawn work();\n\
+             inmut other = spawn work();\n\
+             inmut dropped = spawn work();\n\
+           }\n\
+           inmut value: Int32 = job.wait();\n\
+           other.cancel();\n\
+           _ = dropped;\n\
+         }",
+    );
+}
+
+#[test]
+fn invalid_job_handle_unused_after_its_block() {
+    let output = rejected(
+        "fn work(): Int32 { return 1; }\n\
+         fn main(): Void {\n\
+           if true {\n\
+             concurrent {\n\
+               inmut job = spawn work();\n\
+             }\n\
+             inmut other = 1;\n\
+           }\n\
+         }",
+    );
+    assert!(output.contains(codes::UNUSED_JOB.as_str()), "{output}");
+}
+
+/// A branch that never reaches what follows consumes nothing there.
+#[test]
+fn valid_handle_consumed_only_on_paths_that_leave() {
+    accepted(
+        "fn work(): Int32 { return 1; }\n\
+         class Bad implements Throwable { message(): String { return \"b\"; } code(): String { return \"B\"; } cause(): Error? { return null; } stack_trace(): StackTrace { return StackTrace(); } }\n\
+         fn run(c: Boolean, n: Int32): Void throws Bad {\n\
+           concurrent { inmut job = spawn work(); }\n\
+           if c { inmut v: Int32 = job.wait(); return; }\n\
+           inmut w: Int32 = job.wait();\n\
+         }",
+    );
+    accepted(
+        "fn work(): Int32 { return 1; }\n\
+         class Bad implements Throwable { message(): String { return \"b\"; } code(): String { return \"B\"; } cause(): Error? { return null; } stack_trace(): StackTrace { return StackTrace(); } }\n\
+         fn run(c: Boolean, n: Int32): Void throws Bad {\n\
+           concurrent { inmut job = spawn work(); }\n\
+           if c { inmut v: Int32 = job.wait(); throw Bad(); } else { inmut x = 1; }\n\
+           inmut w: Int32 = job.wait();\n\
+         }",
+    );
+    accepted(
+        "fn work(): Int32 { return 1; }\n\
+         class Bad implements Throwable { message(): String { return \"b\"; } code(): String { return \"B\"; } cause(): Error? { return null; } stack_trace(): StackTrace { return StackTrace(); } }\n\
+         fn run(c: Boolean, n: Int32): Void throws Bad {\n\
+           concurrent { inmut job = spawn work(); }\n\
+           if c { if n > 0 { inmut v: Int32 = job.wait(); return; } }\n\
+           inmut w: Int32 = job.wait();\n\
+         }",
+    );
+    accepted(
+        "fn work(): Int32 { return 1; }\n\
+         class Bad implements Throwable { message(): String { return \"b\"; } code(): String { return \"B\"; } cause(): Error? { return null; } stack_trace(): StackTrace { return StackTrace(); } }\n\
+         fn run(c: Boolean, n: Int32): Void throws Bad {\n\
+           concurrent { inmut job = spawn work(); }\n\
+           match n { 1 => { inmut v: Int32 = job.wait(); return; }, _ => { } }\n\
+           inmut w: Int32 = job.wait();\n\
+         }",
+    );
+    accepted(
+        "fn work(): Int32 { return 1; }\n\
+         class Bad implements Throwable { message(): String { return \"b\"; } code(): String { return \"B\"; } cause(): Error? { return null; } stack_trace(): StackTrace { return StackTrace(); } }\n\
+         fn run(c: Boolean, n: Int32): Void throws Bad {\n\
+           concurrent { inmut job = spawn work(); }\n\
+           try { inmut x = 1; } catch Bad(e) { inmut v: Int32 = job.wait(); return; }\n\
+           inmut w: Int32 = job.wait();\n\
+         }",
+    );
+    accepted(
+        "fn work(): Int32 { return 1; }\n\
+         class Bad implements Throwable { message(): String { return \"b\"; } code(): String { return \"B\"; } cause(): Error? { return null; } stack_trace(): StackTrace { return StackTrace(); } }\n\
+         fn run(c: Boolean, n: Int32): Void throws Bad {\n\
+           concurrent { inmut job = spawn work(); }\n\
+           try { if c { inmut v: Int32 = job.wait(); return; } } finally { inmut x = 1; }\n\
+           inmut w: Int32 = job.wait();\n\
+         }",
+    );
+}
+
+/// Arms of a `match` are alternatives.
+#[test]
+fn valid_handle_consumed_once_by_each_match_arm() {
+    accepted(
+        "fn work(): Int32 { return 1; }\n\
+         fn run(n: Int32): Void {\n\
+           concurrent { inmut job = spawn work(); }\n\
+           match n { 1 => { inmut v: Int32 = job.wait(); }, _ => { inmut w: Int32 = job.wait(); } }\n\
+         }",
+    );
+}
+
+/// The same consumption still counts wherever the path does lead.
+#[test]
+fn invalid_handle_consumed_on_a_path_that_arrives() {
+    {
+        let output = rejected(
+            "fn work(): Int32 { return 1; }\n\
+         class Bad implements Throwable { message(): String { return \"b\"; } code(): String { return \"B\"; } cause(): Error? { return null; } stack_trace(): StackTrace { return StackTrace(); } }\n\
+         fn run(c: Boolean, n: Int32): Void throws Bad {\n\
+           concurrent { inmut job = spawn work(); }\n\
+           if c { inmut v: Int32 = job.wait(); }\n\
+           inmut w: Int32 = job.wait();\n\
+         }",
+        );
+        assert!(output.contains(codes::SECOND_WAIT.as_str()), "{output}");
+    }
+    {
+        let output = rejected(
+            "fn work(): Int32 { return 1; }\n\
+         class Bad implements Throwable { message(): String { return \"b\"; } code(): String { return \"B\"; } cause(): Error? { return null; } stack_trace(): StackTrace { return StackTrace(); } }\n\
+         fn run(c: Boolean, n: Int32): Void throws Bad {\n\
+           concurrent { inmut job = spawn work(); }\n\
+           for mut i = 0; i < n; i += 1 { if c { inmut v: Int32 = job.wait(); break; } }\n\
+           inmut w: Int32 = job.wait();\n\
+         }",
+        );
+        assert!(output.contains(codes::SECOND_WAIT.as_str()), "{output}");
+    }
+    {
+        let output = rejected(
+            "fn work(): Int32 { return 1; }\n\
+         class Bad implements Throwable { message(): String { return \"b\"; } code(): String { return \"B\"; } cause(): Error? { return null; } stack_trace(): StackTrace { return StackTrace(); } }\n\
+         fn run(c: Boolean, n: Int32): Void throws Bad {\n\
+           concurrent { inmut job = spawn work(); }\n\
+           for mut i = 0; i < n; i += 1 { if c { inmut v: Int32 = job.wait(); continue; } break; }\n\
+           inmut w: Int32 = job.wait();\n\
+         }",
+        );
+        assert!(output.contains(codes::SECOND_WAIT.as_str()), "{output}");
+    }
+    {
+        let output = rejected(
+            "fn work(): Int32 { return 1; }\n\
+         class Bad implements Throwable { message(): String { return \"b\"; } code(): String { return \"B\"; } cause(): Error? { return null; } stack_trace(): StackTrace { return StackTrace(); } }\n\
+         fn run(c: Boolean, n: Int32): Void throws Bad {\n\
+           concurrent { inmut job = spawn work(); }\n\
+           try { if c { inmut v: Int32 = job.wait(); throw Bad(); } } catch Bad(e) { inmut w: Int32 = job.wait(); }\n\
+         }",
+        );
+        assert!(output.contains(codes::SECOND_WAIT.as_str()), "{output}");
+    }
+    {
+        let output = rejected(
+            "fn work(): Int32 { return 1; }\n\
+         class Bad implements Throwable { message(): String { return \"b\"; } code(): String { return \"B\"; } cause(): Error? { return null; } stack_trace(): StackTrace { return StackTrace(); } }\n\
+         fn run(c: Boolean, n: Int32): Void throws Bad {\n\
+           concurrent { inmut job = spawn work(); }\n\
+           try { if c { inmut v: Int32 = job.wait(); return; } } finally { inmut w: Int32 = job.wait(); }\n\
+         }",
+        );
+        assert!(output.contains(codes::SECOND_WAIT.as_str()), "{output}");
+    }
+    {
+        let output = rejected(
+            "fn work(): Int32 { return 1; }\n\
+         class Bad implements Throwable { message(): String { return \"b\"; } code(): String { return \"B\"; } cause(): Error? { return null; } stack_trace(): StackTrace { return StackTrace(); } }\n\
+         fn run(c: Boolean, n: Int32): Void throws Bad {\n\
+           concurrent { inmut job = spawn work(); }\n\
+           try { inmut x = 1; } finally { inmut v: Int32 = job.wait(); }\n\
+           inmut w: Int32 = job.wait();\n\
+         }",
+        );
+        assert!(output.contains(codes::SECOND_WAIT.as_str()), "{output}");
+    }
 }
 
 #[test]
@@ -3321,7 +3515,7 @@ fn union_flow_composes_with_result_resources_exceptions_cancellation_and_nullabl
          try {{ throw BoomError(); }}\n\
          catch BoomError(error) {{ output = error.message(); }}\n\
              finally {{ output = output + \"!\"; }}\n\
-         inmut job: Job<Int32> = Timer.after(1s, (): Int32 => 42);\n\
+         concurrent {{ inmut job: Job<Int32> = Timer.after(1s, (): Int32 => 42); }}\n\
          job.cancel();\n\
          }}"
     );
@@ -8573,12 +8767,11 @@ fn valid_cast_between_a_class_and_its_base() {
 
 #[test]
 fn valid_cast_between_a_class_and_a_contract() {
-    let output = rejected(
+    accepted(
         "contract Shape {  area(): Int32; }
          class Circle implements Shape { construct() { }  area(): Int32 { return 1; } }
          fn main(): Void { mut c = Circle(); mut s = c as Shape; mut back = <Circle>s; }",
     );
-    assert!(!output.contains(codes::TYPE_MISMATCH.as_str()), "{output}");
 }
 
 #[test]
@@ -8876,13 +9069,8 @@ fn valid_generic_inference_from_a_closure_argument() {
 }
 
 #[test]
-fn invalid_two_differently_captured_closures_in_one_return_type() {
-    // Design D14: a `Fn(...) => R` return type only accepts a *single*
-    // capturing closure literal — two different `return`s, each with its
-    // own captures, would need the captures boxed behind a uniform
-    // representation this pass does not build (design D13). Rejected with a
-    // dedicated diagnostic, not a generic `TYPE_MISMATCH`.
-    let output = rejected(
+fn a_return_type_holds_closures_that_capture_different_values() {
+    accepted(
         "fn make(pick: Boolean): Fn() => Int32 {
              mut a = 1;
              mut b = 2;
@@ -8892,10 +9080,6 @@ fn invalid_two_differently_captured_closures_in_one_return_type() {
              return (): Int32 => b;
          }
          fn main(): Void { }",
-    );
-    assert!(
-        output.contains(codes::AMBIGUOUS_CAPTURING_CALLABLE.as_str()),
-        "{output}"
     );
 }
 
@@ -11024,14 +11208,17 @@ fn mutex_handles_follow_reference_alias_rules() {
 }
 
 #[test]
-fn mutex_with_types_a_scoped_writable_payload_view() {
-    accepted(
-        "class Box { mut value: Int32; construct() { this.value = 0; } }\n\
-         fn main(): Void {\n\
-           mut mutex: Mutex<Box> = Mutex(Box());\n\
-           mutex.with((view: Box): Void => { view.value = 1; });\n\
-         }",
-    );
+fn mutex_with_rejects_a_field_of_a_class_payload_until_it_lowers() {
+    for body in ["view.value = 1;", "_ = view.value;"] {
+        let report = rejected_mutex_with(&format!(
+            "class Box {{ mut value: Int32; construct() {{ this.value = 0; }} }}\n\
+             fn main(): Void {{\n\
+               mut mutex: Mutex<Box> = Mutex(Box());\n\
+               mutex.with((view: Box): Void => {{ {body} }});\n\
+             }}"
+        ));
+        assert!(report.contains("is not compilable yet"), "{body}: {report}");
+    }
 }
 
 #[test]
@@ -11301,7 +11488,7 @@ fn invalid_io_inside_a_parallel_region_is_rejected() {
 fn invalid_shared_mutable_alias_into_a_parallel_region_is_rejected() {
     let output = rejected_body(
         "mut rows: List<Int32> = [1, 2, 3];\n\
-         parallel { rows.push(4); }",
+         parallel { rows.add(4); }",
     );
     assert!(
         output.contains(codes::STRICT_ALIAS_VIOLATION.as_str()),
@@ -11370,15 +11557,10 @@ fn invalid_parallel_each_rejects_transitively_suspending_callback() {
 #[test]
 fn invalid_parallel_each_rejects_an_unsafe_captured_reference() {
     let output = rejected(
-        "class Counter {\n\
-           mut value: Int32;\n\
-           construct() { this.value = 0; }\n\
-           increment(): Void { this.value += 1; }\n\
-         }\n\
-         fn main(): Void {\n\
-           inmut::strict rows: List<Int32> = [1];\n\
-           mut counter = Counter();\n\
-           _ = Parallel.each(rows, (item: Int32): Int32 => { counter.increment(); return item; });\n\
+        "fn main(): Void {\n\
+           inmut rows: List<Int32> = [1];\n\
+           mut seen: List<Int32> = [0];\n\
+           _ = Parallel.each(rows, (item: Int32): Int32 => { seen.add(item); return item; });\n\
          }",
     );
     assert!(
@@ -13464,8 +13646,8 @@ fn a_strict_value_is_not_modified_through_callbacks_results_or_implicit_calls() 
          fn main(): Void { inmut::strict h = Holder(); inmut other = Holder();
              inmut t = h.text; t[0] = \"X\"; }",
         "fn main(): Void { inmut::strict name = \"abc\";
-             class Holder { text: String = name; }
-             inmut t = Holder().text; t[0] = \"X\"; }",
+             class Holder { text: String; construct(text: String) { this.text = text; } }
+             inmut t = Holder(name).text; t[0] = \"X\"; }",
     ];
     for program in programs {
         let output = rejected(program);
@@ -13491,11 +13673,7 @@ fn captured_values_are_immutable_inside_parallel_code() {
         "fn poke(s: String): Void { s[0] = \"X\"; }
          fn main(): Void { mut name = \"abc\"; parallel { poke(name); } }",
         "fn main(): Void { mut name = \"abc\";
-             inmut size = Thread.run((): Int32 => name.length);
-             name[0] = \"X\"; }",
-        "fn count(table: Map<String, Int32>): Int32 { if table.length > 0 { return 1; } return 0; }
-         fn main(): Void { mut table: Map<String, Int32> = Map();
-             inmut n = Thread.run((): Int32 => count(table)); table.set(\"a\", 1); }",
+             inmut size = Thread.run((): Int32 => { name[0] = \"X\"; return 1; }); }",
         "fn total(items: Set<Int32>): Void { parallel { inmut size = items.length; } }
          fn grow(items: Set<Int32>): Void { items.add(2); }
          fn main(): Void { mut items: Set<Int32> = Set();
@@ -13531,7 +13709,7 @@ fn captured_values_stay_writable_around_parallel_code() {
              inmut::strict total = Atomic(0);
              parallel { total.fetch_add(size); }
              mut free = \"free\";
-             inmut length = Thread.run((): Int32 => 4);
+             inmut length = Thread.run((): Int32 => free.length);
              free[0] = \"F\";
          }",
     );
@@ -13561,9 +13739,9 @@ fn a_strict_value_is_followed_into_the_body_that_actually_runs() {
              _equals(other: Key): Boolean { other.text[0] = \"X\"; return true; } }
          fn main(): Void { inmut::strict a = Key(\"abc\"); inmut same = (Key(\"b\"), 1) == (a, 1); }",
         "fn main(): Void { inmut::strict name = \"abc\";
-             class Base { text: String = name; }
-             class Sub extends Base { }
-             inmut t = Sub().text; t[0] = \"X\"; }",
+             class Base { text: String; construct(text: String) { this.text = text; } }
+             class Sub extends Base { construct(text: String) { super(text); } }
+             inmut t = Sub(name).text; t[0] = \"X\"; }",
     ];
     for program in programs {
         let output = rejected(program);
@@ -14261,4 +14439,984 @@ fn a_tuple_enum_or_union_clone_needs_each_declared_clone_to_answer_its_class() {
         "{classes} fn main(): Void {{ _ = copy((Odd(), 1)); }}"
     ));
     assert!(report.contains("does not satisfy"), "{report}");
+}
+
+#[test]
+fn threads_take_a_plain_reference_without_a_declaration() {
+    accepted_body(
+        "mut values: List<Int32> = [1, 2];
+         values.add(3);
+         inmut a = parallel { values.length };
+         inmut b = Parallel.each(values, (item: Int32): Int32 => item);
+         inmut held = values.clone();
+         inmut c = Thread.run((): Int32 => held.length as Int32);
+         values.add(4);",
+    );
+}
+
+#[test]
+fn a_write_that_another_thread_could_see_is_named() {
+    let region = [
+        // in the region itself
+        "mut values: List<Int32> = [1]; inmut n = parallel { values.add(2); values.length };",
+        // through an alias made before it
+        "mut values: List<Int32> = [1]; mut other = values;
+         inmut n = parallel { other.add(2); values.length };",
+        // an element of a captured value
+        "mut rows: List<List<Int32>> = [[1]]; inmut row = rows[0];
+         inmut n = parallel { row.add(2); rows.length };",
+        // by the adapter and by `Parallel.each`
+        "mut values: List<Int32> = [1];
+         inmut r = values.parallel.map((n: Int32): Int32 => { values.add(n); return n; }).to_list();",
+        "mut values: List<Int32> = [1];
+         Parallel.each(values, (n: Int32): Int32 => { values.add(n); return n; });",
+        // by a thread, and by the code around it
+        "mut values: List<Int32> = [1]; Thread.run((): Void => { values.add(2); });",
+    ];
+    for body in region {
+        let output = rejected_body(body);
+        assert!(
+            output.contains(codes::STRICT_ALIAS_VIOLATION.as_str())
+                && output.contains("this would modify"),
+            "{body}\n{output}"
+        );
+    }
+
+    for program in [
+        // a field of a captured object
+        "class Box { public value: Int32 = 0; }
+         fn main(): Void { mut box = Box(); inmut n = parallel { box.value = 2; 1 }; }",
+        "fn grow(values: List<Int32>): Void { values.add(2); }
+         fn main(): Void { mut values: List<Int32> = [1];
+             inmut n = parallel { grow(values); values.length }; }",
+        // a static field
+        "class Store { public static items: List<Int32> = [1]; }
+         fn grow(): Void { mut held = Store.items; held.add(2); }
+         fn main(): Void { inmut items = Store.items; inmut n = parallel { grow(); items.length }; }",
+    ] {
+        let output = rejected(program);
+        assert!(
+            output.contains(codes::STRICT_ALIAS_VIOLATION.as_str()),
+            "{program}\n{output}"
+        );
+    }
+
+    // A concurrent branch or a timer cannot take the value in the first place.
+    for body in [
+        "mut values: List<Int32> = [1];
+         concurrent { spawn { values.add(2); }; inmut n = parallel { values.length }; }",
+        "mut values: List<Int32> = [1];
+         concurrent { _ = Timer.every(1ms, (): Void => { values.add(2); }); }
+         inmut n = Thread.run((): Int32 => values.length as Int32);",
+    ] {
+        let output = rejected_body(body);
+        assert!(
+            output.contains(codes::STRICT_ALIAS_VIOLATION.as_str()),
+            "{body}\n{output}"
+        );
+    }
+}
+
+/// One program per way of starting a task: each would let the task write a
+/// value while a thread reads it.
+#[test]
+fn a_task_may_not_write_what_a_thread_reads() {
+    let prelude = "class Store { public static items: List<Int32> = [1];
+             public static grow(): Void { mut held = Store.items; held.add(2); } }
+         fn bump(): Void { mut held = Store.items; held.add(2); }
+         fn serve(context: ServiceContext): Void { bump(); }
+         fn count(list: List<Int32>): Int32 { return Thread.run((): Int32 => list.length as Int32); }";
+    let read = "inmut n = Thread.run((): Int32 => Store.items.length as Int32);";
+    for start in [
+        "concurrent { spawn { mut held = Store.items; held.add(2); }; spawn { bump(); }; }",
+        "concurrent { bump(); bump(); }",
+        "inmut::strict k: List<Int32> = [1];
+         inmut r = Concurrent.each(k, (x: Int32): Int32 => { bump(); return x; });",
+        "Concurrent.detach((): Void => { bump(); });",
+        "concurrent { _ = Timer.every(1ms, (): Void => { mut held = Store.items; held.add(2); }); }",
+        "concurrent { _ = Timer.after(1ms, (): Void => { bump(); }); }",
+        "concurrent { _ = Timer.after(1ms, (): Void => { mut other = Store.items; other.add(2); }); }",
+        "mut act: Fn() => Void = (): Void => { bump(); };
+         concurrent { _ = Timer.after(1ms, (): Void => { act(); }); }",
+        "application.spawn_service(serve);",
+    ] {
+        let program = format!("{prelude}\nfn main(): Void {{ {start} {read} }}");
+        let output = rejected(&program);
+        assert!(
+            output.contains("which `Thread.run` reads on another thread")
+                && output.contains("`Store` is read by this `Thread.run`"),
+            "{start}\n{output}"
+        );
+    }
+
+    for body in [
+        // through the parameter of the function that starts the thread
+        "concurrent { _ = Timer.after(1ms, (): Void => { bump(); }); } inmut n = count(Store.items);",
+        // by a region
+        "concurrent { _ = Timer.after(1ms, (): Void => { bump(); }); }
+         inmut n = parallel { Store.items.length };",
+        // as the handler for background errors
+        "App.on_background_error = report; inmut n = Thread.run((): Int32 => Store.items.length as Int32);",
+    ] {
+        let program = format!(
+            "{prelude}\nfn report(error: Throwable): Void {{ bump(); }}\nfn main(): Void {{ {body} }}"
+        );
+        let output = rejected(&program);
+        assert!(
+            output.contains(codes::STRICT_ALIAS_VIOLATION.as_str()),
+            "{body}\n{output}"
+        );
+    }
+}
+
+/// Writes that cannot happen while the thread runs need nothing.
+#[test]
+fn writes_before_and_after_a_thread_are_accepted() {
+    accepted(
+        "class Box { public value: Int32 = 0; bump(): Void { this.value += 1; } }
+         class Store { public static items: List<Int32> = [1]; }
+         fn work(): Void { mut list: List<Int32> = [1];
+             inmut a = Thread.run((): Int32 => list.length as Int32); list.add(2); }
+         fn main(): Void {
+             mut list: List<Int32> = [1];
+             list.add(2);
+             inmut a = Thread.run((): Int32 => list.length as Int32);
+             list.add(3);
+             mut box = Box();
+             box.bump();
+             inmut b = Thread.run((): Int32 => box.value);
+             box.value = 2;
+             mut held = Store.items; held.add(4);
+             inmut c = Thread.run((): Int32 => Store.items.length as Int32);
+             mut other = Store.items; other.add(5);
+             concurrent { _ = Timer.after(1ms, (): Void => { }); }
+             list.add(6);
+             concurrent {
+                 spawn { work(); };
+                 spawn { mut own: List<Int32> = [1];
+                     inmut d = Thread.run((): Int32 => own.length as Int32); own.add(2); };
+             }
+         }",
+    );
+}
+
+const SHARED_STORE: &str = "class Store { public static items: List<Int32> = [1]; }
+    fn look(): Void { inmut n = Thread.run((): Int32 => Store.items.length as Int32); }
+    fn serve(context: ServiceContext): Void { look(); }";
+
+/// A task that may outlive its launcher reads on a thread while the launcher
+/// goes on.
+#[test]
+fn a_launcher_may_not_write_what_an_outliving_task_reads_on_a_thread() {
+    for start in [
+        "Concurrent.detach(look);",
+        "Concurrent.detach((): Void => { look(); });",
+        "concurrent { _ = Timer.after(1ms, (): Void => { look(); }); }",
+        "application.spawn_service(serve);",
+    ] {
+        let program = format!(
+            "{SHARED_STORE}\nfn main(): Void {{ {start} mut held = Store.items; held.add(2); }}"
+        );
+        let output = rejected(&program);
+        assert!(
+            output.contains("which `Thread.run` reads on another thread"),
+            "{start}\n{output}"
+        );
+    }
+    // The launcher waits for a structured task.
+    accepted(&format!(
+        "{SHARED_STORE}\nfn main(): Void {{ concurrent {{ spawn {{ look(); }}; }} mut held = Store.items; held.add(2); }}"
+    ));
+}
+
+/// What a lambda takes from the code that declares it is reached by the task
+/// that calls the lambda.
+#[test]
+fn a_named_lambda_called_from_a_task_keeps_its_captures() {
+    for start in [
+        "concurrent { _ = Timer.after(1ms, (): Void => { act(); }); }",
+        "concurrent { spawn { act(); }; spawn { again(); }; }",
+        "concurrent { act(); again(); }",
+        "Concurrent.detach((): Void => { again(); });",
+        "Concurrent.detach(act);",
+    ] {
+        let program = format!(
+            "class Box {{ public v: Int32 = 0; }}
+             fn main(): Void {{
+                 mut box = Box();
+                 inmut act = (): Void => {{ box.v = 2; }};
+                 inmut again = (): Void => {{ act(); }};
+                 {start}
+                 inmut n = Thread.run((): Int32 => box.v);
+             }}"
+        );
+        let output = rejected(&program);
+        assert!(
+            output.contains(codes::STRICT_ALIAS_VIOLATION.as_str()),
+            "{start}\n{output}"
+        );
+    }
+}
+
+/// A function of the program that has the name of a task starter does not hide
+/// the built-in one.
+#[test]
+fn a_function_named_like_a_task_starter_does_not_hide_it() {
+    let prelude = "class Store { public static items: List<Int32> = [1]; }
+        fn bump(): Void { mut held = Store.items; held.add(2); }
+        fn serve(context: ServiceContext): Void { bump(); }
+        fn detach(): Void { } fn each(): Void { } fn of(): Void { } fn after(): Void { }
+        fn every(): Void { } fn spawn_service(): Void { } fn run(): Void { }";
+    for start in [
+        "Concurrent.detach((): Void => { bump(); });",
+        "inmut::strict k: List<Int32> = [1];
+         inmut r = Concurrent.each(k, (x: Int32): Int32 => { bump(); return x; });",
+        "concurrent { _ = Timer.after(1ms, (): Void => { bump(); }); }",
+        "concurrent { _ = Timer.every(1ms, (): Void => { bump(); }); }",
+        "application.spawn_service(serve);",
+    ] {
+        let program = format!(
+            "{prelude}\nfn main(): Void {{ {start} inmut n = Thread.run((): Int32 => Store.items.length as Int32); }}"
+        );
+        let output = rejected(&program);
+        assert!(
+            output.contains(codes::STRICT_ALIAS_VIOLATION.as_str()),
+            "{start}\n{output}"
+        );
+    }
+}
+
+/// Only a lock's view is written through; a value received from a channel is
+/// checked like any other.
+#[test]
+fn a_value_received_from_a_channel_is_not_exempt() {
+    for body in [
+        "parallel { list.add(2); }",
+        "list.add(2);",
+        "concurrent { spawn { list.add(2); }; spawn { inmut n = Thread.run((): Int32 => list.length as Int32); }; }",
+    ] {
+        let program = format!(
+            "inmut::strict sent: List<Int32> = [1];
+             inmut channel: Channel<List<Int32>> = Channel(1);
+             channel.send(sent);
+             mut spare: List<Int32> = [0];
+             mut list: List<Int32> = channel.receive() ?? spare;
+             {body}"
+        );
+        let output = rejected_body(&program);
+        assert!(
+            output.contains(codes::STRICT_ALIAS_VIOLATION.as_str()),
+            "{body}\n{output}"
+        );
+    }
+}
+
+/// A task that runs the function that started it again still shares that
+/// function's variables.
+#[test]
+fn a_task_that_reaches_its_launcher_keeps_its_captures() {
+    for task in [
+        "concurrent { spawn { if (depth > 0) { start(depth - 1); } box.v = 2; }; }",
+        "inmut again = (): Void => { if (depth > 0) { start(depth - 1); } box.v = 2; };
+         concurrent { spawn { again(); }; }",
+        "inmut back = start;
+         concurrent { spawn { if (depth > 0) { back(depth - 1); } box.v = 2; }; }",
+    ] {
+        let output = rejected(&format!(
+            "class Box {{ public v: Int32 = 0; }}
+             fn start(depth: Int32): Void {{
+                 inmut box = Box();
+                 {task}
+                 inmut n = Thread.run((): Int32 => box.v);
+             }}
+             fn main(): Void {{ start(1); }}"
+        ));
+        assert!(
+            output.contains(codes::STRICT_ALIAS_VIOLATION.as_str())
+                || output.contains(codes::UNSAFE_CONCURRENT_BOUNDARY.as_str()),
+            "{task}\n{output}"
+        );
+    }
+}
+
+#[test]
+fn a_write_to_or_through_a_static_field_is_rejected() {
+    let classes = "class Box { mut n: Int32 = 0; bump(): Void { this.n += 1; } }
+         class Store {
+             public static mut total: Int32 = 0;
+             public static items: List<Int32> = [];
+             public static box: Box = Box();
+             public static grid: Array<Int32> = [2, 1];
+             public static ages: Map<Int32, Int32> = Map();
+             public static seen: Set<Int32> = Set();
+             public static deque: Deque<Int32> = Deque<Int32>();
+             public static queue: Queue<Int32> = Queue<Int32>();
+             public static stack: Stack<Int32> = Stack<Int32>();
+             public static urgent: PriorityQueue<Int32> = PriorityQueue<Int32>();
+         }";
+    for body in [
+        "Store.total = 3;",
+        "Store.total += 2;",
+        "Store.total++;",
+        "Store.items.add(1);",
+        "Store.items[0] = 1;",
+        "Store.box.n = 2;",
+        "Store.box.bump();",
+        "Store.grid.sort();",
+        "Store.items.clear();",
+        "_ = Store.ages.get_or_insert_with(1, (): Int32 => 2);",
+        "Store.seen.add(1);",
+        "Store.deque.push_front(1);",
+        "Store.queue.enqueue(1);",
+        "Store.stack.push(1);",
+        "Store.urgent.enqueue(1);",
+    ] {
+        let report = rejected(&format!("{classes}\nfn main(): Void {{ {body} }}"));
+        assert!(
+            report.contains("a static field is evaluated at each read and holds no state"),
+            "{body}: {report}"
+        );
+        assert!(!report.contains("not declared"), "{body}: {report}");
+    }
+    accepted(&format!(
+        "{classes}\nfn main(): Void {{ _ = Store.total + Store.box.n; _ = Store.items.contains(1); }}"
+    ));
+}
+
+#[test]
+fn mutex_with_rejects_direct_and_transitive_output() {
+    for body in ["stdout.println(view);", "println(view);", "show(view);"] {
+        let report = rejected_mutex_with(&format!(
+            "fn show(n: Int32): Void {{ stdout.println(n); }}\n\
+             fn main(): Void {{\n\
+               mut mutex: Mutex<Int32> = Mutex(0);\n\
+               mutex.with((view: Int32): Void => {{ {body} }});\n\
+             }}"
+        ));
+        assert!(
+            report.contains("callback writes to a standard output stream"),
+            "{body}: {report}"
+        );
+    }
+}
+
+#[test]
+fn a_literal_outside_the_expected_literal_union_is_rejected() {
+    for body in [
+        "mut list: List<Color> = []; list.add(\"green\");",
+        "inmut pair: Tuple<Color, Int32> | Boolean = (\"green\", 1);",
+    ] {
+        let report = rejected(&format!(
+            "type Color = \"red\" | \"blue\";\nfn main(): Void {{ {body} }}"
+        ));
+        assert!(
+            report.contains(codes::TYPE_MISMATCH.as_str()),
+            "{body}: {report}"
+        );
+    }
+}
+
+#[test]
+fn a_to_string_declared_for_a_contract_still_needs_override() {
+    let report = rejected(
+        "contract Printable { to_string(): String; }
+         class A implements Printable { public to_string(): String { return \"A\"; } }
+         fn main(): Void { stdout.println(A()); }",
+    );
+    assert!(
+        report.contains("replaces a trait's default method"),
+        "{report}"
+    );
+}
+
+#[test]
+fn a_default_cannot_use_a_parameter_of_its_own_callable() {
+    for program in [
+        "fn g(a: Int32, b: Int32 = a + 1): Int32 { return b; } fn main(): Void { inmut a = 9; _ = g(a); }",
+        "class P { construct(a: Int32, b: Int32 = a) { _ = b; } } fn main(): Void { _ = P(1); }",
+        "class P { f(a: Int32, b: Int32 = a): Int32 { return b; } } fn main(): Void { _ = P().f(1); }",
+        "fn main(): Void { inmut f = (a: Int32, b: Int32 = a): Int32 => b; _ = f(1); }",
+    ] {
+        let report = rejected(program);
+        assert!(
+            report.contains("a default value cannot use the parameter `a`"),
+            "{program}: {report}"
+        );
+        assert!(!report.contains("is not declared"), "{program}: {report}");
+    }
+}
+
+#[test]
+fn a_return_inside_an_inferred_expression_body_asks_for_the_result_type() {
+    for body in [
+        "inmut f = (n: Int32) => match n { 1 => { if n > 0 { return \"text\"; } 5 }, _ => 6 };",
+        "inmut f = (n: Int32) => if n > 0 { return \"text\"; } else { 6 };",
+    ] {
+        let output = rejected(&in_main(body));
+        assert!(
+            output.contains("cannot infer the result of this lambda"),
+            "{body}: {output}"
+        );
+    }
+    accepted_body(
+        "inmut f = (n: Int32): Int32 => match n { 1 => { if n > 0 { return 2; } 5 }, _ => 6 };",
+    );
+}
+
+#[test]
+fn a_local_class_cannot_name_a_local_of_the_body_around_it() {
+    for member in [
+        "m(): Int32 { return base; }",
+        "m(b: Int32 = base): Int32 { return b; }",
+        "construct(b: Int32 = base) { _ = b; }",
+        "public v: Int32 = base;",
+    ] {
+        let report = rejected(&format!(
+            "fn main(): Void {{ inmut base: Int32 = 3; class C {{ {member} }} _ = base; }}"
+        ));
+        assert!(
+            report.contains("a local class cannot use the local `base`"),
+            "{member}: {report}"
+        );
+    }
+    accepted_body(
+        "inmut base: Int32 = 3;
+         class C { construct() {} m(b: Int32 = 5): Int32 { inmut base2 = b; return base2; } }
+         _ = C().m() + base;",
+    );
+}
+
+#[test]
+fn a_long_chain_of_lambda_steps_is_checked_once_per_link() {
+    // Each link nests one call in the next, so the walk needs more stack than
+    // a test thread has.
+    std::thread::Builder::new()
+        .stack_size(256 * 1024 * 1024)
+        .spawn(|| {
+            let chain = " |> ((a) => a + 1)".repeat(200);
+            accepted_body(&format!(
+                "inmut start: Int32 = 1;\ninmut end = start{chain};"
+            ));
+        })
+        .expect("a thread for the check")
+        .join()
+        .expect("the chain checks");
+}
+
+#[test]
+fn a_written_type_named_unknown_is_not_an_omitted_one() {
+    let output = rejected(&in_main("inmut f = (value: Unknown) => 1;"));
+    assert!(output.contains("unknown type"), "{output}");
+}
+
+/// A turn that runs again cannot wait for the same handle.
+#[test]
+fn invalid_handle_waited_in_a_turn_that_repeats() {
+    for program in [
+        "fn work(): Int32 { return 1; }\n\
+         fn run(c: Boolean, n: Int32): Void {\n\
+           concurrent { inmut job = spawn work(); }\n\
+           for mut i = 0; i < n; i += 1 { inmut v: Int32 = job.wait(); }\n\
+         }",
+        "fn work(): Int32 { return 1; }\n\
+         fn run(c: Boolean, n: Int32): Void {\n\
+           concurrent { inmut job = spawn work(); }\n\
+           for i in 0..n { inmut v: Int32 = job.wait(); }\n\
+         }",
+        "fn work(): Int32 { return 1; }\n\
+         fn run(c: Boolean, n: Int32): Void {\n\
+           concurrent { inmut job = spawn work(); }\n\
+           for mut i = 0; i < n; i += 1 { if c { inmut v: Int32 = job.wait(); continue; } break; }\n\
+         }",
+        "fn work(): Int32 { return 1; }\n\
+         fn run(c: Boolean, n: Int32): Void {\n\
+           concurrent { inmut job = spawn work(); }\n\
+           for mut i = 0; i < n; i += 1 { if c { inmut v: Int32 = job.wait(); } }\n\
+         }",
+        "fn work(): Int32 { return 1; }\n\
+         fn run(c: Boolean, n: Int32): Void {\n\
+           concurrent { inmut job = spawn work(); }\n\
+           for mut i = 0; i < n; i += 1 { loop { inmut v: Int32 = job.wait(); break; } }\n\
+         }",
+    ] {
+        let output = rejected(program);
+        assert_eq!(
+            output.matches(codes::SECOND_WAIT.as_str()).count(),
+            1,
+            "{program}\n{output}"
+        );
+    }
+}
+
+/// A turn that cannot repeat, or a handle of the turn itself, is one wait.
+#[test]
+fn valid_handle_waited_once_by_a_loop() {
+    for program in [
+        "fn work(): Int32 { return 1; }\n\
+         fn run(c: Boolean, n: Int32): Void {\n\
+           concurrent { inmut job = spawn work(); }\n\
+           for mut i = 0; i < n; i += 1 { inmut v: Int32 = job.wait(); break; }\n\
+         }",
+        "fn work(): Int32 { return 1; }\n\
+         fn run(c: Boolean, n: Int32): Void {\n\
+           concurrent { inmut job = spawn work(); }\n\
+           for mut i = 0; i < n; i += 1 { inmut v: Int32 = job.wait(); return; }\n\
+         }",
+        "fn work(): Int32 { return 1; }\n\
+         fn run(c: Boolean, n: Int32): Void {\n\
+           concurrent { inmut job = spawn work(); }\n\
+           for mut i = 0; i < n; i += 1 { if c { inmut v: Int32 = job.wait(); break; } }\n\
+         }",
+        "fn work(): Int32 { return 1; }\n\
+         fn run(c: Boolean, n: Int32): Void {\n\
+           concurrent { inmut job = spawn work(); }\n\
+           for mut i = 0; i < n; i += 1 { concurrent { inmut own = spawn work(); } inmut v: Int32 = own.wait(); } inmut w: Int32 = job.wait();\n\
+         }",
+    ] {
+        accepted(program);
+    }
+}
+
+#[test]
+fn invalid_timer_outside_a_concurrent_scope() {
+    for program in [
+        "fn main(): Void { Timer.after(1ms, (): Void => {}); }",
+        "fn go(): Void { Timer.every(1ms, (): Void => {}); }",
+        "fn go(): Void { concurrent { inmut f = (): Void => { Timer.after(1ms, (): Void => {}); }; } }",
+    ] {
+        let output = rejected(program);
+        assert!(
+            output.contains(codes::SPAWN_OUTSIDE_SCOPE.as_str()),
+            "{output}"
+        );
+    }
+}
+
+#[test]
+fn a_union_means_the_same_wherever_it_is_first_written() {
+    let parts = [
+        "contract Named { name(): Int32; }",
+        "class Circle implements Named { construct() {} name(): Int32 { return 1; } }",
+        "class Holder { public v: Named | Circle; construct(v: Named | Circle) { this.v = v; } }",
+        "type Either = Named | Circle;",
+        "class Both { public v: Named & Circle; construct(v: Named & Circle) { this.v = v; } }",
+    ];
+    // With the class covered by the contract, the union is `Named` alone and
+    // its member can be called.
+    // The intersection is `Circle` alone, so it is read as one.
+    for order in [
+        [0, 1, 2, 3, 4],
+        [4, 2, 0, 1, 3],
+        [3, 2, 1, 4, 0],
+        [0, 4, 2, 3, 1],
+    ] {
+        let mut program: Vec<&str> = order.iter().map(|&i| parts[i]).collect();
+        program.push(
+            "fn main(): Void { inmut h = Holder(Circle()); inmut e: Either = h.v;
+                 inmut n: Named = e; _ = n.name();
+                 inmut c: Circle = Both(Circle()).v; _ = c.name(); }",
+        );
+        accepted(&program.join("\n"));
+    }
+}
+
+/// A `Void` success has nothing to write; any other payload is still required.
+#[test]
+fn a_void_payload_may_be_left_out() {
+    let prelude = "enum Failure { Full }";
+    accepted(&format!(
+        "{prelude}
+         fn save(): Result<Void, Failure> {{ return Ok(); }}
+         fn main(): Void {{ match save() {{ Ok() => {{ }} Error(e) => {{ }} }} }}"
+    ));
+    for body in [
+        "fn count(): Result<Int32, Failure> { return Ok(); }",
+        "fn main(): Void { inmut unknown = Ok(); }",
+        "fn count(r: Result<Int32, Failure>): Void { match r { Ok() => { } Error(e) => { } } }",
+        "fn save(): Result<Void, Failure> { return Error(); }",
+    ] {
+        rejected(&format!("{prelude}\n{body}"));
+    }
+}
+
+#[test]
+fn a_contract_is_assignable_only_to_what_it_implements() {
+    accepted(
+        "contract Held<T> { held(): T; }
+         contract Sub<T> implements Held<T> { other(): T; }
+         fn f(s: Sub<Int32>): Held<Int32> { return s; }
+         fn main(): Void { }",
+    );
+    for program in [
+        "contract Root { id(): Int32; } contract Named implements Root { name(): String; }
+         fn f(r: Root): Named { return r; } fn main(): Void { }",
+        "contract Held<T> { held(): T; } contract Sub<T> implements Held<T> { }
+         fn f(s: Sub<Int32>): Held<String> { return s; } fn main(): Void { }",
+        "contract Root { id(): Int32; } contract Named implements Root { }
+         fn f(n: Named?): Root { return n; } fn main(): Void { }",
+    ] {
+        let output = rejected(program);
+        assert!(output.contains(codes::TYPE_MISMATCH.as_str()), "{output}");
+    }
+}
+
+#[test]
+fn an_object_literal_provides_what_the_contract_extends() {
+    let contracts = "contract Root { mut id: Int32; } contract Named implements Root { }";
+    accepted(&format!(
+        "{contracts} fn main(): Void {{ inmut n: Named = {{ id: 1 }}; inmut r: Root = n; _ = r.id; }}"
+    ));
+    let output = rejected(&format!(
+        "{contracts} fn main(): Void {{ inmut n: Named = {{ other: 1 }}; _ = n; }}"
+    ));
+    assert!(
+        output.contains("missing contract property `id`"),
+        "{output}"
+    );
+}
+
+#[test]
+fn a_choice_between_a_function_and_null_is_rejected() {
+    for body in [
+        "inmut f = true ? ((x: Int32): Int32 => x) : null;",
+        "inmut f = if true { (x: Int32): Int32 => x; } else { null; };",
+        "inmut f = match 1 { 1 => (x: Int32): Int32 => x, _ => null };",
+    ] {
+        let report = rejected(&in_main(body));
+        assert!(
+            report.contains("a function cannot be `null`"),
+            "{body}: {report}"
+        );
+    }
+}
+
+#[test]
+fn an_inherited_member_keeps_its_type_and_mutability() {
+    let contracts =
+        "contract Held<T> { held(): T; inmut first: T; } contract Sub implements Held<String> { }";
+    accepted(&format!(
+        "{contracts} fn f(s: Sub): String {{ inmut a: String = s.first; _ = a; return s.held(); }} fn main(): Void {{ }}"
+    ));
+    let output = rejected(&format!(
+        "{contracts} fn f(s: Sub): Int32 {{ return s.held(); }} fn main(): Void {{ }}"
+    ));
+    assert!(output.contains(codes::TYPE_MISMATCH.as_str()), "{output}");
+    let output = rejected(&format!(
+        "{contracts} fn f(s: Sub): Void {{ s.first = \"x\"; }} fn main(): Void {{ }}"
+    ));
+    assert!(
+        output.contains(codes::ASSIGN_TO_IMMUTABLE.as_str()),
+        "{output}"
+    );
+}
+
+const BOOM: &str = "class Boom implements Throwable {
+    construct() {}
+    message(): String { return \"boom\"; }
+    code(): String { return \"BOOM\"; }
+    cause(): Error? { return null; }
+    stack_trace(): StackTrace { return StackTrace(); }
+}
+fn fail_now(): Int64 throws Boom { throw Boom(); }
+";
+
+#[test]
+fn what_leaves_a_concurrent_scope_is_caught_or_declared() {
+    for program in [
+        "fn f(): Void { concurrent { _ = spawn fail_now(); } }",
+        "fn f(): Void { concurrent { inmut a = fail_now(); } }",
+        "fn f(): Void { concurrent { _ = fail_now(); } }",
+        "fn f(): Void { concurrent { concurrent { _ = spawn fail_now(); } } }",
+        "fn f(): Void { concurrent { try { _ = spawn fail_now(); } catch Boom(e) {} } }",
+    ] {
+        let report = rejected(&format!("{BOOM}{program}"));
+        assert!(
+            report.contains(codes::UNCAUGHT_THROW.as_str()),
+            "{program}: {report}"
+        );
+    }
+    for program in [
+        "fn f(): Void throws Boom { concurrent { _ = spawn fail_now(); inmut a = fail_now(); } }",
+        "fn f(): Void { try { concurrent { _ = spawn fail_now(); } } catch Boom(e) {} }",
+    ] {
+        accepted(&format!("{BOOM}{program}"));
+    }
+}
+
+#[test]
+fn what_a_field_initializer_throws_is_declared_by_every_construct() {
+    for program in [
+        "class A { public x: Int64 = fail_now(); construct() {} }",
+        "class A { public x: Int64 = fail_now(); construct() { this.x = 2; } }",
+        "class A { public x: Int64 = fail_now(); }",
+        "class A { public x: Int64 = fail_now(); construct() throws Boom {} construct(n: Int32) {} }",
+        "class A { public static y: Int64 = fail_now(); }",
+    ] {
+        let report = rejected(&format!("{BOOM}{program}"));
+        assert!(
+            report.contains(codes::UNCAUGHT_THROW.as_str()),
+            "{program}: {report}"
+        );
+    }
+    accepted(&format!(
+        "{BOOM}class A {{ public x: Int64 = fail_now(); construct() throws Boom {{}} }}"
+    ));
+}
+
+#[test]
+fn a_shorter_array_taken_as_a_fixed_length_warns_with_both_lengths() {
+    for source_text in [
+        "fn main(): Void { mut v: Int32[3] = [1]; }",
+        "fn f(v: Int32[3]): Void { }\nfn main(): Void { f([1]); }",
+        "fn main(): Void { mut a: Int32[1] = [1]; mut v: Int32[3] = a; }",
+        "fn f(): Int32[3] { return [1]; }\nfn main(): Void { }",
+        "fn main(): Void { mut l = List<Int32[3]>(); l.add([1]); }",
+    ] {
+        let rendered = accepted_with_warnings(source_text);
+        assert_eq!(rendered.matches("W0498").count(), 1, "{rendered}");
+        assert!(rendered.contains("1 and 3"), "{rendered}");
+    }
+}
+
+#[test]
+fn an_equal_or_unknown_length_does_not_warn() {
+    let rendered = accepted_with_warnings(
+        "fn f(v: Int32[2]): Void { }\n\
+         fn g(v: Array<Int32>): Void { }\n\
+         fn main(): Void {\n\
+             mut a: Int32[2] = [1, 2];\n\
+             mut b: Array<Int32> = [1];\n\
+             f(a); f(b); g(a);\n\
+             mut c: Int32[3] = [1, 2, 3];\n\
+             inmut same = a == c;\n\
+             mut inferred = [1];\n\
+             inferred = [1, 2];\n\
+         }",
+    );
+    assert!(!rendered.contains("W0498"), "{rendered}");
+}
+
+#[test]
+fn an_array_that_cannot_be_taken_as_a_fixed_length_is_refused() {
+    for source_text in [
+        "fn main(): Void { mut v: Int32[2] = [1, 2, 3]; }",
+        "fn main(): Void { mut a: Int32[3] = [1, 2, 3]; mut v: Int32[2] = a; }",
+        "class Dog { }\nfn main(): Void { mut v: Dog[2] = [Dog()]; }",
+        "fn f(v: List<Int32[4]>): Void { }\n\
+         fn main(): Void { mut a: List<Int32[3]> = List<Int32[3]>(); f(a); }",
+        "fn f(v: List<Array<Int32>>): Void { }\n\
+         fn main(): Void { mut a: List<Int32[3]> = List<Int32[3]>(); f(a); }",
+        "fn f(v: Int32[4]): Void { }\n\
+         fn main(): Void { inmut g: Fn(Array<Int32>) => Void = f; }",
+    ] {
+        rejected(source_text);
+    }
+}
+
+#[test]
+fn a_safe_read_does_not_type_the_member_as_absent() {
+    accepted(
+        "class C { public size: Int32 = 1; public note: String? = null; construct() {} }
+         fn f(n: C?): Void {
+             inmut a = n?.size; inmut t = n?.note;
+             if n != null { inmut b: Int32 = n.size; inmut s: String? = n.note; }
+             inmut c: Int32? = n?.size;
+         }
+         fn main(): Void { }",
+    );
+    let output = rejected(
+        "class C { public size: Int32 = 1; construct() {} }
+         fn f(n: C?): Void { if n != null { _ = n.size; } inmut c: Int32 = n?.size; }
+         fn g(n: C?): Void { if n != null { n.size = 2; } inmut c: Int32 = n?.size; }
+         fn main(): Void { }",
+    );
+    assert!(output.contains(codes::TYPE_MISMATCH.as_str()), "{output}");
+}
+
+const HELD: &str = "class OpenError implements Error {
+    construct() { }
+    message(): String { return \"open error\"; }
+    code(): String { return \"OPEN\"; }
+    cause(): Error? { return null; }
+}
+class File implements Resource<OpenError> { close(): Result<Void, OpenError> { return Ok(this.done()); } done(): Void { return; } is_closed(): Boolean { return true; } }
+";
+
+#[test]
+fn a_shared_fn_position_takes_only_closures_whose_captures_can_be_cloned() {
+    let output = rejected(&format!(
+        "{HELD}fn main(): Void {{
+             inmut file = File();
+             inmut held = (): Void => {{ inmut kept = file; }};
+             mut actions: List<Fn() => Void> = [];
+             actions.add(held);
+         }}"
+    ));
+    assert!(
+        output.contains(codes::AMBIGUOUS_CAPTURING_CALLABLE.as_str()),
+        "{output}"
+    );
+}
+
+#[test]
+fn a_function_value_that_may_hold_an_unclonable_closure_is_not_clone() {
+    let output = rejected(&format!(
+        "{HELD}fn keep(run: Fn() => Void): Fn() => Void {{ return run; }}
+         fn main(): Void {{
+             inmut file = File();
+             inmut copy = keep((): Void => {{ inmut kept = file; }}).clone();
+         }}"
+    ));
+    assert!(output.contains(codes::NOT_CLONE.as_str()), "{output}");
+}
+
+#[test]
+fn a_plain_function_value_is_still_clone() {
+    accepted(
+        "fn keep(run: Fn() => Void): Fn() => Void { return run; }
+         fn main(): Void {
+             inmut one = 1;
+             inmut copy = keep((): Void => { inmut kept = one; }).clone();
+         }",
+    );
+}
+
+#[test]
+fn a_call_through_a_shared_fn_value_forgets_what_was_narrowed() {
+    let output = rejected(
+        "class Box { public value: Int32?; construct() { this.value = 1; } }
+         fn main(): Void {
+             inmut box = Box();
+             inmut plain = (): Void => { };
+             mut actions: List<Fn() => Void> = [];
+             actions.add((): Void => { box.value = null; });
+             actions.add(plain);
+             if box.value != null {
+                 actions[0]();
+                 inmut value: Int32 = box.value;
+             }
+         }",
+    );
+    assert!(output.contains(codes::TYPE_MISMATCH.as_str()), "{output}");
+}
+
+#[test]
+fn an_optional_function_type_is_rejected_by_the_checker() {
+    let output = rejected(
+        "type Action = Fn() => Void;
+         fn main(): Void { mut action: Action? = null; }",
+    );
+    assert!(
+        output.contains("a function type cannot be optional yet"),
+        "{output}"
+    );
+}
+
+/// Every way code on a worker thread reaches an operation that needs a task.
+#[test]
+fn parallel_code_follows_its_calls_to_operations_that_need_a_task() {
+    let channel_helper = "fn put(channel: Channel<Int32>): Int32 { _ = channel.try_send(1); return 1; }\n\
+         fn relay(channel: Channel<Int32>): Int32 { return put(channel); }\n";
+    let dynamic = "contract Sink { put(): Int32; }\n\
+         class Feeder implements Sink {\n\
+             channel: Channel<Int32>;\n\
+             construct(channel: Channel<Int32>) { this.channel = channel; }\n\
+             put(): Int32 { this.channel.close(); return 1; }\n\
+         }\n\
+         fn through(sink: Sink): Int32 { return sink.put(); }\n\
+         fn bounded<T from Sink>(sink: T): Int32 { return sink.put(); }\n";
+    let built = "class Closer {\n\
+             construct(channel: Channel<Int32>) { channel.close(); }\n\
+         }\n\
+         fn build(channel: Channel<Int32>): Int32 { inmut closer = Closer(channel); return 1; }\n";
+    let program = |declarations: &str, region: &str| {
+        format!(
+            "{declarations}\
+             fn main(): Void {{\n\
+                 mut channel: Channel<Int32> = Channel(1);\n\
+                 inmut::strict input: List<Int32> = [1, 2];\n\
+                 {region}\n\
+             }}"
+        )
+    };
+    for (declarations, region, reaches) in [
+        (
+            channel_helper,
+            "parallel { for v in input { _ = relay(channel); } }",
+            "`relay` reaches channel operations",
+        ),
+        (
+            channel_helper,
+            "inmut mapped = input.parallel.map((v: Int32): Int32 => relay(channel));",
+            "`relay` reaches channel operations",
+        ),
+        (
+            channel_helper,
+            "inmut mapped = Parallel.each(input, (v: Int32): Int32 => put(channel));",
+            "`put` reaches channel operations",
+        ),
+        (
+            dynamic,
+            "inmut mapped = input.parallel.map((v: Int32): Int32 => through(Feeder(channel)));",
+            "`through` reaches channel operations",
+        ),
+        (
+            dynamic,
+            "inmut mapped = input.parallel.map((v: Int32): Int32 => bounded(Feeder(channel)));",
+            "`bounded` reaches channel operations",
+        ),
+        (
+            built,
+            "inmut mapped = input.parallel.map((v: Int32): Int32 => build(channel));",
+            "`build` reaches channel operations",
+        ),
+        (
+            "fn nap(v: Int32): Int32 { Timer.sleep(1ms); return v; }\n",
+            "inmut mapped = input.parallel.map(nap);",
+            "`nap` reaches `Timer.sleep`",
+        ),
+        (
+            "fn size(channel: Channel<Int32>): Int32 { return channel.length; }\n",
+            "inmut mapped = input.parallel.filter((v: Int32): Boolean => size(channel) > v);",
+            "`size` reaches channel operations",
+        ),
+        (
+            "fn each(channel: Channel<Int32>): Int32 {\n\
+                 inmut values: List<Int32> = [1];\n\
+                 values.for_each((v: Int32): Void => { _ = channel.try_send(v); });\n\
+                 return 0;\n\
+             }\n",
+            "inmut mapped = input.parallel.map((v: Int32): Int32 => each(channel));",
+            "`each` reaches channel operations",
+        ),
+        (
+            "",
+            "inmut mapped = input.parallel.map((v: Int32): Boolean => channel.try_receive() == null);",
+            "a `.parallel` callback cannot use channel operations",
+        ),
+    ] {
+        let output = rejected(&program(declarations, region));
+        assert!(
+            output.contains(codes::PARALLEL_REGION_IO.as_str()) && output.contains(reaches),
+            "{region}: {output}"
+        );
+    }
+
+    // What touches no task passes, next to helpers that do.
+    accepted(&program(
+        &format!("{channel_helper}fn double(v: Int32): Int32 {{ return v * 2; }}\n"),
+        "inmut mapped = input.parallel.map(double);\n\
+         inmut again = input.parallel.map((v: Int32): Int32 => double(v));\n\
+         _ = relay(channel);",
+    ));
+}
+
+#[test]
+fn invalid_generic_class_declared_twice() {
+    let output = rejected(
+        "class Box<T> { value: T? = null; }\n\
+         class Box<T> { value: T? = null; }\n\
+         fn main(): Void { }",
+    );
+    assert!(output.contains("`Box`"), "{output}");
 }

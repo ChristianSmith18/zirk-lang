@@ -1,25 +1,42 @@
-// A collection operation accepts a callback that may raise, and what it
-// raises reaches the caller.
+// A collection operation throws what the function it is given declares, at the
+// call that receives the function, so it is handled or declared there.
+import { List, Map, Set } from std.collections;
 import { stdout } from std.io;
-import { List } from std.collections;
 
 fn checked(left: Int32, right: Int32): Int32 throws DivisionByZeroError {
-    if left == 0 { return 1 %(right - right); }
+    if left == 0 { return 1 % (right - right); }
     return left - right;
+}
+
+fn inverse(value: Int32): Int32 throws DivisionByZeroError {
+    return 12 % value;
+}
+
+fn inverses(values: List<Int32>): List<Int32> throws DivisionByZeroError {
+    return values.map(inverse);
+}
+
+fn quiet(values: List<Int32>): Int32 {
+    return values.map((value: Int32): Int32 => value + 1).sum();
 }
 
 fn main(): Void {
     mut numbers: List<Int32> = [3, 1, 2];
-    numbers.sort_with(checked);
+    try {
+        numbers.sort_with(checked);
+    } catch DivisionByZeroError(error) {
+        stdout.println("not raised");
+    }
     for number in numbers {
         stdout.println(number);
     }
+    stdout.println(quiet(numbers));
 
     numbers.add(0);
     try {
         numbers.sort_with(checked);
     } catch DivisionByZeroError(error) {
-        stdout.println("sort_with raised");
+        stdout.println("sort_with raised, {numbers.length} kept");
     }
     try {
         stdout.println(numbers.any((value: Int32): Boolean => checked(value, 100) > 0));
@@ -27,11 +44,27 @@ fn main(): Void {
         stdout.println("any raised");
     }
     try {
-        stdout.println(numbers.iterator()
-            .map((value: Int32): Int32 => checked(value, -1))
-            .count());
+        inverses(numbers);
     } catch DivisionByZeroError(error) {
-        stdout.println("map raised");
+        stdout.println("declared map raised");
+    }
+    try {
+        stdout.println(numbers.iterator().map(inverse).count());
+    } catch DivisionByZeroError(error) {
+        stdout.println("lazy map raised");
+    }
+    try {
+        mut by_name: Map<Int32, Int32> = Map((1, 0));
+        by_name.map_values((key: Int32, value: Int32): Int32 => inverse(value));
+    } catch DivisionByZeroError(error) {
+        stdout.println("map_values raised");
+    }
+    try {
+        mut members: Set<Int32> = Set();
+        members.add(0);
+        members.map(inverse);
+    } catch DivisionByZeroError(error) {
+        stdout.println("set map raised");
     }
 }
 main();

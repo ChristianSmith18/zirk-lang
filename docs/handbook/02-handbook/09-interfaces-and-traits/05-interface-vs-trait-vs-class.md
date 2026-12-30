@@ -21,7 +21,7 @@ trait Auditable {
     audit_name(): String;
 
     audit(action: String): Void {
-        stdout.println("{this.audit_name()}: {action}");
+        println("{this.audit_name()}: {action}");
     }
 }
 

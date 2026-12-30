@@ -4,16 +4,15 @@ fn dec InspectSignature() {
             Inspect(context) => {
                 target.note("inspected abstract method " + target.name);
             }
-            _ => {}
+            _ => { }
         }
     }
 }
 
 abstract class Reader {
-    @InspectSignature
-    abstract read(): String;
+    @InspectSignature abstract read(): String;
 }
 
-fn main(): Void {}
+fn main(): Void { }
 
 main();

@@ -1,0 +1,55 @@
+import { stdout } from std.io;
+
+contract Named {
+    name(): String;
+}
+
+contract Titled implements Named {
+    title(): String;
+}
+
+class Person implements Titled {
+    public construct() { }
+    public name(): String { return "Ada"; }
+    public title(): String { return "Dr"; }
+}
+
+fn label<T from Named>(value: T): String {
+    return value.name();
+}
+
+fn twice<T from Named>(value: T): String {
+    return label<T>(value) + label(value);
+}
+
+fn narrower<U from Titled>(value: U): String {
+    return label<U>(value) + value.title();
+}
+
+class Tag<T from Named> {
+    public construct() { }
+    public read(value: T): String { return value.name(); }
+}
+
+fn tagged<T from Titled>(value: T): String {
+    inmut tag = Tag<T>();
+    return tag.read(value);
+}
+
+fn either<T from Named?>(value: T): String {
+    return "either";
+}
+
+fn optional<T from Titled>(value: T): String {
+    return either(value);
+}
+
+fn chain<T from Titled>(value: T): String {
+    return narrower<T>(value) + twice(value);
+}
+
+stdout.println(twice(Person()));
+stdout.println(narrower(Person()));
+stdout.println(tagged(Person()));
+stdout.println(chain(Person()));
+stdout.println(optional(Person()));

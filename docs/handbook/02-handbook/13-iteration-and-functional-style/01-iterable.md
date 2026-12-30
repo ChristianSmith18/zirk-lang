@@ -4,18 +4,18 @@ An iterable can produce an iterator over values of a known element type. `for ..
 
 ```zirk
 for user in users {
-    stdout.println(user.name);
+    println(user.name);
 }
 ```
 
 The iterable contract documents ordering, repeatability, mutation behavior, errors, blocking, and cancellation. A one-shot stream and an in-memory list may both be iterable without being interchangeable in cost or lifetime.
 
-Arrays, lists, sets, maps, ranges, generators, and `String` implement iterable
+Arrays, lists, sets, maps, ranges, generators (planned, not available), and `String` implement iterable
 contracts. Iterating a string produces its public character units in text order:
 
 ```zirk
 for character in "Zirk" {
-    stdout.println(character);
+    println(character);
 }
 ```
 
@@ -23,6 +23,9 @@ A user-defined class becomes iterable by implementing `Iterable<T>` and
 returning an `Iterator<T>` from `iterator()`.
 
 The contract is covariant and yields the stored elements:
+
+This is the language's own declaration, shown for reference; a program does
+not declare it again.
 
 ```zirk
 contract Iterable<out T> {

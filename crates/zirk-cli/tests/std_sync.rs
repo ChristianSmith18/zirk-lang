@@ -62,6 +62,44 @@ fn rwlock_releases_after_a_failed_closure() {
     prints_its_recorded_output("sync_rwlock", include_str!("corpus/valid/sync_rwlock.out"));
 }
 
+#[test]
+fn a_constructor_takes_its_argument_by_name() {
+    let output = zirk(
+        "run",
+        "sync_named_argument",
+        Some(
+            "import { RwLock, Semaphore, Barrier } from std.sync;\n\
+             import { println } from std.io::stdout;\n\n\
+             inmut::strict cell: Mutex<Int32> = Mutex(value: 41);\n\
+             inmut::strict lock: RwLock<Int32> = RwLock(value: 1);\n\
+             inmut::strict flag: Atomic<Int32> = Atomic(initial: 2);\n\
+             inmut::strict slots = Semaphore(permits: 1);\n\
+             inmut::strict gate = Barrier(participants: 1);\n\
+             println(cell.with((value: Int32): Int32 => value + 1));\n\
+             println(lock.read((value: Int32): Int32 => value));\n\
+             println(flag.load());\n",
+        ),
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n"),
+        "42\n1\n2\n"
+    );
+}
+
+#[test]
+fn a_constructor_refuses_another_name() {
+    refuses(
+        "another_name",
+        "    inmut::strict cell: Mutex<Int32> = Mutex(initial: 1);",
+        "E0406",
+    );
+}
+
 #[track_caller]
 fn refuses(name: &str, body: &str, code: &str) {
     let source = format!(
@@ -168,4 +206,41 @@ fn a_primitive_stays_on_its_executor() {
          parallel { barrier.wait(); }",
         "E0482",
     );
+}
+
+#[test]
+fn an_inferred_closure_result_stays_inside_its_lock() {
+    let setup = "    inmut::strict mutex: Mutex<List<Int32>> = Mutex([1]);\n\
+                     inmut::strict lock: RwLock<List<Int32>> = RwLock([1]);\n\
+                     mut kept: List<List<Int32>> = [];\n";
+    let calls = [
+        ("mutex_with", "mutex.with((view) => view)"),
+        ("lock_read", "lock.read((view) => view)"),
+        ("lock_write", "lock.write((view) => view)"),
+    ];
+    for (lock, call) in calls {
+        for (form, body) in [
+            ("bound", format!("inmut held = {call};")),
+            ("member", format!("inmut size = {call}.length;")),
+            ("argument", format!("kept.add({call});")),
+            ("element", format!("inmut list = [{call}];")),
+            ("assigned", format!("kept = [{call}];")),
+            ("nested", format!("inmut later = () => {call};")),
+        ] {
+            refuses(
+                &format!("{lock}_{form}"),
+                &format!("{setup}    {body}"),
+                "E0485",
+            );
+        }
+        refuses(
+            &format!("{lock}_returned"),
+            &format!(
+                "{setup}    }}\n\
+                 fn read(mutex: Mutex<List<Int32>>, lock: RwLock<List<Int32>>): List<Int32> {{\n\
+                     return {call};"
+            ),
+            "E0485",
+        );
+    }
 }

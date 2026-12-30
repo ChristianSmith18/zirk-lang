@@ -539,6 +539,8 @@ fn is_native_memory_operation(kind: &InstKind) -> bool {
         | InstKind::NativeSliceStore { .. }
         // Unchecked: only the compiler's own proof may write them.
         | InstKind::ArrayLoadInBounds { .. }
+        | InstKind::ScanBlock { .. }
+        | InstKind::ScanSelect { .. }
         | InstKind::ArrayStoreInBounds { .. } => true,
         InstKind::NetworkOperation { .. }
         | InstKind::HttpServerApplyLimits { .. }
@@ -599,6 +601,7 @@ fn is_native_memory_operation(kind: &InstKind) -> bool {
         | InstKind::Undefined
         | InstKind::Keep(..)
         | InstKind::IsInstance { .. }
+        | InstKind::ClassIndex { .. }
         | InstKind::Retype(..)
         | InstKind::IntCast(..)
         | InstKind::ConstFloat(..)
@@ -789,6 +792,8 @@ fn is_native_memory_operation(kind: &InstKind) -> bool {
         | InstKind::ScopeExit { .. }
         | InstKind::ScopeExitCollectAll { .. }
         | InstKind::ScopeCancel { .. }
+        | InstKind::JobDiscard { .. }
+        | InstKind::OfferPendingException
         | InstKind::ScopeOutcomeWaitTake { .. }
         | InstKind::BranchStart { .. }
         | InstKind::BackgroundStart { .. }
@@ -796,6 +801,8 @@ fn is_native_memory_operation(kind: &InstKind) -> bool {
         | InstKind::ServiceReady { .. }
         | InstKind::ParallelForStart { .. }
         | InstKind::JobWait { .. }
+        | InstKind::BranchJoin { .. }
+        | InstKind::ScopeAbandon { .. }
         | InstKind::JobWaitAny { .. }
         | InstKind::JobWaitAnyWithTimer { .. }
         | InstKind::JobOutcomeWaitTake { .. }

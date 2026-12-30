@@ -592,3 +592,30 @@ match Process.command("/bin/sh").args(["-c", "{writes}"]).capture().spawn() {{
     let (stdout, stderr) = fixture.run();
     assert_eq!(stdout, "60000 60000\n", "{stderr}");
 }
+
+#[test]
+fn waiting_for_a_child_process_is_not_a_deadlock() {
+    let fixture = Fixture::new(
+        "waiting",
+        r#"
+fn work(done: Channel<Int32>): Void {
+    report("sleep", Process.run("/bin/sleep", ["0.3"]));
+    done.send(1);
+}
+
+fn wait(done: Channel<Int32>): Void {
+    done.receive();
+    stdout.println("done");
+}
+
+mut done: Channel<Int32> = Channel(1);
+concurrent {
+    spawn wait(done);
+    spawn work(done);
+}
+"#,
+    );
+    fixture.approve(&[resource(&fixture.project, "/bin/sleep", &["0.3"], &[])]);
+    let (stdout, _) = fixture.run();
+    assert_eq!(stdout, "sleep: exit 0 true\ndone\n");
+}
