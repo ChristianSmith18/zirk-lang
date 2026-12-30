@@ -134,6 +134,8 @@ Commands and permissions:
 
 - A finished task gives its memory back at once: starting and joining tasks in
   large numbers takes a small fraction of the time and memory it took.
+- With `--release`, a recursive sort of an `Array` of 32- or 64-bit numbers is
+  about 20% faster when the values are in no order and few repeat.
 - Loops over arrays and lists, integer arithmetic, and field access compile to
   much shorter machine code, with overflow and index checks in place.
 
