@@ -16112,6 +16112,9 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     .expect("array/list store");
                 None
             }
+            ir::InstKind::ScanSelect { receiver, length } => {
+                Some(self.scan_select(*receiver, *length))
+            }
             ir::InstKind::ScanBlock {
                 receiver,
                 index,
@@ -21090,6 +21093,47 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
             .basic()
             .expect("element pointer")
             .into_pointer_value()
+    }
+
+    /// Which copy of a recursive sort to take: the runtime samples the array.
+    fn scan_select(&self, receiver: ir::Operand, length: ir::Operand) -> BasicValueEnum<'ctx> {
+        let ir::IrType::Array(id) = self.value_types[&receiver.0] else {
+            unreachable!("verified: a scan selects on an Array")
+        };
+        let element = self.module.array_types[id as usize];
+        let class = match element {
+            ir::IrType::Float(_) => 2,
+            ir::IrType::Int(width) if width.signed() => 1,
+            _ => 0,
+        };
+        let size = self.byte_size_of(element);
+        let array = self.operand(receiver).into_pointer_value();
+        let data = self.element_in_bounds(array, self.context.i64_type().const_zero(), size);
+        let word = self.context.i32_type();
+        let answer = self
+            .builder
+            .build_call(
+                self.runtime.scan_select,
+                &[
+                    data.into(),
+                    self.operand(length).into(),
+                    self.builder
+                        .build_int_truncate_or_bit_cast(size, word, "scan.size")
+                        .expect("an element size")
+                        .into(),
+                    word.const_int(class, false).into(),
+                ],
+                "scan.select",
+            )
+            .expect("call zirk_rt_scan_select")
+            .try_as_basic_value()
+            .basic()
+            .expect("zirk_rt_scan_select returns a byte")
+            .into_int_value();
+        self.builder
+            .build_int_truncate(answer, self.context.bool_type(), "scan.blocks")
+            .expect("the answer as a condition")
+            .into()
     }
 
     /// The number of leading elements that pass, of the `lanes` from

@@ -62,7 +62,7 @@ use zirk_diagnostics::Span;
 use crate::dominators::Dominators;
 use crate::excluded::without_excluded_checks;
 use crate::ir::*;
-use crate::scan::with_block_scans;
+use crate::scan::{with_block_scans, with_selected_scans};
 
 mod counted;
 mod deferred;
@@ -121,6 +121,11 @@ pub fn version_loops(module: &Module) -> Option<Module> {
         for plan in plans {
             apply(function, &plan, &mut next);
         }
+    }
+    // Before the other scans, which would hide the loops this one reads.
+    let selected = with_selected_scans(versioned.as_ref().unwrap_or(module));
+    if let Some(selected) = selected {
+        versioned = Some(selected);
     }
     // Last, on what the loops have become: an access proved inside its array
     // is read the same way.

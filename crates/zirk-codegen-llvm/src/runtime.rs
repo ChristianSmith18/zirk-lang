@@ -1146,6 +1146,8 @@ pub struct Runtime<'ctx> {
     pub clone: FunctionValue<'ctx>,
     /// `zirk_rt_alloc_callable` (roadmap Phase 4d, `phase-4d-callables`).
     pub alloc_callable: FunctionValue<'ctx>,
+    /// `zirk_rt_scan_select`: which copy of a recursive sort to take.
+    pub scan_select: FunctionValue<'ctx>,
     /// `zirk_rt_clone_callable` (roadmap Phase 4d, `phase-4d-callables`).
     pub clone_callable: FunctionValue<'ctx>,
     /// `zirk_rt_journal_begin` (roadmap Phase 4e, `fase-4e-unsafe-journal`,
@@ -3039,6 +3041,19 @@ pub fn declare<'ctx>(context: &'ctx Context, module: &Module<'ctx>) -> Runtime<'
         ptr.fn_type(&[ptr.into(), i64.into()], false),
         external,
     );
+    let scan_select = module.add_function(
+        "zirk_rt_scan_select",
+        context.i8_type().fn_type(
+            &[
+                ptr.into(),
+                i64.into(),
+                context.i32_type().into(),
+                context.i32_type().into(),
+            ],
+            false,
+        ),
+        external,
+    );
     let clone_callable = module.add_function(
         symbols::CLONE_CALLABLE,
         ptr.fn_type(&[ptr.into()], false),
@@ -4689,6 +4704,7 @@ pub fn declare<'ctx>(context: &'ctx Context, module: &Module<'ctx>) -> Runtime<'
         clone,
         alloc_callable,
         clone_callable,
+        scan_select,
         journal_begin,
         journal_record,
         journal_keep,

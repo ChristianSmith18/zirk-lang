@@ -6099,3 +6099,54 @@ fn a_bound_instantiated_with_a_class_calls_it_directly() {
         .count();
     assert_eq!(through_the_contract, 0);
 }
+
+/// The functions of the versioned module of a sort over elements of `ty`, with
+/// whether each scans in blocks.
+fn sort_copies(ty: &str, call: &str) -> Vec<(String, bool)> {
+    let source = format!(
+        "fn f(a: Array<{ty}>, b: Array<{ty}>, low: Int64, high: Int64): Void {{\n\
+         if low >= high {{ return; }}\n\
+         inmut pivot: {ty} = a[(low + high) >> 1];\n\
+         mut i: Int64 = low; mut j: Int64 = high;\n\
+         while i <= j {{\n\
+         while a[i] < pivot {{ i++; }}\n\
+         while a[j] > pivot {{ j = j - 1; }}\n\
+         if i <= j {{ inmut s: {ty} = a[i]; a[i] = a[j]; a[j] = s; i++; j = j - 1; }}\n\
+         }}\n\
+         {call} }}\n\
+         fn main(): Void {{}}"
+    );
+    let lowered = compile(&source);
+    let module = version_loops(&lowered).unwrap_or(lowered);
+    verify(&module).expect("the copies stay well formed");
+    module
+        .functions
+        .iter()
+        .filter(|function| function.name == "f" || function.name.starts_with("f$"))
+        .map(|function| {
+            let blocks = function
+                .blocks
+                .iter()
+                .flat_map(|block| &block.instructions)
+                .any(|instruction| matches!(instruction.kind, InstKind::ScanBlock { .. }));
+            (function.name.clone(), blocks)
+        })
+        .collect()
+}
+
+#[test]
+fn a_recursive_scan_with_no_bound_gets_a_copy_in_blocks() {
+    let itself = "f(a, b, low, j); f(a, b, i, high);";
+    let copies = [("f", false), ("f$plain", false), ("f$blocks", true)];
+    let copies = copies.map(|(name, blocks)| (name.to_string(), blocks));
+    for ty in ["Int32", "UInt64", "Float64"] {
+        assert_eq!(sort_copies(ty, itself), copies, "{ty}");
+    }
+    let alone = vec![("f".to_string(), false)];
+    // Elements too narrow to be sampled, no call to itself and a call that
+    // passes another array.
+    assert_eq!(sort_copies("Int16", itself), alone);
+    assert_eq!(sort_copies("Float16", itself), alone);
+    assert_eq!(sort_copies("Int32", ""), alone);
+    assert_eq!(sort_copies("Int32", "f(b, a, low, j);"), alone);
+}
