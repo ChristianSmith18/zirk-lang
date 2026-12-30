@@ -116,6 +116,7 @@ Current high-impact delivery limits include:
     patterns, or literal and variant patterns inside a variant's field;
   - a direct object pattern needs a `...rest` binding, and cannot rename with
     `->`;
+  - a default of a lambda parameter cannot be omitted at the call (`E0406`);
   - a lambda parameter cannot reuse a captured name, so `this.name` cannot select
     the capture;
   - a function value cannot be used as a function type with a wider result,

@@ -649,3 +649,38 @@ fn packaging_warns_about_a_dependency_named_by_a_path() {
         "{artifact}"
     );
 }
+
+/// A service started by code that arrives precompiled becomes ready, runs
+/// beside the application, and ends with it.
+#[test]
+fn a_precompiled_package_can_spawn_a_service() {
+    let root = workspace("service");
+    package(
+        &root,
+        "pre",
+        r#"import { stdout } from std.io;
+share fn serve(): Void {
+    application.spawn_service((context: ServiceContext): Void => {
+        context.ready();
+        stdout.println("ready");
+        while true {
+            Timer.sleep(1ms);
+        }
+    });
+}"#,
+    );
+    succeed(zirk(
+        &root,
+        ".",
+        &["package", "create", "pre", "--output", "pre.zpkg"],
+    ));
+    application(
+        &root,
+        "acme.pre: { from: \"path:../pre.zpkg\"; version: \"^1.0\"; }",
+    );
+    write(
+        &root.join("app/src/main.zrk"),
+        "import { serve } from acme.pre;\nimport { stdout } from std.io;\nfn main(): Void {\n    serve();\n    Timer.sleep(20ms);\n    stdout.println(\"done\");\n}\nmain();\n",
+    );
+    assert_eq!(run_application(&root), "ready\ndone\n");
+}
