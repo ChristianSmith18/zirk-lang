@@ -8027,11 +8027,20 @@ impl<'a> FunctionLowering<'a> {
                     throws: Vec::new(),
                     variadic: None,
                 };
-                let id = self
-                    .checked
-                    .fn_types
-                    .iter()
-                    .position(|f| *f == shape)
+                // A capturing literal's own entry has the same shape; the
+                // written type is the one every closure of it goes into.
+                let capturing = capturing_lambda_fn_type_ids(self.checked);
+                let matching = |skip: bool| {
+                    self.checked
+                        .fn_types
+                        .iter()
+                        .enumerate()
+                        .position(|(id, f)| {
+                            *f == shape && !(skip && capturing.contains(&(id as u32)))
+                        })
+                };
+                let id = matching(true)
+                    .or_else(|| matching(false))
                     .expect("the checker interned every callable type it type-checked")
                     as u32;
                 return Type::of(Base::Function(id));
@@ -8624,6 +8633,22 @@ impl<'a> FunctionLowering<'a> {
     /// the IR performs implicitly: this is where the widening becomes an
     /// instruction.
     fn lower_expr_as(&mut self, expr: &ast::Expr, expected: IrType) -> Operand {
+        let value = self.lower_expr_as_inner(expr, expected);
+        match (self.type_of_operand(value), expected) {
+            (IrType::Callable(actual), IrType::Callable(wanted))
+                if actual != wanted
+                    && self.module.closures[actual as usize].params
+                        == self.module.closures[wanted as usize].params
+                    && self.module.closures[actual as usize].returns
+                        == self.module.closures[wanted as usize].returns =>
+            {
+                self.emit(InstKind::Retype(value), expected, expr.span())
+            }
+            _ => value,
+        }
+    }
+
+    fn lower_expr_as_inner(&mut self, expr: &ast::Expr, expected: IrType) -> Operand {
         if let Some(union_id) = self.union_id_for_ir_type(expected)
             && let Some(actual) = self.alternative_type(expr.span())
         {

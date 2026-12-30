@@ -2444,6 +2444,14 @@ fn verify_instruction(
             expect_object(type_of(object), "tests", position, report);
         }
 
+        // A function value is one shape for a given signature, whatever it
+        // captures: the capture block describes itself.
+        InstKind::Retype(operand)
+            if type_of(operand).is_some_and(|ty| {
+                matches!((ty, inst.ty), (IrType::Callable(_), IrType::Callable(_)))
+                    && types_compatible(module, ty, inst.ty)
+            }) => {}
+
         InstKind::Retype(operand) => {
             if let Some(ty) = type_of(operand)
                 && !(matches!(
@@ -9914,7 +9922,12 @@ fn verify_terminator(
                 },
             };
 
-            if returned != function.return_type {
+            // Two closures of one signature are one shape as values.
+            let same_shape = matches!(
+                (returned, function.return_type),
+                (IrType::Callable(_), IrType::Callable(_))
+            ) && types_compatible(module, function.return_type, returned);
+            if returned != function.return_type && !same_shape {
                 report(format!(
                     "{position}: returns {} in a function declared {}",
                     returned.as_str(),

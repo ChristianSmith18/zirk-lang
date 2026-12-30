@@ -27,6 +27,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 mod contract_defaults;
 mod equality;
+mod erasure;
 mod explicit_type_args;
 mod failure_text;
 mod field_throws;
@@ -3493,6 +3494,8 @@ struct Checker<'a> {
     /// Every place that was answered "this is `Clone`", asked again once all
     /// classes are known: see [`Self::revisit_clone_answers`].
     clone_answers: Vec<CloneAnswer>,
+    /// Closures that cannot be cloned and were passed to a `Fn` parameter.
+    passed_unshareable: Vec<u32>,
     /// What implementations throw, against what they are allowed to, asked
     /// once every class is linked.
     throws_checks: Vec<throws::ThrowsCheck>,
@@ -4567,6 +4570,7 @@ impl<'a> Checker<'a> {
             native_clone: None,
             clone_cache: HashMap::new(),
             clone_answers: Vec::new(),
+            passed_unshareable: Vec::new(),
             throws_checks: Vec::new(),
             expr_types: HashMap::new(),
             result_projections: HashMap::new(),
@@ -15754,6 +15758,15 @@ impl<'a> Checker<'a> {
     /// A type reference, admitting `A | B | ...` — see [`Self::resolve_union`]
     /// — before resolving one alternative on its own.
     fn resolve_type(&mut self, reference: &TypeRef) -> Type {
+        let ty = self.resolve_written_type_ref(reference);
+        if ty.nullable && matches!(ty.base, Base::Function(_)) {
+            self.report_optional_callable(reference.span);
+            return Type::UNKNOWN;
+        }
+        ty
+    }
+
+    fn resolve_written_type_ref(&mut self, reference: &TypeRef) -> Type {
         if let Some(expression) = reference.expression.as_deref() {
             match expression {
                 // `T?` is still nullable when `T` stands for a composite.
@@ -20744,8 +20757,10 @@ impl<'a> Checker<'a> {
     /// one body's captures, so a same-shaped but capture-less value must get a
     /// fresh id rather than alias onto it.
     fn intern_fn_type(&mut self, fn_type: FnType) -> u32 {
-        if let Some(index) = self.fn_types.iter().position(|f| *f == fn_type)
-            && self.capturing_lambda_span(index as u32).is_none()
+        if let Some(index) =
+            self.fn_types.iter().enumerate().position(|(id, f)| {
+                *f == fn_type && self.capturing_lambda_span(id as u32).is_none()
+            })
         {
             return index as u32;
         }
@@ -22785,7 +22800,12 @@ impl<'a> Checker<'a> {
                     .init
                     .as_ref()
                     .is_some_and(|e| self.capturing_literal_at(e));
-                if literal_captures && self.accepts_capturing_literal(declared, actual) {
+                let keeps_its_own = stmt.mutability != Mutability::Mutable
+                    || self.shared_position_type(actual) == actual;
+                if literal_captures
+                    && keeps_its_own
+                    && self.accepts_capturing_literal(declared, actual)
+                {
                     actual
                 } else {
                     let previous_alias = std::mem::replace(
@@ -22819,7 +22839,12 @@ impl<'a> Checker<'a> {
                     );
                     Type::UNKNOWN
                 } else {
-                    self.inferred_binding_type(stmt, inferred)
+                    let inferred = self.inferred_binding_type(stmt, inferred);
+                    if stmt.mutability == Mutability::Mutable {
+                        self.shared_position_type(inferred)
+                    } else {
+                        inferred
+                    }
                 }
             }
             (None, None) => Type::UNKNOWN,
@@ -23614,6 +23639,9 @@ impl<'a> Checker<'a> {
     fn callable_is_clone(&mut self, id: u32, in_progress: &mut Vec<u32>) -> bool {
         if in_progress.contains(&id) {
             return true;
+        }
+        if self.may_hold_unshareable_closure(id) {
+            return false;
         }
         let Some(info) = self.lambdas.values().find(|i| i.fn_type == id).cloned() else {
             // A named function (or any callable without an explicit lambda
@@ -25314,7 +25342,12 @@ impl<'a> Checker<'a> {
             .value
             .as_ref()
             .is_some_and(|e| self.capturing_literal_at(e));
-        if literal_captures && self.accepts_capturing_literal(self.current_return, actual) {
+        // A closure that may be held as any other leaves the declared type as
+        // it is, so another return may give another one.
+        if literal_captures
+            && self.accepts_capturing_literal(self.current_return, actual)
+            && self.shared_position_type(actual) == actual
+        {
             self.current_return = actual;
             return;
         }
@@ -25327,6 +25360,7 @@ impl<'a> Checker<'a> {
         if let Base::Function(actual_id) = actual.base
             && self.capturing_lambda_span(actual_id).is_some()
             && self.callable_assignable(self.current_return, actual)
+            && !self.holds_any_closure(self.current_return)
         {
             self.error(
                 codes::AMBIGUOUS_CAPTURING_CALLABLE,
@@ -25842,7 +25876,9 @@ impl<'a> Checker<'a> {
                     let captures = self
                         .lambdas
                         .values()
-                        .find(|lambda| lambda.fn_type == function_id)
+                        // Only a capturing closure's own type says which one
+                        // is called; any other holds whatever was put there.
+                        .find(|lambda| lambda.fn_type == function_id && !lambda.captures.is_empty())
                         .map(|lambda| lambda.captures.clone());
                     if let Some(captures) = captures {
                         for capture in captures {
@@ -25856,6 +25892,8 @@ impl<'a> Checker<'a> {
                         // visible at this call site; forget its flow facts.
                         self.forget_facts();
                     }
+                } else if !matches!(&*e.callee, Expr::Path(_) | Expr::Field(_)) {
+                    self.forget_facts();
                 }
                 ty
             }
@@ -28236,19 +28274,13 @@ impl<'a> Checker<'a> {
                 }
             } else if !item_element.is_unknown() && !union_member && !element.accepts(item_element)
             {
-                if self.clashes_over_captures(element, item_element) {
-                    self.error(
-                        codes::TYPE_MISMATCH,
-                        item.span(),
-                        "a closure that captures cannot be an element here",
-                        "each closure that captures has a type of its own, and the elements \
-                         of a collection share one",
-                        Some(
-                            "use closures that capture nothing and pass the value as a \
-                             parameter, or store objects that hold it"
-                                .into(),
-                        ),
-                    );
+                if let Some(shared) = self.shared_closure_type(element, item_element) {
+                    element = shared;
+                } else if self.clashes_over_captures(element, item_element)
+                    && self.callable_assignable(element, item_element)
+                    && self.callable_assignable(item_element, element)
+                {
+                    self.report_unshareable_closure(item.span());
                 } else {
                     let found = self.name(item_element);
                     let wanted = self.name(element);
@@ -28262,6 +28294,7 @@ impl<'a> Checker<'a> {
                 }
             }
         }
+        let element = self.shared_position_type(element);
         if list {
             Type::of(Base::List(self.intern_list_type(element)))
         } else {
@@ -28276,6 +28309,13 @@ impl<'a> Checker<'a> {
                 ..Type::of(Base::Array(self.intern_array_type(element)))
             }
         }
+    }
+
+    /// Whether a position of type `expected` holds any closure of its
+    /// signature. A position that took the type of one capturing literal is
+    /// laid out for that literal alone.
+    fn holds_any_closure(&self, expected: Type) -> bool {
+        matches!(expected.base, Base::Function(id) if self.capturing_lambda_span(id).is_none())
     }
 
     /// Whether two function types differ because one of them belongs to a
@@ -29671,6 +29711,9 @@ impl<'a> Checker<'a> {
         let false_moves = self.scopes.move_snapshot();
         self.scopes.join_moves(&[true_moves, false_moves]);
 
+        if let Some(shared) = self.shared_closure_type(when_true, when_false) {
+            return shared;
+        }
         match when_true.unify(when_false) {
             Some(ty) => ty,
             None => {
@@ -43258,6 +43301,7 @@ impl<'a> Checker<'a> {
                                 })
                     );
                     if direct_capturing_lambda {
+                        self.note_passed_closure(actual_ty);
                         continue;
                     }
                     self.expect_assignable(
@@ -43374,6 +43418,10 @@ impl<'a> Checker<'a> {
                     substitution.insert(id, solved.without_length());
                 }
                 Some(&solved) if solved != actual => {
+                    if let Some(shared) = self.shared_closure_type(solved, actual) {
+                        substitution.insert(id, shared);
+                        return;
+                    }
                     let a = self.name(solved);
                     let b = self.name(actual);
                     let param_name = self.type_params[id as usize].name.clone();
@@ -44643,6 +44691,10 @@ impl<'a> Checker<'a> {
         if self.decorator_expansion_mode && actual.base == Base::Dynamic {
             return;
         }
+        if self.mixes_unshareable_closures(expected, actual) {
+            self.report_unshareable_closure(span);
+            return;
+        }
         if let Some(length) = expected.length
             && matches!(expected.base, Base::Array(_))
             && expected.base == actual.base
@@ -44715,6 +44767,12 @@ impl<'a> Checker<'a> {
                     unreachable!("checked by the guard above")
                 };
                 if self.capturing_lambda_span(actual_id).is_none() {
+                    return;
+                }
+                if self.holds_any_closure(expected) {
+                    if !self.may_share_position(actual_id) {
+                        self.report_unshareable_closure(span);
+                    }
                     return;
                 }
                 self.error(

@@ -190,7 +190,7 @@ native backend is delivered.
 | Feature | Lexer | Parsed | Sema | Lowered | Runtime | CLI | Notes |
 |---|---|---|---|---|---|---|---|
 | `Fn(P...) => R` / `Function(P...) => R` annotations | yes | yes | yes | yes | yes | yes | `fase-4d-callables`; named/capture-less lambda freely interchangeable. |
-| Escaping single-capturing closure literal | yes | yes | yes | partial | yes | yes | Directly at local initializer or `return` only; D14. A literal is also accepted as a call or constructor argument. A named local holding a capturing closure cannot be returned (`E0439`), and a list literal does not take one (`a_list_of_different_capturing_closures_says_why`, `check.rs`); two different capturing closures cannot share one return type (`invalid_two_differently_captured_closures_in_one_return_type`, `typing.rs`). Putting a second capturing closure where another one is held (local, field, `List.add`) currently stops the build with `E0508`. |
+| Escaping capturing closures | yes | yes | yes | yes | yes | yes | Locals, reassignment, fields, List/Array elements, parameters, returns, ternaries and generic calls take any closure of the `Fn` type when every capture can be cloned and none is a borrowed view (D14); others keep their own type and a second one is rejected by the checker. Optional function types and `Box<Fn(...)>(closure)` with an explicit argument are rejected too. |
 | `is` between callables | yes | yes | yes | yes | yes | yes | D15; `==`/`!=` still rejected. |
 | Recursive lambda with explicit binding | yes | yes | yes | yes | yes | yes | `fase-4d-callables` corpus. |
 | Multiple declarations, simultaneous assignment | yes | yes | yes | yes | yes | yes | `fase-4d-declaraciones-multiples`; `left, right = right, left` swaps. |

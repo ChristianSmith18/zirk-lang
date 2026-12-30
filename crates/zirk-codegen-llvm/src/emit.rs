@@ -5200,34 +5200,15 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
             .expect("load callable")
             .into_struct_value();
         let fn_ptr = builder
-            .build_extract_value(callable, CALLABLE_FUNCTION_FIELD, "once.callback.fn")
+            .build_extract_value(callable, CALLABLE_DISPATCH_FIELD, "once.callback.dispatch")
             .expect("extract callable function")
             .into_pointer_value();
         let captures = builder
             .build_extract_value(callable, CALLABLE_CAPTURE_FIELD, "once.callback.captures")
             .expect("extract callable captures")
             .into_pointer_value();
-        let mut arguments: Vec<BasicMetadataValueEnum> = Vec::with_capacity(layout.captures.len());
-        for (index, capture_ty) in layout.captures.iter().enumerate() {
-            let offset = self.closure_capture_offset(layout, index);
-            let address = unsafe {
-                builder.build_gep(
-                    self.context.i8_type(),
-                    captures,
-                    &[offset],
-                    "once.capture.addr",
-                )
-            }
-            .expect("capture address");
-            let ty = self.llvm_type(*capture_ty).expect("capture has LLVM type");
-            arguments.push(
-                builder
-                    .build_load(ty, address, "once.capture")
-                    .expect("load capture")
-                    .into(),
-            );
-        }
-        let signature = closure_signature(
+        let arguments: Vec<BasicMetadataValueEnum> = vec![captures.into()];
+        let signature = callable_dispatch_signature(
             self.context,
             layout,
             &self.module.closures,
@@ -6150,27 +6131,8 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
             .expect("thread exception slot")
             .into_pointer_value();
 
-        let mut arguments = Vec::with_capacity(layout.captures.len());
-        for (index, capture_ty) in layout.captures.iter().enumerate() {
-            let offset = self.closure_capture_offset(layout, index);
-            // SAFETY: the callable's verified layout bounds every capture
-            // offset, and `captures` points to its GC-header-prefixed block.
-            let address = unsafe {
-                builder.build_gep(
-                    self.context.i8_type(),
-                    captures,
-                    &[offset],
-                    "capture.address",
-                )
-            }
-            .expect("capture address");
-            let llvm_ty = self.llvm_type(*capture_ty).expect("capture LLVM type");
-            let value = builder
-                .build_load(llvm_ty, address, "capture.value")
-                .expect("load capture");
-            arguments.push(value.into());
-        }
-        let signature = closure_signature(
+        let arguments: Vec<BasicMetadataValueEnum> = vec![captures.into()];
+        let signature = callable_dispatch_signature(
             self.context,
             layout,
             &self.module.closures,
@@ -6314,29 +6276,9 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
             .expect("capture block")
             .into_pointer_value();
         let throwable = thunk.get_nth_param(2).expect("Throwable");
-        let mut arguments: Vec<BasicMetadataValueEnum> =
-            Vec::with_capacity(layout.captures.len() + 1);
-        for (index, capture_ty) in layout.captures.iter().enumerate() {
-            let offset = self.closure_capture_offset(layout, index);
-            let address = unsafe {
-                self.builder.build_gep(
-                    self.context.i8_type(),
-                    capture,
-                    &[offset],
-                    "error_handler_capture",
-                )
-            }
-            .expect("capture address");
-            let ty = self.llvm_type(*capture_ty).expect("capture LLVM type");
-            arguments.push(
-                self.builder
-                    .build_load(ty, address, "capture")
-                    .expect("capture load")
-                    .into(),
-            );
-        }
+        let mut arguments: Vec<BasicMetadataValueEnum> = vec![capture.into()];
         arguments.push(throwable.into());
-        let signature = closure_signature(
+        let signature = callable_dispatch_signature(
             self.context,
             layout,
             &self.module.closures,
@@ -17414,7 +17356,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     .into_struct_value();
                 let target = self
                     .builder
-                    .build_extract_value(callable, CALLABLE_FUNCTION_FIELD, "thread.target")
+                    .build_extract_value(callable, CALLABLE_DISPATCH_FIELD, "thread.target")
                     .expect("thread target pointer")
                     .into_pointer_value();
                 let captures = self
@@ -17985,7 +17927,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 let value = self.operand(*callable).into_struct_value();
                 let target = self
                     .builder
-                    .build_extract_value(value, CALLABLE_FUNCTION_FIELD, "background_error_target")
+                    .build_extract_value(value, CALLABLE_DISPATCH_FIELD, "background_error_target")
                     .expect("background handler function")
                     .into_pointer_value();
                 let capture = self
