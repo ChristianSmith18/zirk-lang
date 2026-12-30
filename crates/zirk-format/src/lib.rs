@@ -1396,7 +1396,18 @@ fn callable_header(
         .map(format_parameter_text)
         .collect::<Vec<_>>();
     let flat = format!("{prefix}({}){suffix} ", parameters.join(", "));
-    if flat.len() <= LINE_WIDTH {
+    // What the line holds besides the header: its indentation and, for a body
+    // written on the same line, the body.
+    let line = source[..start].rfind('\n').map_or(0, |found| found + 1);
+    let indent = source[line..start].len();
+    let rest = source[body_start..]
+        .lines()
+        .next()
+        .map_or("", str::trim_end);
+    // A list already broken in front of a body that starts on its closing line
+    // stays broken: joining it would depend on how that body was broken.
+    let kept = !matches!(rest, "" | "{") && source[open..close].contains('\n');
+    if parameters.is_empty() || (!kept && indent + flat.len() + rest.len() <= LINE_WIDTH) {
         flat
     } else {
         format!(
@@ -2068,6 +2079,14 @@ mod tests {
     fn literals_in_a_declaration_header_keep_their_text() {
         let source = "fn item(\n    @Path(\"id\", [\"min:1\"]) id: Int32,\n    @Note(\"two  spaces, and a ) paren\") b: String = \"x:  y,z\",\n    @Inject application: ApplicationVisits,\n): Void { }\n";
         assert_eq!(format("header.zrk", source).unwrap(), source);
+    }
+
+    #[test]
+    fn a_header_counts_its_indentation_and_one_line_body() {
+        let source = "class Socket {\n    private static join_group_native(\n        handle: UInt64,\n        group: String,\n    ): Result<Void, SocketError> { return Error(SocketError.PermissionDenied); }\n}\n";
+        assert_eq!(format("body.zrk", source).unwrap(), source);
+        let empty = "class Cause {\n    #override to_string(): String { return \"NetworkCause(category: {this.category}, code: {this.code})\"; }\n}\n";
+        assert_eq!(format("empty.zrk", empty).unwrap(), empty);
     }
 
     #[test]
