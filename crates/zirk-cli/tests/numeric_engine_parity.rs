@@ -426,7 +426,7 @@ fn float_members_give_the_same_answers_in_both_engines_and_in_release() {
             "fn show{width}(x: {width}): Void {{\n    \
                  stdout.println(\"{{x.abs()}} {{x.floor()}} {{x.ceil()}} {{x.round()}} {{x.truncate()}} {{x.fraction()}}\");\n    \
                  stdout.println(\"{{x.sign()}} {{x.is_zero()}} {{x.is_finite()}} {{x.is_infinite()}} {{x.is_negative()}}\");\n    \
-                 stdout.println(\"{{x.abs().sqrt()}} {{x.floor().is_negative()}} {{x.ceil().is_negative()}} {{x.round().is_negative()}} {{x.truncate().is_negative()}} {{x.fraction().is_negative()}}\");\n    \
+                 stdout.println(\"{{x.abs().sqrt()}} {{x.floor().is_negative()}} {{x.ceil().is_negative()}} {{x.round().is_negative()}} {{x.truncate().is_negative()}} {{x.fraction().is_negative()}} {{(-x.fraction()).is_negative()}}\");\n    \
                  try {{\n        stdout.println(\"{{x.sqrt()}}\");\n    }} catch FloatNanError(e) {{\n        stdout.println(e.code());\n    }}\n\
              }}\n"
         ));

@@ -20530,16 +20530,20 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 ty.const_float(f64::INFINITY),
             )
             .into(),
-            // The sign bit, which `-0.0` has too.
+            // The sign bit, which `-0.0` has too. The one of a `NaN` depends on
+            // the processor, so a `NaN` is never negative.
             "is_negative" => {
                 let integer = self.context.i64_type();
                 let bits = builder
                     .build_bit_cast(value, integer, "bits")
                     .expect("read the bits of a float")
                     .into_int_value();
+                let signed = builder
+                    .build_int_compare(IntPredicate::SLT, bits, integer.const_zero(), "signed")
+                    .expect("test the sign bit");
                 builder
-                    .build_int_compare(IntPredicate::SLT, bits, integer.const_zero(), "negative")
-                    .expect("test the sign bit")
+                    .build_and(signed, compare(OEQ, value, value), "negative")
+                    .expect("leave out a `NaN`")
                     .into()
             }
             "sign" => {
