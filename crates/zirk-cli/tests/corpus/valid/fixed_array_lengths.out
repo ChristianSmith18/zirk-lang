@@ -26,3 +26,10 @@ true
 7,0,0,
 an array of length 4 does not fit a length of 3
 an array of length 1 does not fit a length of 2
+false
+false
+false
+1
+7,0,
+true
+false

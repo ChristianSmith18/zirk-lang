@@ -126,3 +126,24 @@ try {
 } catch IndexOutOfBoundsError(error) {
     println(error.message());
 }
+
+// A question converts nothing: an array of another length is simply not there.
+mut held: List<Int32[2]> = [[1, 0]];
+println(held.contains(one));
+println(held.contains([1, 0, 9]));
+println(held.remove(one));
+println(held.length);
+
+fn push<T>(list: List<T>, value: T): Void {
+    list.add(value);
+}
+
+push(held, one);
+show(held[1]);
+
+fn given(values: Int32[3]?): Boolean {
+    return values == null;
+}
+
+println(given(null));
+println(given(one));
