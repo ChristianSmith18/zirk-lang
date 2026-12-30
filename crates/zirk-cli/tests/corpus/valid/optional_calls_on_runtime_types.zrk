@@ -1,0 +1,40 @@
+import { stdout } from std.io;
+import { List } from std.collections;
+
+inmut text: String? = "Zirk";
+mut list: List<Int32>? = [3, 1, 2];
+mut absent: List<Int32>? = null;
+stdout.println(text?.length);
+stdout.println(text?.trim());
+stdout.println(list?.length);
+stdout.println(absent?.length);
+stdout.println(list?.contains(1));
+stdout.println(list?.map((n: Int32): Int32 => n + 1)?.to_list());
+inmut copy = list?.clone();
+list?.add(4);
+stdout.println(list?.to_string());
+inmut n: Int32? = 5;
+stdout.println(n?.abs());
+stdout.println(absent?.contains(1));
+stdout.println(text?.split("r"));
+stdout.println(text?.starts_with("Z"));
+stdout.println(text?.replace("Z", "z"));
+mut built: Map<String, Int32> = Map<String, Int32>();
+built.set("a", 1);
+inmut table: Map<String, Int32>? = built;
+stdout.println(table?.get("a"));
+stdout.println(table?.contains_key("b"));
+inmut flag: Boolean = list?.contains(3) ?? false;
+stdout.println(flag);
+inmut chained: Int32? = text?.trim()?.length;
+stdout.println(chained);
+fn pick(): List<Int32>? {
+    stdout.println("receiver once");
+    return [7];
+}
+stdout.println(pick()?.contains(7));
+fn argument(): Int32 {
+    stdout.println("argument evaluated");
+    return 7;
+}
+stdout.println(absent?.contains(argument()));

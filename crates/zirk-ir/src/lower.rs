@@ -12849,6 +12849,13 @@ impl<'a> FunctionLowering<'a> {
         if let Some(&slot) = self.present_receivers.get(&expr.span()) {
             return self.emit(InstKind::Load(slot), self.slot_type(slot), expr.span());
         }
+        if let ast::Expr::Call(call) = expr
+            && self.checked.safe_runtime_calls.contains(&call.span)
+            && let ast::Expr::Field(field) = &*call.callee
+            && field.safe
+        {
+            return self.lower_safe_runtime_call(call, field);
+        }
         // The one place a narrowed nullable local or field is unwrapped, so
         // every read of it sees the present value.
         if let Some(narrowed) = self.narrowed_place_type(expr) {
@@ -37077,14 +37084,31 @@ impl<'a> FunctionLowering<'a> {
             safe: false,
             ..expr.clone()
         });
-        self.lower_on_present_receiver(&expr.object, span, |lowering| lowering.lower_expr(&present))
+        self.lower_on_present_receiver(&expr.object, span, |lowering| {
+            Some(lowering.lower_expr(&present))
+        })
+    }
+
+    /// `value?.method(...)` on a runtime type: the call as written with `.`,
+    /// run on the present value.
+    fn lower_safe_runtime_call(&mut self, call: &ast::CallExpr, field: &ast::FieldExpr) -> Operand {
+        let present = ast::Expr::Call(zirk_sema::present_call(call, field));
+        let returns_nothing = self.checked.expr_types.get(&call.span) == Some(&Type::VOID);
+        self.lower_on_present_receiver(&field.object, call.span, |lowering| {
+            if returns_nothing {
+                lowering.lower_expr_for_effect(&present);
+                None
+            } else {
+                Some(lowering.lower_expr_as_written(&present))
+            }
+        })
     }
 
     fn lower_on_present_receiver(
         &mut self,
         object: &ast::Expr,
         span: Span,
-        access: impl FnOnce(&mut Self) -> Operand,
+        access: impl FnOnce(&mut Self) -> Option<Operand>,
     ) -> Operand {
         let object_ty = self.type_of(object, object.span());
         let receiver = self.lower_expr(object);
@@ -37114,8 +37138,9 @@ impl<'a> FunctionLowering<'a> {
         self.present_receivers.remove(&object.span());
 
         // `Void` has no nullable form: the call either runs or does not.
-        let value_ty = self.type_of_operand(value);
-        let result = (value_ty != IrType::Void).then(|| {
+        let value = value.filter(|&value| self.type_of_operand(value) != IrType::Void);
+        let result = value.map(|value| {
+            let value_ty = self.type_of_operand(value);
             let result_ty = match value_ty {
                 IrType::Nullable(_) => value_ty,
                 _ => IrType::Nullable(
@@ -37145,7 +37170,8 @@ impl<'a> FunctionLowering<'a> {
         self.current = continue_block;
         match result {
             Some((result, result_ty)) => self.emit(InstKind::Load(result), result_ty, span),
-            None => value,
+            // Nothing reads the result of a `Void` safe call.
+            None => self.emit(InstKind::ConstInt(0), IrType::Int(IntWidth::I32), span),
         }
     }
 
@@ -41127,6 +41153,10 @@ impl<'a> FunctionLowering<'a> {
     /// them would leave a value nobody reads.
     fn lower_expr_for_effect(&mut self, expr: &ast::Expr) {
         match expr {
+            // Ahead of every arm that lowers a call by its shape.
+            ast::Expr::Call(e) if self.checked.safe_runtime_calls.contains(&e.span) => {
+                let _ = self.lower_expr(expr);
+            }
             // Ahead of the void-call-by-name arm, which would call the
             // placeholder body.
             ast::Expr::Call(e)
@@ -44241,6 +44271,12 @@ impl<'a> FunctionLowering<'a> {
     fn type_of(&self, expr: &ast::Expr, _span: Span) -> IrType {
         if let Some(&slot) = self.present_receivers.get(&expr.span()) {
             return self.slot_type(slot);
+        }
+        if let ast::Expr::Call(call) = expr
+            && self.checked.safe_runtime_calls.contains(&call.span)
+            && let Some(&ty) = self.checked.expr_types.get(&call.span)
+        {
+            return self.ir_type(ty);
         }
         if self.checked.reflect.queries.contains_key(&expr.span())
             && let Some(class) = self.checked.reflect.type_class

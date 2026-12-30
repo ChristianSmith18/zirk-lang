@@ -474,6 +474,18 @@ fn a_static_method_that_receives_no_class_type_argument_cannot_name_it() {
 }
 
 #[test]
+fn a_strict_value_is_not_modified_through_an_optional_call() {
+    let stderr = rejection_of(
+        "optional-call-on-strict",
+        "mut base: List<Int32> = [1];\n\
+         inmut::strict kept: List<Int32>? = base.clone();\n\
+         kept?.add(2);\n",
+    );
+
+    assert!(stderr.contains("E0457"), "{stderr}");
+}
+
+#[test]
 fn a_valid_program_passes_check() {
     let path = corpus("valid").join("hello.zrk");
     let (success, stdout, stderr) = zirk_check(&path, "valid_hello");

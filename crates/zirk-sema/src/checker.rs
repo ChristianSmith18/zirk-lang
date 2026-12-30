@@ -1206,6 +1206,20 @@ pub struct ProjectGlobalSubscriptionCallInfo {
     pub result_type: Type,
 }
 
+/// The call that `value?.method(...)` makes on the present value: the same
+/// call written with `.`. It has a span of its own, so that what the checker
+/// records about it, its type above all, stays apart from the nullable result
+/// of the whole expression.
+pub fn present_call(call: &CallExpr, field: &FieldExpr) -> CallExpr {
+    let mut present = call.clone();
+    present.span.end -= 1;
+    present.callee = Box::new(Expr::Field(FieldExpr {
+        safe: false,
+        ..field.clone()
+    }));
+    present
+}
+
 /// The result of checking, for later stages.
 #[derive(Debug, Default, Clone)]
 pub struct CheckedProgram {
@@ -1342,6 +1356,9 @@ pub struct CheckedProgram {
     /// Method calls served by the bundled collection pipeline, keyed by call
     /// span, naming the function the receiver is passed to.
     pub pipeline_calls: HashMap<Span, String>,
+    /// Method calls written `?.` on a runtime type, by the span of the call:
+    /// the call runs only when the receiver is present.
+    pub safe_runtime_calls: HashSet<Span>,
     /// Expressions whose value is wrapped as an `Iterable<T>`, with the span
     /// the call that wraps it is recorded at.
     pub iterable_adapters: HashMap<Span, Span>,
@@ -2907,6 +2924,10 @@ struct Checker<'a> {
     piped_call: Option<(Span, Span)>,
     /// See [`CheckedProgram::pipeline_calls`].
     pipeline_calls: HashMap<Span, String>,
+    /// See [`CheckedProgram::safe_runtime_calls`].
+    safe_runtime_calls: HashSet<Span>,
+    /// While such a call is checked, its receiver's present type by span.
+    present_receivers: HashMap<Span, Type>,
     iterable_adapters: HashMap<Span, Span>,
     /// See [`CheckedProgram::pipeline_intrinsics`].
     pipeline_intrinsics: HashSet<Span>,
@@ -4162,6 +4183,8 @@ impl<'a> Checker<'a> {
             obligations: Vec::new(),
             piped_call: None,
             pipeline_calls: HashMap::new(),
+            safe_runtime_calls: HashSet::new(),
+            present_receivers: HashMap::new(),
             iterable_adapters: HashMap::new(),
             pipeline_intrinsics: HashSet::new(),
             generic_call_owners: HashMap::new(),
@@ -5411,6 +5434,7 @@ impl<'a> Checker<'a> {
             standard_terminal_calls: self.standard_terminal_calls,
             generic_call_substitutions: self.generic_call_substitutions,
             pipeline_calls: self.pipeline_calls,
+            safe_runtime_calls: self.safe_runtime_calls,
             iterable_adapters: self.iterable_adapters,
             pipeline_intrinsics: self.pipeline_intrinsics,
             type_params: self.type_params,
@@ -24732,6 +24756,11 @@ impl<'a> Checker<'a> {
         // unless something explicitly sets it again first. See
         // `expected_type`'s own doc comment for why that matters.
         let mut expected = self.expected_type.take();
+        if !self.present_receivers.is_empty()
+            && let Some(&present) = self.present_receivers.get(&expr.span())
+        {
+            return present;
+        }
         if !self.iterable_adapters.is_empty() {
             self.forget_adapter(expr.span());
         }
@@ -37981,6 +38010,51 @@ impl<'a> Checker<'a> {
         ty
     }
 
+    /// `value?.method(...)` where `value` is of a type the runtime provides:
+    /// checked as `value.method(...)` on the present value. Calls on classes,
+    /// contracts and type parameters have their own path.
+    fn check_safe_runtime_call(&mut self, expr: &CallExpr) -> Option<Type> {
+        let Expr::Field(field) = &*expr.callee else {
+            return None;
+        };
+        let at = field.object.span();
+        if !field.safe || self.present_receivers.contains_key(&at) {
+            return None;
+        }
+        // The universal conversion answers for every receiver.
+        if field.name.name == "to_string" && expr.args.is_empty() {
+            return None;
+        }
+        self.preserve_result_exprs.insert(at);
+        let object = self.check_expr(&field.object);
+        if !object.nullable
+            || matches!(
+                object.base,
+                Base::Class(_)
+                    | Base::Instance(_)
+                    | Base::Contract(_)
+                    | Base::ContractInstance(_)
+                    | Base::Param(_)
+                    | Base::Intersection(_)
+                    | Base::Union(_)
+                    | Base::Null
+                    | Base::Unknown
+            )
+        {
+            return None;
+        }
+        let present = present_call(expr, field);
+        self.present_receivers.insert(at, object.without_null());
+        let ty = self.check_expr(&Expr::Call(present));
+        self.present_receivers.remove(&at);
+        self.safe_runtime_calls.insert(expr.span);
+        Some(if ty.is_unknown() || ty == Type::VOID {
+            ty
+        } else {
+            ty.as_nullable()
+        })
+    }
+
     fn check_written_call(&mut self, expr: &CallExpr, expected: Option<Type>) -> Type {
         self.record_pipeline_intrinsic(expr);
         let expected = self.written_construction_type(expr).or(expected);
@@ -37988,6 +38062,9 @@ impl<'a> Checker<'a> {
             return ty;
         }
         if let Some(ty) = self.check_type_query(expr) {
+            return ty;
+        }
+        if let Some(ty) = self.check_safe_runtime_call(expr) {
             return ty;
         }
         if let Expr::Field(field) = &*expr.callee
