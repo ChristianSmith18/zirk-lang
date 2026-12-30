@@ -179,7 +179,7 @@ Every implementation task includes a regression test that fails without the chan
 - [x] 14.1 Archive the seven superseded decorator changes with a note that points here; verify with `openspec list`.
 - [x] 14.2 Reconcile the handbook, feature catalog, limitations, roadmap, release notes, and decisions with the delivered behavior; verify that each changed row names a passing test.
 - [ ] 14.3 Run the full local verification with CI's environment, including format, Clippy, license and advisory checks, and the HTTP/3 script; verify that all pass.
-- [ ] 14.4 Commit the documentation, run `./scripts/sync-website-content.sh` with a reviewed `--audit-date`, review the `zirk-lang-site` diff, and validate both repositories; verify that both revisions are recorded.
+- [x] 14.4 Commit the documentation, run `./scripts/sync-website-content.sh` with a reviewed `--audit-date`, review the `zirk-lang-site` diff, and validate both repositories; verify that both revisions are recorded.
 - [ ] 14.5 Remove worktrees, branches, and build artifacts of this change; verify with `git worktree list` and `./scripts/artifacts.py status`.
 
 ## 15. Browser playground
