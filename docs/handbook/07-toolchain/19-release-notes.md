@@ -47,6 +47,9 @@ Concurrency:
 - `Mutex` and `RwLock` may cross `spawn`, not `Thread.run` or `parallel`.
 - `Timer.after` and `Timer.every`, like `spawn`, are written inside a
   `concurrent` block or in the top-level statements of the entry file.
+- An error a service or a detached task does not handle is always reported, with
+  its class and message. A service that returns while nothing is stopping it
+  counts as failed.
 - A handle that a `concurrent` block binds can be waited for or cancelled after
   the block. Waiting for it, or transferring a resource, in a loop turn that may
   run again is an error.

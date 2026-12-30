@@ -25435,7 +25435,10 @@ fn a_service_that_throws_is_reported_exactly_once() {
             (
                 "service_failure_default_report",
                 "",
-                &["service 1 failed: ", "service 0 failed: "][..],
+                &[
+                    "service 1 failed: Failure: failed while running",
+                    "service 0 failed: Failure: failed while stopping",
+                ][..],
             ),
             (
                 "service_failure_handler_throws",
@@ -25444,6 +25447,31 @@ fn a_service_that_throws_is_reported_exactly_once() {
                     "background error handler failed for service 1: ",
                     "background error handler failed for service 0: ",
                 ][..],
+            ),
+            (
+                "service_returns_after_ready",
+                "service returned after it was ready\n",
+                &[][..],
+            ),
+            (
+                "service_returns_default_report",
+                "",
+                &["service 0 failed: ServiceLifecycleError: service returned after it was ready"][..],
+            ),
+            (
+                "service_returns_before_ready",
+                "service returned before it was ready\n",
+                &[][..],
+            ),
+            (
+                "service_throws_before_ready",
+                "failed before ready\n",
+                &[][..],
+            ),
+            (
+                "background_failure_default_report",
+                "",
+                &["failed: Failure: failed in the background"][..],
             ),
         ] {
             let source = corpus("valid").join(format!("{fixture}.zrk"));
