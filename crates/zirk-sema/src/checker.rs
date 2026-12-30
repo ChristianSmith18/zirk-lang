@@ -1224,8 +1224,10 @@ enum GenericNode {
     Class(u32),
     /// A method with type parameters of its own.
     Method(u32, String),
-    /// The default methods of a trait.
+    /// A trait's own parameters and its defaults without their own.
     Contract(u32),
+    /// A trait method with type parameters of its own.
+    ContractMethod(u32, String),
 }
 
 /// A generic body with the span it covers, the parameters in scope there, the
@@ -11852,38 +11854,63 @@ impl<'a> Checker<'a> {
                 continue;
             };
             let info = &self.contracts[id as usize];
-            let mut params = info.type_params.clone();
             let mut signature = Vec::new();
-            for method in &info.methods {
-                params.extend(&method.type_params);
-                signature.extend(method.params.iter().map(|p| p.ty));
-                signature.push(method.returns);
+            let mut apart = Vec::new();
+            for method in &decl.methods {
+                let Some(found) = info.method(&method.name.name) else {
+                    continue;
+                };
+                let mut types: Vec<Type> = found.params.iter().map(|p| p.ty).collect();
+                types.push(found.returns);
+                if method.type_params.is_empty() {
+                    signature.extend(types);
+                    continue;
+                }
+                apart.push(method.span);
+                bodies.push(GenericBody {
+                    node: GenericNode::ContractMethod(id, method.name.name.clone()),
+                    span: method.span,
+                    params: info
+                        .type_params
+                        .iter()
+                        .chain(&found.type_params)
+                        .copied()
+                        .collect(),
+                    apart: Vec::new(),
+                    signature: types,
+                });
             }
             bodies.push(GenericBody {
                 node: GenericNode::Contract(id),
                 span: decl.span,
-                params,
-                apart: Vec::new(),
+                params: info.type_params.clone(),
+                apart,
                 signature,
             });
         }
 
         let mut edges = adoptions;
         // A generic method called through a contract may run the body of any
-        // class that writes it.
-        for (id, class) in self.classes.iter().enumerate() {
+        // class that writes it, or the default another trait gives it.
+        for class in &self.classes {
             for &contract in &class.contracts {
                 for required in &self.contracts[contract as usize].methods {
-                    if required.type_params.is_empty()
-                        || !class
-                            .method(&required.name)
-                            .is_some_and(|method| method.from_contract.is_none())
-                    {
+                    if required.type_params.is_empty() {
                         continue;
                     }
+                    let Some(supplied) = class.method(&required.name) else {
+                        continue;
+                    };
+                    let to = match supplied.from_contract {
+                        Some(adopted) if adopted == contract => continue,
+                        Some(adopted) => {
+                            GenericNode::ContractMethod(adopted, required.name.clone())
+                        }
+                        None => GenericNode::Method(supplied.owner, required.name.clone()),
+                    };
                     edges.push(GenericEdge {
-                        from: GenericNode::Contract(contract),
-                        to: GenericNode::Method(id as u32, required.name.clone()),
+                        from: GenericNode::ContractMethod(contract, required.name.clone()),
+                        to,
                         at: class.span,
                         params: Vec::new(),
                         args: Vec::new(),
@@ -11947,16 +11974,30 @@ impl<'a> Checker<'a> {
                 .filter(|(at, _)| inside(at))
             {
                 let to = match (call.owner_contract, call.owner_class) {
-                    (Some(contract), _) => GenericNode::Contract(contract),
-                    (None, None) => GenericNode::Function(call.callable.clone()),
-                    (None, Some(class))
-                        if self.classes[class as usize]
+                    (Some(contract), _) => {
+                        if self.contracts[contract as usize]
                             .method(&call.callable)
-                            .is_some_and(|method| !method.type_params.is_empty()) =>
-                    {
-                        GenericNode::Method(class, call.callable.clone())
+                            .is_some_and(|method| !method.type_params.is_empty())
+                        {
+                            GenericNode::ContractMethod(contract, call.callable.clone())
+                        } else {
+                            GenericNode::Contract(contract)
+                        }
                     }
-                    (None, Some(class)) => GenericNode::Class(class),
+                    (None, None) => GenericNode::Function(call.callable.clone()),
+                    (None, Some(class)) => {
+                        match self.classes[class as usize].method(&call.callable) {
+                            Some(method) if !method.type_params.is_empty() => {
+                                match method.from_contract {
+                                    Some(contract) => {
+                                        GenericNode::ContractMethod(contract, call.callable.clone())
+                                    }
+                                    None => GenericNode::Method(class, call.callable.clone()),
+                                }
+                            }
+                            _ => GenericNode::Class(class),
+                        }
+                    }
                 };
                 edges.push(GenericEdge {
                     from: from.clone(),

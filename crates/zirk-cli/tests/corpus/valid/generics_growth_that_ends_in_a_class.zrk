@@ -1,0 +1,18 @@
+// A method of a generic class may ask another for a larger type argument when
+// nothing comes back from it: the instantiations are finite.
+import { println } from std.io::stdout;
+
+class Box<T> {
+    public construct() { }
+
+    public a<U>(value: U): String {
+        mut list = List<U>();
+        list.add(value);
+        return this.b<List<U>>(list);
+    }
+
+    public b<U>(value: U): String { return "b"; }
+}
+
+println(Box<Int32>().a<String>("s"));
+println(Box<String>().a<Int32>(1));
