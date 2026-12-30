@@ -1808,7 +1808,7 @@ fn mark(walk_mutator_chains: bool, allocations: &AllocationSet) -> Vec<*mut c_vo
             let Some(object) = object else { break };
             let descriptor = unsafe { *(object as *mut *mut c_void) };
             if descriptor == plain.0 && !descriptor.is_null() {
-                mark_references(object, plain.1);
+                mark_plain(object, plain, &mut pending.borrow_mut(), allocations);
                 continue;
             }
             unsafe { crate::array::mark_union_entries(object, descriptor, &mut enqueue) };
@@ -1889,6 +1889,34 @@ fn mark(walk_mutator_chains: bool, allocations: &AllocationSet) -> Vec<*mut c_vo
         }
     }
     weak_cells
+}
+
+/// Marks what `object` refers to, and goes on with what it queued for as long as
+/// it is of the same class. The references of the class are all it holds.
+#[inline]
+fn mark_plain(
+    mut object: *mut c_void,
+    (descriptor, offsets): (*mut c_void, &[usize]),
+    pending: &mut Vec<*mut c_void>,
+    allocations: &AllocationSet,
+) {
+    loop {
+        if pending.try_reserve(offsets.len()).is_err() {
+            crate::failure::zirk_rt_allocation_failed();
+        }
+        for &offset in offsets {
+            // SAFETY: the offsets of an object's own class are inside it.
+            let child = unsafe { *((object as usize + offset) as *mut *mut c_void) };
+            if allocations.mark_field(child as usize) {
+                pending.push(child);
+            }
+        }
+        // SAFETY: only objects are queued.
+        match pending.pop_if(|next| unsafe { object_descriptor(*next) } == descriptor) {
+            Some(next) => object = next,
+            None => return,
+        }
+    }
 }
 
 /// Marks everything one shadow-stack frame holds: its reference slots and the

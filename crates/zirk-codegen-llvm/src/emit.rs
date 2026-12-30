@@ -757,7 +757,8 @@ fn emit_inner<'ctx>(
             .as_ref()
             .filter(|_| !function.span.is_empty())
             .map(|debug| debug.function(function, functions[&function.name]));
-        let emitter = |stack_limit, recursive| FunctionEmitter {
+        let emitter = |stack_limit, thread_heap, recursive| FunctionEmitter {
+            thread_heap,
             recursive,
             context,
             passing: &passing,
@@ -804,7 +805,7 @@ fn emit_inner<'ctx>(
             has_gc_frame: false,
             blocks: HashMap::new(),
         };
-        emitter(None, None).emit(function, functions[&function.name]);
+        emitter(None, None, None).emit(function, functions[&function.name]);
         if let Some(&(_, variant)) = passing.get(function.name.as_str()) {
             // The checked body, then each level: `depth` counts them.
             let levels = &levels[function.name.as_str()];
@@ -818,12 +819,15 @@ fn emit_inner<'ctx>(
                     is_level: depth > 0,
                     pending: None,
                 });
-                // A level's last parameter is where it reports; the limit
-                // is the one before.
-                let limit = body
-                    .get_nth_param(variant.count_params() - 1)
-                    .expect("the stack limit");
-                emitter(Some(limit.into_int_value()), recursive).emit(function, body);
+                // A level's last parameter is where it reports; these two
+                // are the ones before.
+                let [limit, heap] = [2, 1].map(|back| {
+                    body.get_nth_param(variant.count_params() - back)
+                        .expect("what a variant is handed")
+                        .into_int_value()
+                });
+                heap.set_name(crate::alloc::THREAD_HEAP_PARAMETER);
+                emitter(Some(limit), Some(heap), recursive).emit(function, body);
             }
         }
     }
@@ -2030,8 +2034,9 @@ fn declare_function<'ctx>(
     declared
 }
 
-/// The variant of `function` whose last parameter is the limit of the stack it
-/// runs on.
+/// The variant of `function` whose last two parameters are the limit of the
+/// stack it runs on and the address of its thread's storage, which
+/// [`crate::alloc::hand_down_thread_heap`] fills in.
 fn takes_stack_limit<'ctx>(
     context: &'ctx Context,
     llvm: &LlvmModule<'ctx>,
@@ -2039,7 +2044,8 @@ fn takes_stack_limit<'ctx>(
 ) -> FunctionValue<'ctx> {
     let signature = function.get_type();
     let mut params = signature.get_param_types().into_iter().collect::<Vec<_>>();
-    params.push(context.i64_type().into());
+    let word = context.i64_type().into();
+    params.extend_from_slice(&[word, word]);
     let signature = match signature.get_return_type() {
         Some(ty) => ty.fn_type(&params, false),
         None => context.void_type().fn_type(&params, false),
@@ -2493,6 +2499,8 @@ struct FunctionEmitter<'ctx, 'a> {
     cycle: Option<usize>,
     /// The limit this variant was handed.
     stack_limit: Option<IntValue<'ctx>>,
+    /// The address of its thread's storage this variant was handed.
+    thread_heap: Option<IntValue<'ctx>>,
     /// How this variant of a self-recursive function differs.
     recursive: Option<levels::Recursive<'ctx>>,
     strings: &'a [PointerValue<'ctx>],
@@ -10830,6 +10838,10 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     {
                         target = variant;
                         arguments.push(self.current_stack_limit().into());
+                        let heap = self
+                            .thread_heap
+                            .unwrap_or_else(|| self.context.i64_type().const_zero());
+                        arguments.push(heap.into());
                     }
                     match self.recursive {
                         Some(recursive) if recursive.next_is_level && target == recursive.own => {

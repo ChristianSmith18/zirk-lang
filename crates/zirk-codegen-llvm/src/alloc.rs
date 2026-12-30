@@ -10,12 +10,14 @@
 //! that does this and that LLVM inlines, where a constant size leaves only the
 //! fast path of its class.
 
+use std::collections::HashMap;
+
 use inkwell::IntPredicate;
 use inkwell::attributes::{Attribute, AttributeLoc};
 use inkwell::builder::{Builder, BuilderError};
 use inkwell::context::ContextRef;
 use inkwell::module::{Linkage, Module};
-use inkwell::values::{BasicValue, FunctionValue, IntValue, PointerValue};
+use inkwell::values::{BasicValue, CallSiteValue, FunctionValue, IntValue, PointerValue};
 use zirk_runtime_core::heap_abi as heap;
 
 use crate::runtime::symbols;
@@ -82,6 +84,89 @@ pub(crate) fn thread_heap<'ctx>(module: &Module<'ctx>) -> FunctionValue<'ctx> {
         add_attribute(&context, function, attribute);
     }
     function
+}
+
+/// The parameter that takes the address [`thread_heap`] returns.
+pub(crate) const THREAD_HEAP_PARAMETER: &str = "thread.heap";
+
+/// Makes the functions of a recursion use the address of the thread's storage
+/// that they are handed, and whoever starts one hand it down. An activation
+/// never changes thread, and neither do those it calls. Where nothing uses it,
+/// the optimizer removes the parameter.
+///
+/// The allocator must be inlined already, for its uses to be found.
+pub(crate) fn hand_down_thread_heap(module: &Module<'_>) -> Result<(), BuilderError> {
+    let context = module.get_context();
+    let builder = context.create_builder();
+    let word = context.i64_type();
+    let pointer = context.ptr_type(Default::default());
+    let taken = module
+        .get_functions()
+        .filter_map(|function| {
+            let at = function.get_param_iter().position(|parameter| {
+                parameter.get_name().to_bytes() == THREAD_HEAP_PARAMETER.as_bytes()
+            })?;
+            Some((function, at as u32))
+        })
+        .collect::<HashMap<_, _>>();
+    if taken.is_empty() {
+        return Ok(());
+    }
+    let source = thread_heap(module);
+    for function in module.get_functions() {
+        let mut asks = Vec::new();
+        for block in function.get_basic_blocks() {
+            for instruction in block.get_instructions() {
+                let Some(called) = CallSiteValue::try_from(instruction)
+                    .ok()
+                    .and_then(|call| call.get_called_fn_value())
+                else {
+                    continue;
+                };
+                if called == source {
+                    asks.push(instruction);
+                } else if let Some(&at) = taken.get(&called)
+                    && let Some(handed) = instruction.get_operand(at).and_then(|it| it.value())
+                    && handed.into_int_value().is_null()
+                {
+                    builder.position_before(&instruction);
+                    let heap = builder
+                        .build_call(source, &[], "thread.heap")?
+                        .try_as_basic_value()
+                        .basic()
+                        .expect("the thread's storage has an address")
+                        .into_pointer_value();
+                    let heap = builder.build_ptr_to_int(heap, word, "thread.heap.address")?;
+                    instruction.set_operand(at, heap);
+                }
+            }
+        }
+        if let Some(&at) = taken.get(&function)
+            && !asks.is_empty()
+        {
+            let entry = function
+                .get_first_basic_block()
+                .and_then(|entry| entry.get_first_instruction())
+                .expect("a variant has a body");
+            builder.position_before(&entry);
+            let handed = function
+                .get_nth_param(at)
+                .expect("the parameter found above")
+                .into_int_value();
+            let handed = builder.build_int_to_ptr(handed, pointer, "thread.heap.handed")?;
+            for ask in asks {
+                let asked = CallSiteValue::try_from(ask)
+                    .expect("a call")
+                    .try_as_basic_value()
+                    .basic()
+                    .expect("the thread's storage has an address")
+                    .into_pointer_value();
+                asked.replace_all_uses_with(handed);
+                ask.erase_from_basic_block();
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Keeps what [`thread_heap`] returns in a thread-local of the program, so that

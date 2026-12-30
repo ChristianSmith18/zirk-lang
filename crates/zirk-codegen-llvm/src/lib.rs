@@ -350,6 +350,13 @@ pub fn emit_object_for_triple_with_optimization(
         if pointer_bytes == 8 && !triple.starts_with("wasm") {
             alloc::inline_allocation(module);
             frames::inline_frames(module);
+            optimize(module, &machine, "always-inline")?;
+            alloc::hand_down_thread_heap(module).map_err(|error| {
+                compiler_bug(
+                    "could not hand down the thread's storage",
+                    error.to_string(),
+                )
+            })?;
         }
     }
     verify(module, &machine)?;
