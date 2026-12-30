@@ -1412,6 +1412,74 @@ fn valid_handle_consumed_only_on_paths_that_leave() {
     );
 }
 
+/// A turn that runs again cannot wait for the same handle.
+#[test]
+fn invalid_handle_waited_in_a_turn_that_repeats() {
+    for program in [
+        "fn work(): Int32 { return 1; }\n\
+         fn run(c: Boolean, n: Int32): Void {\n\
+           concurrent { inmut job = spawn work(); }\n\
+           for mut i = 0; i < n; i += 1 { inmut v: Int32 = job.wait(); }\n\
+         }",
+        "fn work(): Int32 { return 1; }\n\
+         fn run(c: Boolean, n: Int32): Void {\n\
+           concurrent { inmut job = spawn work(); }\n\
+           for i in 0..n { inmut v: Int32 = job.wait(); }\n\
+         }",
+        "fn work(): Int32 { return 1; }\n\
+         fn run(c: Boolean, n: Int32): Void {\n\
+           concurrent { inmut job = spawn work(); }\n\
+           for mut i = 0; i < n; i += 1 { if c { inmut v: Int32 = job.wait(); continue; } break; }\n\
+         }",
+        "fn work(): Int32 { return 1; }\n\
+         fn run(c: Boolean, n: Int32): Void {\n\
+           concurrent { inmut job = spawn work(); }\n\
+           for mut i = 0; i < n; i += 1 { if c { inmut v: Int32 = job.wait(); } }\n\
+         }",
+        "fn work(): Int32 { return 1; }\n\
+         fn run(c: Boolean, n: Int32): Void {\n\
+           concurrent { inmut job = spawn work(); }\n\
+           for mut i = 0; i < n; i += 1 { loop { inmut v: Int32 = job.wait(); break; } }\n\
+         }",
+    ] {
+        let output = rejected(program);
+        assert_eq!(
+            output.matches(codes::SECOND_WAIT.as_str()).count(),
+            1,
+            "{program}\n{output}"
+        );
+    }
+}
+
+/// A turn that cannot repeat, or a handle of the turn itself, is one wait.
+#[test]
+fn valid_handle_waited_once_by_a_loop() {
+    for program in [
+        "fn work(): Int32 { return 1; }\n\
+         fn run(c: Boolean, n: Int32): Void {\n\
+           concurrent { inmut job = spawn work(); }\n\
+           for mut i = 0; i < n; i += 1 { inmut v: Int32 = job.wait(); break; }\n\
+         }",
+        "fn work(): Int32 { return 1; }\n\
+         fn run(c: Boolean, n: Int32): Void {\n\
+           concurrent { inmut job = spawn work(); }\n\
+           for mut i = 0; i < n; i += 1 { inmut v: Int32 = job.wait(); return; }\n\
+         }",
+        "fn work(): Int32 { return 1; }\n\
+         fn run(c: Boolean, n: Int32): Void {\n\
+           concurrent { inmut job = spawn work(); }\n\
+           for mut i = 0; i < n; i += 1 { if c { inmut v: Int32 = job.wait(); break; } }\n\
+         }",
+        "fn work(): Int32 { return 1; }\n\
+         fn run(c: Boolean, n: Int32): Void {\n\
+           concurrent { inmut job = spawn work(); }\n\
+           for mut i = 0; i < n; i += 1 { concurrent { inmut own = spawn work(); } inmut v: Int32 = own.wait(); } inmut w: Int32 = job.wait();\n\
+         }",
+    ] {
+        accepted(program);
+    }
+}
+
 /// Arms of a `match` are alternatives.
 #[test]
 fn valid_handle_consumed_once_by_each_match_arm() {
@@ -1445,7 +1513,7 @@ fn invalid_handle_consumed_on_a_path_that_arrives() {
          class Bad implements Throwable { message(): String { return \"b\"; } code(): String { return \"B\"; } cause(): Error? { return null; } stack_trace(): StackTrace { return StackTrace(); } }\n\
          fn run(c: Boolean, n: Int32): Void throws Bad {\n\
            concurrent { inmut job = spawn work(); }\n\
-           loop n > 0 { if c { inmut v: Int32 = job.wait(); break; } }\n\
+           for mut i = 0; i < n; i += 1 { if c { inmut v: Int32 = job.wait(); break; } }\n\
            inmut w: Int32 = job.wait();\n\
          }",
         );
@@ -1457,7 +1525,7 @@ fn invalid_handle_consumed_on_a_path_that_arrives() {
          class Bad implements Throwable { message(): String { return \"b\"; } code(): String { return \"B\"; } cause(): Error? { return null; } stack_trace(): StackTrace { return StackTrace(); } }\n\
          fn run(c: Boolean, n: Int32): Void throws Bad {\n\
            concurrent { inmut job = spawn work(); }\n\
-           loop n > 0 { if c { inmut v: Int32 = job.wait(); continue; } break; }\n\
+           for mut i = 0; i < n; i += 1 { if c { inmut v: Int32 = job.wait(); continue; } break; }\n\
            inmut w: Int32 = job.wait();\n\
          }",
         );

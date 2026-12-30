@@ -25596,6 +25596,7 @@ impl<'a> Checker<'a> {
                     Some("transfer the value before creating the closure, or move the resource inside the closure body".into()),
                 );
             }
+            self.record_consumption(&ident.name, ident.span);
             self.scopes.mark_moved(&ident.name, true);
         } else {
             self.error(
@@ -32802,6 +32803,7 @@ impl<'a> Checker<'a> {
                         }
                     }
                     if let Expr::Path(handle) = &*field.object {
+                        self.record_consumption(&handle.name, handle.span);
                         self.discharge_job(&handle.name);
                     }
                     return result;
