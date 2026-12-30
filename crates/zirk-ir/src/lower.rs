@@ -37542,6 +37542,21 @@ impl<'a> FunctionLowering<'a> {
         span: Span,
     ) -> Option<Operand> {
         let ty = *self.checked.expr_types.get(&object.span())?;
+        // Asked before the receiver is lowered: any other type's field is
+        // read by the caller, which lowers the receiver itself.
+        if !matches!(
+            ty.base,
+            Base::Instant
+                | Base::TimeZone
+                | Base::Period
+                | Base::TimeShift
+                | Base::ZonedDateTime
+                | Base::Date
+                | Base::Time
+                | Base::DateTime
+        ) {
+            return None;
+        }
         let receiver = self.lower_expr(object);
         if member == "weekday" && matches!(ty.base, Base::Date | Base::DateTime) {
             let days = if ty.base == Base::Date {
