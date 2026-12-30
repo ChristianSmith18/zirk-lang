@@ -3668,3 +3668,98 @@ main();
         "refused\n9\n",
     );
 }
+
+#[test]
+fn an_open_object_is_checked_against_a_contract_that_may_be_absent() {
+    assert_parity(
+        "object_to_nullable_contract",
+        r#"
+import { stdout } from std.io;
+
+contract Named {
+    name: String;
+}
+
+fn as_named(value: Object?): Named? {
+    return value;
+}
+
+mut good: Object = { name: "Ana" };
+mut bad: Object = { other: 1 };
+stdout.println(as_named(null) == null);
+inmut first = as_named(good);
+stdout.println(first?.name);
+try {
+    inmut second = as_named(bad);
+    stdout.println("accepted");
+    stdout.println(second?.name);
+} catch ContractViolationError(_) {
+    stdout.println("refused");
+}
+fn plain(value: Object): Named? {
+    return value;
+}
+try {
+    inmut third = plain(bad);
+    stdout.println("accepted plain");
+    stdout.println(third?.name);
+} catch ContractViolationError(_) {
+    stdout.println("refused plain");
+}
+"#,
+        "true\nAna\nrefused\nrefused plain\n",
+    );
+    assert_parity(
+        "object_to_nullable_contract_places",
+        r#"
+import { stdout } from std.io;
+
+contract Named {
+    name: String;
+}
+class Person implements Named {
+    public mut name: String = "class";
+    construct() {}
+}
+class Box {
+    public mut held: Named? = null;
+    construct() {}
+}
+fn show(value: Named?): Void {
+    if value != null { stdout.println(value.name); } else { stdout.println("none"); }
+}
+fn two(a: Named?, b: Named?): Void { show(a); show(b); }
+fn raw(name: String): Object { mut o: Object = { name: name }; return o; }
+fn absent(): Object? { return null; }
+fn from_class(p: Person): Named? { return p; }
+fn from_maybe(p: Person?): Named? { return p; }
+fn attempt(value: Object?): Void {
+    try { show(value); } catch ContractViolationError(_) { stdout.println("refused argument"); }
+    try { mut l: List<Named?> = List<Named?>(); l.add(value); show(l[0]); }
+    catch ContractViolationError(_) { stdout.println("refused element"); }
+    try { mut b = Box(); b.held = value; show(b.held); }
+    catch ContractViolationError(_) { stdout.println("refused field"); }
+    try { inmut n: Named? = value ?? null; show(n); }
+    catch ContractViolationError(_) { stdout.println("refused coalescing"); }
+    try { inmut f = (v: Object?): Named? => v; show(f(value)); }
+    catch ContractViolationError(_) { stdout.println("refused lambda"); }
+}
+fn main(): Void {
+    attempt(null);
+    attempt(raw("open"));
+    mut bad: Object = { other: 1 };
+    attempt(bad);
+    mut maybe: Object? = raw("direct");
+    two(maybe, raw("second"));
+    two(raw("first"), absent());
+    show(from_class(Person()));
+    show(from_maybe(Person()));
+    show(from_maybe(null));
+}
+main();
+"#,
+        "none\nnone\nnone\nnone\nnone\nopen\nopen\nopen\nopen\nopen\n\
+         refused argument\nrefused element\nrefused field\nrefused coalescing\nrefused lambda\n\
+         direct\nsecond\nfirst\nnone\nclass\nclass\nnone\n",
+    );
+}
