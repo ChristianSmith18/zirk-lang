@@ -447,3 +447,17 @@ fn adapter_process_debugs_a_program_of_top_level_statements() {
     client.close();
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn adapter_process_launches_and_ends_a_program_without_top_level_statements() {
+    let (root, file) = fixture("fn main(): Void {\n    inmut value: Int32 = 7;\n}\n");
+    let mut client = DapClient::spawn();
+    initialize(&mut client);
+    launch(&mut client, &root, &file, false);
+    client.request("configurationDone", json!({}));
+    client.response("configurationDone");
+    assert_eq!(client.event("exited")["body"]["exitCode"], 0);
+    client.event("terminated");
+    client.close();
+    std::fs::remove_dir_all(root).unwrap();
+}
