@@ -174,6 +174,106 @@ impl Checker<'_> {
         class.method(name).is_some() || class.field(name).is_some()
     }
 
+    /// The pipeline family and element of a value that is not itself an
+    /// `Iterable<T>` but is accepted as one.
+    fn iterable_source(&mut self, ty: Type) -> Option<(&'static str, Type)> {
+        if ty.nullable {
+            return None;
+        }
+        match ty.base {
+            Base::Array(_) | Base::List(_) | Base::Range(_) => {
+                Some((collection_family(ty.base)?, self.element_of_collection(ty)?))
+            }
+            Base::ContractInstance(instance) => {
+                let iterator = self.native_iteration?.iterator;
+                let instance = &self.contract_instances[instance as usize];
+                (instance.contract == iterator).then(|| ("iterator", instance.args[0]))
+            }
+            _ => None,
+        }
+    }
+
+    /// The element `T` of `Iterable<T>`, when `ty` is that contract.
+    fn iterable_element(&self, ty: Type) -> Option<Type> {
+        let Base::ContractInstance(instance) = ty.base else {
+            return None;
+        };
+        let instance = &self.contract_instances[instance as usize];
+        (instance.contract == self.native_iteration?.iterable).then(|| instance.args[0])
+    }
+
+    /// Solves the element of a parameter `Iterable<T>` from a source that is
+    /// accepted there without implementing it.
+    pub(super) fn iterable_argument(
+        &mut self,
+        declared: Type,
+        actual: Type,
+    ) -> Option<(Type, Type)> {
+        let element = self.iterable_element(declared)?;
+        let (_, actual) = self.iterable_source(actual)?;
+        Some((element, actual))
+    }
+
+    /// Accepts an `Array`, `List`, `Range` or `Iterator` where `Iterable<T>`
+    /// is expected: the value is held, not copied, by a small object of the
+    /// pipeline whose `iterator()` reads it as `for` does. Recorded as a call
+    /// of the pipeline function that builds that object, at an empty span of
+    /// its own, so it is specialized like any other.
+    pub(super) fn adapt_to_iterable(&mut self, expected: Type, actual: Type, span: Span) -> bool {
+        let Some(element) = self.iterable_element(expected) else {
+            return false;
+        };
+        let Some((family, found)) = self.iterable_source(actual) else {
+            return false;
+        };
+        if found != element {
+            return false;
+        }
+        let function = format!("__zirk_iterable_of_{family}");
+        if !self.pipeline_declares(&function) {
+            return false;
+        }
+        let signature = self.functions[&function].clone();
+        let substitution: HashMap<u32, Type> = signature
+            .type_params
+            .iter()
+            .map(|&parameter| (parameter, element))
+            .collect();
+        let parameters = signature
+            .params
+            .iter()
+            .map(|parameter| self.substitute(parameter.ty, &substitution))
+            .collect();
+        let call = Span::in_file(span.file, span.start, span.start);
+        self.generic_call_substitutions.insert(
+            call,
+            GenericCallInfo {
+                callable: signature.name.clone(),
+                owner_class: None,
+                owner_contract: None,
+                is_static_method: false,
+                substitutions: substitution,
+                argument_types: parameters,
+            },
+        );
+        self.record_generic_owner(call);
+        self.iterable_adapters.insert(span, call);
+        true
+    }
+
+    /// Notes the generic function whose body holds the call at `span`.
+    fn record_generic_owner(&mut self, span: Span) {
+        if let Some(current_span) = self.current_function
+            && let Some((owner, owner_signature)) = self
+                .functions
+                .iter()
+                .find(|(_, candidate)| candidate.span == current_span)
+            && !owner_signature.type_params.is_empty()
+        {
+            self.generic_call_owners.insert(span, owner.clone());
+        }
+    }
+
     fn element_of_collection(&self, ty: Type) -> Option<Type> {
         match ty.base {
             Base::Array(id) => self.array_types.get(id as usize).copied(),
@@ -582,15 +682,7 @@ impl Checker<'_> {
                 argument_types: parameters,
             },
         );
-        if let Some(current_span) = self.current_function
-            && let Some((owner, owner_signature)) = self
-                .functions
-                .iter()
-                .find(|(_, candidate)| candidate.span == current_span)
-            && !owner_signature.type_params.is_empty()
-        {
-            self.generic_call_owners.insert(expr.span, owner.clone());
-        }
+        self.record_generic_owner(expr.span);
         self.pipeline_calls
             .insert(expr.span, signature.name.clone());
         returns

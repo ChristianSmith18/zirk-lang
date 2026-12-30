@@ -3377,6 +3377,37 @@ fn pathless_check_validates_a_package_from_its_root_and_build_refuses_it() {
 }
 
 #[test]
+fn an_imported_alias_that_is_also_a_class_name_is_still_the_function() {
+    let dir = workspace("alias_named_like_class");
+    std::fs::write(
+        dir.join("helpers.zrk"),
+        "share class Store { public static items: List<Int32> = [1]; }\n\
+         share fn fill(): Void { Store.items.add(2); }\n",
+    )
+    .expect("write the module");
+    let path = dir.join("main.zrk");
+    std::fs::write(
+        &path,
+        "import { Store, fill -> Extra } from \"./helpers\";\n\
+         class Extra { }\n\
+         concurrent { spawn { Extra(); }; }\n\
+         inmut n = Thread.run((): Int32 => Store.items.length as Int32);\n",
+    )
+    .expect("write the program");
+
+    let output = Command::new(compiler())
+        .arg("check")
+        .arg("main.zrk")
+        .current_dir(&dir)
+        .output()
+        .expect("run the compiler");
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(stderr.contains("E0430"), "{stderr}");
+}
+
+#[test]
 fn what_a_lock_view_forbids_is_reported_at_the_source() {
     let root = workspace("lock_view_boundary");
     let source = root.join("main.zrk");

@@ -1,0 +1,12 @@
+// A collection is an `Iterable<T>` only of its own element type.
+fn total(values: Iterable<Int64>): Int64 {
+    mut sum: Int64 = 0;
+    for value in values { sum = sum + value; }
+    return sum;
+}
+
+fn main(): Void {
+    inmut words = List<String>("a");
+    total(words);
+}
+main();

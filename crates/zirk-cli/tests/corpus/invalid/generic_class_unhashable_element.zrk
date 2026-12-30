@@ -1,0 +1,18 @@
+// The key requirement of a `Set` or `Map` field is checked where the generic
+// class is used.
+class Bag<T> {
+    private mut seen: Set<T>;
+
+    public construct() {
+        this.seen = Set<T>();
+    }
+
+    public add(value: T): Void {
+        this.seen.add(value);
+    }
+}
+
+fn main(): Void {
+    mut objects = Bag<Object>();
+}
+main();

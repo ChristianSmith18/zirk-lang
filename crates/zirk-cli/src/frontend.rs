@@ -444,11 +444,10 @@ pub fn project_manifest(
     start: &Path,
 ) -> Result<(PathBuf, crate::project::ProjectKind), Box<zirk_diagnostics::Diagnostic>> {
     let invalid = |message: String, cause: String, help: &str| {
-        Box::new(
-            zirk_diagnostics::Diagnostic::error(crate::codes::INVALID_PROJECT, message)
-                .with_cause(cause)
-                .with_help(help),
-        )
+        zirk_diagnostics::Diagnostic::error(crate::codes::INVALID_PROJECT, message)
+            .with_cause(cause)
+            .with_help(help)
+            .boxed()
     };
     let Some(manifest_path) = crate::project::discover(start) else {
         return Err(invalid(
