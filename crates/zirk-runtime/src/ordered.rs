@@ -39,11 +39,16 @@ pub(crate) struct CollectionTextField {
 /// Managed values that only native code holds, such as a result still being
 /// built. The collector does not see Rust locals, so anything that must survive
 /// a later allocation is kept here until it is stored or returned.
-pub(crate) struct TemporaryRoots(Vec<u64>);
+pub(crate) struct TemporaryRoots {
+    /// The first root, which is usually the only one, or zero.
+    first: u64,
+    others: Vec<u64>,
+}
 
 impl Drop for TemporaryRoots {
     fn drop(&mut self) {
-        for root in self.0.iter().copied() {
+        let first = (self.first != 0).then_some(self.first);
+        for root in first.into_iter().chain(self.others.drain(..)) {
             crate::collector::zirk_rt_global_root_remove(root);
         }
     }
@@ -51,7 +56,10 @@ impl Drop for TemporaryRoots {
 
 impl TemporaryRoots {
     pub(crate) fn new() -> Self {
-        Self(Vec::new())
+        Self {
+            first: 0,
+            others: Vec::new(),
+        }
     }
 
     /// Keeps `handle` alive while the returned guard lives. Null needs no root.
@@ -71,12 +79,18 @@ impl TemporaryRoots {
     pub(crate) fn push(&mut self, handle: *mut std::ffi::c_void) -> Result<(), ()> {
         // Reserve first: once the collector returns a root id, every error
         // path must still retain the id so Drop can release it.
-        self.0.try_reserve(1).map_err(|_| ())?;
+        if self.first != 0 {
+            self.others.try_reserve(1).map_err(|_| ())?;
+        }
         let root = unsafe { crate::collector::zirk_rt_global_root_add(handle) };
         if root == 0 {
             return Err(());
         }
-        self.0.push(root);
+        if self.first == 0 {
+            self.first = root;
+        } else {
+            self.others.push(root);
+        }
         Ok(())
     }
 }

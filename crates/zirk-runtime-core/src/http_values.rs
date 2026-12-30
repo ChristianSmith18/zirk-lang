@@ -576,6 +576,32 @@ impl Headers {
         self.append_pair(name, value)
     }
 
+    /// The fields that a protocol library has parsed, under the same bounds and
+    /// with the same credential fields marked as when they are appended.
+    pub fn received(mut fields: HeaderMap) -> Result<Self, HttpValueError> {
+        let (mut bytes, mut count) = (0_usize, 0);
+        for (name, value) in &mut fields {
+            count += 1;
+            bytes = bytes
+                .saturating_add(name.as_str().len())
+                .saturating_add(value.as_bytes().len());
+            if names_credentials(name) {
+                value.set_sensitive(true);
+            }
+        }
+        if count > MAX_HTTP_HEADER_COUNT {
+            return Err(HttpValueError::TooManyHeaders);
+        }
+        if bytes > MAX_HTTP_HEADER_BYTES {
+            return Err(HttpValueError::HeadersTooLarge);
+        }
+        Ok(Self {
+            fields,
+            bytes,
+            count,
+        })
+    }
+
     /// Appends a caller-designated credential field. This is used when the
     /// field name is application-defined and therefore cannot be recognized
     /// by the standard sensitive-header name list.
@@ -777,14 +803,21 @@ impl Headers {
             .map_err(|_| HttpValueError::InvalidHeaderName)?;
         let mut value =
             HeaderValue::from_bytes(value).map_err(|_| HttpValueError::InvalidHeaderValue)?;
-        if matches!(
-            name.as_str(),
-            "authorization" | "proxy-authorization" | "cookie" | "set-cookie"
-        ) {
+        if names_credentials(&name) {
             value.set_sensitive(true);
         }
         Ok((name, value))
     }
+}
+
+fn names_credentials(name: &HeaderName) -> bool {
+    [
+        http::header::AUTHORIZATION,
+        http::header::PROXY_AUTHORIZATION,
+        http::header::COOKIE,
+        http::header::SET_COOKIE,
+    ]
+    .contains(name)
 }
 
 fn validate_query_media_range(range: &str) -> Result<(), HttpValueError> {
@@ -829,6 +862,54 @@ pub fn retry_after_delay(value: &str, now: std::time::SystemTime) -> Option<std:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn received_fields_are_those_that_were_appended() {
+        let fields: [(&str, &[u8]); 6] = [
+            ("host", b"example.test"),
+            ("cookie", b"a=1"),
+            ("x-one", b"1"),
+            ("authorization", b"Basic YQ=="),
+            ("cookie", b"b=2"),
+            ("x-one", b"\xff"),
+        ];
+        let mut appended = Headers::new();
+        let mut map = HeaderMap::new();
+        for (name, value) in fields {
+            appended.append(name, value).unwrap();
+            map.append(
+                HeaderName::from_bytes(name.as_bytes()).unwrap(),
+                HeaderValue::from_bytes(value).unwrap(),
+            );
+        }
+        let received = Headers::received(map).unwrap();
+        assert_eq!(received, appended);
+        let marks = |headers: &Headers| -> Vec<(String, bool)> {
+            headers
+                .iter()
+                .map(|(name, value)| (name.to_string(), value.is_sensitive()))
+                .collect()
+        };
+        assert_eq!(marks(&received), marks(&appended));
+
+        let repeated = |count: usize, value: &str| {
+            let mut map = HeaderMap::new();
+            for _ in 0..count {
+                map.append("x", HeaderValue::from_str(value).unwrap());
+            }
+            Headers::received(map).err()
+        };
+        assert_eq!(repeated(MAX_HTTP_HEADER_COUNT, "1"), None);
+        assert_eq!(
+            repeated(MAX_HTTP_HEADER_COUNT + 1, "1"),
+            Some(HttpValueError::TooManyHeaders)
+        );
+        assert_eq!(
+            repeated(1, &"v".repeat(MAX_HTTP_HEADER_BYTES)),
+            Some(HttpValueError::HeadersTooLarge)
+        );
+        assert_eq!(repeated(1, &"v".repeat(MAX_HTTP_HEADER_BYTES - 1)), None);
+    }
 
     #[test]
     fn url_parsing_normalizes_origin_and_resolves_references() {

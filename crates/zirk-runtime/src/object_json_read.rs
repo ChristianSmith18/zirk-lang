@@ -8,7 +8,9 @@ use std::sync::atomic::Ordering;
 use zirk_runtime_core::json::JsonLimits;
 use zirk_runtime_core::json_tape::{Events, Tape, events};
 
-use super::{JSON_NUMBER_TAG, PARSED_LIST, Property, WORD, new_dynamic, object_body};
+use super::{
+    JSON_NUMBER_TAG, PARSED_LIST, Property, PropertyNames, WORD, new_dynamic, object_body,
+};
 use crate::list;
 use crate::ordered::TemporaryRoots;
 
@@ -55,14 +57,11 @@ fn build(
         list_tag,
         keys: Vec::new(),
         repeats: false,
-        names: [const { None }; NAMES],
+        names: PropertyNames::new(),
     };
     parts(&mut values)?;
     unsafe { list::references(pending) }.first().copied()
 }
-
-/// How many field names are kept to be used again.
-const NAMES: usize = 64;
 
 struct Values {
     /// A managed list of the values whose container has not ended. It is
@@ -73,7 +72,7 @@ struct Values {
     keys: Vec<Arc<str>>,
     /// Whether two names may have become the same one.
     repeats: bool,
-    names: [Option<Arc<str>>; NAMES],
+    names: PropertyNames,
 }
 
 impl Values {
@@ -134,16 +133,7 @@ impl Events for Values {
     fn key(&mut self, name: &str) {
         let normal = zirk_runtime_core::text::nfc(name);
         self.repeats |= matches!(normal, std::borrow::Cow::Owned(_));
-        let bytes = normal.as_bytes();
-        let ends = bytes.first().zip(bytes.last());
-        let slot = ends.map_or(0, |(first, last)| {
-            usize::from(*first) ^ usize::from(*last) << 2 ^ bytes.len() << 1
-        }) % NAMES;
-        let key = match &self.names[slot] {
-            Some(kept) if **kept == *normal => Arc::clone(kept),
-            _ => Arc::clone(self.names[slot].insert(normal.into())),
-        };
-        self.keys.push(key);
+        self.keys.push(self.names.get(&normal));
     }
 
     fn array(&mut self, length: usize) {

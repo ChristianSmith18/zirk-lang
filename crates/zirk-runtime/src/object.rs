@@ -42,6 +42,45 @@ struct Property {
     value: usize,
 }
 
+/// Property names seen lately, so that objects with the same ones share them.
+struct PropertyNames([Option<Arc<str>>; 64]);
+
+impl PropertyNames {
+    const fn new() -> Self {
+        Self([const { None }; 64])
+    }
+
+    fn get(&mut self, name: &str) -> Arc<str> {
+        let bytes = name.as_bytes();
+        let ends = bytes.first().zip(bytes.last());
+        let slot = ends.map_or(0, |(first, last)| {
+            usize::from(*first) ^ usize::from(*last) << 2 ^ bytes.len() << 1
+        }) % self.0.len();
+        match &self.0[slot] {
+            Some(kept) if **kept == *name => Arc::clone(kept),
+            _ => Arc::clone(self.0[slot].insert(name.into())),
+        }
+    }
+}
+
+thread_local! {
+    /// The names given to [`zirk_rt_object_set`].
+    static PROPERTY_NAMES: std::cell::RefCell<PropertyNames> =
+        const { std::cell::RefCell::new(PropertyNames::new()) };
+}
+
+/// A longer name is not kept: this memory stays with the thread.
+const LONGEST_KEPT_NAME: usize = 64;
+
+fn property_name(name: &str) -> Arc<str> {
+    if name.len() > LONGEST_KEPT_NAME {
+        return name.into();
+    }
+    PROPERTY_NAMES
+        .try_with(|names| names.borrow_mut().get(name))
+        .unwrap_or_else(|_| name.into())
+}
+
 struct ObjectBody {
     properties: Vec<Property>,
     sealed: bool,
@@ -88,7 +127,16 @@ fn with_body<R>(
     create: bool,
     f: impl FnOnce(&mut ObjectBody) -> R,
 ) -> Option<R> {
-    let descriptor = managed_descriptor(object)?;
+    with_body_of(managed_descriptor(object)?, object, create, f)
+}
+
+/// As [`with_body`], for an object whose descriptor is known.
+fn with_body_of<R>(
+    descriptor: *mut c_void,
+    object: *mut c_void,
+    create: bool,
+    f: impl FnOnce(&mut ObjectBody) -> R,
+) -> Option<R> {
     if descriptor == object_descriptor() {
         return Some(f(unsafe { &mut *object_body(object) }));
     }
@@ -380,7 +428,11 @@ fn declared_fields(descriptor: *mut c_void) -> DeclaredFields {
 }
 
 fn descriptor_field(object: *mut c_void, key: &str) -> Option<DescriptorField> {
-    declared_fields(managed_descriptor(object)?)
+    field_of(managed_descriptor(object)?, key)
+}
+
+fn field_of(descriptor: *mut c_void, key: &str) -> Option<DescriptorField> {
+    declared_fields(descriptor)
         .find(|(name, field)| field.tag != CONCEALED_FIELD_TAG && *name == key)
         .map(|(_, field)| field)
 }
@@ -1862,7 +1914,10 @@ pub unsafe extern "C" fn zirk_rt_object_set(
     if value.is_null() {
         return -1;
     }
-    if let Some(field) = descriptor_field(object, &key) {
+    let Some(descriptor) = managed_descriptor(object) else {
+        return -1;
+    };
+    if let Some(field) = field_of(descriptor, &key) {
         let dynamic = unsafe { &*dynamic_body(value) };
         if dynamic.tag != field.tag || dynamic.bytes().len() != field.size {
             return 2;
@@ -1876,7 +1931,7 @@ pub unsafe extern "C" fn zirk_rt_object_set(
         }
         return 0;
     }
-    with_body(object, true, |body| {
+    with_body_of(descriptor, object, true, |body| {
         if let Some(property) = body.properties.iter_mut().find(|entry| *entry.key == *key) {
             property.value = value as usize;
             return 0;
@@ -1885,7 +1940,7 @@ pub unsafe extern "C" fn zirk_rt_object_set(
             return 1;
         }
         body.properties.push(Property {
-            key: key.into(),
+            key: property_name(&key),
             value: value as usize,
         });
         0

@@ -2999,7 +2999,10 @@ impl<'module> Interpreter<'module> {
                     Self::format_binary_float(Self::round_binary_float(value, *width), *width)
                 },
             }),
-            InstKind::ConstDecimal(text) => Ok(Value::Decimal(text.clone())),
+            // Its text has no trailing zeros, as that of any other result.
+            InstKind::ConstDecimal(text) => zirk_runtime_core::decimal::parse(text)
+                .map(|value| Value::Decimal(zirk_runtime_core::decimal::format(value)))
+                .ok_or_else(|| format!("invalid Decimal literal `{text}`")),
             unsupported => Err(format!(
                 "instruction {unsupported:?} is not implemented yet"
             )),

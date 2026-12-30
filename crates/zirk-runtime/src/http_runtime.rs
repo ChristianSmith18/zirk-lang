@@ -4051,8 +4051,8 @@ impl AsyncRead for FramingGuardIo {
         // Bytes read past the previous request may already hold the next one.
         let mut read_ahead = !self.probe.is_empty();
         loop {
-            let mut raw = [0_u8; 8192];
-            let mut read_buffer = ReadBuf::new(&mut raw);
+            let mut raw = [const { std::mem::MaybeUninit::uninit() }; 8192];
+            let mut read_buffer = ReadBuf::uninit(&mut raw);
             let read = if std::mem::take(&mut read_ahead) {
                 Poll::Ready(Ok(()))
             } else {
@@ -7463,12 +7463,7 @@ async fn parse_incoming_request(
         zirk_runtime_core::http_values::Url::parse(&format!("{scheme}://{authority}{target}"))
             .map_err(|_| HttpRuntimeError::InvalidRequest)?;
     let (parts, mut body) = request.into_parts();
-    let mut headers = Headers::new();
-    for (name, value) in parts.headers.iter() {
-        headers
-            .append(name.as_str(), value.as_bytes())
-            .map_err(|_| HttpRuntimeError::InvalidRequest)?;
-    }
+    let headers = Headers::received(parts.headers).map_err(|_| HttpRuntimeError::InvalidRequest)?;
     headers
         .validate_message_framing()
         .map_err(|_| HttpRuntimeError::InvalidRequest)?;
