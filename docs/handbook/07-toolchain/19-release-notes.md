@@ -29,6 +29,12 @@ Classes and collections:
 - A write to a static field, or a change to a collection held in one, is an
   error: the field held no state, so the write was lost.
 - A default value cannot name a parameter of its own callable.
+- A default value uses the names of the place that declares it, whatever the
+  caller has under the same name.
+- An operator method is chosen by the class of the left object, as every other
+  method is.
+- A local class cannot use the locals of the function around it; pass them to its
+  constructor.
 
 Concurrency:
 
