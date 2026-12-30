@@ -122,6 +122,9 @@ Commands and permissions:
 - A lambda may omit the types that its context gives:
   `list.map((x) => x * 2)`.
 - The formatter and the language server format a range of a file.
+- The formatter puts a space between an operator and a parenthesis, gives a
+  one-line body its own lines when it does not fit, and never changes the text
+  of a literal.
 - `spawn` names a method where a member name is expected.
 - An installable folder for macOS with the compiler and its library.
 - The debugger starts at the first statement of the file.
