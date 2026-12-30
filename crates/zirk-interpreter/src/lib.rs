@@ -8148,7 +8148,9 @@ impl<'module> Interpreter<'module> {
                     "zirk_float_fraction" => float(value.fract()),
                     "zirk_float_is_finite" => Ok(Value::Boolean(value.is_finite())),
                     "zirk_float_is_infinite" => Ok(Value::Boolean(value.is_infinite())),
-                    "zirk_float_is_negative" => Ok(Value::Boolean(value.is_sign_negative())),
+                    "zirk_float_is_negative" => {
+                        Ok(Value::Boolean(value.is_sign_negative() && !value.is_nan()))
+                    }
                     "zirk_float_pow" => {
                         float(value.powi(self.integer_from_value(arguments.get(1))? as i32))
                     }

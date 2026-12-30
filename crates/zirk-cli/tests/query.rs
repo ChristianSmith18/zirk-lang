@@ -655,9 +655,15 @@ fn the_documented_examples_match_real_output() {
         };
         let output = run(&dir, &command.split(' ').collect::<Vec<_>>());
         assert!(output.status.success(), "{label}");
-        let shown = text(&output.stdout).replace(dir.to_str().unwrap(), "/project");
+        let shown = text(&output.stdout);
+        let project = dir.to_str().unwrap().to_owned();
+        // JSON doubles each separator of a Windows path.
         #[cfg(windows)]
-        let shown = shown.replace('\\', "/");
+        let (shown, project) = (
+            shown.replace("\\\\", "/").replace('\\', "/"),
+            project.replace('\\', "/"),
+        );
+        let shown = shown.replace(&project, "/project");
         assert_eq!(shown, body, "{label}");
         commands += 1;
     }

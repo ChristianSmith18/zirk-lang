@@ -651,10 +651,11 @@ pub extern "C" fn zirk_float_is_infinite(value: f64) -> bool {
     value.is_infinite()
 }
 
-/// `v.is_negative()`.
+/// `v.is_negative()`. The sign bit of a `NaN` depends on the processor, so a
+/// `NaN` is never negative.
 #[unsafe(no_mangle)]
 pub extern "C" fn zirk_float_is_negative(value: f64) -> bool {
-    value.is_sign_negative()
+    value.is_sign_negative() && !value.is_nan()
 }
 
 /// `v.pow(n)` — an integer exponent.

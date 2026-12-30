@@ -246,16 +246,14 @@ mod unix {
     #[cfg(target_os = "linux")]
     fn memory_of(pid: i32) -> Option<u64> {
         let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
-        // A zombie has no memory and no `Vm` lines.
-        if status.lines().any(|line| line.starts_with("State:\tZ")) {
-            return Some(0);
-        }
-        let kilobytes: Vec<u64> = status
+        // A process that is ending gives up its memory, and with it the `Vm`
+        // lines, some time before it is a zombie.
+        let lines = status
             .lines()
-            .filter(|line| line.starts_with("VmRSS:") || line.starts_with("VmSwap:"))
-            .filter_map(|line| line.split_whitespace().nth(1)?.parse().ok())
-            .collect();
-        (!kilobytes.is_empty()).then(|| kilobytes.iter().sum::<u64>() * 1024)
+            .filter(|line| line.starts_with("VmRSS:") || line.starts_with("VmSwap:"));
+        lines
+            .map(|line| line.split_whitespace().nth(1)?.parse::<u64>().ok())
+            .try_fold(0, |total, kilobytes| Some(total + kilobytes? * 1024))
     }
 
     /// The processes of one run: the child's group and descendants.

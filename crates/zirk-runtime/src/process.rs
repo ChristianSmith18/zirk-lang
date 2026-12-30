@@ -1162,6 +1162,8 @@ mod tests {
         }
     }
 
+    // The paths are absolute only on Unix, the one system that starts programs.
+    #[cfg(unix)]
     #[test]
     fn a_resource_has_one_spelling() {
         let consent = Consent {

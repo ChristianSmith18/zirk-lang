@@ -3623,7 +3623,7 @@ main();
         String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(
-        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n"),
         "1 true true\ntrue\nb\no\n1\n"
     );
 }

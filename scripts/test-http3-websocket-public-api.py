@@ -264,6 +264,23 @@ def seed_consent(project: Path, home: Path, env: dict[str, str], grant: str) -> 
     run([str(helper), str(project), str(home), grant], cwd=project, env=env)
 
 
+def free_port() -> int:
+    """A port free for UDP and also for TCP, which the fallback peer binds."""
+    for _ in range(100):
+        with (
+            socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp,
+            socket.socket(socket.AF_INET, socket.SOCK_STREAM) as tcp,
+        ):
+            udp.bind(("127.0.0.1", 0))
+            port = udp.getsockname()[1]
+            try:
+                tcp.bind(("127.0.0.1", port))
+            except OSError:
+                continue
+            return port
+    raise RuntimeError("no port is free for both UDP and TCP")
+
+
 def wait_until_bound(server: subprocess.Popen[str], port: int) -> None:
     deadline = time.monotonic() + 30
     while time.monotonic() < deadline:
@@ -878,10 +895,7 @@ def main() -> int:
         unsupported_websocket_home.mkdir()
         fallback_home.mkdir()
 
-        reservation = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        reservation.bind(("127.0.0.1", 0))
-        port = reservation.getsockname()[1]
-        reservation.close()
+        port = free_port()
 
         make_server(server_project, port, certificate, private_key)
         make_client(client_project, port, root_certificate)
