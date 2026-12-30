@@ -3410,3 +3410,39 @@ main();
         "{a: 1}\n{a: 1}\n{a: 1}\n3\n3\n3\nBox()\nBox()\n",
     );
 }
+
+#[test]
+fn tuple_elements_are_converted_to_the_expected_member_types() {
+    assert_parity(
+        "tuple_element_conversions",
+        r#"
+import { stdout } from std.io;
+class Box {}
+fn make(a: Int32): Tuple<Int64, Int64?> { return (a, a); }
+fn main(): Void {
+    inmut a: Int32 = 1;
+    inmut t: Tuple<Int64, Int64?> = (a, a);
+    stdout.println(t);
+    stdout.println(t[0] + 2);
+    stdout.println(make(a));
+    mut u: Tuple<Int64?, String> | Boolean = (a, "y");
+    stdout.println(u);
+    u = (2, "z");
+    stdout.println(u);
+    u = (null, "w");
+    stdout.println(u);
+    inmut n: Tuple<Int64?, Tuple<Int64, Int64?>> = (a, (a, null));
+    stdout.println(n);
+    mut list: List<Tuple<Int64, Int64?>> = [(a, a)];
+    list.add((a, null));
+    stdout.println(list);
+    mut m: Tuple<Object?, Int8> | Boolean = (null, 3);
+    stdout.println(m);
+    m = (Box(), 4);
+    stdout.println(m);
+}
+main();
+"#,
+        "(1, 1)\n3\n(1, 1)\n(1, y)\n(2, z)\n(<Null>, w)\n(1, (1, <Null>))\n[(1, 1), (1, <Null>)]\n(<Null>, 3)\n(<object>, 4)\n",
+    );
+}

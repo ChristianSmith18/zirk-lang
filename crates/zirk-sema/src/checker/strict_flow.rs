@@ -101,6 +101,12 @@ fn is_synchronizer(base: Base) -> bool {
     matches!(base, Base::Channel(_) | Base::Mutex(_))
 }
 
+/// Whether a method of a built-in type changes its receiver. A `String` is
+/// written through an index, and a synchronizer changes by design.
+pub(super) fn builtin_method_writes(receiver: Base, name: &str) -> bool {
+    receiver != Base::String && !is_synchronizer(receiver) && WRITING.contains(&name)
+}
+
 /// A value whose class the walk does not know: any class may answer.
 const ANY: Type = Type::of(Base::Object);
 
@@ -2152,7 +2158,7 @@ impl<'a, 'p> Walk<'a, 'p> {
             && let Some(receiver) = receiver
         {
             let string = ty.base == Base::String;
-            if !string && !is_synchronizer(ty.base) && WRITING.contains(&name) {
+            if builtin_method_writes(ty.base, name) {
                 let shown = match receiver_expr {
                     Some(Expr::Path(path)) => format!("`{}`", path.name),
                     _ => "its receiver".to_owned(),

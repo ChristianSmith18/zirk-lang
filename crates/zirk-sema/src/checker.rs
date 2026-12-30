@@ -3144,6 +3144,12 @@ struct Checker<'a> {
     mutex_callbacks: Vec<(Span, String)>,
     /// Callables whose own body writes to a standard output stream.
     output_callables: HashSet<Span>,
+    /// Parameter names of the callable whose default is being checked: a
+    /// default is evaluated by the caller, which has none of them.
+    default_siblings: Vec<String>,
+    /// Names already refused in a default, so that the code generated from that
+    /// default does not report them again.
+    refused_in_defaults: HashSet<String>,
     /// Interned `Tuple(T...)` element types, indexed by the id their
     /// [`Base::Tuple`] carries (roadmap Phase 3b).
     tuple_types: Vec<TupleType>,
@@ -4219,6 +4225,8 @@ impl<'a> Checker<'a> {
             pending_mutex_view: None,
             mutex_callbacks: Vec::new(),
             output_callables: HashSet::new(),
+            default_siblings: Vec::new(),
+            refused_in_defaults: HashSet::new(),
             tuple_types: Vec::new(),
             array_types: Vec::new(),
             range_types: Vec::new(),
@@ -13975,6 +13983,18 @@ impl<'a> Checker<'a> {
     }
 
     /// Runs a member body with `this` and the parameters in scope.
+    fn check_param_default(&mut self, params: &[Param], default: &Expr, declared: Type) {
+        let previous_expected = self.expected_type.replace(declared);
+        let previous_siblings = std::mem::replace(
+            &mut self.default_siblings,
+            params.iter().map(|p| p.name.name.clone()).collect(),
+        );
+        let actual = self.check_expr(default);
+        self.default_siblings = previous_siblings;
+        self.expected_type = previous_expected;
+        self.expect_assignable(declared, actual, default.span(), "the default value");
+    }
+
     fn check_member_body(
         &mut self,
         class_type: Type,
@@ -14007,11 +14027,7 @@ impl<'a> Checker<'a> {
         for param in params {
             if let Some(default) = &param.default {
                 let info = self.resolve_param(param);
-                let previous_expected = self.expected_type;
-                self.expected_type = Some(info.ty);
-                let actual = self.check_expr(default);
-                self.expected_type = previous_expected;
-                self.expect_assignable(info.ty, actual, default.span(), "the default value");
+                self.check_param_default(params, default, info.ty);
             }
         }
         self.this_type = body_this;
@@ -19773,17 +19789,14 @@ impl<'a> Checker<'a> {
 
         let params = signature.map(|s| s.params).unwrap_or_default();
         let is_service_callback = self.service_callback_functions.contains(&f.name.name);
-        for (index, (param, info)) in f.params.iter().zip(&params).enumerate() {
-            // The default is evaluated at the call site, but it is checked here
-            // where the declared type is known.
+        // Defaults are evaluated at the call site, but checked here where the
+        // declared types are known, and before any parameter is in scope.
+        for (param, info) in f.params.iter().zip(&params) {
             if let Some(default) = &param.default {
-                let previous_expected = self.expected_type;
-                self.expected_type = Some(info.ty);
-                let actual = self.check_expr(default);
-                self.expected_type = previous_expected;
-                self.expect_assignable(info.ty, actual, default.span(), "the default value");
+                self.check_param_default(&f.params, default, info.ty);
             }
-
+        }
+        for (index, (param, info)) in f.params.iter().zip(&params).enumerate() {
             let binding_ty = if info.variadic {
                 let list_id = self.intern_list_type(info.ty);
                 Type::of(Base::List(list_id))
@@ -23034,13 +23047,6 @@ impl<'a> Checker<'a> {
         }
     }
 
-    /// The type of a field being written to, reporting why it cannot be.
-    ///
-    /// A field is writable when its own `inmut` allows it, and when the
-    /// reference used to reach it is not `inmut::strict` (design D2 of
-    /// `fase-4e-inmut-strict-proyeccion`: whether the *reference* permits
-    /// mutation is the `mut`/`inmut`/`inmut::strict` matrix, checked here via
-    /// `Self::root_binding_mutability`).
     /// Only a tuple's members can be reached through a lock view so far.
     fn reject_class_view_field(&mut self, object: Type, span: Span) {
         if object.borrowed_scope().is_some() && matches!(object.base, Base::Class(_)) {
@@ -23083,6 +23089,13 @@ impl<'a> Checker<'a> {
         );
     }
 
+    /// The type of a field being written to, reporting why it cannot be.
+    ///
+    /// A field is writable when its own `inmut` allows it, and when the
+    /// reference used to reach it is not `inmut::strict` (design D2 of
+    /// `fase-4e-inmut-strict-proyeccion`: whether the *reference* permits
+    /// mutation is the `mut`/`inmut`/`inmut::strict` matrix, checked here via
+    /// `Self::root_binding_mutability`).
     fn check_writable_field(&mut self, field: &FieldExpr) -> Type {
         if let Some((name, ty)) = self.static_field_in(&Expr::Field(field.clone())) {
             self.reject_static_write(field.name.span, "write to", &name);
@@ -32171,14 +32184,12 @@ impl<'a> Checker<'a> {
         // this.
         let own_recursive_binding = self.recursive_binding.take();
 
-        for (index, (param, info)) in expr.params.iter().zip(&params).enumerate() {
+        for (param, info) in expr.params.iter().zip(&params) {
             if let Some(default) = &param.default {
-                let previous_expected = self.expected_type;
-                self.expected_type = Some(info.ty);
-                let actual = self.check_expr(default);
-                self.expected_type = previous_expected;
-                self.expect_assignable(info.ty, actual, default.span(), "the default value");
+                self.check_param_default(&expr.params, default, info.ty);
             }
+        }
+        for (index, (param, info)) in expr.params.iter().zip(&params).enumerate() {
             let binding_ty = if info.variadic {
                 Type::of(Base::List(self.intern_list_type(info.ty)))
             } else {
@@ -36000,7 +36011,6 @@ impl<'a> Checker<'a> {
                     return Some(Type::BOOLEAN);
                 }
                 self.expected_type = Some(element);
-                self.expected_type = Some(element);
                 let value = self.check_expr(&expr.args[0].value);
                 if !value.is_unknown() && !element.accepts(value) {
                     self.expect_assignable(element, value, expr.args[0].value.span(), "the value");
@@ -39141,30 +39151,36 @@ impl<'a> Checker<'a> {
             let object = self.check_expr(&field.object);
             let object = self.unpin_type(object);
 
+            // A method that changes a static field's value would change one that
+            // is discarded at once.
+            let mutates = match object.base {
+                Base::Contract(id) => self
+                    .contract_method_mutates
+                    .get(&(id, field.name.name.clone()))
+                    .copied()
+                    .unwrap_or(false),
+                base @ (Base::Array(_)
+                | Base::List(_)
+                | Base::Map(_)
+                | Base::Set(_)
+                | Base::Deque(_)
+                | Base::Queue(_)
+                | Base::Stack(_)
+                | Base::PriorityQueue(_)
+                | Base::Atomic(_)) => strict_flow::builtin_method_writes(base, &field.name.name),
+                // A class answers for its own methods, further down, and no
+                // other built-in type changes through one.
+                _ => false,
+            };
+            if mutates && let Some((name, _)) = self.static_field_in(&field.object) {
+                self.reject_static_write(field.name.span, "call a mutating method on", &name);
+            }
             if let Some(ty) = self.check_pipeline_call(expr, field, object) {
                 return ty;
             }
 
             // `Array<T>` and `List<T>` built-in methods. These are recognized
             // by receiver type and lowered to runtime calls.
-            let mutates = match object.base {
-                Base::Array(_) | Base::List(_) => matches!(
-                    field.name.name.as_str(),
-                    "add" | "insert" | "remove" | "pop" | "reverse" | "copy_from"
-                ),
-                Base::Map(_) | Base::Set(_) => {
-                    matches!(field.name.name.as_str(), "set" | "add" | "remove" | "clear")
-                }
-                Base::Contract(id) => self
-                    .contract_method_mutates
-                    .get(&(id, field.name.name.clone()))
-                    .copied()
-                    .unwrap_or(false),
-                _ => false,
-            };
-            if mutates && let Some((name, _)) = self.static_field_in(&field.object) {
-                self.reject_static_write(field.name.span, "call a mutating method on", &name);
-            }
             if matches!(object.base, Base::Array(_) | Base::List(_))
                 && !field.safe
                 && !object.nullable
@@ -42975,6 +42991,22 @@ impl<'a> Checker<'a> {
     }
 
     fn undeclared(&mut self, ident: &Ident) {
+        if self.default_siblings.contains(&ident.name) {
+            self.refused_in_defaults.insert(ident.name.clone());
+            self.error(
+                codes::UNDECLARED_NAME,
+                ident.span,
+                format!("a default value cannot use the parameter `{}`", ident.name),
+                "a default is evaluated by the caller, before the parameters exist",
+                Some("give the parameter a value that stands on its own".into()),
+            );
+            return;
+        }
+        if self.generated_source_owners.contains_key(&ident.span.file)
+            && self.refused_in_defaults.contains(&ident.name)
+        {
+            return;
+        }
         self.error(
             codes::UNDECLARED_NAME,
             ident.span,
