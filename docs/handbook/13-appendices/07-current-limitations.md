@@ -13,8 +13,9 @@ stage implements them.
 `Map` keys and `Set` elements are admitted by capability: nullable, tuple, enum,
 union, and intersection compositions of components with canonical
 equality and hashing work in both engines. Resources, callables, `Dynamic`, and
-records, at any depth, are rejected with a diagnostic. A `Set<T>` field in a
-generic class does not compile yet. `Map` and `Set` render with their entries
+records, at any depth, are rejected with a diagnostic. A generic class may hold
+`Array`, `List`, `Set`, and `Map` fields of its type parameters; `Deque`, `Queue`,
+`Stack`, and `PriorityQueue` fields of them do not compile yet. `Map` and `Set` render with their entries
 sorted, while iteration follows insertion order. Map exposes typed
 key/value/entry snapshots, Set exposes ordered algebra and `for … in`,
 `Map.set` returns `Void`, and `Set.add` returns whether it inserted a new item.
@@ -76,7 +77,8 @@ Current high-impact delivery limits include:
   implementation of locks, watchers, temporary resources, no-replace moves,
   single-file operations, `Path.same_file`, and `std.terminal` type-checks but
   has not been run on Windows. Permission grants cannot name a path that is not
-  valid Unicode. Process APIs are not available. Target-specific filesystem evidence is
+  valid Unicode. `std.process` starts native programs on macOS and Linux, without
+  stream pipes, redirection, detached children, or a shell API. Target-specific filesystem evidence is
   recorded in the status catalog. See the
   [feature status catalog](../../init/ZIRK_FEATURE_STATUS.md) and project
   chapters for the current tested surface and its target-specific evidence.
@@ -98,6 +100,8 @@ Current high-impact delivery limits include:
   package IR linking, and complete collision resolution across opened module
   members remain unavailable or unverified.
 
+- One chain of operators, `|>` included, holds at most 1,000 of them.
+
 - Decorators remain a partial implementation of the normative contract. The
   [support matrix](../../DECORATOR_SUPPORT_MATRIX.md) lists the closed typed
   builder/validator catalog and tested backend cells. Arbitrary source/body
@@ -107,8 +111,7 @@ Current high-impact delivery limits include:
   excluded cases fail with diagnostics.
 
 - `zirk format` is canonical for the delivered source grammar, but it does not
-  format `.zkinit` manifests, accept style configuration, or support
-  range-formatting. Use `fmt off` / `fmt on` for deliberate exceptions.
+  format `.zkinit` manifests or accept style configuration. Use `fmt off` / `fmt on` for deliberate exceptions.
 
 - `Fn(P...) => R` is parseable, type-checked, and lowered in every position
   (Phase 4d). A named function, capture-less lambda, or captured closure works
