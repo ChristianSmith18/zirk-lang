@@ -98,10 +98,13 @@ fn lower_reporting(program: &ast::Program, checked: &CheckedProgram, report: boo
     // Generic free functions are emitted only for concrete call-site
     // instantiations. Their source declarations remain templates and never
     // reach LLVM with a `Base::Param` ABI type.
-    let generic_function_specializations =
-        specialize_generic_functions(&program.functions, &mut checked);
     let generic_static_method_specializations =
         specialize_generic_static_methods(program, &mut checked);
+    let generic_function_specializations = specialize_generic_functions(
+        program,
+        &mut checked,
+        &generic_static_method_specializations,
+    );
     let contract_method_specialization_keys = contract_method_specialization_keys(&checked);
     let generic_contract_method_specializations = specialize_generic_contract_methods(
         program,
@@ -4319,10 +4322,60 @@ fn generic_method_symbol(class: &str, method: &str, arguments: &[Type], is_stati
     )
 }
 
-fn specialize_generic_functions(
-    declarations: &[ast::FnDecl],
+/// The calls written inside `span`.
+fn generic_calls_within(checked: &CheckedProgram, span: Span) -> Vec<zirk_sema::GenericCallInfo> {
+    generic_calls(checked)
+        .into_iter()
+        .filter(|(at, _)| at.file == span.file && at.start >= span.start && at.end <= span.end)
+        .map(|(_, call)| call.clone())
+        .collect()
+}
+
+/// Queues the calls a generic class instance makes, each under the arguments
+/// of the class and, for a method with its own type parameters, of the method.
+fn queue_instance_calls(
     checked: &mut CheckedProgram,
+    declaration: &ast::ClassDecl,
+    instance: &zirk_sema::GenericInstance,
+    pending: &mut VecDeque<(zirk_sema::GenericCallInfo, HashMap<u32, Type>)>,
+) {
+    let substitution = class_instance_substitution(checked, instance);
+    for ty in types_within(checked, declaration.span) {
+        materialize_specialized_type(checked, ty, &substitution);
+    }
+    for call in generic_calls_within(checked, declaration.span) {
+        pending.push_back((call, substitution.clone()));
+    }
+    let method_calls: Vec<_> = generic_calls(checked)
+        .into_iter()
+        .filter_map(|(_, call)| generic_class_method_call(checked, instance, call))
+        .collect();
+    for (method, arguments) in method_calls {
+        let mut substitution = substitution.clone();
+        for (parameter, argument) in method.type_params.iter().zip(arguments) {
+            let argument = materialize_specialized_type(checked, argument, &substitution);
+            substitution.insert(*parameter, argument);
+        }
+        let Some(declared) = declaration
+            .methods
+            .iter()
+            .find(|candidate| candidate.name.name == method.name)
+        else {
+            continue;
+        };
+        for call in generic_calls_within(checked, declared.span) {
+            pending.push_back((call, substitution.clone()));
+        }
+    }
+}
+
+fn specialize_generic_functions(
+    program: &ast::Program,
+    checked: &mut CheckedProgram,
+    methods: &[GenericStaticMethodSpecialization],
 ) -> Vec<GenericFunctionSpecialization> {
+    let declarations = &program.functions;
+    let classes = class_decls(program, checked);
     let calls: Vec<_> = generic_calls(checked)
         .into_iter()
         .map(|(_, call)| call.clone())
@@ -4333,8 +4386,28 @@ fn specialize_generic_functions(
         .into_iter()
         .map(|call| (call, HashMap::<u32, Type>::new()))
         .collect();
+    for (_, _, method, _, substitution) in methods {
+        for call in generic_calls_within(checked, method.span) {
+            pending.push_back((call, substitution.clone()));
+        }
+    }
+    // Generic functions create instances of generic classes and the bodies of
+    // those call generic functions again, so the two lists are read in turns.
+    let mut next_instance = 0;
 
-    while let Some((call, enclosing_substitution)) = pending.pop_front() {
+    loop {
+        let Some((call, enclosing_substitution)) = pending.pop_front() else {
+            let Some(instance) = checked.generic_instances.get(next_instance).cloned() else {
+                break;
+            };
+            next_instance += 1;
+            if !instance_names_parameter(checked, next_instance - 1)
+                && let Some(declaration) = classes.get(&instance.class)
+            {
+                queue_instance_calls(checked, declaration, &instance, &mut pending);
+            }
+            continue;
+        };
         let Some(signature) = checked.functions.get(&call.callable).cloned() else {
             continue;
         };
