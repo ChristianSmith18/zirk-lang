@@ -445,6 +445,8 @@ pub unsafe extern "C" fn zirk_rt_json_write_finish(writer: *mut c_void) -> *mut 
     unsafe { json_writer(writer) }
         .and_then(Writer::finish)
         .map_or(std::ptr::null_mut(), |text| {
-            crate::string::alloc_owned(&text)
+            let string = crate::string::alloc_owned(&text);
+            zirk_runtime_core::json_text::recycle(text);
+            string
         })
 }

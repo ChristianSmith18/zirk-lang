@@ -607,6 +607,7 @@ pub unsafe extern "C" fn zirk_rt_json_stringify_dynamic(
             return 1;
         };
         let string = crate::string::alloc_owned(&document);
+        zirk_runtime_core::json_text::recycle(document);
         if string.is_null() {
             return -1;
         }
@@ -718,6 +719,7 @@ pub unsafe extern "C" fn zirk_rt_json_stringify_dynamic_with_limits(
             return 1;
         };
         let string = crate::string::alloc_owned(&document);
+        zirk_runtime_core::json_text::recycle(document);
         if string.is_null() {
             return -1;
         }

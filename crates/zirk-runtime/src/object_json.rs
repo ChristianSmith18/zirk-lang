@@ -28,6 +28,9 @@ trait Sink {
     fn boolean(&mut self, value: bool);
     /// `token` is a JSON number.
     fn number(&mut self, token: &str);
+    fn signed(&mut self, value: i64) {
+        self.number(Digits::signed(value.into()).as_str());
+    }
     fn string(&mut self, text: &str);
     fn open(&mut self, is_object: bool);
     fn key(&mut self, name: &str);
@@ -52,7 +55,7 @@ pub(super) unsafe fn text(
 ) -> Result<String, ()> {
     let mut walk = Walk::new(
         Compact {
-            text: Text::with_capacity(256),
+            text: Text::reusing(),
             most: limits.map_or(usize::MAX, |limits| limits.max_document_bytes),
         },
         budget,
@@ -170,6 +173,10 @@ impl Sink for Compact {
 
     fn number(&mut self, token: &str) {
         self.text.json(token);
+    }
+
+    fn signed(&mut self, value: i64) {
+        self.text.signed(value);
     }
 
     fn string(&mut self, text: &str) {
@@ -425,6 +432,10 @@ impl<S: Sink> Walk<S> {
         let signed = kind < 5;
         if signed && bytes[width - 1] & 0x80 != 0 {
             raw[width..].fill(0xff);
+        }
+        if signed && width <= 8 && self.limits.is_none() {
+            self.sink.signed(i128::from_ne_bytes(raw) as i64);
+            return Ok(());
         }
         let digits = if signed {
             Digits::signed(i128::from_ne_bytes(raw))
