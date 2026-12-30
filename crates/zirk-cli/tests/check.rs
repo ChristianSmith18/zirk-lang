@@ -530,6 +530,63 @@ fn growth_through_a_contract_call_is_rejected() {
 }
 
 #[test]
+fn growth_that_comes_back_through_a_trait_in_steps_is_rejected() {
+    for (name, source) in [
+        (
+            "trait-defaults",
+            "trait Deep {\n\
+             one<T>(value: T, n: Int32): Int32 { return this.two<List<T>>(List<T>(), n); }\n\
+             two<T>(value: T, n: Int32): Int32 {\n\
+             if n <= 0 { return 0; }\n\
+             return this.one<T>(value, n - 1);\n\
+             }\n\
+             }\n\
+             class D implements Deep { public construct() {} }\n\
+             inmut x = D().one<Int32>(1, 3);\n",
+        ),
+        (
+            "trait-class-function",
+            "trait Show { show<T>(value: T, n: Int32): Int32; }\n\
+             class Step {\n\
+             public construct() {}\n\
+             public go<T>(show: Show, value: T, n: Int32): Int32 {\n\
+             return show.show<List<T>>(List<T>(), n);\n\
+             }\n\
+             }\n\
+             fn back<T>(show: Show, value: T, n: Int32): Int32 {\n\
+             return Step().go<T>(show, value, n);\n\
+             }\n\
+             class Plain implements Show {\n\
+             public construct() {}\n\
+             public show<T>(value: T, n: Int32): Int32 {\n\
+             if n <= 0 { return 0; }\n\
+             return back<T>(Plain(), value, n - 1);\n\
+             }\n\
+             }\n\
+             inmut x = back<Int32>(Plain(), 1, 3);\n",
+        ),
+        (
+            "class-call-of-a-default",
+            "trait Deep {\n\
+             go<T>(value: T, n: Int32): Int32 {\n\
+             if n <= 0 { return 0; }\n\
+             return D().go<List<T>>(List<T>(), n - 1);\n\
+             }\n\
+             }\n\
+             class D implements Deep { public construct() {} }\n\
+             inmut x = D().go<Int32>(1, 3);\n",
+        ),
+    ] {
+        let stderr = rejection_of(&format!("growth-{name}"), source);
+
+        assert!(
+            stderr.contains("type-growing specialization"),
+            "{name}: {stderr}"
+        );
+    }
+}
+
+#[test]
 fn a_static_method_names_only_the_class_parameters_its_signature_does() {
     let stderr = rejection_of(
         "static-partial-signature",
