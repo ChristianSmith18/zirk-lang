@@ -1545,8 +1545,10 @@ fn the_executable_stays_small() {
     // every platform by several times over, not by a rounding error).
     #[cfg(target_os = "linux")]
     const SIZE_LIMIT: u64 = 24 * 1024 * 1024;
+    // Over half of this unoptimized program is its symbol table, which grows
+    // with every function of the runtime it reaches.
     #[cfg(not(target_os = "linux"))]
-    const SIZE_LIMIT: u64 = 5 * 1024 * 1024;
+    const SIZE_LIMIT: u64 = 6 * 1024 * 1024;
     let source = corpus("valid").join("hello.zrk");
     let dir = workspace("binary_size");
     let copied = dir.join("hello.zrk");
