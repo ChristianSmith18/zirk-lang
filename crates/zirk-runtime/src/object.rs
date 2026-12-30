@@ -1526,13 +1526,35 @@ pub(crate) unsafe fn dynamic_payload<'a>(value: *mut c_void) -> Option<(u32, &'a
     Some((body.tag, body.bytes()))
 }
 
-/// The JSON tree of a Dynamic, under the default limits.
+thread_local! {
+    static INDEX: std::cell::RefCell<zirk_runtime_core::json_tape::Builder> =
+        std::cell::RefCell::default();
+}
+
+/// Gives `take` the indexed form of a Dynamic, under the default limits.
+/// `None` when it cannot be represented as JSON.
 ///
 /// # Safety
-/// `value` must be null or a live Zirk Dynamic.
-pub(crate) unsafe fn dynamic_to_json(value: *mut c_void) -> Option<serde_json::Value> {
+/// `value` must be null or a live Zirk Dynamic. `take` must not index another.
+pub(crate) unsafe fn dynamic_to_tape<R>(
+    value: *mut c_void,
+    take: impl FnOnce(&[u8]) -> R,
+) -> Option<R> {
     let limits = zirk_runtime_core::json::JsonLimits::default();
-    unsafe { json_write::tree(value, JSON_VALUES, Some(limits)) }.ok()
+    INDEX.with_borrow_mut(|builder| {
+        match unsafe { json_write::index(value, JSON_VALUES, Some(limits), builder) } {
+            Ok(true) => builder.finish(take),
+            Ok(false) => {
+                builder.clear();
+                let tree = unsafe { json_write::tree(value, JSON_VALUES, Some(limits)) }.ok()?;
+                zirk_runtime_core::json_tape::from_value(&tree).map(|block| take(&block))
+            }
+            Err(()) => {
+                builder.clear();
+                None
+            }
+        }
+    })
 }
 
 /// The tag and bytes of the value behind a nullable, `None` if it is absent,

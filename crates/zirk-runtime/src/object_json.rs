@@ -10,6 +10,7 @@ use zirk_runtime_core::display::{
     CONCEALED_FIELD_TAG, DYNAMIC_FIELD_TAG, LIST_ELEMENT_BOXED, REDACTED,
 };
 use zirk_runtime_core::json::JsonLimits;
+use zirk_runtime_core::json_tape::Builder;
 use zirk_runtime_core::json_text::{Digits, MAX_DEPTH, Text};
 
 use super::{
@@ -81,6 +82,69 @@ pub(super) unsafe fn tagged_tree(tag: u32, bytes: &[u8], budget: usize) -> Resul
     let mut walk = Walk::new(Tree::default(), budget, None);
     unsafe { walk.tagged(tag, bytes, 0) }?;
     walk.sink.whole.ok_or(())
+}
+
+/// Indexes `value` in `builder`, which must be empty. `Ok(false)` when an
+/// object may have one name twice, which only a tree settles.
+///
+/// # Safety
+///
+/// `value` must be null or a live Zirk Dynamic.
+pub(super) unsafe fn index(
+    value: *mut c_void,
+    budget: usize,
+    limits: Option<JsonLimits>,
+    builder: &mut Builder,
+) -> Result<bool, ()> {
+    let sink = Index {
+        builder,
+        repeats: false,
+    };
+    let mut walk = Walk::new(sink, budget, limits);
+    match unsafe { walk.dynamic(value, 0) } {
+        _ if walk.sink.repeats => Ok(false),
+        result => result.map(|()| true),
+    }
+}
+
+struct Index<'a> {
+    builder: &'a mut Builder,
+    repeats: bool,
+}
+
+impl Sink for Index<'_> {
+    fn null(&mut self) {
+        self.builder.null();
+    }
+
+    fn boolean(&mut self, value: bool) {
+        self.builder.boolean(value);
+    }
+
+    fn number(&mut self, token: &str) {
+        self.builder.number(token);
+    }
+
+    fn string(&mut self, text: &str) {
+        self.builder.string(text);
+    }
+
+    fn open(&mut self, is_object: bool) {
+        self.builder.open(is_object);
+    }
+
+    fn key(&mut self, name: &str) {
+        self.repeats |= self.builder.has_key(name) != Some(false);
+        self.builder.key(name);
+    }
+
+    fn close(&mut self, _is_object: bool) {
+        self.builder.close();
+    }
+
+    fn is_full(&self) -> bool {
+        self.repeats
+    }
 }
 
 struct Compact {
@@ -312,6 +376,10 @@ impl<S: Sink> Walk<S> {
     /// A number that comes as text, in the form the JSON reader keeps it.
     fn token(&mut self, text: &str) -> Result<(), ()> {
         self.check(text.len(), |limits| limits.max_number_bytes)?;
+        if is_plain_integer(text) {
+            self.sink.number(text);
+            return Ok(());
+        }
         let number = serde_json::from_str::<Number>(text).map_err(|_| ())?;
         self.checked(number.as_str())
     }
@@ -419,6 +487,15 @@ impl<S: Sink> Walk<S> {
     }
 }
 
+/// Whether `text` is a JSON number of digits alone, which has one spelling.
+fn is_plain_integer(text: &str) -> bool {
+    match text.as_bytes() {
+        [] => false,
+        [b'0', rest @ ..] => rest.is_empty(),
+        digits => digits.iter().all(u8::is_ascii_digit),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -470,6 +547,14 @@ mod tests {
             Some("1e+300".into())
         );
         assert_eq!(written(JSON_NUMBER_TAG, b"1E5"), Some("1e+5".into()));
-        assert_eq!(written(JSON_NUMBER_TAG, b"1,2"), None);
+        for wrong in ["1,2", "", "01", "00", "-"] {
+            assert_eq!(written(JSON_NUMBER_TAG, wrong.as_bytes()), None, "{wrong}");
+        }
+        for number in ["0", "-0", "10", "0.50", "-7"] {
+            assert_eq!(
+                written(JSON_NUMBER_TAG, number.as_bytes()),
+                Some(number.into())
+            );
+        }
     }
 }

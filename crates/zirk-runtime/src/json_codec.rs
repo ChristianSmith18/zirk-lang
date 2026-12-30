@@ -8,7 +8,7 @@ use zirk_runtime_core::json_tape::{self, Tape};
 use zirk_runtime_core::json_text::Writer;
 
 use crate::object::{
-    dynamic_json_text, dynamic_payload, dynamic_to_json, json_writer, new_json_writer,
+    dynamic_json_text, dynamic_payload, dynamic_to_tape, json_writer, new_json_writer,
     zirk_rt_dynamic_value_new,
 };
 use crate::ordered::TemporaryRoots;
@@ -26,13 +26,10 @@ unsafe fn tape<'a>(document: *mut c_void) -> Option<Tape<'a>> {
     Tape::new(unsafe { crate::string::raw_bytes(block) })
 }
 
-fn hold(block: Option<Vec<u8>>) -> *mut c_void {
-    let Some(block) = block else {
-        return std::ptr::null_mut();
-    };
+fn hold(block: &[u8]) -> *mut c_void {
     // The collector paces itself by the size of its own objects, so the block
     // is one of them and the Dynamic refers to it.
-    let block = crate::string::alloc_raw(&block);
+    let block = crate::string::alloc_raw(block);
     let offsets = [0_usize];
     unsafe {
         zirk_rt_dynamic_value_new(
@@ -55,7 +52,9 @@ pub unsafe extern "C" fn zirk_rt_json_tape_read(document: *mut c_void) -> *mut c
         return std::ptr::null_mut();
     }
     let text = unsafe { (*crate::string::payload_ptr(document)).as_str() };
-    crate::stack_limit::on_deep_stack(|| hold(json_tape::read(text)))
+    crate::stack_limit::on_deep_stack(|| {
+        json_tape::read(text).map_or(std::ptr::null_mut(), |block| hold(&block))
+    })
 }
 
 /// Indexes an ordinary value. Null when it cannot be represented as JSON.
@@ -65,8 +64,7 @@ pub unsafe extern "C" fn zirk_rt_json_tape_read(document: *mut c_void) -> *mut c
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zirk_rt_json_tape_index(value: *mut c_void) -> *mut c_void {
     crate::stack_limit::on_deep_stack(|| {
-        let value = unsafe { dynamic_to_json(value) };
-        hold(value.and_then(|value| json_tape::from_value(&value)))
+        unsafe { dynamic_to_tape(value, hold) }.unwrap_or(std::ptr::null_mut())
     })
 }
 

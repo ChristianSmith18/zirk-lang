@@ -15,8 +15,10 @@ use std::collections::HashSet;
 
 use crate::json::JsonLimits;
 
+mod build;
 mod events;
 
+pub use build::{Builder, from_value};
 pub use events::{Events, events};
 
 /// Values a document may hold, as in `JSON.parse`.
@@ -449,13 +451,6 @@ fn read_with_limits(document: &str, limits: JsonLimits) -> Option<Vec<u8>> {
     reader.finish(document)
 }
 
-/// Indexes a value that already is a tree.
-pub fn from_value(value: &serde_json::Value) -> Option<Vec<u8>> {
-    let mut reader = Reader::new("", JsonLimits::default())?;
-    reader.index(value, (0, 0))?;
-    reader.finish("")
-}
-
 struct Reader<'a> {
     document: &'a str,
     bytes: &'a [u8],
@@ -718,44 +713,6 @@ impl<'a> Reader<'a> {
             self.records[*kept.last()?].next = 0;
         }
         Some(())
-    }
-
-    fn index(&mut self, value: &serde_json::Value, key: (u32, u32)) -> Option<usize> {
-        use serde_json::Value;
-        match value {
-            Value::Null => self.push(Kind::Null, key, (0, 0)),
-            Value::Bool(false) => self.push(Kind::False, key, (0, 0)),
-            Value::Bool(true) => self.push(Kind::True, key, (0, 0)),
-            Value::Number(number) => {
-                let text = self.keep(&number.to_string())?;
-                self.push(Kind::Number, key, text)
-            }
-            Value::String(text) => {
-                let text = self.keep(text)?;
-                self.push(Kind::String, key, text)
-            }
-            Value::Array(items) => {
-                let node = self.push(Kind::Array, key, (0, 0))?;
-                self.records[node].value = (node as u32 + 1, items.len() as u32);
-                let mut previous = None;
-                for item in items {
-                    let child = self.index(item, (0, 0))?;
-                    self.link(previous.replace(child), child);
-                }
-                Some(node)
-            }
-            Value::Object(members) => {
-                let node = self.push(Kind::Object, key, (0, 0))?;
-                self.records[node].value = (node as u32 + 1, members.len() as u32);
-                let mut previous = None;
-                for (name, member) in members {
-                    let name = self.keep(name)?;
-                    let child = self.index(member, name)?;
-                    self.link(previous.replace(child), child);
-                }
-                Some(node)
-            }
-        }
     }
 
     fn number(&mut self) -> Option<(u32, u32)> {
