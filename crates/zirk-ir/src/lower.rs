@@ -6356,71 +6356,6 @@ pub fn gc_roots(module: &Module, slots: &[Slot]) -> Vec<SlotId> {
         .collect()
 }
 
-/// Whether `main`'s body directly starts a branch that needs the implicit
-/// root scope — a `spawn`, `Timer.after` or `Timer.every` reached without
-/// crossing into a `concurrent { }` block, which owns its own scope
-/// (`concurrent-blocks-and-timers`, design D5).
-fn body_opens_root_scope(block: &ast::Block) -> bool {
-    fn stmt_opens(stmt: &ast::Stmt) -> bool {
-        match stmt {
-            // A `concurrent { }` block owns its scope; do not descend.
-            ast::Stmt::Concurrent(_) => false,
-            ast::Stmt::Expr(s) => expr_opens(&s.expr),
-            ast::Stmt::Let(s) => s.init.as_ref().is_some_and(expr_opens),
-            ast::Stmt::Assign(s) => expr_opens(&s.value),
-            ast::Stmt::Return(s) => s.value.as_ref().is_some_and(expr_opens),
-            ast::Stmt::Throw(s) => s.value.as_ref().is_some_and(expr_opens),
-            ast::Stmt::Block(b) => body_opens_root_scope(b),
-            ast::Stmt::If(s) => {
-                expr_opens(&s.condition)
-                    || body_opens_root_scope(&s.then_branch)
-                    || match &s.else_branch {
-                        Some(ast::ElseBranch::Block(b)) => body_opens_root_scope(b),
-                        Some(ast::ElseBranch::If(nested)) => {
-                            stmt_opens(&ast::Stmt::If((**nested).clone()))
-                        }
-                        None => false,
-                    }
-            }
-            ast::Stmt::Loop(s) => {
-                s.condition.as_ref().is_some_and(expr_opens) || body_opens_root_scope(&s.body)
-            }
-            ast::Stmt::ForIn(s) => expr_opens(&s.iterable) || body_opens_root_scope(&s.body),
-            ast::Stmt::Try(s) => {
-                body_opens_root_scope(&s.body)
-                    || s.catches.iter().any(|c| body_opens_root_scope(&c.body))
-                    || s.finally.as_ref().is_some_and(body_opens_root_scope)
-            }
-            ast::Stmt::Unsafe(s) => body_opens_root_scope(&s.body),
-            ast::Stmt::Commit(s) => body_opens_root_scope(&s.body),
-            _ => false,
-        }
-    }
-
-    fn expr_opens(expr: &ast::Expr) -> bool {
-        match expr {
-            ast::Expr::Spawn(_) => true,
-            ast::Expr::Call(call) => {
-                let timer_ambient = matches!(&*call.callee, ast::Expr::Field(field)
-                    if matches!(&*field.object, ast::Expr::Path(base) if base.name == "Timer")
-                        && matches!(field.name.name.as_str(), "after" | "every"));
-                timer_ambient
-                    || expr_opens(&call.callee)
-                    || call.args.iter().any(|arg| expr_opens(&arg.value))
-            }
-            ast::Expr::Binary(e) => expr_opens(&e.left) || expr_opens(&e.right),
-            ast::Expr::Unary(e) => expr_opens(&e.operand),
-            ast::Expr::Field(e) => expr_opens(&e.object),
-            ast::Expr::Ternary(e) => {
-                expr_opens(&e.condition) || expr_opens(&e.when_true) || expr_opens(&e.when_false)
-            }
-            _ => false,
-        }
-    }
-
-    block.statements.iter().any(stmt_opens)
-}
-
 #[derive(Clone, Copy)]
 enum PreparedCollectionElement {
     Scalar(SlotId),
@@ -9290,12 +9225,11 @@ impl<'a> FunctionLowering<'a> {
         if self.awaits_generated_member(function.span) {
             self.terminate(Terminator::Unreachable);
         } else {
-            // `main` runs in an implicit `concurrent` scope
-            // (`concurrent-blocks-and-timers`, design D5) — opened only when the
-            // body directly starts a branch (`spawn`, `Timer.after` / `every`)
-            // outside any `concurrent { }` block of its own.
-            let root_scope_slot = (function.name.name == ast::GENERATED_ENTRYPOINT
-                && body_opens_root_scope(&function.body))
+            // The entry file's top level runs in an implicit `concurrent` scope
+            // (`concurrent-blocks-and-timers`, design D5), opened only when a
+            // branch (`spawn`, `Timer.after` / `every`) belongs to it.
+            let root_scope_slot = (self.checked.starts_root_branch
+                && ast::is_entry_body(&function.name.name))
             .then(|| {
                 let id = self.emit(
                     InstKind::ScopeEnter,

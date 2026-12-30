@@ -156,7 +156,9 @@ main();
 
 `Timer.sleep` suspends the current branch and is a cancellation safe point.
 `Timer.after` and `Timer.every` return scope-owned `Job<T>` handles; the nearest
-`concurrent` scope cancels ambient timers when it closes. These three need no
+`concurrent` scope cancels ambient timers when it closes. Like `spawn`, they are
+written inside a `concurrent` block or in the top-level statements of the entry
+file. These three need no
 import and behave the same in a file that imports `Timer`. Calendar/cron
 scheduling is intentionally an official package rather than `std.time`.
 
