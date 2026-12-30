@@ -1476,7 +1476,7 @@ pub fn create_from_project(root: &Path, output: &Path) -> Result<VerifiedArtifac
         .collect::<Vec<_>>();
     built_against.sort_by(|left, right| left.package.cmp(&right.package));
     let ir = PortableIrEnvelope {
-        schema_version: 1,
+        schema_version: zirk_package_core::PORTABLE_IR_SCHEMA_VERSION,
         package: manifest.name.clone(),
         version: manifest.version.clone(),
         module,
@@ -2023,12 +2023,12 @@ pub(crate) fn load_portable_generic_templates(
         if envelope
             .get("schema_version")
             .and_then(serde_json::Value::as_u64)
-            != Some(1)
+            != Some(u64::from(zirk_package_core::PORTABLE_IR_SCHEMA_VERSION))
             || envelope.get("package").and_then(serde_json::Value::as_str)
                 != Some(package_name.as_str())
         {
             return Err(ProjectError(format!(
-                "portable generic template identity does not match `{package_name}`"
+                "portable generic template identity or schema does not match `{package_name}`"
             )));
         }
         let templates: Vec<PortableGenericTemplate> = serde_json::from_value(
@@ -2435,7 +2435,7 @@ pub fn verify_payload(artifact: &VerifiedArtifact) -> Result<(), ProjectError> {
     if ir_header
         .get("schema_version")
         .and_then(serde_json::Value::as_u64)
-        != Some(1)
+        != Some(u64::from(zirk_package_core::PORTABLE_IR_SCHEMA_VERSION))
         || ir_header.get("package").and_then(serde_json::Value::as_str)
             != Some(artifact.index.package.as_str())
         || ir_header.get("version").and_then(serde_json::Value::as_str)
@@ -2445,7 +2445,7 @@ pub fn verify_payload(artifact: &VerifiedArtifact) -> Result<(), ProjectError> {
             .is_some_and(serde_json::Value::is_object)
     {
         return Err(ProjectError(
-            "`.zpkg` portable IR identity or schema is unsupported".into(),
+            "`.zpkg` portable IR identity or schema is unsupported; build the package again with this version of Zirk".into(),
         ));
     }
     let generic_sources_value = ir_header
