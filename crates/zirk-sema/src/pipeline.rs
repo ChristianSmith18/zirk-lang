@@ -409,7 +409,12 @@ impl Checker<'_> {
             })
             .cloned();
         let mut solved = HashMap::new();
-        if let Some(parameter) = declared.as_ref().and_then(|s| s.params.first()) {
+        let types_a_lambda = expr
+            .args
+            .iter()
+            .any(|argument| lambda_context::needs_context(&argument.value));
+        if types_a_lambda && let Some(parameter) = declared.as_ref().and_then(|s| s.params.first())
+        {
             let actual = match iterator_element {
                 Some(element) => self.iterator_type(element),
                 None => object,
@@ -445,8 +450,15 @@ impl Checker<'_> {
                     }
                 }
                 let actual = self.check_expr(&argument.value);
-                if let Some((_, parameter)) = parameter
+                // Only to solve what a later lambda is typed by: a parameter
+                // already solved is left to the check of the whole call.
+                if types_a_lambda
+                    && let Some((signature, parameter)) = parameter
                     && !matches!(argument.value, Expr::Lambda(_))
+                    && signature.type_params.iter().any(|type_param| {
+                        !solved.contains_key(type_param)
+                            && self.type_references_any_param(parameter.ty, &[*type_param])
+                    })
                 {
                     self.unify_declared_with_actual(
                         parameter.ty,

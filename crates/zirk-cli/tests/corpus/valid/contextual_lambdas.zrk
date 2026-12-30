@@ -1,7 +1,7 @@
 import { stdout } from std.io;
 
 class Holder {
-    private mut step: Fn(Int64) => Int64 =(x) => x + 1;
+    private mut step: Fn(Int64) => Int64 = (x) => x + 1;
 
     public construct() { }
 
@@ -53,7 +53,7 @@ fn each(... changes: Fn(Int64) => Int64): Int64 {
     return total;
 }
 
-fn with_default(change: Fn(Int64) => Int64 =(x) => x * 7): Int64 {
+fn with_default(change: Fn(Int64) => Int64 = (x) => x * 7): Int64 {
     return change(1);
 }
 
@@ -64,44 +64,44 @@ fn main(): Void {
 
     stdout.println(apply((x) => x + 1, 2), adder()(1), with_default());
 
-    mut change: Fn(Int64) => Int64 =(x) => x + 2;
+    mut change: Fn(Int64) => Int64 = (x) => x + 2;
     stdout.println(change(1));
-    change =(x) => x + 3;
+    change = (x) => x + 3;
     stdout.println(change(1));
 
     stdout.println(holder.advance(), holder.double_with((x) => x * 2));
     stdout.println(Box<Int64>(big).apply((x) => x + 1));
 
-    inmut operation: Operation = { run:(x) => x - 1 };
+    inmut operation: Operation = { run: (x) => x - 1 };
     inmut run = operation.run;
     stdout.println(run(10));
 
     mut changes: List<Fn(Int64) => Int64> = [(x) => x + 4];
     changes.add((x) => x + 5);
-    stdout.println(changes[0](1), changes[1](1), each((x) => x + 1,(x) => x + 2));
+    stdout.println(changes[0](1), changes[1](1), each((x) => x + 1, (x) => x + 2));
 
-    inmut constant: Fn() => Int64 =() => 5;
-    inmut times: Fn(Int64, Int64) => Int64 =(a, b) => a * b;
+    inmut constant: Fn() => Int64 = () => 5;
+    inmut times: Fn(Int64, Int64) => Int64 = (a, b) => a * b;
     stdout.println(constant(), times(3, 4));
 
     inmut chosen: Fn(Int64) => Int64 = match list.length {
-        3 =>(x) => x * 10,
-        _ =>(x) => x
+        3 => (x) => x * 10,
+        _ => (x) => x
     };
     stdout.println(chosen(2));
 
-    stdout.println(generic<Int64>(5,(x) => x + 1), generic(big,(x) => x + 1));
-    stdout.println(convert(5,(x) => "n{x}"), convert(5,(x) => x > 2));
+    stdout.println(generic<Int64>(5, (x) => x + 1), generic(big, (x) => x + 1));
+    stdout.println(convert(5, (x) => "n{x}"), convert(5, (x) => x > 2));
 
     stdout.println(list.map((x) => x + 10), list.filter((x) => x > 1));
-    stdout.println(list.map((x) => "v{x}"), list.reduce(big,(total, x) => total + x));
+    stdout.println(list.map((x) => "v{x}"), list.reduce(big, (total, x) => total + x));
     stdout.println(list.find((x) => x > 1), list.any((x) => x > 2), list.flat_map((x) => [x, x]));
-    list.sort_by((a, b) =>(a - b) as Int32);
+    list.sort_by((a, b) => (a - b) as Int32);
     stdout.println(list);
     list.for_each((x) => { stdout.println(x); });
 
-    stdout.println(Set<Int64>(1, 2).map((x) => x * 2),(1 .. 4).map((x) => x + 1));
-    inmut pairs = Map<String, Int64>(("a", 1),("b", 2));
+    stdout.println(Set<Int64>(1, 2).map((x) => x * 2), (1 .. 4).map((x) => x + 1));
+    inmut pairs = Map<String, Int64>(("a", 1), ("b", 2));
     stdout.println(pairs.filter((key, value) => value > 1));
     stdout.println(list.iterator().map((x) => x + 1).filter((x) => x > 2).collect());
 
