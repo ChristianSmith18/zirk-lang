@@ -235,19 +235,25 @@ fn json_codec_decode_code(
     {
         let item = format!("__json_item_{id}");
         let converted = format!("__json_converted_{id}");
-        let index = format!("__json_index_{id}");
-        let store = match reference.name.as_str() {
-            "Array" => {
-                output.push_str(&format!(
-                    "mut {target}: {ty} = Array(JSON.__codec_length(__json_document, {node}));\nmut {index}: Int32 = 0;\n"
-                ));
-                format!("{target}[{index}] = {converted};\n{index} += 1;\n")
-            }
-            collection => {
-                output.push_str(&format!("mut {target}: {ty} = {collection}();\n"));
-                format!("{target}.add({converted});\n")
-            }
+        // An array is made from a list once every element is decoded: a length
+        // alone cannot make one of a type without a default.
+        let gathered = format!("__json_gathered_{id}");
+        let target_owned = target.to_string();
+        let (holder, start) = if reference.name == "Array" {
+            let element = json_codec_type_source(&reference.arguments[0])?;
+            (
+                &gathered,
+                format!("mut {gathered}: List<{element}> = List();\n"),
+            )
+        } else {
+            let collection = &reference.name;
+            (
+                &target_owned,
+                format!("mut {target}: {ty} = {collection}();\n"),
+            )
         };
+        output.push_str(&start);
+        let store = format!("{holder}.add({converted});\n");
         output.push_str(&format!(
             "mut {item}: UInt64 = JSON.__codec_child(__json_document, {node});\nwhile {item} != 0 {{\n"
         ));
@@ -255,6 +261,9 @@ fn json_codec_decode_code(
         output.push_str(&format!(
             "{store}{item} = JSON.__codec_next(__json_document, {item});\n}}\n"
         ));
+        if reference.name == "Array" {
+            output.push_str(&format!("mut {target}: {ty} = Array(... {gathered});\n"));
+        }
         return Some(());
     }
 
@@ -1403,6 +1412,9 @@ pub struct CheckedProgram {
     /// Arrays taken into a position declared `T[n]`, by the span of the
     /// expression: `n`, and whether `T` has a default to fill with.
     pub array_fits: HashMap<Span, (u32, bool)>,
+    /// Where an allocation makes elements that are themselves `T[n]`: the
+    /// lengths of the new arrays each element gets, outermost first.
+    pub array_defaults: HashMap<Span, Vec<u32>>,
     /// Calls inside the bundled pipeline that lowering replaces.
     pub pipeline_intrinsics: HashSet<Span>,
     /// The resolved type of each `match` scrutinee, keyed by the match's span.
@@ -3155,6 +3167,7 @@ struct Checker<'a> {
     checked_receivers: HashMap<Span, Type>,
     iterable_adapters: HashMap<Span, Span>,
     array_fits: HashMap<Span, (u32, bool)>,
+    array_defaults: HashMap<Span, Vec<u32>>,
     has_fixed_lengths: bool,
     /// How many elements each array literal writes, where those are all of
     /// its elements.
@@ -3333,6 +3346,9 @@ struct Checker<'a> {
     union_reductions: HashMap<Vec<Base>, Vec<Base>>,
     union_ids: HashMap<Vec<Base>, u32>,
     member_views: HashMap<Span, Type>,
+    /// The type of the member last read through `?.` on a receiver that may
+    /// be absent.
+    safe_member_type: Option<Type>,
     /// What each class and contract declares it extends or implements, known
     /// before any type is resolved.
     declared_parents: HashMap<Base, Vec<Base>>,
@@ -4434,6 +4450,7 @@ impl<'a> Checker<'a> {
             checked_receivers: HashMap::new(),
             iterable_adapters: HashMap::new(),
             array_fits: HashMap::new(),
+            array_defaults: HashMap::new(),
             has_fixed_lengths: false,
             counted_literals: HashMap::new(),
             lambda_contexts: HashMap::new(),
@@ -4490,6 +4507,7 @@ impl<'a> Checker<'a> {
             union_reductions: HashMap::new(),
             union_ids: HashMap::new(),
             member_views: HashMap::new(),
+            safe_member_type: None,
             declared_parents: HashMap::new(),
             pending_key_types: Vec::new(),
             hashing_enums: Vec::new(),
@@ -5714,6 +5732,7 @@ impl<'a> Checker<'a> {
             safe_runtime_calls: self.safe_runtime_calls,
             iterable_adapters: self.iterable_adapters,
             array_fits: self.array_fits,
+            array_defaults: self.array_defaults,
             has_fixed_lengths: self.has_fixed_lengths,
             canonical_shapes: HashMap::new(),
             pipeline_intrinsics: self.pipeline_intrinsics,
@@ -22608,6 +22627,23 @@ impl<'a> Checker<'a> {
             );
         }
 
+        if fixed_array
+            && stmt.init.is_none()
+            && let Some(size) = stmt.ty.as_ref().and_then(|t| t.fixed_size.as_ref())
+            && size.value > 0
+            && let Some(declared) = annotated
+            && let Base::Array(id) = declared.base
+        {
+            let element = self.array_types[id as usize];
+            let name = self.name(declared);
+            self.require_element_default(
+                element,
+                size.span,
+                format!("`{name}` cannot be declared without a value"),
+                "write the elements, or make the element type nullable",
+            );
+        }
+
         let binding_name = stmt.pattern.binding_name();
         let pattern_span = stmt.pattern.span();
 
@@ -28216,6 +28252,56 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// The value an element of `ty` holds when nobody wrote one, as the
+    /// lengths of the new arrays it is made of, outermost first: none for a
+    /// type whose default is a plain value. `None` when `ty` has no default,
+    /// so that nothing may create such an element.
+    fn element_default(&self, ty: Type) -> Option<Vec<u32>> {
+        if ty.has_default() {
+            return Some(Vec::new());
+        }
+        let (Base::Array(id), Some(length), false) = (ty.base, ty.length, ty.nullable) else {
+            return None;
+        };
+        let element = *self.array_types.get(id as usize)?;
+        let mut lengths = self.element_default(element)?;
+        lengths.insert(0, length);
+        Some(lengths)
+    }
+
+    /// Records that `span` allocates an array of `element` whose first values
+    /// nobody writes, or refuses it with `message` when there is no default.
+    fn require_element_default(
+        &mut self,
+        element: Type,
+        span: Span,
+        message: String,
+        help: &str,
+    ) -> bool {
+        if element.is_unknown() {
+            return true;
+        }
+        match self.element_default(element) {
+            Some(lengths) => {
+                if !lengths.is_empty() {
+                    self.array_defaults.insert(span, lengths);
+                }
+                true
+            }
+            None => {
+                let element = self.name(element);
+                self.error(
+                    codes::TYPE_MISMATCH,
+                    span,
+                    message,
+                    format!("there is nothing to fill with: `{element}` has no default value"),
+                    Some(help.to_string()),
+                );
+                false
+            }
+        }
+    }
+
     /// Takes an array into a position declared `T[length]`. A shorter one is
     /// copied into a new array of that length, the rest holding the default of
     /// `T`; a longer one is an error. Where the length of the source is not
@@ -28245,15 +28331,12 @@ impl<'a> Checker<'a> {
         {
             let element = self.array_types[id as usize];
             let wanted = self.name(expected);
-            if !element.has_default() && !element.is_unknown() {
-                let element = self.name(element);
-                self.error(
-                    codes::TYPE_MISMATCH,
-                    span,
-                    format!("an array of length {found} does not fit `{wanted}`"),
-                    format!("there is nothing to fill with: `{element}` has no default value"),
-                    Some(format!("give all {length} elements")),
-                );
+            if !self.require_element_default(
+                element,
+                span,
+                format!("an array of length {found} does not fit `{wanted}`"),
+                &format!("give all {length} elements"),
+            ) {
                 return;
             }
             let into = if literal { "" } else { " of a new array" };
@@ -28272,7 +28355,16 @@ impl<'a> Checker<'a> {
         if known == Some(length) {
             return;
         }
-        let fillable = self.array_types[id as usize].has_default();
+        let element = self.array_types[id as usize];
+        let fillable = match self.element_default(element) {
+            Some(lengths) => {
+                if !lengths.is_empty() {
+                    self.array_defaults.insert(span, lengths);
+                }
+                true
+            }
+            None => false,
+        };
         self.array_fits.insert(span, (length, fillable));
     }
 
@@ -31707,7 +31799,10 @@ impl<'a> Checker<'a> {
             return object;
         }
 
+        self.safe_member_type = None;
         let result = self.member_type(object, &expr.name, expr.object.span(), expr.safe);
+        // What `a?.b` finds on a present receiver, when `a` may be absent.
+        let present_member = self.safe_member_type.take();
         if result == Type::DYNAMIC && self.decorator_expansion_mode {
             let provisional_access = match object.base {
                 Base::Class(class_id) => {
@@ -31724,8 +31819,31 @@ impl<'a> Checker<'a> {
             }
         }
         let result = if let Some(path) = flow_path {
-            self.flow_state.declare_if_absent(path.clone(), result);
-            let read = self.flow_state.read(&path, result);
+            // A place has the type of the member, however the receiver was
+            // reached. `a?.b` is absent with `a` unless a test on this place
+            // has said otherwise.
+            let place = present_member.unwrap_or(result);
+            self.flow_state.declare_if_absent(path.clone(), place);
+            // A test of `a?.b` narrows its answer, which also says what is at
+            // the place.
+            let answer = path.as_safe_result();
+            if present_member.is_some() {
+                self.flow_state.declare_if_absent(answer.clone(), result);
+            }
+            let narrowed = |path: &FlowPath| {
+                let declared = self.flow_state.declared(path);
+                let current = self.flow_state.current(path);
+                current.filter(|current| Some(*current) != declared)
+            };
+            let read = if present_member.is_some() {
+                narrowed(&answer)
+                    .or_else(|| narrowed(&path))
+                    .unwrap_or(result)
+            } else {
+                narrowed(&path)
+                    .or_else(|| narrowed(&answer))
+                    .unwrap_or_else(|| self.flow_state.read(&path, result))
+            };
             if read != result {
                 self.refined_reads.insert(expr.span);
             }
@@ -31747,9 +31865,14 @@ impl<'a> Checker<'a> {
                 .scopes
                 .resolve(&identifier.name)
                 .map(|resolution| FlowPath::local(resolution.binding.span)),
-            Expr::Field(field) => self
-                .flow_path_for_expr(&field.object)
-                .map(|path| path.project(field.name.name.clone())),
+            Expr::Field(field) => self.flow_path_for_expr(&field.object).map(|path| {
+                let member = path.project(field.name.name.clone());
+                if field.safe {
+                    member.as_safe_result()
+                } else {
+                    member
+                }
+            }),
             _ => None,
         }
     }
@@ -31898,6 +32021,7 @@ impl<'a> Checker<'a> {
                 return Type::UNKNOWN;
             }
             let ty = self.member_type(object.without_null(), member, object_span, false);
+            self.safe_member_type = Some(ty);
             return if ty.is_unknown() {
                 ty
             } else {
@@ -32023,7 +32147,7 @@ impl<'a> Checker<'a> {
         }
 
         if let Base::Param(id) = object.base {
-            return self.param_field_type(id, member);
+            return self.param_field_type(id, member, object_span);
         }
 
         if let Base::Union(id) = object.base {
@@ -32388,9 +32512,15 @@ impl<'a> Checker<'a> {
     /// A contract has no fields, so only a class constraint can answer this;
     /// method calls go through [`Self::check_param_call`] instead, which also
     /// looks at contract constraints.
-    fn param_field_type(&mut self, id: u32, member: &Ident) -> Type {
+    fn param_field_type(&mut self, id: u32, member: &Ident, object_span: Span) -> Type {
         let constraints = self.type_params[id as usize].constraints.clone();
         for constraint in &constraints {
+            if let Some(view) = self.bound_member(constraint.base, &member.name)
+                && let Some(ty) = self.contract_property_type(view, &member.name)
+            {
+                self.read_receiver_as(object_span, view);
+                return ty;
+            }
             if let Base::Class(cid) = constraint.base
                 && let Some(field) = self.classes[cid as usize].field(&member.name).cloned()
             {
@@ -32439,20 +32569,16 @@ impl<'a> Checker<'a> {
         }
 
         for constraint in &constraints {
+            // A contract answers as it does for a value of its own type, so
+            // the receiver is read as the one that declares the method.
+            if let Some(view) = self.bound_member(constraint.base, &field.name.name)
+                && self
+                    .contract_property_type(view, &field.name.name)
+                    .is_none()
+            {
+                return self.check_call_through(expr, field, view);
+            }
             let found = match constraint.base {
-                Base::Contract(cid) => {
-                    self.contracts[cid as usize]
-                        .method(&field.name.name)
-                        .map(|m| Signature {
-                            name: m.name.clone(),
-                            params: m.params.clone(),
-                            returns: m.returns,
-                            shared: true,
-                            span: m.span,
-                            type_params: Vec::new(),
-                            throws: m.throws.clone(),
-                        })
-                }
                 Base::Class(cid) => self.classes[cid as usize]
                     .method(&field.name.name)
                     .map(|m| Signature {
@@ -33868,11 +33994,53 @@ impl<'a> Checker<'a> {
         None
     }
 
+    /// The contract through which a bound supplies `name`: itself when it
+    /// declares it, or the nearest one it implements.
+    fn bound_member(&mut self, bound: Base, name: &str) -> Option<Type> {
+        let id = match bound {
+            Base::Contract(id) => id,
+            Base::ContractInstance(id) => self.contract_instances[id as usize].contract,
+            _ => return None,
+        };
+        let contract = &self.contracts[id as usize];
+        // A contract of the language is also met by values that are no
+        // object, which keep the dispatch their own type gives them.
+        if Self::is_native_contract_name(&contract.name) || self.native_stringifiable == Some(id) {
+            return None;
+        }
+        if contract.method(name).is_some() || contract.properties.iter().any(|p| p.name == name) {
+            return Some(Type::of(bound));
+        }
+        self.inherited_member(Type::of(bound), name)
+    }
+
+    /// The type of the property `name` of the contract `view`, with its type
+    /// arguments applied.
+    fn contract_property_type(&mut self, view: Type, name: &str) -> Option<Type> {
+        let (id, args) = match view.base {
+            Base::Contract(id) => (id, Vec::new()),
+            Base::ContractInstance(id) => {
+                let instance = &self.contract_instances[id as usize];
+                (instance.contract, instance.args.clone())
+            }
+            _ => return None,
+        };
+        let contract = &self.contracts[id as usize];
+        let property = contract.properties.iter().find(|p| p.name == name)?.ty;
+        let subst: Vec<(u32, Type)> = contract.type_params.iter().copied().zip(args).collect();
+        Some(self.substitute_type(property, &subst))
+    }
+
     /// Records that the receiver at `span` is read as the contract `view`,
     /// keeping whether it may be absent.
     fn read_receiver_as(&mut self, span: Span, mut view: Type) {
-        view.nullable = self.expr_types.get(&span).is_some_and(|ty| ty.nullable);
-        self.expr_types.insert(span, view);
+        let current = self.expr_types.get(&span).copied();
+        view.nullable = current.is_some_and(|ty| ty.nullable);
+        // A bound keeps naming its parameter, so that lowering can tell what
+        // it stands for in each instantiation.
+        if !current.is_some_and(|ty| matches!(ty.base, Base::Param(_))) {
+            self.expr_types.insert(span, view);
+        }
         self.member_views.insert(span, view);
     }
 
@@ -35557,6 +35725,16 @@ impl<'a> Checker<'a> {
                     "`Array<T>` capacity must be an integer",
                     format!("found {}", self.name(capacity)),
                     None,
+                );
+            }
+            // Only a length written as zero makes no element.
+            if !matches!(&expr.args[0].value, Expr::Int(length) if length.value == 0) {
+                let name = self.name(element);
+                self.require_element_default(
+                    element,
+                    expr.span,
+                    format!("`Array<{name}>` cannot be made with a length alone"),
+                    "write the elements, or make the element type nullable",
                 );
             }
         } else {

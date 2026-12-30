@@ -37,6 +37,10 @@ Classes and collections:
   method is.
 - A local class cannot use the locals of the function around it; pass them to its
   constructor.
+- `make().text` runs `make()` once, as does `make().count += 1` and
+  `list[next()] += 1` with each part of the place. They ran twice.
+- A value of a contract, or of a type parameter bound to one, gives access to the
+  members the contract inherits.
 
 Concurrency:
 
@@ -68,6 +72,7 @@ Fixed arrays:
   apart. A longer one is an error: a diagnostic, or `IndexOutOfBoundsError`
   where the length is known only as the program runs.
 - A fixed array that may be absent is written `T[n]?`.
+- `Array<T>(n)` and `T[n]` without a value need an element type with a default.
 
 Commands and permissions:
 

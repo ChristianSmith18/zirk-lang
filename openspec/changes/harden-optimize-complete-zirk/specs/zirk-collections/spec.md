@@ -17,6 +17,10 @@ A declared `T[n]` SHALL know its length: a different `n` is a different type, an
 - **WHEN** a `List<Int32[3]>` is passed where `List<Int32[4]>` is declared
 - **THEN** compilation fails
 
+#### Scenario: Elements nobody wrote
+- **WHEN** `Array<T>(n)` or `T[n]` without a value names an element type with no default value
+- **THEN** compilation fails, and where `T` has a default each element holds it, a `T[m]` element being a new array
+
 #### Scenario: A question about another length
 - **WHEN** a `List<Int32[2]>` is asked whether it contains an array of one element
 - **THEN** the answer is `false` and nothing is filled or thrown

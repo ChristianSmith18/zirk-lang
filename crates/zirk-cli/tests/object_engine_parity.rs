@@ -1624,8 +1624,7 @@ fn show(item: Item): Void {
     else { stdout.println(item.to_string()); }
 }
 fn main(): Void {
-    mut array: Array<Item> = Array(1);
-    array[0] = Payload("array");
+    mut array: Array<Item> = [Payload("array")];
     mut list: List<Item> = List();
     list.add(Payload("list"));
     mut deque: Deque<Item> = Deque();
@@ -3837,5 +3836,204 @@ fn main(): Void {
 main();
 "#,
         "1\ntag\n5\n10\n1\ntag\n10\n1\n10\n<Null>\n<Null>\n<Null>\n7\n11\n3\n11\n<Null>\n<Null>\n1\n4\nheld\n8\nnear\n",
+    );
+}
+
+#[test]
+fn a_generic_bound_reaches_what_its_contract_implements() {
+    assert_parity(
+        "bound_inherited_members",
+        r#"
+import { stdout } from std.io;
+contract Root { id(): Int32; mut size: Int32; }
+contract Middle implements Root { middle(): Int32; }
+contract Named implements Middle { name(): String; }
+contract Held<T> { held(): T; mut last: T; }
+contract Sub<T> implements Held<T> { other(): Int32; }
+contract Marked { mark(): Int32; }
+class B implements Named, Sub<Int32>, Marked {
+    public mut size: Int32 = 5;
+    public mut last: Int32 = 11;
+    construct() {}
+    id(): Int32 { return 1; }
+    middle(): Int32 { return 2; }
+    name(): String { return "b"; }
+    held(): Int32 { return 3; }
+    other(): Int32 { return 4; }
+    mark(): Int32 { return 9; }
+}
+fn inherited<T from Named>(v: T): Void {
+    stdout.println(v.id() + v.middle());
+    stdout.println(v.name());
+    stdout.println(v.size);
+    v.size += 1;
+    stdout.println(v.size);
+}
+fn own<T from Root>(v: T): Int32 { return v.id() + v.size; }
+fn generic<T from Held<Int32>>(v: T): Int32 { return v.held() + v.last; }
+fn through<T from Sub<Int32>>(v: T): Int32 { return v.held() + v.last + v.other(); }
+fn several<T from Marked & Named>(v: T): Int32 { return v.mark() + v.id(); }
+fn main(): Void {
+    inherited(B());
+    inmut n: Named = B();
+    inherited(n);
+    stdout.println(own(B()));
+    stdout.println(own(n));
+    inmut m: Middle = B();
+    stdout.println(own(m));
+    inmut r: Root = B();
+    stdout.println(own(r));
+    stdout.println(generic(B()));
+    inmut h: Held<Int32> = B();
+    stdout.println(generic(h));
+    inmut s: Sub<Int32> = B();
+    stdout.println(generic(s));
+    stdout.println(through(s));
+    stdout.println(several(B()));
+}
+main();
+"#,
+        "3\nb\n5\n6\n3\nb\n5\n6\n6\n7\n6\n6\n14\n14\n14\n18\n10\n",
+    );
+}
+
+#[test]
+fn a_member_read_after_a_safe_read_keeps_its_own_type() {
+    assert_parity(
+        "member_type_after_safe_read",
+        r#"
+import { stdout } from std.io;
+class C {
+    public size: Int32 = 5;
+    public note: String? = "n";
+    construct() {}
+    get(): Int32 { return 8; }
+}
+contract P { size: Int32; get(): Int32; }
+class Q implements P { public size: Int32 = 6; construct() {} get(): Int32 { return 9; } }
+fn classes(n: C?): Void {
+    inmut a = n?.size;
+    inmut g = n?.get();
+    inmut t = n?.note;
+    if n != null {
+        inmut b: Int32 = n.size;
+        inmut h: Int32 = n.get();
+        stdout.println(b + h);
+    }
+    inmut c: Int32? = n?.size;
+    stdout.println(c);
+    if n != null && n.note != null { inmut s: String = n.note; stdout.println(s); }
+}
+fn contracts(n: P?): Void {
+    inmut a = n?.size;
+    inmut g = n?.get();
+    if n != null {
+        inmut b: Int32 = n.size;
+        inmut h: Int32 = n.get();
+        stdout.println(b + h);
+    }
+    inmut c: Int32? = n?.size;
+    stdout.println(c);
+}
+fn main(): Void { classes(C()); classes(null); contracts(Q()); contracts(null); }
+main();
+"#,
+        "13\n5\nn\n<Null>\n15\n6\n<Null>\n",
+    );
+}
+
+#[test]
+fn a_bound_instantiated_with_a_class_reaches_the_class_members() {
+    assert_parity(
+        "bound_instantiated_with_a_class",
+        r#"
+import { stdout } from std.io;
+contract Root { id(): Int32; mut size: Int32; }
+contract Named implements Root { name(): String; }
+class Plain implements Named {
+    public mut size: Int32 = 1;
+    construct() {}
+    id(): Int32 { return 40; }
+    name(): String { return "plain"; }
+}
+class Own implements Named {
+    public mut size: Int32 = 2;
+    construct() {}
+    id(): Int32 { return 7; }
+    name(): String { return "own"; }
+}
+class Base implements Named { public mut size: Int32 = 3; construct() {}
+    id(): Int32 { return 8; }
+    name(): String { return "base"; }
+}
+class Child extends Base { construct() { super(); } 
+    #override
+    id(): Int32 { return 9; }
+}
+class Holder<V> implements Named {
+    public mut size: Int32 = 4;
+    public value: V;
+    construct(value: V) { this.value = value; }
+    id(): Int32 { return 50; }
+    name(): String { return "holder"; }
+}
+fn show<T from Named>(v: T): Void {
+    v.size += 10;
+    stdout.println(v.id());
+    stdout.println(v.name());
+    stdout.println(v.size);
+}
+class Use<T from Named> {
+    construct() {}
+    both(v: T): Int32 { return v.id() + v.size; }
+}
+fn main(): Void {
+    show(Plain());
+    show(Own());
+    inmut b: Base = Child();
+    show(b);
+    show(Holder("x"));
+    stdout.println(Use<Own>().both(Own()));
+    inmut n: Named = Own();
+    stdout.println(Use<Named>().both(n));
+}
+main();
+"#,
+        "40\nplain\n11\n7\nown\n12\n9\nbase\n13\n50\nholder\n14\n9\n9\n",
+    );
+}
+
+#[test]
+fn a_tested_safe_read_is_read_again_as_present() {
+    assert_parity(
+        "tested_safe_read",
+        r#"
+import { stdout } from std.io;
+class C {
+    public size: Int32 = 5;
+    public note: String? = "n";
+    public mut other: String? = "o";
+    construct() {}
+}
+contract P { size: Int32; note: String?; }
+class Q implements P { public size: Int32 = 6; public note: String? = null; construct() {} }
+fn tested(n: C?): Void {
+    if n?.note != null { inmut s: String = n?.note; stdout.println(s); }
+    if n?.size != null { inmut v: Int32 = n?.size; stdout.println(v); }
+    if n?.other != null { inmut s: String = n?.other; stdout.println(s); }
+    inmut again: Int32? = n?.size;
+    stdout.println(again);
+}
+fn narrowed_both(n: C?): Void {
+    if n?.note != null && n != null { inmut s: String = n.note; stdout.println(s); }
+}
+fn contracts(n: P?): Void {
+    if n?.note != null { inmut s: String = n?.note; stdout.println(s); }
+    if n?.size != null { inmut v: Int32 = n?.size; stdout.println(v); }
+}
+fn main(): Void { tested(C()); tested(null); narrowed_both(C()); contracts(Q()); contracts(null); }
+main();
+"#,
+        "n\n5\no\n5\n<Null>\nn\n6\n",
     );
 }

@@ -7706,10 +7706,10 @@ fn close_listener(listener: TLSListener): Result<Void, TLSResourceError> { retur
 fn listener_is_closed(listener: TLSListener): Boolean { return listener.is_closed(); }
 fn peer_address(stream: TLSStream): Result<String, TLSError> { return stream.peer_address(); }
 fn main(): Void {
-    mut certificate_chain: Array<Array<Byte>> = Array(1);
+    mut certificate_chain: Array<Array<Byte>> = [[]];
     mut certificate: Array<Byte> = Array(1);
     mut private_key: Array<Byte> = Array(1);
-    mut client_roots: Array<Array<Byte>> = Array(1);
+    mut client_roots: Array<Array<Byte>> = [[]];
     certificate[0] = 1 as Byte;
     private_key[0] = 1 as Byte;
     certificate_chain[0] = certificate;
@@ -12748,7 +12748,9 @@ fn main(): Void {
     mut queue: Queue<Item> = Queue();
     mut stack: Stack<Item> = Stack();
     mut list: List<Item> = List();
-    mut array: Array<Item> = Array(96);
+    mut seed: List<Item> = List();
+    while seed.length < 96 { seed.add(0); }
+    mut array: Array<Item> = Array(... seed);
     mut index: Int32 = 0;
     while index < 96 {
         deque.push_back(Payload("deque-" + index.to_string()));
@@ -13155,7 +13157,9 @@ fn fill(array: Array<Payload>, list: List<Payload>): Void {
     }
 }
 fn main(): Void {
-    mut array: Array<Payload> = Array(64);
+    mut seed: List<Payload> = List();
+    while seed.length < 64 { seed.add(Payload(0)); }
+    mut array: Array<Payload> = Array(... seed);
     mut list: List<Payload> = List();
     fill(array, list);
     mut churn_index: Int32 = 0;
