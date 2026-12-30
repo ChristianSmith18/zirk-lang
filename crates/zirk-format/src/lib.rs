@@ -1125,18 +1125,14 @@ struct Replacement {
 fn format_declaration_headers(source: &str, program: &Program, tokens: &[Token]) -> String {
     let mut replacements = Vec::new();
     for function in &program.functions {
-        replacements.push(Replacement {
-            start: function.span.start as usize,
-            end: function.body.span.start as usize,
-            text: callable_header(
-                source,
-                function.span.start as usize,
-                function.name.span.end as usize,
-                function.body.span.start as usize,
-                tokens,
-            ),
-        });
-        collect_long_call_replacements(source, &function.body, &mut replacements);
+        collect_callable_replacements(
+            source,
+            tokens,
+            function.span.start as usize,
+            function.name.span.end as usize,
+            &function.body,
+            &mut replacements,
+        );
     }
     for class in &program.classes {
         collect_class_header_replacements(source, tokens, class, &mut replacements);
@@ -1166,18 +1162,14 @@ fn collect_class_header_replacements(
         replacements.push(format_field_replacement(source, field));
     }
     for construct in &class.constructors {
-        replacements.push(Replacement {
-            start: construct.span.start as usize,
-            end: construct.body.span.start as usize,
-            text: callable_header(
-                source,
-                construct.span.start as usize,
-                construct.span.start as usize + "construct".len(),
-                construct.body.span.start as usize,
-                tokens,
-            ),
-        });
-        collect_long_call_replacements(source, &construct.body, replacements);
+        collect_callable_replacements(
+            source,
+            tokens,
+            construct.span.start as usize,
+            construct.span.start as usize + "construct".len(),
+            &construct.body,
+            replacements,
+        );
     }
     for method in &class.methods {
         collect_method_header_replacement(source, tokens, method, replacements);
@@ -1357,6 +1349,9 @@ fn collect_method_header_replacement(
                     start,
                     method.name.span.end as usize,
                     semicolon,
+                    source[..start]
+                        .rfind('\n')
+                        .map_or(start, |found| start - found - 1),
                     tokens
                 )
                 .trim_end()
@@ -1364,18 +1359,73 @@ fn collect_method_header_replacement(
         });
         return;
     };
+    collect_callable_replacements(
+        source,
+        tokens,
+        method.span.start as usize,
+        method.name.span.end as usize,
+        body,
+        replacements,
+    );
+}
+
+/// The header of a callable with a body, and what its body needs. A body
+/// written on one line with its header gets its own lines when the two do not
+/// fit in the width.
+fn collect_callable_replacements(
+    source: &str,
+    tokens: &[Token],
+    start: usize,
+    name_end: usize,
+    body: &Block,
+    replacements: &mut Vec<Replacement>,
+) {
+    let body_start = body.span.start as usize;
+    let body_end = body.span.end as usize;
+    let text = &source[body_start..body_end];
+    let line = source[..start].rfind('\n').map_or(0, |found| found + 1);
+    let indent = start - line;
+    // Whether the first statement shares the line of the opening brace.
+    let hugging = !body.statements.is_empty() && text.starts_with('{') && text.ends_with('}') && {
+        let first = text[1..].lines().next().unwrap_or_default().trim();
+        !first.is_empty() && !first.starts_with("//")
+    };
+    let flat = callable_header(source, start, name_end, body_start, 0, tokens);
+    // Such a body keeps that line only when all of it fits there.
+    let expand = hugging && (text.contains('\n') || indent + flat.len() + text.len() > LINE_WIDTH);
+    // What follows the header on its closing line.
+    let rest = if expand {
+        1
+    } else {
+        source[body_start..]
+            .lines()
+            .next()
+            .map_or(0, |rest| rest.trim_end().len())
+    };
     replacements.push(Replacement {
-        start: method.span.start as usize,
-        end: body.span.start as usize,
-        text: callable_header(
-            source,
-            method.span.start as usize,
-            method.name.span.end as usize,
-            body.span.start as usize,
-            tokens,
-        ),
+        start,
+        end: body_start,
+        text: callable_header(source, start, name_end, body_start, indent + rest, tokens),
     });
-    collect_long_call_replacements(source, body, replacements);
+    if expand {
+        let closing = &text[..text.len() - 1];
+        let closes_a_line = closing
+            .rsplit_once('\n')
+            .is_some_and(|(_, last)| last.trim().is_empty());
+        let mut breaks = vec![body_start + 1];
+        if !closes_a_line {
+            breaks.push(body_end - 1);
+        }
+        for offset in breaks {
+            replacements.push(Replacement {
+                start: offset,
+                end: offset,
+                text: "\n".to_owned(),
+            });
+        }
+    } else {
+        collect_long_call_replacements(source, body, replacements);
+    }
 }
 
 fn callable_header(
@@ -1383,6 +1433,9 @@ fn callable_header(
     start: usize,
     name_end: usize,
     body_start: usize,
+    // The columns the header shares its line with: indentation before it, and
+    // whatever follows it.
+    beside: usize,
     tokens: &[Token],
 ) -> String {
     let first = tokens.partition_point(|token| (token.span.start as usize) < name_end);
@@ -1396,18 +1449,7 @@ fn callable_header(
         .map(format_parameter_text)
         .collect::<Vec<_>>();
     let flat = format!("{prefix}({}){suffix} ", parameters.join(", "));
-    // What the line holds besides the header: its indentation and, for a body
-    // written on the same line, the body.
-    let line = source[..start].rfind('\n').map_or(0, |found| found + 1);
-    let indent = source[line..start].len();
-    let rest = source[body_start..]
-        .lines()
-        .next()
-        .map_or("", str::trim_end);
-    // A list already broken in front of a body that starts on its closing line
-    // stays broken: joining it would depend on how that body was broken.
-    let kept = !matches!(rest, "" | "{") && source[open..close].contains('\n');
-    if parameters.is_empty() || (!kept && indent + flat.len() + rest.len() <= LINE_WIDTH) {
+    if parameters.is_empty() || beside + flat.len() <= LINE_WIDTH {
         flat
     } else {
         format!(
@@ -2084,9 +2126,16 @@ mod tests {
     #[test]
     fn a_header_counts_its_indentation_and_one_line_body() {
         let source = "class Socket {\n    private static join_group_native(\n        handle: UInt64,\n        group: String,\n    ): Result<Void, SocketError> { return Error(SocketError.PermissionDenied); }\n}\n";
-        assert_eq!(format("body.zrk", source).unwrap(), source);
-        let empty = "class Cause {\n    #override to_string(): String { return \"NetworkCause(category: {this.category}, code: {this.code})\"; }\n}\n";
-        assert_eq!(format("empty.zrk", empty).unwrap(), empty);
+        let expanded = "class Socket {\n    private static join_group_native(handle: UInt64, group: String): Result<Void, SocketError> {\n        return Error(SocketError.PermissionDenied);\n    }\n}\n";
+        assert_eq!(format("body.zrk", source).unwrap(), expanded);
+        assert_eq!(format("body.zrk", expanded).unwrap(), expanded);
+        let long = "class Cause {\n    #override to_string(): String { return \"NetworkCause(category: {this.category_value}, os_code: {this.code})\"; }\n}\n";
+        let formatted = format("long.zrk", long).unwrap();
+        assert!(
+            formatted.contains("String {\n        return \"NetworkCause"),
+            "{formatted}"
+        );
+        assert_eq!(format("long.zrk", &formatted).unwrap(), formatted);
     }
 
     #[test]
