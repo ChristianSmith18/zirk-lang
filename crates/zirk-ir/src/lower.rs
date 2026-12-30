@@ -7772,16 +7772,16 @@ impl<'a> FunctionLowering<'a> {
             .map(|member| self.resolve_written_type(member).base)
             .collect();
         let intersections = &self.checked.intersections;
-        let written = zirk_sema::flatten_intersection(intersections, &members);
+        let mut written = zirk_sema::flatten_intersection(intersections, &members);
+        written.sort_unstable();
         let same = |left: &[Base], right: &[Base]| {
             left.len() == right.len() && left.iter().all(|base| right.contains(base))
         };
         let decided = self
             .checked
             .intersection_reductions
-            .iter()
-            .find(|(members, _)| same(members, &written))
-            .and_then(|(_, reduced)| match reduced.as_slice() {
+            .get(&written)
+            .and_then(|reduced| match reduced.as_slice() {
                 [single] => Some(*single),
                 reduced => intersections
                     .iter()

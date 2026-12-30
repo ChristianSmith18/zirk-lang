@@ -14732,14 +14732,22 @@ fn a_union_means_the_same_wherever_it_is_first_written() {
         "class Circle implements Named { construct() {} name(): Int32 { return 1; } }",
         "class Holder { public v: Named | Circle; construct(v: Named | Circle) { this.v = v; } }",
         "type Either = Named | Circle;",
+        "class Both { public v: Named & Circle; construct(v: Named & Circle) { this.v = v; } }",
     ];
     // With the class covered by the contract, the union is `Named` alone and
     // its member can be called.
-    for order in [[0, 1, 2, 3], [2, 0, 1, 3], [3, 2, 1, 0], [0, 2, 3, 1]] {
+    // The intersection is `Circle` alone, so it is read as one.
+    for order in [
+        [0, 1, 2, 3, 4],
+        [4, 2, 0, 1, 3],
+        [3, 2, 1, 4, 0],
+        [0, 4, 2, 3, 1],
+    ] {
         let mut program: Vec<&str> = order.iter().map(|&i| parts[i]).collect();
         program.push(
             "fn main(): Void { inmut h = Holder(Circle()); inmut e: Either = h.v;
-                 inmut n: Named = e; _ = n.name(); }",
+                 inmut n: Named = e; _ = n.name();
+                 inmut c: Circle = Both(Circle()).v; _ = c.name(); }",
         );
         accepted(&program.join("\n"));
     }
