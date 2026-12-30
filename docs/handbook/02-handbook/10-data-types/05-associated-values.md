@@ -4,10 +4,10 @@ Associated values attach payloads to the enum variant for which they are valid.
 
 ```zirk
 match state {
-    Ready(document) => render(document);
-    Failed(error) => report(error);
-    Idle => show_idle();
-    Loading(progress) => show_progress(progress);
+    LoadState.Ready(document) => render(document);
+    LoadState.Failed(error) => report(error);
+    LoadState.Idle => show_idle();
+    LoadState.Loading(progress) => show_progress(progress);
 }
 ```
 

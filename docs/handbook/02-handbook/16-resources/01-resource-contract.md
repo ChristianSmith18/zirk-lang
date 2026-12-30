@@ -3,6 +3,9 @@
 `Resource<E from Error>` describes use and typed closure failure for an external
 resource:
 
+This is the language's own declaration, shown for reference; a program does
+not declare it again.
+
 ```zirk
 contract Resource<E from Error> {
     close(): Result<Void, E>;

@@ -126,17 +126,17 @@ declare an explicit versioned domain name.
 
 ```zirk
 enum TypeKind {
-    Primitive;
-    Class;
-    AbstractClass;
-    Contract;
-    Trait;
-    Enum;
-    Tuple;
-    Union;
-    Function;
-    Collection;
-    Native;
+    Primitive,
+    Class,
+    AbstractClass,
+    Contract,
+    Trait,
+    Enum,
+    Tuple,
+    Union,
+    Function,
+    Collection,
+    Native,
 }
 ```
 

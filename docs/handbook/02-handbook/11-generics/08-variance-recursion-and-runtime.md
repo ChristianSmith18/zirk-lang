@@ -21,8 +21,8 @@ indirection at the recursive edge without weakening safety or strictness.
 
 ```zirk
 enum Tree<T> {
-    Empty;
-    Node(value: T, left: Box<Tree<T>>, right: Box<Tree<T>>);
+    Empty,
+    Node(value: T, left: Box<Tree<T>>, right: Box<Tree<T>>),
 }
 ```
 

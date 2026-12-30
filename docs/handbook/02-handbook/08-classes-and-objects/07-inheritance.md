@@ -20,7 +20,11 @@ class User {
 }
 
 class Admin extends User {
-    permissions: List<String>;
+    permissions: List<String> = [];
+
+    construct(name: String) {
+        super(name);
+    }
 
     #override label(): String {
         return "Admin: {this.name}";

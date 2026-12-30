@@ -79,7 +79,7 @@ mut users: Map<UserId, User> = Map();
 users.set(user.id, user); // Void
 match users.get(id) {
     Error(_) => println("absent"),
-    Ok(user) => println(user.name),
+    Ok(found) => println(found.name),
 }
 
 mut labels: Map<String, Int32> = Map();

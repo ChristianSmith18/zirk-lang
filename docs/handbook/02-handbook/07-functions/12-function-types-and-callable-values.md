@@ -37,7 +37,7 @@ you want a smaller callable.
 
 ```zirk
 inmut add: Fn(Int, Int) => Int = (left, right) => left + right
-inmut add_two: Fn(Int) => Int = value => add(value, 2)
+inmut add_two: Fn(Int) => Int = (value) => add(value, 2)
 ```
 
 ## Bound and unbound methods
@@ -109,7 +109,7 @@ inmut parser: Fn(String) => Result<User, ParseError> = parse_user;
 inmut printer: Fn(String) => Void = stdout.println;
 
 inmut add: Fn(Int, Int) => Int = (left, right) => left + right;
-inmut add_two: Fn(Int) => Int = value => add(value, 2);
+inmut add_two: Fn(Int) => Int = (value) => add(value, 2);
 
 inmut decode: Fn(source: String, radix?: Int, ...flags: String)
     => Result<Int, ParseError>;

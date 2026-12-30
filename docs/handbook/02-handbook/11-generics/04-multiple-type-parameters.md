@@ -3,7 +3,7 @@
 Use multiple parameters when an API relates independently varying types.
 
 ```zirk
-fn map_value<T, U>(value: T, transform: (T): U): U {
+fn map_value<T, U>(value: T, transform: Fn(T) => U): U {
     return transform(value);
 }
 ```

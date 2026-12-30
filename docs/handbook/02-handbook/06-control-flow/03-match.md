@@ -25,9 +25,9 @@ Algebraic variants select a case and bind the data carried by that case:
 
 ```zirk
 match status {
-    Ready => start();
-    Waiting => show_spinner();
-    Failed(error) => report(error);
+    Status.Ready => start();
+    Status.Waiting => show_spinner();
+    Status.Failed(error) => report(error);
 }
 ```
 
