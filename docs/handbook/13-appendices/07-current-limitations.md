@@ -13,8 +13,9 @@ stage implements them.
 `Map` keys and `Set` elements are admitted by capability: nullable, tuple, enum,
 union, and intersection compositions of components with canonical
 equality and hashing work in both engines. Resources, callables, `Dynamic`, and
-records, at any depth, are rejected with a diagnostic. A `Set<T>` field in a
-generic class does not compile yet. `Map` and `Set` render with their entries
+records, at any depth, are rejected with a diagnostic. A generic class may hold
+`Array`, `List`, `Set`, and `Map` fields of its type parameters; `Deque`, `Queue`,
+`Stack`, and `PriorityQueue` fields of them do not compile yet. `Map` and `Set` render with their entries
 sorted, while iteration follows insertion order. Map exposes typed
 key/value/entry snapshots, Set exposes ordered algebra and `for … in`,
 `Map.set` returns `Void`, and `Set.add` returns whether it inserted a new item.
@@ -76,7 +77,8 @@ Current high-impact delivery limits include:
   implementation of locks, watchers, temporary resources, no-replace moves,
   single-file operations, `Path.same_file`, and `std.terminal` type-checks but
   has not been run on Windows. Permission grants cannot name a path that is not
-  valid Unicode. Process APIs are not available. Target-specific filesystem evidence is
+  valid Unicode. `std.process` starts native programs on macOS and Linux, without
+  stream pipes, redirection, detached children, or a shell API. Target-specific filesystem evidence is
   recorded in the status catalog. See the
   [feature status catalog](../../init/ZIRK_FEATURE_STATUS.md) and project
   chapters for the current tested surface and its target-specific evidence.
