@@ -365,6 +365,13 @@ class __ZirkIteratorIterable<T> implements Iterable<T> {
     public iterator(): Iterator<T> { return this.source; }
 }
 
+// What a spread copies from an `Iterable<T>`.
+fn __zirk_list_of_iterable<T>(source: Iterable<T>): List<T> {
+    mut values = List<T>();
+    for value in source { values.add(value); }
+    return values;
+}
+
 fn __zirk_iterable_of_list<T>(source: List<T>): Iterable<T> {
     return __ZirkListIterable<T>(source);
 }

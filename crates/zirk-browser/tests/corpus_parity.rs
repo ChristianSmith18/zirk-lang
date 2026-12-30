@@ -207,6 +207,7 @@ const EXCLUDED: &[(&str, &str)] = &[
     ("union_storage_under_collection", "type Channel"),
     ("builtin_callback_throws", "managed native threads"),
     ("concurrent_top_level", "job handles"),
+    ("written_type_arguments", "type Channel"),
 ];
 
 fn corpus_dir() -> PathBuf {
