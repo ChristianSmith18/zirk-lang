@@ -1222,6 +1222,7 @@ fn excluded_feature(kind: &InstKind) -> (String, String) {
     let feature = match variant.as_str() {
         "ScopeEnter"
         | "ScopeExit"
+        | "ScopeAbandon"
         | "ScopeEnterCollectAll"
         | "ScopeExitCollectAll"
         | "ScopeCancel"
@@ -12312,6 +12313,7 @@ pub fn instruction_support(instruction: &InstKind) -> BrowserSupport {
         | InstKind::ParallelForStart { .. }
         | InstKind::JobWait { .. }
         | InstKind::BranchJoin { .. }
+        | InstKind::ScopeAbandon { .. }
         | InstKind::ThreadRun { .. }
         | InstKind::AppSetShutdownGrace { .. }
         | InstKind::AppSetBackgroundError { .. }

@@ -103,6 +103,9 @@ pub mod symbols {
     /// Waits for a `concurrent` binding's branch without taking its result:
     /// `i1 (i64 scope, i64 job)`, `true` when the scope has to close.
     pub const BRANCH_JOIN: &str = "zirk_rt_branch_join";
+    /// Cancels the branches of a scope its owner is leaving and waits for
+    /// them: `void (i64 scope, ptr thrown)`, `thrown` null on cancellation.
+    pub const SCOPE_ABANDON: &str = "zirk_rt_scope_abandon";
     /// Runs one verified zero-argument Zirk callback on a registered managed
     /// native worker and joins it before returning: `i32 (ptr, ptr, ptr, ptr, ptr)`.
     pub const THREAD_RUN: &str = "zirk_rt_thread_run";
@@ -869,6 +872,7 @@ pub struct Runtime<'ctx> {
     pub background_spawn: FunctionValue<'ctx>,
     pub job_wait: FunctionValue<'ctx>,
     pub branch_join: FunctionValue<'ctx>,
+    pub scope_abandon: FunctionValue<'ctx>,
     pub thread_run: FunctionValue<'ctx>,
     pub job_wait_any: FunctionValue<'ctx>,
     pub job_wait_any_with_timer: FunctionValue<'ctx>,
@@ -1559,6 +1563,13 @@ pub fn declare<'ctx>(context: &'ctx Context, module: &Module<'ctx>) -> Runtime<'
         context
             .bool_type()
             .fn_type(&[i64.into(), i64.into()], false),
+        external,
+    );
+    let scope_abandon = module.add_function(
+        symbols::SCOPE_ABANDON,
+        context
+            .void_type()
+            .fn_type(&[i64.into(), ptr.into()], false),
         external,
     );
     let thread_run = module.add_function(
@@ -4410,6 +4421,7 @@ pub fn declare<'ctx>(context: &'ctx Context, module: &Module<'ctx>) -> Runtime<'
         background_spawn,
         job_wait,
         branch_join,
+        scope_abandon,
         thread_run,
         job_wait_any,
         job_wait_any_with_timer,

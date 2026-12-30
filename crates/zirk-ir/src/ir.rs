@@ -3138,6 +3138,13 @@ pub enum InstKind {
         scope: Operand,
         job: Operand,
     },
+    /// Closes `scope` when its owner leaves it by an exception or by being
+    /// cancelled: cancels its branches and waits for their cleanup. What a
+    /// branch failed with is attached to `thrown` as suppressed.
+    ScopeAbandon {
+        scope: Operand,
+        thrown: Option<Operand>,
+    },
     /// Cooperatively waits for the first terminal state among 2..=8 jobs.
     /// Produces the winning index as `UInt64`; `u64::MAX` means that the
     /// caller was cancelled before any job completed.
@@ -4031,6 +4038,7 @@ impl InstKind {
             | InstKind::ParallelForStart { .. }
             | InstKind::JobWait { .. }
             | InstKind::BranchJoin { .. }
+            | InstKind::ScopeAbandon { .. }
             | InstKind::JobWaitAny { .. }
             | InstKind::JobWaitAnyWithTimer { .. }
             | InstKind::JobResultLoad { .. }
@@ -5018,6 +5026,9 @@ impl InstKind {
             InstKind::ServiceStart { body, .. } => vec![body],
             InstKind::ServiceReady { context, .. } => vec![context],
             InstKind::BranchJoin { scope, job } => vec![scope, job],
+            InstKind::ScopeAbandon { scope, thrown } => {
+                std::iter::once(scope).chain(thrown).collect()
+            }
             InstKind::JobWait { job, .. }
             | InstKind::JobOutcomeWaitTake { job, .. }
             | InstKind::JobOutcomeTake { job, .. }
