@@ -1526,6 +1526,19 @@ pub(crate) unsafe fn dynamic_payload<'a>(value: *mut c_void) -> Option<(u32, &'a
     Some((body.tag, body.bytes()))
 }
 
+/// The Dynamic of a node of an indexed document.
+///
+/// # Safety
+/// What `tape` views must stay live and unchanged. `list_dynamic_id` must be
+/// the id of `List<Dynamic>`.
+pub(crate) unsafe fn dynamic_from_tape(
+    tape: zirk_runtime_core::json_tape::Tape<'_>,
+    node: u64,
+    list_dynamic_id: u32,
+) -> Option<*mut c_void> {
+    unsafe { json_read::replay(tape, node, list_dynamic_id) }
+}
+
 thread_local! {
     static INDEX: std::cell::RefCell<zirk_runtime_core::json_tape::Builder> =
         std::cell::RefCell::default();

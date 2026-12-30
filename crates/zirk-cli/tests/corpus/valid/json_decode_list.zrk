@@ -1,0 +1,93 @@
+// Documents that are arrays, and documents under the program's own limits, are
+// decoded with a generated codec, one that overrides it, and one by hand.
+import { JSON, JSONCodec, JSONLimits } from std.json;
+import { stdout } from std.io;
+
+fn untagged(): List<String> { return []; }
+
+class Sale implements JSONCodec<Sale> {
+    id: Int64;
+    city: String;
+    tags: List<String>;
+    note: String?;
+
+    construct(id: Int64, city: String, tags: List<String>, note: String?) {
+        this.id = id;
+        this.city = city;
+        this.tags = tags;
+        this.note = note;
+    }
+}
+
+class Fixed extends Sale {
+    construct() { super(4, "", untagged(), null); }
+
+    #override decode(value: Dynamic): Sale throws JsonConversionError {
+        inmut object = value as Object;
+        return Sale(9, "fixed {object.city as String}", untagged(), JSON.stringify(value));
+    }
+}
+
+class Text {
+    text: String;
+    construct(text: String) { this.text = text; }
+}
+
+class TextCodec implements JSONCodec<Text> {
+    decode(value: Dynamic): Text throws JsonConversionError { return Text(JSON.stringify(value)); }
+    encode(value: Text): Dynamic { return value.text; }
+}
+
+fn show(document: String, codec: JSONCodec<Sale>): Void {
+    try {
+        for sale in JSON.decode_list<Sale>(document, codec) {
+            stdout.println(sale.id, sale.city, sale.tags.length, sale.note ?? "none");
+        }
+    } catch JsonConversionError(error) {
+        stdout.println(error.message());
+    }
+}
+
+fn main(): Void throws JsonConversionError {
+    inmut codec = Sale(0, "", untagged(), null);
+    inmut document = "[\{\"id\":1,\"city\":\"Ñuñoa\",\"tags\":[\"a\\n\",\"b\"],\"note\":null\},"
+        + " \{\"note\":\"tw\\u00f6\",\"other\":[1,\{\}],\"tags\":[],\"city\":\"\",\"id\":-2\}]";
+    show(document, codec);
+    show(document, Fixed());
+    show("[]", codec);
+    show("\{\}", codec);
+    show("[1]", codec);
+    show("[", codec);
+
+    inmut written = JSON.decode_list<Text>(
+        "[null, true, 1.50, 1E2, \"\\u00e9\\\"\", [[], \{\"b\": 1, \"a\": [2]\}]]",
+        TextCodec(),
+    );
+    for item in written { stdout.println(item.text); }
+
+    // 150,002 values are too many for the ordinary limits.
+    inmut long = "[1" + ",1" * 150000;
+    try {
+        stdout.println(JSON.decode_list<Text>(long + "]", TextCodec()).length);
+    } catch JsonConversionError(error) { stdout.println(error.message()); }
+    inmut wide = JSONLimits(1000000, 8, 100, 200000, 20);
+    inmut many = JSON.decode_list_with_limits<Text>(long + "]", TextCodec(), wide);
+    stdout.println(many.length, many[many.length - 1].text);
+
+    inmut one = "\{\"id\":7,\"city\":\"Lota\",\"tags\":[\"x\"],\"note\":\"n\"\}";
+    stdout.println(JSON.decode_with_limits<Sale>(one, codec, wide).city);
+    stdout.println(JSON.decode_with_limits<Text>(one, TextCodec(), wide).text);
+    for limits in [
+        JSONLimits(40, 8, 100, 10, 20),
+        JSONLimits(100, 1, 100, 10, 20),
+        JSONLimits(100, 8, 3, 10, 20),
+        JSONLimits(100, 8, 100, 3, 20),
+        JSONLimits(100, 100000, 100, 10, 20),
+    ] {
+        try {
+            stdout.println(JSON.decode_with_limits<Sale>(one, codec, limits).id);
+        } catch JsonConversionError(error) { stdout.println(error.message()); }
+    }
+}
+
+try { main(); } catch JsonConversionError(error) { stdout.println(error.message()); }

@@ -16,6 +16,12 @@ share trait JSONCodec<T> {
         return this.decode(JSON.parse(document));
     }
 
+    // Decodes one value of a document that was indexed. Generated codecs replace
+    // it for the same reason.
+    __decode_part(document: Dynamic, node: UInt64): T throws JsonConversionError {
+        return this.decode(JSON.__codec_value(document, node));
+    }
+
     // Encodes a whole document. Generated codecs replace it, so that they write
     // their fields without building the value tree first.
     __encode_document(value: T): String throws JsonConversionError {
@@ -376,6 +382,62 @@ share class JSON {
         return codec.__decode_document(document);
     }
 
+    // As `decode`, for a document under the caller's own limits, which also
+    // bound how many values it may have.
+    static decode_with_limits<T>(
+        document: String,
+        codec: JSONCodec<T>,
+        limits: JSONLimits,
+    ): T throws JsonConversionError {
+        return codec.__decode_part(JSON.index_with_limits(document, limits), 0);
+    }
+
+    // Decodes a document that is an array, each item with the codec.
+    static decode_list<T>(
+        document: String,
+        codec: JSONCodec<T>,
+    ): List<T> throws JsonConversionError {
+        return JSON.decode_items(JSON.__codec_read(document), codec);
+    }
+
+    static decode_list_with_limits<T>(
+        document: String,
+        codec: JSONCodec<T>,
+        limits: JSONLimits,
+    ): List<T> throws JsonConversionError {
+        return JSON.decode_items(JSON.index_with_limits(document, limits), codec);
+    }
+
+    private static index_with_limits(
+        document: String,
+        limits: JSONLimits,
+    ): Dynamic throws JsonConversionError {
+        return JSON.__codec_read_with_limits(
+            document,
+            limits.maxDocumentBytes,
+            limits.maxNestingDepth,
+            limits.maxStringBytes,
+            limits.maxContainerItems,
+            limits.maxNumberBytes,
+        );
+    }
+
+    private static decode_items<T>(
+        document: Dynamic,
+        codec: JSONCodec<T>,
+    ): List<T> throws JsonConversionError {
+        if JSON.__codec_kind(document, 0) != 5 {
+            throw JsonConversionError("JSON document is not an array");
+        }
+        mut items: List<T> = List();
+        mut node = JSON.__codec_child(document, 0);
+        while node != 0 {
+            items.add(codec.__decode_part(document, node));
+            node = JSON.__codec_next(document, node);
+        }
+        return items;
+    }
+
     static encode<T>(value: T, codec: JSONCodec<T>): String throws JsonConversionError {
         return codec.__encode_document(value);
     }
@@ -515,6 +577,21 @@ share class JSON {
     }
 
     static __codec_read(document: String): Dynamic throws JsonConversionError {
+        return document;
+    }
+
+    static __codec_read_with_limits(
+        document: String,
+        maxDocumentBytes: UInt64,
+        maxNestingDepth: UInt64,
+        maxStringBytes: UInt64,
+        maxContainerItems: UInt64,
+        maxNumberBytes: UInt64,
+    ): Dynamic throws JsonConversionError {
+        return document;
+    }
+
+    static __codec_value(document: Dynamic, node: UInt64): Dynamic {
         return document;
     }
 

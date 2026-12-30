@@ -1,0 +1,22 @@
+1 Ñuñoa 2 none
+-2  0 twö
+9 fixed Ñuñoa 0 {"id":1,"city":"Ñuñoa","tags":["a\n","b"],"note":null}
+9 fixed  0 {"note":"twö","other":[1,{}],"tags":[],"city":"","id":-2}
+JSON document is not an array
+JSON value does not match the declared `Sale` fields
+JSON document is invalid or exceeds conversion limits
+null
+true
+1.50
+1e+2
+"é\""
+[[],{"b":1,"a":[2]}]
+JSON document is invalid or exceeds conversion limits
+150001 1
+Lota
+{"id":7,"city":"Lota","tags":["x"],"note":"n"}
+JSON document is invalid or exceeds the supplied limits
+JSON document is invalid or exceeds the supplied limits
+JSON document is invalid or exceeds the supplied limits
+JSON document is invalid or exceeds the supplied limits
+JSON document is invalid or exceeds the supplied limits

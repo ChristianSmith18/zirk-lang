@@ -397,6 +397,19 @@ pub(crate) fn alloc_owned(text: &str) -> *mut c_void {
     object
 }
 
+/// [`alloc_owned`] when it takes no collection, so that `text` may belong to an
+/// object that nothing keeps.
+pub(crate) fn alloc_owned_in_run(text: &str) -> Option<*mut c_void> {
+    let size = (HEADER_BYTES + std::mem::size_of::<ZirkString>()).checked_add(text.len())?;
+    let object = crate::collector::allocate_from_run(size)?;
+    unsafe {
+        init_string(object, text.len());
+        copy_bytes(text.as_ptr(), data_ptr(object), text.len());
+        (*payload_ptr(object)).is_ascii = text.is_ascii();
+    }
+    Some(object)
+}
+
 /// Keeps bytes that need not be text in a string object, so the collector
 /// counts them. Only [`raw_bytes`] may read the result: it is not a String.
 pub(crate) fn alloc_raw(bytes: &[u8]) -> *mut c_void {

@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use zirk_runtime_core::json::JsonLimits;
-use zirk_runtime_core::json_tape::{Events, events};
+use zirk_runtime_core::json_tape::{Events, Tape, events};
 
 use super::{JSON_NUMBER_TAG, PARSED_LIST, Property, WORD, new_dynamic, object_body};
 use crate::list;
@@ -24,6 +24,28 @@ pub(super) unsafe fn read(
     most_values: usize,
     list_dynamic_id: u32,
 ) -> Option<*mut c_void> {
+    build(list_dynamic_id, |values| {
+        events(document, limits, most_values, values)
+    })
+}
+
+/// The Dynamic of a node of an indexed document.
+///
+/// # Safety
+/// As for [`read`], about what `tape` views.
+pub(super) unsafe fn replay(
+    tape: Tape<'_>,
+    node: u64,
+    list_dynamic_id: u32,
+) -> Option<*mut c_void> {
+    build(list_dynamic_id, |values| tape.replay(node, values))
+}
+
+/// The value that `parts` reports the parts of.
+fn build(
+    list_dynamic_id: u32,
+    parts: impl FnOnce(&mut Values) -> Option<()>,
+) -> Option<*mut c_void> {
     let list_tag = 0x9_0000u32.checked_add(list_dynamic_id)?;
     PARSED_LIST.store(list_dynamic_id as usize + 1, Ordering::Release);
     let pending = unsafe { list::zirk_rt_list_new(WORD, WORD, true) };
@@ -35,7 +57,7 @@ pub(super) unsafe fn read(
         repeats: false,
         names: [const { None }; NAMES],
     };
-    events(document, limits, most_values, &mut values)?;
+    parts(&mut values)?;
     unsafe { list::references(pending) }.first().copied()
 }
 

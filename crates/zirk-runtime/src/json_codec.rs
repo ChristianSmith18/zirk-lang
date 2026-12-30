@@ -4,12 +4,13 @@
 
 use std::ffi::c_void;
 
+use zirk_runtime_core::json::JsonLimits;
 use zirk_runtime_core::json_tape::{self, Tape};
 use zirk_runtime_core::json_text::Writer;
 
 use crate::object::{
-    dynamic_json_text, dynamic_payload, dynamic_to_tape, json_writer, new_json_writer,
-    zirk_rt_dynamic_value_new,
+    dynamic_from_tape, dynamic_json_text, dynamic_payload, dynamic_to_tape, json_writer,
+    new_json_writer, zirk_rt_dynamic_value_new,
 };
 use crate::ordered::TemporaryRoots;
 
@@ -22,22 +23,32 @@ unsafe fn tape<'a>(document: *mut c_void) -> Option<Tape<'a>> {
     if tag != JSON_TAPE_TAG {
         return None;
     }
-    let block = usize::from_ne_bytes(bytes.try_into().ok()?) as *mut c_void;
-    Tape::new(unsafe { crate::string::raw_bytes(block) })
+    let (block, text) = bytes.split_first_chunk()?;
+    let block = usize::from_ne_bytes(*block) as *mut c_void;
+    let text = usize::from_ne_bytes(text.try_into().ok()?) as *mut c_void;
+    let text = if text.is_null() {
+        ""
+    } else {
+        unsafe { (*crate::string::payload_ptr(text)).as_str() }
+    };
+    Tape::new(unsafe { crate::string::raw_bytes(block) }, text)
 }
 
-fn hold(block: &[u8]) -> *mut c_void {
+/// A Dynamic for the block of a document, which is null for a block that has
+/// all its text.
+fn hold(block: &[u8], document: *mut c_void) -> *mut c_void {
+    let _document = TemporaryRoots::keeping(document);
     // The collector paces itself by the size of its own objects, so the block
     // is one of them and the Dynamic refers to it.
-    let block = crate::string::alloc_raw(block);
-    let offsets = [0_usize];
+    let held = [crate::string::alloc_raw(block), document];
+    let offsets = [0, size_of::<*mut c_void>()];
     unsafe {
         zirk_rt_dynamic_value_new(
             JSON_TAPE_TAG,
-            (&raw const block).cast(),
-            size_of::<*mut c_void>(),
+            held.as_ptr().cast(),
+            size_of_val(&held),
             offsets.as_ptr(),
-            1,
+            offsets.len(),
         )
     }
 }
@@ -48,12 +59,66 @@ fn hold(block: &[u8]) -> *mut c_void {
 /// `document` must be null or a live Zirk String.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zirk_rt_json_tape_read(document: *mut c_void) -> *mut c_void {
+    unsafe { read(document, json_tape::read) }
+}
+
+/// Indexes a JSON document under the given limits. Null when
+/// `JSON.parse_with_limits` would refuse it.
+///
+/// # Safety
+/// `document` must be null or a live Zirk String.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zirk_rt_json_tape_read_with_limits(
+    document: *mut c_void,
+    max_document_bytes: u64,
+    max_nesting_depth: u64,
+    max_string_bytes: u64,
+    max_container_items: u64,
+    max_number_bytes: u64,
+) -> *mut c_void {
+    // A limit beyond the address range is refused with the other large ones.
+    let limit = |value| usize::try_from(value).unwrap_or(usize::MAX);
+    let limits = JsonLimits {
+        max_document_bytes: limit(max_document_bytes),
+        max_nesting_depth: limit(max_nesting_depth),
+        max_string_bytes: limit(max_string_bytes),
+        max_container_items: limit(max_container_items),
+        max_number_bytes: limit(max_number_bytes),
+    };
+    unsafe { read(document, |text| json_tape::read_with_limits(text, limits)) }
+}
+
+/// # Safety
+/// `document` must be null or a live Zirk String.
+unsafe fn read(document: *mut c_void, index: impl FnOnce(&str) -> Option<Vec<u8>>) -> *mut c_void {
     if document.is_null() {
         return std::ptr::null_mut();
     }
     let text = unsafe { (*crate::string::payload_ptr(document)).as_str() };
+    crate::stack_limit::on_deep_stack(|| match index(text) {
+        Some(block) => hold(&block, document),
+        None => std::ptr::null_mut(),
+    })
+}
+
+/// The ordinary value of a node.
+///
+/// # Safety
+/// `document` must be null or a live Zirk Dynamic. `list_dynamic_id` must be
+/// the id of `List<Dynamic>`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zirk_rt_json_tape_value(
+    document: *mut c_void,
+    node: u64,
+    list_dynamic_id: u32,
+) -> *mut c_void {
+    let _document = TemporaryRoots::keeping(document);
     crate::stack_limit::on_deep_stack(|| {
-        json_tape::read(text).map_or(std::ptr::null_mut(), |block| hold(&block))
+        unsafe { tape(document) }
+            .and_then(|tape| unsafe { dynamic_from_tape(tape, node, list_dynamic_id) })
+            .unwrap_or_else(|| unsafe {
+                zirk_rt_dynamic_value_new(0x0f_0000, [0_u8].as_ptr(), 1, std::ptr::null(), 0)
+            })
     })
 }
 
@@ -64,7 +129,8 @@ pub unsafe extern "C" fn zirk_rt_json_tape_read(document: *mut c_void) -> *mut c
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zirk_rt_json_tape_index(value: *mut c_void) -> *mut c_void {
     crate::stack_limit::on_deep_stack(|| {
-        unsafe { dynamic_to_tape(value, hold) }.unwrap_or(std::ptr::null_mut())
+        unsafe { dynamic_to_tape(value, |block| hold(block, std::ptr::null_mut())) }
+            .unwrap_or(std::ptr::null_mut())
     })
 }
 
@@ -131,11 +197,14 @@ pub unsafe extern "C" fn zirk_rt_json_tape_kind(document: *mut c_void, node: u64
 /// `document` must be null or a live Zirk Dynamic.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zirk_rt_json_tape_text(document: *mut c_void, node: u64) -> *mut c_void {
-    // This may be the last use of the document, and the text is copied from it
-    // after the allocation.
-    let _document = TemporaryRoots::keeping(document);
     let tape = unsafe { tape(document) };
-    crate::string::alloc_owned(tape.and_then(|tape| tape.text(node)).unwrap_or_default())
+    let text = tape.and_then(|tape| tape.text(node)).unwrap_or_default();
+    crate::string::alloc_owned_in_run(text).unwrap_or_else(|| {
+        // This may be the last use of the document, and the text is copied
+        // from it after the allocation.
+        let _document = TemporaryRoots::keeping(document);
+        crate::string::alloc_owned(text)
+    })
 }
 
 /// Whether the node is an integer between `low` and `high`.

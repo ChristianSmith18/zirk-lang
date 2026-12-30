@@ -42,6 +42,8 @@ pub enum IntWidth {
 pub enum JsonTapeOp {
     /// `(String)`: indexes a document, or gives absence when it is not valid.
     Read,
+    /// `(String, limits)`: the same, under the five limits of the program.
+    ReadWithLimits,
     /// `(Dynamic)`: indexes a value, or gives absence when it is not JSON.
     Index,
     /// `(document, node, String)`: whether the node has the given shape.
@@ -58,6 +60,9 @@ pub enum JsonTapeOp {
     Kind,
     /// `(document, node)`: the text of a string or number.
     Text,
+    /// `(document, node)`: the ordinary value of the node. It holds the id of
+    /// `List<Dynamic>`.
+    Value(u32),
     /// `(document, node)`: whether a number is an integer of this width.
     Fits(IntWidth),
     /// `(document, node)`: that integer.
@@ -87,8 +92,8 @@ pub enum JsonTapeOp {
 impl JsonTapeOp {
     pub const fn result(self) -> IrType {
         match self {
-            Self::Read | Self::Index => IrType::Nullable(Nullable::Dynamic),
-            Self::WriteNew => IrType::Dynamic,
+            Self::Read | Self::ReadWithLimits | Self::Index => IrType::Nullable(Nullable::Dynamic),
+            Self::WriteNew | Self::Value(_) => IrType::Dynamic,
             Self::WriteFinish => IrType::Nullable(Nullable::String),
             Self::Matches | Self::Fits(_) => IrType::Boolean,
             Self::Field | Self::Child | Self::Next | Self::Length => IrType::Int(IntWidth::U64),
@@ -112,6 +117,7 @@ impl JsonTapeOp {
         const NODE: IrType = IrType::Int(IntWidth::U64);
         match self {
             Self::Read => &[IrType::String],
+            Self::ReadWithLimits => &[IrType::String, NODE, NODE, NODE, NODE, NODE],
             Self::Index => &[IrType::Dynamic],
             Self::Matches | Self::Field => &[IrType::Dynamic, NODE, IrType::String],
             Self::WriteNew => &[],

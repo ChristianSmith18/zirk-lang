@@ -692,6 +692,8 @@ pub fn compiler_binding_for_json_member(name: &str) -> Option<&'static str> {
         }
         "utf8_bytes_native" => Some("std.text.byte_array"),
         "__codec_read" => Some("std.json.tape.read"),
+        "__codec_read_with_limits" => Some("std.json.tape.read_with_limits"),
+        "__codec_value" => Some("std.json.tape.value"),
         "__codec_index" => Some("std.json.tape.index"),
         "__codec_matches" => Some("std.json.tape.matches"),
         "__codec_field" => Some("std.json.tape.field"),

@@ -6982,6 +6982,10 @@ impl<'a> Checker<'a> {
                      __decode_document(document: String): {name} throws JsonConversionError {{\n\
                          return {name}.__decode_node(JSON.__codec_read(document), 0);\n\
                      }}\n\
+                     #override\n\
+                     __decode_part(document: Dynamic, node: UInt64): {name} throws JsonConversionError {{\n\
+                         return {name}.__decode_node(document, node);\n\
+                     }}\n\
                      static __decode_node(__json_document: Dynamic, __json_node: UInt64): {name} throws JsonConversionError {{\n\
                          if !JSON.__codec_matches(__json_document, __json_node, \"{shape}\") {{ throw JsonConversionError(\"JSON value does not match the declared `{name}` fields\"); }}\n\
                          {decode_field_bindings}\n\
@@ -7042,7 +7046,7 @@ impl<'a> Checker<'a> {
                     );
                     continue;
                 };
-                if generated_sink.has_errors() || generated_class.methods.len() != 8 {
+                if generated_sink.has_errors() || generated_class.methods.len() != 9 {
                     checker.error(
                         codes::NOT_LOWERED,
                         class.span,
@@ -7108,7 +7112,9 @@ impl<'a> Checker<'a> {
                 if overrides("decode") {
                     methods.push_str(&format!(
                         "#override\n__decode_document(document: String): {value} throws JsonConversionError {{\n\
-                         return this.decode(JSON.parse(document));\n}}\n"
+                         return this.decode(JSON.parse(document));\n}}\n\
+                         #override\n__decode_part(document: Dynamic, node: UInt64): {value} throws JsonConversionError {{\n\
+                         return this.decode(JSON.__codec_value(document, node));\n}}\n"
                     ));
                 }
                 if overrides("encode") {
@@ -41215,10 +41221,16 @@ impl<'a> Checker<'a> {
                         .file(class.span.file)
                         .identity()
                         .is_some_and(|identity| identity.package == "std.json");
-                    // Only the codecs the compiler generates call these.
+                    // Only the codecs the compiler generates and `JSON` itself
+                    // call these.
                     if is_bundled_json
                         && method.name.starts_with("__codec_")
                         && !self.in_generated_codec(expr.span)
+                        && self
+                            .sources
+                            .file(expr.span.file)
+                            .identity()
+                            .is_none_or(|identity| identity.package != "std.json")
                     {
                         self.error(
                             codes::UNKNOWN_MEMBER,

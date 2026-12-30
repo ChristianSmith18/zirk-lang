@@ -1,4 +1,5 @@
 use super::super::tests::Random;
+use super::super::{Tape, read_with_limits};
 use super::*;
 use crate::json::{parse_validated_document, validate_document_with_limits};
 use serde_json::Value;
@@ -57,10 +58,25 @@ fn check(document: &str, limits: JsonLimits) {
         expected.is_some(),
         "{document:?} {limits:?}"
     );
+    let block = read_with_limits(document, limits);
+    assert_eq!(
+        block.is_some(),
+        expected.is_some(),
+        "{document:?} {limits:?}"
+    );
     let Some(expected) = expected else {
         return;
     };
     assert_eq!(tree.values, [expected], "{document:?}");
+    let block = block.unwrap();
+    let tape = Tape::new(&block, document).unwrap();
+    let mut replayed = Tree::default();
+    tape.replay(0, &mut replayed).unwrap();
+    assert_eq!(replayed.values.last(), tape.value(0).as_ref());
+    // An indexed object has its keys as an `Object` compares them.
+    if document.is_ascii() && !document.contains("\\u") {
+        assert_eq!(replayed.values, tree.values, "{document:?}");
+    }
     assert!(tree.keys.is_empty());
     let values = count(&tree.values[0]);
     for (most, accepted) in [(values, true), (values - 1, false)] {

@@ -3,8 +3,9 @@
 //! Generated codecs know which fields they want, so a tree of values would only
 //! be built to be taken apart again. Here a document is checked and indexed in
 //! a single pass: one fixed-size record per value, in document order, followed
-//! by the text the records point into. The block has no pointers, so a runtime
-//! can keep it in any byte container, and every read of it is bounds-checked.
+//! by the text that is not in the document as such. The block has no pointers,
+//! so a runtime can keep it in any byte container next to the document, and
+//! every read of it is bounds-checked.
 //!
 //! The reader accepts exactly the documents that [`validate_document`] and
 //! `serde_json` accept together; the tests compare them on damaged input.
@@ -57,17 +58,96 @@ struct Record {
 }
 
 impl Record {
-    fn write(self, output: &mut Vec<u8>) {
-        for word in [
+    fn bytes(self) -> [u8; RECORD] {
+        let mut bytes = [0; RECORD];
+        let words = [
             self.kind as u32,
             self.key.0,
             self.key.1,
             self.value.0,
             self.value.1,
             self.next,
-        ] {
-            output.extend_from_slice(&word.to_le_bytes());
+        ];
+        for (place, word) in bytes.chunks_exact_mut(4).zip(words) {
+            place.copy_from_slice(&word.to_le_bytes());
         }
+        bytes
+    }
+
+    fn read(bytes: &[u8; RECORD]) -> Option<Self> {
+        let word = |at: usize| {
+            u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
+        };
+        Some(Self {
+            kind: match word(0) {
+                0 => Kind::Null,
+                1 => Kind::False,
+                2 => Kind::True,
+                3 => Kind::Number,
+                4 => Kind::String,
+                5 => Kind::Array,
+                6 => Kind::Object,
+                _ => return None,
+            },
+            key: (word(4), word(8)),
+            value: (word(12), word(16)),
+            next: word(20),
+        })
+    }
+}
+
+/// The records of a block that is being made, behind room for its header, so
+/// that a large document does not have them twice.
+struct Records(Vec<u8>);
+
+impl Default for Records {
+    fn default() -> Self {
+        Self(vec![0; HEADER])
+    }
+}
+
+impl Records {
+    fn len(&self) -> usize {
+        (self.0.len() - HEADER) / RECORD
+    }
+
+    fn push(&mut self, record: Record) {
+        self.0.extend_from_slice(&record.bytes());
+    }
+
+    fn get(&self, node: usize) -> Record {
+        let at = HEADER + node * RECORD;
+        let bytes = self.0[at..at + RECORD].try_into();
+        Record::read(bytes.expect("a whole record")).expect("only records were pushed")
+    }
+
+    fn set(&mut self, node: usize, word: usize, value: u32) {
+        let at = HEADER + node * RECORD + word * 4;
+        self.0[at..at + 4].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn set_key(&mut self, node: usize, key: (u32, u32)) {
+        self.set(node, 1, key.0);
+        self.set(node, 2, key.1);
+    }
+
+    fn set_value(&mut self, node: usize, value: (u32, u32)) {
+        self.set(node, 3, value.0);
+        self.set(node, 4, value.1);
+    }
+
+    fn set_next(&mut self, node: usize, next: usize) {
+        self.set(node, 5, next as u32);
+    }
+
+    /// Ends the block of a document of `length` bytes.
+    fn finish(&mut self, length: usize, decoded: &str) -> Option<()> {
+        let count = u32::try_from(self.len()).ok()?;
+        self.0[..4].copy_from_slice(&count.to_le_bytes());
+        self.0[4..HEADER].copy_from_slice(&u32::try_from(length).ok()?.to_le_bytes());
+        self.0.reserve_exact(decoded.len());
+        self.0.extend_from_slice(decoded.as_bytes());
+        Some(())
     }
 }
 
@@ -81,44 +161,58 @@ fn word(bytes: &[u8], at: usize) -> Option<u32> {
 #[derive(Clone, Copy)]
 pub struct Tape<'a> {
     records: &'a [u8],
-    text: &'a [u8],
+    document: &'a str,
+    decoded: &'a [u8],
 }
 
 impl<'a> Tape<'a> {
-    /// Views a block made by [`read`] or [`from_value`].
-    pub fn new(bytes: &'a [u8]) -> Option<Self> {
+    /// Views a block that [`read`] made of `document`, or that [`from_value`]
+    /// or a [`Builder`] made of the empty one.
+    pub fn new(bytes: &'a [u8], document: &'a str) -> Option<Self> {
         let count = word(bytes, 0)? as usize;
         let rest = bytes.get(HEADER..)?;
         let split = count.checked_mul(RECORD)?;
+        (word(bytes, 4)? as usize == document.len()).then_some(())?;
         Some(Self {
             records: rest.get(..split)?,
-            text: rest.get(split..)?,
+            document,
+            decoded: rest.get(split..)?,
         })
     }
 
     fn record(&self, node: u64) -> Option<Record> {
         let at = usize::try_from(node).ok()?.checked_mul(RECORD)?;
+        Record::read(
+            self.records
+                .get(at..at.checked_add(RECORD)?)?
+                .try_into()
+                .ok()?,
+        )
+    }
+
+    fn key_and_next(&self, node: u64) -> Option<((u32, u32), u32)> {
+        let at = usize::try_from(node).ok()?.checked_mul(RECORD)?;
         let bytes = self.records.get(at..at.checked_add(RECORD)?)?;
-        Some(Record {
-            kind: match word(bytes, 0)? {
-                0 => Kind::Null,
-                1 => Kind::False,
-                2 => Kind::True,
-                3 => Kind::Number,
-                4 => Kind::String,
-                5 => Kind::Array,
-                6 => Kind::Object,
-                _ => return None,
-            },
-            key: (word(bytes, 4)?, word(bytes, 8)?),
-            value: (word(bytes, 12)?, word(bytes, 16)?),
-            next: word(bytes, 20)?,
-        })
+        Some(((word(bytes, 4)?, word(bytes, 8)?), word(bytes, 20)?))
     }
 
     fn slice(&self, (start, length): (u32, u32)) -> Option<&'a [u8]> {
-        let start = start as usize;
-        self.text.get(start..start.checked_add(length as usize)?)
+        let (start, length) = (start as usize, length as usize);
+        let (text, start) = match start.checked_sub(self.document.len()) {
+            Some(start) => (self.decoded, start),
+            None => (self.document.as_bytes(), start),
+        };
+        text.get(start..start.checked_add(length)?)
+    }
+
+    fn str(&self, place: (u32, u32)) -> Option<&'a str> {
+        let start = place.0 as usize;
+        if start < self.document.len() {
+            return self
+                .document
+                .get(start..start.checked_add(place.1 as usize)?);
+        }
+        std::str::from_utf8(self.slice(place)?).ok()
     }
 
     pub fn kind(&self, node: u64) -> Option<Kind> {
@@ -160,13 +254,13 @@ impl<'a> Tape<'a> {
         }
         let mut child = self.child(node);
         while child != 0 {
-            let Some(record) = self.record(child) else {
+            let Some((key, next)) = self.key_and_next(child) else {
                 return 0;
             };
-            if self.slice(record.key) == Some(name.as_bytes()) {
+            if key.1 as usize == name.len() && self.slice(key) == Some(name.as_bytes()) {
                 return child;
             }
-            child = u64::from(record.next);
+            child = u64::from(next);
         }
         0
     }
@@ -177,7 +271,7 @@ impl<'a> Tape<'a> {
         if !matches!(record.kind, Kind::String | Kind::Number) {
             return None;
         }
-        std::str::from_utf8(self.slice(record.value)?).ok()
+        self.str(record.value)
     }
 
     /// The value of a number written as a plain integer.
@@ -215,8 +309,38 @@ impl<'a> Tape<'a> {
         })
     }
 
+    /// Reports the parts of `node`, as [`events`] does for a document. `None`
+    /// when the block is damaged.
+    pub fn replay(&self, node: u64, events: &mut impl Events) -> Option<()> {
+        let record = self.record(node)?;
+        match record.kind {
+            Kind::Null => events.null(),
+            Kind::False => events.boolean(false),
+            Kind::True => events.boolean(true),
+            Kind::Number => events.number(self.str(record.value)?),
+            Kind::String => events.string(self.str(record.value)?),
+            Kind::Array => {
+                let mut length = 0;
+                for child in self.children(node) {
+                    self.replay(child, events)?;
+                    length += 1;
+                }
+                events.array(length);
+            }
+            Kind::Object => {
+                let mut length = 0;
+                for child in self.children(node) {
+                    events.key(self.str(self.record(child)?.key)?);
+                    self.replay(child, events)?;
+                    length += 1;
+                }
+                events.object(length);
+            }
+        }
+        Some(())
+    }
+
     /// Rebuilds the ordinary value tree of `node`.
-    #[cfg(test)]
     pub fn value(&self, node: u64) -> Option<serde_json::Value> {
         use serde_json::Value;
         Some(match self.kind(node)? {
@@ -238,7 +362,7 @@ impl<'a> Tape<'a> {
                 let mut members = serde_json::Map::new();
                 let mut child = self.child(node);
                 while child != 0 {
-                    let key = std::str::from_utf8(self.slice(self.record(child)?.key)?).ok()?;
+                    let key = self.str(self.record(child)?.key)?;
                     members.insert(key.to_owned(), self.value(child)?);
                     child = self.next(child);
                 }
@@ -438,17 +562,34 @@ impl<'a> Shape<'a> {
 /// Checks and indexes a document under the default limits. `None` when
 /// `JSON.parse` would refuse it.
 pub fn read(document: &str) -> Option<Vec<u8>> {
-    read_with_limits(document, JsonLimits::default())
+    read_from(Reader::new(document, JsonLimits::default())?)
 }
 
-fn read_with_limits(document: &str, limits: JsonLimits) -> Option<Vec<u8>> {
+/// Checks and indexes a document under the given limits. `None` when
+/// `JSON.parse_with_limits` would refuse it. The size of the document bounds
+/// how many values it has.
+pub fn read_with_limits(document: &str, limits: JsonLimits) -> Option<Vec<u8>> {
+    crate::json::validate_limits(limits).ok()?;
     let mut reader = Reader::new(document, limits)?;
+    reader.most_nodes = usize::MAX;
+    reader.most_open = usize::MAX;
+    read_from(reader)
+}
+
+fn read_from(mut reader: Reader<'_>) -> Option<Vec<u8>> {
     reader.value((0, 0), 0)?;
     reader.whitespace();
     if reader.at != reader.bytes.len() {
         return None;
     }
-    reader.finish(document)
+    let Reader {
+        document,
+        mut records,
+        decoded,
+        ..
+    } = reader;
+    records.finish(document.len(), &decoded)?;
+    Some(records.0)
 }
 
 struct Reader<'a> {
@@ -456,10 +597,16 @@ struct Reader<'a> {
     bytes: &'a [u8],
     at: usize,
     limits: JsonLimits,
-    records: Vec<Record>,
+    most_nodes: usize,
+    most_open: usize,
+    records: Records,
     /// Text that is not in the document as such: strings with escapes and
     /// normalized keys. It follows the document in the finished block.
     decoded: String,
+    /// The names of the last object at each depth, when none of them had to be
+    /// normalized. The objects of a list usually have the same ones, and then
+    /// they need not be compared with each other again.
+    names: Vec<Vec<(u32, u32)>>,
 }
 
 impl<'a> Reader<'a> {
@@ -473,27 +620,16 @@ impl<'a> Reader<'a> {
             bytes: document.as_bytes(),
             at: 0,
             limits,
-            records: Vec::new(),
+            most_nodes: MAX_NODES,
+            most_open: MAX_OPEN,
+            records: Records::default(),
             decoded: String::new(),
+            names: Vec::new(),
         })
     }
 
-    fn finish(self, document: &str) -> Option<Vec<u8>> {
-        let mut output = Vec::with_capacity(
-            HEADER + self.records.len() * RECORD + document.len() + self.decoded.len(),
-        );
-        output.extend_from_slice(&u32::try_from(self.records.len()).ok()?.to_le_bytes());
-        output.extend_from_slice(&0_u32.to_le_bytes());
-        for record in self.records {
-            record.write(&mut output);
-        }
-        output.extend_from_slice(document.as_bytes());
-        output.extend_from_slice(self.decoded.as_bytes());
-        Some(output)
-    }
-
     fn push(&mut self, kind: Kind, key: (u32, u32), value: (u32, u32)) -> Option<usize> {
-        if self.records.len() >= MAX_NODES {
+        if self.records.len() >= self.most_nodes {
             return None;
         }
         self.records.push(Record {
@@ -523,6 +659,17 @@ impl<'a> Reader<'a> {
         }
     }
 
+    fn is_same_text(&self, left: (u32, u32), right: (u32, u32)) -> bool {
+        let text = |(start, length): (u32, u32)| {
+            let (start, length) = (start as usize, length as usize);
+            match start.checked_sub(self.bytes.len()) {
+                Some(start) => &self.decoded.as_bytes()[start..start + length],
+                None => &self.bytes[start..start + length],
+            }
+        };
+        left.1 == right.1 && text(left) == text(right)
+    }
+
     fn whitespace(&mut self) {
         while let Some(b' ' | b'\n' | b'\r' | b'\t') = self.bytes.get(self.at) {
             self.at += 1;
@@ -536,6 +683,9 @@ impl<'a> Reader<'a> {
     }
 
     fn value(&mut self, key: (u32, u32), open: usize) -> Option<usize> {
+        if open > self.limits.max_nesting_depth {
+            return None;
+        }
         self.whitespace();
         match self.bytes.get(self.at)? {
             b'"' => {
@@ -564,7 +714,7 @@ impl<'a> Reader<'a> {
     }
 
     fn array(&mut self, key: (u32, u32), open: usize) -> Option<usize> {
-        if open > MAX_OPEN {
+        if open > self.most_open {
             return None;
         }
         let node = self.push(Kind::Array, key, (0, 0))?;
@@ -588,7 +738,8 @@ impl<'a> Reader<'a> {
                 b',' => self.at += 1,
                 b']' => {
                     self.at += 1;
-                    self.records[node].value = (node as u32 + 1, count as u32);
+                    self.records
+                        .set_value(node, (node as u32 + 1, count as u32));
                     return Some(node);
                 }
                 _ => return None,
@@ -597,7 +748,7 @@ impl<'a> Reader<'a> {
     }
 
     fn object(&mut self, key: (u32, u32), open: usize) -> Option<usize> {
-        if open > MAX_OPEN {
+        if open > self.most_open {
             return None;
         }
         let node = self.push(Kind::Object, key, (0, 0))?;
@@ -609,7 +760,13 @@ impl<'a> Reader<'a> {
         }
         let mut count = 0_usize;
         let mut previous = None;
-        // Hashes of the keys so far, once there are many.
+        if self.names.len() <= open {
+            self.names.resize_with(open + 1, Vec::new);
+        }
+        let mut names = std::mem::take(&mut self.names[open]);
+        // Whether the names so far are the first of `names`.
+        let mut follows = true;
+        // The names so far, once there are many to compare.
         let mut seen: Option<HashSet<String>> = None;
         loop {
             if count >= self.limits.max_container_items {
@@ -617,23 +774,28 @@ impl<'a> Reader<'a> {
             }
             self.whitespace();
             let key = self.string()?;
-            let name = self.text(key);
-            let repeated = match &mut seen {
-                Some(seen) => !seen.insert(name.to_owned()),
-                None => self
-                    .members(node)
-                    .any(|member| self.text(member.key) == name),
-            };
-            if repeated {
-                return None;
-            }
-            if seen.is_none() && count == LINEAR_KEYS {
-                let mut names: HashSet<String> = self
-                    .members(node)
-                    .map(|member| self.text(member.key).to_owned())
-                    .collect();
-                names.insert(name.to_owned());
-                seen = Some(names);
+            follows = follows
+                && names
+                    .get(count)
+                    .is_some_and(|&name| self.is_same_text(name, key));
+            if !follows {
+                if seen.is_none() && count >= LINEAR_KEYS {
+                    let names = self.members(node);
+                    seen = Some(
+                        names
+                            .map(|member| self.text(member.key).to_owned())
+                            .collect(),
+                    );
+                }
+                let repeated = match &mut seen {
+                    Some(seen) => !seen.insert(self.text(key).to_owned()),
+                    None => self
+                        .members(node)
+                        .any(|member| self.is_same_text(member.key, key)),
+                };
+                if repeated {
+                    return None;
+                }
             }
             self.whitespace();
             if self.bytes.get(self.at) != Some(&b':') {
@@ -643,13 +805,22 @@ impl<'a> Reader<'a> {
             count += 1;
             let child = self.value(key, open)?;
             self.link(previous.replace(child), child);
-            self.records[node].value = (node as u32 + 1, count as u32);
+            self.records
+                .set_value(node, (node as u32 + 1, count as u32));
             self.whitespace();
             match self.bytes.get(self.at)? {
                 b',' => self.at += 1,
                 b'}' => {
                     self.at += 1;
-                    self.normalize_keys(node)?;
+                    if !follows {
+                        let kept = std::mem::take(&mut names);
+                        if !self.normalize_keys(node)? {
+                            names = kept;
+                            names.clear();
+                            names.extend(self.members(node).map(|member| member.key));
+                        }
+                    }
+                    self.names[open] = names;
                     return Some(node);
                 }
                 _ => return None,
@@ -658,40 +829,42 @@ impl<'a> Reader<'a> {
     }
 
     /// The members read so far of the object at `node`.
-    fn members(&self, node: usize) -> impl Iterator<Item = &Record> {
-        let first = (self.records[node].value.1 > 0).then(|| &self.records[node + 1]);
+    fn members(&self, node: usize) -> impl Iterator<Item = Record> {
+        let first = (self.records.get(node).value.1 > 0).then(|| self.records.get(node + 1));
         std::iter::successors(first, |record| {
-            (record.next != 0).then(|| &self.records[record.next as usize])
+            (record.next != 0).then(|| self.records.get(record.next as usize))
         })
     }
 
     fn link(&mut self, previous: Option<usize>, child: usize) {
         if let Some(previous) = previous {
-            self.records[previous].next = child as u32;
+            self.records.set_next(previous, child);
         }
     }
 
     /// An `Object` compares its keys in normal form C, and a key set again
-    /// replaces the value of the first one.
-    fn normalize_keys(&mut self, node: usize) -> Option<()> {
+    /// replaces the value of the first one. Tells whether any key changed.
+    fn normalize_keys(&mut self, node: usize) -> Option<bool> {
         let mut changed = false;
         let mut member = node + 1;
         loop {
-            let key = self.text(self.records[member].key);
+            let record = self.records.get(member);
+            let key = self.text(record.key);
             if let std::borrow::Cow::Owned(normal) = crate::text::nfc(key) {
-                self.records[member].key = self.keep(&normal)?;
+                let key = self.keep(&normal)?;
+                self.records.set_key(member, key);
                 changed = true;
             }
-            match self.records[member].next {
+            match record.next {
                 0 => break,
                 next => member = next as usize,
             }
         }
         if !changed {
-            return Some(());
+            return Some(false);
         }
         let mut members = vec![node + 1];
-        while let next @ 1.. = self.records[*members.last()?].next {
+        while let next @ 1.. = self.records.get(*members.last()?).next {
             members.push(next as usize);
         }
         // Keep the last value of each key. Which position it has does not
@@ -701,18 +874,19 @@ impl<'a> Reader<'a> {
             .iter()
             .rev()
             .copied()
-            .filter(|&member| names.insert(self.text(self.records[member].key).to_owned()))
+            .filter(|&member| names.insert(self.text(self.records.get(member).key).to_owned()))
             .collect();
         kept.reverse();
         if kept.len() < members.len() {
             // The dropped members keep their records, but nothing leads to them.
-            self.records[node].value = (kept[0] as u32, kept.len() as u32);
+            let value = (kept[0] as u32, kept.len() as u32);
+            self.records.set_value(node, value);
             for pair in kept.windows(2) {
-                self.records[pair[0]].next = pair[1] as u32;
+                self.link(Some(pair[0]), pair[1]);
             }
-            self.records[*kept.last()?].next = 0;
+            self.link(kept.last().copied(), 0);
         }
-        Some(())
+        Some(true)
     }
 
     fn number(&mut self) -> Option<(u32, u32)> {
@@ -895,11 +1069,11 @@ mod tests {
         let block = read(document);
         let value = block
             .as_deref()
-            .map(|block| Tape::new(block).unwrap().value(0).unwrap());
+            .map(|block| Tape::new(block, document).unwrap().value(0).unwrap());
         assert_eq!(value, reference(document), "{document:?}");
         if let Some(value) = value {
             let block = from_value(&value).unwrap();
-            assert_eq!(Tape::new(&block).unwrap().value(0), Some(value));
+            assert_eq!(Tape::new(&block, "").unwrap().value(0), Some(value));
         }
     }
 
@@ -1066,11 +1240,29 @@ mod tests {
             "{\"e\u{301}\":1,\"\u{e9}\":2}",
             "{\"\u{212a}\":1,\"K\":[2]}",
             "{\"a\":{\"K\":1,\"\u{212a}\":2,\"z\":3},\"b\":4}",
+            // Objects that share the first names of the one before.
+            r#"[{"a":1,"b":2},{"a":1,"b":2},{"a":1,"c":2,"b":3}]"#,
+            r#"[{"a":1,"b":2},{"a":1,"b":2,"a":3}]"#,
+            r#"[{"a":1,"b":2},{"a":1,"a":2}]"#,
+            r#"[{"a":1,"b":2},{"a":1},{"a":1,"b":2,"\u0062":3}]"#,
+            r#"[{"a":{"a":1}},{"a":{"a":1,"b":2}},{"b":{"a":1,"b":2}}]"#,
+            "[{\"\u{212a}\":1,\"K\":2},{\"\u{212a}\":1,\"K\":2},{\"K\":1,\"\u{212a}\":2}]",
             "\"\"",
             "[\"\",\"\"]",
             "{\"\":\"\"}",
         ] {
             check(document);
+        }
+        // One repeated name after more than are compared one by one.
+        let many = |last: &str| {
+            let names: Vec<_> = (0..30).map(|name| format!("\"{name}\":0")).collect();
+            format!("{{{},{last}}}", names.join(","))
+        };
+        for last in ["\"30\":0", "\"3\":0", "\"29\":0"] {
+            check(&many(last));
+            check(&format!("[{},{}]", many("\"30\":0"), many(last)));
+            let more = format!("\"30\":0,{last}");
+            check(&format!("[{},{}]", many("\"30\":0"), many(&more)));
         }
         for count in [126, 127, 128, 129, 5_000] {
             check(&nested("[", "]", count));
@@ -1113,8 +1305,8 @@ mod tests {
 
     #[test]
     fn damaged_blocks_are_refused_or_read_without_panicking() {
-        let block =
-            read(r#"{"a":[1,"two",{"b":null}],"$variant":"x","$payload":{"n":1}}"#).unwrap();
+        let document = r#"{"a":[1,"tw\u00f6",{"b":null}],"$variant":"ñ","$payload":{"n":1}}"#;
+        let block = read(document).unwrap();
         let mut random = Random(77);
         for _ in 0..20_000 {
             let mut damaged = block.clone();
@@ -1123,7 +1315,7 @@ mod tests {
                 damaged[at] = random.below(256) as u8;
             }
             damaged.truncate(random.below(damaged.len() * 2) + 1);
-            let Some(tape) = Tape::new(&damaged) else {
+            let Some(tape) = Tape::new(&damaged, document) else {
                 continue;
             };
             for node in 0..9 {
@@ -1149,7 +1341,7 @@ mod tests {
         ] {
             let block = read(document).unwrap();
             assert_eq!(
-                Tape::new(&block).unwrap().integer(0),
+                Tape::new(&block, document).unwrap().integer(0),
                 expected,
                 "{document}"
             );
@@ -1167,7 +1359,7 @@ mod tests {
             ("9".repeat(309), false),
         ] {
             let block = read(&document).unwrap();
-            let tape = Tape::new(&block).unwrap();
+            let tape = Tape::new(&block, &document).unwrap();
             assert_eq!(tape.matches(0, "n"), fits, "{document}");
         }
     }
@@ -1240,7 +1432,7 @@ mod tests {
             let Some(block) = read(&document) else {
                 continue;
             };
-            let tape = Tape::new(&block).unwrap();
+            let tape = Tape::new(&block, &document).unwrap();
             for (index, (shape, schema)) in shapes.iter().enumerate() {
                 // It gave no answer about a document with a number beyond
                 // Float64, wherever that number was.

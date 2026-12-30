@@ -15160,7 +15160,12 @@ impl<'a> FunctionLowering<'a> {
                             self.lower_text_byte_array(&e.args[0].value, returns, span)
                         }
                         binding if binding.starts_with("std.json.tape.") => {
-                            let op = json_tape_op(binding);
+                            let op = match json_tape_op(binding) {
+                                JsonTapeOp::Value(_) => {
+                                    JsonTapeOp::Value(self.list_id_for(IrType::Dynamic))
+                                }
+                                op => op,
+                            };
                             // An argument may suspend or allocate, so each one
                             // waits in a slot for the others.
                             let slots: Vec<_> = e
@@ -15168,19 +15173,31 @@ impl<'a> FunctionLowering<'a> {
                                 .iter()
                                 .zip(op.parameters())
                                 .map(|(argument, &ty)| {
+                                    // The names a codec looks for do neither,
+                                    // and next to their use they need not be
+                                    // made again each time.
+                                    if matches!(argument.value, ast::Expr::Str(_)) {
+                                        return Err((&argument.value, ty));
+                                    }
                                     let operand = self.lower_expr_as(&argument.value, ty);
-                                    (self.spill(operand, ty, span), ty)
+                                    Ok((self.spill(operand, ty, span), ty))
                                 })
                                 .collect();
                             let operands = slots
                                 .into_iter()
-                                .map(|(slot, ty)| self.emit(InstKind::Load(slot), ty, span))
+                                .map(|slot| match slot {
+                                    Ok((slot, ty)) => self.emit(InstKind::Load(slot), ty, span),
+                                    Err((literal, ty)) => self.lower_expr_as(literal, ty),
+                                })
                                 .collect();
                             let result = op.result();
                             let made = self.emit(InstKind::JsonTape { op, operands }, result, span);
                             let message = match op {
                                 JsonTapeOp::Read => {
                                     "JSON document is invalid or exceeds conversion limits"
+                                }
+                                JsonTapeOp::ReadWithLimits => {
+                                    "JSON document is invalid or exceeds the supplied limits"
                                 }
                                 JsonTapeOp::Index => {
                                     "JSON Schema is invalid, unresolved, or exceeds conversion limits"
@@ -46611,6 +46628,8 @@ fn json_tape_op(binding: &str) -> JsonTapeOp {
     let name = binding.trim_start_matches("std.json.tape.");
     match name {
         "read" => JsonTapeOp::Read,
+        "read_with_limits" => JsonTapeOp::ReadWithLimits,
+        "value" => JsonTapeOp::Value(0),
         "index" => JsonTapeOp::Index,
         "matches" => JsonTapeOp::Matches,
         "field" => JsonTapeOp::Field,

@@ -1,6 +1,6 @@
 //! Indexing a value that already is in memory, part by part.
 
-use super::{HEADER, Kind, LINEAR_KEYS, MAX_NODES, Record};
+use super::{HEADER, Kind, LINEAR_KEYS, MAX_NODES, Record, Records};
 
 /// What a value left behind for the next one is dropped above this size.
 const KEPT_BYTES: usize = 64 * 1024;
@@ -10,13 +10,12 @@ const KEPT_BYTES: usize = 64 * 1024;
 /// each of many small values.
 #[derive(Default)]
 pub struct Builder {
-    records: Vec<Record>,
+    records: Records,
     text: String,
     /// The open containers and the last child of each, or zero.
     open: Vec<(usize, usize)>,
     key: (u32, u32),
     failed: bool,
-    block: Vec<u8>,
 }
 
 impl Builder {
@@ -37,10 +36,11 @@ impl Builder {
             return;
         }
         if let Some((container, last)) = self.open.last_mut() {
-            self.records[*container].value.1 += 1;
-            match *last {
-                0 => self.records[*container].value.0 = node as u32,
-                last => self.records[last].next = node as u32,
+            let (first, count) = self.records.get(*container).value;
+            let first = if *last == 0 { node as u32 } else { first };
+            self.records.set_value(*container, (first, count + 1));
+            if *last != 0 {
+                self.records.set_next(*last, node);
             }
             *last = node;
         }
@@ -91,16 +91,16 @@ impl Builder {
     /// few, already has this name. `None` when it has too many to look.
     pub fn has_key(&self, name: &str) -> Option<bool> {
         let &(container, last) = self.open.last()?;
-        let (first, count) = self.records.get(container)?.value;
         if last == 0 {
             return Some(false);
         }
+        let (first, count) = self.records.get(container).value;
         if count as usize > LINEAR_KEYS {
             return None;
         }
         let mut member = first as usize;
         loop {
-            let record = self.records.get(member)?;
+            let record = self.records.get(member);
             let (start, length) = record.key;
             let start = start as usize;
             if self.text.as_bytes().get(start..start + length as usize)? == name.as_bytes() {
@@ -116,28 +116,21 @@ impl Builder {
     /// Hands over the block, unless it would be too large or a part was
     /// missing, and gets ready for another value.
     pub fn finish<R>(&mut self, take: impl FnOnce(&[u8]) -> R) -> Option<R> {
-        let good = !self.failed && self.open.is_empty() && !self.records.is_empty();
-        let result = good.then(|| {
-            self.block.clear();
-            self.block
-                .extend_from_slice(&(self.records.len() as u32).to_le_bytes());
-            self.block.resize(HEADER, 0);
-            for record in &self.records {
-                record.write(&mut self.block);
-            }
-            self.block.extend_from_slice(self.text.as_bytes());
-            take(&self.block)
-        });
+        let good = !self.failed && self.open.is_empty() && self.records.len() > 0;
+        let result = good
+            .then(|| self.records.finish(0, &self.text))
+            .flatten()
+            .map(|()| take(&self.records.0));
         self.clear();
         result
     }
 
     /// Forgets an unfinished value.
     pub fn clear(&mut self) {
-        if self.block.capacity() > KEPT_BYTES || self.text.capacity() > KEPT_BYTES {
+        if self.records.0.capacity() > KEPT_BYTES || self.text.capacity() > KEPT_BYTES {
             *self = Self::default();
         }
-        self.records.clear();
+        self.records.0.truncate(HEADER);
         self.text.clear();
         self.open.clear();
         self.key = (0, 0);
@@ -182,7 +175,7 @@ mod tests {
     use serde_json::json;
 
     fn read(block: &[u8]) -> Option<serde_json::Value> {
-        Tape::new(block)?.value(0)
+        Tape::new(block, "")?.value(0)
     }
 
     #[test]

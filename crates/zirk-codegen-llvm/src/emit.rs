@@ -2394,7 +2394,8 @@ fn root_task<'ctx>(
 /// The descriptor of `String` objects, defined by the runtime.
 const STRING_DESCRIPTOR: &str = "zirk_rt_string_descriptor";
 
-/// The results of `ConstString` in `block` that only concatenations read.
+/// The results of `ConstString` in `block` that only concatenations read, or
+/// a JSON codec as a name or shape.
 /// Values do not cross blocks, so no other use exists. Keeping one alive in a
 /// root slot is not a use: the collector ignores a literal's global.
 fn read_only_literals(
@@ -2413,6 +2414,10 @@ fn read_only_literals(
     for instruction in &block.instructions {
         let reads_only = match instruction.kind {
             ir::InstKind::Concat { .. } | ir::InstKind::ConcatParts(_) => true,
+            ir::InstKind::JsonTape { op, .. } => matches!(
+                op,
+                ir::JsonTapeOp::Matches | ir::JsonTapeOp::Field | ir::JsonTapeOp::WriteKey
+            ),
             ir::InstKind::Store(slot, _) => slots[slot.0 as usize].name == ir::ROOT_SLOT,
             _ => false,
         };
@@ -3018,6 +3023,11 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
             Op::WriteText => 20,
             Op::WriteValue => 21,
             Op::WriteFinish => 22,
+            Op::ReadWithLimits => 23,
+            Op::Value(list) => {
+                arguments.push(i32.const_int(u64::from(list), false).into());
+                24
+            }
         };
         if matches!(op, Op::WriteOpen | Op::WriteClose | Op::WriteBoolean) {
             let flag = self.operand(operands[1]).into_int_value();
@@ -3067,7 +3077,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 )
                 .expect("a JSON tape integer was checked to fit")
                 .into(),
-            Op::Read | Op::Index | Op::WriteFinish => {
+            Op::Read | Op::ReadWithLimits | Op::Index | Op::WriteFinish => {
                 let present = self
                     .builder
                     .build_is_not_null(result.into_pointer_value(), "json_tape_present")

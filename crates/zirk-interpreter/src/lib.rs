@@ -391,7 +391,8 @@ pub enum HeapEntry {
     },
     JsonNumber(String),
     /// See `zirk_runtime_core::json_tape`. Only a generated codec holds one.
-    JsonTape(Vec<u8>),
+    /// With the document it indexes, or an empty one.
+    JsonTape(Vec<u8>, String),
     /// See `zirk_runtime_core::json_text`. Only a generated codec holds one.
     JsonWriter(zirk_runtime_core::json_text::Writer),
     Tuple {
@@ -1905,7 +1906,7 @@ impl<'module> Interpreter<'module> {
                 }
                 Some(HeapEntry::DynamicValue { ty, value }) => self.debug_render_value(*ty, value),
                 Some(HeapEntry::JsonNumber(value)) => value.clone(),
-                Some(HeapEntry::JsonTape(_) | HeapEntry::JsonWriter(_)) => "<Dynamic>".into(),
+                Some(HeapEntry::JsonTape(..) | HeapEntry::JsonWriter(_)) => "<Dynamic>".into(),
                 Some(HeapEntry::Tuple { layout, .. }) => self
                     .module
                     .values
@@ -9848,7 +9849,7 @@ impl<'module> Interpreter<'module> {
                     | HeapEntry::Range(_)
                     | HeapEntry::RuntimeError { .. } => return Ok(Value::Heap(source)),
                     HeapEntry::JsonNumber(_)
-                    | HeapEntry::JsonTape(_)
+                    | HeapEntry::JsonTape(..)
                     | HeapEntry::JsonWriter(_) => {
                         return Ok(Value::Heap(source));
                     }
@@ -10526,9 +10527,45 @@ impl<'module> Interpreter<'module> {
         use zirk_runtime_core::json_tape::{self, Tape};
         use zirk_runtime_core::json_text::Writer;
 
-        if matches!(op, Op::Read | Op::Index) {
-            let block = if op == Op::Read {
-                json_tape::read(&self.string_operand(frame_index, operands[0])?)
+        if matches!(op, Op::Read | Op::ReadWithLimits | Op::Index) {
+            let mut document = String::new();
+            let block = if op != Op::Index {
+                document = self.string_operand(frame_index, operands[0])?;
+                if op == Op::Read {
+                    json_tape::read(&document)
+                } else {
+                    let mut given = [0; 5];
+                    for (limit, operand) in given.iter_mut().zip(&operands[1..]) {
+                        let Value::Int(value) = self.value(frame_index, *operand)? else {
+                            return Err(ExecutionFault::Internal(
+                                "a JSON limit is not an integer".into(),
+                            ));
+                        };
+                        *limit = usize::try_from(value.unsigned()).unwrap_or(usize::MAX);
+                    }
+                    let limits = zirk_runtime_core::json::JsonLimits {
+                        max_document_bytes: given[0],
+                        max_nesting_depth: given[1],
+                        max_string_bytes: given[2],
+                        max_container_items: given[3],
+                        max_number_bytes: given[4],
+                    };
+                    // As in `JSON.parse_with_limits`: this interpreter recurses
+                    // on the host stack.
+                    let deepest = zirk_runtime_core::json::MAX_NESTING_DEPTH;
+                    zirk_runtime_core::json::validate_limits(limits)
+                        .ok()
+                        .and_then(|()| {
+                            let max_nesting_depth = limits.max_nesting_depth.min(deepest);
+                            json_tape::read_with_limits(
+                                &document,
+                                zirk_runtime_core::json::JsonLimits {
+                                    max_nesting_depth,
+                                    ..limits
+                                },
+                            )
+                        })
+                }
             } else {
                 let value = self.value(frame_index, operands[0])?;
                 let mut active = std::collections::HashSet::new();
@@ -10540,10 +10577,10 @@ impl<'module> Interpreter<'module> {
             let Some(block) = block else {
                 return Ok(Value::Nullable(None));
             };
-            let bytes = std::mem::size_of::<HeapEntry>() + block.len();
+            let bytes = std::mem::size_of::<HeapEntry>() + block.len() + document.len();
             let id = self
                 .heap
-                .allocate(HeapEntry::JsonTape(block), bytes, self.limits)
+                .allocate(HeapEntry::JsonTape(block, document), bytes, self.limits)
                 .map_err(ExecutionFault::Limit)?;
             return Ok(Value::Nullable(Some(Box::new(Value::Heap(id)))));
         }
@@ -10573,14 +10610,25 @@ impl<'module> Interpreter<'module> {
         let document = self.value(frame_index, operands[0])?;
         let tape = match &document {
             Value::Heap(id) => match self.heap.get(*id) {
-                Some(HeapEntry::JsonTape(block)) => Tape::new(block),
+                Some(HeapEntry::JsonTape(block, text)) => Tape::new(block, text),
                 _ => None,
             },
             _ => None,
         };
         let int = |value: u128, width| Ok(Value::Int(IntegerValue::from_bits(value, width)));
         match op {
+            Op::Value(list_dynamic_id) => {
+                let value = tape.and_then(|tape| tape.value(node)).unwrap_or_default();
+                self.json_dynamic_value(
+                    value,
+                    list_dynamic_id,
+                    zirk_runtime_core::json::MAX_NESTING_DEPTH,
+                    0,
+                    &mut usize::MAX.clone(),
+                )
+            }
             Op::Read
+            | Op::ReadWithLimits
             | Op::Index
             | Op::WriteNew
             | Op::WriteOpen
