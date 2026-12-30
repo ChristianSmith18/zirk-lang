@@ -177,6 +177,8 @@ share class Path {
     private static same_file_async_native(left: String, right: String): Result<Boolean, PathError> {
         return Error(PathError.Io);
     }
+
+    #override to_string(): String { return this.as_string(); }
 }
 
 share enum PathError { InvalidPath, PermissionDenied, NotFound, Unsupported, Io }

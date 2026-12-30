@@ -1444,10 +1444,10 @@ pub struct CheckedProgram {
     pub union_aliases: HashMap<u32, Vec<String>>,
     /// Interned intersections, indexed by their `Base::Intersection` ids.
     pub intersections: Vec<Vec<Base>>,
-    /// What each written set of intersection members reduced to, as
-    /// `(members, reduced)` with nested intersections spelled out. Lowering
-    /// gives a written intersection the same type by looking it up here.
-    pub intersection_reductions: Vec<(Vec<Base>, Vec<Base>)>,
+    /// What each written set of intersection members reduced to, keyed by the
+    /// members in `Base` order, with nested intersections spelled out.
+    /// Lowering gives a written intersection the same type by looking it up.
+    pub intersection_reductions: HashMap<Vec<Base>, Vec<Base>>,
     /// What each written set of union members reduced to, keyed by the
     /// members in `Base` order, with nested unions spelled out and `null`
     /// apart. Lowering gives a written union the same type by looking it up.
@@ -3264,7 +3264,7 @@ struct Checker<'a> {
     union_aliases: HashMap<u32, Vec<String>>,
     /// Interned intersection members, sorted and deduplicated on insertion.
     intersections: Vec<Vec<Base>>,
-    intersection_reductions: Vec<(Vec<Base>, Vec<Base>)>,
+    intersection_reductions: HashMap<Vec<Base>, Vec<Base>>,
     union_reductions: HashMap<Vec<Base>, Vec<Base>>,
     union_ids: HashMap<Vec<Base>, u32>,
     /// What each class and contract declares it extends or implements, known
@@ -4413,7 +4413,7 @@ impl<'a> Checker<'a> {
             unions: Vec::new(),
             union_aliases: HashMap::new(),
             intersections: Vec::new(),
-            intersection_reductions: Vec::new(),
+            intersection_reductions: HashMap::new(),
             union_reductions: HashMap::new(),
             union_ids: HashMap::new(),
             declared_parents: HashMap::new(),
@@ -15696,21 +15696,19 @@ impl<'a> Checker<'a> {
     /// Removes the members another one already implies, recording the
     /// decision for lowering.
     fn reduce_intersection(&mut self, members: &mut Vec<Base>) {
-        let written = flatten_intersection(&self.intersections, members);
+        let mut written = flatten_intersection(&self.intersections, members);
+        written.sort_unstable();
         self.remove_intersection_supertypes(members);
         let reduced = flatten_intersection(&self.intersections, members);
-        let decision = (written, reduced);
-        if !self.intersection_reductions.contains(&decision) {
-            self.intersection_reductions.push(decision);
-        }
+        self.intersection_reductions.insert(written, reduced);
     }
 
     fn remove_intersection_supertypes(&self, members: &mut Vec<Base>) {
         let snapshot = members.clone();
         members.retain(|&candidate| {
-            !snapshot.iter().any(|&other| {
-                other != candidate && self.is_subclass_of(Type::of(other), Type::of(candidate))
-            })
+            !snapshot
+                .iter()
+                .any(|&other| other != candidate && self.declared_subtype(other, candidate))
         });
     }
 
@@ -16415,18 +16413,19 @@ impl<'a> Checker<'a> {
     }
 
     /// Whether a union member adds nothing beside `other`.
-    ///
-    /// Between classes and contracts only the declarations answer, so that a
-    /// union means the same wherever it is first written.
-    fn union_member_covered(&self, member: Base, other: Base) -> bool {
-        if Type::of(other).accepts(Type::of(member)) {
-            return true;
-        }
+    fn member_covered(&self, member: Base, other: Base) -> bool {
+        Type::of(other).accepts(Type::of(member)) || self.declared_subtype(member, other)
+    }
+
+    /// Whether every value of `member` is one of `other`. Between classes and
+    /// contracts only the declarations answer, so that a union or an
+    /// intersection means the same wherever it is first written.
+    fn declared_subtype(&self, member: Base, other: Base) -> bool {
         if let Base::Intersection(id) = member {
             return self.intersections.get(id as usize).is_some_and(|members| {
                 members
                     .iter()
-                    .any(|&part| part == other || self.union_member_covered(part, other))
+                    .any(|&part| part == other || self.declared_subtype(part, other))
             });
         }
         let nominal = match member {
@@ -16511,7 +16510,7 @@ impl<'a> Checker<'a> {
         bases.retain(|&candidate| {
             !snapshot
                 .iter()
-                .any(|&other| other != candidate && self.union_member_covered(candidate, other))
+                .any(|&other| other != candidate && self.member_covered(candidate, other))
         });
         Self::sort_bases(bases);
         self.union_reductions.insert(written, bases.clone());
@@ -25764,6 +25763,13 @@ impl<'a> Checker<'a> {
                 | (Base::Float(_), Base::Decimal)
         ) {
             return true;
+        }
+        // Up to a contract the value implements: the conversion assignment
+        // already makes, with nothing to check at run time.
+        if matches!(target.base, Base::Contract(_) | Base::ContractInstance(_))
+            && matches!(actual.base, Base::Class(_) | Base::Instance(_))
+        {
+            return self.is_subclass_of(actual, target);
         }
         matches!(
             actual.base,

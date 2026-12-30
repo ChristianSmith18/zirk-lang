@@ -105,6 +105,8 @@ share class MXRecord {
 
     preference(): UInt16 { return this.preference_value; }
     exchange(): String { return this.exchange_value; }
+
+    #override to_string(): String { return "{this.preference_value} {this.exchange_value}"; }
 }
 
 share class SRVRecord {
@@ -124,6 +126,8 @@ share class SRVRecord {
     weight(): UInt16 { return this.weight_value; }
     port(): UInt16 { return this.port_value; }
     target(): String { return this.target_value; }
+
+    #override to_string(): String { return "{this.priority_value} {this.weight_value} {this.port_value} {this.target_value}"; }
 }
 
 // The character strings of one TXT record, which need not be text.
@@ -157,6 +161,13 @@ share class TXTRecord {
     text(): Result<String, DNSQueryError> {
         mut data: Array<Byte> = Array(0);
         return DNSNative.dns_native(92, 0 as UInt64, this.encoded, data);
+    }
+
+    #override to_string(): String {
+        return match this.text() {
+            Ok(text) => text;
+            Error(_) => "TXTRecord()";
+        };
     }
 }
 

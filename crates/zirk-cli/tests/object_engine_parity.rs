@@ -3534,3 +3534,40 @@ fn a_default_runs_its_own_cleanup_among_its_own_names() {
         include_str!("corpus/valid/default_declared_names.out"),
     );
 }
+
+#[test]
+fn as_takes_a_value_up_to_a_contract_it_implements() {
+    assert_parity(
+        "as_to_a_contract",
+        r#"
+import { stdout } from std.io;
+contract Named { name(): String; }
+contract Sized { size(): Int32; }
+contract Holds<T> { held(): T; }
+class Base implements Named, Sized {
+    construct() {}
+    name(): String { return "base"; }
+    size(): Int32 { return 2; }
+    held(): Int32 { return 3; }
+}
+class Child extends Base implements Holds<Int32> {
+    construct() { super(); }
+}
+fn pick(value: Named | Sized): Void {
+    if value is Named { stdout.println(value.name()); } else { stdout.println("sized"); }
+}
+fn main(): Void {
+    inmut child = Child();
+    pick(child as Named);
+    pick(child as Sized);
+    inmut named: Named = child as Named;
+    stdout.println(named.name());
+    stdout.println((child as Holds<Int32>).held());
+    inmut maybe = child as? Sized;
+    if maybe != null { stdout.println(maybe.size()); }
+}
+main();
+"#,
+        "base\nsized\nbase\n3\n2\n",
+    );
+}

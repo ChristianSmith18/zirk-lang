@@ -202,6 +202,7 @@ const EXCLUDED: &[(&str, &str)] = &[
     ),
     ("std_net_address_operations", "instruction NetworkOperation"),
     ("std_net_address_values", "instruction NetworkOperation"),
+    ("library_value_text", "instruction NetworkOperation"),
     ("std_net_namespace", "IP address parsing"),
     ("mutex_map_values", "type Mutex"),
     ("temporal_timers", "timers"),
