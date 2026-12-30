@@ -2395,6 +2395,14 @@ pub struct EffectSummary {
     pub complete: bool,
 }
 
+/// What a call may run, as far as worker-thread code is concerned.
+#[derive(Debug, Clone)]
+enum WorkerCallee {
+    Function(Span),
+    Construct(u32),
+    Method { receiver: Base, method: String },
+}
+
 /// See [`CheckedProgram::concurrent_plans`].
 #[derive(Debug, Clone)]
 pub struct ConcurrentPlan {
@@ -3061,6 +3069,20 @@ struct Checker<'a> {
     local_suspend_seeds: HashMap<Span, EffectSummary>,
     callable_spans: HashSet<Span>,
     parallel_calls: Vec<(Span, Option<Span>)>,
+    /// What each callable does that a worker thread cannot: the first such
+    /// operation written in its body.
+    worker_operations: HashMap<Span, String>,
+    /// What each callable calls, beyond the calls resolved by name alone.
+    worker_edges: HashMap<Span, Vec<WorkerCallee>>,
+    /// Calls written in code that runs on a worker thread.
+    worker_calls: Vec<(Span, WorkerCallee)>,
+    /// The constructor bodies of each class, filled as classes are checked.
+    constructor_spans: HashMap<u32, Vec<Span>>,
+    /// Lambdas a `.parallel` pipeline runs on the worker pool.
+    pipeline_lambdas: HashSet<Span>,
+    /// How many such lambdas enclose the code being checked. `parallel_depth`
+    /// counts the regions, whose rules are stricter.
+    pipeline_depth: u32,
     protected_cleanup_calls: Vec<(Span, Option<Span>)>,
     thread_run_callables: Vec<(Span, Option<Span>)>,
     thread_run_calls: HashSet<Span>,
@@ -4389,6 +4411,12 @@ impl<'a> Checker<'a> {
             local_suspend_seeds: HashMap::new(),
             callable_spans: HashSet::new(),
             parallel_calls: Vec::new(),
+            worker_operations: HashMap::new(),
+            worker_edges: HashMap::new(),
+            worker_calls: Vec::new(),
+            constructor_spans: HashMap::new(),
+            pipeline_lambdas: HashSet::new(),
+            pipeline_depth: 0,
             protected_cleanup_calls: Vec::new(),
             thread_run_callables: Vec::new(),
             thread_run_calls: HashSet::new(),
@@ -5155,16 +5183,23 @@ impl<'a> Checker<'a> {
         }
     }
 
-    fn validate_thread_run_effects(&mut self, summaries: &HashMap<Span, EffectSummary>) {
+    fn validate_thread_run_effects(
+        &mut self,
+        summaries: &HashMap<Span, EffectSummary>,
+        worker_reach: &HashMap<Span, String>,
+    ) {
         for (callable_span, summary_span) in std::mem::take(&mut self.thread_run_callables) {
             let effects = summary_span.and_then(|span| summaries.get(&span).copied());
-            if effects.is_none_or(|effects| {
-                !effects.complete
-                    || effects.may_suspend
-                    || effects.may_block
-                    || effects.may_spawn
-                    || effects.uses_channel
-            }) {
+            let reaches = summary_span.is_some_and(|span| worker_reach.contains_key(&span));
+            if reaches
+                || effects.is_none_or(|effects| {
+                    !effects.complete
+                        || effects.may_suspend
+                        || effects.may_block
+                        || effects.may_spawn
+                        || effects.uses_channel
+                })
+            {
                 self.error(
                     codes::THREAD_RUN_UNSUPPORTED_EFFECT,
                     callable_span,
@@ -5185,6 +5220,7 @@ impl<'a> Checker<'a> {
         if self.parallel_depth > 0 {
             self.parallel_calls.push((call_span, Some(target)));
         }
+        self.record_worker_call(call_span, WorkerCallee::Function(target));
         if let Some(caller) = self.current_function {
             self.direct_function_calls
                 .entry(caller)
@@ -5566,9 +5602,13 @@ impl<'a> Checker<'a> {
 
         let suspend_summaries = self.build_suspend_summaries(program);
         let callable_capability_effects = self.build_capability_summaries(program);
+        let worker_reach = self.build_worker_reach();
+        let reported = self.validate_worker_calls(program, &worker_reach);
+        self.parallel_calls
+            .retain(|(span, _)| !reported.contains(span));
         self.validate_parallel_call_effects(&suspend_summaries);
         self.validate_protected_cleanup_effects(&suspend_summaries);
-        self.validate_thread_run_effects(&suspend_summaries);
+        self.validate_thread_run_effects(&suspend_summaries, &worker_reach);
         self.validate_mutex_callback_effects(&suspend_summaries);
         self.validate_strict_flow(program);
         self.warn_uncalled_main(program);
@@ -14722,6 +14762,10 @@ impl<'a> Checker<'a> {
 
         for (constructor_index, constructor) in decl.constructors.iter().enumerate() {
             self.in_constructor = true;
+            self.constructor_spans
+                .entry(id as u32)
+                .or_default()
+                .push(constructor.span);
             let outer_pending = std::mem::take(&mut self.pending_throws);
             self.current_throws = self.classes[id]
                 .constructor_throws
@@ -21091,7 +21135,7 @@ impl<'a> Checker<'a> {
     fn check_concurrent(&mut self, scope: &ConcurrentBlock) -> bool {
         self.mark_may_suspend();
         self.mark_may_spawn();
-        self.reject_in_parallel_region(scope.span, "`concurrent {}`");
+        self.reject_worker_operation(scope.span, "`concurrent {}`");
         self.concurrent_depth += 1;
         self.scopes.push();
 
@@ -22646,6 +22690,243 @@ impl<'a> Checker<'a> {
                 _ => {}
             }
         }
+    }
+
+    /// Rejects an operation that needs a task, written where a worker thread
+    /// runs it, and records that the enclosing callable performs it.
+    fn reject_worker_operation(&mut self, span: Span, operation: &str) {
+        if let Some(function) = self.current_function {
+            self.worker_operations
+                .entry(function)
+                .or_insert_with(|| operation.to_string());
+        }
+        if self.parallel_depth > 0 {
+            self.reject_in_parallel_region(span, operation);
+        } else if self.pipeline_depth > 0 {
+            self.error(
+                codes::PARALLEL_REGION_IO,
+                span,
+                format!("a `.parallel` callback cannot use {operation}"),
+                "the callback runs on the worker pool, whose threads have no task",
+                Some("do it before or after the pipeline".into()),
+            );
+        }
+    }
+
+    fn record_worker_call(&mut self, call_span: Span, callee: WorkerCallee) {
+        if self.parallel_depth > 0 || self.pipeline_depth > 0 {
+            self.worker_calls.push((call_span, callee.clone()));
+        }
+        if let Some(caller) = self.current_function {
+            self.worker_edges.entry(caller).or_default().push(callee);
+        }
+    }
+
+    /// Marks the callbacks of a `.parallel` pipeline stage as code that runs on
+    /// the worker pool.
+    fn note_pipeline_callbacks(&mut self, call: &CallExpr, field: &FieldExpr) {
+        if !matches!(
+            field.name.name.as_str(),
+            "map" | "filter" | "for_each" | "reduce"
+        ) || !self.sequence_receiver_is_parallel(&field.object)
+        {
+            return;
+        }
+        for arg in &call.args {
+            match &arg.value {
+                Expr::Lambda(lambda) => {
+                    self.pipeline_lambdas.insert(lambda.span);
+                }
+                Expr::Path(path) if self.scopes.lookup(&path.name).is_none() => {
+                    let declared = self.resolved_name(&path.name, path.span);
+                    if let Some(signature) = self.functions.get(&declared) {
+                        let target = WorkerCallee::Function(signature.span);
+                        self.worker_calls.push((path.span, target));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Every callable that performs, itself or through what it calls, an
+    /// operation a worker thread cannot, with that operation.
+    fn build_worker_reach(&self) -> HashMap<Span, String> {
+        let mut reach = self.worker_operations.clone();
+        let mut edges: HashMap<Span, Vec<Span>> = HashMap::new();
+        for (caller, targets) in &self.direct_function_calls {
+            edges.entry(*caller).or_default().extend(targets);
+        }
+        for (caller, callees) in &self.worker_edges {
+            let targets = edges.entry(*caller).or_default();
+            for callee in callees {
+                targets.extend(self.worker_targets(callee));
+            }
+        }
+        // Built-in members share an empty span: it names no body.
+        for targets in edges.values_mut() {
+            targets.retain(|target| *target != Span::new(0, 0));
+        }
+        reach.retain(|callable, _| *callable != Span::new(0, 0));
+        loop {
+            let found: Vec<(Span, String)> = edges
+                .iter()
+                .filter(|(caller, _)| !reach.contains_key(caller))
+                .filter_map(|(caller, targets)| {
+                    // The least operation, so the report does not depend on
+                    // the order of a set.
+                    let operation = targets.iter().filter_map(|t| reach.get(t)).min()?;
+                    Some((*caller, operation.clone()))
+                })
+                .collect();
+            if found.is_empty() {
+                return reach;
+            }
+            reach.extend(found);
+        }
+    }
+
+    /// The bodies a call may run.
+    fn worker_targets(&self, callee: &WorkerCallee) -> Vec<Span> {
+        match callee {
+            WorkerCallee::Function(span) => vec![
+                self.callable_span_by_declaration
+                    .get(span)
+                    .copied()
+                    .unwrap_or(*span),
+            ],
+            WorkerCallee::Construct(class) => {
+                let mut targets = Vec::new();
+                let mut next = Some(*class);
+                while let Some(id) = next {
+                    targets.extend(self.constructor_spans.get(&id).into_iter().flatten());
+                    next = self.classes.get(id as usize).and_then(|c| c.base);
+                }
+                targets
+            }
+            WorkerCallee::Method { receiver, method } => {
+                let roots = self.nominal_bases(*receiver);
+                if roots.is_empty() {
+                    return Vec::new();
+                }
+                (0..self.classes.len())
+                    .filter_map(|id| {
+                        let found = self.classes[id].method(method)?;
+                        self.derives_from(id as u32, &roots).then(|| {
+                            self.callable_span_by_declaration
+                                .get(&found.span)
+                                .copied()
+                                .unwrap_or(found.span)
+                        })
+                    })
+                    .collect()
+            }
+        }
+    }
+
+    /// The classes and contracts a receiver of this type is known to be one of.
+    fn nominal_bases(&self, base: Base) -> Vec<Base> {
+        match base {
+            Base::Class(_) | Base::Contract(_) => vec![base],
+            Base::Instance(id) => vec![Base::Class(self.generic_instances[id as usize].class)],
+            Base::ContractInstance(id) => vec![Base::Contract(
+                self.contract_instances[id as usize].contract,
+            )],
+            Base::Param(id) => self
+                .type_params
+                .get(id as usize)
+                .into_iter()
+                .flat_map(|param| param.constraints.iter())
+                .flat_map(|constraint| self.nominal_bases(constraint.base))
+                .collect(),
+            Base::Union(id) => self
+                .unions
+                .get(id as usize)
+                .into_iter()
+                .flatten()
+                .flat_map(|member| self.nominal_bases(*member))
+                .collect(),
+            Base::Intersection(id) => self
+                .intersections
+                .get(id as usize)
+                .into_iter()
+                .flatten()
+                .flat_map(|member| self.nominal_bases(*member))
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    fn derives_from(&self, id: u32, roots: &[Base]) -> bool {
+        let class = &self.classes[id as usize];
+        roots.iter().any(|root| match root {
+            Base::Contract(contract) => class.contracts.contains(contract),
+            Base::Class(wanted) => {
+                let mut next = Some(id);
+                while let Some(current) = next {
+                    if current == *wanted {
+                        return true;
+                    }
+                    next = self.classes[current as usize].base;
+                }
+                class.abstract_bases.contains(wanted)
+            }
+            _ => false,
+        })
+    }
+
+    /// Reports the calls on a worker thread that reach an operation it cannot
+    /// perform, and answers where it did.
+    fn validate_worker_calls(
+        &mut self,
+        program: &Program,
+        reach: &HashMap<Span, String>,
+    ) -> HashSet<Span> {
+        fn class_names(class: &zirk_ast::ClassDecl, names: &mut HashMap<Span, String>) {
+            for method in &class.methods {
+                names.insert(
+                    method.span,
+                    format!("{}.{}", class.name.name, method.name.name),
+                );
+            }
+            for constructor in &class.constructors {
+                names.insert(constructor.span, format!("{}.construct", class.name.name));
+            }
+            for nested in &class.nested {
+                class_names(nested, names);
+            }
+        }
+        let mut names = HashMap::new();
+        for function in &program.functions {
+            names.insert(function.name.span, function.name.name.clone());
+        }
+        for class in &program.classes {
+            class_names(class, &mut names);
+        }
+        let mut reported = HashSet::new();
+        for (span, callee) in std::mem::take(&mut self.worker_calls) {
+            let found = self.worker_targets(&callee).into_iter().find_map(|target| {
+                let operation = reach.get(&target)?;
+                let name = names
+                    .get(&target)
+                    .map_or_else(|| "a lambda".to_string(), |name| format!("`{name}`"));
+                Some((name, operation.clone()))
+            });
+            let Some((name, operation)) = found else {
+                continue;
+            };
+            if !reported.insert(span) {
+                continue;
+            }
+            self.error(
+                codes::PARALLEL_REGION_IO,
+                span,
+                format!("{name} reaches {operation}, which a worker thread cannot do"),
+                "this call runs on the worker pool, whose threads have no task",
+                Some("move the call outside the parallel code".into()),
+            );
+        }
+        reported
     }
 
     /// Rejects `construct_name` when it is reached inside a `parallel`
@@ -25861,6 +26142,16 @@ impl<'a> Checker<'a> {
                     ty = expected.unwrap_or(ty);
                 }
                 self.reject_adapter_mutex_captures(e);
+                if let Some(caller) = self.current_function {
+                    for argument in &e.args {
+                        if let Expr::Lambda(lambda) = &argument.value {
+                            self.worker_edges
+                                .entry(caller)
+                                .or_default()
+                                .push(WorkerCallee::Function(lambda.span));
+                        }
+                    }
+                }
                 // Calls may retain or mutate values passed across the call
                 // boundary. Invalidate only paths that actually escape into
                 // the call; unrelated locals keep their refinements.
@@ -26247,9 +26538,9 @@ impl<'a> Checker<'a> {
     fn check_spawn(&mut self, expr: &SpawnExpr) -> Type {
         self.mark_may_suspend();
         self.mark_may_spawn();
+        self.reject_worker_operation(expr.span, "`spawn`");
         let enclosing_function = self.current_function.replace(expr.span);
         self.callable_spans.insert(expr.span);
-        self.reject_in_parallel_region(expr.span, "`spawn`");
         self.require_scope(expr.span, "`spawn`");
 
         let enclosing_return = self.current_return;
@@ -32073,12 +32364,16 @@ impl<'a> Checker<'a> {
             return Type::BOOLEAN;
         }
 
-        if matches!(object.base, Base::Channel(_)) && !object.nullable {
-            match member.name.as_str() {
-                "is_closed" => return Type::BOOLEAN,
-                "length" | "capacity" => return Type::INT32,
-                _ => {}
-            }
+        if matches!(object.base, Base::Channel(_))
+            && !object.nullable
+            && matches!(member.name.as_str(), "is_closed" | "length" | "capacity")
+        {
+            self.reject_worker_operation(member.span, "channel operations");
+            return if member.name == "is_closed" {
+                Type::BOOLEAN
+            } else {
+                Type::INT32
+            };
         }
 
         // `.is_null` (roadmap Phase 4e): the one `Pointer<T>` operation that
@@ -33729,6 +34024,8 @@ impl<'a> Checker<'a> {
     }
 
     fn check_lambda(&mut self, expr: &LambdaExpr) -> Type {
+        let pipeline = u32::from(self.pipeline_lambdas.contains(&expr.span));
+        self.pipeline_depth += pipeline;
         let enclosing_function = self.current_function.replace(expr.span);
         self.lambda_depth += 1;
         // The body runs when it is called, not inside the block or the top
@@ -33955,6 +34252,7 @@ impl<'a> Checker<'a> {
         }
 
         self.current_function = enclosing_function;
+        self.pipeline_depth -= pipeline;
         self.lambda_depth -= 1;
         self.concurrent_depth = outer_concurrent;
         self.branch_bodies = outer_bodies;
@@ -34655,7 +34953,7 @@ impl<'a> Checker<'a> {
             match field.name.name.as_str() {
                 "wait" => {
                     self.mark_may_suspend();
-                    self.reject_in_parallel_region(expr.span, "job waits");
+                    self.reject_worker_operation(expr.span, "job waits");
                     if !expr.args.is_empty() {
                         self.error(
                             codes::WRONG_ARGUMENT_COUNT,
@@ -34675,7 +34973,7 @@ impl<'a> Checker<'a> {
                     return result;
                 }
                 "cancel" => {
-                    self.reject_in_parallel_region(expr.span, "job cancellation");
+                    self.reject_worker_operation(expr.span, "job cancellation");
                     if !expr.args.is_empty() {
                         self.error(
                             codes::WRONG_ARGUMENT_COUNT,
@@ -34707,6 +35005,13 @@ impl<'a> Checker<'a> {
         if self.parallel_depth > 0 {
             self.parallel_calls.push((expr.span, None));
         }
+        self.record_worker_call(
+            expr.span,
+            WorkerCallee::Method {
+                receiver: object.base,
+                method: field.name.name.clone(),
+            },
+        );
 
         if let Base::Class(id) = object.base {
             // `.clone()` (roadmap Phase 4e, `fase-4e-clone`, design D1/D4):
@@ -35451,6 +35756,7 @@ impl<'a> Checker<'a> {
         // are registered under qualified/mangled names the written callee
         // does not carry, so lowering cannot rediscover this lookup.
         self.resolved_constructions.insert(expr.span, id);
+        self.record_worker_call(expr.span, WorkerCallee::Construct(id));
 
         let class = &self.classes[id as usize];
         let class_name = class.name.clone();
@@ -36664,7 +36970,7 @@ impl<'a> Checker<'a> {
         } else {
             self.mark_may_spawn();
         }
-        self.reject_in_parallel_region(expr.span, &format!("`Timer.{}`", field.name.name));
+        self.reject_worker_operation(expr.span, &format!("`Timer.{}`", field.name.name));
         if field.name.name != "sleep" {
             self.task_starts.insert(expr.span, true);
             self.require_scope(expr.span, &format!("`Timer.{}`", field.name.name));
@@ -36900,6 +37206,7 @@ impl<'a> Checker<'a> {
         } else {
             "Concurrent.each"
         };
+        self.reject_worker_operation(expr.span, &format!("`{api}`"));
         if !(2..=3).contains(&expr.args.len())
             || expr
                 .args
@@ -37085,6 +37392,7 @@ impl<'a> Checker<'a> {
         expr: &CallExpr,
         in_settled: bool,
     ) -> (Type, Vec<Span>, bool) {
+        self.reject_worker_operation(expr.span, "`Concurrent.of`");
         self.task_starts.insert(expr.span, false);
         let mut valid = true;
         if !(2..=8).contains(&expr.args.len())
@@ -37621,6 +37929,7 @@ impl<'a> Checker<'a> {
             _ => return None,
         }
         .unwrap_or(Type::UNKNOWN);
+        self.note_pipeline_callbacks(expr, field);
 
         if matches!(
             (object.base, field.name.name.as_str()),
@@ -38224,6 +38533,7 @@ impl<'a> Checker<'a> {
         let Base::Range(id) = object.base else {
             return None;
         };
+        self.note_pipeline_callbacks(expr, field);
         let element = self
             .range_types
             .get(id as usize)
@@ -38699,7 +39009,7 @@ impl<'a> Checker<'a> {
             return None;
         };
         self.mark_uses_channel();
-        self.reject_in_parallel_region(expr.span, "channel operations");
+        self.reject_worker_operation(expr.span, "channel operations");
         if matches!(field.name.name.as_str(), "send" | "receive") {
             self.mark_may_suspend();
         }

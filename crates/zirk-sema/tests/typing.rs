@@ -15311,3 +15311,102 @@ fn an_optional_function_type_is_rejected_by_the_checker() {
         "{output}"
     );
 }
+
+/// Every way code on a worker thread reaches an operation that needs a task.
+#[test]
+fn parallel_code_follows_its_calls_to_operations_that_need_a_task() {
+    let channel_helper = "fn put(channel: Channel<Int32>): Int32 { _ = channel.try_send(1); return 1; }\n\
+         fn relay(channel: Channel<Int32>): Int32 { return put(channel); }\n";
+    let dynamic = "contract Sink { put(): Int32; }\n\
+         class Feeder implements Sink {\n\
+             channel: Channel<Int32>;\n\
+             construct(channel: Channel<Int32>) { this.channel = channel; }\n\
+             put(): Int32 { this.channel.close(); return 1; }\n\
+         }\n\
+         fn through(sink: Sink): Int32 { return sink.put(); }\n\
+         fn bounded<T from Sink>(sink: T): Int32 { return sink.put(); }\n";
+    let built = "class Closer {\n\
+             construct(channel: Channel<Int32>) { channel.close(); }\n\
+         }\n\
+         fn build(channel: Channel<Int32>): Int32 { inmut closer = Closer(channel); return 1; }\n";
+    let program = |declarations: &str, region: &str| {
+        format!(
+            "{declarations}\
+             fn main(): Void {{\n\
+                 mut channel: Channel<Int32> = Channel(1);\n\
+                 inmut::strict input: List<Int32> = [1, 2];\n\
+                 {region}\n\
+             }}"
+        )
+    };
+    for (declarations, region, reaches) in [
+        (
+            channel_helper,
+            "parallel { for v in input { _ = relay(channel); } }",
+            "`relay` reaches channel operations",
+        ),
+        (
+            channel_helper,
+            "inmut mapped = input.parallel.map((v: Int32): Int32 => relay(channel));",
+            "`relay` reaches channel operations",
+        ),
+        (
+            channel_helper,
+            "inmut mapped = Parallel.each(input, (v: Int32): Int32 => put(channel));",
+            "`put` reaches channel operations",
+        ),
+        (
+            dynamic,
+            "inmut mapped = input.parallel.map((v: Int32): Int32 => through(Feeder(channel)));",
+            "`through` reaches channel operations",
+        ),
+        (
+            dynamic,
+            "inmut mapped = input.parallel.map((v: Int32): Int32 => bounded(Feeder(channel)));",
+            "`bounded` reaches channel operations",
+        ),
+        (
+            built,
+            "inmut mapped = input.parallel.map((v: Int32): Int32 => build(channel));",
+            "`build` reaches channel operations",
+        ),
+        (
+            "fn nap(v: Int32): Int32 { Timer.sleep(1ms); return v; }\n",
+            "inmut mapped = input.parallel.map(nap);",
+            "`nap` reaches `Timer.sleep`",
+        ),
+        (
+            "fn size(channel: Channel<Int32>): Int32 { return channel.length; }\n",
+            "inmut mapped = input.parallel.filter((v: Int32): Boolean => size(channel) > v);",
+            "`size` reaches channel operations",
+        ),
+        (
+            "fn each(channel: Channel<Int32>): Int32 {\n\
+                 inmut values: List<Int32> = [1];\n\
+                 values.for_each((v: Int32): Void => { _ = channel.try_send(v); });\n\
+                 return 0;\n\
+             }\n",
+            "inmut mapped = input.parallel.map((v: Int32): Int32 => each(channel));",
+            "`each` reaches channel operations",
+        ),
+        (
+            "",
+            "inmut mapped = input.parallel.map((v: Int32): Boolean => channel.try_receive() == null);",
+            "a `.parallel` callback cannot use channel operations",
+        ),
+    ] {
+        let output = rejected(&program(declarations, region));
+        assert!(
+            output.contains(codes::PARALLEL_REGION_IO.as_str()) && output.contains(reaches),
+            "{region}: {output}"
+        );
+    }
+
+    // What touches no task passes, next to helpers that do.
+    accepted(&program(
+        &format!("{channel_helper}fn double(v: Int32): Int32 {{ return v * 2; }}\n"),
+        "inmut mapped = input.parallel.map(double);\n\
+         inmut again = input.parallel.map((v: Int32): Int32 => double(v));\n\
+         _ = relay(channel);",
+    ));
+}

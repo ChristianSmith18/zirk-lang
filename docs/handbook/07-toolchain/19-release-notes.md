@@ -54,6 +54,9 @@ Concurrency:
 - What a `parallel` region, a `.parallel` operation, `Parallel.each`, or
   `Thread.run` captures is immutable inside it. Plain lists and texts need no
   annotation: only a write that another task could observe is an error.
+- The functions, methods, and callbacks that a `parallel` region, a `.parallel`
+  operation, `Parallel.each`, or `Thread.run` calls follow the rules of code
+  written there. Channel operations, waits, and `spawn` need a task.
 - `parallel` and `concurrent` are accepted as file-level statements.
 - `Mutex` and `RwLock` may cross `spawn`, not `Thread.run` or `parallel`.
 - `Timer.after` and `Timer.every`, like `spawn`, are written inside a
