@@ -8,6 +8,9 @@
 //! by zero or an invalid state never become undefined behaviour. These handlers
 //! are what keeps that promise.
 
+use std::cell::Cell;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use crate::io;
 
 /// Exit code for an unrecoverable failure.
@@ -17,6 +20,7 @@ use crate::io;
 const FATAL_EXIT_CODE: i32 = 70;
 
 pub(crate) fn fatal(reason: &str) -> ! {
+    report_once();
     // What the program printed comes before the report of why it stopped.
     io::flush_stdout_at_exit();
     // Before the diagnostic, so it is printed on an ordinary screen.
@@ -31,6 +35,20 @@ pub(crate) fn fatal(reason: &str) -> ! {
     // The streams are flushed before terminating so the diagnostic is not lost.
     io::flush();
     std::process::exit(FATAL_EXIT_CODE);
+}
+
+/// Lets one thread report: `parallel` workers often fail the same way at once,
+/// and the program ends with the first. The others wait for that exit.
+fn report_once() {
+    static REPORTED: AtomicBool = AtomicBool::new(false);
+    thread_local! {
+        static REPORTING: Cell<bool> = const { Cell::new(false) };
+    }
+    if !REPORTING.replace(true) && REPORTED.swap(true, Ordering::SeqCst) {
+        loop {
+            std::thread::park();
+        }
+    }
 }
 
 /// Reports an arithmetic overflow and terminates.
