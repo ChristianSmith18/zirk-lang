@@ -1,0 +1,26 @@
+import { stdout } from std.io;
+
+class Failure implements Throwable {
+    inmut label: String;
+    construct(label: String) { this.label = label; }
+    message(): String { return this.label; }
+    code(): String { return "FAILURE"; }
+    cause(): Error? { return null; }
+    stack_trace(): StackTrace { return StackTrace(); }
+}
+
+fn report(error: Throwable): Void {
+    stdout.println(error.message());
+}
+
+fn refuse(context: ServiceContext): Void throws Failure {
+    throw Failure("failed before ready");
+}
+
+fn main(): Void {
+    App.on_background_error = report;
+    application.spawn_service(refuse);
+    Timer.sleep(20ms);
+}
+
+main();

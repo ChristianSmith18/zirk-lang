@@ -3081,6 +3081,32 @@ fn lower_reporting(program: &ast::Program, checked: &CheckedProgram, report: boo
         module.functions.extend(lifted);
     }
 
+    // A service that returns by itself raises like one that throws.
+    if let Some(native) = checked.native_exceptions
+        && module
+            .functions
+            .iter()
+            .flat_map(|function| &function.blocks)
+            .flat_map(|block| &block.instructions)
+            .any(|inst| matches!(inst.kind, InstKind::ServiceStart { .. }))
+    {
+        for (message, name) in [
+            (
+                "service returned before it was ready",
+                crate::SERVICE_RETURNED_EARLY,
+            ),
+            (
+                "service returned after it was ready",
+                crate::SERVICE_RETURNED,
+            ),
+        ] {
+            module.native_raisers.insert(
+                (native.service_lifecycle_error, message.to_string()),
+                name.to_string(),
+            );
+        }
+    }
+
     for ((class_id, message), name) in std::mem::take(&mut module.native_raisers) {
         let lowering = FunctionLowering::new(
             &mut module,

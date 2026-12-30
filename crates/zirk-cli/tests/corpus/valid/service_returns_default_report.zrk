@@ -1,0 +1,12 @@
+import { stdout } from std.io;
+
+fn quit(context: ServiceContext): Void {
+    context.ready();
+}
+
+fn main(): Void {
+    application.spawn_service(quit);
+    Timer.sleep(20ms);
+}
+
+main();

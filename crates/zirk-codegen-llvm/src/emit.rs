@@ -2256,6 +2256,15 @@ fn emit_c_entrypoint<'ctx>(
     builder
         .build_call(runtime.init, &[], "")
         .expect("call to the runtime initializer");
+    let describe = failure_report_thunk(context, builder, llvm, runtime, report);
+    builder.position_at_end(entry);
+    builder
+        .build_call(
+            runtime.set_failure_report,
+            &[describe.as_global_value().as_pointer_value().into()],
+            "",
+        )
+        .expect("call registering the failure report");
     for (elements, name, register) in [
         (
             &module.list_types,
@@ -2294,6 +2303,39 @@ fn emit_c_entrypoint<'ctx>(
     builder
         .build_return(Some(&i32_type.const_int(0, false)))
         .expect("exit code");
+}
+
+/// Words a Throwable no handler takes as `main`'s own would be.
+fn failure_report_thunk<'ctx>(
+    context: &'ctx Context,
+    builder: &Builder<'ctx>,
+    llvm: &LlvmModule<'ctx>,
+    runtime: &runtime::Runtime<'ctx>,
+    report: FunctionValue<'ctx>,
+) -> FunctionValue<'ctx> {
+    let ptr = context.ptr_type(AddressSpace::default());
+    let thunk = llvm.add_function(
+        "zk.failure_report",
+        ptr.fn_type(&[ptr.into()], false),
+        Some(Linkage::Internal),
+    );
+    set_uwtable(context, thunk);
+    let entry = context.append_basic_block(thunk, "entry");
+    builder.position_at_end(entry);
+    let throwable = thunk.get_nth_param(0).expect("Throwable");
+    builder
+        .build_call(runtime.throw, &[throwable.into()], "")
+        .expect("call making the exception pending");
+    let line = builder
+        .build_call(report, &[], "")
+        .expect("call to the report of the exception")
+        .try_as_basic_value()
+        .basic()
+        .expect("the report answers a String");
+    builder
+        .build_return(Some(&line))
+        .expect("return of the report");
+    thunk
 }
 
 /// The body of the root task: `zirk_main`, then the report of what escaped
@@ -6009,11 +6051,69 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
             .build_return(Some(&i64_type.const_int(1, false)))
             .expect("return failed service status");
         self.builder.position_at_end(returned);
+        self.raise_unasked_service_return(thunk, failed);
         self.builder
             .build_return(Some(&i64_type.const_zero()))
             .expect("return successful service status");
         self.builder.position_at_end(resume);
         thunk
+    }
+
+    /// Branches to `failed`, with an exception pending, when the callback
+    /// that returned was not being stopped. Leaves the builder where it was.
+    fn raise_unasked_service_return(
+        &self,
+        thunk: FunctionValue<'ctx>,
+        failed: inkwell::basic_block::BasicBlock<'ctx>,
+    ) {
+        // A package prefixes the names of its functions.
+        let raiser = |suffix: &str| {
+            self.functions
+                .iter()
+                .find(|(name, _)| name.ends_with(suffix))
+                .map(|(_, function)| *function)
+        };
+        let (Some(early), Some(late)) = (
+            raiser(ir::SERVICE_RETURNED_EARLY),
+            raiser(ir::SERVICE_RETURNED),
+        ) else {
+            return;
+        };
+        let why = self
+            .builder
+            .build_call(self.runtime.service_returned_current, &[], "why_returned")
+            .expect("zirk_rt_service_returned_current")
+            .try_as_basic_value()
+            .basic()
+            .expect("service return reason")
+            .into_int_value();
+        let asked = self.context.append_basic_block(thunk, "asked");
+        let i32_type = self.context.i32_type();
+        let mut cases = Vec::new();
+        for (code, name, raise) in [(1, "early", early), (2, "late", late)] {
+            let block = self.context.append_basic_block(thunk, name);
+            cases.push((i32_type.const_int(code, false), block, raise));
+        }
+        self.builder
+            .build_switch(
+                why,
+                asked,
+                &cases
+                    .iter()
+                    .map(|&(code, block, _)| (code, block))
+                    .collect::<Vec<_>>(),
+            )
+            .expect("switch on the service return reason");
+        for (_, block, raise) in cases {
+            self.builder.position_at_end(block);
+            self.builder
+                .build_call(raise, &[], "")
+                .expect("call raising the lifecycle failure");
+            self.builder
+                .build_unconditional_branch(failed)
+                .expect("branch to the failure");
+        }
+        self.builder.position_at_end(asked);
     }
 
     /// Builds a C ABI adapter for one verified zero-argument callable. The
