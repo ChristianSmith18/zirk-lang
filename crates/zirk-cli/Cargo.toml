@@ -45,7 +45,7 @@ http.workspace = true
 # uses: registries trust the platform store or explicitly configured roots.
 # `_ring` is the crypto provider that feature selects; the exact pin covers it.
 ureq = { version = "=3.5.0", default-features = false, features = ["rustls-no-provider", "_ring", "platform-verifier"] }
-signal-hook = "0.3"
+signal-hook = "0.4"
 
 [dev-dependencies]
 bytes = "1"
@@ -62,7 +62,7 @@ tokio-tungstenite.workspace = true
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Threading"] }
 
 [target.'cfg(unix)'.dependencies]
-nix = { version = "0.29", features = ["signal", "process"] }
+nix = { version = "0.31", features = ["signal", "process"] }
 libc = "0.2"
 cap-fs-ext.workspace = true
 cap-std.workspace = true
