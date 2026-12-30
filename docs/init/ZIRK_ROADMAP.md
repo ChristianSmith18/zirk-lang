@@ -543,38 +543,9 @@ available and validated through compiled Zirk code; its parser retains bounded
 state and closes the response on EOF, cancellation, or error. The feature status
 catalog and module handbook chapters track the verified subset and current gaps.
 
-Current target evidence (2026-10-18): the full compiled-Zirk CLI E2E suite passes
-155/155 on native macOS ARM64 and 155/155 on Linux ARM64 Docker on the
-immediately preceding source revision. The subsequent typed `Env.get_or<T>`
-evidence is historical: that API was removed by `contextual-result-value-projection`
-and does not validate the current source. The focused signed approval E2E passes
-after rebuilding the runtime static archive, and the fail-closed environment
-E2E passes. A focused parity case confirms Result projection across native LLVM
-and the browser interpreter. Linux/Windows native parity remains unverified;
-the full current-source `cargo test -p zirk-cli` run was interrupted after
-producing no output for several minutes and remains inconclusive.
-The earlier Linux run was rebuilt with the current runtime archive and included
-the QUERY wildcard rejection and structured runtime-diagnostic cases. The combined native
-macOS runtime/runtime-core package run passes 1,019 tests with 12 ignored across
-28 suites. On Linux ARM64 Docker, runtime passes 498/3 ignored and runtime-core
-163/1 ignored; all package integration targets and doc tests exit successfully,
-including 309 passing optimization-benchmark tests. The reusable-client redirect
-matrix checks JSON, bytes, form, multipart, and deterministic stream replay across
-301/302/307/308, 303 handling, cross-origin credential stripping, and SameOrigin
-behavior. The updated IPv4/IPv6 IANA hostname-address policy matrix also passes
-on Linux x86_64 Docker emulation. Windows runtime-core and frontend CLI test
-targets compile through `cargo xwin`, but Windows execution remains unverified.
-Docker execution does not count as native Linux x86_64 evidence. The full native
-target gate remains open.
-The latest native macOS ARM64 full-workspace rerun passes 2,791 tests with 16
-ignored across 75 suites; this count supersedes earlier same-day workspace
-totals in the task log. Windows remains compile-only, and native Linux x86_64
-execution remains unverified.
-
-The current Linux x86_64 Docker-emulated run passes the CLI end-to-end suite
-155/155 (834.21 seconds), `zirk-runtime` 498 tests with 3 ignored, and
-`zirk-runtime-core` 164 tests with 1 ignored. This is an emulated target run;
-native Linux x86_64 execution and Windows execution remain unverified.
+The [feature status catalog](ZIRK_FEATURE_STATUS.md) names the tests behind each
+capability. A result counts for a target only when the tests ran on it: code that
+was only compiled for Windows, or that ran under emulation, does not count.
 
 Two families in this phase are **not** ordinary library objects, and the
 distinction changes who implements them:

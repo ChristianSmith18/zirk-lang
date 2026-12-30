@@ -8222,7 +8222,8 @@ fn bundled_http1_server_interoperates_with_independent_hyper_peer() {
         format!(
             r#"import {{ HTTPError, HTTPMethod, HTTPNext, HTTPRequest, HTTPResponse, HTTPRouteHandler, HTTPRouteParameters, HTTPRouter, HTTPServer }} from std.http;
 import {{ stdout }} from std.io;
-fn reply(_request: HTTPRequest, _parameters: HTTPRouteParameters): HTTPResponse {{
+fn reply(request: HTTPRequest, _parameters: HTTPRouteParameters): HTTPResponse {{
+    stdout.println(request);
     return HTTPResponse.from_text(200, "zirk-http1-server");
 }}
 fn main(): Void {{
@@ -8280,7 +8281,7 @@ fn main(): Void {{
             let driver = tokio::spawn(connection);
             let request = hyper::Request::builder()
                 .method(hyper::Method::GET)
-                .uri(format!("http://{address}/interop"))
+                .uri(format!("http://{address}/interop?token=hidden"))
                 .body(http_body_util::Empty::<bytes::Bytes>::new())
                 .map_err(|error| error.to_string())?;
             let response = sender
@@ -8312,7 +8313,7 @@ fn main(): Void {{
     );
     assert_eq!(
         normalize(&String::from_utf8_lossy(&output.stdout)),
-        "served\n"
+        "HTTPRequest(method: GET, target: /interop?redacted)\nserved\n"
     );
 }
 

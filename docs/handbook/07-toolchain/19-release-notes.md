@@ -67,11 +67,16 @@ Commands and permissions:
   them from `std.io::stdout`.
 - A second interrupt ends a program that is still shutting down.
 - Programs for macOS on ARM need an M1 or later.
+- `zirk package create` and `zirk publish` warn about a dependency named by a
+  path, which does not travel with the package.
+- A `.zpkg` built by an earlier version is refused; build the package again.
 
 ### Added
 
 - `std.process`, `std.sync`, `std.system`, `std.testing` with `zirk test` and
   `zirk bench`, and type identity in `std.reflect`.
+- Printing a URL, an HTTP request, or a response leaves out its query values,
+  user information, headers, and body.
 - Lazy iterators and the full sequence, set, and map operations. An `Array`,
   `List`, `Range`, or `Iterator` is accepted where `Iterable<T>` is expected, and
   a generic class may hold `Array`, `List`, `Set`, and `Map` fields of its type

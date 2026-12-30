@@ -15083,3 +15083,18 @@ fn an_object_literal_provides_what_the_contract_extends() {
         "{output}"
     );
 }
+
+#[test]
+fn a_choice_between_a_function_and_null_is_rejected() {
+    for body in [
+        "inmut f = true ? ((x: Int32): Int32 => x) : null;",
+        "inmut f = if true { (x: Int32): Int32 => x; } else { null; };",
+        "inmut f = match 1 { 1 => (x: Int32): Int32 => x, _ => null };",
+    ] {
+        let report = rejected(&in_main(body));
+        assert!(
+            report.contains("a function cannot be `null`"),
+            "{body}: {report}"
+        );
+    }
+}

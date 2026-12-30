@@ -796,7 +796,7 @@ pub(crate) fn load_portable_package_links(
             .map_err(|error| format!("portable API for `{package_name}` is invalid: {error}"))?;
         let manifest = crate::project::read_manifest(&package_root.join(".zkinit"))
             .map_err(|error| format!("manifest for `{package_name}` is invalid: {error}"))?;
-        if envelope.schema_version != 1
+        if envelope.schema_version != zirk_package_core::PORTABLE_IR_SCHEMA_VERSION
             || api.schema_version != 1
             || envelope.package != *package_name
             || api.package != *package_name

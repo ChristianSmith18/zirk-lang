@@ -72,7 +72,7 @@ Every implementation task includes a regression test that fails without the chan
 - [x] 8.10 Honor `?` on built-in generic types such as `List<Int32>?` and `Tuple<..>?` instead of dropping it; verify assignment, narrowing, and rejection of unhandled null.
 - [x] 8.11 Accept `Int64` literal patterns beyond the `Int32` range and bare literals inside variant payloads, reject adjacent string literals in an expression, and stop the cascading E0415 after a wrong-arity tuple pattern; verify each with a check test.
 - [x] 8.12 Reconcile the `#override to_string` diagnostics for `Printable` classes and the printing of `Dynamic` values with the string-rendering specification.
-- [ ] 8.13 Verify the demo 60 consumer with a locally published, signed package.
+- [x] 8.13 Verify the demo 60 consumer with a locally published, signed package.
 - [x] 8.14 Compile a `Void` static method called as a statement, in functions, loops, and `match` arms; verify native and interpreted runs.
 - [x] 8.15 Unwrap the receiver when `?.` reads a property of a runtime type, for every temporal type and for null and non-null values; verify the result and that no program passes a nullable value where the runtime expects the bare one.
 - [x] 8.16 Recognize the library contracts `JSONCodec`, `EnvironmentParsable`, and `Stringifiable` by package identity instead of by name, and isolate clashing names in precompiled packages; verify a program that declares its own contract with each name.
@@ -133,7 +133,7 @@ Every implementation task includes a regression test that fails without the chan
 - [x] 8.71 Report an unknown member on a `spawn` binding instead of failing inside the checker.
 - [x] 8.72 Read a union held by a `Mutex` inside `with`: return it, test it with `is`, and call functions that allocate.
 - [x] 8.73 Fix a generic method called through a contract. The call passes fewer arguments than the implementation takes: a default build prints wrong values without an error, and `--release` is refused by the LLVM verifier (demo 42). Run the LLVM verifier in every build, not only in optimized ones, and run every corpus program and demo with `--release` as part of the tests.
-- [ ] 8.74 Make an artifact built against a path dependency usable: its manifest keeps a relative path that a consumer cannot resolve, and the consumer cannot declare that package from another source. Say so when the artifact is created, or carry what the consumer needs.
+- [x] 8.74 Make an artifact built against a path dependency usable: its manifest keeps a relative path that a consumer cannot resolve, and the consumer cannot declare that package from another source. Say so when the artifact is created, or carry what the consumer needs.
 - [x] 8.75 Keep `inmut::strict` guarantees through function parameters, loop elements, and aliases of `inmut` bindings, for every reference type, by recording in each function's effect summary which parameters it modifies.
 - [x] 8.76 Treat captures of `parallel` regions, `.parallel` callbacks, and `Thread.run` as `inmut::strict` inside, without a declaration, for every reference type; avoid a silent copy proportional to the size, and measure each type before enabling it.
 - [x] 8.77 Make collection `clone()` match the documented independent logical copy.
