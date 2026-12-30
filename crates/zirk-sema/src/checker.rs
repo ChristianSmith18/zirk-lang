@@ -3125,6 +3125,8 @@ struct Checker<'a> {
     /// The view the next checked lambda receives, and whether it is read-only.
     pending_mutex_view: Option<(Type, bool)>,
     mutex_callbacks: Vec<(Span, String)>,
+    /// Callables whose own body writes to a standard output stream.
+    output_callables: HashSet<Span>,
     /// Interned `Tuple(T...)` element types, indexed by the id their
     /// [`Base::Tuple`] carries (roadmap Phase 3b).
     tuple_types: Vec<TupleType>,
@@ -4197,6 +4199,7 @@ impl<'a> Checker<'a> {
             inferred_literal_bindings: HashSet::new(),
             pending_mutex_view: None,
             mutex_callbacks: Vec::new(),
+            output_callables: HashSet::new(),
             tuple_types: Vec::new(),
             array_types: Vec::new(),
             range_types: Vec::new(),
@@ -16627,6 +16630,33 @@ impl<'a> Checker<'a> {
         Some(signature.returns)
     }
 
+    fn record_output_write(&mut self) {
+        if let Some(function) = self.current_function {
+            self.output_callables.insert(function);
+        }
+    }
+
+    /// Whether `callable` writes output, itself or through a direct call.
+    fn writes_output(&self, callable: Span) -> bool {
+        let mut pending = vec![callable];
+        let mut seen = HashSet::new();
+        while let Some(current) = pending.pop() {
+            if !seen.insert(current) {
+                continue;
+            }
+            if self.output_callables.contains(&current) {
+                return true;
+            }
+            pending.extend(
+                self.direct_function_calls
+                    .get(&current)
+                    .into_iter()
+                    .flatten(),
+            );
+        }
+        false
+    }
+
     fn validate_mutex_callback_effects(&mut self, summaries: &HashMap<Span, EffectSummary>) {
         for (span, api) in self.mutex_callbacks.clone() {
             let effects = summaries.get(&span).copied().unwrap_or(EffectSummary {
@@ -16638,6 +16668,14 @@ impl<'a> Checker<'a> {
             });
             if !effects.complete || effects.may_suspend || effects.may_block || effects.may_spawn {
                 self.error(codes::TYPE_MISMATCH, span, format!("`{api}` callback may suspend, block, spawn work, or has unknown effects"), "a lock view cannot be held across a safe point or an unproven call", Some("remove the effectful call or use `RwLock<T>`/redesign the critical section".into()));
+            } else if self.writes_output(span) {
+                self.error(
+                    codes::TYPE_MISMATCH,
+                    span,
+                    format!("`{api}` callback writes to a standard output stream"),
+                    "a lock view cannot be held while the host performs output",
+                    Some("return the value from the callback and print it outside".into()),
+                );
             }
         }
     }
@@ -22926,6 +22964,17 @@ impl<'a> Checker<'a> {
     /// `fase-4e-inmut-strict-proyeccion`: whether the *reference* permits
     /// mutation is the `mut`/`inmut`/`inmut::strict` matrix, checked here via
     /// `Self::root_binding_mutability`).
+    /// Only a tuple's members can be reached through a lock view so far.
+    fn reject_class_view_field(&mut self, object: Type, span: Span) {
+        if object.borrowed_scope().is_some() && matches!(object.base, Base::Class(_)) {
+            self.not_lowered(
+                span,
+                "a field of a class held by a lock, reached through its view",
+                "protect the value itself, or a tuple",
+            );
+        }
+    }
+
     /// The static field that `place` is, or is reached through.
     fn static_field_in(&mut self, place: &Expr) -> Option<(String, Type)> {
         match place {
@@ -22967,6 +23016,7 @@ impl<'a> Checker<'a> {
             }
         }
         let object = self.check_expr(&field.object);
+        self.reject_class_view_field(object, field.name.span);
         if let Base::Union(id) = object.base {
             let alternatives = self.unions.get(id as usize).cloned().unwrap_or_default();
             let mut destination_types = Vec::new();
@@ -24563,6 +24613,7 @@ impl<'a> Checker<'a> {
                     self.error(codes::UNDECLARED_NAME, e.span, format!("`{}` is not available in this file", e.stream.as_deref().unwrap_or(if e.newline { "println" } else { "print" })), "stream modules must be imported before their members can be called", Some("import `{ stdout }` from `std.io`, then call `stdout.println(...)` or `println(...)`".into()));
                 }
                 self.reject_in_parallel_region(e.span, "`println`");
+                self.record_output_write();
                 for arg in &e.args {
                     let ty = self.check_expr(arg);
                     self.require_printable(ty, arg.span());
@@ -30157,6 +30208,7 @@ impl<'a> Checker<'a> {
             .map(|path| path.project(expr.name.name.clone()));
         self.preserve_result_exprs.insert(expr.object.span());
         let object = self.check_expr(&expr.object);
+        self.reject_class_view_field(object, expr.name.span);
 
         // `collection.parallel` (design D2/D3 of `parallel-cpu-regions`):
         // typed identically to `collection` itself (spec `zirk-type-system`,
@@ -37675,6 +37727,7 @@ impl<'a> Checker<'a> {
                 self.aliases.insert(field.name.span, binding);
             }
             self.reject_in_parallel_region(expr.span, "standard stream output");
+            self.record_output_write();
             for arg in &expr.args {
                 if arg.is_spread {
                     self.error(
@@ -38968,10 +39021,9 @@ impl<'a> Checker<'a> {
                     field.name.name.as_str(),
                     "add" | "insert" | "remove" | "pop" | "reverse" | "copy_from"
                 ),
-                Base::Map(_) | Base::Set(_) => matches!(
-                    field.name.name.as_str(),
-                    "set" | "add" | "remove" | "clear"
-                ),
+                Base::Map(_) | Base::Set(_) => {
+                    matches!(field.name.name.as_str(), "set" | "add" | "remove" | "clear")
+                }
                 Base::Contract(id) => self
                     .contract_method_mutates
                     .get(&(id, field.name.name.clone()))

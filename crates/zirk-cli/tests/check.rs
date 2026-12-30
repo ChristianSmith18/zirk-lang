@@ -3375,3 +3375,25 @@ fn pathless_check_validates_a_package_from_its_root_and_build_refuses_it() {
         "{stderr}"
     );
 }
+
+#[test]
+fn what_a_lock_view_forbids_is_reported_at_the_source() {
+    let root = workspace("lock_view_boundary");
+    let source = root.join("main.zrk");
+    std::fs::write(
+        &source,
+        "fn main(): Void {\n    mut count: Mutex<Int32> = Mutex(1);\n    count.with((view: Int32): Void => { inmut half: Decimal = 1.5; inmut all = half + half; });\n}\nmain();\n",
+    )
+    .expect("write source");
+    let output = Command::new(compiler())
+        .args(["build", "main.zrk"])
+        .current_dir(&root)
+        .output()
+        .expect("run zirk build");
+    let report = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{report}");
+    assert!(report.contains("E0403"), "{report}");
+    assert!(report.contains("while a lock view is live"), "{report}");
+    assert!(report.contains("main.zrk:3:"), "{report}");
+    assert!(!report.contains("E0508"), "{report}");
+}

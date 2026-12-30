@@ -11024,14 +11024,17 @@ fn mutex_handles_follow_reference_alias_rules() {
 }
 
 #[test]
-fn mutex_with_types_a_scoped_writable_payload_view() {
-    accepted(
-        "class Box { mut value: Int32; construct() { this.value = 0; } }\n\
-         fn main(): Void {\n\
-           mut mutex: Mutex<Box> = Mutex(Box());\n\
-           mutex.with((view: Box): Void => { view.value = 1; });\n\
-         }",
-    );
+fn mutex_with_rejects_a_field_of_a_class_payload_until_it_lowers() {
+    for body in ["view.value = 1;", "_ = view.value;"] {
+        let report = rejected_mutex_with(&format!(
+            "class Box {{ mut value: Int32; construct() {{ this.value = 0; }} }}\n\
+             fn main(): Void {{\n\
+               mut mutex: Mutex<Box> = Mutex(Box());\n\
+               mutex.with((view: Box): Void => {{ {body} }});\n\
+             }}"
+        ));
+        assert!(report.contains("is not compilable yet"), "{body}: {report}");
+    }
 }
 
 #[test]
@@ -14289,4 +14292,20 @@ fn a_write_to_or_through_a_static_field_is_rejected() {
     accepted(&format!(
         "{classes}\nfn main(): Void {{ _ = Store.total + Store.box.n; _ = Store.items.contains(1); }}"
     ));
+}
+#[test]
+fn mutex_with_rejects_direct_and_transitive_output() {
+    for body in ["stdout.println(view);", "println(view);", "show(view);"] {
+        let report = rejected_mutex_with(&format!(
+            "fn show(n: Int32): Void {{ stdout.println(n); }}\n\
+             fn main(): Void {{\n\
+               mut mutex: Mutex<Int32> = Mutex(0);\n\
+               mutex.with((view: Int32): Void => {{ {body} }});\n\
+             }}"
+        ));
+        assert!(
+            report.contains("callback writes to a standard output stream"),
+            "{body}: {report}"
+        );
+    }
 }
