@@ -3105,6 +3105,9 @@ struct Checker<'a> {
     union_reductions: HashMap<Vec<Base>, Vec<Base>>,
     union_ids: HashMap<Vec<Base>, u32>,
     member_views: HashMap<Span, Type>,
+    /// The type of the member last read through `?.` on a receiver that may
+    /// be absent.
+    safe_member_type: Option<Type>,
     /// What each class and contract declares it extends or implements, known
     /// before any type is resolved.
     declared_parents: HashMap<Base, Vec<Base>>,
@@ -4250,6 +4253,7 @@ impl<'a> Checker<'a> {
             union_reductions: HashMap::new(),
             union_ids: HashMap::new(),
             member_views: HashMap::new(),
+            safe_member_type: None,
             declared_parents: HashMap::new(),
             pending_key_types: Vec::new(),
             hashing_enums: Vec::new(),
@@ -30849,7 +30853,10 @@ impl<'a> Checker<'a> {
             return object;
         }
 
+        self.safe_member_type = None;
         let result = self.member_type(object, &expr.name, expr.object.span(), expr.safe);
+        // What `a?.b` finds on a present receiver, when `a` may be absent.
+        let present_member = self.safe_member_type.take();
         if result == Type::DYNAMIC && self.decorator_expansion_mode {
             let provisional_access = match object.base {
                 Base::Class(class_id) => {
@@ -30866,8 +30873,17 @@ impl<'a> Checker<'a> {
             }
         }
         let result = if let Some(path) = flow_path {
-            self.flow_state.declare_if_absent(path.clone(), result);
-            let read = self.flow_state.read(&path, result);
+            // A place has the type of the member, however the receiver was
+            // reached. `a?.b` is absent with `a` unless a test on this place
+            // has said otherwise.
+            let place = present_member.unwrap_or(result);
+            self.flow_state.declare_if_absent(path.clone(), place);
+            let read = if present_member.is_some() {
+                let known = self.flow_state.current(&path);
+                known.filter(|known| *known != place).unwrap_or(result)
+            } else {
+                self.flow_state.read(&path, result)
+            };
             if read != result {
                 self.refined_reads.insert(expr.span);
             }
@@ -31040,6 +31056,7 @@ impl<'a> Checker<'a> {
                 return Type::UNKNOWN;
             }
             let ty = self.member_type(object.without_null(), member, object_span, false);
+            self.safe_member_type = Some(ty);
             return if ty.is_unknown() {
                 ty
             } else {
@@ -31165,7 +31182,7 @@ impl<'a> Checker<'a> {
         }
 
         if let Base::Param(id) = object.base {
-            return self.param_field_type(id, member);
+            return self.param_field_type(id, member, object_span);
         }
 
         if let Base::Union(id) = object.base {
@@ -31530,9 +31547,15 @@ impl<'a> Checker<'a> {
     /// A contract has no fields, so only a class constraint can answer this;
     /// method calls go through [`Self::check_param_call`] instead, which also
     /// looks at contract constraints.
-    fn param_field_type(&mut self, id: u32, member: &Ident) -> Type {
+    fn param_field_type(&mut self, id: u32, member: &Ident, object_span: Span) -> Type {
         let constraints = self.type_params[id as usize].constraints.clone();
         for constraint in &constraints {
+            if let Some(view) = self.bound_member(constraint.base, &member.name)
+                && let Some(ty) = self.contract_property_type(view, &member.name)
+            {
+                self.read_receiver_as(object_span, view);
+                return ty;
+            }
             if let Base::Class(cid) = constraint.base
                 && let Some(field) = self.classes[cid as usize].field(&member.name).cloned()
             {
@@ -31581,20 +31604,16 @@ impl<'a> Checker<'a> {
         }
 
         for constraint in &constraints {
+            // A contract answers as it does for a value of its own type, so
+            // the receiver is read as the one that declares the method.
+            if let Some(view) = self.bound_member(constraint.base, &field.name.name)
+                && self
+                    .contract_property_type(view, &field.name.name)
+                    .is_none()
+            {
+                return self.check_call_through(expr, field, view);
+            }
             let found = match constraint.base {
-                Base::Contract(cid) => {
-                    self.contracts[cid as usize]
-                        .method(&field.name.name)
-                        .map(|m| Signature {
-                            name: m.name.clone(),
-                            params: m.params.clone(),
-                            returns: m.returns,
-                            shared: true,
-                            span: m.span,
-                            type_params: Vec::new(),
-                            throws: m.throws.clone(),
-                        })
-                }
                 Base::Class(cid) => self.classes[cid as usize]
                     .method(&field.name.name)
                     .map(|m| Signature {
@@ -33008,6 +33027,43 @@ impl<'a> Checker<'a> {
             }
         }
         None
+    }
+
+    /// The contract through which a bound supplies `name`: itself when it
+    /// declares it, or the nearest one it implements.
+    fn bound_member(&mut self, bound: Base, name: &str) -> Option<Type> {
+        let id = match bound {
+            Base::Contract(id) => id,
+            Base::ContractInstance(id) => self.contract_instances[id as usize].contract,
+            _ => return None,
+        };
+        let contract = &self.contracts[id as usize];
+        // A contract of the language is also met by values that are no
+        // object, which keep the dispatch their own type gives them.
+        if Self::is_native_contract_name(&contract.name) || self.native_stringifiable == Some(id) {
+            return None;
+        }
+        if contract.method(name).is_some() || contract.properties.iter().any(|p| p.name == name) {
+            return Some(Type::of(bound));
+        }
+        self.inherited_member(Type::of(bound), name)
+    }
+
+    /// The type of the property `name` of the contract `view`, with its type
+    /// arguments applied.
+    fn contract_property_type(&mut self, view: Type, name: &str) -> Option<Type> {
+        let (id, args) = match view.base {
+            Base::Contract(id) => (id, Vec::new()),
+            Base::ContractInstance(id) => {
+                let instance = &self.contract_instances[id as usize];
+                (instance.contract, instance.args.clone())
+            }
+            _ => return None,
+        };
+        let contract = &self.contracts[id as usize];
+        let property = contract.properties.iter().find(|p| p.name == name)?.ty;
+        let subst: Vec<(u32, Type)> = contract.type_params.iter().copied().zip(args).collect();
+        Some(self.substitute_type(property, &subst))
     }
 
     /// Records that the receiver at `span` is read as the contract `view`,

@@ -15171,3 +15171,23 @@ fn what_a_field_initializer_throws_is_declared_by_every_construct() {
         "{BOOM}class A {{ public x: Int64 = fail_now(); construct() throws Boom {{}} }}"
     ));
 }
+
+#[test]
+fn a_safe_read_does_not_type_the_member_as_absent() {
+    accepted(
+        "class C { public size: Int32 = 1; public note: String? = null; construct() {} }
+         fn f(n: C?): Void {
+             inmut a = n?.size; inmut t = n?.note;
+             if n != null { inmut b: Int32 = n.size; inmut s: String? = n.note; }
+             inmut c: Int32? = n?.size;
+         }
+         fn main(): Void { }",
+    );
+    let output = rejected(
+        "class C { public size: Int32 = 1; construct() {} }
+         fn f(n: C?): Void { if n != null { _ = n.size; } inmut c: Int32 = n?.size; }
+         fn g(n: C?): Void { if n != null { n.size = 2; } inmut c: Int32 = n?.size; }
+         fn main(): Void { }",
+    );
+    assert!(output.contains(codes::TYPE_MISMATCH.as_str()), "{output}");
+}
