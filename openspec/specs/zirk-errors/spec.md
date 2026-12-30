@@ -65,6 +65,16 @@ The language SHALL require every explicit `throw` to be caught or declared in `t
 
 This pass (`native-runtime-errors-catcheable`) makes the implicit-`RuntimeError` half of this requirement real for several compiler-known safety checks: division by zero, an out-of-range shift amount, a negative string-repeat count, and a `BinaryFloat` operation producing `NaN`. Each throws a concrete, catchable `RuntimeError` subclass (`DivisionByZeroError`, `InvalidShiftError`, `InvalidRepeatError`, `FloatNanError`) instead of aborting the process unconditionally. `FloatNanError` applies to the IEEE 754 binary `BinaryFloat` family only; the exact-decimal `Float` type has no `NaN`. A `Float` operation whose exact result exceeds the 128-bit coefficient budget raises `ArithmeticOverflowError`, and a `Float` division or modulo by zero raises `DivisionByZeroError`. Arithmetic overflow and invalid-cast failures still abort via `fatalError` regardless of any enclosing `try`/`catch`, pending a follow-up pass.
 
+What a task throws SHALL count as thrown where its scope closes: a `concurrent` block SHALL throw what its bindings, its statements and the tasks spawned in it throw, and a `try` around a `spawn` SHALL NOT handle it. What a field initializer throws SHALL be declared by every `construct` of its class, and a `static` field initializer SHALL NOT throw.
+
+#### Scenario: Task failure is not declared
+- **WHEN** a function spawns a task that throws `E` inside a `concurrent` block without a `try` around the block or `throws E`
+- **THEN** compilation fails with the uncaught-exception diagnostic
+
+#### Scenario: Field initializer throws
+- **WHEN** a field initializer throws `E` and a `construct` of the class does not declare it
+- **THEN** compilation fails and names `E`
+
 #### Scenario: Explicit exception escapes undeclared
 
 - **WHEN** a function throws a custom `DatabaseUnavailable` without catching or declaring it

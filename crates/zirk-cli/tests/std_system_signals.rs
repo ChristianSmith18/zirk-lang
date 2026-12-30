@@ -236,7 +236,8 @@ fn an_observer_that_throws_ends_with_its_failure() {
     let body = "fn observe(): Void throws InvalidArgumentError {\n\
         for signal in Signals.shutdown_events() {\n\
             throw InvalidArgumentError(\"observer failed\");\n    }\n}\n\n\
-        concurrent {\n    spawn observe();\n    spawn work();\n    spawn announce();\n}\n";
+        try {\n    concurrent {\n        spawn observe();\n        spawn work();\n        spawn announce();\n    }\n\
+        } catch InvalidArgumentError(error) {\n    stdout.println(error.message());\n}\n";
     let ended = signalled(compiled("throwing", body), &["INT"], false);
     assert_lines(&ended, &["worker stopped"]);
     assert!(ended.after_signal < SOON, "{:?}", ended.after_signal);

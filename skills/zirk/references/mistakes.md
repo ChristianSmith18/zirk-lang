@@ -78,9 +78,9 @@ inmut a = 1;
 if a === 1 {}
 ```
 
-## Untyped lambda
+## Untyped lambda with nothing around it to type it
 
-<!-- zirk:reject E0301 -->
+<!-- zirk:reject E0402 -->
 ```zirk
 inmut inc = (x) => x + 1;
 ```
@@ -234,7 +234,9 @@ match color {
 ```zirk
 fn work(): Void {}
 
-spawn work();
+fn start(): Void {
+    spawn work();
+}
 ```
 
 ## A value that fits two members of a union
