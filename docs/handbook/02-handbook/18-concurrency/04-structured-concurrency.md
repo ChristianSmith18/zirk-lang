@@ -26,6 +26,8 @@ The top-level statements of the entry file are themselves a concurrent scope:
 `spawn`, `Timer.after` and `Timer.every` may be written there directly.
 Anywhere else, including a function or a lambda body, they belong inside a
 `concurrent` block.
+A branch may start others, with `spawn` in its body or in a binding's
+initialiser; they belong to the same block, which waits for them too.
 
 The first unhandled child exception cancels siblings, waits for their cleanup,
 and propagates with later failures suppressed. A returned `Result.Error` is an

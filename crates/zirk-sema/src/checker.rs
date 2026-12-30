@@ -1603,6 +1603,8 @@ pub struct CheckedProgram {
     /// A `spawn` or timer at the top level of the entry file needs the
     /// implicit root scope.
     pub starts_root_branch: bool,
+    /// Branch bodies (`spawn`, a `concurrent` binding) that start another one.
+    pub nesting_branches: HashSet<Span>,
 }
 
 /// Reserved marker contracts relevant to ownership proofs. `None` means the
@@ -2980,6 +2982,10 @@ struct Checker<'a> {
     in_main_scope: bool,
     /// Whether a `spawn` or a timer belongs to that implicit scope.
     starts_root_branch: bool,
+    /// The branch bodies being checked, inside the innermost block.
+    branch_bodies: Vec<Span>,
+    /// Those that start a branch of their own, in the block they run in.
+    nesting_branches: HashSet<Span>,
     /// How many `unsafe` boundaries (an `unsafe {}` block or an `unsafe fn`
     /// body) enclose the statement being checked (design D3, roadmap Phase
     /// 4e). Zero means a pointer operation or an extern call has nothing
@@ -4191,6 +4197,8 @@ impl<'a> Checker<'a> {
             concurrent_depth: 0,
             in_main_scope: false,
             starts_root_branch: false,
+            branch_bodies: Vec::new(),
+            nesting_branches: HashSet::new(),
             unsafe_depth: 0,
             commit_depth: 0,
             parallel_depth: 0,
@@ -5389,6 +5397,7 @@ impl<'a> Checker<'a> {
             concurrent_each_plans: self.concurrent_each_plans,
             thread_run_calls: self.thread_run_calls,
             starts_root_branch: self.starts_root_branch,
+            nesting_branches: self.nesting_branches,
             matches: self.matches,
             match_arm_types: self.match_arm_types,
             tuple_matches: self.tuple_matches,
@@ -20223,9 +20232,12 @@ impl<'a> Checker<'a> {
             .map(|binding| binding.statement_index)
             .collect();
 
+        let outer_bodies = std::mem::take(&mut self.branch_bodies);
         for &i in &order {
             if let Some(stmt) = statements.get(scope.bindings[i].statement_index) {
+                self.branch_bodies.push(scope.bindings[i].span);
                 self.check_stmt(stmt);
+                self.branch_bodies.pop();
             }
         }
 
@@ -20262,6 +20274,7 @@ impl<'a> Checker<'a> {
             self.check_stmt(stmt);
         }
 
+        self.branch_bodies = outer_bodies;
         self.local_class_names.truncate(locals_at_entry);
         self.local_class_marks.pop();
         self.pending_throws = outer_pending;
@@ -25172,6 +25185,7 @@ impl<'a> Checker<'a> {
         // the branch's, not the enclosing function's — so it stays out of
         // return-type inference's collection too.
         let outer_inferred = self.inferred_returns.take();
+        self.branch_bodies.push(expr.span);
         let result = match &expr.body {
             SpawnBody::Expr(body) => self.check_expr(body),
             SpawnBody::Block(body) => {
@@ -25183,6 +25197,7 @@ impl<'a> Checker<'a> {
                 value
             }
         };
+        self.branch_bodies.pop();
         self.inferred_returns = outer_inferred;
         self.pending_throws = outer_pending;
         let captures = self.finish_capture_scope(enclosing_depth);
@@ -32325,6 +32340,7 @@ impl<'a> Checker<'a> {
         self.lambda_depth += 1;
         // The body runs when it is called, not inside the block or the top
         // level it is written in.
+        let outer_bodies = std::mem::take(&mut self.branch_bodies);
         let outer_concurrent = std::mem::replace(&mut self.concurrent_depth, 0);
         let outer_main = std::mem::replace(&mut self.in_main_scope, false);
         self.callable_spans.insert(expr.span);
@@ -32548,6 +32564,7 @@ impl<'a> Checker<'a> {
         self.current_function = enclosing_function;
         self.lambda_depth -= 1;
         self.concurrent_depth = outer_concurrent;
+        self.branch_bodies = outer_bodies;
         self.in_main_scope = outer_main;
         if let Some(parent) = enclosing_function {
             self.capability_function_calls
@@ -35090,11 +35107,10 @@ impl<'a> Checker<'a> {
     /// A branch belongs to a `concurrent` block, or to the scope the
     /// top-level statements of the entry file run in.
     fn require_scope(&mut self, at: Span, what: &str) {
-        if self.concurrent_depth > 0 {
-            return;
-        }
-        if self.in_main_scope {
-            self.starts_root_branch = true;
+        if self.concurrent_depth > 0 || self.in_main_scope {
+            self.starts_root_branch |= self.concurrent_depth == 0;
+            // The bodies on the way there need the scope handed to them.
+            self.nesting_branches.extend(&self.branch_bodies);
             return;
         }
         self.error(

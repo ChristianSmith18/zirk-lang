@@ -6356,6 +6356,9 @@ pub fn gc_roots(module: &Module, slots: &[Slot]) -> Vec<SlotId> {
         .collect()
 }
 
+/// The name of the capture that hands a branch body its scope.
+const SCOPE_CAPTURE: &str = "<scope>";
+
 #[derive(Clone, Copy)]
 enum PreparedCollectionElement {
     Scalar(SlotId),
@@ -17366,7 +17369,7 @@ impl<'a> FunctionLowering<'a> {
             .iter()
             .map(|capture| self.lookup_slot(&capture.name))
             .collect();
-        let capture_types: Vec<IrType> = capture_slots
+        let mut capture_types: Vec<IrType> = capture_slots
             .iter()
             .map(|slot| self.slot_type(*slot))
             .collect();
@@ -17374,7 +17377,14 @@ impl<'a> FunctionLowering<'a> {
         let mut id = info.fn_type;
         let name = self.lifted_name("branch", key);
 
-        if !info.captures.is_empty() {
+        // A body that starts a branch of its own is handed the scope it runs
+        // in, so that branch belongs to the same block.
+        let shares_scope = self.checked.nesting_branches.contains(&key);
+        if shares_scope {
+            capture_types.push(IrType::Int(IntWidth::I64));
+        }
+
+        if !capture_types.is_empty() {
             id = self.define_lifted_layout(
                 id,
                 ClosureLayout {
@@ -17386,11 +17396,19 @@ impl<'a> FunctionLowering<'a> {
             );
         }
 
-        let captures: Vec<Operand> = capture_slots
+        let mut captures: Vec<Operand> = capture_slots
             .iter()
             .map(|slot| self.emit(InstKind::Load(*slot), self.slot_type(*slot), span))
             .collect();
-        let names: Vec<String> = info.captures.iter().map(|c| c.name.clone()).collect();
+        let mut names: Vec<String> = info.captures.iter().map(|c| c.name.clone()).collect();
+        if shares_scope {
+            let scope = *self
+                .scope_stack
+                .last()
+                .expect("the checker requires a scope around every branch");
+            captures.push(self.emit(InstKind::Load(scope), IrType::Int(IntWidth::I64), span));
+            names.push(SCOPE_CAPTURE.to_string());
+        }
 
         let lifted = self.lift_branch_body(&name, &names, &capture_types, returns, body, span);
         self.lifted.push(lifted);
@@ -19152,6 +19170,9 @@ impl<'a> FunctionLowering<'a> {
             .zip(types)
             .map(|(name, ty)| inner.declare_slot(name, *ty, span))
             .collect();
+        if let Some(position) = params.iter().position(|name| name == SCOPE_CAPTURE) {
+            inner.scope_stack.push(slots[position]);
+        }
 
         match body {
             BranchBody::Expr(e) => {
@@ -19188,7 +19209,6 @@ impl<'a> FunctionLowering<'a> {
         }
     }
 
-    /// `spawn expr` / `spawn { block }` in expression position.
     /// Lowers an expression whose value the program drops. A job handle
     /// dropped by the expression that creates it can never be named again, so
     /// the runtime is told to keep nothing for it.
@@ -19208,6 +19228,7 @@ impl<'a> FunctionLowering<'a> {
         }
     }
 
+    /// `spawn expr` / `spawn { block }` in expression position.
     fn lower_spawn(&mut self, expr: &ast::SpawnExpr) -> Operand {
         let body = match &expr.body {
             ast::SpawnBody::Expr(inner) => BranchBody::Expr(inner),
