@@ -385,9 +385,7 @@ impl Space {
             let header = unsafe { &mut *block };
             match free_run(header, want) {
                 Some((first, count)) => {
-                    for index in first..first + count {
-                        header.allocated[index / 64] |= 1 << (index % 64);
-                    }
+                    for_each_word(first, count, |word, bits| header.allocated[word] |= bits);
                     let start = block as usize + FIRST_SLOT + first * header.slot_size;
                     return (start, count);
                 }
@@ -433,9 +431,7 @@ impl Space {
         let header = unsafe { &mut *block };
         let first = (from - block as usize - FIRST_SLOT) / header.slot_size;
         let count = (limit - from) / header.slot_size;
-        for index in first..first + count {
-            header.allocated[index / 64] &= !(1 << (index % 64));
-        }
+        for_each_word(first, count, |word, bits| header.allocated[word] &= !bits);
     }
 
     /// Frees every object that is not marked, calling `teardown` first for
@@ -563,6 +559,24 @@ fn set_mark(block: &BlockHeader, index: usize) -> bool {
     let before = word.get();
     word.set(before | bit);
     before & bit == 0
+}
+
+/// Calls `apply` with each bitmap word that `count` slots from `first` on have
+/// a bit in, and those bits.
+#[inline]
+fn for_each_word(first: usize, count: usize, mut apply: impl FnMut(usize, u64)) {
+    // A run in a fragmented block is often one slot.
+    if count == 1 {
+        return apply(first / 64, 1 << (first % 64));
+    }
+    let end = first + count;
+    let mut from = first;
+    while from < end {
+        let word = from / 64;
+        let until = end.min((word + 1) * 64);
+        apply(word, u64::MAX >> (64 - (until - from)) << (from % 64));
+        from = until;
+    }
 }
 
 /// The positions of the set bits of `word`.
@@ -845,4 +859,27 @@ pub(crate) fn retire_all(space: &mut Space, is_quiescent: impl Fn(u64) -> bool) 
         false
     });
     crate::collector::count_objects(used);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_run_sets_the_same_bits_as_its_slots_one_by_one() {
+        for first in 0..130 {
+            for count in 0..=260 {
+                let mut one_by_one = [0u64; 7];
+                for index in first..first + count {
+                    one_by_one[index / 64] |= 1 << (index % 64);
+                }
+                let mut by_word = [0u64; 7];
+                for_each_word(first, count, |word, bits| {
+                    assert_eq!(by_word[word], 0, "each word comes once");
+                    by_word[word] = bits;
+                });
+                assert_eq!(by_word, one_by_one, "{first} + {count}");
+            }
+        }
+    }
 }
