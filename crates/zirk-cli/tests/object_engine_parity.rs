@@ -3356,3 +3356,32 @@ main();
         "3\n2\ncalled\n",
     );
 }
+
+#[test]
+fn a_declared_to_string_and_a_dynamic_value_are_rendered() {
+    assert_parity(
+        "declared_and_dynamic_text",
+        r#"
+import { stdout } from std.io;
+contract Printable { to_string(): String; }
+class A implements Printable {
+    #override
+    public to_string(): String { return "A!"; }
+}
+class B {
+    #override
+    public to_string(): String { return "B!"; }
+}
+fn main(): Void {
+    inmut number: Dynamic = 4;
+    inmut text: Dynamic = "four";
+    stdout.println(number);
+    stdout.println("{number} {text}");
+    stdout.println(A());
+    stdout.println("{B()}");
+}
+main();
+"#,
+        "4\n4 four\nA!\nB!\n",
+    );
+}

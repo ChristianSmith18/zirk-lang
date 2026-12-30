@@ -14325,3 +14325,16 @@ fn a_literal_outside_the_expected_literal_union_is_rejected() {
         );
     }
 }
+
+#[test]
+fn a_to_string_declared_for_a_contract_still_needs_override() {
+    let report = rejected(
+        "contract Printable { to_string(): String; }
+         class A implements Printable { public to_string(): String { return \"A\"; } }
+         fn main(): Void { stdout.println(A()); }",
+    );
+    assert!(
+        report.contains("replaces a trait's default method"),
+        "{report}"
+    );
+}
