@@ -1313,6 +1313,39 @@ fn invalid_unused_job_handle_is_diagnosed() {
 }
 
 #[test]
+fn valid_job_handle_waited_or_cancelled_after_its_block() {
+    accepted(
+        "fn work(): Int32 { return 1; }\n\
+         fn main(): Void {\n\
+           concurrent {\n\
+             inmut job = spawn work();\n\
+             inmut other = spawn work();\n\
+             inmut dropped = spawn work();\n\
+           }\n\
+           inmut value: Int32 = job.wait();\n\
+           other.cancel();\n\
+           _ = dropped;\n\
+         }",
+    );
+}
+
+#[test]
+fn invalid_job_handle_unused_after_its_block() {
+    let output = rejected(
+        "fn work(): Int32 { return 1; }\n\
+         fn main(): Void {\n\
+           if true {\n\
+             concurrent {\n\
+               inmut job = spawn work();\n\
+             }\n\
+             inmut other = 1;\n\
+           }\n\
+         }",
+    );
+    assert!(output.contains(codes::UNUSED_JOB.as_str()), "{output}");
+}
+
+#[test]
 fn valid_unused_job_handle_discharged_with_wildcard() {
     accepted(
         "fn work(): Int32 { return 1; }\n\

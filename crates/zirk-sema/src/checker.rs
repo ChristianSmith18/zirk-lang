@@ -3007,6 +3007,11 @@ struct Checker<'a> {
     /// given: the type, the argument, the operation and the function's name.
     /// Only the diagnostic of an uncovered one reads it.
     callback_throws: Vec<(Type, Span, String, String)>,
+    /// Handles bound by a `concurrent` block and not yet reported: the name
+    /// outlives the block, so `wait()` or `cancel()` may follow it.
+    pending_jobs: Vec<(String, Span)>,
+    /// Declarations of the handles a `wait()`, `cancel()` or `_ =` reached.
+    discharged_jobs: HashSet<Span>,
     /// The declared type of the innermost active `catch`, if the statement
     /// being checked is (transitively) inside one — what a bare `throw;`
     /// rethrows (roadmap Phase 4b). `None` outside any `catch`, which is
@@ -4166,6 +4171,8 @@ impl<'a> Checker<'a> {
             current_throws: Vec::new(),
             pending_throws: Vec::new(),
             callback_throws: Vec::new(),
+            pending_jobs: Vec::new(),
+            discharged_jobs: HashSet::new(),
             catch_type: None,
             type_params: Vec::new(),
             allow_generic_function_params: false,
@@ -5183,6 +5190,7 @@ impl<'a> Checker<'a> {
             }
             self.check_function(f);
         }
+        self.report_unused_jobs(0);
         self.scopes.pop();
         // Keys are matched by their own capability, but a `_equals` that `==`
         // could not call is rejected here as everywhere else.
@@ -19765,6 +19773,7 @@ impl<'a> Checker<'a> {
         // this statement list — nested lists see them, outer ones do not.
         let locals_at_entry = self.local_class_names.len();
         self.local_class_marks.push(locals_at_entry);
+        let jobs_at_entry = self.pending_jobs.len();
         let mut always_returns = false;
         for stmt in statements {
             if self.is_cancelled() {
@@ -19776,7 +19785,33 @@ impl<'a> Checker<'a> {
         }
         self.local_class_names.truncate(locals_at_entry);
         self.local_class_marks.pop();
+        self.report_unused_jobs(jobs_at_entry);
         always_returns
+    }
+
+    fn discharge_job(&mut self, name: &str) {
+        if let Some(declared) = self.scopes.lookup(name).map(|binding| binding.span) {
+            self.discharged_jobs.insert(declared);
+        }
+        self.scopes.mark_moved(name, true);
+    }
+
+    /// Reports the handles registered since `from` that nothing reached.
+    fn report_unused_jobs(&mut self, from: usize) {
+        for (name, declared) in self.pending_jobs.split_off(from) {
+            if !self.discharged_jobs.contains(&declared) {
+                self.error(
+                    codes::UNUSED_JOB,
+                    declared,
+                    format!("Job `{name}` is never waited or cancelled"),
+                    "the scope still joins the branch, but an unused handle is usually a mistake",
+                    Some(
+                        "call `.wait()` / `.cancel()`, or write `_ = job;` to discard it deliberately"
+                            .into(),
+                    ),
+                );
+            }
+        }
     }
 
     // --- Statements -------------------------------------------------------
@@ -20007,19 +20042,13 @@ impl<'a> Checker<'a> {
         self.local_class_marks.pop();
         self.pending_throws = outer_pending;
 
-        // --- Must-use: a Job that never joined explicitly ----------------
+        // --- Must-use: collected here, reported where the name ends -------
         for binding in &scope.bindings {
             if let Some(found) = self.scopes.lookup(&binding.name.name)
                 && matches!(found.ty.base, Base::Job(_))
-                && !found.moved
             {
-                self.error(
-                    codes::UNUSED_JOB,
-                    binding.name.span,
-                    format!("Job `{}` is never waited or cancelled", binding.name.name),
-                    "the scope still joins the branch, but an unused handle is usually a mistake",
-                    Some("call `.wait()` / `.cancel()`, or write `_ = job;` to discard it deliberately".into()),
-                );
+                let handle = (binding.name.name.clone(), found.span);
+                self.pending_jobs.push(handle);
             }
         }
 
@@ -22593,7 +22622,7 @@ impl<'a> Checker<'a> {
             if let Expr::Path(handle) = &stmt.value
                 && matches!(value.base, Base::Job(_))
             {
-                self.scopes.mark_moved(&handle.name, true);
+                self.discharge_job(&handle.name);
             }
             return;
         }
@@ -32721,7 +32750,7 @@ impl<'a> Checker<'a> {
                         }
                     }
                     if let Expr::Path(handle) = &*field.object {
-                        self.scopes.mark_moved(&handle.name, true);
+                        self.discharge_job(&handle.name);
                     }
                     return result;
                 }
@@ -32743,7 +32772,7 @@ impl<'a> Checker<'a> {
                     // way `wait()` does: once cancelled the handle has served
                     // its purpose and the scope joins the branch on exit.
                     if let Expr::Path(handle) = &*field.object {
-                        self.scopes.mark_moved(&handle.name, true);
+                        self.discharge_job(&handle.name);
                     }
                     return Type::VOID;
                 }
