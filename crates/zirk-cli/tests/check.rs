@@ -397,6 +397,64 @@ fn a_method_on_an_intersection_that_cannot_be_compiled_is_a_diagnostic() {
     assert!(!stderr.contains("panicked"), "{stderr}");
 }
 
+/// Checks `source` and returns the diagnostics of its expected rejection.
+fn rejection_of(name: &str, source: &str) -> String {
+    let dir = workspace(name);
+    let path = dir.join("main.zrk");
+    std::fs::write(&path, source).expect("write the program");
+
+    let (success, _, stderr) = zirk_check(&path, &format!("{name}-run"));
+
+    assert!(!success, "{stderr}");
+    stderr
+}
+
+#[test]
+fn a_type_parameter_satisfies_only_what_its_bounds_promise() {
+    let stderr = rejection_of(
+        "bounds-not-promised",
+        "contract Named { name(): String; }\n\
+         contract Other { other(): String; }\n\
+         fn label<T from Named>(value: T): String { return value.name(); }\n\
+         fn unbounded<U>(value: U): String { return label(value); }\n\
+         fn unrelated<V from Other>(value: V): String { return label<V>(value); }\n",
+    );
+
+    assert!(stderr.contains("`U` does not satisfy `T`"), "{stderr}");
+    assert!(stderr.contains("`V` does not satisfy `T`"), "{stderr}");
+}
+
+#[test]
+fn a_constructor_cannot_assign_its_strict_field() {
+    let stderr = rejection_of(
+        "strict-field-in-constructor",
+        "class Holder {\n\
+         public inmut::strict name: String;\n\
+         public construct(value: String) { this.name = value; }\n\
+         }\n",
+    );
+
+    assert!(stderr.contains("E0456"), "{stderr}");
+    assert!(
+        stderr.contains("from its declaration or a promoted constructor parameter"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn a_list_of_different_capturing_closures_says_why() {
+    let stderr = rejection_of(
+        "list-of-capturing-closures",
+        "inmut k = 1;\n\
+         inmut a: List<Fn(Int32) => Int32> = [(n: Int32): Int32 => n + k];\n",
+    );
+
+    assert!(
+        stderr.contains("a closure that captures cannot be an element here"),
+        "{stderr}"
+    );
+}
+
 #[test]
 fn a_valid_program_passes_check() {
     let path = corpus("valid").join("hello.zrk");
@@ -3508,6 +3566,19 @@ fn a_codec_default_that_uses_a_parameter_is_reported_once_at_the_source() {
         "{stderr}"
     );
     assert!(!stderr.contains("is not declared"), "{stderr}");
+}
+
+#[test]
+fn a_lambda_whose_types_nothing_gives_is_rejected() {
+    let path = corpus("invalid").join("lambda_without_context.zrk");
+    let (success, _, stderr) = zirk_check(&path, "lambda_without_context");
+
+    assert!(!success);
+    assert!(
+        stderr.contains("cannot infer the type of `x`")
+            && stderr.contains("cannot infer the result of this lambda"),
+        "got: {stderr}"
+    );
 }
 
 #[test]

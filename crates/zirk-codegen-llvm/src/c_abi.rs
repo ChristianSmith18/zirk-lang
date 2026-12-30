@@ -86,6 +86,7 @@ const RUNTIME: &[(&str, &str)] = &[
     ("zirk_rt_array_from_list", "....z"),
     ("zirk_rt_array_new", "....z"),
     ("zirk_rt_array_slice", ".......z"),
+    ("zirk_rt_branch_join", "z.."),
     ("zirk_rt_chan_is_closed", "z."),
     ("zirk_rt_date_end_of_ok", "z."),
     ("zirk_rt_date_format_locale_ok", "z..."),

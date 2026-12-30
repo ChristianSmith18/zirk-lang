@@ -24,7 +24,7 @@ mut first: Int32 = 3;
 mut second = first;
 second += 1; // first is still 3
 
-inmut point: Tuple(Decimal, Decimal) = (1.0, 2.0);
+inmut point: Tuple<Decimal, Decimal> = (1.0, 2.0);
 inmut copy = point; // independent value
 ```
 

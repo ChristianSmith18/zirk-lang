@@ -96,7 +96,7 @@ filesystem, HSM/KMS, or network access SHALL require its owning permission.
 
 ### Requirement: Tuple value semantics
 
-Tuple types SHALL use `Tuple(T...)`, values SHALL use `(v...)`, and heterogeneous element access SHALL use a compile-time constant index `tuple[n]` including normalized negative indexes. Tuples SHALL be immutable values, SHALL NOT support slicing or one-element/empty forms, and SHALL derive capabilities component-wise when requested.
+Tuple types SHALL use `Tuple<T...>`, values SHALL use `(v...)`, and heterogeneous element access SHALL use a compile-time constant index `tuple[n]` including normalized negative indexes. Tuples SHALL be immutable values, SHALL NOT support slicing or one-element/empty forms, and SHALL derive capabilities component-wise when requested.
 
 #### Scenario: Tuple index type
 

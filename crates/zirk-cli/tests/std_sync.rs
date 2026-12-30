@@ -169,3 +169,40 @@ fn a_primitive_stays_on_its_executor() {
         "E0482",
     );
 }
+
+#[test]
+fn an_inferred_closure_result_stays_inside_its_lock() {
+    let setup = "    inmut::strict mutex: Mutex<List<Int32>> = Mutex([1]);\n\
+                     inmut::strict lock: RwLock<List<Int32>> = RwLock([1]);\n\
+                     mut kept: List<List<Int32>> = [];\n";
+    let calls = [
+        ("mutex_with", "mutex.with((view) => view)"),
+        ("lock_read", "lock.read((view) => view)"),
+        ("lock_write", "lock.write((view) => view)"),
+    ];
+    for (lock, call) in calls {
+        for (form, body) in [
+            ("bound", format!("inmut held = {call};")),
+            ("member", format!("inmut size = {call}.length;")),
+            ("argument", format!("kept.add({call});")),
+            ("element", format!("inmut list = [{call}];")),
+            ("assigned", format!("kept = [{call}];")),
+            ("nested", format!("inmut later = () => {call};")),
+        ] {
+            refuses(
+                &format!("{lock}_{form}"),
+                &format!("{setup}    {body}"),
+                "E0485",
+            );
+        }
+        refuses(
+            &format!("{lock}_returned"),
+            &format!(
+                "{setup}    }}\n\
+                 fn read(mutex: Mutex<List<Int32>>, lock: RwLock<List<Int32>>): List<Int32> {{\n\
+                     return {call};"
+            ),
+            "E0485",
+        );
+    }
+}

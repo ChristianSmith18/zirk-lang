@@ -29,6 +29,7 @@ mod contract_defaults;
 mod equality;
 mod explicit_type_args;
 mod failure_text;
+mod lambda_context;
 mod loop_flow;
 mod native_memory;
 mod strict_flow;
@@ -1606,6 +1607,11 @@ pub struct CheckedProgram {
     pub concurrent_each_plans: HashMap<Span, ConcurrentEachPlan>,
     /// Calls resolved as the compiler-provided `Thread.run` namespace API.
     pub thread_run_calls: HashSet<Span>,
+    /// A `spawn` or timer at the top level of the entry file needs the
+    /// implicit root scope.
+    pub starts_root_branch: bool,
+    /// Branch bodies (`spawn`, a `concurrent` binding) that start another one.
+    pub nesting_branches: HashSet<Span>,
 }
 
 /// Reserved marker contracts relevant to ownership proofs. `None` means the
@@ -2758,6 +2764,12 @@ struct HeldWalk {
 type KeyofMemo = RefCell<HashMap<(Type, Option<Type>, Option<u32>), Type>>;
 
 struct Checker<'a> {
+    /// The parameter and result types the context gives the lambda at a span,
+    /// where no callable type of its own says them.
+    lambda_contexts: HashMap<Span, (Vec<Type>, Type)>,
+    /// The argument types of a lambda written where it is called, by its span,
+    /// between typing its parameters and checking the call.
+    called_lambda_arguments: HashMap<Span, Vec<Type>>,
     sources: &'a mut SourceMap,
     sink: &'a mut DiagnosticSink,
     project_global_specs: Vec<ProjectGlobalSpec>,
@@ -2975,6 +2987,12 @@ struct Checker<'a> {
     /// Whether the function currently being checked is the implicit root
     /// concurrency scope (`main`).
     in_main_scope: bool,
+    /// Whether a `spawn` or a timer belongs to that implicit scope.
+    starts_root_branch: bool,
+    /// The branch bodies being checked, inside the innermost block.
+    branch_bodies: Vec<Span>,
+    /// Those that start a branch of their own, in the block they run in.
+    nesting_branches: HashSet<Span>,
     /// How many `unsafe` boundaries (an `unsafe {}` block or an `unsafe fn`
     /// body) enclose the statement being checked (design D3, roadmap Phase
     /// 4e). Zero means a pointer operation or an extern call has nothing
@@ -4171,6 +4189,8 @@ impl<'a> Checker<'a> {
             piped_call: None,
             pipeline_calls: HashMap::new(),
             iterable_adapters: HashMap::new(),
+            lambda_contexts: HashMap::new(),
+            called_lambda_arguments: HashMap::new(),
             pipeline_intrinsics: HashSet::new(),
             generic_call_owners: HashMap::new(),
             ambiguous_imports: HashMap::new(),
@@ -4188,6 +4208,9 @@ impl<'a> Checker<'a> {
             lambda_depth: 0,
             concurrent_depth: 0,
             in_main_scope: false,
+            starts_root_branch: false,
+            branch_bodies: Vec::new(),
+            nesting_branches: HashSet::new(),
             unsafe_depth: 0,
             commit_depth: 0,
             parallel_depth: 0,
@@ -5403,6 +5426,8 @@ impl<'a> Checker<'a> {
             first_plans: self.first_plans,
             concurrent_each_plans: self.concurrent_each_plans,
             thread_run_calls: self.thread_run_calls,
+            starts_root_branch: self.starts_root_branch,
+            nesting_branches: self.nesting_branches,
             matches: self.matches,
             match_arm_types: self.match_arm_types,
             tuple_matches: self.tuple_matches,
@@ -16816,6 +16841,10 @@ impl<'a> Checker<'a> {
         }
         self.throw_from_callback(callback, callback_argument, &api);
         self.mutex_callbacks.push((lambda.span, api));
+        if signature.returns.borrowed_scope().is_some() {
+            self.borrowed_view_escape(lambda.span, "returned by the operation that lends it");
+            return Some(Type::UNKNOWN);
+        }
         Some(signature.returns)
     }
 
@@ -19370,7 +19399,57 @@ impl<'a> Checker<'a> {
             }
             return holds;
         }
-        arg == constraint || self.is_subclass_of(arg, constraint)
+        arg == constraint
+            || self.is_subclass_of(arg, constraint)
+            || self.bounds_satisfy(arg, constraint)
+    }
+
+    /// Whether `arg` is a type parameter whose own `from` bounds promise
+    /// `constraint`, directly or through another parameter.
+    fn bounds_satisfy(&self, arg: Type, constraint: Type) -> bool {
+        let Base::Param(first) = arg.base else {
+            return false;
+        };
+        if arg.nullable {
+            return false;
+        }
+        let mut pending = vec![first];
+        let mut seen = HashSet::new();
+        while let Some(param) = pending.pop() {
+            if !seen.insert(param) {
+                continue;
+            }
+            for &bound in &self.type_params[param as usize].constraints {
+                if bound == constraint
+                    || self.is_subclass_of(bound, constraint)
+                    || self.contract_inherits(bound, constraint)
+                {
+                    return true;
+                }
+                if let Base::Param(next) = bound.base
+                    && !bound.nullable
+                {
+                    pending.push(next);
+                }
+            }
+        }
+        false
+    }
+
+    /// Whether the contract `bound` names adopts the contract `target`
+    /// names, so that whatever satisfies the first satisfies the second.
+    fn contract_inherits(&self, bound: Type, target: Type) -> bool {
+        let Base::Contract(target) = target.base else {
+            return false;
+        };
+        let bound = match bound.base {
+            Base::Contract(id) => id,
+            Base::ContractInstance(id) => self.contract_instances[id as usize].contract,
+            _ => return false,
+        };
+        let mut adopted = Vec::new();
+        self.collect_contracts(bound, &mut adopted, &mut std::collections::HashSet::new());
+        adopted.contains(&target)
     }
 
     /// Interns a generic instantiation, returning the id its
@@ -19909,7 +19988,7 @@ impl<'a> Checker<'a> {
             .unwrap_or_default();
         let outer_pending = std::mem::take(&mut self.pending_throws);
         let outer_main_scope = self.in_main_scope;
-        self.in_main_scope = f.name.name == zirk_ast::GENERATED_ENTRYPOINT;
+        self.in_main_scope = zirk_ast::is_entry_body(&f.name.name);
 
         // A function body cannot see the locals of another: the barrier is what
         // makes a name from outside a capture rather than a plain read.
@@ -20251,9 +20330,12 @@ impl<'a> Checker<'a> {
             .map(|binding| binding.statement_index)
             .collect();
 
+        let outer_bodies = std::mem::take(&mut self.branch_bodies);
         for &i in &order {
             if let Some(stmt) = statements.get(scope.bindings[i].statement_index) {
+                self.branch_bodies.push(scope.bindings[i].span);
                 self.check_stmt(stmt);
+                self.branch_bodies.pop();
             }
         }
 
@@ -20290,6 +20372,7 @@ impl<'a> Checker<'a> {
             self.check_stmt(stmt);
         }
 
+        self.branch_bodies = outer_bodies;
         self.local_class_names.truncate(locals_at_entry);
         self.local_class_marks.pop();
         self.pending_throws = outer_pending;
@@ -23434,7 +23517,11 @@ impl<'a> Checker<'a> {
                 field.name.span,
                 format!("cannot assign to `{}`", field.name.name),
                 format!("the field is declared `inmut::strict` on line {line}"),
-                Some("an `inmut::strict` field is never writable through a projection".into()),
+                Some(
+                    "an `inmut::strict` field takes its value only from its declaration or \
+                     a promoted constructor parameter"
+                        .into(),
+                ),
             );
         }
 
@@ -23537,6 +23624,7 @@ impl<'a> Checker<'a> {
         let incoming_flow = self.flow_state.checkpoint();
         self.apply_condition_refinement(&stmt.condition, true);
         let then_returns = self.check_block(&stmt.then_branch);
+        let then_exit = self.branch_exit(then_returns);
         let then_moves = self.scopes.move_snapshot();
         let then_flow = self.flow_state.checkpoint();
         self.scopes.restore_moves(&incoming);
@@ -23572,7 +23660,15 @@ impl<'a> Checker<'a> {
                 (false, incoming.clone(), false, else_flow)
             }
         };
-        self.scopes.join_moves(&[then_moves, else_moves]);
+        // `else_flow` was taken from the state the `else` branch ended with.
+        let else_exit = if else_returns {
+            loop_flow::Exit::Returns
+        } else if else_flow.is_dead() {
+            loop_flow::Exit::Jumps
+        } else {
+            loop_flow::Exit::Falls
+        };
+        self.join_branch_moves(&[(then_moves, then_exit), (else_moves, else_exit)]);
         // Preserve facts from the sole reachable successor when the other
         // branch always returns, throws, or diverges. When both successors
         // continue, the general type join is handled by the next flow task.
@@ -24486,7 +24582,8 @@ impl<'a> Checker<'a> {
         }
         let body_moves = self.scopes.move_snapshot();
         let body_escapees = std::mem::replace(&mut self.pending_throws, outer_pending);
-        let mut exit_moves = vec![body_moves.clone()];
+        let body_exit = self.branch_exit(body_always_returns);
+        let mut exit_moves = vec![(body_moves.clone(), body_exit)];
         let mut exit_flows = Vec::new();
         if !body_always_returns {
             exit_flows.push(body_flow.clone());
@@ -24536,8 +24633,9 @@ impl<'a> Checker<'a> {
                 pinned: false,
             });
             self.scopes.restore_moves(&incoming_moves);
-            self.scopes
-                .join_moves(&[incoming_moves.clone(), body_moves.clone()]);
+            let mut entries = vec![incoming_moves.clone(), body_moves.clone()];
+            entries.extend_from_slice(self.tries.last().expect("pushed above").left_moves());
+            self.scopes.join_moves(&entries);
             self.join_flow_states(
                 &entry_flow,
                 &[entry_flow.clone(), thrown_flow.clone()],
@@ -24545,10 +24643,11 @@ impl<'a> Checker<'a> {
             );
             let previous_catch = self.catch_type.replace(ty);
             let catch_always_returns = self.check_block(&catch.body);
+            let catch_exit = self.branch_exit(catch_always_returns);
             let catch_flow = self.flow_state.checkpoint();
             self.catch_type = previous_catch;
             self.scopes.pop();
-            exit_moves.push(self.scopes.move_snapshot());
+            exit_moves.push((self.scopes.move_snapshot(), catch_exit));
             if !catch_always_returns {
                 exit_flows.push(catch_flow);
             }
@@ -24559,7 +24658,7 @@ impl<'a> Checker<'a> {
             catch_types.push(ty);
         }
 
-        self.scopes.join_moves(&exit_moves);
+        self.join_branch_moves(&exit_moves);
         if exit_flows.is_empty() {
             self.flow_state.restore(incoming_flow.clone());
         } else {
@@ -24577,6 +24676,12 @@ impl<'a> Checker<'a> {
 
         let left_early = self.tries.pop().expect("the frame pushed above");
         if let Some(finally) = &stmt.finally {
+            // It also follows the paths that left.
+            let before = self.scopes.move_snapshot();
+            let mut entries = vec![before.clone()];
+            entries.extend_from_slice(left_early.left_moves());
+            self.scopes.join_moves(&entries);
+            let entry = self.scopes.move_snapshot();
             self.reject_outcome_in_finally(finally);
             // A `finally` also runs while an exception leaves the body or a
             // handler, so it starts with only what holds on those paths too.
@@ -24590,6 +24695,7 @@ impl<'a> Checker<'a> {
             self.flow_state.set_dead(after.is_dead());
             self.tries.push(loop_flow::TryFrame::new(&after));
             self.check_block(finally);
+            self.scopes.keep_moves_since(&before, &entry);
             let ran = self.tries.pop().expect("the frame pushed above");
             // Past it only the paths that did not throw go on, so what held
             // there and was not written still holds.
@@ -25171,15 +25277,7 @@ impl<'a> Checker<'a> {
         let enclosing_function = self.current_function.replace(expr.span);
         self.callable_spans.insert(expr.span);
         self.reject_in_parallel_region(expr.span, "`spawn`");
-        if self.concurrent_depth == 0 && !self.in_main_scope {
-            self.error(
-                codes::SPAWN_OUTSIDE_SCOPE,
-                expr.span,
-                "`spawn` requires a concurrent scope",
-                "a branch must belong to a `concurrent { ... }` block or the implicit scope of `main`",
-                Some("move it into `concurrent { ... }`, or start it from `main`".into()),
-            );
-        }
+        self.require_scope(expr.span, "`spawn`");
 
         let enclosing_return = self.current_return;
         let outer_flow = self.flow_state.checkpoint();
@@ -25192,6 +25290,7 @@ impl<'a> Checker<'a> {
         // the branch's, not the enclosing function's — so it stays out of
         // return-type inference's collection too.
         let outer_inferred = self.inferred_returns.take();
+        self.branch_bodies.push(expr.span);
         let result = match &expr.body {
             SpawnBody::Expr(body) => self.check_expr(body),
             SpawnBody::Block(body) => {
@@ -25203,6 +25302,7 @@ impl<'a> Checker<'a> {
                 value
             }
         };
+        self.branch_bodies.pop();
         self.inferred_returns = outer_inferred;
         self.pending_throws = outer_pending;
         let captures = self.finish_capture_scope(enclosing_depth);
@@ -25878,6 +25978,7 @@ impl<'a> Checker<'a> {
                     Some("transfer the value before creating the closure, or move the resource inside the closure body".into()),
                 );
             }
+            self.record_consumption(&ident.name, ident.span);
             self.scopes.mark_moved(&ident.name, true);
         } else {
             self.error(
@@ -27146,15 +27247,30 @@ impl<'a> Checker<'a> {
                 element = item_element;
             } else if !item_element.is_unknown() && !union_member && !element.accepts(item_element)
             {
-                let found = self.name(item_element);
-                let wanted = self.name(element);
-                self.error(
-                    codes::TYPE_MISMATCH,
-                    item.span(),
-                    format!("collection element has type `{found}`, expected `{wanted}`"),
-                    "scalar elements and expanded ranges must share one element type",
-                    None,
-                );
+                if self.clashes_over_captures(element, item_element) {
+                    self.error(
+                        codes::TYPE_MISMATCH,
+                        item.span(),
+                        "a closure that captures cannot be an element here",
+                        "each closure that captures has a type of its own, and the elements \
+                         of a collection share one",
+                        Some(
+                            "use closures that capture nothing and pass the value as a \
+                             parameter, or store objects that hold it"
+                                .into(),
+                        ),
+                    );
+                } else {
+                    let found = self.name(item_element);
+                    let wanted = self.name(element);
+                    self.error(
+                        codes::TYPE_MISMATCH,
+                        item.span(),
+                        format!("collection element has type `{found}`, expected `{wanted}`"),
+                        "scalar elements and expanded ranges must share one element type",
+                        None,
+                    );
+                }
             }
         }
         if list {
@@ -27162,6 +27278,15 @@ impl<'a> Checker<'a> {
         } else {
             Type::of(Base::Array(self.intern_array_type(element)))
         }
+    }
+
+    /// Whether two function types differ because one of them belongs to a
+    /// closure that captures: written out they can look the same.
+    fn clashes_over_captures(&self, left: Type, right: Type) -> bool {
+        let (Base::Function(left), Base::Function(right)) = (left.base, right.base) else {
+            return false;
+        };
+        self.capturing_lambda_span(left).is_some() || self.capturing_lambda_span(right).is_some()
     }
 
     fn range_element_type(&self, ty: Type) -> Option<Type> {
@@ -28287,6 +28412,7 @@ impl<'a> Checker<'a> {
         self.expected_type = expected.filter(|ty| self.result_type_arguments(*ty).is_some());
         let then_type = self.check_block_value(&stmt.then_branch);
         self.expected_type = saved_expected;
+        let then_exit = self.branch_exit(then_type.base == Base::Never);
         let then_moves = self.scopes.move_snapshot();
         self.scopes.restore_moves(&incoming);
 
@@ -28317,7 +28443,8 @@ impl<'a> Checker<'a> {
             }
         };
 
-        self.scopes.join_moves(&[then_moves, else_moves]);
+        let else_exit = self.branch_exit(else_type.base == Base::Never);
+        self.join_branch_moves(&[(then_moves, then_exit), (else_moves, else_exit)]);
 
         match then_type.unify(else_type) {
             Some(ty) => ty,
@@ -28725,7 +28852,7 @@ impl<'a> Checker<'a> {
         // If exhaustiveness is not proven below, the unmatched path retains
         // the incoming state. Including it unconditionally is conservative
         // and also handles unknown/open scrutinee types safely.
-        arm_moves.push(incoming_moves);
+        arm_moves.push((incoming_moves.clone(), loop_flow::Exit::Falls));
 
         if let Some(with_binding) = &expr.with_binding {
             self.check_resource_match_scrutinee(with_binding, scrutinee);
@@ -28780,6 +28907,8 @@ impl<'a> Checker<'a> {
                 );
             }
             self.flow_state.restore(incoming_flow.clone());
+            // Each arm starts where the `match` does, not where the last ended.
+            self.scopes.restore_moves(&incoming_moves);
             let arm_scrutinee = self.match_arm_scrutinee(&arm.pattern, remaining, scrutinee);
             self.match_arm_types
                 .insert(arm.pattern.span(), arm_scrutinee);
@@ -28867,6 +28996,7 @@ impl<'a> Checker<'a> {
                     self.expected_type = expected.filter(|ty| {
                         self.result_type_arguments(*ty).is_some()
                             || matches!(ty.without_null().base, Base::EnumInstance(_))
+                            || lambda_context::needs_context(e)
                     });
                     let ty = self.check_expr(e);
                     self.expected_type = saved_expected;
@@ -28890,8 +29020,9 @@ impl<'a> Checker<'a> {
                     (Type::VOID, returns)
                 }
             };
+            let exit = self.branch_exit(arm_returns);
             self.scopes.pop();
-            arm_moves.push(self.scopes.move_snapshot());
+            arm_moves.push((self.scopes.move_snapshot(), exit));
             if !arm_returns {
                 arm_flows.push(self.flow_state.checkpoint());
             }
@@ -28899,7 +29030,7 @@ impl<'a> Checker<'a> {
             arm_types.push((ty, arm.body.span()));
         }
 
-        self.scopes.join_moves(&arm_moves);
+        self.join_branch_moves(&arm_moves);
 
         let exhaustive = if tuple_shaped {
             let exhaustive = self.check_tuple_match(expr, scrutinee);
@@ -29726,7 +29857,8 @@ impl<'a> Checker<'a> {
                 "nothing to destructure, so it takes no `(...)`",
                 None,
             );
-        } else if !associated.is_empty() && pattern.bindings.is_empty() {
+        } else if pattern.bindings.is_empty() && associated.iter().any(|f| f.ty != Type::VOID) {
+            // A `Void` payload has nothing to name: `Ok()`.
             let fields: Vec<&str> = associated.iter().map(|f| f.name.as_str()).collect();
             self.error(
                 codes::WRONG_ARGUMENT_COUNT,
@@ -29739,7 +29871,7 @@ impl<'a> Checker<'a> {
                     fields.join(", ")
                 )),
             );
-        } else if associated.len() != pattern.bindings.len() {
+        } else if !pattern.bindings.is_empty() && associated.len() != pattern.bindings.len() {
             self.error(
                 codes::WRONG_ARGUMENT_COUNT,
                 pattern.span,
@@ -31675,6 +31807,20 @@ impl<'a> Checker<'a> {
             return Type::of(Base::Enum(enum_id));
         }
 
+        // A payload the expected type makes `Void` may be left out: `Ok()`.
+        let void_payload = expr.args.is_empty()
+            && matches!(&variant.associated[..], [f] if match (f.ty.base, expected.map(|t| t.base)) {
+                (Base::Param(param), Some(Base::EnumInstance(instance))) => {
+                    let instance = &self.enum_instances[instance as usize];
+                    instance.enum_id == enum_id
+                        && self.enums[enum_id as usize]
+                            .type_params
+                            .iter()
+                            .zip(&instance.args)
+                            .any(|(id, arg)| *id == param && *arg == Type::VOID)
+                }
+                _ => false,
+            });
         let params: Vec<ParamInfo> = variant
             .associated
             .iter()
@@ -31682,7 +31828,7 @@ impl<'a> Checker<'a> {
                 name: f.name.clone(),
                 ty: f.ty,
                 open_template_pattern: None,
-                optional: false,
+                optional: void_payload,
                 has_default: false,
                 default: None,
                 variadic: false,
@@ -32312,24 +32458,26 @@ impl<'a> Checker<'a> {
     fn check_lambda(&mut self, expr: &LambdaExpr) -> Type {
         let enclosing_function = self.current_function.replace(expr.span);
         self.lambda_depth += 1;
+        // The body runs when it is called, not inside the block or the top
+        // level it is written in.
+        let outer_bodies = std::mem::take(&mut self.branch_bodies);
+        let outer_concurrent = std::mem::replace(&mut self.concurrent_depth, 0);
+        let outer_main = std::mem::replace(&mut self.in_main_scope, false);
         self.callable_spans.insert(expr.span);
-        let contextual_params = self.expected_type.and_then(|expected| {
-            let Base::Function(id) = expected.without_null().base else {
+        let context = self.lambda_contexts.remove(&expr.span).or_else(|| {
+            let Base::Function(id) = self.expected_type?.without_null().base else {
                 return None;
             };
-            self.fn_types
-                .get(id as usize)
-                .map(|function| function.params.clone())
+            let function = self.fn_types.get(id as usize)?;
+            Some((function.params.clone(), function.returns))
         });
+        let contextual_returns = context.as_ref().map(|(_, returns)| *returns);
+        let contextual_params = context.map(|(params, _)| params);
         let mut params: Vec<ParamInfo> = expr
             .params
             .iter()
             .map(|parameter| {
-                let contextually_typed = parameter.ty.name == "Unknown"
-                    && parameter.ty.arguments.is_empty()
-                    && parameter.ty.union_with.is_empty()
-                    && parameter.ty.intersection_with.is_empty();
-                if contextually_typed {
+                if parameter.ty.omitted {
                     ParamInfo {
                         name: parameter.name.name.clone(),
                         ty: Type::UNKNOWN,
@@ -32348,16 +32496,17 @@ impl<'a> Checker<'a> {
             for ((parameter, info), contextual) in
                 expr.params.iter().zip(&mut params).zip(contextual_params)
             {
-                if parameter.ty.name == "Unknown"
-                    && parameter.ty.arguments.is_empty()
-                    && parameter.ty.union_with.is_empty()
-                    && parameter.ty.intersection_with.is_empty()
-                {
+                if parameter.ty.omitted {
                     info.ty = contextual;
                 }
             }
         }
-        let returns = self.resolve_type(&expr.return_type);
+        let return_omitted = expr.return_type.omitted;
+        let mut returns = if return_omitted {
+            contextual_returns.unwrap_or(Type::UNKNOWN)
+        } else {
+            self.resolve_type(&expr.return_type)
+        };
         let is_service_callback = std::mem::take(&mut self.pending_service_callback)
             && params.len() == 1
             && params[0].ty == Type::SERVICE_CONTEXT
@@ -32397,6 +32546,8 @@ impl<'a> Checker<'a> {
         // literal directly initializing the pre-declared binding consumes
         // this.
         let own_recursive_binding = self.recursive_binding.take();
+
+        self.require_lambda_types(expr, &mut params, usize::from(is_mutex_view));
 
         for (param, info) in expr.params.iter().zip(&params) {
             if let Some(default) = &param.default {
@@ -32443,6 +32594,10 @@ impl<'a> Checker<'a> {
         let enclosing_pending_throws = std::mem::take(&mut self.pending_throws);
         let enclosing_catch_type = self.catch_type.take();
         match &*expr.body {
+            // Nothing around it fixes the result: it is the body's own type.
+            LambdaBody::Expr(e) if return_omitted && returns.is_unknown() => {
+                returns = self.infer_lambda_result(expr, e);
+            }
             LambdaBody::Expr(e) => {
                 let saved_expected = self.expected_type;
                 self.expected_type = Some(returns);
@@ -32451,6 +32606,9 @@ impl<'a> Checker<'a> {
                 self.expect_assignable(returns, actual, e.span(), "the lambda body");
             }
             LambdaBody::Block(b) => {
+                if return_omitted && returns.is_unknown() {
+                    self.require_written_result(expr);
+                }
                 let always_returns = self.check_block(b);
                 if returns != Type::VOID && !returns.is_unknown() && !always_returns {
                     let name = self.name(returns);
@@ -32525,6 +32683,9 @@ impl<'a> Checker<'a> {
 
         self.current_function = enclosing_function;
         self.lambda_depth -= 1;
+        self.concurrent_depth = outer_concurrent;
+        self.branch_bodies = outer_bodies;
+        self.in_main_scope = outer_main;
         if let Some(parent) = enclosing_function {
             self.capability_function_calls
                 .entry(parent)
@@ -33106,6 +33267,7 @@ impl<'a> Checker<'a> {
                         }
                     }
                     if let Expr::Path(handle) = &*field.object {
+                        self.record_consumption(&handle.name, handle.span);
                         self.discharge_job(&handle.name);
                     }
                     return result;
@@ -35062,6 +35224,24 @@ impl<'a> Checker<'a> {
     }
 
     /// Compiler-known `Timer` static operations.
+    /// A branch belongs to a `concurrent` block, or to the scope the
+    /// top-level statements of the entry file run in.
+    fn require_scope(&mut self, at: Span, what: &str) {
+        if self.concurrent_depth > 0 || self.in_main_scope {
+            self.starts_root_branch |= self.concurrent_depth == 0;
+            // The bodies on the way there need the scope handed to them.
+            self.nesting_branches.extend(&self.branch_bodies);
+            return;
+        }
+        self.error(
+            codes::SPAWN_OUTSIDE_SCOPE,
+            at,
+            format!("{what} requires a concurrent scope"),
+            "a branch must belong to a `concurrent { ... }` block or to the top-level statements of the entry file",
+            Some("move it into `concurrent { ... }`, or write it at the top level of the entry file".into()),
+        );
+    }
+
     fn check_timer_call(&mut self, expr: &CallExpr, field: &FieldExpr) -> Type {
         if field.name.name == "sleep" {
             self.mark_may_suspend();
@@ -35071,6 +35251,7 @@ impl<'a> Checker<'a> {
         self.reject_in_parallel_region(expr.span, &format!("`Timer.{}`", field.name.name));
         if field.name.name != "sleep" {
             self.task_starts.insert(expr.span, true);
+            self.require_scope(expr.span, &format!("`Timer.{}`", field.name.name));
         }
 
         let expected_count = if field.name.name == "sleep" { 1 } else { 2 };
@@ -36099,7 +36280,7 @@ impl<'a> Checker<'a> {
                     self.sequence_wrong_arity(expr, "map", 1);
                     return Some(Type::UNKNOWN);
                 }
-                let callback = self.check_expr(&expr.args[0].value);
+                let callback = self.check_callback(&expr.args[0].value, &[element], Type::UNKNOWN);
                 let Some(result) =
                     self.check_sequence_callback(callback, &[element], &expr.args[0].value, "map")
                 else {
@@ -36130,7 +36311,7 @@ impl<'a> Checker<'a> {
                     self.sequence_wrong_arity(expr, "filter", 1);
                     return Some(Type::UNKNOWN);
                 }
-                let callback = self.check_expr(&expr.args[0].value);
+                let callback = self.check_callback(&expr.args[0].value, &[element], Type::BOOLEAN);
                 let result = self.check_sequence_callback(
                     callback,
                     &[element],
@@ -36153,7 +36334,7 @@ impl<'a> Checker<'a> {
                     self.sequence_wrong_arity(expr, "for_each", 1);
                     return Some(Type::VOID);
                 }
-                let callback = self.check_expr(&expr.args[0].value);
+                let callback = self.check_callback(&expr.args[0].value, &[element], Type::VOID);
                 let result = self.check_sequence_callback(
                     callback,
                     &[element],
@@ -36174,7 +36355,8 @@ impl<'a> Checker<'a> {
                     return Some(Type::UNKNOWN);
                 }
                 let identity = self.check_expr(&expr.args[0].value);
-                let callback = self.check_expr(&expr.args[1].value);
+                let callback =
+                    self.check_callback(&expr.args[1].value, &[identity, element], identity);
                 let result = self.check_sequence_callback(
                     callback,
                     &[identity, element],
@@ -36654,7 +36836,7 @@ impl<'a> Checker<'a> {
                     self.sequence_wrong_arity(expr, "map", 1);
                     return Some(Type::UNKNOWN);
                 }
-                let callback = self.check_expr(&expr.args[0].value);
+                let callback = self.check_callback(&expr.args[0].value, &[element], Type::UNKNOWN);
                 let result =
                     self.check_sequence_callback(callback, &[element], &expr.args[0].value, "map")?;
                 self.intern_array_type(result);
@@ -37942,6 +38124,7 @@ impl<'a> Checker<'a> {
     fn check_written_call(&mut self, expr: &CallExpr, expected: Option<Type>) -> Type {
         self.record_pipeline_intrinsic(expr);
         let expected = self.written_construction_type(expr).or(expected);
+        self.type_called_lambda(expr);
         if let Some(ty) = self.check_testing_call(expr) {
             return ty;
         }
@@ -40968,14 +41151,20 @@ impl<'a> Checker<'a> {
 
         let fn_type = self.fn_types[id as usize].clone();
         let fixed = fn_type.variadic.unwrap_or(fn_type.params.len());
-        let mut arguments = Vec::with_capacity(expr.args.len());
-        for (index, arg) in expr.args.iter().enumerate() {
+        let checked = match &*expr.callee {
+            Expr::Lambda(lambda) => self.called_lambda_arguments.remove(&lambda.span),
+            _ => None,
+        };
+        let mut arguments = checked.unwrap_or_else(|| Vec::with_capacity(expr.args.len()));
+        for (index, arg) in expr.args.iter().enumerate().skip(arguments.len()) {
             // A collection literal takes the collection the parameter names.
             let collection = (index < fixed && matches!(arg.value, Expr::Collection(_)))
                 .then(|| fn_type.params[index])
                 .filter(|ty| matches!(ty.base, Base::Array(_) | Base::List(_)));
+            let lambda = (index < fixed && lambda_context::needs_context(&arg.value))
+                .then(|| fn_type.params[index]);
             let previous_expected = self.expected_type;
-            self.expected_type = collection.or(previous_expected);
+            self.expected_type = collection.or(lambda).or(previous_expected);
             arguments.push(self.check_expr(&arg.value));
             self.expected_type = previous_expected;
         }
@@ -41559,8 +41748,8 @@ impl<'a> Checker<'a> {
         // arguments. In particular, an `Ok<T>(value)` constructor seeded by
         // an expected `Result<Result<U,E>, F>` must preserve its `Result<U,E>`
         // payload instead of projecting it before generic inference begins.
-        let slots = self.match_arguments(expr, signature, &seed);
-        let substitution = self.infer_type_params(expr.span, &name, signature, &slots, seed, None);
+        let mut slots = self.match_arguments(expr, signature, &seed);
+        let substitution = self.infer_type_params(expr, &name, signature, &mut slots, seed, None);
         if !signature.type_params.is_empty()
             && !self.failed_open_template_calls.contains(&expr.span)
         {
@@ -41917,10 +42106,10 @@ impl<'a> Checker<'a> {
     /// than choose an arbitrary solution".
     fn infer_type_params(
         &mut self,
-        call_span: Span,
+        expr: &CallExpr,
         name: &str,
         signature: &Signature,
-        slots: &[ArgSlot],
+        slots: &mut [ArgSlot],
         seed: HashMap<u32, Type>,
         expected: Option<Type>,
     ) -> HashMap<u32, Type> {
@@ -41928,6 +42117,7 @@ impl<'a> Checker<'a> {
             return HashMap::new();
         }
 
+        let call_span = expr.span;
         let mut substitution: HashMap<u32, Type> = seed;
         let mut open_template_argument_spans: HashMap<u32, Span> = HashMap::new();
         if let Some(expected) = expected.filter(|expected| !expected.is_unknown()) {
@@ -41999,6 +42189,8 @@ impl<'a> Checker<'a> {
                 );
             }
         }
+
+        self.type_deferred_lambdas(expr, signature, slots, &mut substitution);
 
         let invalid_open_keys = self.resolve_deferred_indexed_accesses(
             signature,
@@ -42781,12 +42973,24 @@ impl<'a> Checker<'a> {
             // An unannotated callback that mentions a deferred `T[K]` cannot
             // be checked until ordinary and event-key inference have solved
             // that indexed type. Its slot is checked after substitution.
+            // A lambda with types left out waits for the parameter's type too.
             let deferred_indexed_lambda = matches!(arg.value, Expr::Lambda(_))
                 && parameter_index
                     .and_then(|index| signature.params.get(index))
-                    .is_some_and(|parameter| self.has_deferred_indexed_callback_type(parameter.ty));
+                    .is_some_and(|parameter| {
+                        self.has_deferred_indexed_callback_type(parameter.ty)
+                            || (lambda_context::needs_context(&arg.value)
+                                && !parameter.variadic
+                                && matches!(parameter.ty.base, Base::Function(_)))
+                    });
             let mut ty = if deferred_indexed_lambda {
                 Type::UNKNOWN
+            } else if let Some(element) = parameter_index
+                .and_then(|index| signature.params.get(index))
+                .filter(|parameter| parameter.variadic)
+                .map(|parameter| parameter.ty)
+            {
+                self.check_expecting(&arg.value, element)
             } else {
                 self.check_expr(&arg.value)
             };

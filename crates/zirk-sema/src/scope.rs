@@ -226,6 +226,38 @@ impl Scopes {
         }
     }
 
+    /// Whether the binding `name` stands for was moved in `snapshot`.
+    pub(crate) fn moved_in(&self, snapshot: &MoveSnapshot, name: &str) -> bool {
+        self.levels
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(level, scope)| {
+                let binding = scope.bindings.iter().rposition(|b| b.name == name)?;
+                Some((level, binding))
+            })
+            .and_then(|(level, binding)| snapshot.0.get(level)?.get(binding))
+            .copied()
+            .unwrap_or(false)
+    }
+
+    /// Keeps what was moved in `before`, plus what has been moved since `mid`.
+    pub(crate) fn keep_moves_since(&mut self, before: &MoveSnapshot, mid: &MoveSnapshot) {
+        for (level_index, level) in self.levels.iter_mut().enumerate() {
+            for (binding_index, binding) in level.bindings.iter_mut().enumerate() {
+                let at = |snapshot: &MoveSnapshot| {
+                    snapshot
+                        .0
+                        .get(level_index)
+                        .and_then(|bindings| bindings.get(binding_index))
+                        .copied()
+                };
+                let since = binding.moved && !at(mid).unwrap_or(false);
+                binding.moved = since || at(before).unwrap_or(false);
+            }
+        }
+    }
+
     /// Joins alternative paths conservatively: a binding is moved after the
     /// join if any path may have transferred it.
     pub(crate) fn join_moves(&mut self, alternatives: &[MoveSnapshot]) {

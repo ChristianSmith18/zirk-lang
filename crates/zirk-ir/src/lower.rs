@@ -6356,70 +6356,8 @@ pub fn gc_roots(module: &Module, slots: &[Slot]) -> Vec<SlotId> {
         .collect()
 }
 
-/// Whether `main`'s body directly starts a branch that needs the implicit
-/// root scope — a `spawn`, `Timer.after` or `Timer.every` reached without
-/// crossing into a `concurrent { }` block, which owns its own scope
-/// (`concurrent-blocks-and-timers`, design D5).
-fn body_opens_root_scope(block: &ast::Block) -> bool {
-    fn stmt_opens(stmt: &ast::Stmt) -> bool {
-        match stmt {
-            // A `concurrent { }` block owns its scope; do not descend.
-            ast::Stmt::Concurrent(_) => false,
-            ast::Stmt::Expr(s) => expr_opens(&s.expr),
-            ast::Stmt::Let(s) => s.init.as_ref().is_some_and(expr_opens),
-            ast::Stmt::Assign(s) => expr_opens(&s.value),
-            ast::Stmt::Return(s) => s.value.as_ref().is_some_and(expr_opens),
-            ast::Stmt::Throw(s) => s.value.as_ref().is_some_and(expr_opens),
-            ast::Stmt::Block(b) => body_opens_root_scope(b),
-            ast::Stmt::If(s) => {
-                expr_opens(&s.condition)
-                    || body_opens_root_scope(&s.then_branch)
-                    || match &s.else_branch {
-                        Some(ast::ElseBranch::Block(b)) => body_opens_root_scope(b),
-                        Some(ast::ElseBranch::If(nested)) => {
-                            stmt_opens(&ast::Stmt::If((**nested).clone()))
-                        }
-                        None => false,
-                    }
-            }
-            ast::Stmt::Loop(s) => {
-                s.condition.as_ref().is_some_and(expr_opens) || body_opens_root_scope(&s.body)
-            }
-            ast::Stmt::ForIn(s) => expr_opens(&s.iterable) || body_opens_root_scope(&s.body),
-            ast::Stmt::Try(s) => {
-                body_opens_root_scope(&s.body)
-                    || s.catches.iter().any(|c| body_opens_root_scope(&c.body))
-                    || s.finally.as_ref().is_some_and(body_opens_root_scope)
-            }
-            ast::Stmt::Unsafe(s) => body_opens_root_scope(&s.body),
-            ast::Stmt::Commit(s) => body_opens_root_scope(&s.body),
-            _ => false,
-        }
-    }
-
-    fn expr_opens(expr: &ast::Expr) -> bool {
-        match expr {
-            ast::Expr::Spawn(_) => true,
-            ast::Expr::Call(call) => {
-                let timer_ambient = matches!(&*call.callee, ast::Expr::Field(field)
-                    if matches!(&*field.object, ast::Expr::Path(base) if base.name == "Timer")
-                        && matches!(field.name.name.as_str(), "after" | "every"));
-                timer_ambient
-                    || expr_opens(&call.callee)
-                    || call.args.iter().any(|arg| expr_opens(&arg.value))
-            }
-            ast::Expr::Binary(e) => expr_opens(&e.left) || expr_opens(&e.right),
-            ast::Expr::Unary(e) => expr_opens(&e.operand),
-            ast::Expr::Field(e) => expr_opens(&e.object),
-            ast::Expr::Ternary(e) => {
-                expr_opens(&e.condition) || expr_opens(&e.when_true) || expr_opens(&e.when_false)
-            }
-            _ => false,
-        }
-    }
-
-    block.statements.iter().any(stmt_opens)
-}
+/// The name of the capture that hands a branch body its scope.
+const SCOPE_CAPTURE: &str = "<scope>";
 
 #[derive(Clone, Copy)]
 enum PreparedCollectionElement {
@@ -9256,12 +9194,11 @@ impl<'a> FunctionLowering<'a> {
         if self.awaits_generated_member(function.span) {
             self.terminate(Terminator::Unreachable);
         } else {
-            // `main` runs in an implicit `concurrent` scope
-            // (`concurrent-blocks-and-timers`, design D5) — opened only when the
-            // body directly starts a branch (`spawn`, `Timer.after` / `every`)
-            // outside any `concurrent { }` block of its own.
-            let root_scope_slot = (function.name.name == ast::GENERATED_ENTRYPOINT
-                && body_opens_root_scope(&function.body))
+            // The entry file's top level runs in an implicit `concurrent` scope
+            // (`concurrent-blocks-and-timers`, design D5), opened only when a
+            // branch (`spawn`, `Timer.after` / `every`) belongs to it.
+            let root_scope_slot = (self.checked.starts_root_branch
+                && ast::is_entry_body(&function.name.name))
             .then(|| {
                 let id = self.emit(
                     InstKind::ScopeEnter,
@@ -10508,7 +10445,7 @@ impl<'a> FunctionLowering<'a> {
             if let ast::AssignTarget::Name(name) = &stmt.targets[i]
                 && name.name == "_"
             {
-                self.lower_expr(&stmt.values[i]);
+                self.lower_dropped(&stmt.values[i]);
                 temps.push(None);
                 continue;
             }
@@ -10576,7 +10513,7 @@ impl<'a> FunctionLowering<'a> {
             // (`Checker::check_assign`'s own `_` handling never declared
             // one), which is exactly the point (roadmap Phase 4a).
             ast::AssignTarget::Name(name) if name.name == "_" => {
-                self.lower_expr(&stmt.value);
+                self.lower_dropped(&stmt.value);
             }
             ast::AssignTarget::Slice(slice) => {
                 self.lower_slice_assign(slice, Some(&stmt.value), None, stmt.span);
@@ -17250,9 +17187,13 @@ impl<'a> FunctionLowering<'a> {
         let mut jobs: Vec<Option<SlotId>> = vec![None; block.bindings.len()];
         let mut joined = vec![false; block.bindings.len()];
 
+        // Where the block closes: after its last join, or early from a join
+        // that finds a branch failed.
+        let close_block = self.new_block();
+
         for &i in &plan.order {
             for dep in plan.deps[i].clone() {
-                self.join_concurrent_binding(block, dep, &jobs, &mut joined, span);
+                self.join_concurrent_binding(block, dep, &jobs, &mut joined, close_block, span);
             }
             let binding = &block.bindings[i];
             let statement_index = binding.statement_index;
@@ -17302,9 +17243,11 @@ impl<'a> FunctionLowering<'a> {
         }
 
         for i in 0..block.bindings.len() {
-            self.join_concurrent_binding(block, i, &jobs, &mut joined, span);
+            self.join_concurrent_binding(block, i, &jobs, &mut joined, close_block, span);
         }
 
+        self.terminate(Terminator::Jump(close_block));
+        self.current = close_block;
         self.scope_stack.pop();
         let scope = self.emit(InstKind::Load(scope_slot), IrType::Int(IntWidth::I64), span);
         self.emit_effect(InstKind::ScopeExit { scope }, span);
@@ -17341,6 +17284,7 @@ impl<'a> FunctionLowering<'a> {
         index: usize,
         jobs: &[Option<SlotId>],
         joined: &mut [bool],
+        close_block: BlockId,
         span: Span,
     ) {
         if joined[index] {
@@ -17348,6 +17292,17 @@ impl<'a> FunctionLowering<'a> {
         }
         joined[index] = true;
         let job_slot = jobs[index].expect("a branch is started before it is joined");
+        let scope_slot = *self.scope_stack.last().expect("the block's own scope");
+        let scope = self.emit(InstKind::Load(scope_slot), IrType::Int(IntWidth::I64), span);
+        let job = self.emit(InstKind::Load(job_slot), IrType::Job, span);
+        let close = self.emit(InstKind::BranchJoin { scope, job }, IrType::Boolean, span);
+        let read_block = self.new_block();
+        self.terminate(Terminator::Branch {
+            condition: close,
+            then_block: close_block,
+            else_block: read_block,
+        });
+        self.current = read_block;
         let job = self.emit(InstKind::Load(job_slot), IrType::Job, span);
         let binding = &block.bindings[index];
         let returns = {
@@ -17393,7 +17348,7 @@ impl<'a> FunctionLowering<'a> {
             .iter()
             .map(|capture| self.lookup_slot(&capture.name))
             .collect();
-        let capture_types: Vec<IrType> = capture_slots
+        let mut capture_types: Vec<IrType> = capture_slots
             .iter()
             .map(|slot| self.slot_type(*slot))
             .collect();
@@ -17401,7 +17356,14 @@ impl<'a> FunctionLowering<'a> {
         let mut id = info.fn_type;
         let name = self.lifted_name("branch", key);
 
-        if !info.captures.is_empty() {
+        // A body that starts a branch of its own is handed the scope it runs
+        // in, so that branch belongs to the same block.
+        let shares_scope = self.checked.nesting_branches.contains(&key);
+        if shares_scope {
+            capture_types.push(IrType::Int(IntWidth::I64));
+        }
+
+        if !capture_types.is_empty() {
             id = self.define_lifted_layout(
                 id,
                 ClosureLayout {
@@ -17413,11 +17375,19 @@ impl<'a> FunctionLowering<'a> {
             );
         }
 
-        let captures: Vec<Operand> = capture_slots
+        let mut captures: Vec<Operand> = capture_slots
             .iter()
             .map(|slot| self.emit(InstKind::Load(*slot), self.slot_type(*slot), span))
             .collect();
-        let names: Vec<String> = info.captures.iter().map(|c| c.name.clone()).collect();
+        let mut names: Vec<String> = info.captures.iter().map(|c| c.name.clone()).collect();
+        if shares_scope {
+            let scope = *self
+                .scope_stack
+                .last()
+                .expect("the checker requires a scope around every branch");
+            captures.push(self.emit(InstKind::Load(scope), IrType::Int(IntWidth::I64), span));
+            names.push(SCOPE_CAPTURE.to_string());
+        }
 
         let lifted = self.lift_branch_body(&name, &names, &capture_types, returns, body, span);
         self.lifted.push(lifted);
@@ -19179,6 +19149,9 @@ impl<'a> FunctionLowering<'a> {
             .zip(types)
             .map(|(name, ty)| inner.declare_slot(name, *ty, span))
             .collect();
+        if let Some(position) = params.iter().position(|name| name == SCOPE_CAPTURE) {
+            inner.scope_stack.push(slots[position]);
+        }
 
         match body {
             BranchBody::Expr(e) => {
@@ -19212,6 +19185,25 @@ impl<'a> FunctionLowering<'a> {
             blocks: inner.blocks,
             entry,
             span,
+        }
+    }
+
+    /// Lowers an expression whose value the program drops. A job handle
+    /// dropped by the expression that creates it can never be named again, so
+    /// the runtime is told to keep nothing for it.
+    fn lower_dropped(&mut self, expr: &ast::Expr) {
+        let creates_job = matches!(expr, ast::Expr::Spawn(_))
+            || matches!(expr, ast::Expr::Call(call) if self.is_timer_call(call));
+        let value = match expr {
+            ast::Expr::Spawn(spawn) => self.lower_spawn(spawn),
+            ast::Expr::Call(call) if self.is_timer_call(call) => {
+                self.lower_timer_call(call, expr.span())
+            }
+            _ => self.lower_expr(expr),
+        };
+        // `Timer.sleep` is a timer call that produces no handle.
+        if creates_job && self.type_of_operand(value) == IrType::Job {
+            self.emit_effect(InstKind::JobDiscard { job: value }, expr.span());
         }
     }
 
@@ -21995,14 +21987,16 @@ impl<'a> FunctionLowering<'a> {
                     .get(&call.span)
                     .map(|ty| self.ir_type(*ty))
                     .unwrap_or(IrType::Void);
-                self.emit(
+                let value = self.emit(
                     InstKind::JobWait {
                         job,
                         result: result_ty,
                     },
                     result_ty,
                     span,
-                )
+                );
+                // What the branch threw is pending here, as after a call.
+                self.lower_throws_check(value, result_ty, span)
             }
             "cancel" => {
                 self.emit_effect(InstKind::JobCancel { job }, span);
@@ -25773,6 +25767,7 @@ impl<'a> FunctionLowering<'a> {
                 else_block: continue_block,
             });
             self.current = discard_block;
+            self.emit_effect(InstKind::OfferPendingException, span);
             self.emit_effect(InstKind::TakePendingException, span);
             self.terminate(Terminator::Jump(continue_block));
             self.current = continue_block;
@@ -25809,6 +25804,7 @@ impl<'a> FunctionLowering<'a> {
         });
 
         self.current = discard_block;
+        self.emit_effect(InstKind::OfferPendingException, span);
         self.emit_effect(InstKind::TakePendingException, span);
         self.terminate(Terminator::Jump(cleanup_block));
 
@@ -35867,9 +35863,12 @@ impl<'a> FunctionLowering<'a> {
             given[index] = Some(self.lower_expr_as(&arg.value, field_types[index]));
         }
 
+        // Only a `Void` payload may be left out, and it holds nothing.
         let fields: Vec<Operand> = given
             .into_iter()
-            .map(|value| value.expect("the checker required every associated field"))
+            .map(|value| {
+                value.unwrap_or_else(|| self.emit(InstKind::Undefined, IrType::Void, span))
+            })
             .collect();
 
         self.emit(
@@ -41101,13 +41100,13 @@ impl<'a> FunctionLowering<'a> {
             // statements: recognized before any arm that would resolve the
             // receiver (`Timer` is not a value; `method_of` would panic).
             ast::Expr::Call(e) if self.is_timer_call(e) => {
-                self.lower_timer_call(e, expr.span());
+                self.lower_dropped(expr);
             }
             ast::Expr::Call(e) if self.is_job_method_call(e) => {
                 self.lower_job_method_call(e, expr.span());
             }
-            ast::Expr::Spawn(s) => {
-                self.lower_spawn(s);
+            ast::Expr::Spawn(_) => {
+                self.lower_dropped(expr);
             }
             // `.write(v)` as a bare statement (roadmap Phase 4e) — checked
             // ahead of the later "void call by name" arm below, whose own
@@ -44394,10 +44393,8 @@ impl<'a> FunctionLowering<'a> {
             // Before the next arm: asking `is_callable_call` twice would type
             // a chain of calls twice per link.
             ast::Expr::Call(e) if matches!(&*e.callee, ast::Expr::Lambda(_)) => {
-                let ast::Expr::Lambda(lambda) = &*e.callee else {
-                    unreachable!("matched above")
-                };
-                self.ir_type_from_ref(&lambda.return_type)
+                let info = &self.checked.lambdas[&e.callee.span()];
+                self.ir_type(self.checked.fn_types[info.fn_type as usize].returns)
             }
             ast::Expr::Call(e) if self.is_callable_call(e) => {
                 let callee_type = self.type_of(&e.callee, e.callee.span());
