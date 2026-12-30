@@ -23106,7 +23106,11 @@ impl<'a> Checker<'a> {
                 field.name.span,
                 format!("cannot assign to `{}`", field.name.name),
                 format!("the field is declared `inmut::strict` on line {line}"),
-                Some("an `inmut::strict` field is never writable through a projection".into()),
+                Some(
+                    "an `inmut::strict` field takes its value only from its declaration or \
+                     a promoted constructor parameter"
+                        .into(),
+                ),
             );
         }
 

@@ -397,6 +397,35 @@ fn a_method_on_an_intersection_that_cannot_be_compiled_is_a_diagnostic() {
     assert!(!stderr.contains("panicked"), "{stderr}");
 }
 
+/// Checks `source` and returns the diagnostics of its expected rejection.
+fn rejection_of(name: &str, source: &str) -> String {
+    let dir = workspace(name);
+    let path = dir.join("main.zrk");
+    std::fs::write(&path, source).expect("write the program");
+
+    let (success, _, stderr) = zirk_check(&path, &format!("{name}-run"));
+
+    assert!(!success, "{stderr}");
+    stderr
+}
+
+#[test]
+fn a_constructor_cannot_assign_its_strict_field() {
+    let stderr = rejection_of(
+        "strict-field-in-constructor",
+        "class Holder {\n\
+         public inmut::strict name: String;\n\
+         public construct(value: String) { this.name = value; }\n\
+         }\n",
+    );
+
+    assert!(stderr.contains("E0456"), "{stderr}");
+    assert!(
+        stderr.contains("from its declaration or a promoted constructor parameter"),
+        "{stderr}"
+    );
+}
+
 #[test]
 fn a_valid_program_passes_check() {
     let path = corpus("valid").join("hello.zrk");
