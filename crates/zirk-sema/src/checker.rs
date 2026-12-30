@@ -29,6 +29,7 @@ mod contract_defaults;
 mod equality;
 mod explicit_type_args;
 mod failure_text;
+mod field_throws;
 mod lambda_context;
 mod loop_flow;
 mod native_memory;
@@ -3202,6 +3203,9 @@ struct Checker<'a> {
     /// *something* in this stretch of code throw a type nothing here
     /// catches" is answerable without tracking exactly which statement.
     pending_throws: Vec<Type>,
+    /// What the tasks spawned in the scope being checked throw. A `try` around
+    /// the `spawn` does not receive it: it leaves where the scope closes.
+    spawned_throws: Vec<Type>,
     /// What each collection operation throws because of the function it was
     /// given: the type, the argument, the operation and the function's name.
     /// Only the diagnostic of an uncovered one reads it.
@@ -4394,6 +4398,7 @@ impl<'a> Checker<'a> {
             recursive_binding: None,
             current_throws: Vec::new(),
             pending_throws: Vec::new(),
+            spawned_throws: Vec::new(),
             callback_throws: Vec::new(),
             pending_jobs: Vec::new(),
             discharged_jobs: HashSet::new(),
@@ -13049,6 +13054,10 @@ impl<'a> Checker<'a> {
             }
         }
 
+        if matches!(actual.base, Base::Contract(_) | Base::ContractInstance(_)) {
+            return self.contract_extends(actual.base, expected.base);
+        }
+
         let (current, subst) = match actual.base {
             Base::Class(id) => (id, Vec::new()),
             Base::Instance(id) => {
@@ -13105,6 +13114,64 @@ impl<'a> Checker<'a> {
             }
             _ => false,
         }
+    }
+
+    /// Whether the contract `actual` declares that it implements `expected`,
+    /// directly or through others. A class that satisfies the first then
+    /// satisfies the second, so a value of one is read as the other as it is.
+    fn contract_extends(&self, actual: Base, expected: Base) -> bool {
+        let written = |base| match base {
+            Base::Contract(id) => Some((id, Vec::new())),
+            Base::ContractInstance(id) => {
+                let instance = &self.contract_instances[id as usize];
+                Some((instance.contract, instance.args.clone()))
+            }
+            _ => None,
+        };
+        let (Some(start), Some((target, wanted))) = (written(actual), written(expected)) else {
+            return false;
+        };
+        let mut seen = HashSet::new();
+        let mut pending = vec![start];
+        while let Some((current, arguments)) = pending.pop() {
+            if !seen.insert((current, arguments.clone())) {
+                continue;
+            }
+            let contract = &self.contracts[current as usize];
+            let subst: Vec<(u32, Type)> = contract
+                .type_params
+                .iter()
+                .copied()
+                .zip(arguments)
+                .collect();
+            for link in &contract.implements {
+                if link.contract == target
+                    && link.args.len() == wanted.len()
+                    && link
+                        .args
+                        .iter()
+                        .zip(&wanted)
+                        .all(|(&arg, &other)| self.type_matches_with_subst(arg, other, &subst))
+                {
+                    return true;
+                }
+                let arguments =
+                    link.args
+                        .iter()
+                        .map(|&arg| match arg.base {
+                            Base::Param(id) => subst.iter().find(|(param, _)| *param == id).map_or(
+                                arg,
+                                |&(_, ty)| {
+                                    if arg.nullable { ty.as_nullable() } else { ty }
+                                },
+                            ),
+                            _ => arg,
+                        })
+                        .collect();
+                pending.push((link.contract, arguments));
+            }
+        }
+        false
     }
 
     /// `Iterable<out T>` and `Iterator<out T>`: they only give elements out,
@@ -14174,8 +14241,10 @@ impl<'a> Checker<'a> {
         // so `this` is not in scope for them.
         let previous_this = self.this_type;
         self.this_type = None;
+        let mut throwing_fields = Vec::new();
         for field in &decl.fields {
             if let Some(default) = &field.default {
+                let outer_pending = std::mem::take(&mut self.pending_throws);
                 let expected = self.resolve_type(&field.ty);
                 let previous_expected = self.expected_type;
                 self.expected_type = Some(expected);
@@ -14184,8 +14253,13 @@ impl<'a> Checker<'a> {
                 if !actual.is_unknown() {
                     self.expect_assignable(expected, actual, default.span(), "the default value");
                 }
+                let thrown = std::mem::replace(&mut self.pending_throws, outer_pending);
+                if !thrown.is_empty() {
+                    throwing_fields.push((field, thrown));
+                }
             }
         }
+        self.require_field_throws(id, decl, &throwing_fields);
         self.this_type = previous_this;
 
         for (constructor_index, constructor) in decl.constructors.iter().enumerate() {
@@ -20208,6 +20282,8 @@ impl<'a> Checker<'a> {
             .map(|s| s.throws.clone())
             .unwrap_or_default();
         let outer_pending = std::mem::take(&mut self.pending_throws);
+        // The top-level statements of the entry file are a scope of their own.
+        let outer_spawned = std::mem::take(&mut self.spawned_throws);
         let outer_main_scope = self.in_main_scope;
         self.in_main_scope = zirk_ast::is_entry_body(&f.name.name);
 
@@ -20304,6 +20380,8 @@ impl<'a> Checker<'a> {
             self.functions.insert(f.name.name.clone(), updated);
         }
 
+        let spawned = std::mem::replace(&mut self.spawned_throws, outer_spawned);
+        self.pending_throws.extend(spawned);
         self.report_uncaught_throws(f.body.span, &f.name.name);
         self.pending_throws = outer_pending;
         self.in_main_scope = outer_main_scope;
@@ -20541,9 +20619,10 @@ impl<'a> Checker<'a> {
         // --- Check the branch bindings in dependency order ----------------
         let locals_at_entry = self.local_class_names.len();
         self.local_class_marks.push(locals_at_entry);
-        // Every branch's unhandled exception is caught by this scope, not by
-        // the enclosing function (`concurrent-scopes`, "Structured failure").
+        // What escapes a branch, the block's own included, leaves where the
+        // block closes, so it is an ordinary throw at that point.
         let outer_pending = std::mem::take(&mut self.pending_throws);
+        let outer_spawned = std::mem::take(&mut self.spawned_throws);
 
         let binding_statement: HashSet<usize> = scope
             .bindings
@@ -20596,7 +20675,10 @@ impl<'a> Checker<'a> {
         self.branch_bodies = outer_bodies;
         self.local_class_names.truncate(locals_at_entry);
         self.local_class_marks.pop();
-        self.pending_throws = outer_pending;
+        let escaping = std::mem::replace(&mut self.pending_throws, outer_pending);
+        self.pending_throws.extend(escaping);
+        let spawned = std::mem::replace(&mut self.spawned_throws, outer_spawned);
+        self.pending_throws.extend(spawned);
 
         // --- Must-use: collected here, reported where the name ends -------
         for binding in &scope.bindings {
@@ -25161,7 +25243,16 @@ impl<'a> Checker<'a> {
             Expr::Unary(e) => self.check_unary(e, expected),
             Expr::Binary(e) => self.check_binary(e, expected),
             Expr::Call(e) => {
-                let ty = self.check_call(e, expected);
+                let mut ty = self.check_call(e, expected);
+                // A method a decorator has yet to add has no type to check:
+                // the program is checked again once it exists.
+                if let Expr::Field(field) = &*e.callee
+                    && self
+                        .decorator_provisional_member_accesses
+                        .contains(&field.span)
+                {
+                    ty = expected.unwrap_or(ty);
+                }
                 self.reject_adapter_mutex_captures(e);
                 // Calls may retain or mutate values passed across the call
                 // boundary. Invalidate only paths that actually escape into
@@ -25392,6 +25483,25 @@ impl<'a> Checker<'a> {
         } else {
             ty
         };
+        // A choice between a function and `null` is the one way to spell an
+        // optional function, which no value can hold.
+        let ty = if matches!(expr, Expr::Ternary(_) | Expr::If(_) | Expr::Match(_))
+            && ty.nullable
+            && matches!(ty.base, Base::Function(_))
+        {
+            self.error(
+                codes::TYPE_MISMATCH,
+                expr.span(),
+                "a function cannot be `null`",
+                "one side of this choice is a function and another is `null`",
+                Some(
+                    "choose between two functions, or keep the condition and call inside it".into(),
+                ),
+            );
+            Type::UNKNOWN
+        } else {
+            ty
+        };
         self.expr_types.insert(expr.span(), ty);
         ty
     }
@@ -25534,9 +25644,8 @@ impl<'a> Checker<'a> {
         let enclosing_return = self.current_return;
         let outer_flow = self.flow_state.checkpoint();
         let enclosing_depth = self.begin_capture_scope();
-        // A branch's unhandled exception is caught by its scope
-        // (`concurrent-scopes`, "Structured failure"), not by the enclosing
-        // function — so it must not add to that function's throws obligation.
+        // What the task throws leaves where its scope closes, not at the
+        // `spawn`, so it is kept apart from what a `try` here would receive.
         let outer_pending = std::mem::take(&mut self.pending_throws);
         // A branch body is its own function context: a `return` inside it is
         // the branch's, not the enclosing function's — so it stays out of
@@ -25556,7 +25665,8 @@ impl<'a> Checker<'a> {
         };
         self.branch_bodies.pop();
         self.inferred_returns = outer_inferred;
-        self.pending_throws = outer_pending;
+        let thrown = std::mem::replace(&mut self.pending_throws, outer_pending);
+        self.spawned_throws.extend(thrown);
         let captures = self.finish_capture_scope(enclosing_depth);
         self.flow_state.restore(outer_flow);
         self.current_function = enclosing_function;
@@ -25779,7 +25889,10 @@ impl<'a> Checker<'a> {
         // Up to a contract the value implements: the conversion assignment
         // already makes, with nothing to check at run time.
         if matches!(target.base, Base::Contract(_) | Base::ContractInstance(_))
-            && matches!(actual.base, Base::Class(_) | Base::Instance(_))
+            && matches!(
+                actual.base,
+                Base::Class(_) | Base::Instance(_) | Base::Contract(_) | Base::ContractInstance(_)
+            )
         {
             return self.is_subclass_of(actual, target);
         }
@@ -26717,6 +26830,11 @@ impl<'a> Checker<'a> {
         {
             self.expected_type = Some(hint.without_length());
             left = self.check_expr(&expr.left);
+        }
+        if self.decorator_expansion_mode
+            && (left.base == Base::Dynamic || right.base == Base::Dynamic)
+        {
+            return outer_expected.unwrap_or(Type::DYNAMIC);
         }
         let left = if is_borrowed_scalar_value(left) {
             without_borrowed_scope(left)
@@ -28632,7 +28750,31 @@ impl<'a> Checker<'a> {
             }
             _ => unreachable!("caller filters contract types"),
         };
-        let contract = self.contracts[contract_id as usize].clone();
+        let mut contract = self.contracts[contract_id as usize].clone();
+        // The value is also read as whatever the contract extends, so the
+        // literal provides those members too.
+        for (inherited, subst) in self
+            .transitive_contract_substitutions(contract_id, &substitution)
+            .into_iter()
+            .skip(1)
+        {
+            let inherited = self.contracts[inherited as usize].clone();
+            for mut property in inherited.properties {
+                if contract.properties.iter().all(|p| p.name != property.name) {
+                    property.ty = self.substitute_type(property.ty, &subst);
+                    contract.properties.push(property);
+                }
+            }
+            for mut method in inherited.methods {
+                if contract.method(&method.name).is_none() {
+                    for param in &mut method.params {
+                        param.ty = self.substitute_type(param.ty, &subst);
+                    }
+                    method.returns = self.substitute_type(method.returns, &subst);
+                    contract.methods.push(method);
+                }
+            }
+        }
         let mut provided: HashMap<String, Span> = HashMap::new();
         let mut has_unknown_keys = false;
 
@@ -43733,7 +43875,9 @@ impl<'a> Checker<'a> {
         // The question is whether a `Boolean` slot could hold this value, not
         // whether this value's type could hold a `Boolean`: the second is the
         // widening direction, and it answers yes for `Boolean?`.
-        if Type::BOOLEAN.accepts(actual) {
+        if Type::BOOLEAN.accepts(actual)
+            || (self.decorator_expansion_mode && actual.base == Base::Dynamic)
+        {
             return;
         }
 

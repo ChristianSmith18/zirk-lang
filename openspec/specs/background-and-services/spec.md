@@ -116,12 +116,19 @@ exit policy. Ordinary code SHALL NOT otherwise detach work from all scopes.
 An exception that a service callback does not handle SHALL reach
 `App.on_background_error`, or be reported to stderr when there is no handler,
 exactly once per service. This includes an exception from its cleanup while the
-service is being stopped. A handler that throws is reported once and is not
+service is being stopped. A service callback that returns while nothing is
+stopping it SHALL be treated the same way, with a `ServiceLifecycleError`. The
+report to stderr, for a service or a detached branch, names the class of the
+throwable and its `message()`. A handler that throws is reported once and is not
 invoked again for its own failure.
 
 #### Scenario: service exception reaches the handler
 - **WHEN** a service throws while running, or its cleanup throws while the application stops it
 - **THEN** the handler receives that throwable once
+
+#### Scenario: a ready service returns
+- **WHEN** a ready service returns while the application is not stopping
+- **THEN** one `ServiceLifecycleError` reaches the handler, or is reported to stderr, and shutdown starts
 
 #### Scenario: a service outlives the request that started it
 - **WHEN** a handler calls `application.spawn_service(serve_metrics)` and returns

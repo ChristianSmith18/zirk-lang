@@ -15049,6 +15049,110 @@ fn a_void_payload_may_be_left_out() {
 }
 
 #[test]
+fn a_contract_is_assignable_only_to_what_it_implements() {
+    accepted(
+        "contract Held<T> { held(): T; }
+         contract Sub<T> implements Held<T> { other(): T; }
+         fn f(s: Sub<Int32>): Held<Int32> { return s; }
+         fn main(): Void { }",
+    );
+    for program in [
+        "contract Root { id(): Int32; } contract Named implements Root { name(): String; }
+         fn f(r: Root): Named { return r; } fn main(): Void { }",
+        "contract Held<T> { held(): T; } contract Sub<T> implements Held<T> { }
+         fn f(s: Sub<Int32>): Held<String> { return s; } fn main(): Void { }",
+        "contract Root { id(): Int32; } contract Named implements Root { }
+         fn f(n: Named?): Root { return n; } fn main(): Void { }",
+    ] {
+        let output = rejected(program);
+        assert!(output.contains(codes::TYPE_MISMATCH.as_str()), "{output}");
+    }
+}
+
+#[test]
+fn an_object_literal_provides_what_the_contract_extends() {
+    let contracts = "contract Root { mut id: Int32; } contract Named implements Root { }";
+    accepted(&format!(
+        "{contracts} fn main(): Void {{ inmut n: Named = {{ id: 1 }}; inmut r: Root = n; _ = r.id; }}"
+    ));
+    let output = rejected(&format!(
+        "{contracts} fn main(): Void {{ inmut n: Named = {{ other: 1 }}; _ = n; }}"
+    ));
+    assert!(
+        output.contains("missing contract property `id`"),
+        "{output}"
+    );
+}
+
+#[test]
+fn a_choice_between_a_function_and_null_is_rejected() {
+    for body in [
+        "inmut f = true ? ((x: Int32): Int32 => x) : null;",
+        "inmut f = if true { (x: Int32): Int32 => x; } else { null; };",
+        "inmut f = match 1 { 1 => (x: Int32): Int32 => x, _ => null };",
+    ] {
+        let report = rejected(&in_main(body));
+        assert!(
+            report.contains("a function cannot be `null`"),
+            "{body}: {report}"
+        );
+    }
+}
+
+const BOOM: &str = "class Boom implements Throwable {
+    construct() {}
+    message(): String { return \"boom\"; }
+    code(): String { return \"BOOM\"; }
+    cause(): Error? { return null; }
+    stack_trace(): StackTrace { return StackTrace(); }
+}
+fn fail_now(): Int64 throws Boom { throw Boom(); }
+";
+
+#[test]
+fn what_leaves_a_concurrent_scope_is_caught_or_declared() {
+    for program in [
+        "fn f(): Void { concurrent { _ = spawn fail_now(); } }",
+        "fn f(): Void { concurrent { inmut a = fail_now(); } }",
+        "fn f(): Void { concurrent { _ = fail_now(); } }",
+        "fn f(): Void { concurrent { concurrent { _ = spawn fail_now(); } } }",
+        "fn f(): Void { concurrent { try { _ = spawn fail_now(); } catch Boom(e) {} } }",
+    ] {
+        let report = rejected(&format!("{BOOM}{program}"));
+        assert!(
+            report.contains(codes::UNCAUGHT_THROW.as_str()),
+            "{program}: {report}"
+        );
+    }
+    for program in [
+        "fn f(): Void throws Boom { concurrent { _ = spawn fail_now(); inmut a = fail_now(); } }",
+        "fn f(): Void { try { concurrent { _ = spawn fail_now(); } } catch Boom(e) {} }",
+    ] {
+        accepted(&format!("{BOOM}{program}"));
+    }
+}
+
+#[test]
+fn what_a_field_initializer_throws_is_declared_by_every_construct() {
+    for program in [
+        "class A { public x: Int64 = fail_now(); construct() {} }",
+        "class A { public x: Int64 = fail_now(); construct() { this.x = 2; } }",
+        "class A { public x: Int64 = fail_now(); }",
+        "class A { public x: Int64 = fail_now(); construct() throws Boom {} construct(n: Int32) {} }",
+        "class A { public static y: Int64 = fail_now(); }",
+    ] {
+        let report = rejected(&format!("{BOOM}{program}"));
+        assert!(
+            report.contains(codes::UNCAUGHT_THROW.as_str()),
+            "{program}: {report}"
+        );
+    }
+    accepted(&format!(
+        "{BOOM}class A {{ public x: Int64 = fail_now(); construct() throws Boom {{}} }}"
+    ));
+}
+
+#[test]
 fn a_shorter_array_taken_as_a_fixed_length_warns_with_both_lengths() {
     for source_text in [
         "fn main(): Void { mut v: Int32[3] = [1]; }",

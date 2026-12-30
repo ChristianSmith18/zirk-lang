@@ -205,6 +205,11 @@ Current high-impact delivery limits include:
   diagnose at the documented source or pre-backend stage. See the feature
   catalog for host, target, and verification scope; those named fixtures do not
   establish every theoretical type combination.
+- A cast cannot go down from a contract or from `Object` to a contract, nor
+  start from a nullable class value. Go up to a contract with a typed variable
+  or an argument, which also accept a nullable value. A list literal of a
+  contract type does not take a value whose type is a narrower contract; build
+  the list with `add`.
 - The core tuple, Array/List/Range, String/Char/Regex, and sequence collection
   families are delivered for their scoped contracts. `Deque`, `Queue`, `Stack`,
   and `PriorityQueue` are implemented with native/interpreter parity. Map/Set
