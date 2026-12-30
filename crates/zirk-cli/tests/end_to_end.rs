@@ -1785,6 +1785,20 @@ fn the_executable_stays_small() {
         "the executable grew to {} KB; dead-code elimination at link time may be missing",
         size / 1024
     );
+
+    // Loading a framework takes longer than the rest of starting this program,
+    // which uses none.
+    #[cfg(target_os = "macos")]
+    {
+        let loaded = TestCommand::new("otool")
+            .arg("-L")
+            .arg(&executable)
+            .output()
+            .expect("list what the executable loads");
+        let loaded = String::from_utf8_lossy(&loaded.stdout);
+        assert!(loaded.contains("libSystem"), "{loaded}");
+        assert!(!loaded.contains(".framework"), "{loaded}");
+    }
 }
 
 #[test]

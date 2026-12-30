@@ -676,25 +676,39 @@ fn link(
     let runtime = locate_runtime()?;
     let driver = link_driver();
 
-    let output = Command::new(&driver)
-        .args(objects)
-        .arg(&runtime)
-        .args(system_libraries())
-        .arg(dead_strip_flag())
-        .args(if preserve_debug_info {
-            &[][..]
-        } else {
-            strip_debug_info_args()
-        })
-        .arg("-o")
-        .arg(executable)
-        .output()
-        .map_err(|error| {
-            Diagnostic::error(codes::LINK_FAILED, "could not invoke the linker")
-                .with_cause(format!("`{}`: {error}", driver.display()))
-                .with_help(linker_help())
-                .boxed()
-        })?;
+    let run = |libraries: Vec<String>| {
+        Command::new(&driver)
+            .args(objects)
+            .arg(&runtime)
+            .args(libraries)
+            .arg(dead_strip_flag())
+            .args(if preserve_debug_info {
+                &[][..]
+            } else {
+                strip_debug_info_args()
+            })
+            .arg("-o")
+            .arg(executable)
+            .output()
+            .map_err(|error| {
+                Diagnostic::error(codes::LINK_FAILED, "could not invoke the linker")
+                    .with_cause(format!("`{}`: {error}", driver.display()))
+                    .with_help(linker_help())
+                    .boxed()
+            })
+    };
+    // Loading the frameworks takes a third of the time a small program needs to
+    // start, and only secure connections use them. The linker ignores what dead
+    // code asks for, so without them it fails just when they are needed.
+    // `-dead_strip_dylibs` does not do: it counts what dead code asks for.
+    let mut output = None;
+    if cfg!(target_os = "macos") {
+        output = Some(run(Vec::new())?).filter(|output| output.status.success());
+    }
+    let output = match output {
+        Some(output) => output,
+        None => run(system_libraries())?,
+    };
 
     if !output.status.success() {
         // Both streams are included: on Windows the linker writes the
