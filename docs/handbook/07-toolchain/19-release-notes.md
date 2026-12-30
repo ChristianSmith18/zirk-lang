@@ -75,6 +75,7 @@ Commands and permissions:
   parameters.
 - The pipe operator: `value |> step(argument)`.
 - `Ok()` builds and matches a `Result` whose success is `Void`.
+- `value as Shape` takes a class value up to a contract it implements.
 - A lambda may omit the types that its context gives:
   `list.map((x) => x * 2)`.
 - The formatter and the language server format a range of a file.
