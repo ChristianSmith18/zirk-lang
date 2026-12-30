@@ -11,7 +11,7 @@
 //! `String`/`Char` objects are allocated through `zirk_rt_alloc` and reclaimed
 //! by the non-moving mark-sweep collector (`docs/decisions/ADR-003-memoria.md`).
 //! A string handle is the object pointer itself, with a `ZirkString` payload
-//! starting after the standard three-word GC header.
+//! starting after the standard GC header.
 
 use crate::short_copy::copy_bytes;
 use std::ffi::c_void;
@@ -37,23 +37,23 @@ const NO: u8 = 2;
 /// compares handles ([ADR-005](../../../docs/decisions/ADR-005-representacion-string.md)).
 #[repr(C)]
 pub struct ZirkString {
-    bytes: *const u8,
-    len: usize,
-    /// ASCII text has no canonically equivalent alternative spelling, so byte
-    /// comparison decides equality outright.
-    is_ascii: bool,
+    /// The size of the object, which the allocator writes.
+    size: u32,
+    /// Zero, as in the header of every object.
+    reserved: u8,
+    /// [`ASCII`] and [`CONCATENATED`], fixed when the text is written.
+    kind: u8,
     /// Whether the contents are known to be in NFC, so that comparing and
     /// looking them up need not normalize. ASCII always is; otherwise it is
     /// found on first use. A modification installs another object, which
     /// starts unknown.
     nfc: AtomicU8,
-    /// Set on the result of a concatenation. Appending to one puts the next
-    /// result in a buffer with spare room.
-    concatenated: bool,
     /// Whether every byte of ASCII text is a grapheme of its own, which holds
     /// unless it contains `\r\n`. Found on the first indexed access, so that
     /// creating a String costs nothing more.
     one_byte_graphemes: AtomicU8,
+    bytes: *const u8,
+    len: usize,
     /// The one object this String keeps alive, traced through
     /// `zirk_rt_string_descriptor`, or null. It is either:
     ///
@@ -89,21 +89,48 @@ unsafe fn buffer_payload(buffer: *mut c_void) -> (*mut Buffer, *mut u8) {
 
 /// Generated code lays out the objects of read-only literals itself.
 const _: () = {
-    assert!(std::mem::offset_of!(ZirkString, bytes) == 0);
-    assert!(std::mem::offset_of!(ZirkString, len) == 8);
-    assert!(std::mem::offset_of!(ZirkString, is_ascii) == 16);
-    assert!(std::mem::offset_of!(ZirkString, nfc) == 17);
-    assert!(std::mem::offset_of!(ZirkString, concatenated) == 18);
-    assert!(std::mem::offset_of!(ZirkString, one_byte_graphemes) == 19);
-    assert!(std::mem::offset_of!(ZirkString, backing) == 24);
-    assert!(HEADER_BYTES == 24);
-    assert!(
-        (HEADER_BYTES + std::mem::size_of::<ZirkString>()) as u64
-            == zirk_runtime_core::heap_abi::STRING_OBJECT_BYTES
-    );
+    use zirk_runtime_core::heap_abi::{OBJECT_SIZE, STRING_OBJECT_BYTES};
+    const fn at(field: usize) -> usize {
+        ZirkString::OFFSET + field
+    }
+    assert!(at(std::mem::offset_of!(ZirkString, size)) as u64 == OBJECT_SIZE);
+    assert!(at(std::mem::offset_of!(ZirkString, reserved)) == 12);
+    assert!(at(std::mem::offset_of!(ZirkString, kind)) == 13 && ASCII == 1);
+    assert!(at(std::mem::offset_of!(ZirkString, nfc)) == 14);
+    assert!(at(std::mem::offset_of!(ZirkString, one_byte_graphemes)) == 15);
+    assert!(at(std::mem::offset_of!(ZirkString, bytes)) == HEADER_BYTES);
+    assert!(at(std::mem::offset_of!(ZirkString, len)) == 24);
+    assert!(at(std::mem::offset_of!(ZirkString, backing)) == 32);
+    assert!(OBJECT_BYTES as u64 == STRING_OBJECT_BYTES);
 };
 
+/// Set in [`ZirkString::kind`] when the text is ASCII. It has no canonically
+/// equivalent alternative spelling, so byte comparison decides equality
+/// outright.
+const ASCII: u8 = 1;
+/// Set in [`ZirkString::kind`] of the result of a concatenation. Appending to
+/// one puts the next result in a buffer with spare room.
+const CONCATENATED: u8 = 2;
+
+fn kind_of(is_ascii: bool, concatenated: bool) -> u8 {
+    u8::from(is_ascii) * ASCII | u8::from(concatenated) * CONCATENATED
+}
+
+/// What a String object takes before the text it holds itself.
+const OBJECT_BYTES: usize = ZirkString::OFFSET + std::mem::size_of::<ZirkString>();
+
 impl ZirkString {
+    /// Where it starts in its object: after the descriptor.
+    pub(crate) const OFFSET: usize = std::mem::size_of::<*mut c_void>();
+
+    fn ascii(&self) -> bool {
+        self.kind & ASCII != 0
+    }
+
+    fn concatenated(&self) -> bool {
+        self.kind & CONCATENATED != 0
+    }
+
     pub(crate) const BACKING_OFFSET: usize = std::mem::offset_of!(ZirkString, backing);
 
     /// The object whose own text currently represents this String.
@@ -140,7 +167,7 @@ impl ZirkString {
     pub(crate) unsafe fn as_nfc(&self) -> Cow<'_, str> {
         let active = unsafe { self.active() };
         let text = active.own_str();
-        if active.is_ascii || active.nfc.load(Ordering::Relaxed) == YES {
+        if active.ascii() || active.nfc.load(Ordering::Relaxed) == YES {
             return Cow::Borrowed(text);
         }
         let normalized = core_text::nfc(text);
@@ -163,7 +190,7 @@ impl ZirkString {
     }
 
     unsafe fn is_ascii(&self) -> bool {
-        unsafe { self.active() }.is_ascii
+        unsafe { self.active() }.ascii()
     }
 
     /// The contents, when byte positions and grapheme positions are the same,
@@ -174,7 +201,7 @@ impl ZirkString {
     /// As [`ZirkString::as_str`].
     unsafe fn flat_bytes(&self) -> Option<&[u8]> {
         let active = unsafe { self.active() };
-        if !active.is_ascii {
+        if !active.ascii() {
             return None;
         }
         let bytes: &[u8] = if active.bytes.is_null() {
@@ -197,33 +224,29 @@ impl ZirkString {
 
 #[inline]
 pub(crate) unsafe fn payload_ptr(handle: *mut c_void) -> *mut ZirkString {
-    unsafe { (handle as *mut u8).add(HEADER_BYTES) as *mut ZirkString }
+    unsafe { handle.byte_add(ZirkString::OFFSET) }.cast()
 }
 
 #[inline]
 unsafe fn data_ptr(handle: *mut c_void) -> *mut u8 {
-    unsafe {
-        (handle as *mut u8)
-            .add(HEADER_BYTES)
-            .add(std::mem::size_of::<ZirkString>())
-    }
+    unsafe { handle.cast::<u8>().add(OBJECT_BYTES) }
 }
 
 /// Allocates an owned string object with room for `len` inline bytes.
 ///
 /// The returned object has the GC descriptor set and `bytes`/`len` initialized.
 /// The caller must copy the UTF-8 contents into `data_ptr(handle)` and set
-/// `is_ascii` before returning it to generated code.
+/// `kind` before returning it to generated code.
 unsafe fn alloc_string(len: usize) -> *mut c_void {
     unsafe {
-        let size = HEADER_BYTES + std::mem::size_of::<ZirkString>() + len;
+        let size = OBJECT_BYTES + len;
         let object = crate::zirk_rt_alloc(size, std::mem::align_of::<ZirkString>());
         init_string(object, len);
         object
     }
 }
 
-/// Writes all of an owned string object but its text and `is_ascii`.
+/// Writes all of an owned string object but its text and `kind`.
 ///
 /// # Safety
 ///
@@ -242,8 +265,8 @@ unsafe fn init_string(object: *mut c_void, len: usize) {
         (*payload).backing = AtomicPtr::new(std::ptr::null_mut());
         (*payload).one_byte_graphemes = AtomicU8::new(UNKNOWN);
         (*payload).nfc = AtomicU8::new(UNKNOWN);
-        (*payload).concatenated = false;
-        // `is_ascii` is left for the caller to set after writing the bytes.
+        (*payload).kind = 0;
+        // The caller sets `kind` after writing the bytes.
     }
 }
 
@@ -262,13 +285,10 @@ unsafe fn init_string(object: *mut c_void, len: usize) {
 unsafe fn init_in_frame(buffer: *mut c_void, len: usize) -> *mut c_void {
     unsafe {
         buffer.cast::<u8>().write_bytes(0, HEADER_BYTES);
-        let size = HEADER_BYTES + std::mem::size_of::<ZirkString>() + len;
-        *buffer
-            .cast::<u8>()
-            .add(zirk_runtime_core::heap_abi::OBJECT_SIZE_WORD as usize)
-            .cast::<usize>() = size;
+        let size = OBJECT_BYTES + len;
+        crate::collector::write_size(buffer, size);
         init_string(buffer, len);
-        (*payload_ptr(buffer)).is_ascii = true;
+        (*payload_ptr(buffer)).kind = kind_of(true, false);
     }
     buffer
 }
@@ -392,7 +412,7 @@ pub(crate) fn alloc_owned(text: &str) -> *mut c_void {
         if len > 0 {
             copy_bytes(text.as_ptr(), data_ptr(object), len);
         }
-        (*payload).is_ascii = text.is_ascii();
+        (*payload).kind = kind_of(text.is_ascii(), false);
     }
     object
 }
@@ -400,12 +420,12 @@ pub(crate) fn alloc_owned(text: &str) -> *mut c_void {
 /// [`alloc_owned`] when it takes no collection, so that `text` may belong to an
 /// object that nothing keeps.
 pub(crate) fn alloc_owned_in_run(text: &str) -> Option<*mut c_void> {
-    let size = (HEADER_BYTES + std::mem::size_of::<ZirkString>()).checked_add(text.len())?;
+    let size = OBJECT_BYTES.checked_add(text.len())?;
     let object = crate::collector::allocate_from_run(size)?;
     unsafe {
         init_string(object, text.len());
         copy_bytes(text.as_ptr(), data_ptr(object), text.len());
-        (*payload_ptr(object)).is_ascii = text.is_ascii();
+        (*payload_ptr(object)).kind = kind_of(text.is_ascii(), false);
     }
     Some(object)
 }
@@ -431,7 +451,7 @@ pub(crate) fn alloc_raw_parts(
         written += part.len();
     });
     assert_eq!(written, length);
-    unsafe { (*payload_ptr(object)).is_ascii = false };
+    unsafe { (*payload_ptr(object)).kind = 0 };
     object
 }
 
@@ -451,7 +471,7 @@ pub(crate) unsafe fn raw_bytes<'a>(handle: *mut c_void) -> &'a [u8] {
 /// `bytes` must point at `len` readable bytes that outlive the returned handle.
 unsafe fn alloc_literal(bytes: *const u8, len: usize) -> *mut c_void {
     unsafe {
-        let size = HEADER_BYTES + std::mem::size_of::<ZirkString>();
+        let size = OBJECT_BYTES;
         let object = crate::zirk_rt_alloc(size, std::mem::align_of::<ZirkString>());
         let payload = payload_ptr(object);
         let text = if bytes.is_null() || len == 0 {
@@ -469,10 +489,9 @@ unsafe fn alloc_literal(bytes: *const u8, len: usize) -> *mut c_void {
         *(object as *mut *mut c_void) = string_descriptor();
         (*payload).len = len;
         (*payload).bytes = if len == 0 { std::ptr::null() } else { bytes };
-        (*payload).is_ascii = is_ascii;
+        (*payload).kind = kind_of(is_ascii, false);
         (*payload).one_byte_graphemes = AtomicU8::new(UNKNOWN);
         (*payload).nfc = AtomicU8::new(UNKNOWN);
-        (*payload).concatenated = false;
         (*payload).backing = AtomicPtr::new(std::ptr::null_mut());
         object
     }
@@ -558,7 +577,7 @@ fn alloc_ascii(bytes: &[u8]) -> *mut c_void {
         if !bytes.is_empty() {
             copy_bytes(bytes.as_ptr(), data_ptr(object), bytes.len());
         }
-        (*payload_ptr(object)).is_ascii = true;
+        (*payload_ptr(object)).kind = kind_of(true, false);
     }
     object
 }
@@ -722,8 +741,7 @@ unsafe fn alloc_view(buffer: *mut c_void, len: usize, is_ascii: bool) -> *mut c_
         let payload = payload_ptr(object);
         (*payload).len = len;
         (*payload).bytes = bytes;
-        (*payload).is_ascii = is_ascii;
-        (*payload).concatenated = true;
+        (*payload).kind = kind_of(is_ascii, true);
         (*payload).backing = AtomicPtr::new(buffer);
         object
     }
@@ -777,8 +795,8 @@ impl Part {
         Self {
             bytes: text.as_ptr(),
             len: text.len(),
-            is_ascii: active.is_ascii,
-            concatenated: active.concatenated,
+            is_ascii: active.ascii(),
+            concatenated: active.concatenated(),
             buffer,
         }
     }
@@ -924,8 +942,7 @@ unsafe fn concat_all(handles: &[*mut c_void], parts: &mut [Part]) -> *mut c_void
             copy_parts(parts, data_ptr(object));
             let payload = payload_ptr(object);
             (*payload).len = len;
-            (*payload).is_ascii = parts.iter().all(|part| part.is_ascii);
-            (*payload).concatenated = true;
+            (*payload).kind = kind_of(parts.iter().all(|part| part.is_ascii), true);
         }
         return object;
     }
@@ -951,14 +968,13 @@ unsafe fn concat_in_run(left: *mut c_void, right: *mut c_void) -> Option<*mut c_
     if !parts[0].buffer.is_null() || (parts[0].concatenated && len >= BUFFERED_LENGTH) {
         return None;
     }
-    let size = (HEADER_BYTES + std::mem::size_of::<ZirkString>()).checked_add(len)?;
+    let size = OBJECT_BYTES.checked_add(len)?;
     let object = crate::collector::allocate_from_run(size)?;
     unsafe {
         init_string(object, len);
         copy_parts(&parts, data_ptr(object));
         let payload = payload_ptr(object);
-        (*payload).is_ascii = parts[0].is_ascii && parts[1].is_ascii;
-        (*payload).concatenated = true;
+        (*payload).kind = kind_of(parts[0].is_ascii && parts[1].is_ascii, true);
     }
     Some(object)
 }
@@ -1060,7 +1076,7 @@ pub unsafe extern "C" fn zirk_str_repeat(handle: *const c_void, count: i32) -> *
     unsafe {
         let data = data_ptr(object);
         std::ptr::copy_nonoverlapping(content.as_ptr(), data, size);
-        (*payload).is_ascii = content.is_ascii();
+        (*payload).kind = kind_of(content.is_ascii(), false);
     }
     object
 }
@@ -1673,8 +1689,7 @@ pub unsafe extern "C" fn zirk_str_clone(handle: *const c_void) -> *mut c_void {
         let payload = payload_ptr(clone);
         (*payload).len = (*text).len;
         (*payload).bytes = (*text).bytes;
-        (*payload).is_ascii = (*text).is_ascii;
-        (*payload).concatenated = (*text).concatenated;
+        (*payload).kind = (*text).kind;
         (*payload).backing = AtomicPtr::new(owner);
     }
     clone
@@ -1812,7 +1827,7 @@ pub(crate) unsafe fn borrow<'a>(handle: *const c_void) -> Option<&'a ZirkString>
         if handle.is_null() {
             return None;
         }
-        let payload = (handle as *const u8).add(HEADER_BYTES) as *const ZirkString;
+        let payload = payload_ptr(handle.cast_mut()).cast_const();
         Some(&*payload)
     }
 }
@@ -1877,8 +1892,8 @@ mod tests {
             let expected = read(left) + &read(right);
             assert_eq!(read(joined), expected);
             let joined = unsafe { &*payload_ptr(joined) };
-            assert_eq!(joined.is_ascii, expected.is_ascii());
-            assert!(joined.concatenated);
+            assert_eq!(joined.ascii(), expected.is_ascii());
+            assert!(joined.concatenated());
         }
     }
 
@@ -1952,7 +1967,7 @@ mod tests {
 
                 assert_eq!(read(joined), format!("{replacement}!"));
                 let joined = unsafe { &*payload_ptr(joined) };
-                assert_eq!(joined.is_ascii, replacement.is_ascii());
+                assert_eq!(joined.ascii(), replacement.is_ascii());
             }
         }
     }

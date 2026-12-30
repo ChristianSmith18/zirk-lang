@@ -158,11 +158,9 @@ unsafe fn visit_offsets(object: *mut c_void, visit: &mut dyn FnMut(*mut *mut c_v
     }
 }
 
-/// The header's field region starts right after its three fixed words
-/// (`crate::collector`'s own module doc comment: descriptor, unused, size) —
-/// only that region is ever copied byte-for-byte from `source` into a fresh
-/// destination; the size word is left as [`crate::memory::zirk_rt_alloc`]
-/// wrote it for the destination.
+/// Where an object's fields start. Only they are copied byte for byte from
+/// `source`; the allocator already wrote the header of the copy, but for its
+/// descriptor.
 const FIELD_REGION_START: usize = crate::collector::HEADER_BYTES;
 
 /// Copies one node and records it before any child is queued. Graph traversal
@@ -303,18 +301,24 @@ mod tests {
         // cloning — the spec's own named invariant
         // (`zirk-memory-safety`'s "Deep clone contract").
         let child_descriptor = collector::descriptor_with_fields_for_tests(&[]);
-        let parent_descriptor = collector::descriptor_with_fields_for_tests(&[24, 32]);
+        let parent_descriptor = collector::descriptor_with_fields_for_tests(&[
+            crate::collector::HEADER_BYTES,
+            crate::collector::HEADER_BYTES + 8,
+        ]);
         unsafe {
             let child = synthetic_clonable_object(child_descriptor.as_ptr() as *const c_void, 0);
             let parent = synthetic_clonable_object(parent_descriptor.as_ptr() as *const c_void, 2);
-            let left_field = (parent as usize + 24) as *mut *mut c_void;
-            let right_field = (parent as usize + 32) as *mut *mut c_void;
+            let left_field = (parent as usize + crate::collector::HEADER_BYTES) as *mut *mut c_void;
+            let right_field =
+                (parent as usize + crate::collector::HEADER_BYTES + 8) as *mut *mut c_void;
             *left_field = child;
             *right_field = child;
 
             let cloned_parent = zirk_rt_clone(parent);
-            let cloned_left = *((cloned_parent as usize + 24) as *mut *mut c_void);
-            let cloned_right = *((cloned_parent as usize + 32) as *mut *mut c_void);
+            let cloned_left =
+                *((cloned_parent as usize + crate::collector::HEADER_BYTES) as *mut *mut c_void);
+            let cloned_right = *((cloned_parent as usize + crate::collector::HEADER_BYTES + 8)
+                as *mut *mut c_void);
 
             assert_eq!(
                 cloned_left, cloned_right,
@@ -331,14 +335,16 @@ mod tests {
     fn cloning_a_self_referential_cycle_terminates_and_stays_within_the_new_graph() {
         let _guard = reset_state();
         // `Node { next: Node; }`, `node.next is node` (a one-node cycle).
-        let node_descriptor = collector::descriptor_with_fields_for_tests(&[24]);
+        let node_descriptor =
+            collector::descriptor_with_fields_for_tests(&[crate::collector::HEADER_BYTES]);
         unsafe {
             let node = synthetic_clonable_object(node_descriptor.as_ptr() as *const c_void, 1);
-            let next_field = (node as usize + 24) as *mut *mut c_void;
+            let next_field = (node as usize + crate::collector::HEADER_BYTES) as *mut *mut c_void;
             *next_field = node;
 
             let cloned = zirk_rt_clone(node);
-            let cloned_next = *((cloned as usize + 24) as *mut *mut c_void);
+            let cloned_next =
+                *((cloned as usize + crate::collector::HEADER_BYTES) as *mut *mut c_void);
 
             assert_eq!(
                 cloned, cloned_next,
@@ -355,14 +361,16 @@ mod tests {
     fn cloning_a_deep_chain_uses_the_iterative_worklist() {
         let _guard = reset_state();
         const DEPTH: usize = 12_000;
-        let descriptor = collector::descriptor_with_fields_for_tests(&[24]);
+        let descriptor =
+            collector::descriptor_with_fields_for_tests(&[crate::collector::HEADER_BYTES]);
         unsafe {
             let mut source = Vec::with_capacity(DEPTH);
             for _ in 0..DEPTH {
                 source.push(synthetic_clonable_object(descriptor.as_ptr().cast(), 1));
             }
             for pair in source.windows(2) {
-                *((pair[0] as usize + 24) as *mut *mut c_void) = pair[1];
+                *((pair[0] as usize + crate::collector::HEADER_BYTES) as *mut *mut c_void) =
+                    pair[1];
             }
             let mut root = source[0];
             let mut roots = [&mut root as *mut *mut c_void as *mut c_void];
@@ -371,7 +379,7 @@ mod tests {
             let mut count = 0;
             while !cloned.is_null() {
                 count += 1;
-                cloned = *((cloned as usize + 24) as *mut *mut c_void);
+                cloned = *((cloned as usize + crate::collector::HEADER_BYTES) as *mut *mut c_void);
             }
             collector::zirk_rt_pop_frame();
             assert_eq!(count, DEPTH);
@@ -388,14 +396,15 @@ mod tests {
         // `crate::memory::zirk_rt_alloc`'s own cooperative collection to run
         // while `zirk_rt_clone` is still recursing.
         let leaf_descriptor = collector::descriptor_with_fields_for_tests(&[]);
-        let chain_descriptor = collector::descriptor_with_fields_for_tests(&[24]);
+        let chain_descriptor =
+            collector::descriptor_with_fields_for_tests(&[crate::collector::HEADER_BYTES]);
         unsafe {
             let leaf = synthetic_clonable_object(leaf_descriptor.as_ptr() as *const c_void, 0);
             let middle = synthetic_clonable_object(chain_descriptor.as_ptr() as *const c_void, 1);
-            *((middle as usize + 24) as *mut *mut c_void) = leaf;
+            *((middle as usize + crate::collector::HEADER_BYTES) as *mut *mut c_void) = leaf;
             let mut head_slot =
                 synthetic_clonable_object(chain_descriptor.as_ptr() as *const c_void, 1);
-            *((head_slot as usize + 24) as *mut *mut c_void) = middle;
+            *((head_slot as usize + crate::collector::HEADER_BYTES) as *mut *mut c_void) = middle;
 
             // A real compiled program keeps a `.clone()` call's own receiver
             // rooted through an ordinary shadow-stack slot for the whole
@@ -414,9 +423,11 @@ mod tests {
 
             zirk_rt_pop_frame();
 
-            let cloned_middle = *((cloned_head as usize + 24) as *mut *mut c_void);
+            let cloned_middle =
+                *((cloned_head as usize + crate::collector::HEADER_BYTES) as *mut *mut c_void);
             assert!(!cloned_middle.is_null(), "the cloned chain must be intact");
-            let cloned_leaf = *((cloned_middle as usize + 24) as *mut *mut c_void);
+            let cloned_leaf =
+                *((cloned_middle as usize + crate::collector::HEADER_BYTES) as *mut *mut c_void);
             assert!(
                 !cloned_leaf.is_null(),
                 "the cloned chain's leaf must survive a collection triggered mid-clone"
@@ -434,22 +445,27 @@ mod tests {
     #[test]
     fn a_cloned_string_field_has_its_own_modifiable_content() {
         let _guard = reset_state();
-        let class_descriptor = collector::descriptor_with_fields_for_tests(&[24, 32]);
+        let class_descriptor = collector::descriptor_with_fields_for_tests(&[
+            crate::collector::HEADER_BYTES,
+            crate::collector::HEADER_BYTES + 8,
+        ]);
         unsafe {
             let mut object =
                 synthetic_clonable_object(class_descriptor.as_ptr() as *const c_void, 2);
             let mut roots = [(&raw mut object).cast::<c_void>()];
             zirk_rt_push_frame(roots.as_mut_ptr(), 1);
-            let left = (object as usize + 24) as *mut *mut c_void;
-            let right = (object as usize + 32) as *mut *mut c_void;
+            let left = (object as usize + crate::collector::HEADER_BYTES) as *mut *mut c_void;
+            let right = (object as usize + crate::collector::HEADER_BYTES + 8) as *mut *mut c_void;
             *left = crate::string::alloc_owned("adjunto");
             *right = *left;
 
             let mut cloned = zirk_rt_clone(object);
             let mut cloned_roots = [(&raw mut cloned).cast::<c_void>()];
             zirk_rt_push_frame(cloned_roots.as_mut_ptr(), 1);
-            let cloned_left = *((cloned as usize + 24) as *mut *mut c_void);
-            let cloned_right = *((cloned as usize + 32) as *mut *mut c_void);
+            let cloned_left =
+                *((cloned as usize + crate::collector::HEADER_BYTES) as *mut *mut c_void);
+            let cloned_right =
+                *((cloned as usize + crate::collector::HEADER_BYTES + 8) as *mut *mut c_void);
             assert_ne!(cloned_left, *left, "the clone has its own handle");
             assert_eq!(cloned_left, cloned_right, "aliases stay aliases");
 

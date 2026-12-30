@@ -1,7 +1,7 @@
 //! Typed-channel storage and the indirect element-slot C ABI.
 //!
 //! A channel is a collector-managed handle whose Rust body starts immediately
-//! after the ordinary three-word object header. Elements are copied as raw
+//! after the ordinary object header. Elements are copied as raw
 //! bytes according to the layout supplied by codegen; this keeps the ABI
 //! generic without forcing scalar values through heap boxes.
 

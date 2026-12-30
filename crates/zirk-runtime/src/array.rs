@@ -12,7 +12,7 @@ const LENGTH_OFFSET: usize = HEADER_BYTES;
 const DATA_OFFSET: usize = HEADER_BYTES + WORD;
 // Generated code reads arrays at these offsets itself.
 #[cfg(target_pointer_width = "64")]
-const _: () = assert!(LENGTH_OFFSET == 24 && DATA_OFFSET == 32);
+const _: () = assert!(LENGTH_OFFSET == 16 && DATA_OFFSET == 24);
 
 static ARRAY_UNION_LAYOUTS: OnceLock<Mutex<HashMap<usize, Box<[usize]>>>> = OnceLock::new();
 

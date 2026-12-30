@@ -118,14 +118,12 @@ pub(crate) fn count_objects(count: u64) {
 /// offsets LLVM computed independently.
 const GC_ALIGN: usize = 16;
 
-/// Byte size of the three-word header every collector allocation carries
-/// (design D1): the descriptor, an unused word and the size. Every real,
-/// codegen-driven allocation is already at least this large (`object_struct`
-/// always emits the header as its first three fields), but
+/// Byte size of the header every collector allocation carries. Every real,
+/// codegen-driven allocation is already at least this large, but
 /// [`crate::memory::zirk_rt_alloc`] clamps up to this floor regardless, since
-/// the size word is always written.
+/// the size is always written.
 pub(crate) const HEADER_BYTES: usize = zirk_runtime_core::heap_abi::HEADER_BYTES as usize;
-const _: () = assert!(HEADER_BYTES == 3 * std::mem::size_of::<usize>());
+const _: () = assert!(HEADER_BYTES == 2 * std::mem::size_of::<usize>());
 /// Raw descriptors used by dynamic array/list backing buffers. They are
 /// metadata rather than collector objects, so sweep must release them with
 /// the exact layout used at allocation time.
@@ -201,10 +199,10 @@ pub(crate) fn dynamic_descriptor_count_for_tests() -> usize {
 }
 
 /// Word offset of a WeakCell's own single field — the target's address
-/// (`fase-4e-weak`, design D1/D2) — right after the three-word header,
+/// (`fase-4e-weak`, design D1/D2) — right after the header,
 /// the same convention `crates/zirk-codegen-llvm/src/emit.rs`'s
 /// `OBJECT_HEADER_FIELDS` uses for an ordinary object's own first field.
-const WEAK_TARGET_WORD: usize = 3;
+const WEAK_TARGET_WORD: usize = HEADER_BYTES / size_of::<usize>();
 
 /// The WeakCell sentinel descriptor (`fase-4e-weak`, design D2): a fixed
 /// static, not a per-class table like an ordinary object's own descriptor.
@@ -248,7 +246,7 @@ pub static zirk_rt_string_descriptor: [usize; 5] = [
     0,
     0,
     1,
-    HEADER_BYTES + crate::string::ZirkString::BACKING_OFFSET,
+    crate::string::ZirkString::OFFSET + crate::string::ZirkString::BACKING_OFFSET,
 ];
 
 #[inline]
@@ -729,7 +727,27 @@ unsafe fn header_word(object: *mut c_void, word: usize) -> *mut usize {
 ///
 /// `object` must be a live, non-null allocation this collector produced.
 pub(crate) unsafe fn object_size(object: *mut c_void) -> usize {
-    unsafe { *header_word(object, blocks::OBJECT_SIZE_WORD / size_of::<usize>()) }
+    match unsafe { *size_field(object) } {
+        u32::MAX => with_heap(|heap| heap.space.large_size(object as usize))
+            .expect("only a large object leaves its size out of its header"),
+        size => size as usize,
+    }
+}
+
+/// The header's own size: see [`blocks::OBJECT_SIZE`].
+#[inline]
+unsafe fn size_field(object: *mut c_void) -> *mut u32 {
+    unsafe { object.byte_add(blocks::OBJECT_SIZE as usize) }.cast()
+}
+
+/// Writes the size of a fresh allocation into its header.
+///
+/// # Safety
+///
+/// `object` must be at least a header long.
+#[inline]
+pub(crate) unsafe fn write_size(object: *mut c_void, size: usize) {
+    unsafe { *size_field(object) = u32::try_from(size).unwrap_or(u32::MAX) };
 }
 
 /// `object`'s own header descriptor word (word 0) — [`crate::clone`]'s own
@@ -1292,8 +1310,9 @@ mod stw {
             let mut heap = PublishedHeap::new();
             publish_executor_heap(&mut *heap as *mut _);
             let world = enter_executor_world();
-            let descriptor =
-                crate::collector::test_support::descriptor_with_fields_for_tests(&[24]);
+            let descriptor = crate::collector::test_support::descriptor_with_fields_for_tests(&[
+                crate::collector::HEADER_BYTES,
+            ]);
             let descriptor_addr = descriptor.as_ptr() as usize;
             let (ready_tx, ready_rx) = mpsc::channel();
             let finished = std::sync::Arc::new(AtomicBool::new(false));
@@ -1305,7 +1324,8 @@ mod stw {
                         descriptor_addr as *const c_void,
                         8,
                     );
-                    *((object as usize + 24) as *mut *mut c_void) = next;
+                    *((object as usize + crate::collector::HEADER_BYTES) as *mut *mut c_void) =
+                        next;
                     object
                 };
                 let mut source = new_link(new_link(new_link(std::ptr::null_mut())));
@@ -1320,7 +1340,9 @@ mod stw {
                 while !cloned.is_null() {
                     chain.push(cloned as usize);
                     assert!(is_live_for_tests(cloned));
-                    cloned = unsafe { *((cloned as usize + 24) as *mut *mut c_void) };
+                    cloned = unsafe {
+                        *((cloned as usize + crate::collector::HEADER_BYTES) as *mut *mut c_void)
+                    };
                 }
                 crate::collector::zirk_rt_pop_frame();
                 thread_finished.store(true, Ordering::SeqCst);
@@ -1563,7 +1585,7 @@ pub(crate) fn allocate(size: usize) -> *mut c_void {
         }
     };
     // SAFETY: the object is at least a header long.
-    unsafe { *header_word(object, blocks::OBJECT_SIZE_WORD / size_of::<usize>()) = size };
+    unsafe { write_size(object, size) };
     object
 }
 
@@ -1573,7 +1595,7 @@ pub(crate) fn allocate(size: usize) -> *mut c_void {
 pub(crate) fn allocate_from_run(size: usize) -> Option<*mut c_void> {
     let object = blocks::bump(blocks::class_of(size)?)? as *mut c_void;
     // SAFETY: the object is at least a header long.
-    unsafe { *header_word(object, blocks::OBJECT_SIZE_WORD / size_of::<usize>()) = size };
+    unsafe { write_size(object, size) };
     Some(object)
 }
 
@@ -3173,12 +3195,12 @@ mod tests {
         // Two objects, each holding the other at header-relative offset 24
         // (right after the 3-word header) — a cycle with no root pointing
         // into it at all.
-        let descriptor = descriptor_with_fields(&[24]);
+        let descriptor = descriptor_with_fields(&[crate::collector::HEADER_BYTES]);
         unsafe {
             let a = synthetic_object(descriptor.as_ptr() as *const c_void, 8);
             let b = synthetic_object(descriptor.as_ptr() as *const c_void, 8);
-            *((a as usize + 24) as *mut *mut c_void) = b;
-            *((b as usize + 24) as *mut *mut c_void) = a;
+            *((a as usize + crate::collector::HEADER_BYTES) as *mut *mut c_void) = b;
+            *((b as usize + crate::collector::HEADER_BYTES) as *mut *mut c_void) = a;
         }
 
         assert!(live_bytes_total() > 0);
@@ -3282,12 +3304,12 @@ mod tests {
     fn a_field_reached_transitively_through_a_root_survives() {
         let _guard = reset_state();
         let leaf_descriptor = descriptor_with_fields(&[]);
-        let parent_descriptor = descriptor_with_fields(&[24]);
+        let parent_descriptor = descriptor_with_fields(&[crate::collector::HEADER_BYTES]);
 
         unsafe {
             let leaf = synthetic_object(leaf_descriptor.as_ptr() as *const c_void, 0);
             let parent = synthetic_object(parent_descriptor.as_ptr() as *const c_void, 8);
-            *((parent as usize + 24) as *mut *mut c_void) = leaf;
+            *((parent as usize + crate::collector::HEADER_BYTES) as *mut *mut c_void) = leaf;
 
             let mut root_slot: *mut c_void = parent;
             let mut roots: [*mut c_void; 1] = [(&mut root_slot as *mut *mut c_void) as *mut c_void];

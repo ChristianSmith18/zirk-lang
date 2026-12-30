@@ -1344,13 +1344,12 @@ const CALLABLE_DISPATCH_FIELD: u32 = 2;
 /// the object header. The runtime asserts the same two numbers.
 /// The function each module generates to check and address an array element.
 pub(crate) const ARRAY_ELEMENT: &str = "zirk.array.element";
-const ARRAY_LENGTH_OFFSET: u64 = 24;
-const ARRAY_DATA_OFFSET: u64 = 32;
+const ARRAY_LENGTH_OFFSET: u64 = zirk_runtime_core::heap_abi::HEADER_BYTES;
+const ARRAY_DATA_OFFSET: u64 = ARRAY_LENGTH_OFFSET + 8;
 
 /// The capture block returned by `zirk_rt_alloc_callable` starts with the
-/// same three-word GC header as every object (`crate::collector` design D1);
-/// the actual captured values follow.
-const CAPTURE_BLOCK_HEADER_BYTES: usize = std::mem::size_of::<usize>() * 3;
+/// same header as every object; the captured values follow.
+const CAPTURE_BLOCK_HEADER_BYTES: usize = zirk_runtime_core::heap_abi::HEADER_BYTES as usize;
 
 /// The leaf field-index path (design D2/D6 of `fase-4e-colector-mark-sweep`)
 /// to every collector-managed reference `ty` carries, directly or nested
@@ -1869,15 +1868,8 @@ fn const_field_offset<'ctx>(
 ///
 /// The descriptor comes first so every object starts the same way, whatever
 /// its fields — which is what lets a subclass share its base's prefix. The
-/// two collector-bookkeeping words after it (`fase-4e-colector-mark-sweep`,
-/// design D1) are new: `next` threads every allocation onto the sweep's
-/// intrusive list (its low bit doubles as the mark bit — nobody but the
-/// collector itself reads this field), and `size` is the allocation's own
-/// byte size, so sweep can `dealloc` correctly. Both are initialized by
-/// `zirk_rt_alloc` itself, not here (task 2.1's own resolution — see its
-/// note in `tasks.md`): the allocator already receives `size` as a
-/// parameter, so it is the single source of truth for it, the same way the
-/// descriptor word is this function's own.
+/// word after it is the rest of the header of
+/// [`zirk_runtime_core::heap_abi::HEADER_BYTES`], which the allocator writes.
 fn object_struct<'ctx>(
     context: &'ctx Context,
     layout: &ir::ObjectLayout,
@@ -1886,7 +1878,7 @@ fn object_struct<'ctx>(
     enums: &[ir::EnumLayout],
 ) -> inkwell::types::StructType<'ctx> {
     let ptr = context.ptr_type(AddressSpace::default());
-    let mut fields: Vec<BasicTypeEnum> = vec![ptr.into(), ptr.into(), context.i64_type().into()];
+    let mut fields: Vec<BasicTypeEnum> = vec![ptr.into(), context.i64_type().into()];
     for field in &layout.fields {
         fields.push(if is_nullable_pointer(field.ty) {
             ptr.into()
@@ -1922,9 +1914,8 @@ fn is_nullable_pointer(ty: ir::IrType) -> bool {
     )
 }
 
-/// Where a field sits inside the struct, header included (design D1: three
-/// words now — descriptor, `next`, `size` — not one).
-const OBJECT_HEADER_FIELDS: u32 = 3;
+/// Where a field sits inside the struct, header included.
+const OBJECT_HEADER_FIELDS: u32 = 2;
 
 /// Runtime allocation shape for a non-void task result. The result payload is
 /// deliberately the exact aggregate/scalar LLVM type, preceded by the common
@@ -1938,7 +1929,6 @@ fn task_result_box_type<'ctx>(
     context.struct_type(
         &[
             ptr.into(),
-            context.i64_type().into(),
             context.i64_type().into(),
             llvm_type_in(
                 context,
@@ -1957,25 +1947,17 @@ fn task_result_box_type<'ctx>(
 /// D1/D2):
 ///
 /// ```text
-///    [ sentinel descriptor | next (mark bit) | size | target ]
+///    [ sentinel descriptor | size | target ]
 /// ```
 ///
-/// The same three-word header every collector allocation carries
+/// The same header every collector allocation carries
 /// ([`object_struct`]'s own doc comment), then one field: the target's own
 /// address. Unlike [`object_struct`], this is not per-class — every
 /// WeakCell in the program shares this one shape, since `Weak<T>`'s
 /// operation set is closed and compiler-built-in (design D1).
 fn weak_cell_struct_type<'ctx>(context: &'ctx Context) -> inkwell::types::StructType<'ctx> {
     let ptr = context.ptr_type(AddressSpace::default());
-    context.struct_type(
-        &[
-            ptr.into(),
-            ptr.into(),
-            context.i64_type().into(),
-            ptr.into(),
-        ],
-        false,
-    )
+    context.struct_type(&[ptr.into(), context.i64_type().into(), ptr.into()], false)
 }
 
 /// Keeps the body of a failure path out of the functions that can take it:
@@ -3205,16 +3187,15 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
         });
         // The object header, then the runtime's `ZirkString`, whose offsets it
         // asserts at compile time.
-        let fields: [BasicValueEnum<'ctx>; 10] = [
+        let fields: [BasicValueEnum<'ctx>; 9] = [
             descriptor.as_pointer_value().into(),
-            pointer.const_null().into(),
-            word.const_zero().into(),
-            self.strings[id.0 as usize].into(),
-            word.const_int(text.len() as u64, false).into(),
+            self.context.i32_type().const_zero().into(),
+            byte.const_zero().into(),
             byte.const_int(u64::from(text.is_ascii()), false).into(),
             byte.const_zero().into(),
             byte.const_zero().into(),
-            byte.const_zero().into(),
+            self.strings[id.0 as usize].into(),
+            word.const_int(text.len() as u64, false).into(),
             pointer.const_null().into(),
         ];
         let object = self.context.const_struct(&fields, false);
@@ -5080,7 +5061,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
 
     /// Byte offset from the start of a capture block's payload to the
     /// `index`-th captured value, including any alignment padding LLVM inserts
-    /// in the payload struct, plus the three-word GC header that precedes it.
+    /// in the payload struct, plus the GC header that precedes it.
     fn closure_capture_offset(
         &self,
         layout: &ir::ClosureLayout,

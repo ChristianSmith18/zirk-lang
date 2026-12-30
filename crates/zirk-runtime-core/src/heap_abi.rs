@@ -3,11 +3,18 @@
 //! The native runtime owns these and compiled code allocates from them inline,
 //! so both take them from here.
 
-/// Bytes of the header every collector object starts with: the descriptor, an
-/// unused word and the size. No object is smaller.
-pub const HEADER_BYTES: u64 = 24;
-/// Offset of the word of the header that holds the size.
-pub const OBJECT_SIZE_WORD: u64 = 16;
+/// Bytes of the header every collector object starts with: the descriptor, the
+/// size as a `u32`, and four bytes that belong to the object's kind. No object
+/// is smaller.
+///
+/// Of those four, the first is zero in every kind. A `String` keeps what it
+/// knows about its text in the others; everything else leaves them zero.
+pub const HEADER_BYTES: u64 = 16;
+/// Offset of the `u32` of the header that holds the size, or `u32::MAX` for a
+/// larger one, which only the collector's record of large objects then has.
+/// It is never read or written as part of a wider word: the bytes after it can
+/// change while other threads use the object.
+pub const OBJECT_SIZE: u64 = 8;
 
 /// Number of size classes of small objects.
 pub const CLASS_COUNT: usize = 31;
@@ -61,4 +68,4 @@ pub const LINKED_WORDS: u64 = 5;
 /// The bytes a `String` object takes before its text: the header and the
 /// runtime's own fields. Generated code sizes the frame buffers of the Strings
 /// it keeps out of the heap with it; the runtime asserts that it is right.
-pub const STRING_OBJECT_BYTES: u64 = 56;
+pub const STRING_OBJECT_BYTES: u64 = 40;

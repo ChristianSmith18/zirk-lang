@@ -12,8 +12,8 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use zirk_runtime_core::display::{
-    CONCEALED_FIELD_TAG, DYNAMIC_FIELD_TAG, LIST_ELEMENT_BOXED, LIST_ELEMENT_UNKNOWN, REDACTED,
-    NULLABLE_POINTER_FIELD_BIT, UNLISTED_FIELD_BIT,
+    CONCEALED_FIELD_TAG, DYNAMIC_FIELD_TAG, LIST_ELEMENT_BOXED, LIST_ELEMENT_UNKNOWN,
+    NULLABLE_POINTER_FIELD_BIT, REDACTED, UNLISTED_FIELD_BIT,
 };
 
 use zirk_runtime_core::json_text::MAX_VALUES as JSON_VALUES;

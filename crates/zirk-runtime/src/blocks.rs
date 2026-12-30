@@ -26,7 +26,7 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 pub(crate) use zirk_runtime_core::heap_abi::{
-    CLASS_COUNT, CLASS_SIZES, OBJECT_SIZE_WORD as SIZE_AT, RUN_CURSOR, RUN_LIMIT, RUN_STRIDE,
+    CLASS_COUNT, CLASS_SIZES, OBJECT_SIZE, RUN_CURSOR, RUN_LIMIT, RUN_STRIDE,
 };
 use zirk_runtime_core::heap_abi::{CLASS_GRANULE, CLASS_OF, LARGEST_SLOT};
 
@@ -350,6 +350,11 @@ impl Space {
         }
     }
 
+    /// The size of the large object at `address`, if it is one.
+    pub(crate) fn large_size(&self, address: usize) -> Option<usize> {
+        self.large.get(&address).map(|large| large.size)
+    }
+
     /// Allocates `size` zeroed bytes on their own.
     pub(crate) fn allocate_large(&mut self, size: usize) -> *mut c_void {
         // SAFETY: `size` is larger than a slot, so it is not zero.
@@ -643,7 +648,7 @@ pub(crate) struct Run {
 ///     object = zirk_rt_alloc(size, 8)  ; refills
 /// else:
 ///     store(p + 16 * c, cursor + CLASS_SIZES[c])
-///     store(cursor + 16, size)         ; OBJECT_SIZE_WORD
+///     store(cursor + 8, size as u32)   ; OBJECT_SIZE
 ///     object = cursor
 /// store(object, descriptor)
 /// ```
@@ -669,9 +674,6 @@ pub(crate) struct ThreadHeap {
     heap: u64,
 }
 
-/// Offset in an object of the word that holds its size.
-pub(crate) const OBJECT_SIZE_WORD: usize = SIZE_AT as usize;
-
 // Generated code takes these offsets from `heap_abi`.
 const _: () = {
     assert!(std::mem::offset_of!(ThreadHeap, runs) == 0);
@@ -682,7 +684,6 @@ const _: () = {
     assert!(size_of::<Run>() == RUN_STRIDE as usize);
     assert!(std::mem::offset_of!(Run, cursor) == RUN_CURSOR as usize);
     assert!(std::mem::offset_of!(Run, limit) == RUN_LIMIT as usize);
-    assert!(OBJECT_SIZE_WORD == 2 * size_of::<usize>());
 };
 
 thread_local! {

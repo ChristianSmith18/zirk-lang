@@ -611,7 +611,7 @@ pub unsafe extern "C" fn zirk_rt_atomic_fetch_sub(
     }
 }
 
-// Managed Atomic objects use the collector's ordinary three-word header and
+// Managed Atomic objects use the collector's ordinary header and
 // a no-reference descriptor. `AtomicCell` contains no GC pointers, so the
 // collector must never inspect its scalar payload as roots.
 static ZIRK_RT_ATOMIC_MANAGED_DESCRIPTOR: [usize; 4] = [0, 0, 0, 0];

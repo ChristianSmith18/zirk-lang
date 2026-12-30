@@ -84,7 +84,7 @@ enum AllocateError {
 
 #[inline]
 unsafe fn body(object: *mut c_void) -> *mut GcMutexBody {
-    // The body begins immediately after the fixed three-word collector header.
+    // The body begins immediately after the fixed collector header.
     unsafe { (object as *mut u8).add(HEADER_BYTES).cast::<GcMutexBody>() }
 }
 
@@ -138,8 +138,7 @@ pub(crate) fn allocate<T>(mut payload: T, reference_offsets: &[usize]) -> *mut c
         .checked_add(body_layout.size())
         .expect("GC mutex body end overflow");
     // Compute alignment against the allocation base, not against the body:
-    // HEADER_BYTES is 24 on 64-bit targets, so the body starts at offset 8
-    // modulo 16 even though the allocation base itself is 16-byte aligned.
+    // what precedes the payload need not be a multiple of its alignment.
     let payload_align = payload_layout.align();
     let payload_offset = body_end
         .checked_add(payload_align - 1)

@@ -222,8 +222,9 @@ fn small_object<'ctx>(
     builder.position_at_end(take);
     let next = element(&builder, byte, cursor, slot)?;
     builder.build_store(cursor_at, next)?;
-    let size_at = element(&builder, byte, cursor, constant(heap::OBJECT_SIZE_WORD))?;
-    builder.build_store(size_at, size)?;
+    let size_at = element(&builder, byte, cursor, constant(heap::OBJECT_SIZE))?;
+    let stored = builder.build_int_truncate(size, context.i32_type(), "size.small")?;
+    builder.build_store(size_at, stored)?;
     builder.build_return(Some(&cursor))?;
 
     builder.position_at_end(refill);
@@ -383,7 +384,7 @@ mod tests {
         assert!(body.contains("i64 16"), "the run of the class: {text}");
         assert!(body.contains("i64 48"), "the slot of the class: {text}");
         assert!(
-            body.contains("store i64 40"),
+            body.contains("store i32 40"),
             "the size of the object: {text}"
         );
         assert!(body.contains("@zirk_rt_alloc(i64 40"), "the refill: {text}");
