@@ -12,4 +12,4 @@ class Node {
 }
 
 inmut start: Node? = Node();
-stdout.println(start?.next()?.next()?.next()?.next()?.next()?.next()?.next()?.next()?.next()?.next()?.next()?.next()?.next()?.next()?.next()?.next()?.next()?.next()?.next()?.next()?.next()?.next()?.next()?.next()?.next()?.size());
+stdout.println(start?.next()?.next()?.next()?.next()?.next()?.next()?.next()?.next()?.size());
