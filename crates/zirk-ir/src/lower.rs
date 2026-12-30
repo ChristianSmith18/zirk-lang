@@ -8822,7 +8822,7 @@ impl<'a> FunctionLowering<'a> {
                 base,
                 Nullable::Object(_) | Nullable::Contract(_) | Nullable::ObjectAny
             ) {
-                self.emit(InstKind::Retype(value), base.inner(), expr.span())
+                self.reference_as(value, base, expr.span())
             } else if Self::is_numeric_ir_type(actual) && Self::is_numeric_ir_type(base.inner()) {
                 self.convert_numeric(value, actual, base.inner(), expr.span())
             } else {
@@ -8906,6 +8906,27 @@ impl<'a> FunctionLowering<'a> {
         value
     }
 
+    /// A present reference as the one `base` holds. An open object is checked
+    /// against a contract, which leaves a different current block; a class
+    /// value is sealed, as where it cannot be absent.
+    fn reference_as(&mut self, value: Operand, base: Nullable, span: Span) -> Operand {
+        let actual = self.type_of_operand(value);
+        if let Nullable::Contract(contract) = base {
+            if actual == IrType::ObjectAny {
+                return self.lower_object_contract_conversion(value, contract, span);
+            }
+            if matches!(actual, IrType::Object(_)) {
+                let open = self.emit(InstKind::Retype(value), IrType::ObjectAny, span);
+                self.emit(
+                    InstKind::ObjectSeal { object: open },
+                    IrType::Int(IntWidth::I32),
+                    span,
+                );
+            }
+        }
+        self.emit(InstKind::Retype(value), base.inner(), span)
+    }
+
     /// `value`, a reference that may be absent, as one of the wider type
     /// `base` may be.
     fn widen_nullable_reference(
@@ -8936,16 +8957,7 @@ impl<'a> FunctionLowering<'a> {
         self.current = full;
         let held = self.emit(InstKind::Load(slot), source, span);
         let present = self.emit(InstKind::Unwrap(held), from.inner(), span);
-        if matches!(base, Nullable::Contract(_)) && matches!(from, Nullable::Object(_)) {
-            // As for a class value that cannot be absent.
-            let open = self.emit(InstKind::Retype(present), IrType::ObjectAny, span);
-            self.emit(
-                InstKind::ObjectSeal { object: open },
-                IrType::Int(IntWidth::I32),
-                span,
-            );
-        }
-        let value = self.emit(InstKind::Retype(present), base.inner(), span);
+        let value = self.reference_as(present, base, span);
         let value = self.emit(InstKind::Wrap { base, value }, expected, span);
         self.emit_effect(InstKind::Store(result, value), span);
         self.terminate(Terminator::Jump(join));
@@ -38368,7 +38380,20 @@ impl<'a> FunctionLowering<'a> {
             .copied()
             .filter(|ty| !ty.is_unknown())
         {
-            return self.ir_type(ty);
+            let ty = self.ir_type(ty);
+            // `a?.b` is read as `a.b` on the present value, which keeps the
+            // span the checker typed as absent too.
+            if let IrType::Nullable(present) = ty
+                && self.present_receivers.contains_key(&expr.object.span())
+                && let IrType::Contract(contract) = self.type_of(&expr.object, expr.object.span())
+                && self.checked.contracts[contract as usize]
+                    .properties
+                    .iter()
+                    .any(|property| property.name == expr.name.name && !property.ty.nullable)
+            {
+                return present.inner();
+            }
+            return ty;
         }
         let object_type = self.checked.expr_types.get(&expr.object.span()).copied();
         let contract_instance = object_type.and_then(|ty| match ty.base {
