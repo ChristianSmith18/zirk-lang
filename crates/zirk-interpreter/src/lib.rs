@@ -346,6 +346,18 @@ impl IntegerValue {
     }
 }
 
+/// The longest JSON document that a generated codec writes here.
+const MOST_WRITTEN_JSON: usize = 64 * 1024 * 1024;
+
+/// How many values may be written as JSON under the limits a program chose.
+/// More than a million do not fit this interpreter's heap, and one that is
+/// held many times would only exhaust the memory of the page.
+fn most_json_values(limits: zirk_runtime_core::json::JsonLimits) -> usize {
+    limits
+        .most_values()
+        .min(zirk_runtime_core::json::MAX_CONTAINER_ITEMS)
+}
+
 fn float_to_integer_bits(value: f64, width: IntWidth) -> Option<u128> {
     let integer = value.trunc();
     let (minimum, upper_exclusive) = if width.signed() {
@@ -5638,7 +5650,7 @@ impl<'module> Interpreter<'module> {
                     return Ok(Some(Value::Nullable(None)));
                 }
                 let mut active = std::collections::HashSet::new();
-                let mut budget = 100_000usize;
+                let mut budget = most_json_values(limits);
                 let encoded = self
                     .json_value(&value, &mut active, 0, &mut budget, Some(limits))
                     .and_then(|value| {
@@ -5757,7 +5769,7 @@ impl<'module> Interpreter<'module> {
                         zirk_runtime_core::json::stream_reader_finish(handle).ok()
                     });
                 let value = if let Some(value) = value {
-                    let mut budget = 100_000usize;
+                    let mut budget = usize::MAX;
                     Some(Box::new(self.json_dynamic_value(
                         value,
                         *list_dynamic_id,
@@ -5813,7 +5825,7 @@ impl<'module> Interpreter<'module> {
                     max_number_bytes: limit(self, *max_number_bytes)?,
                 };
                 let mut active = std::collections::HashSet::new();
-                let mut budget = 100_000usize;
+                let mut budget = most_json_values(limits);
                 let value = self
                     .json_value(&value, &mut active, 0, &mut budget, Some(limits))
                     .ok();
@@ -6116,7 +6128,7 @@ impl<'module> Interpreter<'module> {
                 let schema = self.string_operand(frame_index, *schema)?;
                 let limits = zirk_runtime_core::json::JsonLimits::default();
                 let mut active = std::collections::HashSet::new();
-                let mut budget = zirk_runtime_core::json::HARD_MAX_CONTAINER_ITEMS;
+                let mut budget = zirk_runtime_core::json::MAX_CONTAINER_ITEMS;
                 let Some(instance) = self
                     .json_value(&value, &mut active, 0, &mut budget, Some(limits))
                     .ok()
@@ -6131,7 +6143,7 @@ impl<'module> Interpreter<'module> {
                 let resolver_documents = if let Some(resolver) = resolver {
                     let resolver_value = self.value(frame_index, *resolver)?;
                     let mut active = std::collections::HashSet::new();
-                    let mut budget = zirk_runtime_core::json::HARD_MAX_CONTAINER_ITEMS;
+                    let mut budget = zirk_runtime_core::json::MAX_CONTAINER_ITEMS;
                     let Some(serde_json::Value::Object(resources)) = self
                         .json_value(&resolver_value, &mut active, 0, &mut budget, Some(limits))
                         .ok()
@@ -10599,7 +10611,7 @@ impl<'module> Interpreter<'module> {
             );
         }
         if op == Op::WriteNew {
-            let writer = Writer::new(zirk_runtime_core::json::HARD_MAX_DOCUMENT_BYTES);
+            let writer = Writer::new(MOST_WRITTEN_JSON);
             let bytes = std::mem::size_of::<HeapEntry>();
             return self
                 .heap

@@ -15,10 +15,13 @@ use std::thread::JoinHandle;
 
 pub const MAX_DOCUMENT_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_NESTING_DEPTH: usize = 128;
-pub const HARD_MAX_DOCUMENT_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_CONTAINER_ITEMS: usize = 1_000_000;
+/// The most that a program can ask for. Every position in an index of a
+/// document this long still fits 32 bits.
+pub const HARD_MAX_DOCUMENT_BYTES: usize = 1024 * 1024 * 1024;
 pub const HARD_MAX_NESTING_DEPTH: usize = 512;
 pub const HARD_MAX_STRING_BYTES: usize = 16 * 1024 * 1024;
-pub const HARD_MAX_CONTAINER_ITEMS: usize = 1_000_000;
+pub const HARD_MAX_CONTAINER_ITEMS: usize = 50_000_000;
 pub const HARD_MAX_NUMBER_BYTES: usize = 4_096;
 pub const MAX_JSONPATH_QUERY_BYTES: usize = 64 * 1024;
 pub const MAX_JSONPATH_STEPS: usize = 1_000_000;
@@ -38,13 +41,21 @@ pub struct JsonLimits {
     pub max_number_bytes: usize,
 }
 
+impl JsonLimits {
+    /// The most values that a document of the allowed size can hold: each one
+    /// takes a byte, and all but the first a separator or a bracket.
+    pub const fn most_values(&self) -> usize {
+        self.max_document_bytes / 2 + 1
+    }
+}
+
 impl Default for JsonLimits {
     fn default() -> Self {
         Self {
             max_document_bytes: MAX_DOCUMENT_BYTES,
             max_nesting_depth: MAX_NESTING_DEPTH,
             max_string_bytes: HARD_MAX_STRING_BYTES,
-            max_container_items: HARD_MAX_CONTAINER_ITEMS,
+            max_container_items: MAX_CONTAINER_ITEMS,
             max_number_bytes: HARD_MAX_NUMBER_BYTES,
         }
     }

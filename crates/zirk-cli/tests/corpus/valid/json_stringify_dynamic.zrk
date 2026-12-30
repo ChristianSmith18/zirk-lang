@@ -173,7 +173,7 @@ fn main(): Void {
         stdout.println("serialization number limit caught");
     }
 
-    inmut excessive_limits: JSONLimits = JSONLimits(67108865, 128, 16777216, 1000000, 4096);
+    inmut excessive_limits: JSONLimits = JSONLimits(1073741825, 128, 16777216, 1000000, 4096);
     try {
         inmut rejected: Dynamic = JSON.parse_with_limits("null", excessive_limits);
         stdout.println(JSON.stringify(rejected));

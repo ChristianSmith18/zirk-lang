@@ -1,0 +1,58 @@
+// Without limits of its own, a program reads and writes at most 100,000 values
+// in one document. With them, the size of the document bounds the count.
+import { JSON, JSONLimits, JSONStreamReader } from std.json;
+import { stdout } from std.io;
+
+fn accepted(document: String, limits: JSONLimits?): Boolean {
+    try {
+        match limits {
+            null => { _ = JSON.parse(document); }
+            given => { _ = JSON.parse_with_limits(document, given); }
+        }
+        return true;
+    } catch JsonConversionError(_) { return false; }
+}
+
+fn check(): Void throws JsonConversionError {
+    mut many = "0,1,2,3,4,5,6,7,8,9,";
+    for _ in 0 .. 4 { many = "{many}{many}{many}{many}{many}{many}{many}{many}{many}{many}"; }
+    inmut text = "[{many}0]";
+    inmut numbers = JSON.parse_with_limits(text, JSONLimits.defaults());
+    try {
+        stdout.println(JSON.stringify(numbers).length);
+    } catch JsonConversionError(error) { stdout.println(error.message()); }
+
+    inmut document = JSON.stringify_with_limits(numbers, JSONLimits.defaults());
+    stdout.println(document.length);
+    stdout.println(accepted(document, null), accepted(document, JSONLimits.defaults()));
+    // One byte or one item less is not enough.
+    stdout.println(accepted(document, JSONLimits(200003, 8, 8, 100001, 8)));
+    stdout.println(accepted(document, JSONLimits(200002, 8, 8, 100001, 8)));
+    stdout.println(accepted(document, JSONLimits(200003, 8, 8, 100000, 8)));
+    try {
+        stdout.println(
+            JSON.stringify_with_limits(numbers, JSONLimits(200003, 8, 8, 100001, 8)).length
+        );
+        stdout.println(
+            JSON.stringify_with_limits(numbers, JSONLimits(200002, 8, 8, 100001, 8)).length
+        );
+    } catch JsonConversionError(error) { stdout.println(error.message()); }
+
+    // The most that a program can choose, and one more.
+    stdout.println(accepted("[1]", JSONLimits(1073741824, 512, 16777216, 50000000, 4096)));
+    stdout.println(accepted("[1]", JSONLimits(1073741825, 512, 16777216, 50000000, 4096)));
+    stdout.println(accepted("[1]", JSONLimits(1073741824, 512, 16777216, 50000001, 4096)));
+
+    mut reader = JSONStreamReader.create(JSONLimits.defaults());
+    _ = reader.push_chunk("[");
+    mut piece = "0,1,2,3,4,5,6,7,8,9,";
+    for _ in 0 .. 2 { piece = "{piece}{piece}{piece}{piece}{piece}{piece}{piece}{piece}{piece}{piece}"; }
+    for _ in 0 .. 100 { _ = reader.push_chunk(piece); }
+    _ = reader.push_chunk("0]");
+    match reader.finish() {
+        Ok(value) => stdout.println(JSON.stringify_with_limits(value, JSONLimits.defaults()).length);
+        Error(_) => stdout.println("refused");
+    }
+}
+
+try { check(); } catch JsonConversionError(error) { stdout.println(error.message()); }

@@ -32,6 +32,19 @@ defaults; callers can also set string bytes, per-container item count, and
 numeric token bytes. Values above the runtime hard ceilings fail with a
 catchable `JsonConversionError` before the parsed value is materialized.
 
+| Limit | Default | Most you can choose |
+| --- | --- | --- |
+| Document bytes | 16 MiB | 1 GiB |
+| Nesting depth | 128 | 512 |
+| Bytes of one string | 16 MiB | 16 MiB |
+| Items of one container | 1,000,000 | 50,000,000 |
+| Bytes of one number | 4,096 | 4,096 |
+
+Without limits of your own, a document may also hold at most 100,000 values in
+all. When you pass `JSONLimits`, that count is bounded only by the size of the
+document you allow. This holds for parsing, `JSON.stringify_with_limits`, and
+the stream reader and writer.
+
 Compiled programs accept a selected depth of up to 512. The interpreter, which
 also runs programs in the browser, refuses documents nested deeper than 128
 even when the caller selects a higher limit, with the same

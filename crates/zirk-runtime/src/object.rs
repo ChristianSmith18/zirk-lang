@@ -713,7 +713,8 @@ pub unsafe extern "C" fn zirk_rt_json_stringify_dynamic_with_limits(
         if zirk_runtime_core::json::validate_limits(limits).is_err() {
             return 1;
         }
-        let Ok(document) = (unsafe { json_write::text(value, JSON_VALUES, Some(limits)) }) else {
+        let Ok(document) = (unsafe { json_write::text(value, limits.most_values(), Some(limits)) })
+        else {
             return 1;
         };
         let string = crate::string::alloc_owned(&document);
@@ -1021,7 +1022,8 @@ pub unsafe extern "C" fn zirk_rt_json_stream_reader_finish(
         let Ok(value) = zirk_runtime_core::json::stream_reader_finish(handle) else {
             return 1;
         };
-        let mut budget = 100_000usize;
+        // The size of the document bounded how many values it has.
+        let mut budget = usize::MAX;
         let Ok(value) = (unsafe {
             json_value_to_dynamic(
                 value,
@@ -1081,7 +1083,8 @@ pub unsafe extern "C" fn zirk_rt_json_stream_writer_create(
         if zirk_runtime_core::json::validate_limits(limits).is_err() {
             return 0;
         }
-        let Ok(value) = (unsafe { json_write::tree(value, JSON_VALUES, Some(limits)) }) else {
+        let Ok(value) = (unsafe { json_write::tree(value, limits.most_values(), Some(limits)) })
+        else {
             return u64::MAX;
         };
         if max_chunk_bytes == 0
@@ -1232,7 +1235,7 @@ pub unsafe extern "C" fn zirk_rt_jsonpath_dynamic(
             return -1;
         }
         let query = unsafe { (*crate::string::payload_ptr(query)).as_str() };
-        let most = zirk_runtime_core::json::HARD_MAX_CONTAINER_ITEMS;
+        let most = zirk_runtime_core::json::MAX_CONTAINER_ITEMS;
         let Ok(document) = (unsafe { json_write::tree(value, most, None) }) else {
             return 4;
         };
@@ -1298,7 +1301,7 @@ pub unsafe extern "C" fn zirk_rt_json_schema_validate_dynamic(
             return -1;
         }
         let schema = unsafe { (*crate::string::payload_ptr(schema)).as_str() };
-        let most = zirk_runtime_core::json::HARD_MAX_CONTAINER_ITEMS;
+        let most = zirk_runtime_core::json::MAX_CONTAINER_ITEMS;
         let limits = zirk_runtime_core::json::JsonLimits::default();
         let Ok(instance_document) = (unsafe { json_write::text(value, most, Some(limits)) }) else {
             return 1;
@@ -1391,7 +1394,7 @@ pub unsafe extern "C" fn zirk_rt_jsonpath_error_kind_dynamic(
             return 4;
         }
         let query = unsafe { (*crate::string::payload_ptr(query)).as_str() };
-        let most = zirk_runtime_core::json::HARD_MAX_CONTAINER_ITEMS;
+        let most = zirk_runtime_core::json::MAX_CONTAINER_ITEMS;
         let Ok(document) = (unsafe { json_write::tree(value, most, None) }) else {
             return 4;
         };
