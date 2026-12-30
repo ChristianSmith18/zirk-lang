@@ -30878,11 +30878,25 @@ impl<'a> Checker<'a> {
             // has said otherwise.
             let place = present_member.unwrap_or(result);
             self.flow_state.declare_if_absent(path.clone(), place);
+            // A test of `a?.b` narrows its answer, which also says what is at
+            // the place.
+            let answer = path.as_safe_result();
+            if present_member.is_some() {
+                self.flow_state.declare_if_absent(answer.clone(), result);
+            }
+            let narrowed = |path: &FlowPath| {
+                let declared = self.flow_state.declared(path);
+                let current = self.flow_state.current(path);
+                current.filter(|current| Some(*current) != declared)
+            };
             let read = if present_member.is_some() {
-                let known = self.flow_state.current(&path);
-                known.filter(|known| *known != place).unwrap_or(result)
+                narrowed(&answer)
+                    .or_else(|| narrowed(&path))
+                    .unwrap_or(result)
             } else {
-                self.flow_state.read(&path, result)
+                narrowed(&path)
+                    .or_else(|| narrowed(&answer))
+                    .unwrap_or_else(|| self.flow_state.read(&path, result))
             };
             if read != result {
                 self.refined_reads.insert(expr.span);
@@ -30905,9 +30919,14 @@ impl<'a> Checker<'a> {
                 .scopes
                 .resolve(&identifier.name)
                 .map(|resolution| FlowPath::local(resolution.binding.span)),
-            Expr::Field(field) => self
-                .flow_path_for_expr(&field.object)
-                .map(|path| path.project(field.name.name.clone())),
+            Expr::Field(field) => self.flow_path_for_expr(&field.object).map(|path| {
+                let member = path.project(field.name.name.clone());
+                if field.safe {
+                    member.as_safe_result()
+                } else {
+                    member
+                }
+            }),
             _ => None,
         }
     }
@@ -33069,8 +33088,13 @@ impl<'a> Checker<'a> {
     /// Records that the receiver at `span` is read as the contract `view`,
     /// keeping whether it may be absent.
     fn read_receiver_as(&mut self, span: Span, mut view: Type) {
-        view.nullable = self.expr_types.get(&span).is_some_and(|ty| ty.nullable);
-        self.expr_types.insert(span, view);
+        let current = self.expr_types.get(&span).copied();
+        view.nullable = current.is_some_and(|ty| ty.nullable);
+        // A bound keeps naming its parameter, so that lowering can tell what
+        // it stands for in each instantiation.
+        if !current.is_some_and(|ty| matches!(ty.base, Base::Param(_))) {
+            self.expr_types.insert(span, view);
+        }
         self.member_views.insert(span, view);
     }
 

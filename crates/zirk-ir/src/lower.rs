@@ -12798,7 +12798,7 @@ impl<'a> FunctionLowering<'a> {
 
     /// The receiver of an inherited member, as the contract that declares it.
     fn read_as_member_view(&mut self, value: Operand, span: Span) -> Operand {
-        let Some(&view) = self.checked.member_views.get(&span) else {
+        let Some(view) = self.member_view(span) else {
             return value;
         };
         let expected = self.ir_type(view);
@@ -12810,6 +12810,23 @@ impl<'a> FunctionLowering<'a> {
             (actual, _) if actual == expected.unwrapped() => value,
             (_, _) => self.emit(InstKind::Retype(value), expected.unwrapped(), span),
         }
+    }
+
+    /// The contract the receiver at `span` is read as, if it must be. A type
+    /// parameter that stands for a class here needs none: the class has the
+    /// member itself, and naming it keeps the call direct.
+    fn member_view(&self, span: Span) -> Option<Type> {
+        let view = *self.checked.member_views.get(&span)?;
+        if let Some(&ty) = self.checked.expr_types.get(&span)
+            && matches!(ty.base, Base::Param(_))
+            && matches!(
+                substitute_specialized_type(self.checked, ty, &self.type_substitution).base,
+                Base::Class(_) | Base::Instance(_)
+            )
+        {
+            return None;
+        }
+        Some(view)
     }
 
     /// Holds `value` in the pipeline object that makes it an `Iterable<T>`.
@@ -24321,11 +24338,14 @@ impl<'a> FunctionLowering<'a> {
             return None;
         }
         let receiver_type = self
-            .checked
-            .expr_types
-            .get(&field.object.span())
-            .copied()
-            .filter(|ty| !ty.is_unknown())
+            .member_view(field.object.span())
+            .or_else(|| {
+                self.checked
+                    .expr_types
+                    .get(&field.object.span())
+                    .copied()
+                    .filter(|ty| !ty.is_unknown())
+            })
             // Contract default bodies introduce `this` as a lowering slot.
             // The checker need not duplicate that receiver type in expr_types,
             // so consult the slot before treating a contract method as a
@@ -27445,11 +27465,14 @@ impl<'a> FunctionLowering<'a> {
             return None;
         }
         let receiver_type = self
-            .checked
-            .expr_types
-            .get(&field.object.span())
-            .copied()
-            .filter(|ty| !ty.is_unknown())
+            .member_view(field.object.span())
+            .or_else(|| {
+                self.checked
+                    .expr_types
+                    .get(&field.object.span())
+                    .copied()
+                    .filter(|ty| !ty.is_unknown())
+            })
             .or_else(|| {
                 let receiver = self.type_of(&field.object, field.object.span());
                 let base = match receiver {
@@ -44541,7 +44564,12 @@ impl<'a> FunctionLowering<'a> {
     fn narrowed_place_type(&self, expr: &ast::Expr) -> Option<IrType> {
         let span = match expr {
             ast::Expr::Path(path) if self.try_lookup_slot(&path.name).is_some() => path.span,
-            ast::Expr::Field(field) if !field.safe => field.span,
+            // A safe read is narrowed only where a test proved it.
+            ast::Expr::Field(field)
+                if !field.safe || self.checked.refined_reads.contains(&field.span) =>
+            {
+                field.span
+            }
             _ => return None,
         };
         if self.checked.result_projections.contains_key(&span) {
@@ -44570,7 +44598,7 @@ impl<'a> FunctionLowering<'a> {
     /// Total on a verified program. It is derivation, not checking: everything
     /// the checker would have rejected never reaches this point.
     fn type_of(&self, expr: &ast::Expr, _span: Span) -> IrType {
-        if let Some(&view) = self.checked.member_views.get(&expr.span()) {
+        if let Some(view) = self.member_view(expr.span()) {
             let ty = self.ir_type(view);
             return if self.present_receivers.contains_key(&expr.span()) {
                 ty.unwrapped()
