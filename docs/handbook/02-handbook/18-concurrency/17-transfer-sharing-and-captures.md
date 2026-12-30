@@ -13,8 +13,9 @@ users do not implement or place them in ordinary `Fn` types.
 At a concurrent boundary:
 
 - values copy;
-- complete `inmut::strict` references may share when the implemented rules
-  permit it;
+- complete references share when the implemented rules permit it: with
+  `parallel`, `.parallel`, `Parallel.each` and `Thread.run` nothing has to be
+  declared, while concurrent branches and channels require `inmut::strict`;
 - exclusive mutable references may transfer, disabling sender use until they
   return through a structured result or channel;
 - `clone()` creates an independent graph;
@@ -25,7 +26,8 @@ At a concurrent boundary:
   available.
 
 In `parallel` blocks, `.parallel` adapters and `Thread.run` or `Parallel.each`
-callbacks this is implemented: captured values are immutable inside. See
+callbacks this is implemented: captured values are immutable inside, and no
+task may write them while the region or thread runs. See
 [`parallel`](08-parallel.md).
 
 Concurrent branch captures use those same rules in the design. Capturing

@@ -1,4 +1,5 @@
+// A thread takes what it captures as immutable.
 fn main(): Void {
     mut rows: List<Int32> = [1];
-    Thread.run((): Int32 => rows[0]);
+    Thread.run((): Void => { rows.add(2); });
 }

@@ -1719,6 +1719,8 @@ struct OwnershipDeriver<'a> {
     sync_cells: &'a [SyncCell],
     /// Whether the boundary stays on the executor that made the value.
     cooperative: bool,
+    /// The value is shared where `validate_strict_flow` looks for writes.
+    checked_by_flow: bool,
     memo: HashMap<(u8, u32, Vec<Type>), OwnershipProperties>,
     active: HashMap<(u8, u32), Vec<Type>>,
 }
@@ -1743,6 +1745,7 @@ impl<'a> OwnershipDeriver<'a> {
             markers: program.ownership_markers,
             sync_cells: &program.mutex_types,
             cooperative: false,
+            checked_by_flow: false,
             memo: HashMap::new(),
             active: HashMap::new(),
         }
@@ -1770,6 +1773,7 @@ impl<'a> OwnershipDeriver<'a> {
             },
             sync_cells: &checker.mutex_types,
             cooperative: false,
+            checked_by_flow: false,
             memo: HashMap::new(),
             active: HashMap::new(),
         }
@@ -2034,10 +2038,14 @@ impl<'a> OwnershipDeriver<'a> {
             .cloned()
             .collect::<Vec<_>>();
         let mut result = self.all(fields.iter().map(|f| f.ty), &subst);
-        result.share &= fields.iter().all(|f| {
-            f.mutability != zirk_ast::Mutability::Mutable
-                && (!self.is_reference_type(f.ty) || f.mutability == zirk_ast::Mutability::Strict)
-        });
+        // Where every write is looked for, a field that could be written
+        // does not by itself keep an object from being shared.
+        result.share &= self.checked_by_flow
+            || fields.iter().all(|f| {
+                f.mutability != zirk_ast::Mutability::Mutable
+                    && (!self.is_reference_type(f.ty)
+                        || f.mutability == zirk_ast::Mutability::Strict)
+            });
         self.active.remove(&active_key);
         self.memo.insert(key, result);
         result
@@ -2798,6 +2806,10 @@ struct Checker<'a> {
     protected_cleanup_calls: Vec<(Span, Option<Span>)>,
     thread_run_callables: Vec<(Span, Option<Span>)>,
     thread_run_calls: HashSet<Span>,
+    /// Calls, and the value of a handler assignment, that hand a function to
+    /// the executor, as resolved here; `true` when the task may outlive the
+    /// code that starts it. `validate_strict_flow` decides by this.
+    task_starts: HashMap<Span, bool>,
     enums: Vec<EnumType>,
     classes: Vec<ClassType>,
     /// In the decorator-resolution pass, an application on a class may add
@@ -4064,6 +4076,7 @@ impl<'a> Checker<'a> {
             protected_cleanup_calls: Vec::new(),
             thread_run_callables: Vec::new(),
             thread_run_calls: HashSet::new(),
+            task_starts: HashMap::new(),
             enums: Vec::new(),
             classes: Vec::new(),
             decorator_expansion_mode: false,
@@ -21200,10 +21213,7 @@ impl<'a> Checker<'a> {
     /// Transfer/Share at the `parallel` boundary (design D5, spec
     /// `parallel-regions` "Transfer and Share at the `parallel` boundary"):
     /// a captured value or projection copies in and a strict-immutable
-    /// complete reference may be shared, but a `mut` reference-type binding
-    /// the enclosing scope still holds is exactly the shape of alias the
-    /// `mut`/`inmut::strict` matrix (`Self::check_strict_alias`) already
-    /// polices elsewhere, so it is rejected here with the same diagnostic.
+    /// complete reference is shared, whether its binding is `mut` or `inmut`.
     /// Whatever crosses is immutable inside the region, for every type that
     /// holds a reference: `Checker::validate_strict_flow` enforces that.
     fn check_parallel_boundary(&mut self, span: Span, captures: &[Capture]) {
@@ -21224,15 +21234,25 @@ impl<'a> Checker<'a> {
             let Some(resolved) = self.scopes.resolve(&capture.name) else {
                 continue;
             };
+            // Code that runs on another thread takes what it captures as
+            // immutable, so nothing has to be declared: every write to it is
+            // found by `Checker::validate_strict_flow`.
+            let checked_by_flow = runs_on == Boundary::OtherThread;
             let mut deriver = OwnershipDeriver::from_checker(self);
-            deriver.cooperative = runs_on == Boundary::SameExecutor;
+            deriver.cooperative = !checked_by_flow;
+            deriver.checked_by_flow = checked_by_flow;
             let ownership = deriver.derive(capture.ty);
             let moved = resolved.binding.moved && ownership.transfer;
             let synchronized = matches!(capture.ty.base, Base::Channel(_));
             let shared = ownership.share
-                && (synchronized || resolved.binding.mutability == Mutability::Strict);
+                && (checked_by_flow
+                    || synchronized
+                    || resolved.binding.mutability == Mutability::Strict);
             if self.is_reference_type(capture.ty) && !moved && !shared {
-                if resolved.binding.mutability == Mutability::Mutable && !synchronized {
+                if resolved.binding.mutability == Mutability::Mutable
+                    && !synchronized
+                    && !checked_by_flow
+                {
                     self.error(
                         codes::STRICT_ALIAS_VIOLATION,
                         span,
@@ -21245,18 +21265,38 @@ impl<'a> Checker<'a> {
                     );
                     continue;
                 }
+                let (cause, help) = if checked_by_flow {
+                    (
+                        format!(
+                            "a `{}` cannot be shared between threads",
+                            self.name(capture.ty)
+                        ),
+                        format!(
+                            "move `{0}` with `transfer(...)`, pass what the other thread needs from it, or communicate through a channel",
+                            capture.name
+                        ),
+                    )
+                } else {
+                    (
+                        format!(
+                            "`{}` is neither moved with `transfer(...)` nor proven deeply shareable through a strict immutable binding",
+                            capture.name
+                        ),
+                        format!(
+                            "move `{0}` with `transfer(...)`, use an `inmut::strict` shareable value, clone it, or communicate through a channel",
+                            capture.name
+                        ),
+                    )
+                };
                 self.error(
                     codes::UNSAFE_CONCURRENT_BOUNDARY,
                     span,
-                    format!("`{}` has no safe ownership proof at the {boundary} boundary", capture.name),
                     format!(
-                        "`{}` is neither moved with `transfer(...)` nor proven deeply shareable through a strict immutable binding",
+                        "`{}` has no safe ownership proof at the {boundary} boundary",
                         capture.name
                     ),
-                    Some(format!(
-                        "move `{0}` with `transfer(...)`, use an `inmut::strict` shareable value, clone it, or communicate through a channel",
-                        capture.name
-                    )),
+                    cause,
+                    Some(help),
                 );
             }
         }
@@ -21264,6 +21304,12 @@ impl<'a> Checker<'a> {
 
     fn ownership_of_type(&self, ty: Type) -> OwnershipProperties {
         OwnershipDeriver::from_checker(self).derive(ty)
+    }
+
+    fn shareable_where_checked(&self, ty: Type) -> bool {
+        let mut deriver = OwnershipDeriver::from_checker(self);
+        deriver.checked_by_flow = true;
+        deriver.derive(ty).share
     }
 
     fn boundary_expression_is_safe(&self, expr: &Expr, ty: Type) -> bool {
@@ -22479,6 +22525,7 @@ impl<'a> Checker<'a> {
             && field.name.name == "on_background_error"
             && self.is_builtin_namespace_unshadowed("App")
         {
+            self.task_starts.insert(stmt.value.span(), true);
             let actual = self.check_expr(&stmt.value);
             if actual.borrowed_scope().is_some() {
                 self.borrowed_view_escape(
@@ -34570,6 +34617,9 @@ impl<'a> Checker<'a> {
             self.mark_may_spawn();
         }
         self.reject_in_parallel_region(expr.span, &format!("`Timer.{}`", field.name.name));
+        if field.name.name != "sleep" {
+            self.task_starts.insert(expr.span, true);
+        }
 
         let expected_count = if field.name.name == "sleep" { 1 } else { 2 };
         if expr.args.len() != expected_count || expr.args.iter().any(|arg| arg.name.is_some()) {
@@ -34709,7 +34759,10 @@ impl<'a> Checker<'a> {
                 Some("collect the elements into a `List` first".into()),
             );
         }
-        if !self.boundary_expression_is_safe(&expr.args[0].value, coll) {
+        // The input is shared like a capture: the flow check finds its writes.
+        if !(self.boundary_expression_is_safe(&expr.args[0].value, coll)
+            || self.shareable_where_checked(coll))
+        {
             self.error(
                 codes::UNSAFE_CONCURRENT_BOUNDARY,
                 expr.args[0].value.span(),
@@ -34718,7 +34771,7 @@ impl<'a> Checker<'a> {
                     "`{}` is not transferable or deeply shareable",
                     self.name(coll)
                 ),
-                Some("use a strict immutable collection or transfer an audited value".into()),
+                Some("pass a collection of values that can be shared between threads".into()),
             );
         }
 
@@ -34977,6 +35030,7 @@ impl<'a> Checker<'a> {
         expr: &CallExpr,
         in_settled: bool,
     ) -> (Type, Vec<Span>, bool) {
+        self.task_starts.insert(expr.span, false);
         let mut valid = true;
         if !(2..=8).contains(&expr.args.len())
             || expr
@@ -36965,6 +37019,7 @@ impl<'a> Checker<'a> {
     }
 
     fn check_application_spawn_service(&mut self, expr: &CallExpr) -> Type {
+        self.task_starts.insert(expr.span, true);
         if expr.args.len() != 1 || expr.args[0].name.is_some() || expr.args[0].is_spread {
             self.error(
                 codes::WRONG_ARGUMENT_COUNT,
@@ -37823,6 +37878,7 @@ impl<'a> Checker<'a> {
             && matches!(&*field.object, Expr::Path(base)
                 if base.name == "Concurrent" && self.is_builtin_namespace_unshadowed(&base.name))
         {
+            self.task_starts.insert(expr.span, false);
             return self.check_concurrent_each_call(expr, field.name.name == "each_settled");
         }
 
@@ -37993,6 +38049,7 @@ impl<'a> Checker<'a> {
             && self.is_builtin_namespace_unshadowed(&base.name)
             && field.name.name == "detach"
         {
+            self.task_starts.insert(expr.span, true);
             if expr.args.len() != 1 || expr.args[0].name.is_some() || expr.args[0].is_spread {
                 self.error(
                     codes::WRONG_ARGUMENT_COUNT,
