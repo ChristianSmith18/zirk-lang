@@ -60,6 +60,9 @@ mut view = owner.as_view(); // Dependent<List<Int32>> or similar
 // view cannot be returned or stored where owner is not also alive
 ```
 
+> **Implementation status:** `as_view()` is not available yet. Keep a
+> reference to the owner and read through it.
+
 ## Pinning
 
 Some storage must not move while it is being accessed by native code or another
@@ -68,11 +71,15 @@ duration of the dependent reference.
 
 ```zirk
 unsafe {
-    mut pinned = Pin.from(buffer);
+    mut pinned = Pin(buffer);
     mut slice = NativeSlice<Byte>(base: pinned.address(), length: 64);
     // buffer cannot be moved or reallocated while slice is alive
 }
 ```
+
+> **Implementation status:** `Pin(referent)` pins and gives access to fields
+> and methods; `address()` and building a `NativeSlice` by name are not
+> available yet.
 
 Zirk 1.x does not expose a general `Pin<T>` lifetime annotation; pinning is
 coordinated through `unsafe` and native-view contracts.
@@ -153,7 +160,7 @@ coordinated through `unsafe` and native-view contracts. Members are `partial`/
 
 | Signature | Returns | Description | Status |
 | --- | --- | --- | --- |
-| `Pin.from(referent)` | `Pin<T>` | Static pinning (`unsafe` context) | partial |
+| `Pin(referent)` | `Pin<T>` | Static pinning (`unsafe` context) | partial |
 | `p.address()` | `Pointer<T>` | Stable address for native view construction | partial — used in the safe-references example |
 | `p.get()` | `T` | Accesses the pinned value | specified — invented; no accessor is documented |
 
@@ -161,7 +168,7 @@ coordinated through `unsafe` and native-view contracts. Members are `partial`/
 
 ```zirk
 unsafe {
-    mut pinned = Pin.from(buffer);
+    mut pinned = Pin(buffer);
     mut slice = NativeSlice<Byte>(base: pinned.address(), length: 64);
     // buffer cannot be moved or reallocated while slice is alive
 }

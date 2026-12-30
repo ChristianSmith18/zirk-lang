@@ -77,6 +77,9 @@ text[1:3] = "i"; // slice length mismatch
 text[0] = "Hello"; // expected Char
 ```
 
+> **Implementation status:** replacing a slice of a `String` is not available
+> yet. Build a new String: `text = "ca" + text[2:];`.
+
 An indexed write modifies the String itself, so every alias of it sees the
 change. `clone()` gives independent content, and a `mut` String cannot be bound
 as an `inmut::strict` alias, or the reverse.

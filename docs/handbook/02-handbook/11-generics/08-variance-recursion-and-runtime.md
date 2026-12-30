@@ -9,6 +9,9 @@ contract Sink<in T> { accept(value: T): Void; }
 class Cell<T> { mut value: T; } // invariant: reads and writes T
 ```
 
+> **Implementation status:** an `out T` result cannot be wrapped in another
+> generic type, such as `Iteration<T>`, yet. `next(): T?` is accepted.
+
 The checker validates every occurrence positionally — this verification is
 implemented, not just specified. Returning an `in T`, accepting an `out T`,
 or exposing either through mutable storage (`mut value: T` forces invariance)
@@ -25,6 +28,10 @@ enum Tree<T> {
     Node(value: T, left: Box<Tree<T>>, right: Box<Tree<T>>),
 }
 ```
+
+> **Implementation status:** `Box<T>` and recursive enums are not available
+> yet. Keep the children in a `List`, or use a non-generic class with a
+> nullable attribute.
 
 The compiler checks a body once using only declared constraints. Packages keep
 portable typed IR; a final build may monomorphize and safely share equivalent
