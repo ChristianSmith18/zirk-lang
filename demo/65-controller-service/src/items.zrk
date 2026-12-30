@@ -43,7 +43,7 @@ share class ItemsController {
         );
     }
 
-    @Get("/\{id\}")
+    @Get("/:id")
     show(@Path("id", ["min:1"]) id: Int64): HTTPResponse {
         return HTTPResponse.from_text(200, "item " + id.to_string());
     }

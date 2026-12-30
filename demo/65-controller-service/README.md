@@ -6,7 +6,7 @@ from the application. Every value a handler receives is checked first:
 
 - `GET /items` reads two query fields, a header and a cookie. Each has a
   default value or is nullable, so the client can leave it out.
-- `GET /items/{id}` reads a number from the path.
+- `GET /items/:id` reads a number from the path.
 - `POST /items` reads a JSON body into the class `NewItem`, through the codec
   the compiler generates for it.
 

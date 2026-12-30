@@ -180,7 +180,7 @@ fn generate_document(
             operation.insert("requestBody".into(), request_body);
         }
         paths
-            .entry(normalize_openapi_path(path))
+            .entry(openapi_path(path))
             .or_default()
             .insert(method, serde_json::Value::Object(operation));
     }
@@ -239,20 +239,18 @@ fn route_integer_field(record: &PortableFrameworkRecord, name: &str) -> Option<i
     })
 }
 
-fn normalize_openapi_path(path: &str) -> String {
-    let mut normalized = String::new();
-    let mut rest = path;
-    while let Some(start) = rest.find(':') {
-        normalized.push_str(&rest[..start]);
-        let parameter = &rest[start + 1..];
-        let end = parameter.find('/').unwrap_or(parameter.len());
-        normalized.push('{');
-        normalized.push_str(&parameter[..end]);
-        normalized.push('}');
-        rest = &parameter[end..];
-    }
-    normalized.push_str(rest);
-    normalized
+/// Writes `/users/:id` as OpenAPI does, `/users/{id}`.
+fn openapi_path(path: &str) -> String {
+    let segments: Vec<_> = path
+        .split('/')
+        .map(
+            |segment| match zirk_decorators::framework_route_parameter(segment) {
+                Some(name) => format!("{{{name}}}"),
+                None => segment.to_owned(),
+            },
+        )
+        .collect();
+    segments.join("/")
 }
 
 /// The JSON schemas of the document, with those of classes kept apart so

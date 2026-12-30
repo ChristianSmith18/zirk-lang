@@ -136,11 +136,30 @@ fn routes_that_cannot_be_served_are_diagnosed() {
     );
     assert_rejected(
         &format!(
-            r#"@Get("/flag/\{{on\}}") share fn flag(@Bind("path", "on", no_strings()) on: List<Boolean>): HTTPResponse {{ {response} }}"#
+            r#"@Get("/flag/:on") share fn flag(@Bind("path", "on", no_strings()) on: List<Boolean>): HTTPResponse {{ {response} }}"#
         ),
         "flag",
         "parameter `on` has type `List<Boolean>`",
     );
+}
+
+#[test]
+fn a_route_parameter_is_written_as_the_router_reads_it() {
+    let generated = compile(
+        r#"@Get("/items/:id") share fn show(@Bind("path", "id", no_strings()) id: Int32): HTTPResponse { return HTTPResponse.from_text(200, id.to_string()); }"#,
+        SERVE,
+    )
+    .expect("a route with a parameter compiles");
+    assert!(generated.contains("\"/items/:id\""), "{generated}");
+
+    let diagnostics = compile(
+        r#"@Get("/items/\{id\}") share fn show(): HTTPResponse { return HTTPResponse.from_text(200, "ok"); }"#,
+        SERVE,
+    )
+    .expect_err("braces do not name a parameter");
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    assert_eq!(diagnostics[0].code.as_str(), "E0497");
+    assert_eq!(diagnostics[0].help.as_deref(), Some("write `/items/:id`"));
 }
 
 #[test]

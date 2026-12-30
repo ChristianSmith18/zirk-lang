@@ -8560,7 +8560,7 @@ share class RequestService implements Resource<Error> {
 import { Route, MapError, Inject, Path, Body, no_strings } from "./framework";
 import { ApplicationService, RequestService } from "./services";
 import { ServiceFailure } from "./errors";
-@MapError("ServiceFailure", 503, "service unavailable") @Route("/scope/\{id\}") share fn scoped(@Path("id", ["min:1"]) id: Int32, @Body(no_strings()) count: Int32, @Inject application: ApplicationService, @Inject request: RequestService): HTTPResponse throws ServiceFailure {
+@MapError("ServiceFailure", 503, "service unavailable") @Route("/scope/:id") share fn scoped(@Path("id", ["min:1"]) id: Int32, @Body(no_strings()) count: Int32, @Inject application: ApplicationService, @Inject request: RequestService): HTTPResponse throws ServiceFailure {
     if id == 9 { throw ServiceFailure(); }
     mut application_visit: Int32 = application.next();
     mut request_visit: Int32 = request.next();

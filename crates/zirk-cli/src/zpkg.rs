@@ -3453,7 +3453,13 @@ fn validate_portable_route_parameter_bindings(
                 _ => None,
             })
             .ok_or_else(|| ProjectError("route descriptor is missing its path".into()))?;
-        if binding == "path" && !route_path.contains(&format!("{{{key}}}")) {
+        let captured = || {
+            route_path
+                .split('/')
+                .filter_map(zirk_decorators::framework_route_parameter)
+                .any(|name| name == key)
+        };
+        if binding == "path" && !captured() {
             return Err(ProjectError(format!(
                 "path parameter `{key}` for route `{}` is not present in `{route_path}`",
                 route.target_name

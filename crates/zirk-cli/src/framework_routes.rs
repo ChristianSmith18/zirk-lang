@@ -1116,7 +1116,7 @@ fn registration(context: &RouteContext<'_>, route: &ResolvedRoute<'_>) -> String
     // Metadata can come from a package, so it only enters the generated
     // source as encoded text.
     let method = zirk_string_literal(route.method);
-    let path = zirk_string_literal(&dispatch_path(route.path));
+    let path = zirk_string_literal(route.path);
     if context
         .application
         .as_ref()
@@ -1128,12 +1128,4 @@ fn registration(context: &RouteContext<'_>, route: &ResolvedRoute<'_>) -> String
     } else {
         format!("routes.add(HTTPRouteHandler.create({method}, {path}, -1, {callback}));")
     }
-}
-
-/// Rewrites `/items/{id}` as the router's `/items/:id`.
-fn dispatch_path(path: &str) -> String {
-    path.chars()
-        .filter(|character| *character != '}')
-        .map(|character| if character == '{' { ':' } else { character })
-        .collect()
 }

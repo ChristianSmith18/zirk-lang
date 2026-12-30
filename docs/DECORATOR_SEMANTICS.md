@@ -526,7 +526,7 @@ Zirk 1.x has no `runtime fn dec`, automatic decorator retention, or `Reflection.
 ```zirk
 @Controller("/users")
 class UserController {
-    @Get("/{id}") find(
+    @Get("/:id") find(
         @Path("id") id: UserId,
         @Inject() service: UserService,
     ): Result<User, HttpError> {
@@ -535,12 +535,14 @@ class UserController {
 }
 ```
 
+A route parameter is written `:name`, the form `HTTPRouter` reads. Braces are rejected with `E0497`; only the generated OpenAPI document writes `{name}`, as that format requires.
+
 Expansion can generate:
 
 ```zirk
 HttpRouter.register(
     method: HttpMethod.Get,
-    path: "/users/{id}",
+    path: "/users/:id",
     handler: UserController::find,
     parameters: [
         HttpParameter.path("id", UserId),

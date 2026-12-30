@@ -5422,6 +5422,12 @@ fn validate_framework_metadata_collisions(
             continue;
         }
         let Some(normalized_path) = normalize_framework_route_path(path) else {
+            let braced = path.contains(['{', '}']);
+            let colon = path.replace('{', ":").replace('}', "");
+            let help = match normalize_framework_route_path(&colon) {
+                Some(colon) if braced => format!("write `{colon}`"),
+                _ => "move query and fragment data into separate typed binding metadata".into(),
+            };
             sink.emit(source_error(
                 sources,
                 Code::new("E0497"),
@@ -5430,8 +5436,12 @@ fn validate_framework_metadata_collisions(
                     emission.decorator_name
                 ),
                 emission.application_span,
-                "route paths must be absolute normalized paths without query or fragment text",
-                Some("move query and fragment data into separate typed binding metadata"),
+                if braced {
+                    "a route parameter is written `:name`, as `HTTPRouter` reads it"
+                } else {
+                    "route paths must be absolute normalized paths without query or fragment text"
+                },
+                Some(&help),
             ));
             valid = false;
             continue;
@@ -5505,7 +5515,7 @@ fn validate_framework_metadata_collisions(
 pub fn normalize_framework_route_path(path: &str) -> Option<String> {
     if !path.starts_with('/')
         || path.contains("//")
-        || path.contains(['?', '#', '\\'])
+        || path.contains(['?', '#', '\\', '{', '}'])
         || path.chars().any(char::is_control)
         || path.chars().any(char::is_whitespace)
     {
@@ -5523,19 +5533,10 @@ pub fn normalize_framework_route_path(path: &str) -> Option<String> {
         if segment.is_empty() || matches!(segment, "." | "..") {
             return None;
         }
-        let open = segment.matches('{').count();
-        let close = segment.matches('}').count();
-        if open != close || open > 1 {
-            return None;
-        }
-        if open == 1 {
-            let (Some(start), Some(end)) = (segment.find('{'), segment.find('}')) else {
-                return None;
-            };
-            if start != 0 || end + 1 != segment.len() || start >= end || start + 1 == end {
+        if let Some(name) = framework_route_parameter(segment) {
+            if name.is_empty() {
                 return None;
             }
-            let name = &segment[start + 1..end];
             if !name.chars().enumerate().all(|(index, character)| {
                 character == '_'
                     || character.is_alphanumeric() && (index > 0 || !character.is_numeric())
@@ -5545,6 +5546,11 @@ pub fn normalize_framework_route_path(path: &str) -> Option<String> {
         }
     }
     Some(canonical.to_owned())
+}
+
+/// The name a segment of a route path captures: `id` for `:id`.
+pub fn framework_route_parameter(segment: &str) -> Option<&str> {
+    segment.strip_prefix(':')
 }
 
 /// Returns the dispatch-equivalence key for a normalized route path. Parameter
@@ -5558,8 +5564,8 @@ pub fn framework_route_pattern_key(path: &str) -> Option<String> {
         normalized
             .split('/')
             .map(|segment| {
-                if segment.starts_with('{') && segment.ends_with('}') {
-                    "{}"
+                if framework_route_parameter(segment).is_some() {
+                    ":"
                 } else {
                     segment
                 }
@@ -13951,8 +13957,8 @@ mod tests {
     #[test]
     fn route_path_normalization_rejects_traversal_and_malformed_parameters() {
         assert_eq!(
-            normalize_framework_route_path("/users/{user_id}/"),
-            Some("/users/{user_id}".into())
+            normalize_framework_route_path("/users/:user_id/"),
+            Some("/users/:user_id".into())
         );
         assert_eq!(normalize_framework_route_path("/"), Some("/".into()));
         for invalid in [
@@ -13960,9 +13966,11 @@ mod tests {
             "/users//items",
             "/users/../admin",
             "/users/./items",
-            "/users/{}/items",
+            "/users/:/items",
+            "/users/:1st",
+            "/users/:id.json",
+            "/users/{id}",
             "/users/{id/items",
-            "/users/{id}suffix",
             "/users?active=true",
             "/users\\admin",
         ] {
