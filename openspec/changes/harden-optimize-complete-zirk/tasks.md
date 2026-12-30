@@ -92,12 +92,12 @@ Every implementation task includes a regression test that fails without the chan
 - [x] 8.30 Raise a catchable `IndexOutOfBoundsError` for direct indexing of strings, arrays, and lists, as the collections specification requires, instead of ending the program; verify the uncaught report too.
 - [ ] 8.31 Describe tuple element access in the grammar summary as the language accepts it; verify with a compiled example.
 - [x] 8.32 Print the result of a generic function through an imported `println` as through `stdout.println`; verify with inferred and explicit type arguments, and with the result stored first in a typed variable.
-- [ ] 8.33 Compile a list literal of function values in a typed context and a generic call through a `share mod` alias; verify both natively and interpreted.
+- [x] 8.33 Compile a list literal of function values in a typed context and a generic call through a `share mod` alias; verify both natively and interpreted.
 - [ ] 8.34 Accept `Ok()` for `Result<Void, E>`, as the tutorials and the decorator semantics write it; verify construction and matching natively and interpreted.
 - [x] 8.35 Treat a value narrowed to a literal as its base type when it is printed, combined, converted, passed, or used as a receiver; verify integers, strings, and booleans natively and interpreted, and that exhaustiveness still uses the literal.
-- [ ] 8.36 Read `a < b` followed by a later `c > (d)` as two comparisons and not as type arguments; verify together with explicit type arguments on calls.
+- [x] 8.36 Read `a < b` followed by a later `c > (d)` as two comparisons and not as type arguments; verify together with explicit type arguments on calls.
 - [x] 8.37 Reverse an empty list or array without failing; verify natively and interpreted.
-- [ ] 8.38 Report a diagnostic, instead of a checker panic, for a method called on a value of an intersection that cannot be compiled.
+- [x] 8.38 Report a diagnostic, instead of a checker panic, for a method called on a value of an intersection that cannot be compiled.
 - [ ] 8.39 Let the checker record how each union reduces and lowering read that decision, as intersections do, so that both agree on classes that implement a contract; verify natively and interpreted.
 - [ ] 8.40 Dispatch `==` through an overridden `_equals` by the runtime class of the left operand, also inside records, tuples, enums and collections; verify natively and interpreted.
 - [ ] 8.41 Carry the bound of a type parameter into the generic calls made with it, so that `build<T>()` accepts a `T` with the same constraint; decide from the specification whether a constructor may assign its own `inmut::strict` field, and make code and text agree.
@@ -116,12 +116,12 @@ Every implementation task includes a regression test that fails without the chan
 - [x] 8.54 Compile an enum of 1,000 variants, its equality and a `match` over it in seconds, in debug and release builds.
 - [x] 8.55 Print and interpolate a union by its current member, with a diagnostic when a member has no text.
 - [x] 8.56 Infer a binding's type from a call that returns `Result<Void, E>`, without projecting it to a nullable value.
-- [ ] 8.57 Make the diagnostics for a `Job` read inside and after its `concurrent` block agree: following the help of E0469 must not lead to E0471.
+- [x] 8.57 Make the diagnostics for a `Job` read inside and after its `concurrent` block agree: following the help of E0469 must not lead to E0471.
 - [x] 8.58 Keep closing parentheses, type arguments, and comments when `zirk format` breaks a long call, and refuse to write a result whose tokens differ from the source.
 - [x] 8.59 Accept `null` from a function that declares a nullable collection such as `List<Int32>?`.
 - [ ] 8.60 Infer the parameter types of a lambda from the callable type its context expects, as the specification allows.
 - [x] 8.61 Accept `Array`, `List`, `Range`, and `Iterator` values where `Iterable<T>` is expected.
-- [ ] 8.62 Reject an array of one fixed length where another fixed length is declared.
+- [ ] 8.62 Where `T[n]` is declared, accept a shorter array, fill the missing elements with the default of `T`, and warn; reject a longer one. A length known only at run time follows the same rule, with a catchable error instead of a diagnostic. Verify natively and interpreted.
 - [x] 8.63 Report out-of-range bounds of a string slice as the collections specification requires, together with 8.30.
 - [ ] 8.64 Put a space between a binary operator and a parenthesis in `zirk format`, and reformat the corpus and the documentation once the other branches are merged.
 - [x] 8.65 Print a class that refers to itself without exhausting the compiler's stack; end the text at a value already being printed.
@@ -139,7 +139,7 @@ Every implementation task includes a regression test that fails without the chan
 - [x] 8.77 Make collection `clone()` match the documented independent logical copy.
 - [x] 8.78 Check and build the project's entry when `zirk check` and `zirk build` are given no source file, as `zirk run` does.
 - [x] 8.79 Compile methods with type parameters of their own in generic classes, and default methods of generic traits, once per instantiation.
-- [ ] 8.80 Make a collection operation throw what its callback declares, at the call that receives the callback; verify every operation that takes a function, in both engines.
+- [x] 8.80 Make a collection operation throw what its callback declares, at the call that receives the callback; verify every operation that takes a function, in both engines.
 - [x] 8.81 Give the same binary for the same source: walk no unordered table while lowering; verify by compiling several programs three times.
 - [x] 8.82 Start the debugger at the entry file's top-level statements, with their locals.
 - [x] 8.83 Keep the cost of a concurrent task independent of how many are alive; verify 100,000 tasks in batches of 1,000.
@@ -168,11 +168,11 @@ Every implementation task includes a regression test that fails without the chan
 
 ## 12. Pipe
 
-- [ ] 12.1 Deliver `|>` in the parser, checker, formatter, and engines; verify precedence, single evaluation, and named arguments.
+- [x] 12.1 Deliver `|>` in the parser, checker, formatter, and engines; verify precedence, single evaluation, and named arguments.
 
 ## 13. Partial areas
 
-- [ ] 13.1 Add range formatting to the formatter and LSP; verify that text outside the range is unchanged.
+- [x] 13.1 Add range formatting to the formatter and LSP; verify that text outside the range is unchanged.
 
 ## 14. Consolidation and publication
 

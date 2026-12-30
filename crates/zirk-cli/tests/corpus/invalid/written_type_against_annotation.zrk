@@ -1,0 +1,5 @@
+// Written type arguments are not replaced by the ones the context expects.
+fn main(): Void {
+    inmut values: List<Int64> = List<Int32>();
+}
+main();

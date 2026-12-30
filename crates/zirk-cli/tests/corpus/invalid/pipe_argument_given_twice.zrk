@@ -1,0 +1,9 @@
+fn scale(value: Int32, factor: Int32): Int32 {
+    return value * factor;
+}
+
+fn main(): Void {
+    inmut scaled = 2 |> scale(value: 3);
+}
+
+main();

@@ -240,6 +240,24 @@ fn formatting_edit(name: &str, text: &str) -> Option<TextEdit> {
     })
 }
 
+/// Builds the edit of `textDocument/rangeFormatting`: the statements and
+/// declarations the range touches, and nothing else.
+fn range_formatting_edit(name: &str, text: &str, range: Range) -> Option<TextEdit> {
+    let file = zirk_diagnostics::SourceFile::new(name.to_owned(), text.to_owned());
+    let offset =
+        |position: Position| file.offset_at_utf16(position.line, position.character) as usize;
+    let edit =
+        zirk_format::format_range(name, text, offset(range.start)..offset(range.end)).ok()??;
+    let position = |offset: usize| {
+        let (line, character) = file.line_column_utf16(offset as u32);
+        Position::new(line, character)
+    };
+    Some(TextEdit {
+        range: Range::new(position(edit.range.start), position(edit.range.end)),
+        new_text: edit.text,
+    })
+}
+
 #[derive(Clone)]
 struct ReferenceExpectation {
     source_path: String,
@@ -2562,6 +2580,7 @@ impl LanguageServer for Backend {
                     InlayHintOptions::default(),
                 ))),
                 document_formatting_provider: Some(OneOf::Left(true)),
+                document_range_formatting_provider: Some(OneOf::Left(true)),
                 definition_provider: Some(OneOf::Left(true)),
                 type_definition_provider: Some(TypeDefinitionProviderCapability::Simple(true)),
                 references_provider: Some(OneOf::Left(true)),
@@ -3555,6 +3574,26 @@ impl LanguageServer for Backend {
 
         Ok(formatting_edit(&name, &text).map(|edit| vec![edit]))
     }
+
+    async fn range_formatting(
+        &self,
+        params: DocumentRangeFormattingParams,
+    ) -> RpcResult<Option<Vec<TextEdit>>> {
+        let uri = &params.text_document.uri;
+        let (name, text) = {
+            let state = self.state.lock().unwrap();
+            let Some(document) = state.documents.get(uri) else {
+                return Ok(None);
+            };
+            let name = uri
+                .to_file_path()
+                .map(|path| path.display().to_string())
+                .unwrap_or_else(|_| uri.to_string());
+            (name, document.text.clone())
+        };
+
+        Ok(range_formatting_edit(&name, &text, params.range).map(|edit| vec![edit]))
+    }
 }
 
 /// Builds the `(service, socket)` pair `main` serves over stdio.
@@ -4070,6 +4109,19 @@ mod tests {
             .await
             .expect("the standalone semantic snapshot is cached");
         assert!(Arc::ptr_eq(&standalone, &cached));
+    }
+
+    #[test]
+    fn range_formatting_edits_only_the_lines_of_the_touched_statements() {
+        let text = "fn main(): Void {\n  one(  \"😀\" );\n  two(  );\n}\n";
+        let at = Range::new(Position::new(1, 10), Position::new(1, 12));
+        let edit = range_formatting_edit("memory.zrk", text, at).expect("an edit");
+        assert_eq!(
+            edit.range,
+            Range::new(Position::new(1, 0), Position::new(2, 0))
+        );
+        assert_eq!(edit.new_text, "    one(\"😀\");\n");
+        assert!(range_formatting_edit("broken.zrk", "fn main(: Void {\n", at).is_none());
     }
 
     #[test]
@@ -5664,6 +5716,47 @@ mod tests {
             tower_lsp::jsonrpc::ErrorCode::RequestCancelled
         );
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_piped_value_takes_the_first_parameter_in_hints_and_signature_help() {
+        let path = scratch("piped-call-signature").join("main.zrk");
+        let source = "fn add(value: Int32, extra: Int32): Int32 { return value + extra; }\n\
+                      fn main(): Void { inmut total = 1 |> add(2); }\n";
+        fs::write(&path, source).unwrap();
+        let analysis = analyze(&path, source);
+        let frontend = analysis
+            .frontend
+            .as_ref()
+            .expect("a piped call checks like any call");
+        let query = IdeSnapshot::new(1, &frontend.sources, &frontend.checked.semantic_index);
+        let offset = source.find("add(2)").unwrap() as u32 + "add(".len() as u32;
+        let (line, character) = frontend.sources.entry().line_column_utf16(offset);
+        let position = IdePosition { line, character };
+
+        let help = query
+            .signature_help(FileId::ENTRY, position)
+            .expect("signature help inside a piped call");
+        assert_eq!(help.active_parameter, 1);
+
+        let hints = query.parameter_hints(
+            FileId::ENTRY,
+            zirk_ide::TextRange {
+                start: IdePosition {
+                    line: 0,
+                    character: 0,
+                },
+                end: IdePosition {
+                    line: 2,
+                    character: 0,
+                },
+            },
+        );
+        let labels = hints
+            .iter()
+            .map(|hint| hint.label.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(labels, ["extra:"]);
     }
 
     #[test]

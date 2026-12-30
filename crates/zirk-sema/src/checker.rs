@@ -27,6 +27,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 mod contract_defaults;
 mod equality;
+mod explicit_type_args;
 mod failure_text;
 mod loop_flow;
 mod native_memory;
@@ -2901,6 +2902,9 @@ struct Checker<'a> {
     generic_call_substitutions: HashMap<Span, GenericCallInfo>,
     /// `==`/`!=` sites over type parameters, checked per instantiation.
     obligations: Vec<(Span, Type, equality::Need)>,
+    /// The spans of the call being checked and of its callee, when `|>`
+    /// wrote it.
+    piped_call: Option<(Span, Span)>,
     /// See [`CheckedProgram::pipeline_calls`].
     pipeline_calls: HashMap<Span, String>,
     iterable_adapters: HashMap<Span, Span>,
@@ -4144,6 +4148,7 @@ impl<'a> Checker<'a> {
             protected_effect_seeds: HashMap::new(),
             generic_call_substitutions: HashMap::new(),
             obligations: Vec::new(),
+            piped_call: None,
             pipeline_calls: HashMap::new(),
             iterable_adapters: HashMap::new(),
             pipeline_intrinsics: HashSet::new(),
@@ -4526,6 +4531,18 @@ impl<'a> Checker<'a> {
             .at(self.sources.location(span))
             .with_snippet(self.sources.snippet(span))
             .with_cause(cause);
+        let piped = self
+            .piped_call
+            .is_some_and(|(call, callee)| span == call || span == callee);
+        let help = if piped {
+            let note = "`|>` passes its left side as the first argument of this call";
+            Some(match help {
+                Some(help) => format!("{help}; {note}"),
+                None => note.to_string(),
+            })
+        } else {
+            help
+        };
         if let Some(help) = help {
             d = d.with_help(help);
         }
@@ -24398,6 +24415,9 @@ impl<'a> Checker<'a> {
         // unless something explicitly sets it again first. See
         // `expected_type`'s own doc comment for why that matters.
         let mut expected = self.expected_type.take();
+        if !self.iterable_adapters.is_empty() {
+            self.forget_adapter(expr.span());
+        }
         let expects_literal = expected.is_some_and(|ty| {
             matches!(ty.without_null().base, Base::Singleton(_) | Base::Union(_))
         });
@@ -26798,7 +26818,10 @@ impl<'a> Checker<'a> {
                 CollectionElement::Spread(s) => {
                     let item_ty = self.check_expr(&s.expr);
                     match self.element_type_of(item_ty) {
-                        Some(spread_element) => spread_element,
+                        Some(spread_element) => {
+                            self.prepare_spread(item_ty, spread_element, s.expr.span());
+                            spread_element
+                        }
                         None => {
                             let found = self.name(item_ty);
                             self.error(
@@ -33820,7 +33843,11 @@ impl<'a> Checker<'a> {
         if !arg.is_spread {
             return self.range_element_type(checked).unwrap_or(checked);
         }
-        self.element_type_of(checked).unwrap_or_else(|| {
+        if let Some(element) = self.element_type_of(checked) {
+            self.prepare_spread(checked, element, arg.value.span());
+            return element;
+        }
+        {
             let found = self.name(checked);
             self.error(
                 codes::NOT_ITERABLE,
@@ -33830,7 +33857,7 @@ impl<'a> Checker<'a> {
                 None,
             );
             Type::UNKNOWN
-        })
+        }
     }
 
     /// `Array<T>(capacity)` — the element type is taken from the expected
@@ -37551,7 +37578,21 @@ impl<'a> Checker<'a> {
 
     #[allow(clippy::nonminimal_bool)]
     fn check_call(&mut self, expr: &CallExpr, expected: Option<Type>) -> Type {
+        // Only `|>` writes an argument before the callee it goes to.
+        let piped = expr
+            .args
+            .first()
+            .is_some_and(|argument| argument.span.end <= expr.callee.span().start)
+            .then(|| (expr.span, expr.callee.span()));
+        let enclosing = std::mem::replace(&mut self.piped_call, piped);
+        let ty = self.check_written_call(expr, expected);
+        self.piped_call = enclosing;
+        ty
+    }
+
+    fn check_written_call(&mut self, expr: &CallExpr, expected: Option<Type>) -> Type {
         self.record_pipeline_intrinsic(expr);
+        let expected = self.written_construction_type(expr).or(expected);
         if let Some(ty) = self.check_testing_call(expr) {
             return ty;
         }
@@ -40616,6 +40657,7 @@ impl<'a> Checker<'a> {
                 };
                 match self.element_type_of(*actual) {
                     Some(element) => {
+                        self.prepare_spread(*actual, element, arg.value.span());
                         let expected = fn_type.params[variadic_index];
                         self.expect_assignable(
                             expected,
@@ -42408,6 +42450,7 @@ impl<'a> Checker<'a> {
                     );
                     continue;
                 };
+                self.prepare_spread(ty, element, arg.value.span());
                 if arg.name.is_some() {
                     self.error(
                         codes::WRONG_ARGUMENT_COUNT,
