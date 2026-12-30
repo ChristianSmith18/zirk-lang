@@ -269,8 +269,9 @@ impl Checker<'_> {
             .iter()
             .map(|parameter| self.substitute(parameter.ty, &substitution))
             .collect();
-        // At an empty span of its own, where the source has no call.
-        let call = Span::in_file(span.file, span.start, span.start);
+        // Offsets the other way round: no node of the source has such a span,
+        // and two expressions never share one.
+        let call = Span::in_file(span.file, span.end, span.start);
         self.generic_call_substitutions.insert(
             call,
             GenericCallInfo {
@@ -285,6 +286,15 @@ impl Checker<'_> {
         self.record_generic_owner(call);
         self.iterable_adapters.insert(span, call);
         true
+    }
+
+    /// Drops the adapter of the expression at `span`, which is about to be
+    /// checked again: only what the last check needs stays.
+    pub(super) fn forget_adapter(&mut self, span: Span) {
+        if let Some(call) = self.iterable_adapters.remove(&span) {
+            self.generic_call_substitutions.remove(&call);
+            self.generic_call_owners.remove(&call);
+        }
     }
 
     /// Notes the generic function whose body holds the call at `span`.

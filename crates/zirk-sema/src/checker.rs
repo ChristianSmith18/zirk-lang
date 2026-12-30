@@ -24266,6 +24266,9 @@ impl<'a> Checker<'a> {
         // unless something explicitly sets it again first. See
         // `expected_type`'s own doc comment for why that matters.
         let mut expected = self.expected_type.take();
+        if !self.iterable_adapters.is_empty() {
+            self.forget_adapter(expr.span());
+        }
         let expects_literal = expected.is_some_and(|ty| {
             matches!(ty.without_null().base, Base::Singleton(_) | Base::Union(_))
         });
