@@ -30,6 +30,9 @@ pub struct Type {
     /// construct this marker; it is reserved for compiler-owned scoped APIs.
     /// Keeping it in type identity makes compatibility invariant in scope.
     pub(crate) borrowed_scope: Option<ScopeId>,
+    /// The `n` of a declared `T[n]`; `None` for an array of any length. The
+    /// value is the same array either way, so only a declared position asks.
+    pub length: Option<u32>,
 }
 
 /// Identity of one lexical scope, allocated monotonically by `Scopes`.
@@ -546,6 +549,21 @@ impl Type {
             base,
             nullable: false,
             borrowed_scope: None,
+            length: None,
+        }
+    }
+
+    /// Whether a value of `actual` already has the length `self` declares.
+    pub fn keeps_length(self, actual: Type) -> bool {
+        self.length.is_none() || self.length == actual.length
+    }
+
+    /// The type of an array of any length, which a value taken into an
+    /// inferred position has.
+    pub const fn without_length(self) -> Self {
+        Self {
+            length: None,
+            ..self
         }
     }
 
@@ -555,6 +573,7 @@ impl Type {
             base: self.base,
             nullable: true,
             borrowed_scope: self.borrowed_scope,
+            length: self.length,
         }
     }
 
@@ -564,6 +583,7 @@ impl Type {
             base: self.base,
             nullable: false,
             borrowed_scope: self.borrowed_scope,
+            length: self.length,
         }
     }
 
@@ -606,6 +626,14 @@ impl Type {
     /// `Unknown` is compatible with everything, to avoid cascading errors.
     pub fn accepts(self, other: Type) -> bool {
         if self.borrowed_scope != other.borrowed_scope {
+            return false;
+        }
+        // An array of another or of an unknown length is not yet a `T[n]`:
+        // whoever takes it into one has to fill or check it.
+        if matches!(self.base, Base::Array(_))
+            && self.base == other.base
+            && !self.keeps_length(other)
+        {
             return false;
         }
         if self.is_unknown() || other.is_unknown() {
@@ -755,6 +783,7 @@ impl Type {
                 base: Base::Dynamic,
                 nullable: self.nullable || other.nullable,
                 borrowed_scope: self.borrowed_scope,
+                length: None,
             });
         }
 
@@ -776,6 +805,7 @@ impl Type {
                 base: Base::Object,
                 nullable: self.nullable || other.nullable,
                 borrowed_scope: self.borrowed_scope,
+                length: None,
             });
         }
 
@@ -787,6 +817,11 @@ impl Type {
             base: self.base,
             nullable: self.nullable || other.nullable,
             borrowed_scope: self.borrowed_scope,
+            length: if self.length == other.length {
+                self.length
+            } else {
+                None
+            },
         })
     }
 
@@ -979,7 +1014,10 @@ pub fn describe(ty: Type, names: &dyn TypeNames) -> String {
         ),
         Base::Pin(id) => format!("Pin<{}>", describe(names.pin_element(id), names)),
         Base::Tuple(id) => names.tuple_name(id),
-        Base::Array(id) => format!("Array<{}>", describe(names.array_element(id), names)),
+        Base::Array(id) => match ty.length {
+            Some(length) => format!("{}[{length}]", describe(names.array_element(id), names)),
+            None => format!("Array<{}>", describe(names.array_element(id), names)),
+        },
         Base::List(id) => format!("List<{}>", describe(names.list_element(id), names)),
         Base::Deque(id) => format!("Deque<{}>", describe(names.deque_element(id), names)),
         Base::Queue(id) => format!("Queue<{}>", describe(names.queue_element(id), names)),

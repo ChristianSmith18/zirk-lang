@@ -5,8 +5,9 @@ make that length part of the visible type or declaration contract. They suit
 protocol fields, native layout, SIMD-adjacent data, and algorithms requiring
 exact dimensions.
 
-Unlike a dynamic collection, it cannot grow. A size mismatch is meant to be a
-compile-time error when statically known; the compiler does not check it yet.
+Unlike a dynamic collection, it cannot grow. `T[n]` is a type that knows its
+length, so `Int32[3]` and `Int32[4]` are different types, and both are accepted
+where an array of any length, `Array<T>`, is asked for.
 
 ```zirk
 mut bytes: UInt8[16];
@@ -19,19 +20,62 @@ length.
 
 Fixed size does not waive bounds checking in safe code.
 
-## API
+## Taking an array as `T[n]`
 
-`T[N]` is the canonical explicit-size form of the same fixed array — the size is
-part of the visible type/declaration contract (`Array<T, N>` equivalent).
-Size mismatches are not yet diagnosed. Fixed size does not waive bounds
-checking. The member surface is the `Array<T>` table on the
-[Arrays](01-arrays.md) page.
+The same rule applies wherever a value meets a declared `T[n]`: a binding, an
+assignment, an argument, a return, a field, an element of another collection or
+of a tuple, an enum payload, a type argument, and `as`.
+
+| The array has | What happens |
+|---|---|
+| `n` elements | it is shared, as any array assignment is |
+| fewer | a **new** array of `n` elements: the ones given, then the default of `T` |
+| more | an error |
+
+The source is not changed, and writes to the new array are not seen through it.
+
+Where the compiler knows the length, as with a literal or another `T[m]`, a
+shorter array is reported with the warning `W0498` and a longer one does not
+compile. For an array of unknown length, such as an `Array<T>`, a shorter one is
+filled silently and a longer one raises `IndexOutOfBoundsError`, naming both
+lengths. No declaration is needed for it, as for an index.
 
 ```zirk
-fn checksum(bytes: UInt8[16]): UInt32 { ... }
-mut header: UInt8[16] = ...;
-checksum(header);               // valid
+import { println } from std.io::stdout;
+
+fn total(values: Int32[3]): Int32 {
+    return values[0] + values[1] + values[2];
+}
+
+fn main(): Void {
+    inmut two: Array<Int32> = [1, 2];
+    println(total(two)); // 3: taken as [1, 2, 0]
+    println(two.length); // 2: the source is not changed
+
+    inmut four: Array<Int32> = [1, 2, 3, 4];
+    try {
+        total(four);
+    } catch IndexOutOfBoundsError(error) {
+        println(error.message());
+    }
+}
+
+main();
 ```
+
+A type with no default value, such as a class, leaves nothing to fill with, so a
+shorter array is an error. The same holds for a `T[n]` whose `T` is a type
+parameter at the place the compiler checks it.
+
+A position whose array could later be changed through another name takes no new
+array. A `List<Int32[3]>` is not accepted as a `List<Int32[4]>` or as a
+`List<Array<Int32>>`, and a function value may not ask for a length that its
+declared type does not promise.
+
+Comparing arrays of different lengths with `==` is allowed and is `false`. The
+result of a slice, `map`, or `filter` is an array of any length. Fixed size does
+not waive bounds checking. The members are those of the `Array<T>` table on the
+[Arrays](01-arrays.md) page.
 
 ---
 

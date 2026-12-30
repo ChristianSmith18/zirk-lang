@@ -1345,6 +1345,12 @@ pub struct CheckedProgram {
     /// Expressions whose value is wrapped as an `Iterable<T>`, with the span
     /// the call that wraps it is recorded at.
     pub iterable_adapters: HashMap<Span, Span>,
+    /// Whether any type names a `T[n]`, which keeps apart types that the
+    /// program lays out alike.
+    pub has_fixed_lengths: bool,
+    /// Arrays taken into a position declared `T[n]`, by the span of the
+    /// expression: the value is `n`.
+    pub array_fits: HashMap<Span, u32>,
     /// Calls inside the bundled pipeline that lowering replaces.
     pub pipeline_intrinsics: HashSet<Span>,
     /// The resolved type of each `match` scrutinee, keyed by the match's span.
@@ -1626,6 +1632,89 @@ impl CheckedProgram {
     /// IDE clients use this for concrete types inferred at generic call sites;
     /// keeping the renderer here ensures names for enums, classes, aliases,
     /// and nested generic containers match compiler diagnostics.
+    /// Whether two types are the same but for the lengths of `T[n]` anywhere
+    /// in them, which makes no difference to how a value is laid out.
+    pub fn same_shape(&self, left: Type, right: Type) -> bool {
+        if left.nullable != right.nullable || left.borrowed_scope != right.borrowed_scope {
+            return false;
+        }
+        if left.base == right.base {
+            return true;
+        }
+        let same = |a: Option<&Type>, b: Option<&Type>| matches!((a, b), (Some(&a), Some(&b)) if self.same_shape(a, b));
+        let all = |a: &[Type], b: &[Type]| {
+            a.len() == b.len() && a.iter().zip(b).all(|(&a, &b)| self.same_shape(a, b))
+        };
+        let at =
+            |table: &[Type], a: u32, b: u32| same(table.get(a as usize), table.get(b as usize));
+        match (left.base, right.base) {
+            (Base::Array(a), Base::Array(b)) => at(&self.array_types, a, b),
+            (Base::List(a), Base::List(b))
+            | (Base::Deque(a), Base::Deque(b))
+            | (Base::Queue(a), Base::Queue(b))
+            | (Base::Stack(a), Base::Stack(b))
+            | (Base::PriorityQueue(a), Base::PriorityQueue(b)) => at(&self.list_types, a, b),
+            (Base::Set(a), Base::Set(b)) => at(&self.set_types, a, b),
+            (Base::Range(a), Base::Range(b)) => at(&self.range_types, a, b),
+            (Base::Map(a), Base::Map(b)) => {
+                let (a, b) = (&self.map_types[a as usize], &self.map_types[b as usize]);
+                self.same_shape(a.key, b.key) && self.same_shape(a.value, b.value)
+            }
+            (Base::Tuple(a), Base::Tuple(b)) => all(
+                &self.tuple_types[a as usize].elements,
+                &self.tuple_types[b as usize].elements,
+            ),
+            (Base::Instance(a), Base::Instance(b)) => {
+                let a = &self.generic_instances[a as usize];
+                let b = &self.generic_instances[b as usize];
+                a.class == b.class && all(&a.args, &b.args)
+            }
+            (Base::ContractInstance(a), Base::ContractInstance(b)) => {
+                let a = &self.contract_instances[a as usize];
+                let b = &self.contract_instances[b as usize];
+                a.contract == b.contract && all(&a.args, &b.args)
+            }
+            (Base::EnumInstance(a), Base::EnumInstance(b)) => {
+                let a = &self.enum_instances[a as usize];
+                let b = &self.enum_instances[b as usize];
+                a.enum_id == b.enum_id && all(&a.args, &b.args)
+            }
+            _ => false,
+        }
+    }
+
+    /// The first interned type with the shape of `base`, so that types which
+    /// differ only in a length are one type once lowered.
+    pub fn first_of_shape(&self, base: Base) -> Base {
+        if !self.has_fixed_lengths {
+            return base;
+        }
+        let first = |count: usize, make: fn(u32) -> Base| {
+            (0..count as u32)
+                .map(make)
+                .find(|&candidate| self.same_shape(Type::of(candidate), Type::of(base)))
+                .unwrap_or(base)
+        };
+        match base {
+            Base::Array(_) => first(self.array_types.len(), Base::Array),
+            Base::List(_) => first(self.list_types.len(), Base::List),
+            Base::Deque(_) => first(self.list_types.len(), Base::Deque),
+            Base::Queue(_) => first(self.list_types.len(), Base::Queue),
+            Base::Stack(_) => first(self.list_types.len(), Base::Stack),
+            Base::PriorityQueue(_) => first(self.list_types.len(), Base::PriorityQueue),
+            Base::Set(_) => first(self.set_types.len(), Base::Set),
+            Base::Range(_) => first(self.range_types.len(), Base::Range),
+            Base::Map(_) => first(self.map_types.len(), Base::Map),
+            Base::Tuple(_) => first(self.tuple_types.len(), Base::Tuple),
+            Base::Instance(_) => first(self.generic_instances.len(), Base::Instance),
+            Base::ContractInstance(_) => {
+                first(self.contract_instances.len(), Base::ContractInstance)
+            }
+            Base::EnumInstance(_) => first(self.enum_instances.len(), Base::EnumInstance),
+            _ => base,
+        }
+    }
+
     pub fn describe_type(&self, ty: Type) -> String {
         describe(
             ty,
@@ -2789,6 +2878,8 @@ struct Checker<'a> {
     current_open_template_parameter: Option<Span>,
     /// Type parameters a call gave a nullable argument for by writing it.
     written_nullable_params: HashSet<u32>,
+    /// The type parameters of the call being checked that it wrote out.
+    written_params: HashSet<u32>,
     failed_open_template_calls: HashSet<Span>,
     deferred_keyof_constraints: HashMap<u32, Vec<u32>>,
     deferred_indexed_accesses: HashMap<u32, (Type, u32, Span)>,
@@ -2908,6 +2999,11 @@ struct Checker<'a> {
     /// See [`CheckedProgram::pipeline_calls`].
     pipeline_calls: HashMap<Span, String>,
     iterable_adapters: HashMap<Span, Span>,
+    array_fits: HashMap<Span, u32>,
+    has_fixed_lengths: bool,
+    /// How many elements each array literal writes, where those are all of
+    /// its elements.
+    counted_literals: HashMap<Span, u32>,
     /// See [`CheckedProgram::pipeline_intrinsics`].
     pipeline_intrinsics: HashSet<Span>,
     /// Generic template that owns each nested generic call. Retained through
@@ -4069,6 +4165,7 @@ impl<'a> Checker<'a> {
             open_template_patterns: HashMap::new(),
             current_open_template_parameter: None,
             written_nullable_params: HashSet::new(),
+            written_params: HashSet::new(),
             failed_open_template_calls: HashSet::new(),
             deferred_keyof_constraints: HashMap::new(),
             deferred_indexed_accesses: HashMap::new(),
@@ -4146,6 +4243,9 @@ impl<'a> Checker<'a> {
             piped_call: None,
             pipeline_calls: HashMap::new(),
             iterable_adapters: HashMap::new(),
+            array_fits: HashMap::new(),
+            has_fixed_lengths: false,
+            counted_literals: HashMap::new(),
             pipeline_intrinsics: HashSet::new(),
             generic_call_owners: HashMap::new(),
             ambiguous_imports: HashMap::new(),
@@ -5387,6 +5487,8 @@ impl<'a> Checker<'a> {
             generic_call_substitutions: self.generic_call_substitutions,
             pipeline_calls: self.pipeline_calls,
             iterable_adapters: self.iterable_adapters,
+            array_fits: self.array_fits,
+            has_fixed_lengths: self.has_fixed_lengths,
             pipeline_intrinsics: self.pipeline_intrinsics,
             type_params: self.type_params,
             generic_instances: self.generic_instances,
@@ -13308,6 +13410,14 @@ impl<'a> Checker<'a> {
                 .get(parameter_id as usize)
                 .map(|parameter| parameter.variance)
                 .unwrap_or(Variance::Invariant);
+            let same_lengths = match variance {
+                Variance::Out => expected_arg.keeps_length(actual_arg),
+                Variance::In => actual_arg.keeps_length(expected_arg),
+                Variance::Invariant => expected_arg.length == actual_arg.length,
+            };
+            if !same_lengths {
+                return Ok(false);
+            }
             let compatible = match variance {
                 Variance::Out => {
                     self.assignable_relation_inner(expected_arg, actual_arg, budget, active)?
@@ -13365,10 +13475,22 @@ impl<'a> Checker<'a> {
         }
         // Function inputs are contravariant: an implementation must accept
         // every input promised by the target. Results are covariant.
+        // A call through the target type cannot fill an array, so no length
+        // may be asked for that the target does not already promise.
         for (expected_param, actual_param) in expected.params.iter().zip(&actual.params) {
-            if !self.assignable_relation_inner(*actual_param, *expected_param, budget, active)? {
+            if !actual_param.keeps_length(*expected_param)
+                || !self.assignable_relation_inner(
+                    *actual_param,
+                    *expected_param,
+                    budget,
+                    active,
+                )?
+            {
                 return Ok(false);
             }
+        }
+        if !expected.returns.keeps_length(actual.returns) {
+            return Ok(false);
         }
         self.assignable_relation_inner(expected.returns, actual.returns, budget, active)
     }
@@ -15195,6 +15317,7 @@ impl<'a> Checker<'a> {
             base,
             nullable,
             borrowed_scope: None,
+            length: None,
         }
     }
 
@@ -15891,6 +16014,7 @@ impl<'a> Checker<'a> {
             base,
             nullable,
             borrowed_scope: None,
+            length: None,
         }
     }
 
@@ -16127,6 +16251,7 @@ impl<'a> Checker<'a> {
             base,
             nullable,
             borrowed_scope: None,
+            length: None,
         }
     }
 
@@ -16187,6 +16312,7 @@ impl<'a> Checker<'a> {
                 base: members[0],
                 nullable,
                 borrowed_scope,
+                length: None,
             },
             _ => {
                 let before = self.intersections.len();
@@ -16202,6 +16328,7 @@ impl<'a> Checker<'a> {
                     base: Base::Intersection(id),
                     nullable,
                     borrowed_scope,
+                    length: None,
                 }
             }
         }
@@ -16881,7 +17008,15 @@ impl<'a> Checker<'a> {
         }
         let element = self.resolve_type(&reference.arguments[0]);
         let id = self.intern_array_type(element);
-        Type::of(Base::Array(id))
+        let length = reference
+            .fixed_size
+            .as_ref()
+            .and_then(|size| u32::try_from(size.value).ok());
+        self.has_fixed_lengths |= length.is_some();
+        Type {
+            length,
+            ..Type::of(Base::Array(id))
+        }
     }
 
     /// `List<T>`: resolves `T` and interns it.
@@ -19455,6 +19590,7 @@ impl<'a> Checker<'a> {
             base,
             nullable: ty.nullable,
             borrowed_scope: ty.borrowed_scope,
+            length: ty.length,
         }
     }
 
@@ -24377,6 +24513,30 @@ impl<'a> Checker<'a> {
     // --- Expressions ------------------------------------------------------
 
     fn check_expr(&mut self, expr: &Expr) -> Type {
+        let declared = self
+            .expected_type
+            .filter(|expected| expected.length.is_some());
+        let actual = self.check_expr_as_written(expr);
+        // An array written where `T[n]` is declared takes that length here, so
+        // that every position that names what it expects does the same.
+        let Some(declared) = declared else {
+            return actual;
+        };
+        match declared.length {
+            Some(length)
+                if matches!(declared.base, Base::Array(_))
+                    && declared.base == actual.base
+                    && declared.borrowed_scope == actual.borrowed_scope
+                    && (declared.nullable || !actual.nullable) =>
+            {
+                self.fit_array(declared, length, actual, expr.span());
+                declared
+            }
+            _ => actual,
+        }
+    }
+
+    fn check_expr_as_written(&mut self, expr: &Expr) -> Type {
         if self.is_cancelled() {
             return Type::of(Base::Never);
         }
@@ -24388,6 +24548,9 @@ impl<'a> Checker<'a> {
         let mut expected = self.expected_type.take();
         if !self.iterable_adapters.is_empty() {
             self.forget_adapter(expr.span());
+        }
+        if !self.array_fits.is_empty() {
+            self.array_fits.remove(&expr.span());
         }
         let expects_literal = expected.is_some_and(|ty| {
             matches!(ty.without_null().base, Base::Singleton(_) | Base::Union(_))
@@ -24966,6 +25129,14 @@ impl<'a> Checker<'a> {
 
         if actual.is_unknown() || target.is_unknown() {
             return target;
+        }
+
+        // `as T[n]` takes the array there like any declared position.
+        if let Some(length) = target.length
+            && matches!(target.base, Base::Array(_))
+            && target.base == actual.base
+        {
+            self.fit_array(target, length, actual, expr.expr.span());
         }
 
         if matches!(
@@ -25874,7 +26045,7 @@ impl<'a> Checker<'a> {
             && matches!(&*expr.operand, Expr::Float(_) | Expr::Int(_))
             && let Some(hint) = expected
         {
-            self.expected_type = Some(hint);
+            self.expected_type = Some(hint.without_length());
         }
         let operand = self.check_expr(&expr.operand);
         let operand = if is_borrowed_scalar_value(operand) {
@@ -26018,7 +26189,7 @@ impl<'a> Checker<'a> {
             && let Some(hint) = numeric_hint(right)
             && left != hint
         {
-            self.expected_type = Some(hint);
+            self.expected_type = Some(hint.without_length());
             left = self.check_expr(&expr.left);
         }
         let left = if is_borrowed_scalar_value(left) {
@@ -26078,6 +26249,8 @@ impl<'a> Checker<'a> {
             // `is` asks about identity, so it needs types with identity and
             // nothing else: no contract, no structure, no content.
             Is => {
+                // Identity and equality do not ask for a length.
+                let (left, right) = (left.without_length(), right.without_length());
                 if let Some(target) = self.type_test_targets.get(&expr.span).copied() {
                     self.check_type_test(left, target, expr);
                     return Type::BOOLEAN;
@@ -26137,6 +26310,8 @@ impl<'a> Checker<'a> {
             }
 
             Eq | NotEq => {
+                // Identity and equality do not ask for a length.
+                let (left, right) = (left.without_length(), right.without_length());
                 let null_check = left.base == Base::Null || right.base == Base::Null;
                 if !null_check {
                     let literals = [
@@ -26777,6 +26952,8 @@ impl<'a> Checker<'a> {
             None => (false, None),
         };
         let mut element = expected_element.unwrap_or(Type::UNKNOWN);
+        // How many elements are written, where that is how many there are.
+        let mut counted = u32::try_from(literal.elements.len()).ok();
         for item in &literal.elements {
             if let Some(expected_element) = expected_element {
                 self.expected_type = Some(expected_element);
@@ -26784,9 +26961,13 @@ impl<'a> Checker<'a> {
             let item_element = match item {
                 CollectionElement::Scalar(expr) => {
                     let item_ty = self.check_expr(expr);
+                    if self.range_element_type(item_ty).is_some() {
+                        counted = None;
+                    }
                     self.range_element_type(item_ty).unwrap_or(item_ty)
                 }
                 CollectionElement::Spread(s) => {
+                    counted = None;
                     let item_ty = self.check_expr(&s.expr);
                     match self.element_type_of(item_ty) {
                         Some(spread_element) => {
@@ -26814,7 +26995,28 @@ impl<'a> Checker<'a> {
                 && matches!(element.base, Base::Union(_))
                 && matches!(self.assignable_relation(element, item_element), Ok(true));
             if element.is_unknown() {
-                element = item_element;
+                // An inferred element type takes arrays of any length.
+                element = item_element.without_length();
+            } else if element.length.is_some()
+                && element.base == item_element.base
+                && (element.nullable || !item_element.nullable)
+            {
+                match item {
+                    CollectionElement::Scalar(expr) => {
+                        self.expect_assignable(element, item_element, expr.span(), "element");
+                    }
+                    CollectionElement::Spread(spread) if !element.keeps_length(item_element) => {
+                        let wanted = self.name(element);
+                        self.error(
+                            codes::TYPE_MISMATCH,
+                            spread.span,
+                            format!("spread elements are not known to be `{wanted}`"),
+                            "their length cannot be adjusted while they are spread",
+                            None,
+                        );
+                    }
+                    CollectionElement::Spread(_) => {}
+                }
             } else if !item_element.is_unknown() && !union_member && !element.accepts(item_element)
             {
                 let found = self.name(item_element);
@@ -26831,7 +27033,16 @@ impl<'a> Checker<'a> {
         if list {
             Type::of(Base::List(self.intern_list_type(element)))
         } else {
-            Type::of(Base::Array(self.intern_array_type(element)))
+            // Only where a length is asked for does a literal carry its own,
+            // so that `[1, 2]` alone stays an array of any length.
+            let length = expected.and_then(|expected| expected.length).and(counted);
+            if let Some(counted) = counted {
+                self.counted_literals.insert(literal.span, counted);
+            }
+            Type {
+                length,
+                ..Type::of(Base::Array(self.intern_array_type(element)))
+            }
         }
     }
 
@@ -26840,6 +27051,60 @@ impl<'a> Checker<'a> {
             return None;
         };
         self.range_types.get(id as usize).copied()
+    }
+
+    /// Takes an array into a position declared `T[length]`. A shorter one is
+    /// copied into a new array of that length, the rest holding the default of
+    /// `T`; a longer one is an error. Where the length of the source is not
+    /// known, the same happens as the program runs.
+    fn fit_array(&mut self, expected: Type, length: u32, actual: Type, span: Span) {
+        let Base::Array(id) = expected.base else {
+            return;
+        };
+        let written = self.counted_literals.get(&span).copied();
+        let literal = written.is_some();
+        let known = actual.length.or(written);
+        if let Some(found) = known
+            && found > length
+        {
+            let wanted = self.name(expected);
+            self.error(
+                codes::TYPE_MISMATCH,
+                span,
+                format!("an array of length {found} does not fit `{wanted}`"),
+                format!("`{wanted}` holds {length} elements"),
+                Some("remove the extra elements, or declare a longer array".into()),
+            );
+            return;
+        }
+        if let Some(found) = known
+            && found < length
+        {
+            let element = self.array_types[id as usize];
+            let wanted = self.name(expected);
+            if !element.has_default() && !element.is_unknown() {
+                let element = self.name(element);
+                self.error(
+                    codes::TYPE_MISMATCH,
+                    span,
+                    format!("an array of length {found} does not fit `{wanted}`"),
+                    format!("there is nothing to fill with: `{element}` has no default value"),
+                    Some(format!("give all {length} elements")),
+                );
+                return;
+            }
+            let into = if literal { "" } else { " of a new array" };
+            self.warning(
+                codes::ARRAY_FILLED_WITH_DEFAULTS,
+                span,
+                format!("an array of length {found} is taken as `{wanted}`"),
+                format!(
+                    "the lengths differ: {found} and {length}; the rest{into} is filled with default values"
+                ),
+                Some(format!("give all {length} elements")),
+            );
+        }
+        self.array_fits.insert(span, length);
     }
 
     /// `(a, b, ...)` — a tuple literal (roadmap Phase 3b).
@@ -26858,7 +27123,21 @@ impl<'a> Checker<'a> {
                 self.expected_type = Some(expected);
             }
             let ty = self.check_expr(expr);
-            elements.push(ty);
+            let declared = expected_elements
+                .as_ref()
+                .and_then(|v| v.get(index).copied());
+            elements.push(match declared {
+                Some(declared)
+                    if declared.length.is_some()
+                        && declared.base == ty.base
+                        && (declared.nullable || !ty.nullable) =>
+                {
+                    self.expect_assignable(declared, ty, expr.span(), "tuple element");
+                    declared
+                }
+                Some(_) => ty,
+                None => ty.without_length(),
+            });
         }
 
         if let Some(expected) = expected
@@ -29067,7 +29346,7 @@ impl<'a> Checker<'a> {
             }
             Pattern::Constant(expression) => {
                 let saved_expected = self.expected_type;
-                self.expected_type = Some(scrutinee.without_null());
+                self.expected_type = Some(scrutinee.without_null().without_length());
                 let _expression_type = self.check_expr(expression);
                 self.expected_type = saved_expected;
                 let ty = self.resolve_constant_pattern(expression, expression.span());
@@ -41108,6 +41387,7 @@ impl<'a> Checker<'a> {
         let name = signature.name.clone();
         // What `<T?>` allows belongs to this call alone.
         let outer_written = std::mem::take(&mut self.written_nullable_params);
+        let outer_all_written = std::mem::take(&mut self.written_params);
         if !expr.type_args.is_empty() {
             if signature.type_params.is_empty() {
                 self.error(
@@ -41132,6 +41412,7 @@ impl<'a> Checker<'a> {
             for (&type_param, type_arg) in signature.type_params.iter().zip(expr.type_args.iter()) {
                 let resolved = self.resolve_type(type_arg);
                 seed.insert(type_param, resolved);
+                self.written_params.insert(type_param);
                 if resolved.nullable {
                     self.written_nullable_params.insert(type_param);
                 }
@@ -41276,6 +41557,7 @@ impl<'a> Checker<'a> {
         }
 
         self.written_nullable_params = outer_written;
+        self.written_params = outer_all_written;
         (
             self.substitute(signature.returns, &substitution),
             substitution,
@@ -41310,6 +41592,19 @@ impl<'a> Checker<'a> {
                 // A written `<T?>` takes an argument that is present.
                 Some(&solved)
                     if self.written_nullable_params.contains(&id) && solved.accepts(actual) => {}
+                // Arrays that differ only in length agree on one of any
+                // length, unless the call wrote the type out.
+                Some(&solved)
+                    if self.written_params.contains(&id)
+                        && matches!(solved.base, Base::Array(_))
+                        && solved.base == actual.base => {}
+                Some(&solved)
+                    if !self.written_params.contains(&id)
+                        && solved.length != actual.length
+                        && solved.without_length() == actual.without_length() =>
+                {
+                    substitution.insert(id, solved.without_length());
+                }
                 Some(&solved) if solved != actual => {
                     let a = self.name(solved);
                     let b = self.name(actual);
@@ -42059,6 +42354,7 @@ impl<'a> Checker<'a> {
             base,
             nullable: ty.nullable,
             borrowed_scope: ty.borrowed_scope,
+            length: ty.length,
         }
     }
 
@@ -42555,6 +42851,15 @@ impl<'a> Checker<'a> {
     /// Checks that a value may be stored where a type is expected.
     fn expect_assignable(&mut self, expected: Type, actual: Type, span: Span, context: &str) {
         if self.decorator_expansion_mode && actual.base == Base::Dynamic {
+            return;
+        }
+        if let Some(length) = expected.length
+            && matches!(expected.base, Base::Array(_))
+            && expected.base == actual.base
+            && expected.borrowed_scope == actual.borrowed_scope
+            && (expected.nullable || !actual.nullable)
+        {
+            self.fit_array(expected, length, actual, span);
             return;
         }
         if let Some(&literal) = self.narrowed_literals.get(&span)

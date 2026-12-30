@@ -6114,7 +6114,7 @@ fn ir_type(
     enum_instance_base: u32,
     checked: &CheckedProgram,
 ) -> IrType {
-    let base = match ty.base {
+    let base = match checked.first_of_shape(ty.base) {
         Base::Void => IrType::Void,
         Base::Never => IrType::Never,
         Base::Int(width) => IrType::Int(ir_int_width(width)),
@@ -8193,7 +8193,7 @@ impl<'a> FunctionLowering<'a> {
                     .checked
                     .array_types
                     .iter()
-                    .position(|&t| t == element)
+                    .position(|&t| self.checked.same_shape(t, element))
                     .expect("the checker interned every Array<T> it type-checked")
                     as u32;
                 return Type::of(Base::Array(id));
@@ -8204,7 +8204,7 @@ impl<'a> FunctionLowering<'a> {
                     .checked
                     .list_types
                     .iter()
-                    .position(|&t| t == element)
+                    .position(|&t| self.checked.same_shape(t, element))
                     .unwrap_or_else(|| {
                         panic!(
                             "the checker did not intern List element {element:?}; available: {:?}",
@@ -8219,7 +8219,7 @@ impl<'a> FunctionLowering<'a> {
                     .checked
                     .list_types
                     .iter()
-                    .position(|&t| t == element)
+                    .position(|&t| self.checked.same_shape(t, element))
                     .expect("the checker interned every Deque<T> element type")
                     as u32;
                 return Type::of(Base::Deque(id));
@@ -8233,7 +8233,7 @@ impl<'a> FunctionLowering<'a> {
                     .checked
                     .list_types
                     .iter()
-                    .position(|&t| t == element)
+                    .position(|&t| self.checked.same_shape(t, element))
                     .expect("the checker interned every Queue/Stack element type")
                     as u32;
                 return Type::of(match reference.name.as_str() {
@@ -8252,7 +8252,10 @@ impl<'a> FunctionLowering<'a> {
                     .checked
                     .map_types
                     .iter()
-                    .position(|t| t.key == key && t.value == value)
+                    .position(|t| {
+                        self.checked.same_shape(t.key, key)
+                            && self.checked.same_shape(t.value, value)
+                    })
                     .expect("the checker interned every Map<K, V> it type-checked")
                     as u32;
                 return Type::of(Base::Map(id));
@@ -8263,7 +8266,7 @@ impl<'a> FunctionLowering<'a> {
                     .checked
                     .set_types
                     .iter()
-                    .position(|&t| t == element)
+                    .position(|&t| self.checked.same_shape(t, element))
                     .expect("the checker interned every Set<T> it type-checked")
                     as u32;
                 return Type::of(Base::Set(id));
@@ -8278,7 +8281,7 @@ impl<'a> FunctionLowering<'a> {
                     .checked
                     .range_types
                     .iter()
-                    .position(|&t| t == element)
+                    .position(|&t| self.checked.same_shape(t, element))
                     .expect("the checker interned every Range<T> it type-checked")
                     as u32;
                 return Type::of(Base::Range(id));
@@ -8296,7 +8299,13 @@ impl<'a> FunctionLowering<'a> {
                     .checked
                     .tuple_types
                     .iter()
-                    .position(|t| *t == tuple)
+                    .position(|t| {
+                        t.elements.len() == tuple.elements.len()
+                            && t.elements
+                                .iter()
+                                .zip(&tuple.elements)
+                                .all(|(&a, &b)| self.checked.same_shape(a, b))
+                    })
                     .expect("the checker interned every Tuple<T...> it type-checked")
                     as u32;
                 return Type::of(Base::Tuple(id));
@@ -12757,10 +12766,183 @@ impl<'a> FunctionLowering<'a> {
 
     fn lower_expr(&mut self, expr: &ast::Expr) -> Operand {
         let value = self.lower_expr_as_written(expr);
+        if let Some(&length) = self.checked.array_fits.get(&expr.span()) {
+            return self.lower_array_fit(value, length, expr.span());
+        }
         match self.checked.iterable_adapters.get(&expr.span()) {
             Some(&call) => self.lower_iterable_adapter(value, call, expr.span()),
             None => value,
         }
+    }
+
+    /// Takes `value`, an array or a nullable one, into a position declared
+    /// `T[length]`.
+    fn lower_array_fit(&mut self, value: Operand, length: u32, span: Span) -> Operand {
+        match self.type_of_operand(value) {
+            ty @ IrType::Array(id) => self.lower_present_array_fit(value, id, length, ty, span),
+            ty @ IrType::Nullable(Nullable::Array(id)) => {
+                let held = self.spill(value, ty, span);
+                let value = self.emit(InstKind::Load(held), ty, span);
+                let absent = self.emit(InstKind::IsNull(value), IrType::Boolean, span);
+                let fit = self.new_block();
+                let done = self.new_block();
+                self.terminate(Terminator::Branch {
+                    condition: absent,
+                    then_block: done,
+                    else_block: fit,
+                });
+                self.current = fit;
+                let value = self.emit(InstKind::Load(held), ty, span);
+                let present = self.emit(InstKind::Unwrap(value), IrType::Array(id), span);
+                let fitted =
+                    self.lower_present_array_fit(present, id, length, IrType::Array(id), span);
+                let wrapped = self.emit(
+                    InstKind::Wrap {
+                        base: Nullable::Array(id),
+                        value: fitted,
+                    },
+                    ty,
+                    span,
+                );
+                self.emit_effect(InstKind::Store(held, wrapped), span);
+                self.terminate(Terminator::Jump(done));
+                self.current = done;
+                self.emit(InstKind::Load(held), ty, span)
+            }
+            // `null` alone, or a value the position takes some other way.
+            _ => value,
+        }
+    }
+
+    /// The array itself when it has `length` elements, a new one filled with
+    /// the element's default when it has fewer, and a thrown error otherwise.
+    fn lower_present_array_fit(
+        &mut self,
+        value: Operand,
+        id: u32,
+        length: u32,
+        ty: IrType,
+        span: Span,
+    ) -> Operand {
+        let index_ty = IrType::Int(IntWidth::U64);
+        let element = self.module.array_types[id as usize];
+        let fillable = matches!(
+            element,
+            IrType::Int(_)
+                | IrType::Float(_)
+                | IrType::Decimal
+                | IrType::Boolean
+                | IrType::String
+                | IrType::Nullable(_)
+        );
+        let held = self.spill(value, ty, span);
+        let value = self.emit(InstKind::Load(held), ty, span);
+        let found = self.emit(InstKind::ArrayLength(value), index_ty, span);
+        let found = self.spill(found, index_ty, span);
+        let done = self.new_block();
+        let same = self.compare_length(found, BinaryOp::Eq, length, span);
+        let other = self.new_block();
+        self.terminate(Terminator::Branch {
+            condition: same,
+            then_block: done,
+            else_block: other,
+        });
+
+        self.current = other;
+        let fail = self.new_block();
+        let fill = self.new_block();
+        // Too long, or shorter with nothing to fill with.
+        if fillable {
+            let longer = self.compare_length(found, BinaryOp::Gt, length, span);
+            self.terminate(Terminator::Branch {
+                condition: longer,
+                then_block: fail,
+                else_block: fill,
+            });
+        } else {
+            self.terminate(Terminator::Jump(fail));
+        }
+
+        self.current = fail;
+        self.throw_array_length(found, length, span);
+        // The throw leaves the block itself; this closes it where it did not.
+        self.terminate(Terminator::Jump(done));
+
+        self.current = fill;
+        let capacity = self.const_int_at(i128::from(length), index_ty, span);
+        let filled = self.emit(
+            InstKind::ArrayNew {
+                element_id: id,
+                capacity,
+            },
+            ty,
+            span,
+        );
+        let filled = self.spill(filled, ty, span);
+        let count = self.emit(InstKind::Load(found), index_ty, span);
+        self.lower_clone_loop(count, span, |this, counter| {
+            let index_ty = IrType::Int(IntWidth::U64);
+            let source = this.emit(InstKind::Load(held), ty, span);
+            let index = this.emit(InstKind::Load(counter), index_ty, span);
+            let item = this.emit(
+                InstKind::ArrayListLoad {
+                    receiver: source,
+                    index,
+                },
+                element,
+                span,
+            );
+            let receiver = this.emit(InstKind::Load(filled), ty, span);
+            let index = this.emit(InstKind::Load(counter), index_ty, span);
+            this.emit_effect(
+                InstKind::ArrayListStore {
+                    receiver,
+                    index,
+                    value: item,
+                },
+                span,
+            );
+        });
+        let filled = self.emit(InstKind::Load(filled), ty, span);
+        self.emit_effect(InstKind::Store(held, filled), span);
+        self.terminate(Terminator::Jump(done));
+
+        self.current = done;
+        self.emit(InstKind::Load(held), ty, span)
+    }
+
+    fn compare_length(&mut self, found: SlotId, op: BinaryOp, length: u32, span: Span) -> Operand {
+        let index_ty = IrType::Int(IntWidth::U64);
+        let left = self.emit(InstKind::Load(found), index_ty, span);
+        let right = self.const_int_at(i128::from(length), index_ty, span);
+        self.emit(InstKind::Binary { op, left, right }, IrType::Boolean, span)
+    }
+
+    fn throw_array_length(&mut self, found: SlotId, length: u32, span: Span) {
+        let class_id = self
+            .checked
+            .native_exceptions
+            .expect("a program with arrays registered the exception hierarchy")
+            .index_out_of_bounds;
+        let before = self.report_text("an array of length ", span);
+        let found = self.emit(InstKind::Load(found), IrType::Int(IntWidth::U64), span);
+        let found = self.emit(InstKind::ToString(found), IrType::String, span);
+        let after = self.report_text(&format!(" does not fit a length of {length}"), span);
+        let message = self.emit(
+            InstKind::ConcatParts(vec![before, found, after]),
+            IrType::String,
+            span,
+        );
+        let object = self.emit(InstKind::Alloc(class_id), IrType::Object(class_id), span);
+        self.emit_effect(
+            InstKind::StoreField {
+                object,
+                index: 0,
+                value: message,
+            },
+            span,
+        );
+        self.lower_throw_value(object, span);
     }
 
     /// Holds `value` in the pipeline object that makes it an `Iterable<T>`.

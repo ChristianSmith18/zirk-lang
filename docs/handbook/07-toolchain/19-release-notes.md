@@ -35,6 +35,14 @@ Concurrency:
 - `parallel` and `concurrent` are accepted as file-level statements.
 - `Mutex` and `RwLock` may cross `spawn`, not `Thread.run` or `parallel`.
 
+Fixed arrays:
+
+- `T[n]` is a type that knows its length. A shorter array taken where `T[n]` is
+  declared is copied into a new one of `n` elements, the rest holding the
+  default of `T`; the compiler warns (`W0498`) where it can tell the lengths
+  apart. A longer one is an error: a diagnostic, or `IndexOutOfBoundsError`
+  where the length is known only as the program runs.
+
 Commands and permissions:
 
 - A standalone script holds its own approvals, copying over an existing file
