@@ -729,6 +729,18 @@ fn generated_json_codec_partial_implementation_has_a_focused_diagnostic() {
 }
 
 #[test]
+fn a_decorator_added_method_is_checked_once_it_exists() {
+    let path = corpus("invalid").join("decorator_added_method_wrong_type.zrk");
+    let (success, _, stderr) = zirk_check(&path, "decorator_added_method_wrong_type");
+
+    assert!(!success, "a String is not an Int32");
+    assert!(
+        stderr.contains("this returns `String`"),
+        "the final program decides the type:\n{stderr}"
+    );
+}
+
+#[test]
 fn only_generated_codecs_reach_the_internal_json_operations() {
     let path = corpus("invalid").join("json_codec_internals.zrk");
     let (success, _, stderr) = zirk_check(&path, "json_codec_internals");

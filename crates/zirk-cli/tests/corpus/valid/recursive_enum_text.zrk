@@ -1,0 +1,44 @@
+// An enum that reaches itself through other types prints.
+import { stdout } from std.io;
+
+enum Chain {
+    End,
+    Link(holder: Holder),
+}
+
+class Holder {
+    public next: Chain;
+
+    construct(next: Chain) {
+        this.next = next;
+    }
+}
+
+enum Tree {
+    Leaf(value: Int32),
+    Branch(children: List<Tree>),
+}
+
+enum First {
+    Stop,
+    Over(other: List<Second>),
+}
+
+enum Second {
+    Halt,
+    Back(other: Tuple<Int32, List<First>>),
+}
+
+stdout.println(Chain.Link(Holder(Chain.Link(Holder(Chain.End)))));
+stdout.println(Holder(Chain.Link(Holder(Chain.End))));
+stdout.println(Tree.Branch([Tree.Leaf(1), Tree.Branch([Tree.Leaf(2), Tree.Leaf(3)])]));
+stdout.println(First.Over([Second.Back((1, [First.Stop])), Second.Halt]));
+mut chain: Chain = Chain.End;
+for mut i = 0; i < 3; i += 1 {
+    chain = Chain.Link(Holder(chain));
+}
+stdout.println("chain: {chain}");
+mut loop_back: Holder = Holder(Chain.End);
+loop_back.next = Chain.Link(loop_back);
+stdout.println(loop_back.next);
+stdout.println(loop_back);

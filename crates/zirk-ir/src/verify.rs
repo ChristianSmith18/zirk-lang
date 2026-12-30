@@ -2393,10 +2393,14 @@ fn verify_instruction(
 
         InstKind::Retype(operand) => {
             if let Some(ty) = type_of(operand)
-                && !matches!(
+                && !(matches!(
                     ty,
                     IrType::Object(_) | IrType::Contract(_) | IrType::ObjectAny
-                )
+                ) || inst.ty == IrType::ObjectAny
+                    && matches!(
+                        ty,
+                        IrType::Array(_) | IrType::List(_) | IrType::Map(_) | IrType::Set(_)
+                    ))
             {
                 report(format!(
                     "{position}: retypes {}, which is neither an object nor a contract",
