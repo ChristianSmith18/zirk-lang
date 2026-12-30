@@ -469,7 +469,7 @@ fn adapter_process_runs_a_generic_call_through_a_module_alias() {
     client.request("configurationDone", json!({}));
     client.response("configurationDone");
     let output = client.event("output");
-    assert_eq!(output["body"]["output"], "41\n", "{output}");
+    assert_eq!(output["body"]["output"], "41", "{output}");
     client.event("terminated");
     client.close();
     std::fs::remove_dir_all(root).unwrap();
