@@ -1332,6 +1332,39 @@ fn main(): Void {{
 }
 
 #[test]
+fn a_callback_value_that_needs_a_task_ends_with_a_fatal_error() {
+    // A callback value built elsewhere is checked when it runs.
+    let output = crate_of(
+        "callback_value_needs_a_task",
+        &[(
+            "main.zrk",
+            r#"import { stdout } from std.io;
+
+fn main(): Void {
+    mut channel: Channel<Int32> = Channel(1000);
+    inmut::strict input: List<Int32> = [1, 2, 3, 4, 5, 6, 7, 8];
+    inmut put = (v: Int32): Int32 => {
+        _ = channel.try_send(v);
+        return v;
+    };
+    inmut mapped: List<Int32> = input.parallel.map(put);
+    stdout.println(mapped.length);
+}
+"#,
+        )],
+    );
+
+    assert_eq!(output.status, 70, "stderr:\n{}", output.stderr);
+    assert!(
+        output
+            .stderr
+            .contains("fatal error: this operation needs a task"),
+        "stderr:\n{}",
+        output.stderr
+    );
+}
+
+#[test]
 fn the_parallel_examples_program_runs() {
     // `examples/parallel_examples.zrk` — the normative showcase for
     // `parallel-cpu-regions`.
