@@ -168,11 +168,11 @@ Every implementation task includes a regression test that fails without the chan
 
 ## 12. Pipe
 
-- [ ] 12.1 Deliver `|>` in the parser, checker, formatter, and engines; verify precedence, single evaluation, and named arguments.
+- [x] 12.1 Deliver `|>` in the parser, checker, formatter, and engines; verify precedence, single evaluation, and named arguments.
 
 ## 13. Partial areas
 
-- [ ] 13.1 Add range formatting to the formatter and LSP; verify that text outside the range is unchanged.
+- [x] 13.1 Add range formatting to the formatter and LSP; verify that text outside the range is unchanged.
 
 ## 14. Consolidation and publication
 

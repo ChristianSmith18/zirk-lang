@@ -57,6 +57,8 @@ Commands and permissions:
   `List`, `Range`, or `Iterator` is accepted where `Iterable<T>` is expected, and
   a generic class may hold `Array`, `List`, `Set`, and `Map` fields of its type
   parameters.
+- The pipe operator: `value |> step(argument)`.
+- The formatter and the language server format a range of a file.
 - `spawn` names a method where a member name is expected.
 - An installable folder for macOS with the compiler and its library.
 - The debugger starts at the first statement of the file.

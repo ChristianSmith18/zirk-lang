@@ -100,6 +100,8 @@ Current high-impact delivery limits include:
   package IR linking, and complete collision resolution across opened module
   members remain unavailable or unverified.
 
+- One chain of operators, `|>` included, holds at most 1,000 of them.
+
 - Decorators remain a partial implementation of the normative contract. The
   [support matrix](../../DECORATOR_SUPPORT_MATRIX.md) lists the closed typed
   builder/validator catalog and tested backend cells. Arbitrary source/body
@@ -109,8 +111,7 @@ Current high-impact delivery limits include:
   excluded cases fail with diagnostics.
 
 - `zirk format` is canonical for the delivered source grammar, but it does not
-  format `.zkinit` manifests, accept style configuration, or support
-  range-formatting. Use `fmt off` / `fmt on` for deliberate exceptions.
+  format `.zkinit` manifests or accept style configuration. Use `fmt off` / `fmt on` for deliberate exceptions.
 
 - `Fn(P...) => R` is parseable, type-checked, and lowered in every position
   (Phase 4d). A named function, capture-less lambda, or captured closure works
