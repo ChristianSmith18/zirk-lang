@@ -111,7 +111,24 @@ Current high-impact delivery limits include:
   - a union of literals, such as `"red" | "blue"`, cannot be the element of a
     `Set` or the key of a `Map`;
   - `pick([1])` cannot infer the `T` of `fn pick<T>(xs: List<T>)` from a literal.
-    Write `pick<Int32>([1])` or pass a variable of the list type.
+    Write `pick<Int32>([1])` or pass a variable of the list type;
+  - `match` has no grouped alternatives, union member patterns, object or list
+    patterns, or literal and variant patterns inside a variant's field;
+  - a direct object pattern needs a `...rest` binding, and cannot rename with
+    `->`;
+  - a lambda parameter cannot reuse a captured name, so `this.name` cannot select
+    the capture;
+  - a function value cannot be used as a function type with a wider result,
+    such as `Object` in place of `String`;
+  - a slice of a `String` cannot be replaced;
+  - `unsafe {}` is accepted inside a function, not among the top-level statements
+    of a file.
+
+- Generators (`fn gen`, `yield`), `std.crypto` with its `crypto { }` setting,
+  and parallel sums with checked overflow are planned, not available. `sum()`
+  does not report integer overflow today.
+
+- `export extern "C"` is not available: a Zirk function cannot be exported to C.
 
 - `private` on a constructor is accepted but not enforced.
 
@@ -177,9 +194,11 @@ Current high-impact delivery limits include:
   calls to inferred-mutating methods on a strict reference (the diagnostic
   shows the mutation chain). `unsafe fn`/`unsafe {}`/
   `commit {}` parse and are context-checked; `Pointer<T>` (an ABI-safe
-  element-type subset) supports construction/read/write/offset/cast with a
-  conservative escape rule; `extern "C" fn` declares and calls a native
-  function under a narrow ABI-safe signature. The transactional
+  element-type subset) supports construction/read/write/offset and `as` casts
+  with a conservative escape rule. `*p`, pointer `+`/`-`, `cast<T>()`, a null
+  pointer value, constructing `NativeSlice` by name, `as_view()`, `as_bytes()`
+  and `Pin.address()` are not available. `extern "C" fn` declares and calls a
+  native function under a narrow ABI-safe signature. The transactional
   journal/rollback contract is delivered: `unsafe {}` journals every managed
   write to state declared outside the block, commits durably on normal
   exit, and rolls back every recorded write in reverse order when an
@@ -201,11 +220,14 @@ Current high-impact delivery limits include:
   `record`/`interface` model and are historical. Those declarations were
   removed; current language and pipeline status is in the feature catalog.
   Current type-system gaps include broader union/intersection alternative and
-  container combinations and construction of recursively self-referential
-  enum payloads. Generic enum dispatch, user-defined generic bodies/defaults,
+  container combinations, recursively self-referential enum payloads, `Box<T>`,
+  and an `out T` result wrapped in another generic type. Of the capability
+  contracts, only `Clone`, `Iterable` and `Iterator` are declared: `Equatable`,
+  `Comparable`, `Hashable`, the arithmetic ones and `Temporal` cannot be named.
+  Generic enum dispatch, user-defined generic bodies/defaults,
   substituted trait defaults, and nested generic contract applications now
-  have local semantic/lowering/interpreter/native cases; their complete
-  the named five-host cases passed in [run 41114248962](https://github.com/ChristianSmith18/zirk-lang/actions/runs/41114248962). Unsupported lowering combinations must
+  have local semantic/lowering/interpreter/native cases; the named five-host
+  cases passed in [run 41114248962](https://github.com/ChristianSmith18/zirk-lang/actions/runs/41114248962). Unsupported lowering combinations must
   diagnose at the documented source or pre-backend stage. See the feature
   catalog for host, target, and verification scope; those named fixtures do not
   establish every theoretical type combination.
@@ -263,7 +285,8 @@ Current high-impact delivery limits include:
   target. Background and service APIs are public and tested. Shutdown drains
   and reports unfinished work according to the owning runtime component; it
   does not forcibly terminate arbitrary running native work. `Thread<T>` and
-  `ConditionVariable` remain unavailable as source APIs. Windows execution evidence covers x86_64 CI only; other
+  `ConditionVariable` remain unavailable as source APIs, as does the
+  `thread "name" { }` form. Windows execution evidence covers x86_64 CI only; other
   non-host target builds remain compile-only unless separately recorded.
 - The callback of `Mutex.with`, `RwLock.read` and `RwLock.write` cannot call
   the runtime or the host. Printing is reported by `zirk check`; other such

@@ -417,11 +417,13 @@ fn a_type_parameter_satisfies_only_what_its_bounds_promise() {
          contract Other { other(): String; }\n\
          fn label<T from Named>(value: T): String { return value.name(); }\n\
          fn unbounded<U>(value: U): String { return label(value); }\n\
-         fn unrelated<V from Other>(value: V): String { return label<V>(value); }\n",
+         fn unrelated<V from Other>(value: V): String { return label<V>(value); }\n\
+         fn nullable<W from Named?>(value: W): String { return label(value); }\n",
     );
 
     assert!(stderr.contains("`U` does not satisfy `T`"), "{stderr}");
     assert!(stderr.contains("`V` does not satisfy `T`"), "{stderr}");
+    assert!(stderr.contains("`W` does not satisfy `T`"), "{stderr}");
 }
 
 #[test]
@@ -450,6 +452,186 @@ fn a_list_of_closures_of_different_shapes_is_rejected() {
     );
 
     assert!(stderr.contains("collection element has type"), "{stderr}");
+}
+
+#[test]
+fn a_static_method_that_receives_no_class_type_argument_cannot_name_it() {
+    let stderr = rejection_of(
+        "static-without-type-argument",
+        "class Box<T> {\n\
+         public construct() {}\n\
+         public static count(): Void { mut none: T? = null; }\n\
+         }\n",
+    );
+
+    assert!(
+        stderr.contains("static method `count` has no type argument for its class"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn growth_through_a_generic_class_is_rejected() {
+    let stderr = rejection_of(
+        "growth-through-a-class",
+        "class Box<T> {\n\
+         public construct(public value: T) {}\n\
+         public more(n: Int32): Int32 { return grow<Box<T>>(Box<T>(this.value), n); }\n\
+         }\n\
+         fn grow<T>(value: T, n: Int32): Int32 {\n\
+         if n <= 0 { return 0; }\n\
+         return 1 + Box<T>(value).more(n - 1);\n\
+         }\n\
+         inmut x = grow<Int32>(1, 3);\n",
+    );
+
+    assert!(stderr.contains("type-growing specialization"), "{stderr}");
+}
+
+#[test]
+fn growth_through_a_generic_method_is_rejected() {
+    let stderr = rejection_of(
+        "growth-through-a-method",
+        "class Box<T> {\n\
+         public construct(public value: T) {}\n\
+         public own<U>(other: U, n: Int32): Int32 {\n\
+         if n <= 0 { return 0; }\n\
+         return this.own<Box<U>>(Box<U>(other), n - 1);\n\
+         }\n\
+         }\n\
+         inmut x = Box<Int32>(1).own<Int32>(2, 3);\n",
+    );
+
+    assert!(stderr.contains("type-growing specialization"), "{stderr}");
+}
+
+#[test]
+fn a_static_method_names_only_the_class_parameters_its_signature_does() {
+    let stderr = rejection_of(
+        "static-partial-signature",
+        "class Pair<K, V> {\n\
+         public construct() {}\n\
+         public static some(key: K): Void { mut v: V? = null; }\n\
+         }\n",
+    );
+
+    assert!(
+        stderr.contains("static method `some` has no type argument for its class"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn a_static_call_that_cannot_supply_a_class_argument_says_so() {
+    let stderr = rejection_of(
+        "static-call-from-outside",
+        "class Box<T> {\n\
+         public construct() {}\n\
+         public static same(value: T): T { return value; }\n\
+         }\n\
+         inmut x = Box.same(2);\n",
+    );
+
+    assert!(
+        stderr.contains("a call from outside the class cannot supply `T`"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn a_strict_value_is_not_modified_through_an_optional_call() {
+    let stderr = rejection_of(
+        "optional-call-on-strict",
+        "mut base: List<Int32> = [1];\n\
+         inmut::strict kept: List<Int32>? = base.clone();\n\
+         kept?.add(2);\n",
+    );
+
+    assert!(stderr.contains("E0457"), "{stderr}");
+}
+
+#[test]
+fn growth_behind_every_kind_of_type_is_rejected() {
+    for (name, argument) in [
+        ("tuple", "Tuple<T, Int32>"),
+        ("enum", "Res<Box<T>, Int32>"),
+        ("function", "Fn(Box<T>) => Int32"),
+        ("contract", "Holder<Box<T>>"),
+        ("list", "List<Box<T>>"),
+    ] {
+        let stderr = rejection_of(
+            &format!("growth-{name}"),
+            &format!(
+                "class Box<T> {{ public construct(public value: T) {{}} }}\n\
+                 enum Res<A, B> {{ Good(value: A), Bad(error: B) }}\n\
+                 contract Holder<T> {{ held(): T; }}\n\
+                 fn grow<T>(n: Int32): Int32 {{\n\
+                 if n <= 0 {{ return 0; }}\n\
+                 return grow<{argument}>(n - 1);\n\
+                 }}\n\
+                 inmut a = grow<Int32>(3);\n"
+            ),
+        );
+
+        assert!(stderr.contains("type-growing specialization"), "{stderr}");
+    }
+}
+
+#[test]
+fn growth_through_a_local_class_is_rejected() {
+    let stderr = rejection_of(
+        "growth-local-class",
+        "class Box<T> { public construct(public value: T) {} }\n\
+         fn grow<T>(value: T, n: Int32): Int32 {\n\
+         class Inner<U> {\n\
+         public construct() {}\n\
+         public go(value: U, n: Int32): Int32 { return grow<Box<U>>(Box<U>(value), n); }\n\
+         }\n\
+         if n <= 0 { return 0; }\n\
+         return Inner<T>().go(value, n - 1);\n\
+         }\n\
+         inmut a = grow<Int32>(1, 3);\n",
+    );
+
+    assert!(stderr.contains("type-growing specialization"), "{stderr}");
+}
+
+#[test]
+fn growth_through_a_trait_default_is_rejected() {
+    let stderr = rejection_of(
+        "growth-trait-default",
+        "class Box<T> { public construct(public value: T) {} }\n\
+         trait Growing<T> {\n\
+         again(value: T, n: Int32): Int32 {\n\
+         if n <= 0 { return 0; }\n\
+         return grow<Box<T>>(Box<T>(value), n - 1);\n\
+         }\n\
+         }\n\
+         class G<T> implements Growing<T> { public construct() {} }\n\
+         fn grow<T>(value: T, n: Int32): Int32 { return G<T>().again(value, n); }\n\
+         inmut a = grow<Int32>(1, 3);\n",
+    );
+
+    assert!(stderr.contains("type-growing specialization"), "{stderr}");
+}
+
+#[test]
+fn an_optional_call_receiver_is_checked_once() {
+    let stderr = rejection_of(
+        "optional-receiver-once",
+        "class Item {\n\
+         public construct() {}\n\
+         public run(): Int32 { return 1; }\n\
+         }\n\
+         fn take(value: Item): Item? { return value; }\n\
+         inmut a = take(missing)?.run();\n",
+    );
+
+    assert_eq!(
+        stderr.matches("`missing` is not declared").count(),
+        1,
+        "{stderr}"
+    );
 }
 
 #[test]
@@ -699,6 +881,19 @@ fn an_invalid_program_is_rejected_with_diagnostics() {
     assert!(
         stderr.contains("E0411") || stderr.contains("error"),
         "`zirk check` must report an error, got: {stderr}"
+    );
+}
+
+#[test]
+fn an_array_element_without_a_default_is_refused_where_nobody_writes_it() {
+    let path = corpus("invalid").join("array_elements_without_default.zrk");
+    let (success, _, stderr) = zirk_check(&path, "array_elements_without_default");
+
+    assert!(!success);
+    assert_eq!(
+        stderr.matches("there is nothing to fill with").count(),
+        14,
+        "got: {stderr}"
     );
 }
 

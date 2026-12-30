@@ -11,6 +11,9 @@ use zirk_diagnostics::Span;
 pub(crate) struct FlowPath {
     declaration: Span,
     members: Vec<String>,
+    /// Whether this is what `a?.b` answers, which is absent with `a` and so is
+    /// narrowed apart from the member itself. Writing to either forgets both.
+    safe_result: bool,
 }
 
 impl FlowPath {
@@ -18,12 +21,21 @@ impl FlowPath {
         Self {
             declaration,
             members: Vec::new(),
+            safe_result: false,
+        }
+    }
+
+    pub(crate) fn as_safe_result(&self) -> Self {
+        Self {
+            safe_result: true,
+            ..self.clone()
         }
     }
 
     pub(crate) fn project(&self, member: impl Into<String>) -> Self {
         let mut path = self.clone();
         path.members.push(member.into());
+        path.safe_result = false;
         path
     }
 
@@ -31,6 +43,7 @@ impl FlowPath {
         Self {
             declaration: self.declaration,
             members: Vec::new(),
+            safe_result: false,
         }
     }
 

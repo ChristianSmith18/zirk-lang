@@ -1,0 +1,33 @@
+// An element type with no default value cannot be allocated by a length alone.
+class User { }
+
+contract Runs {
+    run(): Void;
+}
+
+enum Side {
+    Left,
+    Right,
+}
+
+fn main(): Void {
+    mut arrays = Array<Array<Int32>>(2);
+    mut lists = Array<List<Int32>>(2);
+    mut maps = Array<Map<String, Int32>>(2);
+    mut users = Array<User>(2);
+    mut callables = Array<Fn(Int32) => Int32>(2);
+    mut contracts = Array<Runs>(2);
+    mut tuples = Array<Tuple<String, User>>(2);
+    mut sides = Array<Side>(2);
+    mut letters = Array<Char>(2);
+    mut either = Array<String | Int32>(2);
+    mut objects = Array<Object>(2);
+    mut declared: User[2];
+    mut nested: Array<Int32>[2];
+}
+
+fn make<T>(length: Int32): Array<T> {
+    return Array<T>(length);
+}
+
+main();

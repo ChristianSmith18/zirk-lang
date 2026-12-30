@@ -37,6 +37,10 @@ Classes and collections:
   method is.
 - A local class cannot use the locals of the function around it; pass them to its
   constructor.
+- `make().text` runs `make()` once, as does `make().count += 1` and
+  `list[next()] += 1` with each part of the place. They ran twice.
+- A value of a contract, or of a type parameter bound to one, gives access to the
+  members the contract inherits.
 
 Concurrency:
 
@@ -50,12 +54,27 @@ Concurrency:
 - What a task throws is caught in a `try` around its `concurrent` block, or
   declared with `throws`. Each `construct` declares what the initializers of the
   fields throw, and the initializer of a static field throws nothing.
+- An exception thrown by a statement of a `concurrent` block cancels its branches
+  and waits for their cleanup before it leaves; `return`, `break` and `continue`
+  wait for the branches.
+- A program whose tasks can never be woken ends with status 70 and a line that
+  says how many tasks wait and on what, instead of aborting.
 - An error a service or a detached task does not handle is always reported, with
   its class and message. A service that returns while nothing is stopping it
   counts as failed.
 - A handle that a `concurrent` block binds can be waited for or cancelled after
   the block. Waiting for it, or transferring a resource, in a loop turn that may
   run again is an error.
+
+Fixed arrays:
+
+- `T[n]` is a type that knows its length. A shorter array taken where `T[n]` is
+  declared is copied into a new one of `n` elements, the rest holding the
+  default of `T`; the compiler warns (`W0498`) where it can tell the lengths
+  apart. A longer one is an error: a diagnostic, or `IndexOutOfBoundsError`
+  where the length is known only as the program runs.
+- A fixed array that may be absent is written `T[n]?`.
+- `Array<T>(n)` and `T[n]` without a value need an element type with a default.
 
 Commands and permissions:
 

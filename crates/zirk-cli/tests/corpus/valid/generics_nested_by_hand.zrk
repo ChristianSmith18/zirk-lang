@@ -1,0 +1,18 @@
+import { stdout } from std.io;
+
+class Box<T> {
+    public value: T;
+    public construct(value: T) {
+        this.value = value;
+    }
+    public wrap(): Box<T> {
+        return Box<T>(this.value);
+    }
+}
+
+fn nest<T>(value: T): Box<Box<Box<T>>> {
+    return Box<Box<Box<T>>>(Box<Box<T>>(Box<T>(value)));
+}
+
+stdout.println(nest(7).wrap().value.value.value);
+stdout.println(nest("s").value.value.value);

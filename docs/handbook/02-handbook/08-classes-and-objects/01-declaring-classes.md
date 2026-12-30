@@ -41,7 +41,15 @@ only way to get an independent instance.
 ### Examples
 
 ```zirk
-class Session { token: String; active: Boolean; }
+class Session {
+    token: String;
+    active: Boolean;
+
+    construct(token: String, active: Boolean) {
+        this.token = token;
+        this.active = active;
+    }
+}
 
 mut a = Session(token: "t", active: true);
 mut b = a; // shares

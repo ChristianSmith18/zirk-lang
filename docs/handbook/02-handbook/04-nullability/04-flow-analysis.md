@@ -21,7 +21,7 @@ or `return` after the write, keeps it.
 ```zirk
 if x != null {
     while more() {
-        x.use(); // rejected: the previous turn may have written null
+        consume(x); // rejected: the previous turn may have written null
         x = null;
     }
 }

@@ -55,8 +55,8 @@ inmut::strict frozen = text.clone();
 Valid temporal distinctions:
 
 ```zirk
-inmut tomorrow = Date(2026, 8, 15) + Period(days: 1);
-inmut deadline = Instant.now() + Duration.minutes(30);
+inmut tomorrow = Date(2026, 8, 15) + Period.days(1);
+inmut deadline = Instant.now() + 30m;
 ```
 
 Adding a `Period` to an `Instant`, localizing a DST overlap without a policy, or passing a negative Duration to a non-negative wait API is invalid.

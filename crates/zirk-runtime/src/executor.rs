@@ -71,11 +71,27 @@ thread_local! {
     static CURRENT_TASK: Cell<Option<TaskId>> = const { Cell::new(None) };
 }
 
+/// Ends the program when an operation that belongs to a task is reached on a
+/// thread that runs none, such as a `parallel` worker. A panic here would cross
+/// the generated code, which cannot report it.
+fn outside_task() -> ! {
+    fatal(
+        "this operation needs a task: it cannot run on a worker thread, \
+         such as inside a `parallel` region",
+    )
+}
+
+fn task_on_this_thread() -> TaskId {
+    CURRENT_TASK.get().unwrap_or_else(|| outside_task())
+}
+
 /// Runs `f` with a fresh, short-lived `&mut Executor`. The closure must not
 /// resume or suspend a task, so no second `&mut Executor` is ever live.
 fn with_exec<R>(f: impl FnOnce(&mut Executor) -> R) -> R {
     let ptr = EXEC.get();
-    assert!(!ptr.is_null(), "no executor is running on this thread");
+    if ptr.is_null() {
+        outside_task();
+    }
     // SAFETY: single-threaded; `f` runs to completion without re-entering the
     // executor (it never calls `resume`), so this is the only live `&mut`.
     f(unsafe { &mut *ptr })
@@ -187,7 +203,7 @@ pub(crate) fn wake_timer_signals() {
 /// ordinary executor timer, so expiry and cancellation behave as for a sleep.
 /// Returns at once when a signal was sent since `epoch` was read.
 pub(crate) fn try_park_timer(epoch: i64, delay_nanos: i64) -> Result<(), crate::timer::TimerError> {
-    let me = CURRENT_TASK.get().expect("timer wait outside a task body");
+    let me = task_on_this_thread();
     if current_task_cancel_requested() {
         return Ok(());
     }
@@ -285,7 +301,9 @@ pub fn notify_pool_event() {
 
 pub(crate) fn current_executor_id() -> u64 {
     let ptr = EXEC.get();
-    assert!(!ptr.is_null(), "network operation outside an executor");
+    if ptr.is_null() {
+        outside_task();
+    }
     // SAFETY: executor identity is immutable while its run is active.
     unsafe { (*ptr).id }
 }
@@ -336,7 +354,7 @@ pub(crate) fn network_event_epoch() -> usize {
 /// completion-before-registration race; the scheduler drains wakeups only
 /// after this task has yielded back to it.
 pub(crate) fn park_current_for_pool_event_if_unchanged(epoch: usize) -> bool {
-    let task = CURRENT_TASK.get().expect("pool wait outside a task");
+    let task = task_on_this_thread();
     let mut waiters = POOL_TASK_WAITERS.lock().unwrap_or_else(|e| e.into_inner());
     if POOL_EVENT_EPOCH.load(Ordering::Acquire) != epoch {
         return false;
@@ -352,7 +370,7 @@ pub(crate) fn park_current_for_pool_event_if_unchanged(epoch: usize) -> bool {
 /// Registers a network waiter before parking. The shared event epoch closes
 /// the wake-before-registration race without waking unrelated I/O tasks.
 pub(crate) fn park_current_for_network_event_if_unchanged(epoch: usize) -> NetworkPark {
-    let task = CURRENT_TASK.get().expect("network wait outside a task");
+    let task = task_on_this_thread();
     let executor_id = current_executor_id();
     let mut waiters = NETWORK_WAITERS
         .lock()
@@ -1881,6 +1899,43 @@ impl Executor {
         }
     }
 
+    /// Says how many tasks wait, and on what, when none of them can be woken.
+    fn deadlock_report(&self) -> String {
+        let mut waits = std::collections::BTreeMap::<&str, usize>::new();
+        for id in self.registry.live_ids() {
+            let Some(tcb) = self.registry.get(id) else {
+                continue;
+            };
+            if tcb.state != TaskState::Suspended {
+                continue;
+            }
+            let on = match tcb.wait {
+                WaitReason::AwaitingTask(_) | WaitReason::AwaitingAny => "for another task",
+                WaitReason::ScopeExit => "for a `concurrent` block to end",
+                WaitReason::ChannelSend => "to send on a channel",
+                WaitReason::ChannelReceive => "to receive from a channel",
+                WaitReason::Mutex | WaitReason::RwLock => "for a lock",
+                WaitReason::Semaphore => "for a permit",
+                WaitReason::Barrier => "at a barrier",
+                WaitReason::Once => "for a one-time initialization",
+                _ => "for an event that cannot arrive",
+            };
+            *waits.entry(on).or_default() += 1;
+        }
+        let total: usize = waits.values().sum();
+        let detail = waits
+            .iter()
+            .map(|(on, count)| format!("{count} {on}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let tasks = if total == 1 {
+            "task waits"
+        } else {
+            "tasks wait"
+        };
+        format!("deadlock: nothing can wake the program; {total} {tasks} ({detail})")
+    }
+
     fn all_tasks_terminal(&self) -> bool {
         debug_assert_eq!(
             self.active_tasks,
@@ -2204,12 +2259,9 @@ fn drive(terminate_on_deadline: bool) {
                     std::thread::sleep((deadline - now).min(Duration::from_millis(10)));
                 }
             }
-            // A real program bug (a deadlock), not a fatal-error check: unwind
-            // out of the executor so the process exits nonzero, never hangs.
-            NextStep::Unresolvable => panic!(
-                "executor: unresolvable wait — every remaining task is blocked \
-                 and no timer is armed"
-            ),
+            // A deadlock in the program: end it, never hang. Nothing unwinds,
+            // so no `finally` block runs.
+            NextStep::Unresolvable => fatal(&with_exec(|exec| exec.deadlock_report())),
         }
     }
 }
@@ -3034,7 +3086,7 @@ pub(crate) fn report_current_background_handler_failure(throwable: usize) {
 /// Attempts to suspend the current task until a monotonic deadline. Capacity
 /// exhaustion is returned before the task is parked.
 pub fn try_sleep(delay_nanos: i64) -> Result<(), crate::timer::TimerError> {
-    let me = CURRENT_TASK.get().expect("sleep outside a task body");
+    let me = task_on_this_thread();
     // Do not park a task whose cancellation has already been requested. The
     // generated caller observes the cancellation predicate after this call.
     // Cleanup shields defer delivery, but must not make cleanup block on a
@@ -3203,9 +3255,7 @@ impl Drop for CancellationShieldGuard {
 
 /// Identifies the branch currently executing a runtime operation.
 pub(crate) fn current_task() -> TaskId {
-    CURRENT_TASK
-        .get()
-        .expect("channel operation outside a task body")
+    task_on_this_thread()
 }
 
 /// The running task, or `None` on a thread that is not inside one.
@@ -3243,9 +3293,7 @@ pub(crate) fn task_is_terminal(task: TaskId) -> bool {
 /// Records `reason` on the current task and suspends it. The executor decides
 /// (from `reason`) whether to re-enqueue it or leave it parked.
 pub fn suspend_current(reason: WaitReason) {
-    let me = CURRENT_TASK
-        .get()
-        .expect("suspend_current outside a task body");
+    let me = task_on_this_thread();
     with_exec(|exec| {
         let tcb = exec.registry.get_mut(me).expect("the current task");
         tcb.wait = reason;
@@ -3266,7 +3314,7 @@ pub fn await_task(target: TaskId) -> usize {
 /// [`await_task`] for a caller that can raise what the task threw: `Err`
 /// carries the pointer to the exception that ended it.
 pub(crate) fn await_task_outcome(target: TaskId) -> Result<usize, usize> {
-    let me = CURRENT_TASK.get().expect("await_task outside a task body");
+    let me = task_on_this_thread();
     assert_ne!(Some(target), Some(me), "a task cannot await itself");
 
     let ready_now = with_exec(|exec| match exec.registry.get_mut(target) {
@@ -3385,11 +3433,10 @@ pub(crate) fn job_outcome_take_current(
     value_out: *mut *mut std::ffi::c_void,
     throwable_out: *mut *mut std::ffi::c_void,
 ) -> crate::task::JobOutcomeStatus {
-    assert!(
-        in_task_context(),
-        "job outcome take outside an executor task"
-    );
-    let me = CURRENT_TASK.get().expect("task context has a task id");
+    if !in_task_context() {
+        outside_task();
+    }
+    let me = task_on_this_thread();
     if value_out.is_null()
         || throwable_out.is_null()
         || value_out == throwable_out
@@ -3484,13 +3531,10 @@ pub(crate) fn job_outcome_wait_take_current(
     value_out: *mut *mut std::ffi::c_void,
     throwable_out: *mut *mut std::ffi::c_void,
 ) -> crate::task::JobOutcomeStatus {
-    let me = CURRENT_TASK
-        .get()
-        .expect("job outcome wait outside an executor task");
-    assert!(
-        in_task_context(),
-        "job outcome wait outside an executor task"
-    );
+    let me = task_on_this_thread();
+    if !in_task_context() {
+        outside_task();
+    }
 
     // Validate and claim the result before parking. This prevents another
     // waiter from consuming it while this caller's stack is suspended.
@@ -3583,13 +3627,10 @@ pub(crate) fn scope_outcome_wait_take_current(
 ) -> crate::task::ScopeOutcomeStatus {
     use crate::task::ScopeOutcomeStatus as Status;
 
-    assert!(
-        in_task_context(),
-        "scope outcome wait outside an executor task"
-    );
-    let me = CURRENT_TASK
-        .get()
-        .expect("scope outcome wait has a current task");
+    if !in_task_context() {
+        outside_task();
+    }
+    let me = task_on_this_thread();
     enum Selection {
         Pending(Vec<TaskId>),
         Ready(usize, TaskId),
@@ -3862,9 +3903,11 @@ pub(crate) fn job_discard_current(task: TaskId) {
 /// registered by their outstanding join handles, so callers can inspect the
 /// serialized completion order after waking.
 pub(crate) fn wait_any_current(targets: &[TaskId]) {
-    assert!(in_task_context(), "wait_any outside an executor task");
+    if !in_task_context() {
+        outside_task();
+    }
     assert!(!targets.is_empty(), "wait_any requires at least one target");
-    let me = CURRENT_TASK.get().expect("task context has a task id");
+    let me = task_on_this_thread();
     let ready_now = with_exec(|exec| {
         if exec
             .registry
@@ -3902,8 +3945,10 @@ pub(crate) fn wait_any_current(targets: &[TaskId]) {
 /// programming errors: returning from this check guarantees the subsequent
 /// wait has at least one live, independently joinable target.
 pub(crate) fn validate_wait_any_current(targets: &[TaskId]) {
-    assert!(in_task_context(), "wait_any outside an executor task");
-    let me = CURRENT_TASK.get().expect("task context has a task id");
+    if !in_task_context() {
+        outside_task();
+    }
+    let me = task_on_this_thread();
     with_exec(|exec| {
         for (index, target) in targets.iter().copied().enumerate() {
             if target == me {
@@ -5524,19 +5569,100 @@ mod tests {
     }
 
     #[test]
-    fn an_unresolvable_wait_aborts_instead_of_hanging() {
-        let outcome = std::panic::catch_unwind(|| {
-            run(|| {
-                // Park forever awaiting a sibling that never finishes because
-                // it, too, parks forever. No timer is armed.
-                let a = spawn(|| {
-                    suspend_current(WaitReason::AwaitingTask(TaskId::from_bits(u64::MAX)));
+    fn a_deadlock_ends_the_program_with_a_fatal_error() {
+        let stderr = fatal_child(
+            "executor::tests::a_deadlock_ends_the_program_with_a_fatal_error",
+            || {
+                run(|| {
+                    // Park forever awaiting a sibling that never finishes because
+                    // it, too, parks forever. No timer is armed.
+                    let a = spawn(|| {
+                        suspend_current(WaitReason::ChannelReceive);
+                        0
+                    });
+                    await_task(a)
+                });
+            },
+        );
+        assert!(
+            stderr.contains(
+                "fatal error: deadlock: nothing can wake the program; 2 tasks wait \
+                 (1 for another task, 1 to receive from a channel)"
+            ),
+            "unexpected stderr: {stderr}"
+        );
+        assert!(!stderr.contains("panicked"), "unexpected stderr: {stderr}");
+    }
+
+    #[test]
+    fn waits_that_something_outside_can_end_are_not_a_deadlock() {
+        // A wrong report ends the test process.
+        run(|| {
+            let timer = spawn(|| {
+                sleep(20_000_000);
+                1
+            });
+            let pool = spawn(|| {
+                let epoch = pool_event_epoch();
+                let outside = std::thread::spawn(|| {
+                    std::thread::sleep(Duration::from_millis(50));
+                    notify_pool_event();
+                });
+                park_current_for_pool_event_if_unchanged(epoch);
+                outside.join().unwrap();
+                2
+            });
+            let network = spawn(|| {
+                let epoch = network_event_epoch();
+                let (executor, task) = (current_executor_id(), current_task());
+                let outside = std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(80));
+                    notify_network_task(executor, task);
+                });
+                let _ = park_current_for_network_event_if_unchanged(epoch);
+                outside.join().unwrap();
+                3
+            });
+            assert_eq!(await_task(pool), 2);
+            assert_eq!(await_task(network), 3);
+            assert_eq!(await_task(timer), 1);
+            0
+        });
+    }
+
+    #[test]
+    fn a_task_operation_on_a_worker_thread_is_a_fatal_error() {
+        let stderr = fatal_child(
+            "executor::tests::a_task_operation_on_a_worker_thread_is_a_fatal_error",
+            || {
+                run(|| {
+                    std::thread::spawn(|| sleep(1)).join().unwrap();
                     0
                 });
-                await_task(a)
-            })
-        });
-        assert!(outcome.is_err(), "the executor must abort, not hang");
+            },
+        );
+        assert!(
+            stderr.contains("fatal error: this operation needs a task"),
+            "unexpected stderr: {stderr}"
+        );
+        assert!(!stderr.contains("panicked"), "unexpected stderr: {stderr}");
+    }
+
+    /// Runs `body` in a child process that must end with a fatal error, and
+    /// answers what it wrote to stderr.
+    fn fatal_child(test: &str, body: impl FnOnce()) -> String {
+        const CHILD: &str = "ZIRK_TEST_EXECUTOR_FATAL_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            body();
+            std::process::exit(0);
+        }
+        let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
+            .args(["--exact", test, "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .expect("run the failure in a subprocess");
+        assert_eq!(output.status.code(), Some(70));
+        String::from_utf8_lossy(&output.stderr).into_owned()
     }
 
     #[test]

@@ -1,0 +1,45 @@
+import { stdout } from std.io;
+
+fn same<T>(value: T): T { return value; }
+fn first<T>(values: List<T>): T { return values[0]; }
+fn wrap<T>(value: T): List<T> { return [value]; }
+fn maybe<T>(value: T?): T? { return value; }
+fn twice<T>(value: T): T { return same<T>(same(value)); }
+
+class Tag<T> {
+    public construct() { }
+    public read(value: T): T { return twice<T>(value); }
+    public head(value: T): T { return first<T>(wrap<T>(value)); }
+    public maybe_read(value: T?): T? { return maybe<T>(value); }
+    public items(value: T): List<T> { return wrap(value); }
+    public pair<U>(value: T, other: U): String {
+        inmut a: T = twice<T>(value);
+        inmut b: U = twice<U>(other);
+        return "pair";
+    }
+}
+
+class Plain {
+    public construct() { }
+    public own<U>(value: U): U { return twice<U>(value); }
+    public static shared<U>(value: U): U { return first(wrap<U>(value)); }
+}
+
+fn through<V>(value: V): V {
+    inmut tag = Tag<V>();
+    return tag.read(value);
+}
+
+fn outer<W>(value: W): W { return through<W>(value); }
+
+inmut text = Tag<String>();
+inmut number = Tag<Int32>();
+stdout.println(text.read("a"));
+stdout.println(number.head(2));
+stdout.println(text.maybe_read("m"));
+stdout.println(number.items(3).length);
+stdout.println(number.pair<String>(1, "b"));
+stdout.println(Plain().own("own"));
+stdout.println(Plain.shared(4));
+stdout.println(outer("deep"));
+stdout.println(Tag<List<Int32>>().head([5, 6]).length);

@@ -3,6 +3,9 @@
 `unsafe {}` enables a closed set of low-level operations; it does not disable
 type checking, scopes, mutability, permissions, or runtime OS validation.
 
+> **Implementation status:** `unsafe {}` is accepted inside a function, not
+> yet among the top-level statements of a file.
+
 Every block should document the invariant it assumes and the safe contract it returns. Minimize its size so reviewers can audit the entire trust boundary.
 
 Unsafe-only operations are pointer construction/dereference/arithmetic/casts,

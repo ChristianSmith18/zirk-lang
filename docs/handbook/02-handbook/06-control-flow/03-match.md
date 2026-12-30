@@ -4,6 +4,9 @@
 
 The simplest form replaces a traditional `switch`. Commas group values that share one branch:
 
+> **Implementation status:** grouped alternatives are not available yet, with
+> commas or with `|`. Write one arm per pattern.
+
 ```zirk
 match letter {
     "a", "e", "i", "o", "u" => println("vowel");
@@ -25,9 +28,9 @@ Algebraic variants select a case and bind the data carried by that case:
 
 ```zirk
 match status {
-    Ready => start();
-    Waiting => show_spinner();
-    Failed(error) => report(error);
+    Status.Ready => start();
+    Status.Waiting => show_spinner();
+    Status.Failed(error) => report(error);
 }
 ```
 

@@ -5,9 +5,9 @@ operations. It favors authenticated constructions, typed keys, automatic nonce
 and salt generation, algorithm migration and audited native acceleration over
 low-level configurability.
 
-> **Implementation status:** accepted Zirk 1.x contract. An implementation must
-> pass official algorithm test vectors and target/profile validation before the
-> API can be reported as available.
+> **Implementation status:** planned, not available. Neither `std.crypto` nor
+> the `crypto { }` manifest setting can be used yet; this page is the accepted
+> Zirk 1.x contract.
 
 ## Namespaces and imports
 
