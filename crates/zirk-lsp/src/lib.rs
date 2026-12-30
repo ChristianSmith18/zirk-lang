@@ -4362,6 +4362,20 @@ mod tests {
     }
 
     #[test]
+    fn hover_names_the_length_of_a_fixed_array() {
+        let dir = scratch("hover-fixed-array");
+        let path = dir.join("ok.zrk");
+        let source = "fn first(values: Int32[3]): Int32 {\n    return values[0];\n}\n";
+        let analysis = analyze(&path, source);
+        let result = analysis.frontend.as_ref().unwrap();
+
+        let offset = source.find("values").unwrap() as u32;
+        let entry = best_hover_entry(&result.checked.type_map, offset).unwrap();
+        assert_eq!(hover_text(entry), "values: Int32[3]");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn type_map_reports_branch_refined_singleton_types() {
         let dir = scratch("narrowed-type-map");
         let path = dir.join("main.zrk");
