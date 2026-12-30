@@ -138,6 +138,7 @@ const EXCLUDED: &[(&str, &str)] = &[
     ),
     ("timer_every_stops", "structured concurrency"),
     ("timer_sleep_yields", "timers"),
+    ("top_level_branches", "structured concurrency"),
     ("thread_run_managed_result", "managed native threads"),
     ("thread_run_throwable", "managed native threads"),
     ("transfer_resource", "resource transfer"),
@@ -208,6 +209,7 @@ const EXCLUDED: &[(&str, &str)] = &[
     ("builtin_callback_throws", "managed native threads"),
     ("concurrent_dropped_handles", "type Atomic"),
     ("concurrent_job_after_block", "structured concurrency"),
+    ("concurrent_nested_start", "structured concurrency"),
     ("concurrent_top_level", "job handles"),
     ("written_type_arguments", "type Channel"),
 ];

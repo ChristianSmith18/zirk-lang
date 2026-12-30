@@ -6356,70 +6356,8 @@ pub fn gc_roots(module: &Module, slots: &[Slot]) -> Vec<SlotId> {
         .collect()
 }
 
-/// Whether `main`'s body directly starts a branch that needs the implicit
-/// root scope — a `spawn`, `Timer.after` or `Timer.every` reached without
-/// crossing into a `concurrent { }` block, which owns its own scope
-/// (`concurrent-blocks-and-timers`, design D5).
-fn body_opens_root_scope(block: &ast::Block) -> bool {
-    fn stmt_opens(stmt: &ast::Stmt) -> bool {
-        match stmt {
-            // A `concurrent { }` block owns its scope; do not descend.
-            ast::Stmt::Concurrent(_) => false,
-            ast::Stmt::Expr(s) => expr_opens(&s.expr),
-            ast::Stmt::Let(s) => s.init.as_ref().is_some_and(expr_opens),
-            ast::Stmt::Assign(s) => expr_opens(&s.value),
-            ast::Stmt::Return(s) => s.value.as_ref().is_some_and(expr_opens),
-            ast::Stmt::Throw(s) => s.value.as_ref().is_some_and(expr_opens),
-            ast::Stmt::Block(b) => body_opens_root_scope(b),
-            ast::Stmt::If(s) => {
-                expr_opens(&s.condition)
-                    || body_opens_root_scope(&s.then_branch)
-                    || match &s.else_branch {
-                        Some(ast::ElseBranch::Block(b)) => body_opens_root_scope(b),
-                        Some(ast::ElseBranch::If(nested)) => {
-                            stmt_opens(&ast::Stmt::If((**nested).clone()))
-                        }
-                        None => false,
-                    }
-            }
-            ast::Stmt::Loop(s) => {
-                s.condition.as_ref().is_some_and(expr_opens) || body_opens_root_scope(&s.body)
-            }
-            ast::Stmt::ForIn(s) => expr_opens(&s.iterable) || body_opens_root_scope(&s.body),
-            ast::Stmt::Try(s) => {
-                body_opens_root_scope(&s.body)
-                    || s.catches.iter().any(|c| body_opens_root_scope(&c.body))
-                    || s.finally.as_ref().is_some_and(body_opens_root_scope)
-            }
-            ast::Stmt::Unsafe(s) => body_opens_root_scope(&s.body),
-            ast::Stmt::Commit(s) => body_opens_root_scope(&s.body),
-            _ => false,
-        }
-    }
-
-    fn expr_opens(expr: &ast::Expr) -> bool {
-        match expr {
-            ast::Expr::Spawn(_) => true,
-            ast::Expr::Call(call) => {
-                let timer_ambient = matches!(&*call.callee, ast::Expr::Field(field)
-                    if matches!(&*field.object, ast::Expr::Path(base) if base.name == "Timer")
-                        && matches!(field.name.name.as_str(), "after" | "every"));
-                timer_ambient
-                    || expr_opens(&call.callee)
-                    || call.args.iter().any(|arg| expr_opens(&arg.value))
-            }
-            ast::Expr::Binary(e) => expr_opens(&e.left) || expr_opens(&e.right),
-            ast::Expr::Unary(e) => expr_opens(&e.operand),
-            ast::Expr::Field(e) => expr_opens(&e.object),
-            ast::Expr::Ternary(e) => {
-                expr_opens(&e.condition) || expr_opens(&e.when_true) || expr_opens(&e.when_false)
-            }
-            _ => false,
-        }
-    }
-
-    block.statements.iter().any(stmt_opens)
-}
+/// The name of the capture that hands a branch body its scope.
+const SCOPE_CAPTURE: &str = "<scope>";
 
 #[derive(Clone, Copy)]
 enum PreparedCollectionElement {
@@ -6576,6 +6514,9 @@ enum BranchBody<'b> {
 struct TryFrame {
     catches: Vec<CatchFrame>,
     finally: Option<ast::Block>,
+    /// The names `finally` is written among. A cleanup can run from a place
+    /// that sees others: a default evaluated inside the `try` body.
+    names: Vec<HashMap<String, SlotId>>,
     /// Active lexical watch scopes at the start of the try body.
     watch_scope_depth: usize,
     /// The frame is a loop over the shutdown events: leaving it releases the
@@ -7945,54 +7886,22 @@ impl<'a> FunctionLowering<'a> {
                     base => bases.push(base),
                 }
             }
-            let source_bases = bases.clone();
-            let class_id = |base: Base| match base {
-                Base::Class(id) => Some(id),
-                Base::Instance(id) => self
-                    .checked
-                    .generic_instances
-                    .get(id as usize)
-                    .map(|instance| instance.class),
-                _ => None,
-            };
-            bases.retain(|candidate| {
-                !source_bases.iter().any(|other| {
-                    if other == candidate {
-                        return false;
-                    }
-                    if Type::of(*other).accepts(Type::of(*candidate)) {
-                        return true;
-                    }
-                    let (Some(superclass), Some(mut subclass)) =
-                        (class_id(*other), class_id(*candidate))
-                    else {
-                        return false;
-                    };
-                    while let Some(parent) = self
-                        .checked
-                        .classes
-                        .get(subclass as usize)
-                        .and_then(|class| class.base)
-                    {
-                        if parent == superclass {
-                            return true;
-                        }
-                        subclass = parent;
-                    }
-                    false
-                })
-            });
-            // The checker stores union members in canonical order, whereas a
-            // source alias preserves its written order. Compare normalized
-            // sets instead of assuming those orderings coincide.
-            bases.sort_by_key(|base| union_member_canonical_key(*base, self.checked));
+            bases.retain(|base| *base != Base::Never);
+            bases.sort_unstable();
             bases.dedup();
+            if let Some(reduced) = self.checked.union_reductions.get(&bases) {
+                bases.clone_from(reduced);
+            }
             self.checked
-                .unions
-                .iter()
-                .position(|candidate| {
-                    candidate.len() == bases.len()
-                        && candidate.iter().all(|member| bases.contains(member))
+                .union_ids
+                .get(&bases)
+                .map(|&id| id as usize)
+                // Specialization interns unions of its own, after the checker.
+                .or_else(|| {
+                    self.checked.unions.iter().position(|candidate| {
+                        candidate.len() == bases.len()
+                            && candidate.iter().all(|member| bases.contains(member))
+                    })
                 })
                 .map(|id| {
                     let mut ty = Type::of(Base::Union(id as u32));
@@ -8000,12 +7909,7 @@ impl<'a> FunctionLowering<'a> {
                     ty
                 })
                 .or_else(|| {
-                    // Semantic union normalization removes alternatives
-                    // already accepted by a remaining supertype (for
-                    // example `Int32 | Decimal` becomes `Decimal`). Mirror
-                    // that canonical result when resolving the source alias
-                    // instead of looking for a union node that was never
-                    // interned.
+                    // One member left, so no union node was ever interned.
                     (bases.len() == 1).then(|| {
                         let mut ty = Type::of(bases[0]);
                         ty.nullable = nullable || reference.nullable;
@@ -9299,12 +9203,11 @@ impl<'a> FunctionLowering<'a> {
         if self.awaits_generated_member(function.span) {
             self.terminate(Terminator::Unreachable);
         } else {
-            // `main` runs in an implicit `concurrent` scope
-            // (`concurrent-blocks-and-timers`, design D5) — opened only when the
-            // body directly starts a branch (`spawn`, `Timer.after` / `every`)
-            // outside any `concurrent { }` block of its own.
-            let root_scope_slot = (function.name.name == ast::GENERATED_ENTRYPOINT
-                && body_opens_root_scope(&function.body))
+            // The entry file's top level runs in an implicit `concurrent` scope
+            // (`concurrent-blocks-and-timers`, design D5), opened only when a
+            // branch (`spawn`, `Timer.after` / `every`) belongs to it.
+            let root_scope_slot = (self.checked.starts_root_branch
+                && ast::is_entry_body(&function.name.name))
             .then(|| {
                 let id = self.emit(
                     InstKind::ScopeEnter,
@@ -9621,7 +9524,7 @@ impl<'a> FunctionLowering<'a> {
                 if self.awaits_generated_member(default.span()) {
                     continue;
                 }
-                self.lower_expr_as(default, *ty)
+                self.lower_declared_default(default, *ty)
             } else {
                 let Some(value) = self.default_value(*ty, span) else {
                     // No default: the checker already required the constructor to
@@ -12572,6 +12475,7 @@ impl<'a> FunctionLowering<'a> {
             self.try_stack.push(TryFrame {
                 catches: Vec::new(),
                 finally: None,
+                names: self.scopes.clone(),
                 watch_scope_depth: self.watch_scopes.len(),
                 releases_shutdown: true,
                 pushed_at,
@@ -12749,7 +12653,7 @@ impl<'a> FunctionLowering<'a> {
                     if frame.releases_shutdown {
                         self.release_shutdown(span);
                     }
-                    self.lower_finally_block(&frame.finally);
+                    self.lower_frame_finally(frame);
                 }
                 Scope::Unsafe(frame) => {
                     let journal = frame.journal_slot;
@@ -13309,6 +13213,7 @@ impl<'a> FunctionLowering<'a> {
                 let class = &self.checked.classes[id as usize];
                 let method = class.method(&name).expect("the checker resolved it");
                 let symbol = class_body_symbol(self.checked, id, method);
+                let slot = method.overridden.then_some(method.index as u32);
                 let returns = self.ir_type(method.returns);
                 let param = method
                     .params
@@ -13319,14 +13224,7 @@ impl<'a> FunctionLowering<'a> {
                 let left = self.lower_expr(&e.left);
                 let right = self.lower_expr_as(&e.right, param);
 
-                let result = self.emit(
-                    InstKind::Call {
-                        callee: symbol,
-                        args: vec![left, right],
-                    },
-                    returns,
-                    span,
-                );
+                let result = self.emit_operator_call(symbol, slot, left, right, returns, span);
 
                 if e.op == ast::BinaryOp::NotEq {
                     return self.emit(
@@ -17605,7 +17503,7 @@ impl<'a> FunctionLowering<'a> {
             .iter()
             .map(|capture| self.lookup_slot(&capture.name))
             .collect();
-        let capture_types: Vec<IrType> = capture_slots
+        let mut capture_types: Vec<IrType> = capture_slots
             .iter()
             .map(|slot| self.slot_type(*slot))
             .collect();
@@ -17613,7 +17511,14 @@ impl<'a> FunctionLowering<'a> {
         let mut id = info.fn_type;
         let name = self.lifted_name("branch", key);
 
-        if !info.captures.is_empty() {
+        // A body that starts a branch of its own is handed the scope it runs
+        // in, so that branch belongs to the same block.
+        let shares_scope = self.checked.nesting_branches.contains(&key);
+        if shares_scope {
+            capture_types.push(IrType::Int(IntWidth::I64));
+        }
+
+        if !capture_types.is_empty() {
             id = self.define_lifted_layout(
                 id,
                 ClosureLayout {
@@ -17625,11 +17530,19 @@ impl<'a> FunctionLowering<'a> {
             );
         }
 
-        let captures: Vec<Operand> = capture_slots
+        let mut captures: Vec<Operand> = capture_slots
             .iter()
             .map(|slot| self.emit(InstKind::Load(*slot), self.slot_type(*slot), span))
             .collect();
-        let names: Vec<String> = info.captures.iter().map(|c| c.name.clone()).collect();
+        let mut names: Vec<String> = info.captures.iter().map(|c| c.name.clone()).collect();
+        if shares_scope {
+            let scope = *self
+                .scope_stack
+                .last()
+                .expect("the checker requires a scope around every branch");
+            captures.push(self.emit(InstKind::Load(scope), IrType::Int(IntWidth::I64), span));
+            names.push(SCOPE_CAPTURE.to_string());
+        }
 
         let lifted = self.lift_branch_body(&name, &names, &capture_types, returns, body, span);
         self.lifted.push(lifted);
@@ -19391,6 +19304,9 @@ impl<'a> FunctionLowering<'a> {
             .zip(types)
             .map(|(name, ty)| inner.declare_slot(name, *ty, span))
             .collect();
+        if let Some(position) = params.iter().position(|name| name == SCOPE_CAPTURE) {
+            inner.scope_stack.push(slots[position]);
+        }
 
         match body {
             BranchBody::Expr(e) => {
@@ -19427,7 +19343,6 @@ impl<'a> FunctionLowering<'a> {
         }
     }
 
-    /// `spawn expr` / `spawn { block }` in expression position.
     /// Lowers an expression whose value the program drops. A job handle
     /// dropped by the expression that creates it can never be named again, so
     /// the runtime is told to keep nothing for it.
@@ -19447,6 +19362,7 @@ impl<'a> FunctionLowering<'a> {
         }
     }
 
+    /// `spawn expr` / `spawn { block }` in expression position.
     fn lower_spawn(&mut self, expr: &ast::SpawnExpr) -> Operand {
         let body = match &expr.body {
             ast::SpawnBody::Expr(inner) => BranchBody::Expr(inner),
@@ -22803,6 +22719,7 @@ impl<'a> FunctionLowering<'a> {
                 self.try_stack.push(TryFrame {
                     catches: Vec::new(),
                     finally: Some(finally.clone()),
+                    names: self.scopes.clone(),
                     watch_scope_depth: self.watch_scopes.len(),
                     releases_shutdown: false,
                     pushed_at,
@@ -23668,6 +23585,7 @@ impl<'a> FunctionLowering<'a> {
         self.try_stack.push(TryFrame {
             catches: Vec::new(),
             finally: finally.clone(),
+            names: self.scopes.clone(),
             watch_scope_depth: self.watch_scopes.len(),
             releases_shutdown: false,
             pushed_at,
@@ -24365,6 +24283,31 @@ impl<'a> FunctionLowering<'a> {
         self.checked.classes[id as usize]
             .method(name)
             .map(|_| (id, name.to_string()))
+    }
+
+    /// Calls an operator method on its left operand. An overridden one is
+    /// found through the object's own table, as any method call is.
+    fn emit_operator_call(
+        &mut self,
+        callee: String,
+        slot: Option<u32>,
+        left: Operand,
+        right: Operand,
+        returns: IrType,
+        span: Span,
+    ) -> Operand {
+        let call = match slot {
+            Some(index) => InstKind::CallVirtual {
+                object: left,
+                index,
+                args: vec![right],
+            },
+            None => InstKind::Call {
+                callee,
+                args: vec![left, right],
+            },
+        };
+        self.emit(call, returns, span)
     }
 
     /// The contract method a call invokes, if the receiver is a contract.
@@ -26179,7 +26122,7 @@ impl<'a> FunctionLowering<'a> {
                     if frame.releases_shutdown {
                         self.release_shutdown(span);
                     }
-                    self.lower_finally_block(&frame.finally);
+                    self.lower_frame_finally(frame);
                 }
                 Scope::Unsafe(frame) => {
                     let journal = frame.journal_slot;
@@ -26749,6 +26692,13 @@ impl<'a> FunctionLowering<'a> {
         }
     }
 
+    /// The `finally` of a frame being left from somewhere inside it.
+    fn lower_frame_finally(&mut self, frame: &TryFrame) {
+        let leaving = std::mem::replace(&mut self.scopes, frame.names.clone());
+        self.lower_finally_block(&frame.finally);
+        self.scopes = leaving;
+    }
+
     // --- `unsafe { }`/`commit { }` transactional journal (roadmap Phase 4e,
     // `fase-4e-unsafe-journal`, design D1/D2/D4) -------------------------
 
@@ -27293,6 +27243,7 @@ impl<'a> FunctionLowering<'a> {
         self.try_stack.push(TryFrame {
             catches: catches.clone(),
             finally: stmt.finally.clone(),
+            names: self.scopes.clone(),
             watch_scope_depth: self.watch_scopes.len(),
             releases_shutdown: false,
             pushed_at,
@@ -35829,7 +35780,7 @@ impl<'a> FunctionLowering<'a> {
                 .collect();
             for (index, (ty, default)) in fields.into_iter().enumerate() {
                 let value = match default {
-                    Some(expr) => self.lower_expr_as(&expr, ty),
+                    Some(expr) => self.lower_declared_default(&expr, ty),
                     None => match self.default_value(ty, span) {
                         Some(value) => value,
                         None => continue,
@@ -43313,6 +43264,15 @@ impl<'a> FunctionLowering<'a> {
         args
     }
 
+    /// Lowers a default where it is evaluated, with the names of where it is
+    /// declared: a name there never means a binding of the evaluating place.
+    fn lower_declared_default(&mut self, default: &ast::Expr, ty: IrType) -> Operand {
+        let evaluating = std::mem::replace(&mut self.scopes, vec![HashMap::new()]);
+        let value = self.lower_expr_as(default, ty);
+        self.scopes = evaluating;
+        value
+    }
+
     /// The value a parameter takes when the call omits it.
     fn lower_default(
         &mut self,
@@ -43326,7 +43286,7 @@ impl<'a> FunctionLowering<'a> {
             .expect("the checker rejects a call missing a parameter with no default");
 
         match &param.default {
-            Some(expr) => self.lower_expr_as(expr, ty),
+            Some(expr) => self.lower_declared_default(expr, ty),
             // An optional parameter with no default is absent, and absence is
             // `null`: the checker made its type nullable for exactly this.
             None => {
@@ -43343,7 +43303,7 @@ impl<'a> FunctionLowering<'a> {
     /// functions, methods, constructors, and both forms of `super`.
     fn lower_param_default(&mut self, param: &ParamInfo, ty: IrType, span: Span) -> Operand {
         match &param.default {
-            Some(expr) => self.lower_expr_as(expr, ty),
+            Some(expr) => self.lower_declared_default(expr, ty),
             None if param.optional => {
                 let IrType::Nullable(base) = ty else {
                     unreachable!("an omitted parameter without a default is nullable")
