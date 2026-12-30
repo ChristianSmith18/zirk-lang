@@ -1,0 +1,13 @@
+// A URL and a response print what identifies them and nothing private.
+import { HTTPResponse, URL } from std.http;
+import { stdout } from std.io;
+
+match URL.parse("https://example.com/search?token=hidden#part") {
+    Ok(url) => stdout.println(url),
+    Error(_) => stdout.println("invalid"),
+}
+match URL.parse("http://example.com/docs") {
+    Ok(url) => stdout.println("see {url}"),
+    Error(_) => stdout.println("invalid"),
+}
+stdout.println(HTTPResponse.from_text(201, "hidden"));
