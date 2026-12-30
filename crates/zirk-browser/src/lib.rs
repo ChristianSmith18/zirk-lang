@@ -974,111 +974,69 @@ fn bundled_standard_sources(
     let packages = [
         (
             "collections",
-            include_str!("../../../stdlib/std/collections/package.zrk"),
-            vec![(
-                "pipeline",
-                include_str!("../../../stdlib/std/collections/pipeline.zrk"),
-            )],
+            bundled_text("collections/package.zrk"),
+            vec![("pipeline", bundled_text("collections/pipeline.zrk"))],
         ),
         (
             "io",
-            include_str!("../../../stdlib/std/io/package.zrk"),
+            bundled_text("io/package.zrk"),
             vec![
-                ("stdin", include_str!("../../../stdlib/std/io/stdin.zrk")),
-                ("stdout", include_str!("../../../stdlib/std/io/stdout.zrk")),
-                ("stderr", include_str!("../../../stdlib/std/io/stderr.zrk")),
+                ("stdin", bundled_text("io/stdin.zrk")),
+                ("stdout", bundled_text("io/stdout.zrk")),
+                ("stderr", bundled_text("io/stderr.zrk")),
             ],
         ),
         (
             "environment",
-            include_str!("../../../stdlib/std/environment/package.zrk"),
-            vec![(
-                "environment",
-                include_str!("../../../stdlib/std/environment/environment.zrk"),
-            )],
+            bundled_text("environment/package.zrk"),
+            vec![("environment", bundled_text("environment/environment.zrk"))],
         ),
         (
             "fs",
-            include_str!("../../../stdlib/std/fs/package.zrk"),
-            vec![("fs", include_str!("../../../stdlib/std/fs/fs.zrk"))],
+            bundled_text("fs/package.zrk"),
+            vec![("fs", bundled_text("fs/fs.zrk"))],
         ),
         (
             "http",
-            include_str!("../../../stdlib/std/http/package.zrk"),
-            vec![("http", include_str!("../../../stdlib/std/http/http.zrk"))],
+            bundled_text("http/package.zrk"),
+            vec![("http", bundled_text("http/http.zrk"))],
         ),
         (
             "json",
-            include_str!("../../../stdlib/std/json/package.zrk"),
-            vec![("json", include_str!("../../../stdlib/std/json/json.zrk"))],
+            bundled_text("json/package.zrk"),
+            vec![("json", bundled_text("json/json.zrk"))],
         ),
         (
             "net",
-            include_str!("../../../stdlib/std/net/package.zrk"),
+            bundled_text("net/package.zrk"),
             vec![
-                ("tcp", include_str!("../../../stdlib/std/net/tcp.zrk")),
-                ("dns", include_str!("../../../stdlib/std/net/dns.zrk")),
-                (
-                    "address",
-                    include_str!("../../../stdlib/std/net/address.zrk"),
-                ),
-                ("tls", include_str!("../../../stdlib/std/net/tls.zrk")),
-                ("udp", include_str!("../../../stdlib/std/net/udp.zrk")),
-                ("local", include_str!("../../../stdlib/std/net/local.zrk")),
-                (
-                    "options",
-                    include_str!("../../../stdlib/std/net/options.zrk"),
-                ),
-                ("cause", include_str!("../../../stdlib/std/net/cause.zrk")),
-                (
-                    "interfaces",
-                    include_str!("../../../stdlib/std/net/interfaces.zrk"),
-                ),
+                ("tcp", bundled_text("net/tcp.zrk")),
+                ("dns", bundled_text("net/dns.zrk")),
+                ("address", bundled_text("net/address.zrk")),
+                ("tls", bundled_text("net/tls.zrk")),
+                ("udp", bundled_text("net/udp.zrk")),
+                ("local", bundled_text("net/local.zrk")),
+                ("options", bundled_text("net/options.zrk")),
+                ("cause", bundled_text("net/cause.zrk")),
+                ("interfaces", bundled_text("net/interfaces.zrk")),
             ],
         ),
         (
             "path",
-            include_str!("../../../stdlib/std/path/package.zrk"),
-            vec![("path", include_str!("../../../stdlib/std/path/path.zrk"))],
+            bundled_text("path/package.zrk"),
+            vec![("path", bundled_text("path/path.zrk"))],
         ),
         (
             "terminal",
-            include_str!("../../../stdlib/std/terminal/package.zrk"),
-            vec![(
-                "terminal",
-                include_str!("../../../stdlib/std/terminal/terminal.zrk"),
-            )],
+            bundled_text("terminal/package.zrk"),
+            vec![("terminal", bundled_text("terminal/terminal.zrk"))],
         ),
-        (
-            "time",
-            include_str!("../../../stdlib/std/time/package.zrk"),
-            Vec::new(),
-        ),
-        (
-            "reflect",
-            include_str!("../../../stdlib/std/reflect/package.zrk"),
-            vec![],
-        ),
-        (
-            "process",
-            include_str!("../../../stdlib/std/process/package.zrk"),
-            vec![],
-        ),
-        (
-            "sync",
-            include_str!("../../../stdlib/std/sync/package.zrk"),
-            vec![],
-        ),
-        (
-            "system",
-            include_str!("../../../stdlib/std/system/package.zrk"),
-            vec![],
-        ),
-        (
-            "testing",
-            include_str!("../../../stdlib/std/testing/package.zrk"),
-            vec![],
-        ),
+        ("time", bundled_text("time/package.zrk"), Vec::new()),
+        ("reflect", bundled_text("reflect/package.zrk"), vec![]),
+        ("process", bundled_text("process/package.zrk"), vec![]),
+        ("sync", bundled_text("sync/package.zrk"), vec![]),
+        ("system", bundled_text("system/package.zrk"), vec![]),
+        ("testing", bundled_text("testing/package.zrk"), vec![]),
     ];
 
     let mut package_programs = Vec::with_capacity(packages.len());
@@ -1102,10 +1060,7 @@ fn bundled_standard_sources(
 
         let mut package_modules = package_modules;
         if package == "json" && json_stream {
-            package_modules.push((
-                "stream",
-                include_str!("../../../stdlib/std/json/stream.zrk"),
-            ));
+            package_modules.push(("stream", bundled_text("json/stream.zrk")));
         }
         for (name, source) in package_modules {
             let module_path = format!("/stdlib/std/{package}/{name}.zrk");
@@ -1127,6 +1082,11 @@ fn bundled_standard_sources(
         }
     }
     (package_programs, modules)
+}
+
+/// A file of the library that travels inside the toolchain.
+fn bundled_text(relative: &str) -> &'static str {
+    zirk_sema::bundled::source(relative).expect("the toolchain carries this file")
 }
 
 fn add_bundled_source(
@@ -1205,6 +1165,11 @@ fn verify_browser_package_graph(
             return Err(
                 "browser package graph has duplicate or incomplete package identities".into(),
             );
+        }
+        // These names identify the program and the standard library, whose
+        // authority a package must never take.
+        if package.package == "local" || package.package.starts_with("std.") {
+            return Err("browser package graph names a reserved package".into());
         }
     }
     let mut trust_roots = std::collections::BTreeMap::new();
@@ -2524,6 +2489,40 @@ mod tests {
             verify_browser_package_graph(Some(&graph)).unwrap_err(),
             "package artifact is not valid base64"
         );
+    }
+
+    #[test]
+    fn package_graph_rejects_reserved_package_names() {
+        for name in ["std.io", "std.anything", "local"] {
+            let graph = crate::contract::PackageGraph {
+                schema_version: 1,
+                packages: vec![crate::contract::PackageArtifactInput {
+                    package: name.into(),
+                    version: "1.0.0".into(),
+                    artifact_base64: "".into(),
+                    signature: crate::contract::PackageSignature {
+                        schema_version: 1,
+                        registry_identity: "https://packages.example.test".into(),
+                        package: name.into(),
+                        version: "1.0.0".into(),
+                        artifact_digest: String::new(),
+                        signing_key_id: "fixture".into(),
+                        signature: String::new(),
+                    },
+                    lock: crate::contract::PackageLockBinding {
+                        registry_identity: "https://packages.example.test".into(),
+                        version: "1.0.0".into(),
+                        artifact_digest: String::new(),
+                        signing_key_id: "fixture".into(),
+                    },
+                }],
+                trust_roots: Vec::new(),
+            };
+            assert_eq!(
+                verify_browser_package_graph(Some(&graph)).unwrap_err(),
+                "browser package graph names a reserved package"
+            );
+        }
     }
 
     #[test]

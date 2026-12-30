@@ -1,0 +1,9 @@
+// A collection that may be absent is not an `Iterable<T>`.
+fn keep(values: List<Int64>?): Iterable<Int64> {
+    return values;
+}
+
+fn main(): Void {
+    keep(null);
+}
+main();

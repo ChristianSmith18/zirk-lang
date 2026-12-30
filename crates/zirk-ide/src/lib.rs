@@ -7,6 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Component, Path, PathBuf};
 use zirk_diagnostics::{FileId, SourceFile, SourceMap, Span};
+use zirk_sema::bundled;
 use zirk_sema::{
     Base, CanonicalConst, CheckedProgram, ReferenceRole, SemanticIndex, SemanticSymbol,
     SemanticSymbolKind, SemanticVisibility, StructuralProperty, SymbolId, Type,
@@ -204,6 +205,22 @@ impl ModuleIndex {
                 &mut index.package_modules,
             );
         }
+        for (relative, _) in bundled::SOURCES {
+            let Some((package, module)) = relative
+                .strip_suffix(".zrk")
+                .and_then(|module| module.split_once('/'))
+            else {
+                continue;
+            };
+            index
+                .package_modules
+                .entry(format!("std.{package}"))
+                .or_default()
+                .insert(
+                    module.replace('/', "."),
+                    PathBuf::from(bundled::name(relative)),
+                );
+        }
         index.local_files.sort();
         index.local_files.dedup();
         index
@@ -258,21 +275,28 @@ impl ModuleIndex {
     }
 }
 
+/// The text of a module on disk, when it is a plain file of a sensible size.
+fn read_module(path: &Path) -> Option<String> {
+    const MAX_SOURCE_BYTES: u64 = 1_048_576;
+    if std::fs::canonicalize(path).ok().as_deref() != Some(path) {
+        return None;
+    }
+    let metadata = std::fs::metadata(path).ok()?;
+    if !metadata.is_file() || metadata.len() > MAX_SOURCE_BYTES {
+        return None;
+    }
+    std::fs::read_to_string(path).ok()
+}
+
 fn parse_exported_names(path: &Path) -> Vec<CompletionCandidate> {
     use zirk_diagnostics::{DiagnosticSink, SourceFile};
     use zirk_lexer::tokenize;
 
-    const MAX_SOURCE_BYTES: u64 = 1_048_576;
-    if std::fs::canonicalize(path).ok().as_deref() != Some(path) {
-        return Vec::new();
-    }
-    if std::fs::metadata(path)
-        .ok()
-        .is_none_or(|metadata| !metadata.is_file() || metadata.len() > MAX_SOURCE_BYTES)
-    {
-        return Vec::new();
-    }
-    let Ok(text) = std::fs::read_to_string(path) else {
+    let text = match path.to_str().and_then(bundled::relative) {
+        Some(relative) => bundled::source(relative).map(str::to_owned),
+        None => read_module(path),
+    };
+    let Some(text) = text else {
         return Vec::new();
     };
     let source = SourceFile::new(path.to_string_lossy().to_string(), text);
@@ -1934,6 +1958,12 @@ mod tests {
 
         let packages = HashMap::from([("acme.net".to_owned(), package_root)]);
         let index = ModuleIndex::from_authorized_roots(&local_root, &packages);
+        // The bundled library is offered without a directory to walk.
+        assert!(
+            index
+                .exported_names("main.zrk", "std.path::path")
+                .is_some_and(|names| names.iter().any(|name| name.label == "Path"))
+        );
         assert!(index.package_modules.contains_key("acme.net"));
         assert!(!index.package_modules.contains_key("rogue.package"));
         assert!(

@@ -1,0 +1,13 @@
+// A `concurrent` block is a file-scope statement too.
+import { stdout } from std.io;
+
+fn double(n: Int32): Int32 {
+    return n * 2;
+}
+
+concurrent {
+    inmut first = double(1);
+    inmut second = double(2);
+}
+
+stdout.println(first + second);

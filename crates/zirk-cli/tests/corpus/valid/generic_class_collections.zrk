@@ -1,0 +1,66 @@
+// Collections of its type parameter as the fields of a generic class.
+import { stdout } from std.io;
+
+class Bag<T> {
+    private mut seen: Set<T>;
+    private mut counts: Map<T, Int64>;
+    private mut order: List<T>;
+
+    public construct() {
+        this.seen = Set<T>();
+        this.counts = Map<T, Int64>();
+        this.order = List<T>();
+    }
+
+    public add(value: T): Void {
+        if this.seen.add(value) { this.order.add(value); }
+        this.counts.set(value, this.count(value) + 1);
+    }
+
+    public count(value: T): Int64 {
+        if ! this.counts.contains_key(value) { return 0; }
+        return this.counts[value];
+    }
+
+    public size(): UInt64 { return this.seen.length; }
+
+    public values(): List<T> { return this.order; }
+
+    public first(): T { return this.order[0]; }
+
+    public total(): Int64 {
+        mut sum: Int64 = 0;
+        for value in this.order { sum = sum + this.count(value); }
+        return sum;
+    }
+}
+
+class Index<K, V> {
+    private mut entries: Map<K, V>;
+    public construct() { this.entries = Map<K, V>(); }
+    public put(key: K, value: V): Void { this.entries.set(key, value); }
+    public get(key: K): V { return this.entries[key]; }
+}
+
+fn counted<T>(value: T): Bag<T> {
+    mut bag = Bag<T>();
+    bag.add(value);
+    bag.add(value);
+    return bag;
+}
+
+fn main(): Void {
+    mut words = Bag<String>();
+    words.add("a");
+    words.add("a");
+    words.add("b");
+    stdout.println(words.size(), words.count("a"), words.first(), words.total());
+    mut numbers = Bag<Int64>();
+    numbers.add(5);
+    stdout.println(numbers.size(), numbers.count(5), numbers.values());
+    mut index = Index<Int64, String>();
+    index.put(1, "one");
+    stdout.println(index.get(1));
+    stdout.println(counted("z").count("z"), counted(true).size());
+}
+main();

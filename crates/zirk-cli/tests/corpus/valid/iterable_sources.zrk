@@ -1,0 +1,75 @@
+import { stdout } from std.io;
+
+fn total(values: Iterable<Int64>): Int64 {
+    mut sum: Int64 = 0;
+    for value in values { sum = sum + value; }
+    return sum;
+}
+
+fn first<T>(values: Iterable<T>): T? {
+    for value in values { return value; }
+    return null;
+}
+
+fn as_iterable(values: List<Int64>): Iterable<Int64> {
+    return values;
+}
+
+class Holder {
+    values: Iterable<Int64>;
+    construct(values: Iterable<Int64>) { this.values = values; }
+}
+
+fn through<T>(values: List<T>): T? {
+    return first<T>(values);
+}
+
+fn maybe(values: Iterable<Int64>?): Int64 {
+    if values == null { return -1; }
+    return total(values);
+}
+
+class Adder {
+    public construct() { }
+    public add_all(values: Iterable<Int64>): Int64 { return total(values); }
+}
+
+fn main(): Void {
+    mut list: List<Int64> = List<Int64>(1, 2, 3);
+    mut array: Array<Int64> = [4, 5];
+    inmut range: Range<Int64> = 1 .. 4;
+    stdout.println(total(list), total(array), total(range));
+    stdout.println(total(list.iterator()), first(list) ?? 0, first(array) ?? 0, through(list) ?? 0);
+
+    inmut view: Iterable<Int64> = list;
+    list.add(4);
+    stdout.println(total(view), total(as_iterable(list)));
+    array[0] = 40;
+    inmut held = Holder(array);
+    array[1] = 50;
+    stdout.println(total(held.values));
+    held.values = list;
+    stdout.println(total(held.values), total(held.values));
+
+    mut iterator = list.iterator();
+    inmut once: Iterable<Int64> = iterator;
+    stdout.println(total(once), total(once));
+
+    inmut adder = Adder();
+    stdout.println(adder.add_all(array), maybe(list), maybe(null));
+    mut many: List<Iterable<Int64 >> = List<Iterable<Int64 >>();
+    many.add(list);
+    many.add(array);
+    mut sum: Int64 = 0;
+    for values in many { sum = sum + total(values); }
+    stdout.println(sum);
+
+    try {
+        for value in view {
+            list.add(value);
+        }
+    } catch IteratorInvalidatedError(error) {
+        stdout.println("invalidated", list.length);
+    }
+}
+main();

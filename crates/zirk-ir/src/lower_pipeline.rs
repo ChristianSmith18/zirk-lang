@@ -16,7 +16,7 @@ impl FunctionLowering<'_> {
             unreachable!("a pipeline call has a receiver");
         };
         let (name, signature) = self
-            .generic_function_specialization(call, &function)
+            .generic_function_specialization(call.span, &function)
             .unwrap_or_else(|| {
                 panic!(
                     "`{function}` has no concrete type arguments at {:?}: {:?}",

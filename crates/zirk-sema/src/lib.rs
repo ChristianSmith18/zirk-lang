@@ -17,6 +17,7 @@
 //! becomes [`Type::Unknown`], which is compatible with everything, so one real
 //! error does not produce a dozen derived ones.
 
+pub mod bundled;
 mod checker;
 mod confusables;
 pub mod const_eval;
@@ -30,6 +31,7 @@ mod reflect;
 mod scope;
 pub mod stdlib;
 mod synth;
+pub mod task_sources;
 pub mod testing;
 pub mod type_budget;
 mod types;

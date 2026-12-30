@@ -845,7 +845,7 @@ fn source_location(sources: &SourceMap, span: Span) -> Option<(PathBuf, u32, u32
     let source = sources.file(span.file);
     let (line, column) = source.line_column_utf16(span.start);
     Some((
-        PathBuf::from(source.name()),
+        zirk_cli::bundled::path_to_open(source.name()),
         line.saturating_add(1),
         column.saturating_add(1),
     ))
