@@ -3330,3 +3330,29 @@ main();
         "[blue, red]\ntrue\nblue\n(blue, 2)\n",
     );
 }
+
+#[test]
+fn narrowed_scalars_returned_closures_and_match_arms_ending_in_a_call() {
+    assert_parity(
+        "narrowed_closures_and_arms",
+        r#"
+import { stdout } from std.io;
+fn make(): Fn() => Int32 {
+    mut base: Int32 = 1;
+    return (): Int32 => base + 1;
+}
+fn shout(): Int32 { stdout.println("called"); return 1; }
+fn main(): Void {
+    mut n: Int32? = 3;
+    if n != null { stdout.println(n.to_string()); }
+    stdout.println(make()());
+    match 2 {
+        2 => { shout(); },
+        _ => {},
+    }
+}
+main();
+"#,
+        "3\n2\ncalled\n",
+    );
+}
