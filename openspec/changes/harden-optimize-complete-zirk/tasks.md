@@ -90,7 +90,7 @@ Every implementation task includes a regression test that fails without the chan
 - [x] 8.28 Run every top-level statement of the entry file in the interpreter in source order, with or without a function named `main`; verify against native output.
 - [x] 8.29 Convert floating-point values with `String(...)`, also into a typed local and interpolated; verify natively and interpreted. List slices and sorting of strings arrive with `complete-standard-libraries`.
 - [x] 8.30 Raise a catchable `IndexOutOfBoundsError` for direct indexing of strings, arrays, and lists, as the collections specification requires, instead of ending the program; verify the uncaught report too.
-- [ ] 8.31 Describe tuple element access in the grammar summary as the language accepts it; verify with a compiled example.
+- [x] 8.31 Describe tuple element access in the grammar summary as the language accepts it; verify with a compiled example.
 - [x] 8.32 Print the result of a generic function through an imported `println` as through `stdout.println`; verify with inferred and explicit type arguments, and with the result stored first in a typed variable.
 - [x] 8.33 Compile a list literal of function values in a typed context and a generic call through a `share mod` alias; verify both natively and interpreted.
 - [ ] 8.34 Accept `Ok()` for `Result<Void, E>`, as the tutorials and the decorator semantics write it; verify construction and matching natively and interpreted.
@@ -100,7 +100,7 @@ Every implementation task includes a regression test that fails without the chan
 - [x] 8.38 Report a diagnostic, instead of a checker panic, for a method called on a value of an intersection that cannot be compiled.
 - [ ] 8.39 Let the checker record how each union reduces and lowering read that decision, as intersections do, so that both agree on classes that implement a contract; verify natively and interpreted.
 - [ ] 8.40 Dispatch `==` through an overridden `_equals` by the runtime class of the left operand, also inside records, tuples, enums and collections; verify natively and interpreted.
-- [ ] 8.41 Carry the bound of a type parameter into the generic calls made with it, so that `build<T>()` accepts a `T` with the same constraint; decide from the specification whether a constructor may assign its own `inmut::strict` field, and make code and text agree.
+- [x] 8.41 Carry the bound of a type parameter into the generic calls made with it, so that `build<T>()` accepts a `T` with the same constraint; decide from the specification whether a constructor may assign its own `inmut::strict` field, and make code and text agree.
 - [x] 8.42 Compile a `Never` value returned where another type is declared, and a literal union returned as its base type, instead of producing invalid IR; verify natively and interpreted.
 - [x] 8.43 Resolve an import alias as a type, and accept `null` as the default of a nullable collection parameter; verify natively and interpreted.
 - [x] 8.44 Accept `#override to_string()` in a program that does not import `std.io`.
@@ -119,7 +119,7 @@ Every implementation task includes a regression test that fails without the chan
 - [x] 8.57 Make the diagnostics for a `Job` read inside and after its `concurrent` block agree: following the help of E0469 must not lead to E0471.
 - [x] 8.58 Keep closing parentheses, type arguments, and comments when `zirk format` breaks a long call, and refuse to write a result whose tokens differ from the source.
 - [x] 8.59 Accept `null` from a function that declares a nullable collection such as `List<Int32>?`.
-- [ ] 8.60 Infer the parameter types of a lambda from the callable type its context expects, as the specification allows.
+- [x] 8.60 Infer the parameter types of a lambda from the callable type its context expects, as the specification allows.
 - [x] 8.61 Accept `Array`, `List`, `Range`, and `Iterator` values where `Iterable<T>` is expected.
 - [ ] 8.62 Where `T[n]` is declared, accept a shorter array, fill the missing elements with the default of `T`, and warn; reject a longer one. A length known only at run time follows the same rule, with a catchable error instead of a diagnostic. Verify natively and interpreted.
 - [x] 8.63 Report out-of-range bounds of a string slice as the collections specification requires, together with 8.30.

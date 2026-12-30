@@ -791,6 +791,7 @@ fn is_native_memory_operation(kind: &InstKind) -> bool {
         | InstKind::ScopeExit { .. }
         | InstKind::ScopeExitCollectAll { .. }
         | InstKind::ScopeCancel { .. }
+        | InstKind::JobDiscard { .. }
         | InstKind::ScopeOutcomeWaitTake { .. }
         | InstKind::BranchStart { .. }
         | InstKind::BackgroundStart { .. }
