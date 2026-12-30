@@ -332,8 +332,7 @@ pub struct NullableObject {
     value: *mut c_void,
 }
 
-/// In-memory payload of a `Regex.Match` object, after the three-word GC
-/// header.
+/// In-memory payload of a `Regex.Match` object, after the GC header.
 #[repr(C)]
 pub struct RegexMatch {
     pub text: *mut c_void,

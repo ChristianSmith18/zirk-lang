@@ -733,9 +733,8 @@ unsafe fn header_word(object: *mut c_void, word: usize) -> *mut usize {
     unsafe { (object as *mut usize).add(word) }
 }
 
-/// `object`'s own header size word — [`crate::clone`]'s own read of "how
-/// many bytes does this allocation occupy", the same word [`get_size`]
-/// reads, exposed across the module boundary since the deep-clone
+/// The size in `object`'s own header — [`crate::clone`]'s own read of "how
+/// many bytes does this allocation occupy", exposed across the module boundary since the deep-clone
 /// traversal needs it to size its own allocation identically (design D2).
 ///
 /// # Safety
@@ -3261,8 +3260,7 @@ mod tests {
     #[test]
     fn an_unreachable_cycle_is_fully_reclaimed() {
         let _guard = reset_state();
-        // Two objects, each holding the other at header-relative offset 24
-        // (right after the 3-word header) — a cycle with no root pointing
+        // Two objects, each holding the other right after the header — a cycle with no root pointing
         // into it at all.
         let descriptor = descriptor_with_fields(&[crate::collector::HEADER_BYTES]);
         unsafe {

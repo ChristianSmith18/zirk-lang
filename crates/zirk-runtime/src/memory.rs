@@ -55,7 +55,7 @@ pub unsafe extern "C" fn zirk_rt_alloc(size: usize, align: usize) -> *mut c_void
     // its own: `is` compares references, and two zero-sized objects that
     // shared an address would be indistinguishable. Every real allocation is
     // already at least header-sized (`object_struct` emits the header as its
-    // first three fields), but this floor is enforced regardless: the size word
+    // first fields), but this floor is enforced regardless: the size word
     // is always written, so serving anything smaller would write past the
     // allocation.
     let size = size.max(1).max(crate::collector::HEADER_BYTES);

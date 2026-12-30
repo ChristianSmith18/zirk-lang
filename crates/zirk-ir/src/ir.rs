@@ -931,15 +931,12 @@ pub struct ProjectGlobalWatchEvent {
 /// What one object holds in memory.
 ///
 /// ```text
-///    object  =  [ type descriptor | next (mark bit) | size | field₁ | field₂ | … ]
+///    object  =  [ type descriptor | size and kind | field₁ | field₂ | … ]
 /// ```
 ///
-/// The header grew from one word to three in `fase-4e-colector-mark-sweep`
-/// (ADR-003's "Cierre de la decisión", design D1): the dispatch descriptor
-/// (unchanged — every existing reader keeps reading it unmasked), an
-/// intrusive `next`-allocation pointer the collector's sweep walks (mark bit
-/// hidden in its low bit), and the allocation's own byte size (so sweep can
-/// `dealloc` correctly). Nothing here fixes the header's word count as a
+/// The header is two words (ADR-003): the dispatch descriptor, and the size of
+/// the allocation in 32 bits followed by four bytes that depend on the kind of
+/// object. Nothing here fixes the header's word count as a
 /// literal — codegen (`OBJECT_HEADER_FIELDS`, `crates/zirk-codegen-llvm`) is
 /// the single place that does, so growing it is a codegen-only change; this
 /// layout only ever describes fields *after* the header, whatever it is.
