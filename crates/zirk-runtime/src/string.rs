@@ -13,7 +13,7 @@
 //! A string handle is the object pointer itself, with a `ZirkString` payload
 //! starting after the standard GC header.
 
-use crate::short_copy::copy_bytes;
+use crate::short_copy::{copy_bytes, same_bytes};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicPtr, AtomicU8, AtomicUsize, Ordering};
 
@@ -1119,7 +1119,9 @@ pub unsafe extern "C" fn zirk_str_eq(left: *const c_void, right: *const c_void) 
     let right = unsafe { borrow(right) };
 
     match (left, right) {
-        (Some(a), Some(b)) => unsafe { a.as_str() == b.as_str() || a.as_nfc() == b.as_nfc() },
+        (Some(a), Some(b)) => unsafe {
+            same_bytes(a.as_str().as_bytes(), b.as_str().as_bytes()) || a.as_nfc() == b.as_nfc()
+        },
         // Two absent strings are equal to each other and to nothing else.
         (None, None) => true,
         _ => false,

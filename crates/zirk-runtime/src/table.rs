@@ -10,7 +10,7 @@
 //! the secret; should insertion ever meet a probe sequence far longer than
 //! chance produces, the table moves to SipHash for good.
 
-use crate::short_copy::copy_bytes;
+use crate::short_copy::{copy_bytes, same_bytes};
 use std::borrow::Cow;
 use std::ffi::c_void;
 use std::hash::{BuildHasher, RandomState};
@@ -299,7 +299,13 @@ impl Table {
                 .chunks(8)
                 .zip(slot)
                 .all(|(chunk, word)| word_of(chunk) == *word),
-            Key::Text(text) => may_be && unsafe { stored_text(slot) } == text.map(str::as_bytes),
+            Key::Text(text) => {
+                may_be
+                    && match (unsafe { stored_text(slot) }, text) {
+                        (Some(stored), Some(text)) => same_bytes(stored, text.as_bytes()),
+                        (stored, text) => stored.is_none() && text.is_none(),
+                    }
+            }
             Key::Composite(key) => {
                 may_be && unsafe { &*(slot[1] as usize as *const CompositeKey) } == key
             }
@@ -698,6 +704,7 @@ impl Drop for Table {
 
 /// # Safety
 /// `slot` must be the words of a live text entry.
+#[inline(always)]
 unsafe fn stored_text(slot: &[u64]) -> Option<&[u8]> {
     if slot[1] == NULL_TEXT {
         return None;

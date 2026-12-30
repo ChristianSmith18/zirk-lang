@@ -1,9 +1,9 @@
-//! Copies of a few bytes without a call.
+//! Copies and comparisons of a few bytes without a call.
 //!
-//! Most of what `String` and `Map` copy is a handful of bytes, where calling
-//! `memcpy` costs more than the copy.
+//! Most of what `String` and `Map` copy or compare is a handful of bytes, where
+//! calling `memcpy` or `memcmp` costs more than the work.
 
-/// The longest copy made here.
+/// The longest text handled here.
 const SHORT: usize = 32;
 
 /// [`std::ptr::copy_nonoverlapping`] over bytes, inline up to [`SHORT`] of
@@ -46,6 +46,33 @@ pub(crate) unsafe fn copy_bytes(source: *const u8, destination: *mut u8, len: us
     }
 }
 
+/// `left == right`, inline up to [`SHORT`] bytes: the first and the last bytes
+/// of both, of one width, overlapping in the middle.
+#[inline(always)]
+pub(crate) fn same_bytes(left: &[u8], right: &[u8]) -> bool {
+    #[inline(always)]
+    fn ends<const N: usize>(left: &[u8], right: &[u8]) -> bool {
+        let same = |left: Option<&[u8; N]>, right| left == right;
+        // Both are compared, so that one branch tells the result.
+        same(left.first_chunk(), right.first_chunk()) & same(left.last_chunk(), right.last_chunk())
+    }
+
+    let len = left.len();
+    if len != right.len() {
+        return false;
+    }
+    match len {
+        0 => true,
+        1..4 => [0, len / 2, len - 1]
+            .iter()
+            .all(|&at| left[at] == right[at]),
+        4..8 => ends::<4>(left, right),
+        8..16 => ends::<8>(left, right),
+        16..=SHORT => ends::<16>(left, right),
+        _ => left == right,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -66,6 +93,21 @@ mod tests {
                 let mut expected = [0_u8; 80];
                 expected[offset..offset + len].copy_from_slice(&source[offset..offset + len]);
                 assert_eq!(destination, expected, "{len} bytes at {offset}");
+            }
+        }
+    }
+
+    #[test]
+    fn every_short_length_compares_all_of_its_bytes() {
+        let text: Vec<u8> = (1..=80).collect();
+        for len in 0..=70 {
+            let left = &text[..len];
+            assert!(same_bytes(left, &left.to_vec()), "{len} equal bytes");
+            assert!(!same_bytes(left, &text[..len + 1]), "{len} and one more");
+            for at in 0..len {
+                let mut other = left.to_vec();
+                other[at] ^= 0x80;
+                assert!(!same_bytes(left, &other), "byte {at} of {len}");
             }
         }
     }
