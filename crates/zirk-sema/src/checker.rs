@@ -1395,6 +1395,9 @@ pub struct CheckedProgram {
     /// calls, keyed by call span. IR specialization consumes this metadata so
     /// generic dispatch stays compile-time and never needs runtime reflection.
     pub generic_call_substitutions: HashMap<Span, GenericCallInfo>,
+    /// The generic calls the program reaches with concrete type arguments,
+    /// those written in generic bodies included. Lowering fills it.
+    pub instantiated_calls: Vec<GenericCallInfo>,
     /// Method calls served by the bundled collection pipeline, keyed by call
     /// span, naming the function the receiver is passed to.
     pub pipeline_calls: HashMap<Span, String>,
@@ -5728,6 +5731,7 @@ impl<'a> Checker<'a> {
             standard_path_calls: self.standard_path_calls,
             standard_terminal_calls: self.standard_terminal_calls,
             generic_call_substitutions: self.generic_call_substitutions,
+            instantiated_calls: Vec::new(),
             pipeline_calls: self.pipeline_calls,
             safe_runtime_calls: self.safe_runtime_calls,
             iterable_adapters: self.iterable_adapters,
@@ -11865,6 +11869,28 @@ impl<'a> Checker<'a> {
         }
 
         let mut edges = adoptions;
+        // A generic method called through a contract may run the body of any
+        // class that writes it.
+        for (id, class) in self.classes.iter().enumerate() {
+            for &contract in &class.contracts {
+                for required in &self.contracts[contract as usize].methods {
+                    if required.type_params.is_empty()
+                        || !class
+                            .method(&required.name)
+                            .is_some_and(|method| method.from_contract.is_none())
+                    {
+                        continue;
+                    }
+                    edges.push(GenericEdge {
+                        from: GenericNode::Contract(contract),
+                        to: GenericNode::Method(id as u32, required.name.clone()),
+                        at: class.span,
+                        params: Vec::new(),
+                        args: Vec::new(),
+                    });
+                }
+            }
+        }
         if bodies.is_empty() {
             return edges;
         }
