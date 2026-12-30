@@ -189,7 +189,7 @@ native backend is delivered.
 | Feature | Lexer | Parsed | Sema | Lowered | Runtime | CLI | Notes |
 |---|---|---|---|---|---|---|---|
 | `Fn(P...) => R` / `Function(P...) => R` annotations | yes | yes | yes | yes | yes | yes | `fase-4d-callables`; named/capture-less lambda freely interchangeable. |
-| Escaping single-capturing closure literal | yes | yes | yes | yes | yes | yes | Directly at local initializer or `return` only; D14. |
+| Escaping capturing closures | yes | yes | yes | yes | yes | yes | Locals, reassignment, fields, collection elements, parameters, returns, ternaries and generic calls, when every capture can be cloned and none is a borrowed view; others keep their own type (D14). Optional function types are rejected by the checker. |
 | `is` between callables | yes | yes | yes | yes | yes | yes | D15; `==`/`!=` still rejected. |
 | Recursive lambda with explicit binding | yes | yes | yes | yes | yes | yes | `fase-4d-callables` corpus. |
 | Multiple declarations, simultaneous assignment | yes | yes | yes | yes | yes | yes | `fase-4d-declaraciones-multiples`; `left, right = right, left` swaps. |

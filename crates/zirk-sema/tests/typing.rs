@@ -15232,3 +15232,82 @@ fn a_safe_read_does_not_type_the_member_as_absent() {
     );
     assert!(output.contains(codes::TYPE_MISMATCH.as_str()), "{output}");
 }
+
+const HELD: &str = "class OpenError implements Error {
+    construct() { }
+    message(): String { return \"open error\"; }
+    code(): String { return \"OPEN\"; }
+    cause(): Error? { return null; }
+}
+class File implements Resource<OpenError> { close(): Result<Void, OpenError> { return Ok(this.done()); } done(): Void { return; } is_closed(): Boolean { return true; } }
+";
+
+#[test]
+fn a_shared_fn_position_takes_only_closures_whose_captures_can_be_cloned() {
+    let output = rejected(&format!(
+        "{HELD}fn main(): Void {{
+             inmut file = File();
+             inmut held = (): Void => {{ inmut kept = file; }};
+             mut actions: List<Fn() => Void> = [];
+             actions.add(held);
+         }}"
+    ));
+    assert!(
+        output.contains(codes::AMBIGUOUS_CAPTURING_CALLABLE.as_str()),
+        "{output}"
+    );
+}
+
+#[test]
+fn a_function_value_that_may_hold_an_unclonable_closure_is_not_clone() {
+    let output = rejected(&format!(
+        "{HELD}fn keep(run: Fn() => Void): Fn() => Void {{ return run; }}
+         fn main(): Void {{
+             inmut file = File();
+             inmut copy = keep((): Void => {{ inmut kept = file; }}).clone();
+         }}"
+    ));
+    assert!(output.contains(codes::NOT_CLONE.as_str()), "{output}");
+}
+
+#[test]
+fn a_plain_function_value_is_still_clone() {
+    accepted(
+        "fn keep(run: Fn() => Void): Fn() => Void { return run; }
+         fn main(): Void {
+             inmut one = 1;
+             inmut copy = keep((): Void => { inmut kept = one; }).clone();
+         }",
+    );
+}
+
+#[test]
+fn a_call_through_a_shared_fn_value_forgets_what_was_narrowed() {
+    let output = rejected(
+        "class Box { public value: Int32?; construct() { this.value = 1; } }
+         fn main(): Void {
+             inmut box = Box();
+             inmut plain = (): Void => { };
+             mut actions: List<Fn() => Void> = [];
+             actions.add((): Void => { box.value = null; });
+             actions.add(plain);
+             if box.value != null {
+                 actions[0]();
+                 inmut value: Int32 = box.value;
+             }
+         }",
+    );
+    assert!(output.contains(codes::TYPE_MISMATCH.as_str()), "{output}");
+}
+
+#[test]
+fn an_optional_function_type_is_rejected_by_the_checker() {
+    let output = rejected(
+        "type Action = Fn() => Void;
+         fn main(): Void { mut action: Action? = null; }",
+    );
+    assert!(
+        output.contains("a function type cannot be optional yet"),
+        "{output}"
+    );
+}

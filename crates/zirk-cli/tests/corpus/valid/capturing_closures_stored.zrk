@@ -82,3 +82,32 @@ fn choose(first: Boolean, by: Int32): Fn(Int32) => Int32 {
 
 stdout.println(choose(true, 2)(10));
 stdout.println(choose(false, 2)(10));
+
+fn keep<T>(first: T, second: T): T { return second; }
+
+fn replaced(k: Int32): Void {
+    mut current = (value: Int32): Int32 => value + k;
+    current = (value: Int32): Int32 => value + k + 1;
+    current = (value: Int32): Int32 => value;
+    stdout.println(current(1));
+
+    mut inferred = [
+        (value: Int32): Int32 => value + k,
+        (value: Int32): Int32 => value + k + 1,
+        (value: Int32): Int32 => value,
+    ];
+    inferred[0] = (value: Int32): Int32 => value * k;
+    for f in inferred { stdout.println(f(10)); }
+
+    inmut low = (value: Int32): Int32 => value - k;
+    inmut high = (value: Int32): Int32 => value + k + 100;
+    inmut chosen = k > 0 ? high : low;
+    stdout.println(chosen(1));
+    stdout.println(keep(high, low)(1));
+
+    mut table: Array<Fn(Int32) => Int32> = [low, high];
+    table[0] = (value: Int32): Int32 => value + k + 7;
+    stdout.println(table[0](1));
+}
+
+replaced(2);
