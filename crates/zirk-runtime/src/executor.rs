@@ -194,9 +194,7 @@ pub(crate) fn wake_timer_signals() {
         let waiting = std::mem::take(&mut signals.waiting);
         signals.wakeups.extend(waiting);
     }
-    let (flag, cv) = &POOL_EVENT;
-    *flag.lock().unwrap_or_else(|error| error.into_inner()) = true;
-    cv.notify_all();
+    announce_pool_event();
 }
 
 /// Parks the current task for `delay_nanos`, or until a timer signal. It arms an
@@ -294,9 +292,7 @@ pub fn notify_pool_event() {
             .unwrap_or_else(|e| e.into_inner())
             .extend(waiting);
     }
-    let (flag, cv) = &POOL_EVENT;
-    *flag.lock().unwrap() = true;
-    cv.notify_all();
+    announce_pool_event();
 }
 
 pub(crate) fn current_executor_id() -> u64 {
@@ -314,9 +310,19 @@ pub(crate) fn notify_network_task(executor_id: u64, task: TaskId) {
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .notify((executor_id, task), NETWORK_WAITER_CAPACITY);
+    announce_pool_event();
+}
+
+/// Wakes the executor, unless an event it has not seen yet already did.
+fn announce_pool_event() {
     let (flag, cv) = &POOL_EVENT;
-    *flag.lock().unwrap_or_else(|error| error.into_inner()) = true;
-    cv.notify_all();
+    let was_set = std::mem::replace(
+        &mut *flag.lock().unwrap_or_else(|error| error.into_inner()),
+        true,
+    );
+    if !was_set {
+        cv.notify_all();
+    }
 }
 
 /// Requests cancellation from a native reactor thread. The executor remains
@@ -336,9 +342,7 @@ pub(crate) fn request_external_cancel(executor_id: u64, task: TaskId) -> bool {
         }
         requests.push(request);
     }
-    let (flag, cv) = &POOL_EVENT;
-    *flag.lock().unwrap_or_else(|error| error.into_inner()) = true;
-    cv.notify_all();
+    announce_pool_event();
     true
 }
 
