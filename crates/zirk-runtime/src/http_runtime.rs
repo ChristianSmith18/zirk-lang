@@ -7088,6 +7088,7 @@ fn serve_http1_request(
 
 /// Serves one request, or several when the connection is `kept`. `next_handler`
 /// is called once for each.
+#[allow(clippy::too_many_arguments)]
 fn serve_http1_requests<H>(
     place: &ConnectionPlace,
     stream: HttpServerIo,

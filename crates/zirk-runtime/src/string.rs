@@ -113,7 +113,7 @@ const ASCII: u8 = 1;
 const CONCATENATED: u8 = 2;
 
 fn kind_of(is_ascii: bool, concatenated: bool) -> u8 {
-    u8::from(is_ascii) * ASCII | u8::from(concatenated) * CONCATENATED
+    (u8::from(is_ascii) * ASCII) | (u8::from(concatenated) * CONCATENATED)
 }
 
 /// What a String object takes before the text it holds itself.

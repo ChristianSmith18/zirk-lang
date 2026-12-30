@@ -102,7 +102,8 @@ mod tests {
         let text: Vec<u8> = (1..=80).collect();
         for len in 0..=70 {
             let left = &text[..len];
-            assert!(same_bytes(left, &left.to_vec()), "{len} equal bytes");
+            let elsewhere = left.to_vec();
+            assert!(same_bytes(left, &elsewhere), "{len} equal bytes");
             assert!(!same_bytes(left, &text[..len + 1]), "{len} and one more");
             for at in 0..len {
                 let mut other = left.to_vec();
