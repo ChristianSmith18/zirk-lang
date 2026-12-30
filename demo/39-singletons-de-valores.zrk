@@ -14,7 +14,7 @@ type Wait = 250ms | 1s;
 type Day = Date(2026, 12, 25) | Date(2027, 1, 1);
 type ClockTime = Time(9, 30) | Time(17, 0);
 type Moment = DateTime(Date(2026, 12, 25), Time(9, 30))
-            | DateTime(Date(2027, 1, 1), Time(0, 0));
+| DateTime(Date(2027, 1, 1), Time(0, 0));
 type Color = Shade.Red | Shade.Blue;
 
 fn quantity(value: Quantity): String {

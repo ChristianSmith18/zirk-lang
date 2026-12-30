@@ -1,8 +1,7 @@
 import { Transaction, Transactional } from "./transaction";
 
 share class UserRepository {
-    @Transactional
-    save(
+    @Transactional save(
         transaction: Transaction,
         value: Int32,
         should_fail: Boolean,

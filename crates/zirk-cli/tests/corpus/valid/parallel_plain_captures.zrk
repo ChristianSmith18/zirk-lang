@@ -33,7 +33,7 @@ fn main(): Void {
     mut map: Map<String, Int32> = Map<String, Int32>();
     map.set("a", 1);
     mut text: String = "abc";
-    mut pair =(1, [2]);
+    mut pair = (1, [2]);
     mut shape = Shape.Dot([4]);
     mut box = Box([5]);
     list.add(4);
@@ -47,7 +47,7 @@ fn main(): Void {
     inmut total = parallel { list.length + map.length + text.length + pair[1].length + box.items.length };
     stdout.println(total.to_string());
     stdout.println(list.parallel.map((n: Int32): Int32 => n + box.items.length as Int32).to_list());
-    stdout.println(Parallel.each(list,(n: Int32): Int32 => n + text.length as Int32));
+    stdout.println(Parallel.each(list, (n: Int32): Int32 => n + text.length as Int32));
     inmut held = list.clone();
     stdout.println(Thread.run((): Int32 => held.length as Int32));
     mut fixed: List<Int32> = [7, 8];

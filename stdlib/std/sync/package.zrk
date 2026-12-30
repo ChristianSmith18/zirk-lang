@@ -32,7 +32,7 @@ share class SemaphorePermit implements Resource<Error> {
     }
 
     close(): Result<Void, Error> {
-        if ! this.released {
+        if !this.released {
             this.released = true;
             this.gate.release();
         }

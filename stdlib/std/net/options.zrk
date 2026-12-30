@@ -74,12 +74,12 @@ share class TCPOptions {
         receive_buffer: UInt32? = null,
     ): Result<TCPOptions, NetworkOptionError> {
         inmut text = OptionText.time("connect", connect_timeout)
-            + OptionText.time("read", read_timeout)
-            + OptionText.time("write", write_timeout)
-            + OptionText.flag("nodelay", no_delay)
-            + OptionText.time("keepalive", keepalive)
-            + OptionText.size("sendbuf", send_buffer)
-            + OptionText.size("recvbuf", receive_buffer);
+        + OptionText.time("read", read_timeout)
+        + OptionText.time("write", write_timeout)
+        + OptionText.flag("nodelay", no_delay)
+        + OptionText.time("keepalive", keepalive)
+        + OptionText.size("sendbuf", send_buffer)
+        + OptionText.size("recvbuf", receive_buffer);
         return match OptionText.validate(text) {
             Ok(valid) => TCPOptions.create_ok(TCPOptions(valid));
             Error(error) => TCPOptions.create_error(error);
@@ -108,9 +108,9 @@ share class TCPListenerOptions {
         receive_buffer: UInt32? = null,
     ): Result<TCPListenerOptions, NetworkOptionError> {
         inmut text = OptionText.size("backlog", backlog)
-            + OptionText.flag("reuse", reuse_address)
-            + OptionText.size("sendbuf", send_buffer)
-            + OptionText.size("recvbuf", receive_buffer);
+        + OptionText.flag("reuse", reuse_address)
+        + OptionText.size("sendbuf", send_buffer)
+        + OptionText.size("recvbuf", receive_buffer);
         return match OptionText.validate(text) {
             Ok(valid) => TCPListenerOptions.create_ok(TCPListenerOptions(valid));
             Error(error) => TCPListenerOptions.create_error(error);
@@ -119,10 +119,14 @@ share class TCPListenerOptions {
 
     encoded(): String { return this.value; }
 
-    private static create_ok(value: TCPListenerOptions): Result<TCPListenerOptions, NetworkOptionError> {
+    private static create_ok(
+        value: TCPListenerOptions,
+    ): Result<TCPListenerOptions, NetworkOptionError> {
         return Ok(value);
     }
-    private static create_error(error: NetworkOptionError): Result<TCPListenerOptions, NetworkOptionError> {
+    private static create_error(
+        error: NetworkOptionError,
+    ): Result<TCPListenerOptions, NetworkOptionError> {
         return Error(error);
     }
 }
@@ -139,9 +143,9 @@ share class TLSOptions {
         write_timeout: Duration? = null,
     ): Result<TLSOptions, NetworkOptionError> {
         inmut text = OptionText.time("connect", connect_timeout)
-            + OptionText.time("handshake", handshake_timeout)
-            + OptionText.time("read", read_timeout)
-            + OptionText.time("write", write_timeout);
+        + OptionText.time("handshake", handshake_timeout)
+        + OptionText.time("read", read_timeout)
+        + OptionText.time("write", write_timeout);
         return match OptionText.validate(text) {
             Ok(valid) => TLSOptions.create_ok(TLSOptions(valid));
             Error(error) => TLSOptions.create_error(error);
@@ -174,11 +178,11 @@ share class UDPOptions {
         multicast_hops: UInt8? = null,
     ): Result<UDPOptions, NetworkOptionError> {
         inmut text = OptionText.time("read", read_timeout)
-            + OptionText.time("write", write_timeout)
-            + OptionText.size("sendbuf", send_buffer)
-            + OptionText.size("recvbuf", receive_buffer)
-            + OptionText.flag("broadcast", broadcast)
-            + OptionText.hops("hops", multicast_hops);
+        + OptionText.time("write", write_timeout)
+        + OptionText.size("sendbuf", send_buffer)
+        + OptionText.size("recvbuf", receive_buffer)
+        + OptionText.flag("broadcast", broadcast)
+        + OptionText.hops("hops", multicast_hops);
         return match OptionText.validate(text) {
             Ok(valid) => UDPOptions.create_ok(UDPOptions(valid));
             Error(error) => UDPOptions.create_error(error);
@@ -206,8 +210,8 @@ share class LocalOptions {
         write_timeout: Duration? = null,
     ): Result<LocalOptions, NetworkOptionError> {
         inmut text = OptionText.time("connect", connect_timeout)
-            + OptionText.time("read", read_timeout)
-            + OptionText.time("write", write_timeout);
+        + OptionText.time("read", read_timeout)
+        + OptionText.time("write", write_timeout);
         return match OptionText.validate(text) {
             Ok(valid) => LocalOptions.create_ok(LocalOptions(valid));
             Error(error) => LocalOptions.create_error(error);
@@ -219,7 +223,9 @@ share class LocalOptions {
     private static create_ok(value: LocalOptions): Result<LocalOptions, NetworkOptionError> {
         return Ok(value);
     }
-    private static create_error(error: NetworkOptionError): Result<LocalOptions, NetworkOptionError> {
+    private static create_error(
+        error: NetworkOptionError,
+    ): Result<LocalOptions, NetworkOptionError> {
         return Error(error);
     }
 }

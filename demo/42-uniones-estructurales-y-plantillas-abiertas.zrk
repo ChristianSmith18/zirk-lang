@@ -30,23 +30,17 @@ fn on<T, K from String & keyof T>(
     value: T,
     event: "{K}Changed",
     new_value: T[K],
-    callback: Fn(T[K]) => Void
+    callback: Fn(T[K]) => Void,
 ): Void {
     callback(new_value);
 }
 
 type Person = { age: Int32; name: String };
 contract Watched<T> {
-    on<K from String & keyof T>(
-        event: "{K}Changed",
-        callback: Fn(T[K]) => Void
-    ): Void;
+    on<K from String & keyof T>(event: "{K}Changed", callback: Fn(T[K]) => Void): Void;
 }
 class PersonWatcher implements Watched<Person> {
-    on<K from String & keyof Person>(
-        event: "{K}Changed",
-        callback: Fn(Person[K]) => Void
-    ): Void { }
+    on<K from String & keyof Person>(event: "{K}Changed", callback: Fn(Person[K]) => Void): Void { }
 }
 
 fn watch_person(person: Watched<Person>): Void {

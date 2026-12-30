@@ -23,7 +23,7 @@ inmut part = result[0: 2] // error: tuples do not slice
 Tuple destructuring works both at binding sites and inside `match`:
 
 ```zirk
-inmut (name, score) =("Ada", 100)
+inmut (name, score) = ("Ada", 100)
 
 match result {
     ("", 0, false) => show_empty();

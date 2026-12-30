@@ -7,14 +7,13 @@ fn dec StringLength(minimum: Int32, maximum: Int32) {
                 builder.require_min_length(minimum);
                 builder.require_max_length(maximum);
             }
-            _ => {}
+            _ => { }
         }
     }
 }
 
 class Label {
-    @StringLength(2, 4)
-    value: String;
+    @StringLength(2, 4) value: String;
 
     construct(value: String) {
         this.value = value;

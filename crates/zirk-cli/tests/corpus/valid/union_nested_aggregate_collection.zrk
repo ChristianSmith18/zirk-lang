@@ -17,7 +17,7 @@ fn main(): Void {
     mut keys: Set<Composite> = Set();
     inmut payload: Payload = Payload.Text("nested union payload");
     inmut union_value: Item = payload;
-    inmut key: Composite =(union_value, 7);
+    inmut key: Composite = (union_value, 7);
     values.set(key, Envelope.Item(union_value));
     keys.add(key);
 

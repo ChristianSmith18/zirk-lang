@@ -17,8 +17,8 @@ This is callable compatibility, not traditional overload resolution.
 ## Signature components
 
 ```zirk
-inmut decode: Fn(source: String, radix?: Int, ... flags: String)
-=> Result<Int, ParseError>
+inmut decode: Fn(source: String, radix?: Int, ...flags: String)
+    => Result<Int, ParseError>
 ```
 
 Labels participate in named calls. `?` records optionality and `...` records a
@@ -72,8 +72,8 @@ otherwise.
 
 ```zirk
 inmut bad: Fn(Int) => Int = (value: String) => value.length // parameter mismatch
-inmut partial = add(2)                                     // no partial application
-inmut same = add == add                                    // no callable equality
+inmut partial = add(2) // no partial application
+inmut same = add == add // no callable equality
 ```
 
 ## API
@@ -122,8 +122,8 @@ inmut decode: Fn(source: String, radix?: Int, ...flags: String)
 ```zirk
 // invalid forms
 inmut bad: Fn(Int) => Int = (value: String) => value.length; // parameter mismatch
-inmut partial = add(2);                                      // no partial application
-inmut same = add == add;                                     // no callable equality
+inmut partial = add(2); // no partial application
+inmut same = add == add; // no callable equality
 ```
 
 ---

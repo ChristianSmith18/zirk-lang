@@ -65,7 +65,7 @@ fn main(): Void {
     // 4. Ambient timers: `Timer.every` is cancelled on scope close, so the
     //    block does not hang.
     concurrent {
-        Timer.every(1ms,(): Void => { });
+        Timer.every(1ms, (): Void => { });
         Timer.sleep(3ms);
     }
     stdout.println(42);

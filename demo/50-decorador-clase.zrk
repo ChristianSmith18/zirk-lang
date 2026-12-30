@@ -7,7 +7,7 @@ class MemberDescriptor {
         public visibility: String,
         public mutability: String,
         public is_static: Boolean,
-    ) {}
+    ) { }
 }
 
 class RouteDescriptor {
@@ -21,7 +21,7 @@ class RouteDescriptor {
 }
 
 @WithId
-class User {}
+class User { }
 
 fn dec WithId() {
     class(target) {
@@ -35,7 +35,7 @@ fn dec WithId() {
                 );
                 builder.add_descriptor("route", RouteDescriptor("GET", "/users"));
             }
-            _ => {}
+            _ => { }
         }
     }
 }

@@ -17,7 +17,7 @@ fn add(total: Atomic<Int64>, value: Int64): Void {
 }
 
 fn fail(message: String, turns: Int32): Void throws Failure {
-    for mut i: Int32 = 0; i < turns; i ++ {
+    for mut i: Int32 = 0; i < turns; i++ {
         Timer.sleep(1ms);
     }
     throw Failure(message);
@@ -25,7 +25,7 @@ fn fail(message: String, turns: Int32): Void throws Failure {
 
 fn main(): Void {
     inmut::strict total: Atomic<Int64> = Atomic(0);
-    mut kept: List<Job<Void >> = List();
+    mut kept: List<Job<Void>> = List();
     concurrent {
         kept.add(spawn add(total, 0));
         for round in 1 ..= 50 {

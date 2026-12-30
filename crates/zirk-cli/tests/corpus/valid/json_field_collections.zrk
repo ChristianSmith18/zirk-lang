@@ -7,7 +7,7 @@ class Item {
 }
 
 class B {
-    public nested: Array<Array<String >>;
+    public nested: Array<Array<String>>;
     public items: Array<Item>;
     public prices: List<Decimal?>;
     public maybe: Array<Int32?>;

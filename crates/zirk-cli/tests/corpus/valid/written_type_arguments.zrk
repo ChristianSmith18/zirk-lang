@@ -21,7 +21,7 @@ fn main(): Void {
     array[0] = large;
     stdout.println(array, Array<Int64>(1, 2));
 
-    inmut nested = List<List<Int64 >>();
+    inmut nested = List<List<Int64>>();
     nested.add(List<Int64>());
     nested[0].add(3);
     stdout.println(nested);

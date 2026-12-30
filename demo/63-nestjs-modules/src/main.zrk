@@ -10,7 +10,7 @@ fn authorization_guard(request: HTTPRequest, next: HTTPNext): HTTPResponse {
                 return next.proceed(request);
             }
         }
-        Error(_) => {}
+        Error(_) => { }
     }
     return HTTPResponse.from_text(401, "unauthorized");
 }

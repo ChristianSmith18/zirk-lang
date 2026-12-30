@@ -67,7 +67,7 @@ the ones its body can throw.
 
 ```zirk
 fn inverse(value: Int32): Int32 throws DivisionByZeroError {
-    return 12 %value;
+    return 12 % value;
 }
 
 fn inverses(values: List<Int32>): List<Int32> throws DivisionByZeroError {

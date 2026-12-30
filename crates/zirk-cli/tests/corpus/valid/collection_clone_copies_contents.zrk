@@ -117,12 +117,12 @@ class Fancy extends Plain {
 
 fn parts(): Void {
     mut tag = Tag();
-    mut tuples: Array<Tuple<Tag, Int32 >> = [(tag, 1)];
+    mut tuples: Array<Tuple<Tag, Int32>> = [(tag, 1)];
     mut tuplesCopy = tuples.clone();
-    mut nested: List<Tuple<Tuple<List<Tag>, Int32>, Int32 >> = [(([tag], 1), 2)];
+    mut nested: List<Tuple<Tuple<List<Tag>, Int32>, Int32>> = [(([tag], 1), 2)];
     mut nestedCopy = nested.clone();
     mut absent: Tag? = tag;
-    mut maybe: Array<Tuple<Tag?, Int32 >> = [(absent, 1)];
+    mut maybe: Array<Tuple<Tag?, Int32>> = [(absent, 1)];
     mut maybeCopy = maybe.clone();
     stdout.println(
         "parts: {tuplesCopy[0][0].copies} {nestedCopy[0][0][0][0].copies} {maybeCopy[0][0]?.copies}",
@@ -174,14 +174,14 @@ fn repeated(): Void {
 }
 
 fn nested(): Void {
-    mut words: Array<Array<String >> = [["one"], ["two"]];
+    mut words: Array<Array<String>> = [["one"], ["two"]];
     mut copy = words.clone();
     copy[0][0] = "uno";
     mut text = copy[1][0];
     text[0] = "T";
     stdout.println("nested: {words[0][0]} {words[1][0]} {copy[0][0]} {copy[1][0]}");
 
-    mut lists: List<List<Int32 >> = [[1, 2], [3]];
+    mut lists: List<List<Int32>> = [[1, 2], [3]];
     mut listsCopy = lists.clone();
     listsCopy[0].add(9);
     stdout.println("lists: {lists} {listsCopy}");
@@ -189,7 +189,7 @@ fn nested(): Void {
 
 fn aggregates(): Void {
     mut node = Node("original");
-    mut tuples: Array<Tuple<String, Node >> = [("t", node)];
+    mut tuples: Array<Tuple<String, Node>> = [("t", node)];
     mut tuplesCopy = tuples.clone();
     mut member = tuplesCopy[0][1];
     member.name = "copy";
@@ -222,7 +222,7 @@ fn aggregates(): Void {
 
 fn keys(): Void {
     mut key = Node("key");
-    mut scores: Map<Node, List<Int32 >> = Map();
+    mut scores: Map<Node, List<Int32>> = Map();
     scores.set(key, List(1));
     mut copy = scores.clone();
     copy[key].add(2);
@@ -230,7 +230,7 @@ fn keys(): Void {
 
     mut members: Set<Node> = Set();
     members.add(key);
-    mut groups: List<Set<Node >> = [members];
+    mut groups: List<Set<Node>> = [members];
     mut groupsCopy = groups.clone();
     groupsCopy[0].add(Node("other"));
     stdout.println("set: {members.length} {groupsCopy[0].length} {groupsCopy[0].contains(key)}");
@@ -249,7 +249,7 @@ fn declared(): Void throws InvalidArgumentError {
     mut copy = accounts.clone();
     stdout.println("declared: {copy[0].balance} {copy[1].balance} {copy[0] is copy[1]}");
 
-    mut table: Map<String, Array<Account? >> = Map();
+    mut table: Map<String, Array<Account?>> = Map();
     mut cells: Array<Account?> = [account, null];
     table.set("row", cells);
     mut tableCopy = table.clone();

@@ -1,2 +1,2 @@
-package acme.template-generator;
-share fn placeholder(): Void {}
+package acme.template - generator;
+share fn placeholder(): Void { }

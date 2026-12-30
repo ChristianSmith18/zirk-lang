@@ -15,12 +15,12 @@ fn main(): Void {
         stdout.println("parallel map raised");
     }
     try {
-        Parallel.each(shared,(value: Int32): Int32 => inverse(value));
+        Parallel.each(shared, (value: Int32): Int32 => inverse(value));
     } catch DivisionByZeroError(error) {
         stdout.println("Parallel.each raised");
     }
     try {
-        Concurrent.each(shared,(value: Int32): Int32 => inverse(value));
+        Concurrent.each(shared, (value: Int32): Int32 => inverse(value));
     } catch DivisionByZeroError(error) {
         stdout.println("Concurrent.each raised");
     }

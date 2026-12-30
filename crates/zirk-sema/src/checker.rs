@@ -11449,7 +11449,14 @@ impl<'a> Checker<'a> {
     /// class is registered and `resolve_bases` has run.
     fn resolve_class_type_param_constraints(&mut self, program: &Program) {
         for decl in Self::class_decls_flat(program) {
-            if decl.type_params.is_empty() {
+            // A declaration that was refused, a repeated name for one, has no
+            // parameters registered and was already reported.
+            if decl.type_params.is_empty()
+                || !decl
+                    .type_params
+                    .iter()
+                    .all(|p| self.type_param_ids.contains_key(&p.span))
+            {
                 continue;
             }
             // Whether this class's own `T` lowers per instantiation is

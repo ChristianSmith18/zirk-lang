@@ -19,8 +19,12 @@ fn list_to_builtin(value: FacadeList<Int32>): List<Int32> { return value; }
 fn list_to_facade(value: List<Int32>): FacadeList<Int32> { return value; }
 fn map_to_builtin(value: FacadeMap<String, Int32>): Map<String, Int32> { return value; }
 fn map_to_facade(value: Map<String, Int32>): FacadeMap<String, Int32> { return value; }
-fn priority_queue_to_builtin(value: FacadePriorityQueue<Int32>): PriorityQueue<Int32> { return value; }
-fn priority_queue_to_facade(value: PriorityQueue<Int32>): FacadePriorityQueue<Int32> { return value; }
+fn priority_queue_to_builtin(value: FacadePriorityQueue<Int32>): PriorityQueue<Int32> {
+    return value;
+}
+fn priority_queue_to_facade(value: PriorityQueue<Int32>): FacadePriorityQueue<Int32> {
+    return value;
+}
 fn queue_to_builtin(value: FacadeQueue<Int32>): Queue<Int32> { return value; }
 fn queue_to_facade(value: Queue<Int32>): FacadeQueue<Int32> { return value; }
 fn range_to_builtin(value: FacadeRange<Int32>): Range<Int32> { return value; }

@@ -102,13 +102,19 @@ share class Environment {
     }
 
     private static int32_ok(value: Int32): Result<Int32, EnvironmentError> { return Ok(value); }
-    private static int32_error(error: EnvironmentError): Result<Int32, EnvironmentError> { return Error(
+    private static int32_error(error: EnvironmentError): Result<Int32, EnvironmentError> {
+        return Error(
             error,
-        ); }
-    private static float64_ok(value: Float64): Result<Float64, EnvironmentError> { return Ok(value); }
-    private static float64_error(error: EnvironmentError): Result<Float64, EnvironmentError> { return Error(
+        );
+    }
+    private static float64_ok(value: Float64): Result<Float64, EnvironmentError> {
+        return Ok(value);
+    }
+    private static float64_error(error: EnvironmentError): Result<Float64, EnvironmentError> {
+        return Error(
             error,
-        ); }
+        );
+    }
 
     private static string_ok(value: String): Result<String, EnvironmentError> {
         return Ok(value);

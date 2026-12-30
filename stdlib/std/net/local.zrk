@@ -44,7 +44,9 @@ share class LocalResourceError implements Error, Stringifiable {
     }
 
     // The captured cause is read through `cause`, not printed.
-    #override to_string(): String { return "LocalResourceError(reason: " + this.reason.to_string() + ")"; }
+    #override to_string(): String {
+        return "LocalResourceError(reason: " + this.reason.to_string() + ")";
+    }
     message(): String { return this.reason.to_string(); }
     code(): String { return "LOCAL_RESOURCE"; }
     cause(): Error? {

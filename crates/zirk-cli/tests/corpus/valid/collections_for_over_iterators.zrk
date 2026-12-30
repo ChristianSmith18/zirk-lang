@@ -59,7 +59,7 @@ fn main(): Void {
     mut failing: Counter = Counter(5);
     try {
         for value in failing {
-            inmut broken: Int32 = 1 %(value - 2);
+            inmut broken: Int32 = 1 % (value - 2);
             stdout.println("body " + value.to_string());
         }
     } catch DivisionByZeroError(error) {

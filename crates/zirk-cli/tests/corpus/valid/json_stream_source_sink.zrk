@@ -19,7 +19,7 @@ class Pieces implements JSONSource {
 
     read(max_bytes: UInt64): Result<Array<Byte>, JSONStreamError> {
         Timer.sleep(0ms);
-        inmut left =(this.data.length as UInt64) - this.offset;
+        inmut left = (this.data.length as UInt64) - this.offset;
         if left == 0 as UInt64 {
             inmut end: Array<Byte> = [];
             return Ok(end);

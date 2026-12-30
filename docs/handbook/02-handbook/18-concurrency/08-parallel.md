@@ -15,8 +15,8 @@ An optional `;`-separated header sets `cores` before the block:
 
 ```zirk
 parallel; cores: 4 { for item in files { compress(item); } }
-parallel; cores: -1 { for item in files { compress(item); } }   // leave one core free
-parallel; cores: 1..=8 { for item in files { compress(item); } } // runtime picks
+parallel; cores: -1 { for item in files { compress(item); } } // leave one core free
+parallel; cores: 1 ..= 8 { for item in files { compress(item); } } // runtime picks
 ```
 
 `cores: N` (`N > 0`) requests `N` worker threads; the runtime caps the pool at

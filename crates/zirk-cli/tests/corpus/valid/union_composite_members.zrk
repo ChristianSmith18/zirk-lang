@@ -11,9 +11,9 @@ fn shape(v: Shape<Int32> | String): Void { stdout.println(v); }
 fn main(): Void {
     mut v: Pair | Boolean = true;
     show(v);
-    v =(1, "a");
+    v = (1, "a");
     show(v);
-    stdout.println(v ==(1, "a"));
+    stdout.println(v == (1, "a"));
     stdout.println(v == true);
     mut many: List<Pair | Boolean> = List(v, false);
     stdout.println(many.contains((1, "a")));

@@ -3,7 +3,7 @@
 import { stdout } from std.io;
 
 fn joined(first: Iterable<Int64>, second: Iterable<Int64>): List<Int64> {
-    return [... first, ... second];
+    return [...first, ...second];
 }
 
 fn count(values: Iterable<String>): Int64 {
@@ -18,13 +18,13 @@ fn main(): Void {
 
     // The result of a call, its first argument, and that one's arguments.
     inmut all: Iterable<Int64> = joined(joined(numbers, numbers), numbers);
-    stdout.println([... all]);
+    stdout.println([...all]);
 
     // A spread of a value that is itself built from adapted ones.
-    inmut spread: List<Int64> = [... joined(numbers, numbers)];
+    inmut spread: List<Int64> = [...joined(numbers, numbers)];
     stdout.println(spread, count(words));
 
-    mut many: List<Iterable<Int64 >> = List<Iterable<Int64 >>(numbers, joined(numbers, numbers));
+    mut many: List<Iterable<Int64>> = List<Iterable<Int64>>(numbers, joined(numbers, numbers));
     mut sum: Int64 = 0;
     for values in many {
         for value in values { sum = sum + value; }

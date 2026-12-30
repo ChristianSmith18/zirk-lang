@@ -10,7 +10,7 @@ fn main(): Void {
     // Appending in a loop never changes a string already handed out.
     mut text: String = "";
     mut half: String = "";
-    for mut i: Int64 = 0; i < 200; i ++ {
+    for mut i: Int64 = 0; i < 200; i++ {
         text = text + String(i % 10);
         if i == 99 {
             half = text;
@@ -29,7 +29,7 @@ fn main(): Void {
     stdout.println(after.length, after[0:4], after[-1]);
 
     // A literal is a new string each time it is evaluated.
-    for mut i: Int64 = 0; i < 3; i ++ {
+    for mut i: Int64 = 0; i < 3; i++ {
         mut word: String = "abc";
         stdout.println(word);
         word[0] = "z";
@@ -43,13 +43,13 @@ fn main(): Void {
     stdout.println(composed == decomposed, composed == apart, composed == "he");
     inmut counts: Map<String, Int64> = Map();
     counts.set(composed, 1);
-    counts.set(apart,(counts.get(apart) ?? 0) + 1);
+    counts.set(apart, (counts.get(apart) ?? 0) + 1);
     stdout.println(counts.length, counts.get(decomposed) ?? 0);
     apart[1] = "o";
     stdout.println(apart, counts.get(apart) ?? 0, apart == "ho");
 
     stdout.println("{composed}-{text.length}-{half[0:3]}");
-    inmut small: Int8 =(-128) as Int8;
+    inmut small: Int8 = (-128) as Int8;
     inmut large: UInt64 = 18446744073709551615;
     inmut negative: Int64 = -9223372036854775807;
     stdout.println(String(small), String(large), String(negative), String(0));
@@ -60,7 +60,7 @@ fn main(): Void {
     mut tail: String = "b";
     stdout.println(tail + overwrite(tail), tail + "-" + tail + "-" + tail);
     mut chain: String = "";
-    for mut i: Int64 = 0; i < 40; i ++ {
+    for mut i: Int64 = 0; i < 40; i++ {
         chain = chain + "<" + tail + ">";
     }
     stdout.println(chain.length, chain[0:6]);

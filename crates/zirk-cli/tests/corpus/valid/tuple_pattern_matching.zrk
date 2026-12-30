@@ -9,7 +9,7 @@ fn describe(value: Tuple<Int32, Boolean>): String {
 }
 
 fn main(): Void {
-    mut value =(1, "hello");
+    mut value = (1, "hello");
     match value {
         (number, text) => {
             stdout.println(number);

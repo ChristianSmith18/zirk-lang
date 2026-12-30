@@ -111,7 +111,11 @@ share class JSONStream {
 
     // Writes the bytes of `JSON.stringify` in chunks of at most 64 KiB. After a
     // failure the sink holds part of the document.
-    static write(sink: JSONSink, value: Dynamic, limits: JSONLimits): Result<Void, JSONStreamError> {
+    static write(
+        sink: JSONSink,
+        value: Dynamic,
+        limits: JSONLimits,
+    ): Result<Void, JSONStreamError> {
         return match JSONStreamWriter.create(value, 65536 as UInt64, limits) {
             Ok(writer) => JSONStream.drain(writer, sink);
             Error(error) => Error(error);
@@ -159,7 +163,11 @@ share class JSONStream {
     }
 
     // Creates or replaces the file at `path`.
-    static write_file(path: Path, value: Dynamic, limits: JSONLimits): Result<Void, JSONStreamError> {
+    static write_file(
+        path: Path,
+        value: Dynamic,
+        limits: JSONLimits,
+    ): Result<Void, JSONStreamError> {
         inmut options = OpenOptions.write_only().with_create(true).with_truncate(true);
         mut outcome: Result<Void, JSONStreamError> = Error(JSONStreamError.Io);
         match File.open_async(path, options) with file {

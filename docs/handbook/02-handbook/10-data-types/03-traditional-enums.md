@@ -98,12 +98,12 @@ explicit ordering contract. `match` is exhaustive.
 enum Direction { North, South, East, West }
 enum ExitCode { Success -> 0, Failure -> 1 }
 
-Direction.North.to_string();    // "North"
-ExitCode.Success.value;         // 0
-Direction.from_name("North");   // Ok(Direction.North) or Err
-Direction.keys();               // ["North", "South", "East", "West"]
-Direction.values();             // [North, South, East, West]
-Direction.count;                  // 4
+Direction.North.to_string(); // "North"
+ExitCode.Success.value; // 0
+Direction.from_name("North"); // Ok(Direction.North) or Err
+Direction.keys(); // ["North", "South", "East", "West"]
+Direction.values(); // [North, South, East, West]
+Direction.count; // 4
 
 Enums.keys(Direction);
 Enums.values(ExitCode);

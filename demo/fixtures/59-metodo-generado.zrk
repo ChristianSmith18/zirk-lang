@@ -20,13 +20,13 @@ fn dec AddIdentityMethod() {
             Augment(builder) => {
                 builder.add_method(MethodDescriptor("identity", "identity_helper"));
             }
-            _ => {}
+            _ => { }
         }
     }
 }
 
 @AddIdentityMethod
-class Factory {}
+class Factory { }
 
 fn main(): Void {
     inmut factory: Factory = Factory();

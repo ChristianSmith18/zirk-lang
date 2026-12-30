@@ -22,7 +22,9 @@ class OwnMethod {
     step<T>(x: T): T { return OwnStatic.step<T>(x); }
 }
 class OwnStatic {
-    static step<T>(x: T): T { inmut next: Fn() => T = (): T => Defaulted().step<T>(x); return next(); }
+    static step<T>(x: T): T {
+        inmut next: Fn() => T = (): T => Defaulted().step<T>(x); return next();
+    }
 }
 trait HasDefault {
     step<T>(x: T): T { return GenericAdopter<T>().step(x); }

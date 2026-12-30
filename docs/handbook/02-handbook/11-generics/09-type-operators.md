@@ -28,7 +28,7 @@ inside the true branch:
 
 ```zirk
 type Element<T> = T extends Array<infer Item> ? Item : Boolean;
-type Found = Element<Array<String >>;
+type Found = Element<Array<String>>;
 ```
 
 `Found` is `String`; an `infer` name cannot escape its true branch. Distribution
@@ -83,7 +83,7 @@ fn on<T, K from String & keyof T>(
 }
 
 inmut person: { age: Int32; name: String } = { age: 42, name: "Ada" };
-on(person, "ageChanged", person.age,(age): Void => {
+on(person, "ageChanged", person.age, (age): Void => {
     println(age.to_string());
 }); // K is "age"; age is Int32
 ```

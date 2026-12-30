@@ -22,8 +22,8 @@ fn main(): Void {
     mut d: Int64 = 4;
     while d <= depth {
         mut rounds: Int64 = 2;
-        for mut s: Int64 = d; s < depth; s ++ { rounds = rounds * 2; }
-        for mut i: Int64 = 0; i < rounds; i ++ {
+        for mut s: Int64 = d; s < depth; s++ { rounds = rounds * 2; }
+        for mut i: Int64 = 0; i < rounds; i++ {
             total = total + count(build(d));
         }
         d = d + 4;

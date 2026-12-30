@@ -3,7 +3,7 @@
 import { stdout } from std.io;
 import { Once, Atomic } from std.sync;
 
-fn value_of(cell: Once<List<String >>, calls: Atomic<Int32>, name: String): Void {
+fn value_of(cell: Once<List<String>>, calls: Atomic<Int32>, name: String): Void {
     inmut length = cell.get_or_init(
         (): List<String> => {
         inmut turn = calls.fetch_add(1);
@@ -62,7 +62,7 @@ fn late_name_of(cell: Once<String>, value: String, name: String): Void {
 }
 
 fn main(): Void {
-    inmut::strict cell: Once<List<String >> = Once();
+    inmut::strict cell: Once<List<String>> = Once();
     inmut::strict calls: Atomic<Int32> = Atomic(0);
     concurrent {
         spawn value_of(cell, calls, "a");

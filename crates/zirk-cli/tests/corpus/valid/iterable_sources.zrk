@@ -57,7 +57,7 @@ fn main(): Void {
 
     inmut adder = Adder();
     stdout.println(adder.add_all(array), maybe(list), maybe(null));
-    mut many: List<Iterable<Int64 >> = List<Iterable<Int64 >>();
+    mut many: List<Iterable<Int64>> = List<Iterable<Int64>>();
     many.add(list);
     many.add(array);
     mut sum: Int64 = 0;

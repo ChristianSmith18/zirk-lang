@@ -18,7 +18,7 @@ class Bag<T> {
     }
 
     public count(value: T): Int64 {
-        if ! this.counts.contains_key(value) { return 0; }
+        if !this.counts.contains_key(value) { return 0; }
         return this.counts[value];
     }
 

@@ -102,7 +102,7 @@ println(three != four);
 
 inmut converted = one as Int32[2];
 show(converted);
-inmut spread: Int32[3] = [... one];
+inmut spread: Int32[3] = [...one];
 show(spread);
 inmut chosen: Int32[3] = if true { one } else { [1, 2] };
 show(chosen);

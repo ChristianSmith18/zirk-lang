@@ -112,7 +112,7 @@ fn halves(n: Int64): Float64 {
     if n < 2 {
         return 1.0 as Float64;
     }
-    return halves(n - 1) /(2.0 as Float64) + halves(n - 2);
+    return halves(n - 1) / (2.0 as Float64) + halves(n - 2);
 }
 
 fn last_even(n: Int64): Int64? {
@@ -301,7 +301,7 @@ fn main(): Void {
     stdout.println(overflowed());
     stdout.println(Thread.run(threaded));
     inmut::strict items: List<Int32> = [1];
-    mut tasks = Concurrent.each(items,(item: Int32): String => overflowed());
+    mut tasks = Concurrent.each(items, (item: Int32): String => overflowed());
     for code in tasks {
         stdout.println("task {code}");
     }

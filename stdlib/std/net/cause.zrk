@@ -63,5 +63,7 @@ share class NetworkCause implements Error {
         return Error(NetworkOptionError.InvalidTimeout);
     }
 
-    #override to_string(): String { return "NetworkCause(category: {this.category_value}, os_code: {this.code_value})"; }
+    #override to_string(): String {
+        return "NetworkCause(category: {this.category_value}, os_code: {this.code_value})";
+    }
 }

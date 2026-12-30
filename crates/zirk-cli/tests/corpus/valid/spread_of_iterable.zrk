@@ -21,27 +21,27 @@ class Countdown implements Iterable<Int64> {
     }
 }
 
-fn total(... values: Int64): Int64 {
+fn total(...values: Int64): Int64 {
     mut sum: Int64 = 0;
     for value in values { sum = sum + value; }
     return sum;
 }
 
 fn spread<T>(values: Iterable<T>): List<T> {
-    return [... values];
+    return [...values];
 }
 
 fn main(): Void {
     mut list: List<Int64> = List<Int64>(7, 8);
     inmut view: Iterable<Int64> = list;
-    inmut before: List<Int64> = [0, ... view];
+    inmut before: List<Int64> = [0, ...view];
     list.add(9);
-    stdout.println(before, [... view]);
+    stdout.println(before, [...view]);
 
-    inmut both: List<Int64> = [... Countdown(2), 5, ... Countdown(3)];
+    inmut both: List<Int64> = [...Countdown(2), 5, ...Countdown(3)];
     stdout.println(both);
-    stdout.println(List<Int64>(... view), Array<Int64>(... Countdown(2)));
-    stdout.println(total(... view), total(... Countdown(4)));
+    stdout.println(List<Int64>(...view), Array<Int64>(...Countdown(2)));
+    stdout.println(total(...view), total(...Countdown(4)));
     stdout.println(spread<Int64>(view), spread<Int64>(Countdown(1)));
 }
 main();

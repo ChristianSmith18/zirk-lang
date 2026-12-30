@@ -15,7 +15,7 @@ fn find(values: Array<Int32>, wanted: Int32): Int64 {
 fn first_not_less(values: Array<Int8>, start: Int64, pivot: Int8): Int64 {
     mut i: Int64 = start;
     while values[i] < pivot {
-        i ++;
+        i++;
     }
     return i;
 }

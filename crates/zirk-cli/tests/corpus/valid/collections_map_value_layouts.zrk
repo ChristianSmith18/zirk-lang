@@ -5,31 +5,31 @@ import { Period, TimeShift } from std.time;
 fn answer(): Int32 { return 42; }
 
 fn ranges(): Void {
-    mut values: Map<Int32, Range<Int32 >> = Map();
+    mut values: Map<Int32, Range<Int32>> = Map();
     values.set(1, 1 .. 3);
     for x in values[1] { stdout.println(x.to_string()); }
 }
 
 fn containers(): Void {
-    mut deques: Map<Int32, Deque<Int32 >> = Map();
+    mut deques: Map<Int32, Deque<Int32>> = Map();
     mut deque: Deque<Int32> = Deque();
     deque.push_back(7);
     deques.set(1, deque);
     stdout.println(deques[1].length.to_string());
 
-    mut queues: Map<Int32, Queue<Int32 >> = Map();
+    mut queues: Map<Int32, Queue<Int32>> = Map();
     mut queue: Queue<Int32> = Queue();
     queue.enqueue(7);
     queues.set(1, queue);
     stdout.println(queues[1].length.to_string());
 
-    mut stacks: Map<Int32, Stack<Int32 >> = Map();
+    mut stacks: Map<Int32, Stack<Int32>> = Map();
     mut stack: Stack<Int32> = Stack();
     stack.push(7);
     stacks.set(1, stack);
     stdout.println(stacks[1].length.to_string());
 
-    mut priorities: Map<Int32, PriorityQueue<Int32 >> = Map();
+    mut priorities: Map<Int32, PriorityQueue<Int32>> = Map();
     mut priority: PriorityQueue<Int32> = PriorityQueue();
     priority.enqueue(7);
     priorities.set(1, priority);

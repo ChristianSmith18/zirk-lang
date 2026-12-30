@@ -51,7 +51,7 @@ fn text(n: Int32): Word {
 }
 
 fn churn(): Void {
-    for mut i: Int32 = 0; i < 20; i ++ {
+    for mut i: Int32 = 0; i < 20; i++ {
         inmut s = "junk {i}";
         inmut j = Junk(i);
     }
@@ -63,7 +63,7 @@ fn later(word: Word): Word {
 }
 
 fn produce(channel: Channel<Word>): Void {
-    for mut i: Int32 = 0; i < 6; i ++ {
+    for mut i: Int32 = 0; i < 6; i++ {
         channel.send(text(i));
     }
     channel.close();
@@ -71,11 +71,11 @@ fn produce(channel: Channel<Word>): Void {
 
 fn fields(): Void {
     inmut field = Field(text(1), text(2), text(3));
-    inmut pair: Pair =(text(4), text(5));
+    inmut pair: Pair = (text(4), text(5));
     inmut shape: Shape = Shape.Some(text(6));
     inmut local: Word = text(7);
     mut captured: Word = text(8);
-    inmut read =(): Word => captured;
+    inmut read = (): Word => captured;
     inmut chosen: Shape = Shape.Some(text(20));
     inmut chooser = Chooser(chosen);
     churn();

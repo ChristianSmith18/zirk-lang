@@ -34,7 +34,7 @@ fn main(): Void {
             try {
                 throw AppError("inner");
             } catch AppError(inner) {
-                stdout.println("suppressed: " +(inner.suppressed()?.message() ?? "none"));
+                stdout.println("suppressed: " + (inner.suppressed()?.message() ?? "none"));
             }
         }
     } catch Throwable(_) {

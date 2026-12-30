@@ -33,7 +33,9 @@ share class UDPResourceError implements Error, Stringifiable {
     }
 
     // The captured cause is read through `cause`, not printed.
-    #override to_string(): String { return "UDPResourceError(reason: " + this.reason.to_string() + ")"; }
+    #override to_string(): String {
+        return "UDPResourceError(reason: " + this.reason.to_string() + ")";
+    }
     message(): String { return this.reason.to_string(); }
     code(): String { return "UDP_RESOURCE"; }
     cause(): Error? {
@@ -95,10 +97,7 @@ share class UDPSocket implements Resource<UDPResourceError> {
         return UDPSocket.open(60, options.encoded() + "\n" + endpoint);
     }
 
-    static bind_with_options(
-        endpoint: String,
-        options: UDPOptions,
-    ): Result<UDPSocket, UDPError> {
+    static bind_with_options(endpoint: String, options: UDPOptions): Result<UDPSocket, UDPError> {
         return UDPSocket.open(61, options.encoded() + "\n" + endpoint);
     }
 
@@ -112,12 +111,14 @@ share class UDPSocket implements Resource<UDPResourceError> {
     // `udp-multicast://group%interface`.
     join_multicast_on(group: IPAddress, interface_name: String): Result<Void, UDPError> {
         return UDPSocket.discard(
-            UDPSocket.run(64, this.handle, group.as_string() + "\n" + interface_name));
+            UDPSocket.run(64, this.handle, group.as_string() + "\n" + interface_name),
+        );
     }
 
     leave_multicast_on(group: IPAddress, interface_name: String): Result<Void, UDPError> {
         return UDPSocket.discard(
-            UDPSocket.run(65, this.handle, group.as_string() + "\n" + interface_name));
+            UDPSocket.run(65, this.handle, group.as_string() + "\n" + interface_name),
+        );
     }
 
     private static operation_native(
@@ -214,7 +215,6 @@ share class UDPSocket implements Resource<UDPResourceError> {
         return this.receive(max_bytes);
     }
 
-
     close(): Result<Void, UDPResourceError> {
         return match UDPSocket.close_native(this.handle) {
             Ok(_) => UDPSocket.close_ok();
@@ -244,21 +244,26 @@ share class UDPSocket implements Resource<UDPResourceError> {
         handle: UInt64,
         bytes: Array<Byte>,
         endpoint: String,
-    ): Result<UInt64, UDPError> { return Error(UDPError.PermissionDenied); }
+    ): Result<UInt64, UDPError> {
+        return Error(UDPError.PermissionDenied);
+    }
     private static send_multicast_native(
         handle: UInt64,
         bytes: Array<Byte>,
         endpoint: String,
-    ): Result<UInt64, UDPError> { return Error(UDPError.PermissionDenied); }
-    private static join_multicast_native(
+    ): Result<UInt64, UDPError> {
+        return Error(UDPError.PermissionDenied);
+    }
+    private static join_multicast_native(handle: UInt64, group: String): Result<Void, UDPError> {
+        return Error(UDPError.PermissionDenied);
+    }
+    private static leave_multicast_native(handle: UInt64, group: String): Result<Void, UDPError> {
+        return Error(UDPError.PermissionDenied);
+    }
+    private static receive_native(
         handle: UInt64,
-        group: String,
-    ): Result<Void, UDPError> { return Error(UDPError.PermissionDenied); }
-    private static leave_multicast_native(
-        handle: UInt64,
-        group: String,
-    ): Result<Void, UDPError> { return Error(UDPError.PermissionDenied); }
-    private static receive_native(handle: UInt64, max_bytes: UInt64): Result<UDPDatagram, UDPError> {
+        max_bytes: UInt64,
+    ): Result<UDPDatagram, UDPError> {
         return Error(UDPError.Closed);
     }
     private static close_native(handle: UInt64): Result<Void, UDPError> {
@@ -270,7 +275,9 @@ share class UDPSocket implements Resource<UDPResourceError> {
     private static is_closed_native(handle: UInt64): Boolean { return true; }
 
     private static connect_ok(value: UDPSocket): Result<UDPSocket, UDPError> { return Ok(value); }
-    private static connect_error(error: UDPError): Result<UDPSocket, UDPError> { return Error(error); }
+    private static connect_error(error: UDPError): Result<UDPSocket, UDPError> {
+        return Error(error);
+    }
     private static close_ok(): Result<Void, UDPResourceError> { return Ok(UDPSocket.unit()); }
     private static unit(): Void { return; }
     private static close_error(error: UDPError): Result<Void, UDPResourceError> {
