@@ -235,7 +235,6 @@ fn json_codec_decode_code(
     {
         let item = format!("__json_item_{id}");
         let converted = format!("__json_converted_{id}");
-        let index = format!("__json_index_{id}");
         // An array is made from a list once every element is decoded: a length
         // alone cannot make one of a type without a default.
         let gathered = format!("__json_gathered_{id}");
