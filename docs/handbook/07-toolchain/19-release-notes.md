@@ -50,6 +50,9 @@ Concurrency:
 - What a task throws is caught in a `try` around its `concurrent` block, or
   declared with `throws`. Each `construct` declares what the initializers of the
   fields throw, and the initializer of a static field throws nothing.
+- An exception thrown by a statement of a `concurrent` block cancels its branches
+  and waits for their cleanup before it leaves; `return`, `break` and `continue`
+  wait for the branches.
 - An error a service or a detached task does not handle is always reported, with
   its class and message. A service that returns while nothing is stopping it
   counts as failed.

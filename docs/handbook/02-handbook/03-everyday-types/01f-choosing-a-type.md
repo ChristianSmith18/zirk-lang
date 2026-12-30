@@ -66,9 +66,9 @@ class Session {
 }
 
 enum ResultState {
-    pending;
-    ok(Int32);
-    error(String);
+    pending,
+    ok(value: Int32),
+    error(message: String),
 }
 ```
 

@@ -1,0 +1,26 @@
+import { println } from std.io::stdout;
+
+fn fail(): Int64 { mut z: Int32 = 0; _ = 1 % z; return 1; }
+fn slow(): Int64 { try { Timer.sleep(10s); } finally { println("released"); } return 1; }
+fn a(): Void {
+    try {
+        for i in 0 .. 2 {
+            concurrent { _ = spawn fail(); Timer.sleep(1ms); break; }
+        }
+        println("wrong");
+    } catch DivisionByZeroError(e) { println("caught a"); } finally { println("finally a"); }
+}
+fn b(): Void {
+    try {
+        concurrent {
+            _ = spawn slow();
+            for i in 0 .. 2 {
+                concurrent { _ = spawn fail(); Timer.sleep(1ms); continue; }
+            }
+            println("wrong");
+        }
+    } catch DivisionByZeroError(e) { println("caught b"); }
+}
+
+a();
+b();

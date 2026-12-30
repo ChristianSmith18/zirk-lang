@@ -1,0 +1,24 @@
+import { stdout } from std.io;
+
+class Box {
+    public text: String;
+    public next: Box? = null;
+
+    construct(text: String) { this.text = text; }
+
+    again(): Box { return this; }
+}
+
+fn make(): Box {
+    stdout.println("made");
+    return Box("x");
+}
+
+stdout.println(make().text);
+inmut bound: String = make().text;
+stdout.println(make().text + bound);
+stdout.println(make().again().text);
+stdout.println(make().next == null);
+mut boxes: List<Box> = [Box("first"), Box("second")];
+stdout.println(boxes.pop()?.text);
+stdout.println(boxes.length);

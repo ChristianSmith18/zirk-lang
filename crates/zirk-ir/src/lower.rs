@@ -6569,6 +6569,9 @@ struct TryFrame {
     /// The frame is a loop over the shutdown events: leaving it releases the
     /// task's hold on the shutdown.
     releases_shutdown: bool,
+    /// The frame is a `concurrent` block, or the entry file's own scope, and
+    /// this slot holds its id: it closes on every way out of it.
+    closes: Option<SlotId>,
     /// Push order relative to `unsafe_stack` frames (`FunctionLowering::next_scope_seq`,
     /// `fase-4e-unsafe-journal` design D2) — see
     /// `FunctionLowering::lower_pending_exception_dispatch`.
@@ -9353,11 +9356,13 @@ impl<'a> FunctionLowering<'a> {
             });
             if let Some(slot) = root_scope_slot {
                 self.scope_stack.push(slot);
+                self.enter_scope_frame(slot);
             }
 
             self.lower_block(&function.body);
 
             if let Some(slot) = root_scope_slot {
+                self.try_stack.pop();
                 self.scope_stack.pop();
                 let scope = self.emit(
                     InstKind::Load(slot),
@@ -12616,6 +12621,7 @@ impl<'a> FunctionLowering<'a> {
                 names: self.scopes.clone(),
                 watch_scope_depth: self.watch_scopes.len(),
                 releases_shutdown: true,
+                closes: None,
                 pushed_at,
             });
         }
@@ -12734,6 +12740,40 @@ impl<'a> FunctionLowering<'a> {
         self.terminate(Terminator::Return(value));
     }
 
+    /// Opens the frame that closes the scope held in `slot` on every way out
+    /// of the code lowered until it is popped from `try_stack`.
+    fn enter_scope_frame(&mut self, slot: SlotId) {
+        let pushed_at = self.new_scope_seq();
+        self.try_stack.push(TryFrame {
+            catches: Vec::new(),
+            finally: None,
+            names: self.scopes.clone(),
+            watch_scope_depth: self.watch_scopes.len(),
+            releases_shutdown: false,
+            closes: Some(slot),
+            pushed_at,
+        });
+    }
+
+    /// `return`, `break` and `continue` wait for the branches, as the end of
+    /// the block does, and a branch that failed is thrown instead. A cancelled
+    /// owner cancels them and waits for their cleanup.
+    fn close_scope_on_exit(&mut self, slot: SlotId, span: Span) {
+        let scope = self.emit(InstKind::Load(slot), IrType::Int(IntWidth::I64), span);
+        if self.cancellation_cleanup_depth > 0 {
+            self.emit_effect(
+                InstKind::ScopeAbandon {
+                    scope,
+                    thrown: None,
+                },
+                span,
+            );
+            return;
+        }
+        self.emit_effect(InstKind::ScopeExit { scope }, span);
+        self.lower_throws_check(scope, IrType::Void, span);
+    }
+
     /// Runs the cleanup owed by `return`/`break`/`continue` leaving one or
     /// more enclosing `try` and `unsafe` frames, from `try_depth` and
     /// `unsafe_depth` onward, innermost first. `try` frames run their
@@ -12775,8 +12815,14 @@ impl<'a> FunctionLowering<'a> {
         let full_unsafe_stack = std::mem::take(&mut self.unsafe_stack);
 
         for index in (0..scopes.len()).rev() {
-            let mut outer_try = Vec::new();
-            let mut outer_unsafe = Vec::new();
+            // What a cleanup throws is caught by the frames still open: those
+            // the jump does not leave, and those it has yet to leave.
+            let mut outer_try: Vec<_> = full_try_stack.iter().take(try_depth).cloned().collect();
+            let mut outer_unsafe: Vec<_> = full_unsafe_stack
+                .iter()
+                .take(unsafe_depth)
+                .cloned()
+                .collect();
             for scope in &scopes[..index] {
                 match scope {
                     Scope::Try(frame) => outer_try.push(frame.clone()),
@@ -12792,6 +12838,9 @@ impl<'a> FunctionLowering<'a> {
                         self.release_shutdown(span);
                     }
                     self.lower_frame_finally(frame);
+                    if let Some(slot) = frame.closes {
+                        self.close_scope_on_exit(slot, span);
+                    }
                 }
                 Scope::Unsafe(frame) => {
                     let journal = frame.journal_slot;
@@ -17505,6 +17554,7 @@ impl<'a> FunctionLowering<'a> {
         self.emit_effect(InstKind::Store(scope_slot, scope_id), span);
         self.scope_stack.push(scope_slot);
         self.scopes.push(HashMap::new());
+        self.enter_scope_frame(scope_slot);
 
         let binding_statements: std::collections::HashSet<usize> = block
             .bindings
@@ -17576,6 +17626,7 @@ impl<'a> FunctionLowering<'a> {
 
         self.terminate(Terminator::Jump(close_block));
         self.current = close_block;
+        self.try_stack.pop();
         self.scope_stack.pop();
         let scope = self.emit(InstKind::Load(scope_slot), IrType::Int(IntWidth::I64), span);
         self.emit_effect(InstKind::ScopeExit { scope }, span);
@@ -22897,6 +22948,7 @@ impl<'a> FunctionLowering<'a> {
                     names: self.scopes.clone(),
                     watch_scope_depth: self.watch_scopes.len(),
                     releases_shutdown: false,
+                    closes: None,
                     pushed_at,
                 });
             }
@@ -23763,6 +23815,7 @@ impl<'a> FunctionLowering<'a> {
             names: self.scopes.clone(),
             watch_scope_depth: self.watch_scopes.len(),
             releases_shutdown: false,
+            closes: None,
             pushed_at,
         });
 
@@ -26300,6 +26353,20 @@ impl<'a> FunctionLowering<'a> {
                         self.release_shutdown(span);
                     }
                     self.lower_frame_finally(frame);
+                    if let Some(slot) = frame.closes {
+                        // What is being thrown stays the failure of the scope;
+                        // what its branches fail with is attached to it.
+                        let scope =
+                            self.emit(InstKind::Load(slot), IrType::Int(IntWidth::I64), span);
+                        let thrown = self.emit(InstKind::Load(holder), throwable_ty, span);
+                        self.emit_effect(
+                            InstKind::ScopeAbandon {
+                                scope,
+                                thrown: Some(thrown),
+                            },
+                            span,
+                        );
+                    }
                 }
                 Scope::Unsafe(frame) => {
                     let journal = frame.journal_slot;
@@ -27423,6 +27490,7 @@ impl<'a> FunctionLowering<'a> {
             names: self.scopes.clone(),
             watch_scope_depth: self.watch_scopes.len(),
             releases_shutdown: false,
+            closes: None,
             pushed_at,
         });
         self.lower_block(&stmt.body);
@@ -37663,6 +37731,21 @@ impl<'a> FunctionLowering<'a> {
         span: Span,
     ) -> Option<Operand> {
         let ty = *self.checked.expr_types.get(&object.span())?;
+        // Asked before the receiver is lowered: any other type's field is
+        // read by the caller, which lowers the receiver itself.
+        if !matches!(
+            ty.base,
+            Base::Instant
+                | Base::TimeZone
+                | Base::Period
+                | Base::TimeShift
+                | Base::ZonedDateTime
+                | Base::Date
+                | Base::Time
+                | Base::DateTime
+        ) {
+            return None;
+        }
         let receiver = self.lower_expr(object);
         if member == "weekday" && matches!(ty.base, Base::Date | Base::DateTime) {
             let days = if ty.base == Base::Date {

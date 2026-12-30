@@ -1029,6 +1029,7 @@ The server uses `HTTPRouter` with an explicit listener. A
 plain TCP server can serve a bounded number of requests:
 
 ```zirk
+import { HTTPMethod, HTTPRouter, HTTPServer } from std.http;
 import { println } from std.io::stdout;
 
 inmut router = HTTPRouter();
@@ -1275,7 +1276,7 @@ match HTTPEventStream.connect(url) {
             match events.next_event() {
                 Ok(poll) => match poll {
                     HTTPEventPoll.Event(value) => println(value.data());
-                    HTTPEventPoll.End => break;
+                    HTTPEventPoll.End => { break; }
                 }
                 Error(error) => {
                     stderr.println(error);

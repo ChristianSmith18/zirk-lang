@@ -4,9 +4,9 @@ Statement-form `match` chooses effects or control flow and does not produce a re
 
 ```zirk
 match command {
-    Start => service.start();
-    Stop => service.stop();
-    Status => show_status();
+    Command.Start => service.start();
+    Command.Stop => service.stop();
+    Command.Status => show_status();
 }
 ```
 

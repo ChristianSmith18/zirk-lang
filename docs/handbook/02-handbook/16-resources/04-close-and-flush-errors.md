@@ -10,11 +10,14 @@ Closing or flushing can fail. The resource contract defines how that failure is 
 
 A close failure never erases the primary outcome:
 
+This is the language's own declaration, shown for reference; a program does
+not declare it again.
+
 ```zirk
 enum ResourceFailure<BodyError, CloseError> {
-    Body(BodyError);
-    Close(CloseError);
-    BodyAndClose(body: BodyError, close: CloseError);
+    Body(error: BodyError),
+    Close(error: CloseError),
+    BodyAndClose(body: BodyError, close: CloseError),
 }
 ```
 

@@ -1,0 +1,19 @@
+import { stdout } from std.io;
+
+fn slow(): Void {
+    try { Timer.sleep(10s); } finally {
+        Timer.sleep(2ms);
+        stdout.println("released");
+    }
+}
+
+spawn slow();
+Timer.sleep(1ms);
+mut zero: Int32 = 0;
+try {
+    _ = 1 % zero;
+} catch DivisionByZeroError(e) {
+    stdout.println("caught inside the scope");
+}
+Timer.sleep(1ms);
+stdout.println("end of the file");

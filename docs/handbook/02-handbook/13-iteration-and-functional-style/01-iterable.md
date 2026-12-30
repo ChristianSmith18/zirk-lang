@@ -24,6 +24,9 @@ returning an `Iterator<T>` from `iterator()`.
 
 The contract is covariant and yields the stored elements:
 
+This is the language's own declaration, shown for reference; a program does
+not declare it again.
+
 ```zirk
 contract Iterable<out T> {
     iterator(): Iterator<T>;
