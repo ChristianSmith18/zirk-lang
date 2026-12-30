@@ -34,8 +34,8 @@ use crate::context::{self, TaskContext};
 use crate::failure::fatal;
 use crate::services::{ServiceContext, ServiceError, ServiceId, ServiceState, ServiceSupervisor};
 use crate::task::{
-    CleanupState, ScopeId, ScopeMode, ScopeRegistry, TaskId, TaskOutcome, TaskRegistry, TaskState,
-    WaitReason,
+    CleanupState, ScopeId, ScopeMode, ScopeRegistry, TaskControlBlock, TaskId, TaskOutcome,
+    TaskRegistry, TaskState, WaitReason,
 };
 
 /// Stack size for the root task — it runs the program's `main`, which used to
@@ -453,6 +453,12 @@ pub struct Executor {
     next_completion_sequence: u64,
     /// Non-terminal tasks, independent of terminal outcomes retained in registry.
     active_tasks: usize,
+    /// Terminal tasks whose result is consumed, waiting to leave the registry.
+    reclaimable: Vec<TaskId>,
+    /// Tasks suspended on a managed-pool event.
+    pool_waiting: usize,
+    /// Tasks suspended on a network event.
+    network_waiting: usize,
     timers: crate::timer::TimerService,
     root: Option<TaskId>,
     /// Branches suspended inside a `parallel` region: each entry is the
@@ -582,6 +588,9 @@ impl Executor {
             any_waiters: HashMap::new(),
             next_completion_sequence: 0,
             active_tasks: 0,
+            reclaimable: Vec::new(),
+            pool_waiting: 0,
+            network_waiting: 0,
             timers: crate::timer::TimerService::new(),
             root: None,
             parallel_regions: Vec::new(),
@@ -1068,7 +1077,11 @@ impl Executor {
             .next_completion_sequence
             .checked_add(1)
             .expect("task completion sequence exhausted");
-        let (waiter, release_timer_reservation) = {
+        // Nobody joins a detached job. A cancelled one keeps its stack until
+        // shutdown: a native callback may still point into it.
+        let detached = background_job.is_some() || managed_handler_delivery.is_some();
+        let keep_stack = detached && state == TaskState::Cancelled;
+        let (waiter, release_timer_reservation, parked, consumed) = {
             let tcb = self.registry.get_mut(task).unwrap();
             tcb.outcome = Some(outcome);
             // The terminal outcome now owns and traces any promoted cleanup
@@ -1076,17 +1089,33 @@ impl Executor {
             tcb.cancel_cleanup_failure = None;
             tcb.pending_cancel = None;
             tcb.completion_sequence = Some(completion_sequence);
+            let parked = (tcb.state == TaskState::Suspended).then_some(tcb.wait);
             tcb.state = state;
-            // Nobody joins a detached job. A cancelled one keeps its stack
-            // until shutdown: a native callback may still point into it.
-            if (background_job.is_some() || managed_handler_delivery.is_some())
-                && state != TaskState::Cancelled
-            {
+            if detached && !keep_stack {
                 tcb.result_consumed = true;
             }
+            if !keep_stack {
+                // A finished task needs only its outcome. Its record may stay
+                // until the executor stops, so its stack, the frames that
+                // point into it and its captures are given up now.
+                tcb.context = None;
+                tcb.roots = crate::collector::FrameChain::new();
+                tcb.capture_root = None;
+            }
             let release_timer_reservation = std::mem::replace(&mut tcb.timer_reservation, false);
-            (tcb.waiter.take(), release_timer_reservation)
+            (
+                tcb.waiter.take(),
+                release_timer_reservation,
+                parked,
+                tcb.result_consumed && was_nonterminal,
+            )
         };
+        if let Some(wait) = parked {
+            self.count_parked(wait, false);
+        }
+        if consumed {
+            self.reclaimable.push(task);
+        }
         if release_timer_reservation {
             self.timers.release_reservation();
         }
@@ -1626,56 +1655,110 @@ impl Executor {
         if let Some(tcb) = self.registry.get_mut(task)
             && tcb.state == TaskState::Suspended
         {
-            tcb.wait = WaitReason::None;
+            let wait = std::mem::replace(&mut tcb.wait, WaitReason::None);
             tcb.state = TaskState::Ready;
             self.ready.push_back(task);
+            self.count_parked(wait, false);
+        }
+    }
+
+    /// Keeps the number of tasks parked on the events an idle executor has to
+    /// wait for.
+    fn count_parked(&mut self, wait: WaitReason, parked: bool) {
+        let count = match wait {
+            WaitReason::PoolEvent => &mut self.pool_waiting,
+            WaitReason::Network => &mut self.network_waiting,
+            _ => return,
+        };
+        if parked {
+            *count += 1;
+        } else {
+            *count -= 1;
         }
     }
 
     fn all_tasks_terminal(&self) -> bool {
-        self.registry
-            .live_ids()
-            .all(|id| self.registry.get(id).unwrap().state.is_terminal())
+        debug_assert_eq!(
+            self.active_tasks,
+            self.count_tasks(|tcb| !tcb.state.is_terminal()),
+        );
+        self.active_tasks == 0
     }
 
     fn has_external_pool_waiters(&self) -> bool {
-        self.registry.live_ids().any(|id| {
-            self.registry.get(id).is_some_and(|tcb| {
-                tcb.state == TaskState::Suspended && tcb.wait == WaitReason::PoolEvent
-            })
-        })
+        debug_assert_eq!(
+            self.pool_waiting,
+            self.count_suspended(WaitReason::PoolEvent)
+        );
+        self.pool_waiting > 0
     }
 
     fn has_network_waiters(&self) -> bool {
-        self.registry.live_ids().any(|id| {
-            self.registry.get(id).is_some_and(|tcb| {
-                tcb.state == TaskState::Suspended && tcb.wait == WaitReason::Network
-            })
-        })
+        debug_assert_eq!(
+            self.network_waiting,
+            self.count_suspended(WaitReason::Network)
+        );
+        self.network_waiting > 0
     }
 
-    /// Free the slot (and stack) of every terminal task whose result has been
-    /// consumed. A terminal task with an un-woken waiter, or a completed task
-    /// nobody has awaited yet, stays until it is consumed (or until the
-    /// executor is dropped). Full detach / structured cleanup arrives with the
-    /// language surface — `cleanup_state` is already the gate.
+    /// The scan the counters stand for, used to check them.
+    fn count_tasks(&self, matches: impl Fn(&TaskControlBlock) -> bool) -> usize {
+        self.registry
+            .live_ids()
+            .filter(|&id| self.registry.get(id).is_some_and(&matches))
+            .count()
+    }
+
+    fn count_suspended(&self, wait: WaitReason) -> usize {
+        self.count_tasks(|tcb| tcb.state == TaskState::Suspended && tcb.wait == wait)
+    }
+
+    /// Records that the result of a terminal task was taken, so that the next
+    /// [`reclaim`](Self::reclaim) frees it.
+    fn consume(&mut self, task: TaskId) {
+        if let Some(tcb) = self.registry.get_mut(task) {
+            tcb.result_consumed = true;
+            self.reclaimable.push(task);
+        }
+    }
+
+    /// Frees the slot of every terminal task whose result has been consumed.
+    /// The root and the running task stay. A completed task nobody has awaited
+    /// yet stays until it is consumed, or until the executor is dropped;
+    /// it has already given up its stack.
     fn reclaim(&mut self) {
         let current = CURRENT_TASK.get();
-        let dead: Vec<TaskId> = self
-            .registry
-            .live_ids()
-            .filter(|&id| {
-                if Some(id) == self.root || Some(id) == current {
-                    return false;
-                }
-                let tcb = self.registry.get(id).unwrap();
-                tcb.state.is_terminal()
-                    && tcb.result_consumed
-                    && tcb.cleanup_state == CleanupState::Done
-            })
-            .collect();
+        // The scan this list stands for, checked while the registry is small:
+        // at every completion it costs the square of the number of records.
+        #[cfg(debug_assertions)]
+        if self.registry.len() <= 256 {
+            let mut listed = self.reclaimable.clone();
+            listed.sort_unstable_by_key(|id| id.to_bits() as u32);
+            listed.dedup();
+            listed.retain(|&id| self.registry.get(id).is_some());
+            let scanned: Vec<TaskId> = self
+                .registry
+                .live_ids()
+                .filter(|&id| {
+                    self.registry
+                        .get(id)
+                        .is_some_and(|tcb| tcb.state.is_terminal() && tcb.result_consumed)
+                })
+                .collect();
+            debug_assert_eq!(listed, scanned, "a consumed task was not listed");
+        }
+        if self.reclaimable.is_empty() {
+            return;
+        }
+        let mut dead = std::mem::take(&mut self.reclaimable);
+        // Slot order, which decides the order in which slots are reused.
+        dead.sort_unstable_by_key(|id| id.to_bits() as u32);
         for id in dead {
-            self.registry.remove(id);
+            if Some(id) == self.root || Some(id) == current {
+                self.reclaimable.push(id);
+            } else {
+                self.registry.remove(id);
+            }
         }
     }
 }
@@ -2780,6 +2863,7 @@ pub fn suspend_current(reason: WaitReason) {
         let tcb = exec.registry.get_mut(me).expect("the current task");
         tcb.wait = reason;
         tcb.state = TaskState::Suspended;
+        exec.count_parked(reason, true);
     });
     // Control leaves the task here; no executor borrow is held.
     context::suspend_current();
@@ -2818,12 +2902,12 @@ pub fn await_task(target: TaskId) -> usize {
             .registry
             .get_mut(target)
             .expect("an awaited task is kept alive until its result is taken");
-        tcb.result_consumed = true;
-        match tcb
+        let outcome = tcb
             .outcome
             .take()
-            .expect("a terminal task always has an outcome")
-        {
+            .expect("a terminal task always has an outcome");
+        exec.consume(target);
+        match outcome {
             TaskOutcome::Value(value) => value,
             TaskOutcome::Panicked(payload) => std::panic::resume_unwind(payload),
         }
@@ -2923,8 +3007,8 @@ pub(crate) fn job_outcome_take_current(
             *value_out = value;
             *throwable_out = throwable;
         }
-        tcb.result_consumed = true;
         tcb.outcome.take();
+        exec.consume(target);
         status
     })
 }
@@ -3239,8 +3323,8 @@ pub(crate) fn scope_outcome_wait_take_current(
                         *value_out = value;
                         *throwable_out = throwable;
                     }
-                    tcb.result_consumed = true;
                     tcb.outcome.take();
+                    exec.consume(target);
                     Some(status)
                 });
                 let Some(status) = taken else {
@@ -3470,6 +3554,89 @@ mod tests {
             TaskOutcome::Value(v) => v,
             TaskOutcome::Panicked(p) => std::panic::resume_unwind(p),
         }
+    }
+
+    #[test]
+    fn a_finished_task_nobody_joins_keeps_only_its_outcome() {
+        run(|| {
+            let finished = spawn_with_capture_root(|| 7, std::ptr::dangling_mut());
+            let panicked = spawn(|| panic!("boom"));
+            let cancelled = spawn(|| 0);
+            cancel_current(cancelled);
+            yield_now();
+            with_exec(|exec| {
+                for task in [finished, panicked, cancelled] {
+                    let tcb = exec.registry.get(task).expect("kept for its join");
+                    assert!(tcb.state.is_terminal());
+                    assert!(tcb.context.is_none(), "the stack is given up");
+                    assert!(tcb.capture_root.is_none());
+                    assert!(tcb.roots.is_empty());
+                }
+            });
+            assert_eq!(await_task(finished), 7);
+            0
+        });
+    }
+
+    #[test]
+    fn a_consumed_task_leaves_at_the_next_completion() {
+        run(|| {
+            let tasks: Vec<TaskId> = (0..64).map(|value| spawn(move || value)).collect();
+            yield_now();
+            for (value, task) in tasks.iter().enumerate() {
+                assert_eq!(await_task(*task), value);
+            }
+            // The next one to end frees them, also while another is created.
+            let last = spawn(|| {
+                spawn_unjoined(|| 0);
+                0
+            });
+            await_task(last);
+            yield_now();
+            with_exec(|exec| {
+                exec.reclaim();
+                assert!(exec.reclaimable.is_empty());
+                assert_eq!(exec.registry.len(), 1, "only the root is left");
+            });
+            0
+        });
+    }
+
+    #[test]
+    fn parked_task_counts_follow_cancellation() {
+        run(|| {
+            let pool = spawn(|| {
+                while !current_task_cancel_requested() {
+                    park_current_for_pool_event_if_unchanged(pool_event_epoch());
+                }
+                0
+            });
+            let network = spawn(|| {
+                while !current_task_cancel_requested() {
+                    park_current_for_network_event_if_unchanged(network_event_epoch());
+                }
+                0
+            });
+            // Other tests publish events too, so wait for both to be parked.
+            loop {
+                yield_now();
+                let parked = with_exec(|exec| (exec.pool_waiting, exec.network_waiting));
+                if parked == (1, 1) {
+                    break;
+                }
+            }
+            cancel_current(pool);
+            cancel_current(network);
+            with_exec(|exec| {
+                assert_eq!((exec.pool_waiting, exec.network_waiting), (0, 0));
+                assert!(!exec.has_external_pool_waiters());
+                assert!(!exec.has_network_waiters());
+                assert!(!exec.all_tasks_terminal());
+            });
+            yield_now();
+            with_exec(|exec| assert_eq!(exec.active_tasks, 1));
+            0
+        });
     }
 
     #[test]

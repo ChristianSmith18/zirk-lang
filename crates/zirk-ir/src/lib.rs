@@ -64,6 +64,7 @@ pub use verify::verify_functions;
 pub use verify::{IrError, verify};
 pub use versioning::{is_float_intrinsic, version_loops};
 pub use zirk_ast::GENERATED_ENTRYPOINT as ENTRYPOINT;
+pub use zirk_ast::MODULE_INITIALIZER_PREFIX;
 
 /// Starts the name of each function raising a native failure. No source name
 /// begins with `$`.
