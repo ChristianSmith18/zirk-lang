@@ -19214,7 +19214,6 @@ impl<'a> FunctionLowering<'a> {
         }
     }
 
-    /// `spawn expr` / `spawn { block }` in expression position.
     /// Lowers an expression whose value the program drops. A job handle
     /// dropped by the expression that creates it can never be named again, so
     /// the runtime is told to keep nothing for it.
@@ -19234,6 +19233,7 @@ impl<'a> FunctionLowering<'a> {
         }
     }
 
+    /// `spawn expr` / `spawn { block }` in expression position.
     fn lower_spawn(&mut self, expr: &ast::SpawnExpr) -> Operand {
         let body = match &expr.body {
             ast::SpawnBody::Expr(inner) => BranchBody::Expr(inner),
