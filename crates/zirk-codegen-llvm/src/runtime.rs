@@ -100,6 +100,9 @@ pub mod symbols {
     /// This provisional symbol is reused and renamed by
     /// `concurrent-blocks-and-timers`.
     pub const JOB_WAIT: &str = "zirk_rt_job_wait";
+    /// Waits for a `concurrent` binding's branch without taking its result:
+    /// `i1 (i64 scope, i64 job)`, `true` when the scope has to close.
+    pub const BRANCH_JOIN: &str = "zirk_rt_branch_join";
     /// Runs one verified zero-argument Zirk callback on a registered managed
     /// native worker and joins it before returning: `i32 (ptr, ptr, ptr, ptr, ptr)`.
     pub const THREAD_RUN: &str = "zirk_rt_thread_run";
@@ -859,6 +862,7 @@ pub struct Runtime<'ctx> {
     pub spawn: FunctionValue<'ctx>,
     pub background_spawn: FunctionValue<'ctx>,
     pub job_wait: FunctionValue<'ctx>,
+    pub branch_join: FunctionValue<'ctx>,
     pub thread_run: FunctionValue<'ctx>,
     pub job_wait_any: FunctionValue<'ctx>,
     pub job_wait_any_with_timer: FunctionValue<'ctx>,
@@ -1539,6 +1543,13 @@ pub fn declare<'ctx>(context: &'ctx Context, module: &Module<'ctx>) -> Runtime<'
     let job_wait = module.add_function(
         symbols::JOB_WAIT,
         i64.fn_type(&[i64.into()], false),
+        external,
+    );
+    let branch_join = module.add_function(
+        symbols::BRANCH_JOIN,
+        context
+            .bool_type()
+            .fn_type(&[i64.into(), i64.into()], false),
         external,
     );
     let thread_run = module.add_function(
@@ -4374,6 +4385,7 @@ pub fn declare<'ctx>(context: &'ctx Context, module: &Module<'ctx>) -> Runtime<'
         spawn,
         background_spawn,
         job_wait,
+        branch_join,
         thread_run,
         job_wait_any,
         job_wait_any_with_timer,

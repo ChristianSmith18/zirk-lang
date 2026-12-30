@@ -3120,6 +3120,14 @@ pub enum InstKind {
         job: Operand,
         result: IrType,
     },
+    /// Suspends the owner of `scope` until the branch named by `job` ends,
+    /// leaving its result in place. Yields `true` when the owner has to close
+    /// the scope instead of reading it: a branch of the scope failed, or the
+    /// owner was cancelled.
+    BranchJoin {
+        scope: Operand,
+        job: Operand,
+    },
     /// Cooperatively waits for the first terminal state among 2..=8 jobs.
     /// Produces the winning index as `UInt64`; `u64::MAX` means that the
     /// caller was cancelled before any job completed.
@@ -4011,6 +4019,7 @@ impl InstKind {
             | InstKind::JobDiscard { .. }
             | InstKind::ParallelForStart { .. }
             | InstKind::JobWait { .. }
+            | InstKind::BranchJoin { .. }
             | InstKind::JobWaitAny { .. }
             | InstKind::JobWaitAnyWithTimer { .. }
             | InstKind::JobResultLoad { .. }
@@ -4996,6 +5005,7 @@ impl InstKind {
             InstKind::BackgroundStart { body, .. } => vec![body],
             InstKind::ServiceStart { body, .. } => vec![body],
             InstKind::ServiceReady { context, .. } => vec![context],
+            InstKind::BranchJoin { scope, job } => vec![scope, job],
             InstKind::JobWait { job, .. }
             | InstKind::JobOutcomeWaitTake { job, .. }
             | InstKind::JobOutcomeTake { job, .. }

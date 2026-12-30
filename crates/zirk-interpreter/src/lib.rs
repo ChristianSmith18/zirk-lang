@@ -1233,6 +1233,7 @@ fn excluded_feature(kind: &InstKind) -> (String, String) {
         "ThreadRun" => "managed native threads",
         "ParallelForStart" => "`parallel` regions",
         "JobWait"
+        | "BranchJoin"
         | "JobWaitAny"
         | "JobWaitAnyWithTimer"
         | "JobDone"
@@ -12307,6 +12308,7 @@ pub fn instruction_support(instruction: &InstKind) -> BrowserSupport {
         | InstKind::JobResultLoad { .. }
         | InstKind::ParallelForStart { .. }
         | InstKind::JobWait { .. }
+        | InstKind::BranchJoin { .. }
         | InstKind::ThreadRun { .. }
         | InstKind::AppSetShutdownGrace { .. }
         | InstKind::AppSetBackgroundError { .. }

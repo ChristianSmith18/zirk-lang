@@ -92,6 +92,7 @@ const RUNTIME: &[(&str, &str)] = &[
     ("zirk_rt_date_is_leap", "z."),
     ("zirk_rt_date_is_valid", "z..."),
     ("zirk_rt_date_month_name_ok", "z.."),
+    ("zirk_rt_branch_join", "z.."),
     ("zirk_rt_date_parse_locale_ok", "z..."),
     ("zirk_rt_date_parse_ok", "z."),
     ("zirk_rt_date_parse_pattern_ok", "z.."),
