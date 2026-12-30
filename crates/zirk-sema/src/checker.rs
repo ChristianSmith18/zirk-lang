@@ -25516,6 +25516,13 @@ impl<'a> Checker<'a> {
         ) {
             return true;
         }
+        // Up to a contract the value implements: the conversion assignment
+        // already makes, with nothing to check at run time.
+        if matches!(target.base, Base::Contract(_) | Base::ContractInstance(_))
+            && matches!(actual.base, Base::Class(_) | Base::Instance(_))
+        {
+            return self.is_subclass_of(actual, target);
+        }
         matches!(
             actual.base,
             Base::Class(_) | Base::Contract(_) | Base::Object

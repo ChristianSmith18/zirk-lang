@@ -8767,12 +8767,11 @@ fn valid_cast_between_a_class_and_its_base() {
 
 #[test]
 fn valid_cast_between_a_class_and_a_contract() {
-    let output = rejected(
+    accepted(
         "contract Shape {  area(): Int32; }
          class Circle implements Shape { construct() { }  area(): Int32 { return 1; } }
          fn main(): Void { mut c = Circle(); mut s = c as Shape; mut back = <Circle>s; }",
     );
-    assert!(!output.contains(codes::TYPE_MISMATCH.as_str()), "{output}");
 }
 
 #[test]
