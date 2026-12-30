@@ -3264,3 +3264,17 @@ fn an_index_from_the_start_is_the_straight_path_of_a_checked_access() {
         );
     }
 }
+
+#[test]
+fn a_job_handle_dropped_where_it_is_created_is_discarded() {
+    let call = format!("call void @{}", symbols::JOB_DISCARD);
+    let dropped = llvm_ir(
+        "fn work(): Void {}\n         fn main(): Void {\n           concurrent {\n             spawn work();\n             _ = spawn work();\n             Timer.after(1ms, (): Void => work());\n           }\n         }",
+    );
+    assert_eq!(dropped.matches(&call).count(), 3, "{dropped}");
+
+    let held = llvm_ir(
+        "fn work(): Void {}\n         fn main(): Void {\n           mut jobs: List<Job<Void>> = List();\n           concurrent {\n             jobs.add(spawn work());\n           }\n         }",
+    );
+    assert!(!held.contains(&call), "{held}");
+}

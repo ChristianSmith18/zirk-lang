@@ -207,6 +207,7 @@ const EXCLUDED: &[(&str, &str)] = &[
     ("task_stack_large_frames", "managed completion outcomes"),
     ("union_storage_under_collection", "type Channel"),
     ("builtin_callback_throws", "managed native threads"),
+    ("concurrent_dropped_handles", "type Atomic"),
     ("concurrent_job_after_block", "structured concurrency"),
     ("concurrent_top_level", "job handles"),
     ("written_type_arguments", "type Channel"),

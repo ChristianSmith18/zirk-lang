@@ -175,7 +175,7 @@ are deferred. A generic API that returns an element needs no `Clone`.
 
 ## 5. Algebraic data and matching
 
-`Tuple(A, B)` is the type of `(a, b)`. Access is `result.n`, where `n` is a
+`Tuple<A, B>` is the type of `(a, b)`. Access is `result[n]`, where `n` is a
 compile-time integer literal. Tuples do not slice. Contracts derive component-wise.
 
 Dynamic objects are reference values and use identity; contracts declare their

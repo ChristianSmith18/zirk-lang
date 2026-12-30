@@ -1225,6 +1225,7 @@ fn excluded_feature(kind: &InstKind) -> (String, String) {
         | "ScopeEnterCollectAll"
         | "ScopeExitCollectAll"
         | "ScopeCancel"
+        | "JobDiscard"
         | "BranchStart" => "structured concurrency (`concurrent`, `spawn`)",
         "BackgroundStart" | "AppSetShutdownGrace" | "AppSetBackgroundError" => {
             "managed background work"
@@ -12296,6 +12297,7 @@ pub fn instruction_support(instruction: &InstKind) -> BrowserSupport {
         | InstKind::ScopeExit { .. }
         | InstKind::ScopeExitCollectAll { .. }
         | InstKind::ScopeCancel { .. }
+        | InstKind::JobDiscard { .. }
         | InstKind::BranchStart { .. }
         | InstKind::JobWaitAny { .. }
         | InstKind::JobWaitAnyWithTimer { .. }

@@ -485,7 +485,9 @@ is `this`. Visibility is `public`, `private` or `protected`. An unmodified class
 attribute is `public mut`; either modifier may be written explicitly. Every
 omitted attribute receives its type default before explicit initializers and
 constructor execution. A constructor may finalize an `inmut` attribute before
-the instance becomes available. There is no property declaration or implicit
+the instance becomes available. An `inmut::strict` attribute takes its value
+only from its declaration or from a promoted constructor parameter; a
+constructor body cannot assign it. There is no property declaration or implicit
 accessor dispatch; APIs use ordinary `get_` and `set_` methods.
 
 `contract` is the structural declaration for required properties and
@@ -616,7 +618,7 @@ Additional data types:
 - aliases via `type`;
 - unions `A | B`;
 - open reference objects with dynamic string-keyed properties and identity;
-- immutable heterogeneous tuples typed `Tuple(A, B)`, constructed `(a, b)` and
+- immutable heterogeneous tuples typed `Tuple<A, B>`, constructed `(a, b)` and
   indexed only by compile-time integer literal `tuple.n`;
 - fixed-length arrays written as `T[]`, canonically sized as `T[n]`, or
   constructed as `Array<T>(n)`; resizable `List<T>`; `Map<K,V>` and `Set<T>`.

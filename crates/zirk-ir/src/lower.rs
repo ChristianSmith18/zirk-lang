@@ -9546,7 +9546,7 @@ impl<'a> FunctionLowering<'a> {
                 if self.awaits_generated_member(default.span()) {
                     continue;
                 }
-                self.lower_expr(default)
+                self.lower_expr_as(default, *ty)
             } else {
                 let Some(value) = self.default_value(*ty, span) else {
                     // No default: the checker already required the constructor to
@@ -9764,7 +9764,7 @@ impl<'a> FunctionLowering<'a> {
             }
             default => {
                 let value = if let Some(default) = default {
-                    self.lower_expr(default)
+                    self.lower_expr_as(default, return_type)
                 } else {
                     self.default_value(return_type, field.name.span)
                         .expect("a static field must be initializable")
@@ -10476,7 +10476,7 @@ impl<'a> FunctionLowering<'a> {
             if let ast::AssignTarget::Name(name) = &stmt.targets[i]
                 && name.name == "_"
             {
-                self.lower_expr(&stmt.values[i]);
+                self.lower_dropped(&stmt.values[i]);
                 temps.push(None);
                 continue;
             }
@@ -10544,7 +10544,7 @@ impl<'a> FunctionLowering<'a> {
             // (`Checker::check_assign`'s own `_` handling never declared
             // one), which is exactly the point (roadmap Phase 4a).
             ast::AssignTarget::Name(name) if name.name == "_" => {
-                self.lower_expr(&stmt.value);
+                self.lower_dropped(&stmt.value);
             }
             ast::AssignTarget::Slice(slice) => {
                 self.lower_slice_assign(slice, Some(&stmt.value), None, stmt.span);
@@ -19189,6 +19189,25 @@ impl<'a> FunctionLowering<'a> {
     }
 
     /// `spawn expr` / `spawn { block }` in expression position.
+    /// Lowers an expression whose value the program drops. A job handle
+    /// dropped by the expression that creates it can never be named again, so
+    /// the runtime is told to keep nothing for it.
+    fn lower_dropped(&mut self, expr: &ast::Expr) {
+        let creates_job = matches!(expr, ast::Expr::Spawn(_))
+            || matches!(expr, ast::Expr::Call(call) if self.is_timer_call(call));
+        let value = match expr {
+            ast::Expr::Spawn(spawn) => self.lower_spawn(spawn),
+            ast::Expr::Call(call) if self.is_timer_call(call) => {
+                self.lower_timer_call(call, expr.span())
+            }
+            _ => self.lower_expr(expr),
+        };
+        // `Timer.sleep` is a timer call that produces no handle.
+        if creates_job && self.type_of_operand(value) == IrType::Job {
+            self.emit_effect(InstKind::JobDiscard { job: value }, expr.span());
+        }
+    }
+
     fn lower_spawn(&mut self, expr: &ast::SpawnExpr) -> Operand {
         let body = match &expr.body {
             ast::SpawnBody::Expr(inner) => BranchBody::Expr(inner),
@@ -35571,7 +35590,7 @@ impl<'a> FunctionLowering<'a> {
                 .collect();
             for (index, (ty, default)) in fields.into_iter().enumerate() {
                 let value = match default {
-                    Some(expr) => self.lower_expr(&expr),
+                    Some(expr) => self.lower_expr_as(&expr, ty),
                     None => match self.default_value(ty, span) {
                         Some(value) => value,
                         None => continue,
@@ -41039,13 +41058,13 @@ impl<'a> FunctionLowering<'a> {
             // statements: recognized before any arm that would resolve the
             // receiver (`Timer` is not a value; `method_of` would panic).
             ast::Expr::Call(e) if self.is_timer_call(e) => {
-                self.lower_timer_call(e, expr.span());
+                self.lower_dropped(expr);
             }
             ast::Expr::Call(e) if self.is_job_method_call(e) => {
                 self.lower_job_method_call(e, expr.span());
             }
-            ast::Expr::Spawn(s) => {
-                self.lower_spawn(s);
+            ast::Expr::Spawn(_) => {
+                self.lower_dropped(expr);
             }
             // `.write(v)` as a bare statement (roadmap Phase 4e) — checked
             // ahead of the later "void call by name" arm below, whose own
@@ -44323,10 +44342,8 @@ impl<'a> FunctionLowering<'a> {
             // Before the next arm: asking `is_callable_call` twice would type
             // a chain of calls twice per link.
             ast::Expr::Call(e) if matches!(&*e.callee, ast::Expr::Lambda(_)) => {
-                let ast::Expr::Lambda(lambda) = &*e.callee else {
-                    unreachable!("matched above")
-                };
-                self.ir_type_from_ref(&lambda.return_type)
+                let info = &self.checked.lambdas[&e.callee.span()];
+                self.ir_type(self.checked.fn_types[info.fn_type as usize].returns)
             }
             ast::Expr::Call(e) if self.is_callable_call(e) => {
                 let callee_type = self.type_of(&e.callee, e.callee.span());
