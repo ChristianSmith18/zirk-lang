@@ -313,9 +313,14 @@ where
         return Ok(out);
     }
 
-    // Multi-threaded path.
+    // Multi-threaded path: as many jobs as the budget allows, each taking the
+    // next chunk until none is left.
+    let jobs = workers.min(n);
+    let chunks: Arc<Vec<Mutex<Option<F>>>> =
+        Arc::new(chunks.map(|chunk| Mutex::new(Some(chunk))).collect());
+    let next = Arc::new(AtomicUsize::new(0));
     let results: Arc<Vec<Mutex<Option<T>>>> = Arc::new((0..n).map(|_| Mutex::new(None)).collect());
-    let remaining = Arc::new(AtomicUsize::new(n));
+    let remaining = Arc::new(AtomicUsize::new(jobs));
 
     ACTIVE_REGIONS.fetch_add(1, Ordering::SeqCst);
     struct RestoreRegionCount;
@@ -326,7 +331,9 @@ where
     }
     let _restore_region_count = RestoreRegionCount;
 
-    for (index, chunk) in chunks.enumerate() {
+    for _ in 0..jobs {
+        let chunks = Arc::clone(&chunks);
+        let next = Arc::clone(&next);
         let results = Arc::clone(&results);
         let remaining = Arc::clone(&remaining);
         pool().submit(Box::new(move || {
@@ -334,21 +341,27 @@ where
             // access the published heap. The RAII guard closes registration
             // only after any in-flight collection has released the thread.
             let mutator = crate::collector::register_managed_mutator();
-            let value = std::panic::catch_unwind(std::panic::AssertUnwindSafe(chunk));
-            if value.is_err() {
-                // Generated frames below the caught panic no longer exist;
-                // remove their shadow entries before a GC safepoint can scan
-                // the registered chain.
-                crate::collector::clear_unwound_mutator_roots();
+            loop {
+                let index = next.fetch_add(1, Ordering::Relaxed);
+                let Some(slot) = chunks.get(index) else {
+                    break;
+                };
+                let Some(chunk) = slot.lock().unwrap().take() else {
+                    break;
+                };
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(chunk)) {
+                    Ok(value) => *results[index].lock().unwrap() = Some(value),
+                    // Generated frames below the caught panic no longer exist;
+                    // remove their shadow entries before a GC safepoint can
+                    // scan the registered chain.
+                    Err(_) => crate::collector::clear_unwound_mutator_roots(),
+                }
+                crate::collector::safepoint_poll();
             }
-            if let Ok(value) = value {
-                *results[index].lock().unwrap() = Some(value);
-            }
-            // Post-chunk safepoint, then unregister from the world — all heap
-            // access from this job must be finished *before* the completion
-            // decrement, because that decrement is what unblocks
-            // `run_region` and, at the end of the run, frees the heap.
-            crate::collector::safepoint_poll();
+            // Unregister from the world: all heap access from this job must be
+            // finished *before* the completion decrement, because that
+            // decrement is what unblocks `run_region` and, at the end of the
+            // run, frees the heap.
             drop(mutator);
             if remaining.fetch_sub(1, Ordering::SeqCst) == 1 {
                 crate::executor::notify_pool_event();
@@ -358,7 +371,7 @@ where
 
     crate::executor::block_current_on_region(Arc::clone(&remaining));
 
-    // Resumed: every chunk has written its result and decremented the counter.
+    // Resumed: every chunk has written its result and every job has ended.
     // A worker's job closure may not be fully dropped yet (it decrements, then
     // returns), so it can still hold an `Arc` clone of `results` — read each
     // slot out through the shared reference instead of trying to unwrap.
@@ -703,6 +716,34 @@ mod tests {
             crate::task::TaskOutcome::Value(n) => assert_eq!(n, 64),
             crate::task::TaskOutcome::Panicked(p) => std::panic::resume_unwind(p),
         }
+    }
+
+    #[test]
+    fn a_region_uses_no_more_threads_than_its_cores() {
+        if configured_pool_size() < 3 {
+            return;
+        }
+        let (running, most) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let (at_once, peak) = (Arc::clone(&running), Arc::clone(&most));
+        let outcome = crate::executor::Executor::new().run_with_root(move || {
+            let chunks: Vec<_> = (0..40)
+                .map(|index| {
+                    let (running, most) = (Arc::clone(&at_once), Arc::clone(&peak));
+                    move || {
+                        let now = running.fetch_add(1, Ordering::SeqCst) + 1;
+                        most.fetch_max(now, Ordering::SeqCst);
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                        running.fetch_sub(1, Ordering::SeqCst);
+                        index
+                    }
+                })
+                .collect();
+            let out = run_region(CoreBudget::Exact(2), chunks).unwrap();
+            assert_eq!(out, (0..40).collect::<Vec<_>>());
+            out.len()
+        });
+        assert!(matches!(outcome, crate::task::TaskOutcome::Value(40)));
+        assert_eq!(most.load(Ordering::SeqCst), 2);
     }
 
     #[test]

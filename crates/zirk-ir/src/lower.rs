@@ -6654,6 +6654,9 @@ struct FunctionLowering<'a> {
     /// Lexically active `parallel {}` bodies. Sequence calls in such a body
     /// use the same worker-pool lowering as a `.parallel`-rooted chain.
     parallel_depth: u32,
+    /// The `cores` of the innermost `parallel` block of this function, for the
+    /// pipelines in it: a budget kind and the slots of its two operands.
+    region_cores: Option<(u8, SlotId, SlotId)>,
 }
 
 /// A branch body handed to [`FunctionLowering::lift_branch_body`]: a `spawn`
@@ -7114,6 +7117,7 @@ impl<'a> FunctionLowering<'a> {
             render_path: None,
             scope_stack: Vec::new(),
             parallel_depth: 0,
+            region_cores: None,
         }
     }
 
@@ -27265,12 +27269,68 @@ impl<'a> FunctionLowering<'a> {
         if self.try_lower_parallel_for(stmt) {
             return;
         }
-        for (_, value) in &stmt.options {
-            self.lower_expr_for_effect(value);
-        }
-        self.parallel_depth += 1;
+        let outer = self.enter_region(stmt);
         self.lower_block(&stmt.body);
+        self.leave_region(outer);
+    }
+
+    /// Evaluates a region's options into the budget kind and operands that
+    /// [`InstKind::ParallelForStart`] documents; without `cores`, all of them.
+    /// `chunk` is grammar-reserved only: evaluated for effect and otherwise
+    /// ignored.
+    fn lower_region_cores(
+        &mut self,
+        options: &[(ast::Ident, ast::Expr)],
+        span: Span,
+    ) -> (u8, Operand, Operand) {
+        let i64_ty = IrType::Int(IntWidth::I64);
+        let mut kind = 0u8;
+        let mut a = self.emit(InstKind::ConstInt(0), i64_ty, span);
+        let mut b = a;
+        for (name, value) in options {
+            if name.name != "cores" {
+                self.lower_expr_for_effect(value);
+                continue;
+            }
+            if let ast::Expr::Range(range) = value {
+                kind = 2;
+                a = self.lower_expr_as(&range.start, i64_ty);
+                b = self.lower_expr_as(&range.end, i64_ty);
+            } else {
+                kind = 1;
+                a = self.lower_expr_as(value, i64_ty);
+            }
+        }
+        (kind, a, b)
+    }
+
+    /// Evaluates the options of a region whose body runs on this thread, and
+    /// has the pipelines in it follow its `cores`. Returns what
+    /// [`Self::leave_region`] restores.
+    fn enter_region(&mut self, stmt: &ast::ParallelBlock) -> Option<(u8, SlotId, SlotId)> {
+        let i64_ty = IrType::Int(IntWidth::I64);
+        let (kind, a, b) = self.lower_region_cores(&stmt.options, stmt.span);
+        let a = self.spill(a, i64_ty, stmt.span);
+        let b = self.spill(b, i64_ty, stmt.span);
+        self.parallel_depth += 1;
+        self.region_cores.replace((kind, a, b))
+    }
+
+    fn leave_region(&mut self, outer: Option<(u8, SlotId, SlotId)>) {
         self.parallel_depth -= 1;
+        self.region_cores = outer;
+    }
+
+    /// The budget of a pipeline: its region's, or every core outside one.
+    fn pipeline_cores(&mut self, span: Span) -> (u8, Operand, Operand) {
+        let i64_ty = IrType::Int(IntWidth::I64);
+        let Some((kind, a, b)) = self.region_cores else {
+            let zero = self.const_int_at(0, i64_ty, span);
+            return (0, zero, zero);
+        };
+        let a = self.emit(InstKind::Load(a), i64_ty, span);
+        let b = self.emit(InstKind::Load(b), i64_ty, span);
+        (kind, a, b)
     }
 
     /// Whether `block` contains a `return`/`break`/`continue`/`throw`
@@ -27403,29 +27463,8 @@ impl<'a> FunctionLowering<'a> {
             return false;
         }
 
-        // `cores` resolves to the one-`i64`-sign encoding
-        // `InstKind::ParallelForStart`/`zirk_rt_parallel_for` document;
-        // absent defaults to "all cores" (`budget_kind = 0`). `chunk` is
-        // grammar-reserved only (design's own Open Questions) — evaluated
-        // for effect and otherwise ignored, same as any other option.
         let i64_ty = IrType::Int(IntWidth::I64);
-        let mut budget_kind = 0u8;
-        let mut budget_a = self.emit(InstKind::ConstInt(0), i64_ty, span);
-        let mut budget_b = budget_a;
-        for (name, value) in &region.options {
-            if name.name != "cores" {
-                self.lower_expr_for_effect(value);
-                continue;
-            }
-            if let ast::Expr::Range(range) = value {
-                budget_kind = 2;
-                budget_a = self.lower_expr_as(&range.start, i64_ty);
-                budget_b = self.lower_expr_as(&range.end, i64_ty);
-            } else {
-                budget_kind = 1;
-                budget_a = self.lower_expr_as(value, i64_ty);
-            }
-        }
+        let (budget_kind, budget_a, budget_b) = self.lower_region_cores(&region.options, span);
 
         // The collection is evaluated once, here in the region's own
         // function, and becomes an extra synthetic capture appended after
@@ -27595,12 +27634,9 @@ impl<'a> FunctionLowering<'a> {
     /// `parallel { ... }` in expression-value position — see
     /// [`Self::lower_parallel_block`] for the interim sequential lowering.
     fn lower_parallel_block_value(&mut self, stmt: &ast::ParallelBlock) -> Operand {
-        for (_, value) in &stmt.options {
-            self.lower_expr_for_effect(value);
-        }
-        self.parallel_depth += 1;
+        let outer = self.enter_region(stmt);
         let value = self.lower_block_value(&stmt.body);
-        self.parallel_depth -= 1;
+        self.leave_region(outer);
         value
     }
 
@@ -32682,16 +32718,16 @@ impl<'a> FunctionLowering<'a> {
             span,
         );
         let count = self.emit(InstKind::IntCast(length), IrType::Int(IntWidth::I64), span);
-        let zero = self.const_int_at(0, IrType::Int(IntWidth::I64), span);
+        let (budget_kind, budget_a, budget_b) = self.pipeline_cores(span);
         let result_slot = self.spill(result, result_array_ty, span);
         self.emit_parallel_for(
             InstKind::ParallelForStart {
                 target: name,
                 body,
                 count,
-                budget_kind: 0,
-                budget_a: zero,
-                budget_b: zero,
+                budget_kind,
+                budget_a,
+                budget_b,
             },
             span,
         );
@@ -32999,15 +33035,15 @@ impl<'a> FunctionLowering<'a> {
         );
         let length = self.sequence_length(receiver, receiver_ty, span);
         let count = self.emit(InstKind::IntCast(length), IrType::Int(IntWidth::I64), span);
-        let zero = self.const_int_at(0, IrType::Int(IntWidth::I64), span);
+        let (budget_kind, budget_a, budget_b) = self.pipeline_cores(span);
         self.emit_parallel_for(
             InstKind::ParallelForStart {
                 target: name,
                 body,
                 count,
-                budget_kind: 0,
-                budget_a: zero,
-                budget_b: zero,
+                budget_kind,
+                budget_a,
+                budget_b,
             },
             span,
         );
@@ -33091,7 +33127,7 @@ impl<'a> FunctionLowering<'a> {
             span,
         );
         let count = self.emit(InstKind::IntCast(length), IrType::Int(IntWidth::I64), span);
-        let zero = self.const_int_at(0, IrType::Int(IntWidth::I64), span);
+        let (budget_kind, budget_a, budget_b) = self.pipeline_cores(span);
         let partials_slot = self.spill(partials, array_ty, span);
         let identity_slot = self.spill(identity, result_ty, span);
         let callback_slot = self.spill(callback, callback_ty, span);
@@ -33100,9 +33136,9 @@ impl<'a> FunctionLowering<'a> {
                 target: name,
                 body,
                 count,
-                budget_kind: 0,
-                budget_a: zero,
-                budget_b: zero,
+                budget_kind,
+                budget_a,
+                budget_b,
             },
             span,
         );
@@ -33253,16 +33289,16 @@ impl<'a> FunctionLowering<'a> {
             span,
         );
         let count = self.emit(InstKind::IntCast(length), IrType::Int(IntWidth::I64), span);
-        let zero = self.const_int_at(0, IrType::Int(IntWidth::I64), span);
+        let (budget_kind, budget_a, budget_b) = self.pipeline_cores(span);
         let partials_slot = self.spill(partials, array_ty, span);
         self.emit_parallel_for(
             InstKind::ParallelForStart {
                 target: name,
                 body,
                 count,
-                budget_kind: 0,
-                budget_a: zero,
-                budget_b: zero,
+                budget_kind,
+                budget_a,
+                budget_b,
             },
             span,
         );

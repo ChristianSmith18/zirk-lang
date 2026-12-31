@@ -461,6 +461,29 @@ fn parallel_sequence_terminals_lower_to_worker_dispatch() {
 }
 
 #[test]
+fn a_pipeline_follows_the_cores_of_its_region() {
+    let module = compile(
+        "fn main(): Void {\n\
+         inmut::strict values: List<Int32> = [1, 2, 3];\n\
+         mut two: List<Int32> = parallel; cores: 2 {\n\
+             values.map((v: Int32): Int32 => v * 2)\n\
+         };\n\
+         mut some: Int32 = parallel; cores: 1 ..= 3 { values.sum() };\n\
+         mut all: Int32 = parallel { values.sum() };\n\
+         mut outside: Int32 = values.parallel.sum();\n\
+         }",
+    );
+    let kinds = instructions(module.function("main").expect("main exists"))
+        .into_iter()
+        .filter_map(|kind| match kind {
+            InstKind::ParallelForStart { budget_kind, .. } => Some(budget_kind),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(kinds, [1, 2, 0, 0]);
+}
+
+#[test]
 fn every_block_has_exactly_one_terminator() {
     let f = main_body("mut x: Int32 = 1;\nif x > 0 { } else { }\nreturn;");
 
