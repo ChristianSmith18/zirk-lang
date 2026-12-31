@@ -629,6 +629,22 @@ fn exported_providers<'a>(
     exported
 }
 
+/// The providers that the classes of a module can receive, once each.
+fn visible_providers<'a>(
+    modules: &[Module<'a>],
+    module: &Module<'a>,
+) -> Vec<&'a ProviderConstructionStep> {
+    let mut visible = module.providers.clone();
+    for import in &module.imports {
+        for provider in exported_providers(modules, *import) {
+            if !contains_provider(&visible, provider) {
+                visible.push(provider);
+            }
+        }
+    }
+    visible
+}
+
 /// What the classes of a module receive: each with the provider it asks for.
 fn module_uses<'a>(
     context: &RouteContext<'a>,
@@ -712,10 +728,7 @@ fn check_module_providers(context: &RouteContext<'_>, modules: &[Module<'_>]) ->
                 ));
             }
         }
-        let mut visible = module.providers.clone();
-        for import in &module.imports {
-            visible.extend(exported_providers(modules, *import));
-        }
+        let visible = visible_providers(modules, module);
         let mut reported = HashSet::new();
         for (consumer, provider) in module_uses(context, module) {
             let name = provider.implementation.declaration();
@@ -754,8 +767,8 @@ fn check_module_providers(context: &RouteContext<'_>, modules: &[Module<'_>]) ->
     failures
 }
 
-/// Appends the function behind `HTTPModuleRoutes.of`, which gives the routes
-/// of the controllers that a module reaches.
+/// Appends the function behind `HTTPModule.create`, which gives the routes of
+/// the controllers that a module reaches and the steps that it can receive.
 fn append_module_routes(
     source: &mut String,
     context: &RouteContext<'_>,
@@ -788,6 +801,15 @@ fn append_module_routes(
         names.push(name);
     }
     let application = create_application(context);
+    imports.extend(
+        [
+            "HTTPModule",
+            "HTTPModuleStep",
+            "HTTPNext",
+            "HTTPRequestScope",
+        ]
+        .map(|name| format!("import {{ {name} }} from std.http;")),
+    );
     let mut branches = String::new();
     for module in &modules {
         let controllers = reachable_controllers(&modules, module);
@@ -797,16 +819,72 @@ fn append_module_routes(
             .filter(|(route, _)| route.controller.is_some_and(|at| controllers.contains(&at)))
             .map(|(_, name)| format!("routes.add({name}({argument})); "))
             .collect::<String>();
+        let mut steps = String::new();
+        for provider in visible_providers(&modules, module) {
+            let step = module_step(context, provider, imports).map_err(|(cause, help)| {
+                GenerationFailure::Routes(vec![module.fail(cause, help)])
+            })?;
+            steps.extend(step.map(|step| format!("steps.add({step}); ")));
+        }
         branches.push_str(&format!(
-            "if module == {} {{ {application}mut routes: List<HTTPRouteHandler> = List(); {registrations}return routes; }} ",
-            module.class.name
+            "if module == {} {{ {application}mut routes: List<HTTPRouteHandler> = List(); {registrations}mut steps: List<HTTPModuleStep> = List(); {steps}return HTTPModule.of({}, routes, steps); }} ",
+            module.class.name,
+            zirk_string_literal(zirk_ast::declared_name(&module.class.name))
         ));
     }
     source.push_str(&format!(
-        "fn {}<T>(module: Class<T>): List<HTTPRouteHandler> throws Throwable {{ {branches}throw InvalidArgumentError(\"the class is not a module of this program\"); }}\n",
+        "fn {}<T>(module: Class<T>): HTTPModule throws Throwable {{ {branches}throw InvalidArgumentError(\"the class is not a module of this program\"); }}\n",
         placeholder.name.name
     ));
     Ok(())
+}
+
+/// The expression that creates the step of an injected class, or `None` when
+/// the class is not one. Such a step also runs when no route answers, so the
+/// first one creates the objects of the request, and the route receives them.
+fn module_step(
+    context: &RouteContext<'_>,
+    provider: &ProviderConstructionStep,
+    imports: &mut BTreeSet<String>,
+) -> Result<Option<String>, ArgumentFailure> {
+    // A function can also provide the class.
+    let Some(class) = context
+        .value_types
+        .get(provider.implementation.stable_id())
+        .and_then(|name| {
+            let classes = &context.checked.classes;
+            classes.iter().find(|class| class.name == *name)
+        })
+        .filter(|class| class.shared && implements_http_contract(context, class, "HTTPRouteStep"))
+    else {
+        return Ok(None);
+    };
+    let Some(import) = class_import(context, class) else {
+        return Ok(None);
+    };
+    let name = &class.name;
+    let step = step_of_class(context, class, name, imports)?;
+    imports.insert(import);
+    let requests = ["received".to_owned(), "request".to_owned()];
+    let run = run_steps(
+        &[step],
+        "module",
+        &requests,
+        "return next.proceed(request);".to_owned(),
+    );
+    let closes_request = context
+        .request
+        .as_ref()
+        .is_some_and(|scope| scope.holds_resources);
+    let run = if closes_request {
+        closing_request(context, &run)
+    } else {
+        run
+    };
+    Ok(Some(format!(
+        "HTTPModuleStep.create({name}, (received: HTTPRequest, next: HTTPNext): HTTPResponse => {{ {}{run} }})",
+        request_scope(context, "received")
+    )))
 }
 
 /// The controllers of a module and of every module it imports, once each.
@@ -1273,17 +1351,28 @@ fn resolve_step(
             "name a class that the program declares or imports".to_owned(),
         )
     })?;
+    step_of_class(context, class, name, imports)
+        .map_err(|(cause, help)| (format!("its step {cause}"), help))
+}
+
+/// How to create and run a class that is a step, called `name` in the errors.
+fn step_of_class(
+    context: &RouteContext<'_>,
+    class: &zirk_sema::ClassType,
+    name: &str,
+    imports: &mut BTreeSet<String>,
+) -> Result<ResolvedStep, ArgumentFailure> {
     let run = class
         .method("run")
         .filter(|_| implements_http_contract(context, class, "HTTPRouteStep"))
         .ok_or_else(|| {
             (
-                format!("its step `{name}` does not implement `HTTPRouteStep`"),
+                format!("`{name}` does not implement `HTTPRouteStep`"),
                 "implement `HTTPRouteStep` of `std.http` in the class".to_owned(),
             )
         })?;
     let instance = resolve_provider(context, &class.name)
-        .map_err(|(cause, help)| (format!("its step `{name}` {cause}"), help))?;
+        .map_err(|(cause, help)| (format!("`{name}` {cause}"), help))?;
     let mut thrown = run
         .throws
         .iter()
@@ -2131,8 +2220,9 @@ fn catches(errors: &[ErrorMapping], has_unmapped_error: bool, target: &str) -> S
     clauses
 }
 
-/// Creates what holds the providers of the request.
-fn request_scope(context: &RouteContext<'_>) -> String {
+/// Obtains what holds the providers of `request`. With modules, a step of the
+/// whole application can have created it before.
+fn request_scope(context: &RouteContext<'_>, request: &str) -> String {
     let Some(scope) = &context.request else {
         return String::new();
     };
@@ -2145,12 +2235,31 @@ fn request_scope(context: &RouteContext<'_>) -> String {
             ""
         }
     );
-    format!("mut request_scope: {} = {create}; ", scope.type_name)
+    let ty = scope.type_name;
+    if !context.serves_modules {
+        return format!("mut request_scope: {ty} = {create}; ");
+    }
+    format!(
+        "mut request_scope: {ty} = {create}; mut owns_scope: Boolean = true; inmut shared_scope: HTTPRequestScope? = {request}._scope(); if shared_scope != null {{ if shared_scope is {ty} {{ request_scope = shared_scope; owns_scope = false; }} }} if owns_scope {{ {request}._share_scope(request_scope); }} "
+    )
+}
+
+/// Closes the objects of the request, in the code that created them.
+fn close_request(context: &RouteContext<'_>) -> &'static str {
+    if context.serves_modules {
+        "if owns_scope { request_scope.close(); }"
+    } else {
+        "request_scope.close();"
+    }
 }
 
 /// Reads the parameters, calls the handler and gives its answer to the client,
 /// in a route without steps.
-fn handler_body(route: &ResolvedRoute<'_>, closes_request: bool) -> String {
+fn handler_body(
+    context: &RouteContext<'_>,
+    route: &ResolvedRoute<'_>,
+    closes_request: bool,
+) -> String {
     let call = format!("{}({})", route.callee, route.arguments.join(", "));
     let mut body = String::new();
     if closes_request {
@@ -2172,7 +2281,10 @@ fn handler_body(route: &ResolvedRoute<'_>, closes_request: bool) -> String {
         body.push_str(&route.answer.statement("return", &call));
     }
     if closes_request {
-        body.push_str(" } finally { request_scope.close(); } return response;");
+        body.push_str(&format!(
+            " }} finally {{ {} }} return response;",
+            close_request(context)
+        ));
     } else if route.throws {
         body.push_str(" return response;");
     }
@@ -2218,8 +2330,20 @@ fn run_steps(steps: &[ResolvedStep], stage: &str, requests: &[String], inner: St
     body
 }
 
+/// Runs `body`, which returns, and then closes the objects of the request.
+fn closing_request(context: &RouteContext<'_>, body: &str) -> String {
+    format!(
+        "try {{ {body} }} finally {{ {} }} return HTTPResponse.from_text(500, \"handler cancelled\");",
+        close_request(context)
+    )
+}
+
 /// The body of a route with steps, and the name of the request it receives.
-fn steps_body(route: &ResolvedRoute<'_>, closes_request: bool) -> (String, String) {
+fn steps_body(
+    context: &RouteContext<'_>,
+    route: &ResolvedRoute<'_>,
+    closes_request: bool,
+) -> (String, String) {
     // The parameters are read from `request`, the one the last step before
     // them passes on.
     let around = std::iter::once("request".to_owned())
@@ -2236,9 +2360,7 @@ fn steps_body(route: &ResolvedRoute<'_>, closes_request: bool) -> (String, Strin
     );
     let mut body = run_steps(&route.before, "before", &before, inner);
     if closes_request {
-        body = format!(
-            "try {{ {body} }} finally {{ request_scope.close(); }} return HTTPResponse.from_text(500, \"handler cancelled\");"
-        );
+        body = closing_request(context, &body);
     }
     (body, before[0].clone())
 }
@@ -2249,15 +2371,13 @@ fn route_handler(context: &RouteContext<'_>, route: &ResolvedRoute<'_>) -> Strin
         .request
         .as_ref()
         .is_some_and(|scope| scope.holds_resources);
-    let mut body = request_scope(context);
-    let mut request = "request".to_owned();
-    if route.has_steps() {
-        let (steps, received) = steps_body(route, closes_request);
-        body.push_str(&steps);
-        request = received;
+    let (body, request) = if route.has_steps() {
+        steps_body(context, route, closes_request)
     } else {
-        body.push_str(&handler_body(route, closes_request));
-    }
+        let body = handler_body(context, route, closes_request);
+        (body, "request".to_owned())
+    };
+    let body = format!("{}{body}", request_scope(context, &request));
 
     let callback = format!(
         "({request}: HTTPRequest, parameters: HTTPRouteParameters): HTTPResponse => {{ {body} }}"

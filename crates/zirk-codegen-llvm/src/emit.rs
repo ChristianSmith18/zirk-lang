@@ -5487,7 +5487,26 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
             .get_nth_param(0)
             .expect("HTTP request")
             .into_pointer_value();
-        for index in 0..request_layout.fields.len() {
+        // What follows the raw fields belongs to the library and starts null.
+        for (index, field) in request_layout.fields.iter().enumerate() {
+            if index >= raw_request_type.count_fields() as usize {
+                let object_field = builder
+                    .build_struct_gep(
+                        request_type,
+                        request_object,
+                        index as u32 + OBJECT_HEADER_FIELDS,
+                        "http.request.own.field",
+                    )
+                    .expect("address HTTPRequest field");
+                let empty = request_type
+                    .get_field_type_at_index(index as u32 + OBJECT_HEADER_FIELDS)
+                    .unwrap_or_else(|| panic!("HTTPRequest has no field `{}`", field.name))
+                    .const_zero();
+                builder
+                    .build_store(object_field, empty)
+                    .expect("clear HTTPRequest field");
+                continue;
+            }
             let raw_field = builder
                 .build_struct_gep(
                     raw_request_type,

@@ -2658,18 +2658,33 @@ share fn decode_json<T from HTTPJsonParsable<T >>(response: HTTPResponse): Resul
     };
 }
 
+// What holds the injected objects of one request. The compiler writes the
+// class that implements it.
+share contract HTTPRequestScope {
+    close(): Void;
+}
+
+// The server writes the first four fields itself, in this order, and leaves
+// the rest null.
 share class HTTPRequest {
     private inmut method_value: String;
     private inmut target_value: String;
     private inmut header_data: Array<Byte>;
     private inmut body_value: Array<Byte>;
+    private mut scope_value: HTTPRequestScope?;
 
     private construct(method: String, target: String, headers: Array<Byte>, body: Array<Byte>) {
         this.method_value = method;
         this.target_value = target;
         this.header_data = headers;
         this.body_value = body;
+        this.scope_value = null;
     }
+
+    // For the generated code of a module: every step and the route of a
+    // request receive the same objects.
+    _scope(): HTTPRequestScope? { return this.scope_value; }
+    _share_scope(scope: HTTPRequestScope): Void { this.scope_value = scope; }
 
     method(): String { return this.method_value; }
     target(): String { return this.target_value; }
@@ -4419,17 +4434,90 @@ share contract HTTPRouteStep {
     run(request: HTTPRequest, next: HTTPNext): HTTPResponse throws Throwable;
 }
 
-// The routes of the controllers that a module reaches. The compiler writes the
-// answer of each module of the program, so any other class is an error. The
-// objects of the application are created here, and what their constructors
-// throw reaches the caller.
-share class HTTPModuleRoutes {
-    static of<T>(module: Class<T>): List<HTTPRouteHandler> throws Throwable {
-        return _zirk_http_module_routes(module);
+// A step that a module can receive, and how to run it for one request. It
+// answers for the errors of the class, as a route does.
+share class HTTPModuleStep implements HTTPRouteStep {
+    private inmut step: Class<Object>;
+    private inmut callback: Fn(HTTPRequest, HTTPNext) => HTTPResponse;
+
+    private construct(
+        step: Class<Object>,
+        callback: Fn(HTTPRequest, HTTPNext) => HTTPResponse,
+    ) {
+        this.step = step;
+        this.callback = callback;
+    }
+
+    run(request: HTTPRequest, next: HTTPNext): HTTPResponse {
+        mut callback: Fn(HTTPRequest, HTTPNext) => HTTPResponse = this.callback;
+        return callback(request, next);
+    }
+
+    runs<S>(step: Class<S>): Boolean { return this.step == step; }
+
+    static create(
+        step: Class<Object>,
+        callback: Fn(HTTPRequest, HTTPNext) => HTTPResponse,
+    ): HTTPModuleStep {
+        return HTTPModuleStep(step, callback);
     }
 }
 
-fn _zirk_http_module_routes<T>(module: Class<T>): List<HTTPRouteHandler> throws Throwable {
+// The application of a module: its objects, created once, with the routes of
+// the controllers that the module reaches. The compiler writes the answer for
+// each module of the program, so any other class is an error. What the
+// constructors of the objects throw reaches the caller of `create`.
+share class HTTPModule {
+    private inmut name: String;
+    private inmut routes_value: List<HTTPRouteHandler>;
+    private inmut steps: List<HTTPModuleStep>;
+
+    private construct(
+        name: String,
+        routes: List<HTTPRouteHandler>,
+        steps: List<HTTPModuleStep>,
+    ) {
+        this.name = name;
+        this.routes_value = routes;
+        this.steps = steps;
+    }
+
+    static create<T>(module: Class<T>): HTTPModule throws Throwable {
+        return _zirk_http_module(module);
+    }
+
+    static of(
+        name: String,
+        routes: List<HTTPRouteHandler>,
+        steps: List<HTTPModuleStep>,
+    ): HTTPModule {
+        return HTTPModule(name, routes, steps);
+    }
+
+    routes(): List<HTTPRouteHandler> { return this.routes_value; }
+
+    // The step that runs an injected class, for every request and not only for
+    // the ones of a route. The class is in the `providers` of the module, or
+    // in the `exports` of one that it imports.
+    step<S>(step: Class<S>): HTTPModuleStep throws InvalidArgumentError {
+        for known in this.steps {
+            if known.runs(step) { return known; }
+        }
+        throw InvalidArgumentError(
+            "`" + step.name + "` is not a step that `" + this.name +
+            "` has in its `providers` or receives from the modules it imports",
+        );
+    }
+}
+
+// Only the routes of a module. Every call creates the objects again.
+share class HTTPModuleRoutes {
+    static of<T>(module: Class<T>): List<HTTPRouteHandler> throws Throwable {
+        return HTTPModule.create(module).routes();
+    }
+}
+
+fn _zirk_http_module<T>(module: Class<T>): HTTPModule throws Throwable {
     throw InvalidArgumentError("the class is not a module of this program");
 }
 
@@ -4671,6 +4759,14 @@ share class HTTPRouter {
         if this.middleware.length >= 256 { return HTTPRouter.middleware_limit_error(); }
         this.middleware.add(HTTPMiddleware.create(callback));
         return HTTPRouter.route_ok();
+    }
+
+    // Runs an injected class around every request, also the ones that no route
+    // answers: `router.add_step(application.step(LoginGuard))`.
+    add_step(step: HTTPModuleStep): Result<Void, HTTPRouteError> {
+        return this.add_middleware(
+            (request: HTTPRequest, next: HTTPNext): HTTPResponse => step.run(request, next),
+        );
     }
 
     // A failed middleware result terminates this request with a generic 500;

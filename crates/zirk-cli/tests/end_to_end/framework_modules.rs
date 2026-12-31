@@ -5,7 +5,7 @@ use super::*;
 use std::net::SocketAddr;
 
 const FRAMEWORK: &str = r#"
-import { HTTPModuleRoutes, HTTPNext, HTTPRequest, HTTPResponder, HTTPResponse, HTTPRouter, HTTPRouteStep, HTTPServer } from std.http;
+import { HTTPModule, HTTPNext, HTTPRequest, HTTPResponder, HTTPResponse, HTTPRouter, HTTPRouteStep, HTTPServer } from std.http;
 import { stdout } from std.io;
 
 class RouteDescriptor { construct(public method: String, public path: String, public handler: String, public response_type: String, public media_types: String) {} }
@@ -44,6 +44,7 @@ share fn dec Injectable(scope: String = "application") { class(target) { match t
     for member in target.members { if member.kind == "constructor" { for parameter in member.parameters { needs = [...needs, parameter.type_name]; } } }
     builder.emit_metadata("provider", ProviderDescriptor(target.name, "", target.name, "", scope, needs));
 } _ => {} } } }
+share fn dec Provide(token: String, scope: String) { function(target) { match target.transform { Augment(builder) => { builder.emit_metadata("provider", ProviderDescriptor(token, "", target.name, "", scope, no_strings())); } _ => {} } } }
 share fn dec Controller(prefix: String) { class(target) { match target.transform { Augment(builder) => {
     mut needs: Array<String> = [];
     for member in target.members {
@@ -70,11 +71,16 @@ share fn dec Module(controllers: Array<Class<Controlled>>, imports: Array<Class<
 
 share class App {
     private inmut router: HTTPRouter;
-    private construct() { this.router = HTTPRouter(); }
-    static create<T>(module: Class<T>): App throws Throwable {
-        mut app: App = App();
-        _ = app.router.register_route_table(HTTPModuleRoutes.of(module));
-        return app;
+    private inmut application: HTTPModule;
+    private construct(application: HTTPModule) {
+        this.router = HTTPRouter();
+        this.application = application;
+        _ = this.router.register_route_table(application.routes());
+    }
+    static create<T>(module: Class<T>): App throws Throwable { return App(HTTPModule.create(module)); }
+    everywhere<S>(step: Class<S>): App throws Throwable {
+        _ = this.router.add_step(this.application.step(step));
+        return this;
     }
     listen(address: String, requests: UInt64): Void {
         match HTTPServer.bind("tcp://" + address) {
@@ -315,4 +321,89 @@ fn a_provider_that_fails_answers_500_only_where_it_is_used() {
     for ((answer, expected), request) in answers.iter().zip(expected).zip(requests) {
         assert_eq!((answer.0, answer.1.as_str()), expected, "{request:?}");
     }
+}
+
+/// One guard writes the user in a service of the request, which the controller
+/// receives. The other step comes from a function.
+const EVERYWHERE: &str = r#"
+import { App, Controlled, Controller, Get, Guard, Injectable, Module, Provide, Refused } from "./framework";
+import { HTTPNext, HTTPRequest, HTTPResponse, HTTPRouteStep } from std.http;
+import { stdout } from std.io;
+
+share class Failed implements Error { construct() {} message(): String { return "failed"; } code(): String { return "FAILED"; } cause(): Error? { return null; } }
+@Injectable("request") share class Session implements Resource<Failed> {
+    private mut closed: Boolean;
+    private mut user_value: String;
+    construct() { this.closed = false; this.user_value = "nobody"; stdout.println("open"); }
+    enter(user: String): Void { this.user_value = user; }
+    user(): String { return this.user_value; }
+    is_closed(): Boolean { return this.closed; }
+    close(): Result<Void, Failed> { this.closed = true; stdout.println("close " + this.user_value); return Error(Failed()); }
+}
+@Injectable() share class Visits {
+    private mut count: Int32;
+    construct() { this.count = 0; }
+    add(): Void { this.count = this.count + 1; }
+    total(): Int32 { return this.count; }
+}
+@Injectable("request") share class LoginGuard implements Guard {
+    construct(private session: Session, private visits: Visits) {}
+    allows(request: HTTPRequest): Boolean throws Refused {
+        this.visits.add();
+        match request.header_values("x-user") {
+            Ok(values) => { if values.length != 1 { return false; } this.session.enter(values[0]); return true; }
+            Error(_) => { throw Refused(); }
+        }
+    }
+}
+share class Teapot implements HTTPRouteStep {
+    construct(private replaced: Int32) {}
+    run(request: HTTPRequest, next: HTTPNext): HTTPResponse {
+        inmut answer = next.proceed(request);
+        if answer.status_code() == this.replaced { return HTTPResponse.from_text(418, "teapot"); }
+        return answer;
+    }
+}
+@Provide("Teapot", "application") share fn teapot(): Teapot { return Teapot(404); }
+@Controller("/me") share class Me implements Controlled {
+    construct(private session: Session, private visits: Visits) {}
+    @Get("/who") show(): String { return this.session.user() + " " + this.visits.total().to_string(); }
+}
+@Injectable() share class Outside implements HTTPRouteStep { construct() {} run(request: HTTPRequest, next: HTTPNext): HTTPResponse { return next.proceed(request); } }
+@Module([Me], [], [Session, Visits, LoginGuard, Teapot], []) share class AppModule implements Controlled { construct() {} }
+
+fn main(): Void {
+    try {
+        mut app: App = App.create(AppModule);
+        try { _ = app.everywhere(Outside); } catch InvalidArgumentError(error) { stdout.println(error.message()); }
+        app.everywhere(Teapot).everywhere(LoginGuard).listen("ADDRESS", REQUESTS);
+    } catch Throwable(error) { stdout.println("not started: " + error.message()); }
+}
+main();
+"#;
+
+#[test]
+fn steps_of_the_application_share_the_objects_of_the_request() {
+    let requests = [
+        ("/me/who", "X-User: ada\r\n", ""),
+        ("/me/who", "", ""),
+        ("/nothing", "X-User: bob\r\n", ""),
+        ("/me/who", "X-User: eve\r\n", ""),
+    ];
+    let (printed, answers) = serve("everywhere", EVERYWHERE, &requests);
+    let expected = [
+        (200, "ada 1"),
+        (403, "refused"),
+        // The first step sees the answer of a path without a route.
+        (418, "teapot"),
+        (200, "eve 4"),
+    ];
+    for ((answer, expected), request) in answers.iter().zip(expected).zip(requests) {
+        assert_eq!((answer.0, answer.1.as_str()), expected, "{request:?}");
+    }
+    assert_eq!(
+        printed,
+        "`Outside` is not a step that `AppModule` has in its `providers` or receives from the modules it imports\n\
+         open\nclose ada\nopen\nclose nobody\nopen\nclose bob\nopen\nclose eve\n"
+    );
 }

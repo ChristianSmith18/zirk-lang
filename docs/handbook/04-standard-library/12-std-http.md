@@ -1176,9 +1176,12 @@ preemption of CPU-only work remain future work.
 
 A step that belongs to one generated route implements `HTTPRouteStep`, whose
 `run(request, next)` works like a middleware and is an object the application
-injects. `HTTPModuleRoutes.of(module)` returns the generated routes that a
-module reaches, ready for `HTTPRouter.register_route_table`. Both are for
-frameworks built with decorators; see
+injects. `HTTPModule.create(module)` creates the objects of an application once:
+its `routes()` are the generated routes that the module reaches, ready for
+`HTTPRouter.register_route_table`, and its `step(class)` is an injected
+`HTTPModuleStep` that `HTTPRouter.add_step` runs around every request.
+`HTTPModuleRoutes.of(module)` returns only the routes. They are for frameworks
+built with decorators; see
 [decorator semantics](../../DECORATOR_SEMANTICS.md).
 
 `HTTPRouteHandler.invoke(request, values)` calls one stored route callback with
