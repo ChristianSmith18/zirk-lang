@@ -9,6 +9,7 @@
 mod cache;
 mod framework_metadata;
 mod member_decorators;
+mod together;
 mod wrapper_body;
 mod wrapper_spans;
 pub use cache::DecoratorCacheStats;
@@ -1072,8 +1073,18 @@ pub fn lower_compile_time_callable_with_budget(
     limits: CompileTimeLimits,
     budget: CompileTimeBudget,
 ) -> Result<PreparedCompileTimeCallable, Vec<CapabilityFailure>> {
-    let entry = entry.into();
-    let module = zirk_ir::lower(program, checked);
+    let module = Arc::new(zirk_ir::lower(program, checked));
+    prepare_compile_time_callable(module, checked, entry.into(), limits, budget)
+}
+
+/// Verifies one entry of a lowered program, which other entries may share.
+fn prepare_compile_time_callable(
+    module: Arc<zirk_ir::Module>,
+    checked: &CheckedProgram,
+    entry: String,
+    limits: CompileTimeLimits,
+    budget: CompileTimeBudget,
+) -> Result<PreparedCompileTimeCallable, Vec<CapabilityFailure>> {
     let helper_dependencies = compile_time_helper_dependencies(&module, &entry)?;
     let executor = CompileTimeExecutor::new_with_budget(module, entry.clone(), limits, budget)?;
     Ok(PreparedCompileTimeCallable {
@@ -1269,6 +1280,112 @@ fn lower_decorator_callable(
     limits: CompileTimeLimits,
     budget: CompileTimeBudget,
 ) -> Result<PreparedCompileTimeCallable, Vec<CapabilityFailure>> {
+    let SynthesizedCallable {
+        entry,
+        target_span,
+        classes,
+        functions,
+    } = synthesize_decorator_callable(
+        sources,
+        program,
+        decorator_name,
+        target_kind,
+        application,
+        application_group,
+        phase_override,
+    )?;
+    let mut lowered_program = program.clone();
+    erase_program_decorators(&mut lowered_program);
+    lowered_program.classes.extend(classes);
+    lowered_program.functions.extend(functions);
+
+    let mut sink = DiagnosticSink::new();
+    let checked = check_for_decorator_expansion(sources, &lowered_program, &mut sink);
+    if sink.has_errors() {
+        return Err(sink
+            .diagnostics()
+            .iter()
+            .filter(|diagnostic| diagnostic.severity == Severity::Error)
+            .map(|diagnostic| CapabilityFailure {
+                code: diagnostic.code.to_string(),
+                message: diagnostic.cause.as_deref().map_or_else(
+                    || {
+                        format!(
+                            "{}:{}:{}: {}: {}",
+                            diagnostic
+                                .location
+                                .as_ref()
+                                .map_or("<generated>", |location| { location.file.as_str() }),
+                            diagnostic
+                                .location
+                                .as_ref()
+                                .map_or(0, |location| location.line),
+                            diagnostic
+                                .location
+                                .as_ref()
+                                .map_or(0, |location| location.column),
+                            diagnostic.code,
+                            diagnostic.message
+                        )
+                    },
+                    |cause| {
+                        format!(
+                            "{}:{}:{}: {}: {}; {}",
+                            diagnostic
+                                .location
+                                .as_ref()
+                                .map_or("<generated>", |location| { location.file.as_str() }),
+                            diagnostic
+                                .location
+                                .as_ref()
+                                .map_or(0, |location| location.line),
+                            diagnostic
+                                .location
+                                .as_ref()
+                                .map_or(0, |location| location.column),
+                            diagnostic.code,
+                            diagnostic.message,
+                            cause
+                        )
+                    },
+                ),
+                // SourceMap currently exposes no reverse mapping from the
+                // rendered line/column to a byte span; the target block is
+                // still an actionable source location for this failure.
+                span: Some(target_span),
+            })
+            .collect());
+    }
+    let mut prepared =
+        lower_compile_time_callable_with_budget(&lowered_program, &checked, entry, limits, budget)?;
+    if let Some(application) = application {
+        prepared.application_metadata = Some(decorator_target_metadata_input(
+            sources,
+            program,
+            application,
+        ));
+    }
+    Ok(prepared)
+}
+
+/// The declarations that run one decorator body for one target, to be checked
+/// together with the program.
+pub(crate) struct SynthesizedCallable {
+    entry: String,
+    target_span: Span,
+    classes: Vec<ClassDecl>,
+    functions: Vec<FnDecl>,
+}
+
+fn synthesize_decorator_callable(
+    sources: &SourceMap,
+    program: &Program,
+    decorator_name: &str,
+    target_kind: DecoratorTargetKind,
+    application: Option<&zirk_sema::ResolvedDecoratorApplication>,
+    application_group: Option<&zirk_sema::DecoratorApplicationGroup>,
+    phase_override: Option<&str>,
+) -> Result<SynthesizedCallable, Vec<CapabilityFailure>> {
     let Some(declaration) = program
         .decorator_declarations
         .iter()
@@ -1324,8 +1441,8 @@ fn lower_decorator_callable(
             span: Some(application.application_span),
         }]);
     }
-    let mut lowered_program = program.clone();
-    erase_program_decorators(&mut lowered_program);
+    let mut classes = Vec::new();
+    let mut functions = Vec::new();
     let target_record_name = application.map(|_| {
         format!(
             "$zirk.decorator.target.{}.{}",
@@ -1345,19 +1462,17 @@ fn lower_decorator_callable(
     let generated_applications_binding_span =
         Span::empty_in(target.span.file, target.span.start.saturating_add(3));
     if let Some(target_record_name) = &target_record_name {
-        lowered_program
-            .classes
-            .extend(decorator_target_metadata_classes(
-                target_record_name,
-                target.span,
-            ));
+        classes.extend(decorator_target_metadata_classes(
+            target_record_name,
+            target.span,
+        ));
     }
     let group_types = application_group.map(|_| {
         decorator_application_group_classes(&declaration.parameters, declaration.span, &entry)
     });
     if let Some((arguments_class, application_class)) = &group_types {
-        lowered_program.classes.push(arguments_class.clone());
-        lowered_program.classes.push(application_class.clone());
+        classes.push(arguments_class.clone());
+        classes.push(application_class.clone());
     }
     let mut intrinsic_functions = Vec::new();
     let mut parameters = if application_group.is_some() {
@@ -1492,7 +1607,7 @@ fn lower_decorator_callable(
     } else {
         target.body.clone()
     };
-    lowered_program.functions.push(FnDecl {
+    functions.push(FnDecl {
         name: Ident::new(body_entry.clone(), target.span),
         decorators: Vec::new(),
         type_params: Vec::new(),
@@ -1507,7 +1622,7 @@ fn lower_decorator_callable(
         is_const: false,
         span: target.span,
     });
-    lowered_program.functions.extend(intrinsic_functions);
+    functions.extend(intrinsic_functions);
     if let Some(group) = application_group {
         let (arguments_class, application_class) = group_types
             .as_ref()
@@ -1591,7 +1706,7 @@ fn lower_decorator_callable(
             value: Some(call),
             span: group.target_span,
         });
-        lowered_program.functions.push(FnDecl {
+        functions.push(FnDecl {
             name: Ident::new(entry.clone(), group.target_span),
             decorators: Vec::new(),
             type_params: Vec::new(),
@@ -1665,7 +1780,7 @@ fn lower_decorator_callable(
             value: Some(call),
             span: call_span,
         });
-        lowered_program.functions.push(FnDecl {
+        functions.push(FnDecl {
             name: Ident::new(entry.clone(), call_span),
             decorators: Vec::new(),
             type_params: Vec::new(),
@@ -1696,74 +1811,12 @@ fn lower_decorator_callable(
             span: call_span,
         });
     }
-
-    let mut sink = DiagnosticSink::new();
-    let checked = check_for_decorator_expansion(sources, &lowered_program, &mut sink);
-    if sink.has_errors() {
-        return Err(sink
-            .diagnostics()
-            .iter()
-            .filter(|diagnostic| diagnostic.severity == Severity::Error)
-            .map(|diagnostic| CapabilityFailure {
-                code: diagnostic.code.to_string(),
-                message: diagnostic.cause.as_deref().map_or_else(
-                    || {
-                        format!(
-                            "{}:{}:{}: {}: {}",
-                            diagnostic
-                                .location
-                                .as_ref()
-                                .map_or("<generated>", |location| { location.file.as_str() }),
-                            diagnostic
-                                .location
-                                .as_ref()
-                                .map_or(0, |location| location.line),
-                            diagnostic
-                                .location
-                                .as_ref()
-                                .map_or(0, |location| location.column),
-                            diagnostic.code,
-                            diagnostic.message
-                        )
-                    },
-                    |cause| {
-                        format!(
-                            "{}:{}:{}: {}: {}; {}",
-                            diagnostic
-                                .location
-                                .as_ref()
-                                .map_or("<generated>", |location| { location.file.as_str() }),
-                            diagnostic
-                                .location
-                                .as_ref()
-                                .map_or(0, |location| location.line),
-                            diagnostic
-                                .location
-                                .as_ref()
-                                .map_or(0, |location| location.column),
-                            diagnostic.code,
-                            diagnostic.message,
-                            cause
-                        )
-                    },
-                ),
-                // SourceMap currently exposes no reverse mapping from the
-                // rendered line/column to a byte span; the target block is
-                // still an actionable source location for this failure.
-                span: Some(target.span),
-            })
-            .collect());
-    }
-    let mut prepared =
-        lower_compile_time_callable_with_budget(&lowered_program, &checked, entry, limits, budget)?;
-    if let Some(application) = application {
-        prepared.application_metadata = Some(decorator_target_metadata_input(
-            sources,
-            program,
-            application,
-        ));
-    }
-    Ok(prepared)
+    Ok(SynthesizedCallable {
+        entry,
+        target_span: target.span,
+        classes,
+        functions,
+    })
 }
 
 fn decorator_target_name(kind: DecoratorTargetKind) -> &'static str {
@@ -4583,6 +4636,13 @@ fn expand_inner_round(
     let mut staged_generated_applications = Vec::new();
     let mut staged_generated_validators = Vec::new();
     let mut staged_generated_wrappers = Vec::new();
+    let mut prepared_together = together::prepare(
+        sources,
+        program,
+        &resolved,
+        &cancellation,
+        compile_time_budget,
+    )?;
     let mut unsupported = false;
     for group in &resolved.decorator_application_groups {
         if is_cancelled(&cancellation) {
@@ -4899,23 +4959,8 @@ fn expand_inner_round(
             }
         }
         for phase in decorator_execution_phases(target) {
-            let report_evaluation = if phase == "Inspect"
-                && !target_block_uses_builder(target)
-                && !has_wrapper_intrinsic
-                && wrapper_arms.is_empty()
-            {
-                target_reports(
-                    sources,
-                    program,
-                    group.applications.first(),
-                    target,
-                    &declaration.parameters,
-                    &declaration.name.name,
-                    group.target_name.as_str(),
-                )
-            } else {
-                Err("phase requires isolated compile-time execution")
-            };
+            let report_evaluation =
+                phase_reports(sources, program, declaration, target, group, phase);
             match report_evaluation {
                 Ok(reports) => {
                     for (_, _, _, span) in &reports {
@@ -4983,15 +5028,23 @@ fn expand_inner_round(
                             .first()
                             .map(|application| application.application_span)
                             .unwrap_or(group.target_span);
+                        let prepared = prepared_together
+                            .take(group, None, phase)
+                            .map_or_else(
+                                || {
+                                    lower_decorator_application_group_callable_for_phase_with_budget(
+                                        sources,
+                                        program,
+                                        group,
+                                        phase,
+                                        CompileTimeLimits::default(),
+                                        compile_time_budget.clone(),
+                                    )
+                                },
+                                Ok,
+                            );
                         let prepared =
-                            match lower_decorator_application_group_callable_for_phase_with_budget(
-                                sources,
-                                program,
-                                group,
-                                phase,
-                                CompileTimeLimits::default(),
-                                compile_time_budget.clone(),
-                            ) {
+                            match prepared {
                                 Ok(prepared) => prepared,
                                 Err(failures) => {
                                     let failure = failures.first();
@@ -5097,15 +5150,23 @@ fn expand_inner_round(
                             if is_cancelled(&cancellation) {
                                 return None;
                             }
+                            let prepared = prepared_together
+                                .take(group, Some(application), phase)
+                                .map_or_else(
+                                    || {
+                                        lower_decorator_application_callable_for_phase_with_budget(
+                                            sources,
+                                            program,
+                                            application,
+                                            phase,
+                                            CompileTimeLimits::default(),
+                                            compile_time_budget.clone(),
+                                        )
+                                    },
+                                    Ok,
+                                );
                             let prepared =
-                                match lower_decorator_application_callable_for_phase_with_budget(
-                                    sources,
-                                    program,
-                                    application,
-                                    phase,
-                                    CompileTimeLimits::default(),
-                                    compile_time_budget.clone(),
-                                ) {
+                                match prepared {
                                     Ok(prepared) => prepared,
                                     Err(failures) => {
                                         let failure = failures.first();
@@ -12538,6 +12599,34 @@ fn located_diagnostic(
 
 type TargetReport = (Severity, Code, String, Span);
 
+/// What an `Inspect` phase reports, when it can be told without running the
+/// decorator.
+fn phase_reports(
+    sources: &SourceMap,
+    program: &Program,
+    declaration: &zirk_ast::DecoratorDecl,
+    target: &DecoratorTargetBlock,
+    group: &zirk_sema::DecoratorApplicationGroup,
+    phase: &str,
+) -> Result<Vec<TargetReport>, &'static str> {
+    if phase != "Inspect"
+        || target_block_uses_builder(target)
+        || target_uses_wrapper_intrinsic(target)
+        || !decorator_variant_arms(target, "DecoratorWrapper").is_empty()
+    {
+        return Err("phase requires isolated compile-time execution");
+    }
+    target_reports(
+        sources,
+        program,
+        group.applications.first(),
+        target,
+        &declaration.parameters,
+        &declaration.name.name,
+        group.target_name.as_str(),
+    )
+}
+
 fn target_reports(
     sources: &SourceMap,
     program: &Program,
@@ -14355,6 +14444,47 @@ mod tests {
         assert!(result.checked.decorator_applications.is_empty());
         assert!(result.program.functions[0].decorators.is_empty());
         assert_eq!(result.resolved.decorator_applications.len(), 1);
+    }
+
+    #[test]
+    fn the_bodies_of_a_round_are_prepared_together() {
+        let declarations = "class MemberDescriptor { construct(public name: String, public type_name: String, public visibility: String, public mutability: String, public is_static: Boolean) {} }\n\
+            fn dec Named(name: String) { class(target) {\n\
+                match target.transform {\n\
+                    Augment(builder) => { builder.add_member(MemberDescriptor(name, \"Int32\", \"public\", \"immutable\", true)); }\n\
+                    _ => {}\n\
+                }\n\
+            } }\n";
+        let prepare = |classes: &str| {
+            let (mut sources, program, mut sink) = parsed(&format!("{declarations}{classes}"));
+            let resolved = check_for_decorator_expansion(&mut sources, &program, &mut sink);
+            assert!(!sink.has_errors());
+            let budget = default_compile_time_budget(CompileTimeLimits::default(), None)
+                .unwrap_or_else(|_| panic!("the default limits are valid"));
+            let mut prepared = together::prepare(&mut sources, &program, &resolved, &None, &budget)
+                .expect("not cancelled");
+            resolved
+                .decorator_application_groups
+                .iter()
+                .map(|group| {
+                    let callable = prepared.take(group, group.applications.first(), "Augment");
+                    callable.map(|callable| {
+                        callable
+                            .execute_application_with_intrinsics_cancellable(Arc::new(
+                                AtomicBool::new(false),
+                            ))
+                            .intrinsics
+                            .len()
+                    })
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            prepare("@Named(\"a\") class A {}\n@Named(\"b\") class B {}\n@Named(\"c\") class C {}"),
+            [Some(1), Some(1), Some(1)]
+        );
+        // One alone is prepared by the caller.
+        assert_eq!(prepare("@Named(\"a\") class A {}"), [None]);
     }
 
     #[test]
