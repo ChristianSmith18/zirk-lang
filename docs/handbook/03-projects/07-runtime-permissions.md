@@ -37,6 +37,11 @@ transitive dependency's requirement is not copied into the app manually. No
 denies only that operation and writes no approval. Without a terminal, Zirk
 fails closed without waiting for input.
 
+A program that `zirk build` made and you start directly, without `zirk run`,
+has no project to keep an answer for. It asks too, but `y` counts only until
+that program ends: nothing is saved, the next start asks again, and what you
+approved for `zirk run` does not apply to it. Without a terminal it is denied.
+
 A `.zrk` file outside a project has its own approvals: they apply to that file,
 also after you edit it, and to no other script in its directory or below. The
 `.zkinit` that the first approval writes there does not change this. Name the

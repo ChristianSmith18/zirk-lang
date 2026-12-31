@@ -775,3 +775,96 @@ fn only_an_answer_typed_after_a_visible_question_counts() {
     reader.join().unwrap();
     assert!(!errors.text().contains("[y/N]"), "{}", errors.text());
 }
+
+const DIRECT: &str = r#"
+import { Env } from std.environment;
+import { File } from std.fs;
+import { stdout } from std.io;
+import { Path } from std.path;
+
+fn show(name: String): Void {
+    match Env.get(name) {
+        Ok(value) => stdout.println("{name} is " + value);
+        Error(_) => stdout.println("{name} denied");
+    }
+}
+
+fn main(): Void {
+    show("ZIRK_DIRECT_A");
+    show("ZIRK_DIRECT_A");
+    show("ZIRK_DIRECT_B");
+    match File.read_text(Path(".local/share/zirk/security/permissions.key"), 64) {
+        Ok(_) => stdout.println("read the key");
+        Error(_) => stdout.println("key denied");
+    }
+    stdout.println("done");
+}
+
+main();
+"#;
+
+#[test]
+fn an_answer_to_a_program_started_directly_counts_until_it_ends() {
+    let program = build("direct", DIRECT);
+    let home = program.parent().unwrap().join("home");
+    let security = home.join(".local/share/zirk/security");
+    std::fs::create_dir_all(&security).unwrap();
+    std::fs::write(security.join("permissions.key"), "secret").unwrap();
+    let start = |pty: &Pty| {
+        let stream = || Stdio::from(pty.terminal.try_clone().unwrap());
+        let mut command = Command::new(&program);
+        for (name, _) in std::env::vars_os() {
+            if name.to_string_lossy().starts_with("ZIRK_RUNTIME_") {
+                command.env_remove(name);
+            }
+        }
+        let child = command
+            .current_dir(&home)
+            .env("HOME", &home)
+            .env("ZIRK_DIRECT_A", "one")
+            .env("ZIRK_DIRECT_B", "two")
+            .stdin(stream())
+            .stdout(stream())
+            .stderr(stream())
+            .spawn()
+            .unwrap();
+        let output = Transcript::default();
+        output.follow(pty.master.try_clone().unwrap());
+        (child, output)
+    };
+
+    // The second run asks again: the first left nothing behind.
+    for _ in 0..2 {
+        let mut pty = Pty::open();
+        let (mut child, output) = start(&pty);
+        output.wait_for("Allow this exact operation until the program ends? [y/N]");
+        pty.send(b"y\n");
+        output.wait_for("Resource: ZIRK_DIRECT_B");
+        output.wait_for("ZIRK_DIRECT_A is one\nZIRK_DIRECT_A is one\n");
+        std::thread::sleep(Duration::from_millis(500));
+        pty.send(b"n\n");
+        let text = output.wait_for("done");
+        assert!(wait(&mut child).success());
+        assert!(text.contains("ZIRK_DIRECT_B denied"), "{text}");
+        assert!(text.contains("key denied"), "{text}");
+        assert_eq!(text.matches("[y/N]").count(), 2, "{text}");
+    }
+    let left = std::fs::read_dir(&security).unwrap().count();
+    assert_eq!(left, 1, "only the key that was there");
+    assert_eq!(
+        std::fs::read_to_string(security.join("permissions.key")).unwrap(),
+        "secret"
+    );
+    assert_eq!(std::fs::read_dir(&home).unwrap().count(), 1);
+
+    // Nobody to ask.
+    let output = Command::new(&program)
+        .current_dir(&home)
+        .env("HOME", &home)
+        .env("ZIRK_DIRECT_A", "one")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(text.contains("ZIRK_DIRECT_A denied"), "{text}");
+}
