@@ -193,6 +193,9 @@ otherwise with its public fields; `String` is text,
 that the handler throws and that implements `HTTPResponder` of `std.http`
 answers with its own `to_response()`; a `route_error` of the route wins over it,
 and any other error is a 500 that tells the client nothing about its cause.
+What the constructor of a provider throws is answered in the same way when the
+provider lives for one request; what an application provider throws reaches the
+code that asks for the routes.
 
 A class without a codec is refused when writing its fields could show more than
 its type declares: a subclass that adds public fields, a field whose class has
@@ -201,6 +204,57 @@ return `HTTPResponse`.
 
 A route that a class decorator emits belongs to the public method its `handler`
 names.
+
+#### Steps of a route
+
+A `route_step` record adds an `HTTPRouteStep` of `std.http` to a route. Its
+`run` can answer by itself, as a guard does, or call `next.proceed(request)` and
+change the result, as an interceptor does:
+
+```zirk
+class RouteStepDescriptor {
+    construct(public handler: String, public step: String, public stage: String, public order: Int32) { }
+}
+```
+
+`stage` is `"before"` or `"around"`. The steps of `"before"` run before any
+parameter is read; the ones of `"around"` run when the parameters are read and
+valid, around the call to the handler, so they do not see a rejected request.
+The parameters come from the request that the last `"before"` step passes on, and
+another request passed on by an `"around"` step does not change them.
+
+`step` is the declared name of the class, which needs a provider. On a function
+or a method, the step belongs to that route. On a class, `handler` names the
+method, and an empty one means every route of the class; a name the class does
+not have is an error. Within a stage, a lower `order` runs first; between equal ones, the steps
+of the class run before the steps of the method, and then in source order. An
+error of a step gets its answer as an error of the route does, except that
+`route_error` does not apply to it.
+
+#### Routes of a module
+
+A `route_group` record on a class makes it a module: it lists the classes that
+declare its routes, the other modules it imports, the providers it owns, and
+what it offers to the modules that import it.
+
+```zirk
+class RouteGroupDescriptor {
+    construct(public controllers: Array<String>, public imports: Array<String>, public providers: Array<String>, public exports: Array<String>) { }
+}
+```
+
+`HTTPModuleRoutes.of(AppModule)` of `std.http` returns the routes of the classes
+that `AppModule` reaches, each one once. Any package can call it, also with a
+parameter of type `Class<T>`. A class that is not a module throws
+`InvalidArgumentError`. Every call creates its own application providers.
+
+A class of a module, or a step of its routes, receives only providers that are in
+the `providers` of that module or in the `exports` of a module it imports. A
+module can also export a module it imports. A provider belongs to one module, so
+an `application` one is a single object however many modules import it. Anything
+else is an error that names the list to complete. The lists name classes, so a
+function that provides a contract belongs to no module, and all can receive it. A program that does not ask for
+the routes of a module has none of these rules.
 
 Constructors and methods also list their parameters in `member.parameters`, and
 each parameter lists its own decorators. The constructor is the member whose

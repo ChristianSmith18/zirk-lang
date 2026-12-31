@@ -26291,3 +26291,6 @@ fn a_chain_of_25_optional_calls_costs_what_its_links_cost() {
         "1"
     );
 }
+
+#[path = "end_to_end/framework_modules.rs"]
+mod framework_modules;

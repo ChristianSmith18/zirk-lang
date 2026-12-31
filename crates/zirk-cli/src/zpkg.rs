@@ -3225,6 +3225,7 @@ pub(crate) fn validate_framework_metadata_graph(
                     field("qualifier").unwrap_or("")
                 )
             }),
+            "route_group" => Some(format!("route group {}", record.target.id)),
             "component" => field("component").map(|component| format!("component {component}")),
             "persistence" => field("table").map(|table| format!("persistence table {table}")),
             _ => None,

@@ -5,17 +5,19 @@
 //! that asks for the route table therefore serves every route it declares or
 //! does not compile; no route is left out silently.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use zirk_decorators::{
-    ProviderConstructionStep, ProviderScope, RouteParameterBinding, RouteValidator,
+    ProviderConstructionStep, ProviderScope, ResolvedProviderDependency, RouteParameterBinding,
+    RouteValidator,
 };
 use zirk_diagnostics::{Code, Diagnostic, SourceMap, Span};
 
 use crate::component_templates::zirk_string_literal;
 use crate::frontend::{
-    FRAMEWORK_ROUTE_FACTORY, is_framework_route_placeholder, portable_component_field,
-    portable_framework_string, provider_declaration_file, relative_import_path,
+    FRAMEWORK_ROUTE_FACTORY, is_framework_route_placeholder, module_routes_placeholder,
+    portable_component_field, portable_framework_string, provider_declaration_file,
+    relative_import_path,
 };
 use crate::zpkg::{
     PortableFrameworkRecord, PortableFrameworkValue, PortableRouteParameterBinding,
@@ -39,6 +41,7 @@ pub(crate) struct RouteContext<'a> {
     pub factory_effects: &'a HashMap<String, Vec<String>>,
     pub route_parameter_bindings: &'a [PortableRouteParameterBinding],
     pub steps: &'a [ProviderConstructionStep],
+    pub dependencies: &'a [ResolvedProviderDependency],
     pub indices: &'a HashMap<String, usize>,
     pub value_types: &'a HashMap<String, String>,
     pub application: Option<ScopeContainer<'a>>,
@@ -47,6 +50,8 @@ pub(crate) struct RouteContext<'a> {
     /// Set when the program calls the generated route table. Without that
     /// call the routes are only metadata, and nothing is being served.
     pub requires_every_route: bool,
+    /// Set when the program asks for the routes of a module.
+    pub serves_modules: bool,
 }
 
 /// Why the generated provider and route source could not be written.
@@ -63,6 +68,8 @@ impl From<String> for GenerationFailure {
 
 /// One declared route the server would not be able to dispatch.
 pub(crate) struct RouteFailure {
+    /// `route` or `module`.
+    subject: &'static str,
     route: String,
     cause: String,
     help: String,
@@ -74,7 +81,7 @@ impl RouteFailure {
     pub(crate) fn into_diagnostic(self, sources: &SourceMap) -> Diagnostic {
         let diagnostic = Diagnostic::error(
             Code::new("E0497"),
-            format!("route `{}` cannot be served", self.route),
+            format!("{} `{}` cannot be served", self.subject, self.route),
         )
         .with_cause(self.cause)
         .with_help(self.help);
@@ -113,6 +120,7 @@ pub(crate) fn routes_without_a_handler(records: &[PortableFrameworkRecord]) -> V
                 )
             };
             RouteFailure {
+                subject: "route",
                 route,
                 cause,
                 help: help.to_owned(),
@@ -396,6 +404,57 @@ struct ResolvedRoute<'a> {
     errors: Vec<ErrorMapping>,
     throws: bool,
     has_unmapped_error: bool,
+    /// The steps that run before the parameters are read, the first outermost.
+    before: Vec<ResolvedStep>,
+    /// The steps that run around the call, once the parameters are valid.
+    around: Vec<ResolvedStep>,
+    /// What creating the providers of the request can throw.
+    scope_errors: CaughtErrors,
+    /// Where the name of the class that declares the route is written.
+    controller: Option<Span>,
+}
+
+impl ResolvedRoute<'_> {
+    fn has_steps(&self) -> bool {
+        !self.before.is_empty() || !self.around.is_empty()
+    }
+}
+
+/// An `HTTPRouteStep` of a route, ready to be called.
+struct ResolvedStep {
+    /// The expression that gives the object.
+    instance: String,
+    errors: CaughtErrors,
+}
+
+/// The errors of one call, and whether some have no answer of their own.
+struct CaughtErrors {
+    mappings: Vec<ErrorMapping>,
+    has_unmapped_error: bool,
+}
+
+impl CaughtErrors {
+    /// Every error that chooses its answer gives it; the others answer 500.
+    fn of(
+        context: &RouteContext<'_>,
+        thrown: &[String],
+        imports: &mut BTreeSet<String>,
+    ) -> Result<Self, ArgumentFailure> {
+        let mut mappings = Vec::new();
+        let has_unmapped_error = complete_error_mappings(context, thrown, &mut mappings, imports)?;
+        Ok(Self {
+            mappings,
+            has_unmapped_error,
+        })
+    }
+
+    fn any(&self) -> bool {
+        self.has_unmapped_error || !self.mappings.is_empty()
+    }
+
+    fn catches(&self, target: &str) -> String {
+        catches(&self.mappings, self.has_unmapped_error, target)
+    }
 }
 
 /// Appends the factory that builds the route table to `source`.
@@ -417,26 +476,52 @@ pub(crate) fn append_route_factory(
             Err(failure) => failures.push(*failure),
         }
     }
+    failures.extend(steps_without_a_method(context));
     if context.requires_every_route && !failures.is_empty() {
         return Err(GenerationFailure::Routes(failures));
     }
-    if resolved.is_empty() {
-        return Ok(());
+    if context.serves_modules {
+        append_module_routes(source, context, &resolved, imports)?;
     }
-
-    imports.insert(
-        "import { HTTPRequest, HTTPResponse, HTTPRouteHandler, HTTPRouteParameters } from std.http;"
-            .to_owned(),
-    );
+    let serves_modules_only = context.serves_modules
+        && !context
+            .program
+            .functions
+            .iter()
+            .any(|function| is_framework_route_placeholder(function, context.sources));
+    if !resolved.is_empty() || context.serves_modules {
+        imports.insert(
+            "import { HTTPRequest, HTTPResponse, HTTPRouteHandler, HTTPRouteParameters } from std.http;"
+                .to_owned(),
+        );
+    }
+    if resolved.iter().any(ResolvedRoute::has_steps) {
+        imports.insert("import { HTTPNext } from std.http;".to_owned());
+    }
     let registrations = resolved
         .iter()
-        .map(|route| registration(context, route))
+        .map(|route| format!("routes.add({});", route_handler(context, route)))
         .collect::<Vec<_>>();
     for route in resolved {
         imports.extend(route.imports);
     }
+    if registrations.is_empty() || serves_modules_only {
+        return Ok(());
+    }
 
-    let application = context
+    let application = create_application(context);
+    source.push_str(&format!(
+        "share fn {}(): List<HTTPRouteHandler>{} {{ {application}mut routes: List<HTTPRouteHandler> = List(); {} return routes; }}\n",
+        factory_name(context),
+        startup_throws(context),
+        registrations.join(" ")
+    ));
+    Ok(())
+}
+
+/// Creates the providers that live as long as the application.
+fn create_application(context: &RouteContext<'_>) -> String {
+    context
         .application
         .as_ref()
         .map(|scope| {
@@ -445,14 +530,429 @@ pub(crate) fn append_route_factory(
                 scope.type_name, scope.create_name
             )
         })
-        .unwrap_or_default();
+        .unwrap_or_default()
+}
+
+/// A class that groups routes: its own controllers and providers, the modules
+/// it imports, and what it offers to the modules that import it.
+struct Module<'a> {
+    record: &'a PortableFrameworkRecord,
+    class: &'a zirk_sema::ClassType,
+    controllers: Vec<Span>,
+    imports: Vec<Span>,
+    providers: Vec<&'a ProviderConstructionStep>,
+    exports: Vec<&'a ProviderConstructionStep>,
+    exported_modules: Vec<Span>,
+}
+
+impl Module<'_> {
+    fn fail(&self, cause: String, help: String) -> RouteFailure {
+        RouteFailure {
+            subject: "module",
+            route: self.record.target.declaration.clone(),
+            cause,
+            help,
+            package: self.record.target.package.clone(),
+            source: self.record.target_source.clone(),
+        }
+    }
+
+    fn has(&self, provider: &ProviderConstructionStep) -> bool {
+        contains_provider(&self.providers, provider)
+    }
+}
+
+fn contains_provider(
+    providers: &[&ProviderConstructionStep],
+    provider: &ProviderConstructionStep,
+) -> bool {
+    providers
+        .iter()
+        .any(|known| known.implementation == provider.implementation)
+}
+
+/// The provider an entry of `providers` or `exports` names: by its class, or
+/// by the token a function provides.
+fn listed_provider<'a>(
+    context: &RouteContext<'a>,
+    text: &str,
+) -> Option<&'a ProviderConstructionStep> {
+    let name = described_class(context, text).map_or(text, |class| class.name.as_str());
+    context
+        .steps
+        .iter()
+        .find(|step| step.implementation.declaration() == name)
+        .or_else(|| find_provider(context, name))
+}
+
+fn listed_names<'a>(record: &'a PortableFrameworkRecord, field: &str) -> Vec<&'a str> {
+    match portable_component_field(&record.descriptor, field) {
+        Some(PortableFrameworkValue::Sequence(values)) => values
+            .iter()
+            .filter_map(portable_framework_string)
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Whether the value of a provider is a contract. The lists of a module name
+/// classes, so such a provider can only be left out of them.
+fn provides_contract(context: &RouteContext<'_>, provider: &ProviderConstructionStep) -> bool {
+    context
+        .value_types
+        .get(provider.implementation.stable_id())
+        .is_some_and(|ty| {
+            context
+                .checked
+                .contracts
+                .iter()
+                .any(|contract| contract.name == *ty)
+        })
+}
+
+/// What a module offers to the ones that import it, with the providers of the
+/// modules it exports in turn.
+fn exported_providers<'a>(
+    modules: &[Module<'a>],
+    module: Span,
+) -> Vec<&'a ProviderConstructionStep> {
+    let mut exported = Vec::new();
+    let mut seen = HashSet::new();
+    let mut pending = vec![module];
+    while let Some(at) = pending.pop() {
+        if !seen.insert(at) {
+            continue;
+        }
+        if let Some(module) = modules.iter().find(|module| module.class.span == at) {
+            exported.extend(&module.exports);
+            pending.extend(&module.exported_modules);
+        }
+    }
+    exported
+}
+
+/// What the classes of a module receive: each with the provider it asks for.
+fn module_uses<'a>(
+    context: &RouteContext<'a>,
+    module: &Module<'a>,
+) -> Vec<(String, &'a ProviderConstructionStep)> {
+    let mut uses = Vec::new();
+    let mut members = module.providers.clone();
+    for controller in &module.controllers {
+        let Some(class) = context
+            .checked
+            .classes
+            .iter()
+            .find(|class| class.span == *controller)
+        else {
+            continue;
+        };
+        members.extend(listed_provider(context, &class.name));
+        for record in context.metadata_graph {
+            let of_class = decorated_class(context, record)
+                .or_else(|| find_method(context, record).map(|(class, _)| class))
+                .is_some_and(|class| class.name.span == *controller);
+            if !of_class {
+                continue;
+            }
+            if record.schema == "route_step" {
+                let step = portable_component_field(&record.descriptor, "step")
+                    .and_then(portable_framework_string)
+                    .and_then(|text| listed_provider(context, text));
+                uses.extend(step.map(|step| (class.name.clone(), step)));
+            }
+            if record.schema == "route" {
+                uses.extend(
+                    context
+                        .route_parameter_bindings
+                        .iter()
+                        .filter(|binding| {
+                            binding.route.id == record.target.id
+                                && matches!(binding.binding, RouteParameterBinding::Dependency)
+                        })
+                        .filter_map(|binding| find_provider(context, &binding.type_name))
+                        .map(|provider| (class.name.clone(), provider)),
+                );
+            }
+        }
+    }
+    for member in members {
+        for dependency in context
+            .dependencies
+            .iter()
+            .filter(|dependency| dependency.consumer == member.implementation)
+        {
+            let provider = context
+                .steps
+                .iter()
+                .find(|step| step.implementation == dependency.provider);
+            uses.extend(
+                provider.map(|provider| (member.implementation.declaration().to_owned(), provider)),
+            );
+        }
+    }
+    uses
+}
+
+/// Checks that each provider belongs to one module at most, and that a class
+/// receives only what its module has or imports.
+fn check_module_providers(context: &RouteContext<'_>, modules: &[Module<'_>]) -> Vec<RouteFailure> {
+    let mut failures = Vec::new();
+    for (index, module) in modules.iter().enumerate() {
+        for provider in &module.providers {
+            let name = provider.implementation.declaration();
+            if let Some(owner) = modules[..index].iter().find(|other| other.has(provider)) {
+                failures.push(module.fail(
+                    format!(
+                        "`{name}` is already in the `providers` of `{}`, and it belongs to one module",
+                        owner.class.name
+                    ),
+                    format!(
+                        "add `{name}` to the `exports` of `{}` and import that module",
+                        owner.class.name
+                    ),
+                ));
+            }
+        }
+        let mut visible = module.providers.clone();
+        for import in &module.imports {
+            visible.extend(exported_providers(modules, *import));
+        }
+        let mut reported = HashSet::new();
+        for (consumer, provider) in module_uses(context, module) {
+            let name = provider.implementation.declaration();
+            let owner = modules.iter().find(|other| other.has(provider));
+            if contains_provider(&visible, provider)
+                || (owner.is_none() && provides_contract(context, provider))
+                || !reported.insert((consumer.clone(), name.to_owned()))
+            {
+                continue;
+            }
+            let this = &module.class.name;
+            let help = match owner {
+                None => format!("add `{name}` to the `providers` of `{this}`"),
+                Some(owner) => {
+                    let exported =
+                        contains_provider(&exported_providers(modules, owner.class.span), provider);
+                    let imported = module.imports.contains(&owner.class.span);
+                    let owner = &owner.class.name;
+                    match (exported, imported) {
+                        (true, _) => format!("add `{owner}` to the `imports` of `{this}`"),
+                        (false, true) => format!("add `{name}` to the `exports` of `{owner}`"),
+                        (false, false) => format!(
+                            "add `{name}` to the `exports` of `{owner}`, and `{owner}` to the `imports` of `{this}`"
+                        ),
+                    }
+                }
+            };
+            failures.push(module.fail(
+                format!(
+                    "`{consumer}` receives `{name}`, which is not in its `providers` and no module it imports exports it"
+                ),
+                help,
+            ));
+        }
+    }
+    failures
+}
+
+/// Appends the function behind `HTTPModuleRoutes.of`, which gives the routes
+/// of the controllers that a module reaches.
+fn append_module_routes(
+    source: &mut String,
+    context: &RouteContext<'_>,
+    routes: &[ResolvedRoute<'_>],
+    imports: &mut BTreeSet<String>,
+) -> Result<(), GenerationFailure> {
+    let Some(placeholder) = module_routes_placeholder(context.program, context.sources) else {
+        return Ok(());
+    };
+    let modules = resolve_modules(context, imports).map_err(GenerationFailure::Routes)?;
+    let (parameter, argument) = match &context.application {
+        Some(scope) => (format!("application: {}", scope.type_name), "application"),
+        None => (String::new(), ""),
+    };
+    let mut names = Vec::with_capacity(routes.len());
+    for (index, route) in routes.iter().enumerate() {
+        let mut name = format!("_zirk_module_route_{index}");
+        while context
+            .program
+            .functions
+            .iter()
+            .any(|function| function.name.name == name)
+        {
+            name.push('_');
+        }
+        source.push_str(&format!(
+            "fn {name}({parameter}): HTTPRouteHandler {{ return {}; }}\n",
+            route_handler(context, route)
+        ));
+        names.push(name);
+    }
+    let application = create_application(context);
+    let mut branches = String::new();
+    for module in &modules {
+        let controllers = reachable_controllers(&modules, module);
+        let registrations = routes
+            .iter()
+            .zip(&names)
+            .filter(|(route, _)| route.controller.is_some_and(|at| controllers.contains(&at)))
+            .map(|(_, name)| format!("routes.add({name}({argument})); "))
+            .collect::<String>();
+        branches.push_str(&format!(
+            "if module == {} {{ {application}mut routes: List<HTTPRouteHandler> = List(); {registrations}return routes; }} ",
+            module.class.name
+        ));
+    }
     source.push_str(&format!(
-        "share fn {}(): List<HTTPRouteHandler>{} {{ {application}mut routes: List<HTTPRouteHandler> = List(); {} return routes; }}\n",
-        factory_name(context),
-        startup_throws(context),
-        registrations.join(" ")
+        "fn {}<T>(module: Class<T>): List<HTTPRouteHandler> throws Throwable {{ {branches}throw InvalidArgumentError(\"the class is not a module of this program\"); }}\n",
+        placeholder.name.name
     ));
     Ok(())
+}
+
+/// The controllers of a module and of every module it imports, once each.
+fn reachable_controllers(modules: &[Module<'_>], root: &Module<'_>) -> HashSet<Span> {
+    let mut controllers = HashSet::new();
+    let mut seen = HashSet::new();
+    let mut pending = vec![root.class.span];
+    while let Some(at) = pending.pop() {
+        if !seen.insert(at) {
+            continue;
+        }
+        if let Some(module) = modules.iter().find(|module| module.class.span == at) {
+            controllers.extend(&module.controllers);
+            pending.extend(&module.imports);
+        }
+    }
+    controllers
+}
+
+fn resolve_modules<'a>(
+    context: &RouteContext<'a>,
+    imports: &mut BTreeSet<String>,
+) -> Result<Vec<Module<'a>>, Vec<RouteFailure>> {
+    let records = context
+        .metadata_graph
+        .iter()
+        .filter(|record| record.schema == "route_group")
+        .collect::<Vec<_>>();
+    let module_names = records
+        .iter()
+        .filter_map(|record| decorated_class(context, record))
+        .map(|class| class.name.span)
+        .collect::<HashSet<_>>();
+    let mut modules = Vec::new();
+    let mut failures = Vec::new();
+    for record in records {
+        let mut fail = |cause: String, help: &str| {
+            failures.push(RouteFailure {
+                subject: "module",
+                route: record.target.declaration.clone(),
+                cause,
+                help: help.to_owned(),
+                package: record.target.package.clone(),
+                source: record.target_source.clone(),
+            });
+        };
+        let class = decorated_class(context, record).and_then(|declaration| {
+            context
+                .checked
+                .classes
+                .iter()
+                .find(|class| class.span == declaration.name.span)
+        });
+        let Some(class) = class else {
+            fail(
+                "its class is not part of the program".to_owned(),
+                "import the module that declares the class",
+            );
+            continue;
+        };
+        match class_import(context, class).filter(|_| class.shared) {
+            Some(import) => {
+                imports.insert(import);
+            }
+            None => fail(
+                "its class is not shared".to_owned(),
+                "declare it as `share class`",
+            ),
+        }
+        let mut listed = |field: &str| {
+            let mut spans = Vec::new();
+            let values = match portable_component_field(&record.descriptor, field) {
+                Some(PortableFrameworkValue::Sequence(values)) => values.as_slice(),
+                _ => &[],
+            };
+            for value in values {
+                let text = portable_framework_string(value).unwrap_or_default();
+                let name = text.split('|').next().unwrap_or(text);
+                match described_class(context, text) {
+                    Some(class) if field == "imports" && !module_names.contains(&class.span) => {
+                        fail(
+                            format!("it imports `{name}`, which is not a module"),
+                            "import a class that has the module decorator",
+                        );
+                    }
+                    Some(class) => spans.push(class.span),
+                    None => fail(
+                        format!("`{name}` is not one class of the program"),
+                        "name a class that the program declares or imports",
+                    ),
+                }
+            }
+            spans
+        };
+        let controllers = listed("controllers");
+        let imported = listed("imports");
+        let mut providers = Vec::new();
+        for text in listed_names(record, "providers") {
+            let name = text.split('|').next().unwrap_or(text);
+            match listed_provider(context, text) {
+                Some(provider) if contains_provider(&providers, provider) => {}
+                Some(provider) => providers.push(provider),
+                None => fail(
+                    format!("`{name}` is in its `providers`, and nothing provides it"),
+                    "give the class the decorator that makes it injectable",
+                ),
+            }
+        }
+        let mut exports = Vec::new();
+        let mut exported_modules = Vec::new();
+        for text in listed_names(record, "exports") {
+            let name = text.split('|').next().unwrap_or(text);
+            let exported_module = described_class(context, text)
+                .map(|class| class.span)
+                .filter(|span| imported.contains(span));
+            match listed_provider(context, text) {
+                _ if exported_module.is_some() => exported_modules.extend(exported_module),
+                Some(provider) if contains_provider(&providers, provider) => exports.push(provider),
+                _ => fail(
+                    format!(
+                        "it exports `{name}`, which is neither in its `providers` nor in its `imports`"
+                    ),
+                    "export only what the module has or imports",
+                ),
+            }
+        }
+        modules.push(Module {
+            record,
+            class,
+            controllers,
+            imports: imported,
+            providers,
+            exports,
+            exported_modules,
+        });
+    }
+    if failures.is_empty() {
+        failures = check_module_providers(context, &modules);
+    }
+    if failures.is_empty() {
+        Ok(modules)
+    } else {
+        Err(failures)
+    }
 }
 
 fn factory_name(context: &RouteContext<'_>) -> String {
@@ -496,6 +996,7 @@ fn resolve_route<'a>(
 ) -> Result<ResolvedRoute<'a>, Box<RouteFailure>> {
     let fail = |cause: String, help: &str| {
         Box::new(RouteFailure {
+            subject: "route",
             route: record.target.declaration.clone(),
             cause,
             help: help.to_owned(),
@@ -526,44 +1027,14 @@ fn resolve_route<'a>(
         .map_err(|(cause, help)| fail(cause, &help))?;
     let writes_json = matches!(answer, Answer::Json { .. });
 
-    let thrown = handler
+    let mut thrown = handler
         .throws
         .iter()
         .map(|error| checked.describe_type(*error))
         .collect::<Vec<_>>();
     let mut errors = resolve_error_mappings(context, record, &thrown, &fail)?;
-    for error in &thrown {
-        if !errors.iter().any(|mapping| mapping.type_name == *error) && is_responder(context, error)
-        {
-            errors.push(ErrorMapping {
-                type_name: error.clone(),
-                answer: ErrorAnswer::Own,
-            });
-        }
-    }
-    // An error is caught before the class it extends.
-    errors.sort_by_key(|mapping| std::cmp::Reverse(ancestors(checked, &mapping.type_name)));
-    let has_unmapped_error = writes_json
-        || thrown
-            .iter()
-            .any(|error| !errors.iter().any(|mapping| mapping.type_name == *error));
-
-    for mapping in &errors {
-        let import = checked
-            .classes
-            .iter()
-            .find(|class| class.name == mapping.type_name)
-            .and_then(|class| class_import(context, class))
-            .ok_or_else(|| {
-                fail(
-                    format!(
-                        "the generated table cannot import its error `{}`",
-                        mapping.type_name
-                    ),
-                    "declare the error in a module of the program and mark it `share`",
-                )
-            })?;
-        imports.insert(import);
+    if let Some((class, _)) = find_method(context, record) {
+        thrown.extend(transient_effects(context, &class.name.name));
     }
 
     let mut bindings = context
@@ -595,8 +1066,14 @@ fn resolve_route<'a>(
             &mut prelude,
             &mut imports,
         )
+        .inspect(|_| {
+            if matches!(binding.binding, RouteParameterBinding::Dependency) {
+                thrown.extend(transient_effects(context, &binding.type_name));
+            }
+        })
         .map_err(|(cause, help)| {
             Box::new(RouteFailure {
+                subject: "route",
                 route: record.target.declaration.clone(),
                 cause: format!("parameter `{}` {cause}", binding.label),
                 help,
@@ -607,6 +1084,24 @@ fn resolve_route<'a>(
         })?;
         arguments.push(value);
     }
+
+    let unmapped = complete_error_mappings(context, &thrown, &mut errors, &mut imports)
+        .map_err(|(cause, help)| fail(cause, &help))?;
+    let has_unmapped_error = writes_json || unmapped;
+    let before = resolve_steps(context, record, "before", &mut imports)
+        .map_err(|(cause, help)| fail(cause, &help))?;
+    let around = resolve_steps(context, record, "around", &mut imports)
+        .map_err(|(cause, help)| fail(cause, &help))?;
+    let request_effects = context
+        .steps
+        .iter()
+        .filter(|step| step.scope == ProviderScope::Request)
+        .filter_map(|step| context.factory_effects.get(step.implementation.stable_id()))
+        .flatten()
+        .cloned()
+        .collect::<Vec<_>>();
+    let scope_errors = CaughtErrors::of(context, &request_effects, &mut imports)
+        .map_err(|(cause, help)| fail(cause, &help))?;
 
     Ok(ResolvedRoute {
         method,
@@ -620,7 +1115,230 @@ fn resolve_route<'a>(
         // Writing the JSON can fail too.
         throws: !thrown.is_empty() || writes_json,
         has_unmapped_error,
+        before,
+        around,
+        scope_errors,
+        controller: find_method(context, record).map(|(class, _)| class.name.span),
     })
+}
+
+/// Adds the errors that choose their own answer to `errors`, orders them so
+/// that an error is caught before the class it extends, and imports them all.
+/// Returns whether an error is left without an answer.
+fn complete_error_mappings(
+    context: &RouteContext<'_>,
+    thrown: &[String],
+    errors: &mut Vec<ErrorMapping>,
+    imports: &mut BTreeSet<String>,
+) -> Result<bool, ArgumentFailure> {
+    let checked = context.checked;
+    for error in thrown {
+        if !errors.iter().any(|mapping| mapping.type_name == *error) && is_responder(context, error)
+        {
+            errors.push(ErrorMapping {
+                type_name: error.clone(),
+                answer: ErrorAnswer::Own,
+            });
+        }
+    }
+    errors.sort_by_key(|mapping| std::cmp::Reverse(ancestors(checked, &mapping.type_name)));
+    for mapping in &*errors {
+        let import = checked
+            .classes
+            .iter()
+            .find(|class| class.name == mapping.type_name)
+            .and_then(|class| class_import(context, class))
+            .ok_or_else(|| {
+                (
+                    format!(
+                        "the generated table cannot import its error `{}`",
+                        mapping.type_name
+                    ),
+                    "declare the error in a module of the program and mark it `share`".to_owned(),
+                )
+            })?;
+        imports.insert(import);
+    }
+    Ok(thrown
+        .iter()
+        .any(|error| !errors.iter().any(|mapping| mapping.type_name == *error)))
+}
+
+/// What asking for a provider can throw at the place that asks: only a
+/// transient one is created there.
+fn transient_effects(context: &RouteContext<'_>, type_name: &str) -> Vec<String> {
+    find_provider(context, type_name)
+        .filter(|provider| provider.scope == ProviderScope::Transient)
+        .and_then(|provider| {
+            context
+                .factory_effects
+                .get(provider.implementation.stable_id())
+        })
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// The class a descriptor names, by its identity as the value of a
+/// `Class<T>`, or by its name alone when only one class has it.
+fn described_class<'a>(context: &RouteContext<'a>, text: &str) -> Option<&'a zirk_sema::ClassType> {
+    let mut parts = text.splitn(3, '|');
+    let name = parts.next()?;
+    let origin = parts.next().zip(parts.next());
+    let mut classes = context.checked.classes.iter().filter(|class| {
+        let file = context.sources.file(class.span.file);
+        zirk_ast::declared_name(&class.name) == name
+            && origin.is_none_or(|(package, module)| {
+                file.identity().map_or_else(
+                    || module == file.name(),
+                    |identity| {
+                        identity.package == package && identity.canonical_module_path == module
+                    },
+                )
+            })
+    });
+    match (classes.next(), classes.next()) {
+        (Some(class), None) => Some(class),
+        _ => None,
+    }
+}
+
+/// The class a class decorator was applied to.
+fn decorated_class<'a>(
+    context: &RouteContext<'a>,
+    record: &PortableFrameworkRecord,
+) -> Option<&'a zirk_ast::ClassDecl> {
+    if record.target_kind != "class" {
+        return None;
+    }
+    let source = &record.target_source;
+    let file = find_portable_source(context.sources, &record.target.package, &source.file)?;
+    let span = Span::in_file(file, source.start, source.end);
+    context
+        .program
+        .classes
+        .iter()
+        .find(|class| class.span == span)
+}
+
+fn integer_field(record: &PortableFrameworkRecord, name: &str) -> Option<i64> {
+    match portable_component_field(&record.descriptor, name) {
+        Some(PortableFrameworkValue::Integer { value, .. }) => value.parse().ok(),
+        _ => None,
+    }
+}
+
+/// The steps of one stage of a route: the ones of its class and its own, by
+/// their order.
+/// With the same order, the ones of the class run first.
+fn resolve_steps(
+    context: &RouteContext<'_>,
+    route: &PortableFrameworkRecord,
+    stage: &str,
+    imports: &mut BTreeSet<String>,
+) -> Result<Vec<ResolvedStep>, ArgumentFailure> {
+    let controller = find_method(context, route).map(|(class, _)| class.span);
+    let mut records = context
+        .metadata_graph
+        .iter()
+        .filter(|record| record.schema == "route_step")
+        .filter(|record| {
+            portable_component_field(&record.descriptor, "stage")
+                .and_then(portable_framework_string)
+                == Some(stage)
+        })
+        .filter_map(|record| {
+            let of_class = match decorated_class(context, record) {
+                Some(class) => {
+                    let handler = portable_component_field(&record.descriptor, "handler")
+                        .and_then(portable_framework_string)?;
+                    if Some(class.span) != controller
+                        || !(handler.is_empty() || handler == route.target.declaration)
+                    {
+                        return None;
+                    }
+                    handler.is_empty()
+                }
+                None if record.target.id == route.target.id => false,
+                None => return None,
+            };
+            Some((integer_field(record, "order"), !of_class, record))
+        })
+        .collect::<Vec<_>>();
+    records.sort_by_key(|(order, of_route, _)| (*order, *of_route));
+    records
+        .into_iter()
+        .map(|(_, _, record)| resolve_step(context, record, imports))
+        .collect()
+}
+
+fn resolve_step(
+    context: &RouteContext<'_>,
+    record: &PortableFrameworkRecord,
+    imports: &mut BTreeSet<String>,
+) -> Result<ResolvedStep, ArgumentFailure> {
+    let text = portable_component_field(&record.descriptor, "step")
+        .and_then(portable_framework_string)
+        .unwrap_or_default();
+    let name = text.split('|').next().unwrap_or(text);
+    let class = described_class(context, text).ok_or_else(|| {
+        (
+            format!("its step `{name}` is not one class of the program"),
+            "name a class that the program declares or imports".to_owned(),
+        )
+    })?;
+    let run = class
+        .method("run")
+        .filter(|_| implements_http_contract(context, class, "HTTPRouteStep"))
+        .ok_or_else(|| {
+            (
+                format!("its step `{name}` does not implement `HTTPRouteStep`"),
+                "implement `HTTPRouteStep` of `std.http` in the class".to_owned(),
+            )
+        })?;
+    let instance = resolve_provider(context, &class.name)
+        .map_err(|(cause, help)| (format!("its step `{name}` {cause}"), help))?;
+    let mut thrown = run
+        .throws
+        .iter()
+        .map(|error| context.checked.describe_type(*error))
+        .collect::<Vec<_>>();
+    thrown.extend(transient_effects(context, &class.name));
+    Ok(ResolvedStep {
+        instance,
+        errors: CaughtErrors::of(context, &thrown, imports)?,
+    })
+}
+
+/// The steps that name a method their class does not have. Leaving one out
+/// could open a route that a guard was meant to close.
+fn steps_without_a_method(context: &RouteContext<'_>) -> Vec<RouteFailure> {
+    context
+        .metadata_graph
+        .iter()
+        .filter(|record| record.schema == "route_step")
+        .filter_map(|record| {
+            let class = decorated_class(context, record)?;
+            let handler = portable_component_field(&record.descriptor, "handler")
+                .and_then(portable_framework_string)?;
+            let known = handler.is_empty()
+                || class
+                    .methods
+                    .iter()
+                    .any(|method| method.name.name == handler);
+            (!known).then(|| RouteFailure {
+                subject: "route",
+                route: handler.to_owned(),
+                cause: format!(
+                    "a step names it, and `{}` has no such method",
+                    class.name.name
+                ),
+                help: "name a method of the class, or leave `handler` empty for every route"
+                    .to_owned(),
+                package: record.target.package.clone(),
+                source: record.target_source.clone(),
+            })
+        })
+        .collect()
 }
 
 /// The function or method that answers a route.
@@ -820,19 +1538,41 @@ fn resolve_error_mappings(
 
 /// Whether a class implements `HTTPResponder` of `std.http`.
 fn is_responder(context: &RouteContext<'_>, type_name: &str) -> bool {
-    let checked = context.checked;
-    let class = checked.classes.iter().find(|class| class.name == type_name);
-    class.is_some_and(|class| {
-        class.contracts.iter().any(|id| {
-            let contract = &checked.contracts[*id as usize];
-            zirk_ast::declared_name(&contract.name) == "HTTPResponder"
-                && context
-                    .sources
-                    .file(contract.span.file)
-                    .identity()
-                    .is_some_and(|identity| identity.package == "std.http")
-        })
-    })
+    let class = context
+        .checked
+        .classes
+        .iter()
+        .find(|class| class.name == type_name);
+    class.is_some_and(|class| implements_http_contract(context, class, "HTTPResponder"))
+}
+
+/// Whether a class implements a contract of `std.http`, directly or through
+/// another contract.
+fn implements_http_contract(
+    context: &RouteContext<'_>,
+    class: &zirk_sema::ClassType,
+    name: &str,
+) -> bool {
+    let contracts = &context.checked.contracts;
+    let mut pending = class.contracts.clone();
+    let mut seen = BTreeSet::new();
+    while let Some(id) = pending.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        let contract = &contracts[id as usize];
+        if zirk_ast::declared_name(&contract.name) == name
+            && context
+                .sources
+                .file(contract.span.file)
+                .identity()
+                .is_some_and(|identity| identity.package == "std.http")
+        {
+            return true;
+        }
+        pending.extend(contract.implements.iter().map(|link| link.contract));
+    }
+    false
 }
 
 /// How many classes `type_name` extends, directly or not.
@@ -1298,18 +2038,12 @@ fn push_validators(
     Ok(())
 }
 
-/// The expression that reads the provided value of `type_name`.
-fn resolve_provider(
-    context: &RouteContext<'_>,
+/// The provider that a class name asks for.
+fn find_provider<'a>(
+    context: &RouteContext<'a>,
     type_name: &str,
-) -> Result<String, ArgumentFailure> {
-    let missing = || {
-        (
-            format!("needs a provider of `{type_name}`, and there is none"),
-            format!("declare a provider whose token and value type are `{type_name}`"),
-        )
-    };
-    let provider = context
+) -> Option<&'a ProviderConstructionStep> {
+    context
         .metadata_graph
         .iter()
         .filter(|record| record.schema == "provider")
@@ -1327,7 +2061,20 @@ fn resolve_provider(
                 .iter()
                 .find(|step| step.implementation.declaration() == implementation)
         })
-        .ok_or_else(missing)?;
+}
+
+/// The expression that reads the provided value of `type_name`.
+fn resolve_provider(
+    context: &RouteContext<'_>,
+    type_name: &str,
+) -> Result<String, ArgumentFailure> {
+    let missing = || {
+        (
+            format!("needs a provider of `{type_name}`, and there is none"),
+            format!("declare a provider whose token and value type are `{type_name}`"),
+        )
+    };
+    let provider = find_provider(context, type_name).ok_or_else(missing)?;
     let id = provider.implementation.stable_id();
     let index = *context.indices.get(id).ok_or_else(missing)?;
     if context.value_types.get(id).map(String::as_str) != Some(type_name) {
@@ -1349,62 +2096,85 @@ fn resolve_provider(
     }
 }
 
-/// The `routes.add(...)` statement of one resolved route.
-fn registration(context: &RouteContext<'_>, route: &ResolvedRoute<'_>) -> String {
-    let call = format!("{}({})", route.callee, route.arguments.join(", "));
-    let closes_request = context
-        .request
-        .as_ref()
-        .is_some_and(|scope| scope.holds_resources);
-    let mut body = String::new();
-    if let Some(scope) = &context.request {
-        body.push_str(&format!(
-            "mut request_scope: {} = {}({}); ",
-            scope.type_name,
-            scope.create_name,
-            if context.application.is_some() {
-                "application"
-            } else {
-                ""
-            }
+/// The response for an error that says nothing about itself.
+const INTERNAL_ERROR: &str = "HTTPResponse.from_text(500, \"Internal Server Error\")";
+
+/// The `catch` clauses that turn errors into a response, which `target`
+/// receives: `return` or `name =`.
+fn catches(errors: &[ErrorMapping], has_unmapped_error: bool, target: &str) -> String {
+    let mut clauses = String::new();
+    for mapping in errors {
+        let (binding, response) = match &mapping.answer {
+            ErrorAnswer::Mapped {
+                status,
+                public_message,
+            } => (
+                "_",
+                format!(
+                    "HTTPResponse.from_text({status}, {})",
+                    zirk_string_literal(public_message)
+                ),
+            ),
+            ErrorAnswer::Own => ("error", "error.to_response()".to_owned()),
+        };
+        clauses.push_str(&format!(
+            " catch {}({binding}) {{ {target} {response}; }}",
+            mapping.type_name
         ));
     }
+    // The error itself stays out of the response: its message may carry
+    // details that are not meant for the client.
+    if has_unmapped_error {
+        clauses.push_str(&format!(
+            " catch Throwable(_) {{ {target} {INTERNAL_ERROR}; }}"
+        ));
+    }
+    clauses
+}
+
+/// Creates the providers of the request, or answers for the one that failed.
+fn request_scope(context: &RouteContext<'_>, route: &ResolvedRoute<'_>) -> String {
+    let Some(scope) = &context.request else {
+        return String::new();
+    };
+    let create = format!(
+        "{}({})",
+        scope.create_name,
+        if context.application.is_some() {
+            "application"
+        } else {
+            ""
+        }
+    );
+    let type_name = scope.type_name;
+    if route.scope_errors.any() {
+        format!(
+            "mut request_scope: {type_name}; try {{ request_scope = {create}; }}{} ",
+            route.scope_errors.catches("return")
+        )
+    } else {
+        format!("mut request_scope: {type_name} = {create}; ")
+    }
+}
+
+/// Reads the parameters, calls the handler and gives its answer to the client,
+/// in a route without steps.
+fn handler_body(route: &ResolvedRoute<'_>, closes_request: bool) -> String {
+    let call = format!("{}({})", route.callee, route.arguments.join(", "));
+    let mut body = String::new();
     if closes_request {
         body.push_str("mut response: HTTPResponse = HTTPResponse.from_text(500, \"handler cancelled\"); try { ");
     }
     body.push_str(&route.prelude.join(" "));
     if route.throws {
         if !closes_request {
-            body.push_str("mut response: HTTPResponse = HTTPResponse.from_text(500, \"Internal Server Error\"); ");
+            body.push_str(&format!("mut response: HTTPResponse = {INTERNAL_ERROR}; "));
         }
         body.push_str(&format!(
-            "try {{ {} }}",
-            route.answer.statement("response =", &call)
+            "try {{ {} }}{}",
+            route.answer.statement("response =", &call),
+            catches(&route.errors, route.has_unmapped_error, "response =")
         ));
-        for mapping in &route.errors {
-            let (binding, response) = match &mapping.answer {
-                ErrorAnswer::Mapped {
-                    status,
-                    public_message,
-                } => (
-                    "_",
-                    format!(
-                        "HTTPResponse.from_text({status}, {})",
-                        zirk_string_literal(public_message)
-                    ),
-                ),
-                ErrorAnswer::Own => ("error", "error.to_response()".to_owned()),
-            };
-            body.push_str(&format!(
-                " catch {}({binding}) {{ response = {response}; }}",
-                mapping.type_name
-            ));
-        }
-        // The error itself stays out of the response: its message may carry
-        // details that are not meant for the client.
-        if route.has_unmapped_error {
-            body.push_str(" catch Throwable(_) { response = HTTPResponse.from_text(500, \"Internal Server Error\"); }");
-        }
     } else if closes_request {
         body.push_str(&route.answer.statement("response =", &call));
     } else {
@@ -1415,9 +2185,91 @@ fn registration(context: &RouteContext<'_>, route: &ResolvedRoute<'_>) -> String
     } else if route.throws {
         body.push_str(" return response;");
     }
+    body
+}
+
+/// Calls the handler, whose parameters were already read, and returns its
+/// answer.
+fn call_body(route: &ResolvedRoute<'_>) -> String {
+    let call = format!("{}({})", route.callee, route.arguments.join(", "));
+    if !route.throws {
+        return route.answer.statement("return", &call);
+    }
+    format!(
+        "mut response: HTTPResponse = {INTERNAL_ERROR}; try {{ {} }}{} return response;",
+        route.answer.statement("response =", &call),
+        catches(&route.errors, route.has_unmapped_error, "response =")
+    )
+}
+
+/// The body that runs `steps`, the first one outermost, and then `inner`.
+/// Each step receives the request that the one before passes on: `requests`
+/// has their names and, last, the name that `inner` can read.
+fn run_steps(steps: &[ResolvedStep], stage: &str, requests: &[String], inner: String) -> String {
+    let mut body = inner;
+    for (level, step) in steps.iter().enumerate().rev() {
+        let call = format!(
+            "{}.run({}, HTTPNext.create(({}: HTTPRequest): HTTPResponse => {{ {body} }}))",
+            step.instance,
+            requests[level],
+            requests[level + 1],
+        );
+        body = if step.errors.any() {
+            let response = format!("response_{stage}_{level}");
+            format!(
+                "mut {response}: HTTPResponse = {INTERNAL_ERROR}; try {{ {response} = {call}; }}{} return {response};",
+                step.errors.catches(&format!("{response} =")),
+            )
+        } else {
+            format!("return {call};")
+        };
+    }
+    body
+}
+
+/// The body of a route with steps, and the name of the request it receives.
+fn steps_body(route: &ResolvedRoute<'_>, closes_request: bool) -> (String, String) {
+    // The parameters are read from `request`, the one the last step before
+    // them passes on.
+    let around = std::iter::once("request".to_owned())
+        .chain((1..=route.around.len()).map(|level| format!("request_around_{level}")))
+        .collect::<Vec<_>>();
+    let before = (0..route.before.len())
+        .map(|level| format!("request_before_{level}"))
+        .chain(std::iter::once("request".to_owned()))
+        .collect::<Vec<_>>();
+    let inner = format!(
+        "{} {}",
+        route.prelude.join(" "),
+        run_steps(&route.around, "around", &around, call_body(route))
+    );
+    let mut body = run_steps(&route.before, "before", &before, inner);
+    if closes_request {
+        body = format!(
+            "try {{ {body} }} finally {{ request_scope.close(); }} return HTTPResponse.from_text(500, \"handler cancelled\");"
+        );
+    }
+    (body, before[0].clone())
+}
+
+/// The expression that creates the `HTTPRouteHandler` of one resolved route.
+fn route_handler(context: &RouteContext<'_>, route: &ResolvedRoute<'_>) -> String {
+    let closes_request = context
+        .request
+        .as_ref()
+        .is_some_and(|scope| scope.holds_resources);
+    let mut body = request_scope(context, route);
+    let mut request = "request".to_owned();
+    if route.has_steps() {
+        let (steps, received) = steps_body(route, closes_request);
+        body.push_str(&steps);
+        request = received;
+    } else {
+        body.push_str(&handler_body(route, closes_request));
+    }
 
     let callback = format!(
-        "(request: HTTPRequest, parameters: HTTPRouteParameters): HTTPResponse => {{ {body} }}"
+        "({request}: HTTPRequest, parameters: HTTPRouteParameters): HTTPResponse => {{ {body} }}"
     );
     // Metadata can come from a package, so it only enters the generated
     // source as encoded text.
@@ -1429,9 +2281,9 @@ fn registration(context: &RouteContext<'_>, route: &ResolvedRoute<'_>) -> String
         .is_some_and(|scope| scope.holds_resources)
     {
         format!(
-            "routes.add(HTTPRouteHandler.create_with_lifecycle({method}, {path}, -1, {callback}, (): Void => {{ application.close(); }}));"
+            "HTTPRouteHandler.create_with_lifecycle({method}, {path}, -1, {callback}, (): Void => {{ application.close(); }})"
         )
     } else {
-        format!("routes.add(HTTPRouteHandler.create({method}, {path}, -1, {callback}));")
+        format!("HTTPRouteHandler.create({method}, {path}, -1, {callback})")
     }
 }

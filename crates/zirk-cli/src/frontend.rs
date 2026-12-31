@@ -1967,7 +1967,7 @@ fn check_generated_provider_factories(
             }
         };
         source.push_str(&format!("import {{ {alias} }} from {import_source};\n",));
-        for effect in provider_declared_effects(metadata_graph, callable) {
+        for effect in provider_declared_effects(metadata_graph, &existing, callable) {
             if effect
                 .chars()
                 .next()
@@ -2035,7 +2035,7 @@ fn check_generated_provider_factories(
             .join(", ");
         let callable = step.factory.as_ref().unwrap_or(&step.implementation);
         let callable_name = callable_names.get(callable.stable_id())?;
-        let mut effects = provider_declared_effects(metadata_graph, callable);
+        let mut effects = provider_declared_effects(metadata_graph, &existing, callable);
         for dependency in &dependencies {
             if let Some(dependency_effects) = factory_effects.get(dependency.provider.stable_id()) {
                 effects.extend(dependency_effects.iter().cloned());
@@ -2113,15 +2113,15 @@ fn check_generated_provider_factories(
     }
     program.imports.extend(generated.imports);
     program.classes.extend(generated.classes);
+    let module_routes = module_routes_placeholder(program, sources).map(|function| function.span);
     for mut generated_function in generated.functions {
-        if let Some(index) = program
-            .functions
-            .iter()
-            .position(|function| is_framework_route_placeholder(function, sources))
-            .filter(|index| program.functions[*index].name.name == generated_function.name.name)
-        {
-            // Keep the generated implementation in the entry module so call
-            // sites in that module can use the reserved factory name.
+        if let Some(index) = program.functions.iter().position(|function| {
+            function.name.name == generated_function.name.name
+                && (is_framework_route_placeholder(function, sources)
+                    || Some(function.span) == module_routes)
+        }) {
+            // Keep the generated implementation in the module of the function
+            // it replaces, so call sites there can use the reserved name.
             generated_function.span.file = program.functions[index].span.file;
             generated_function.name.span.file = program.functions[index].name.span.file;
             program.functions[index] = generated_function;
@@ -2177,6 +2177,79 @@ fn check_generated_provider_factories(
     (!sink.has_errors()).then_some(checked)
 }
 
+/// Writes the statement that builds one provider of a scope. When it can fail,
+/// the resources built before it are closed, the last one first.
+fn construct_scoped_provider(
+    source: &mut String,
+    local: &str,
+    provider_type: &str,
+    call: &str,
+    effects: Option<&Vec<String>>,
+    open_resources: &[String],
+) {
+    let effects = effects.map_or(&[][..], Vec::as_slice);
+    if effects.is_empty() || open_resources.is_empty() {
+        source.push_str(&format!("        mut {local}: {provider_type} = {call};\n"));
+        return;
+    }
+    let candidate = local.replace("provider_value_", "provider_candidate_");
+    source.push_str(&format!("        mut {candidate}: {provider_type};\n"));
+    source.push_str(&format!("        try {{ {candidate} = {call}; }}"));
+    for effect in effects {
+        source.push_str(&format!(" catch {effect}(primary) {{\n"));
+        for resource in open_resources.iter().rev() {
+            source.push_str(&format!("            match {resource}.close() {{ Error(cleanup_error) => {{ primary.add_suppressed(cleanup_error); }} Ok(_) => {{}} }}\n"));
+        }
+        source.push_str("            throw primary;\n        }");
+    }
+    source.push('\n');
+    source.push_str(&format!(
+        "        mut {local}: {provider_type} = {candidate};\n"
+    ));
+}
+
+/// The arguments that build an application provider: the providers built
+/// before it, and a new copy of each transient one. There is no application
+/// yet to ask for them.
+fn application_arguments<'a>(
+    step: &zirk_decorators::ProviderConstructionStep,
+    constructed: &std::collections::HashMap<String, String>,
+    dependencies_for: &impl Fn(
+        &zirk_decorators::ProviderConstructionStep,
+    ) -> Vec<&'a zirk_decorators::ResolvedProviderDependency>,
+    step_of: &impl Fn(&str) -> Result<&'a zirk_decorators::ProviderConstructionStep, String>,
+    callable_name_of: &impl Fn(&zirk_decorators::ProviderConstructionStep) -> Result<String, String>,
+) -> Result<String, String> {
+    let arguments = dependencies_for(step)
+        .into_iter()
+        .map(|dependency| {
+            let id = dependency.provider.stable_id();
+            if let Some(value) = constructed.get(id) {
+                return Ok(value.clone());
+            }
+            let provider = step_of(id)?;
+            if provider.scope != zirk_decorators::ProviderScope::Transient {
+                return Err(format!(
+                    "application provider `{}` depends on a non-application or later provider",
+                    step.implementation.declaration()
+                ));
+            }
+            Ok(format!(
+                "{}({})",
+                callable_name_of(provider)?,
+                application_arguments(
+                    provider,
+                    constructed,
+                    dependencies_for,
+                    step_of,
+                    callable_name_of
+                )?
+            ))
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    Ok(arguments.join(", "))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn append_provider_scope_containers(
     source: &mut String,
@@ -2202,6 +2275,7 @@ fn append_provider_scope_containers(
         .iter()
         .any(|step| step.scope == ProviderScope::Request);
     let serves_routes = program_serves_routes(program, sources, metadata_graph);
+    let serves_modules = program_serves_modules(program, sources, metadata_graph);
     if !has_application && !has_request && !serves_routes {
         return Ok(Vec::new());
     }
@@ -2251,12 +2325,24 @@ fn append_provider_scope_containers(
             })?;
         value_types.insert(id, ty);
     }
+    // A function can provide a value of a contract too.
+    let declared_types = checked
+        .classes
+        .iter()
+        .map(|class| (class.name.as_str(), class.span))
+        .chain(
+            checked
+                .contracts
+                .iter()
+                .map(|contract| (contract.name.as_str(), contract.span)),
+        )
+        .collect::<Vec<_>>();
     for ty in value_types.values() {
-        for class in &checked.classes {
-            if !type_mentions_name(ty, &class.name) {
+        for (name, span) in &declared_types {
+            if !type_mentions_name(ty, name) {
                 continue;
             }
-            let type_source = sources.file(class.span.file);
+            let type_source = sources.file(span.file);
             let identity = type_source.identity();
             let (import_name, import_source) = match identity {
                 Some(identity)
@@ -2271,17 +2357,14 @@ fn append_provider_scope_containers(
                     } else {
                         format!("{}::{module}", identity.package)
                     };
-                    (class.name.clone(), import_source)
+                    ((*name).to_owned(), import_source)
                 }
                 _ => {
                     let path = relative_import_path(generated_file_name, type_source.name())
                         .ok_or_else(|| {
-                            format!(
-                                "could not resolve import path for provider type `{}`",
-                                class.name
-                            )
+                            format!("could not resolve import path for provider type `{}`", name)
                         })?;
-                    (class.name.clone(), format!("\"{path}\""))
+                    ((*name).to_owned(), format!("\"{path}\""))
                 }
             };
             type_imports.insert(format!("import {{ {import_name} }} from {import_source};"));
@@ -2299,6 +2382,60 @@ fn append_provider_scope_containers(
             .collect::<Vec<_>>();
         dependencies.sort_by_key(|dependency| dependency.position);
         dependencies
+    };
+    // The values already built that hold a resource, in construction order.
+    let open_resources =
+        |previous: &[&zirk_decorators::ProviderConstructionStep],
+         constructed: &std::collections::HashMap<String, String>| {
+            previous
+                .iter()
+                .map(|step| step.implementation.stable_id())
+                .filter(|id| type_implements_resource(checked, &value_types[*id]))
+                .map(|id| constructed[id].clone())
+                .collect::<Vec<_>>()
+        };
+    let step_of = |id: &str| {
+        steps
+            .iter()
+            .find(|candidate| candidate.implementation.stable_id() == id)
+            .ok_or_else(|| "a dependency is missing from the construction plan".to_owned())
+    };
+    let callable_name_of = |step: &zirk_decorators::ProviderConstructionStep| {
+        let callable = step.factory.as_ref().unwrap_or(&step.implementation);
+        callable_names
+            .get(callable.stable_id())
+            .cloned()
+            .ok_or_else(|| {
+                format!(
+                    "provider factory `{}` is not imported",
+                    callable.declaration()
+                )
+            })
+    };
+    // A provider that keeps a transient one owns that copy, and nothing would
+    // close it when it is a resource.
+    let refuse_kept_resource = |consumer: &zirk_decorators::ProviderConstructionStep| {
+        let mut pending = vec![consumer];
+        while let Some(step) = pending.pop() {
+            for dependency in dependencies_for(step) {
+                let provider = step_of(dependency.provider.stable_id())?;
+                if provider.scope != ProviderScope::Transient {
+                    continue;
+                }
+                if type_implements_resource(
+                    checked,
+                    &value_types[provider.implementation.stable_id()],
+                ) {
+                    return Err(format!(
+                        "provider `{}` keeps the transient provider `{}`, which is a `Resource` that nothing would close; give it the scope `request` or `application`",
+                        consumer.implementation.declaration(),
+                        provider.implementation.declaration()
+                    ));
+                }
+                pending.push(provider);
+            }
+        }
+        Ok(())
     };
     let effect_suffix = |step: &zirk_decorators::ProviderConstructionStep| {
         let effects = factory_effects
@@ -2405,10 +2542,14 @@ fn append_provider_scope_containers(
         let mut constructed = std::collections::HashMap::<String, String>::new();
         for (step_position, step) in application_steps.iter().enumerate() {
             let index = indices[step.implementation.stable_id()];
-            let arguments = dependencies_for(step).iter().map(|dependency| {
-                let provider_id = dependency.provider.stable_id();
-                constructed.get(provider_id).cloned().ok_or_else(|| format!("application provider `{}` depends on a non-application or later provider", step.implementation.declaration()))
-            }).collect::<Result<Vec<_>, _>>()?.join(", ");
+            refuse_kept_resource(step)?;
+            let arguments = application_arguments(
+                step,
+                &constructed,
+                &dependencies_for,
+                &step_of,
+                &callable_name_of,
+            )?;
             let callable = step.factory.as_ref().unwrap_or(&step.implementation);
             let callable_name = callable_names.get(callable.stable_id()).ok_or_else(|| {
                 format!(
@@ -2418,45 +2559,14 @@ fn append_provider_scope_containers(
             })?;
             let local = format!("provider_value_{index}");
             let provider_type = &value_types[step.implementation.stable_id()];
-            let cleanup_resources = application_steps[..step_position]
-                .iter()
-                .filter(|previous| {
-                    type_implements_resource(
-                        checked,
-                        &value_types[previous.implementation.stable_id()],
-                    )
-                })
-                .collect::<Vec<_>>();
-            let factory_can_fail = !factory_effects
-                .get(step.implementation.stable_id())
-                .is_none_or(|effects| effects.is_empty());
-            if factory_can_fail && !cleanup_resources.is_empty() {
-                let candidate = format!("provider_candidate_{index}");
-                source.push_str(&format!("        mut {candidate}: {provider_type};\n"));
-                source.push_str(&format!(
-                    "        try {{ {candidate} = {callable_name}({arguments}); }}"
-                ));
-                let effects = factory_effects
-                    .get(step.implementation.stable_id())
-                    .cloned()
-                    .unwrap_or_default();
-                for effect in effects {
-                    source.push_str(&format!(" catch {effect}(primary) {{\n"));
-                    for previous in cleanup_resources.iter().rev() {
-                        let previous_value = &constructed[previous.implementation.stable_id()];
-                        source.push_str(&format!("            match {previous_value}.close() {{ Error(cleanup_error) => {{ primary.add_suppressed(cleanup_error); }} Ok(_) => {{}} }}\n"));
-                    }
-                    source.push_str("            throw primary;\n        }");
-                }
-                source.push('\n');
-                source.push_str(&format!(
-                    "        mut {local}: {provider_type} = {candidate};\n"
-                ));
-            } else {
-                source.push_str(&format!(
-                    "        mut {local}: {provider_type} = {callable_name}({arguments});\n"
-                ));
-            }
+            construct_scoped_provider(
+                source,
+                &local,
+                provider_type,
+                &format!("{callable_name}({arguments})"),
+                factory_effects.get(step.implementation.stable_id()),
+                &open_resources(&application_steps[..step_position], &constructed),
+            );
             constructed.insert(step.implementation.stable_id().to_owned(), local);
         }
         let values = application_steps
@@ -2580,8 +2690,9 @@ fn append_provider_scope_containers(
             "fn {create_name}({create_params}): {request_type}{throws} {{\n"
         ));
         let mut constructed = std::collections::HashMap::<String, String>::new();
-        for step in &request_steps {
+        for (step_position, step) in request_steps.iter().enumerate() {
             let index = indices[step.implementation.stable_id()];
+            refuse_kept_resource(step)?;
             let arguments = dependencies_for(step)
                 .iter()
                 .map(|dependency| {
@@ -2604,6 +2715,12 @@ fn append_provider_scope_containers(
                                 )
                             })
                         }
+                        // Each class that asks for one receives its own.
+                        ProviderScope::Transient => Ok(format!(
+                            "_zirk_resolve_provider_{}({})",
+                            indices[provider_id],
+                            if has_application { "application" } else { "" }
+                        )),
                         _ => Err(format!(
                             "request provider `{}` has an unsupported dependency scope",
                             step.implementation.declaration()
@@ -2620,10 +2737,14 @@ fn append_provider_scope_containers(
                 )
             })?;
             let local = format!("provider_value_{index}");
-            source.push_str(&format!(
-                "        mut {local}: {} = {callable_name}({arguments});\n",
-                value_types[step.implementation.stable_id()]
-            ));
+            construct_scoped_provider(
+                source,
+                &local,
+                &value_types[step.implementation.stable_id()],
+                &format!("{callable_name}({arguments})"),
+                factory_effects.get(step.implementation.stable_id()),
+                &open_resources(&request_steps[..step_position], &constructed),
+            );
             constructed.insert(step.implementation.stable_id().to_owned(), local);
         }
         let mut values = Vec::new();
@@ -2719,6 +2840,7 @@ fn append_provider_scope_containers(
             factory_effects,
             route_parameter_bindings,
             steps,
+            dependencies: &plan.dependencies,
             indices: &indices,
             value_types: &value_types,
             application: application_create_name.as_deref().map(|create_name| {
@@ -2737,6 +2859,7 @@ fn append_provider_scope_containers(
             }),
             local_package,
             requires_every_route: serves_routes,
+            serves_modules,
         },
         &mut type_imports,
     )?;
@@ -2779,10 +2902,29 @@ pub(crate) fn type_implements_resource(
     })
 }
 
+/// What calling a provider's function or constructor can throw.
 fn provider_declared_effects(
     records: &[crate::zpkg::PortableFrameworkRecord],
+    checked: &zirk_sema::CheckedProgram,
     callable: &zirk_decorators::DeclarationReference,
 ) -> Vec<String> {
+    // The metadata of a class describes the class, not its constructors.
+    if let Some(class) = checked
+        .classes
+        .iter()
+        .find(|class| class.name == callable.declaration())
+        && !checked.functions.contains_key(callable.declaration())
+    {
+        let mut effects = class
+            .constructor_throws
+            .iter()
+            .flatten()
+            .map(|error| checked.describe_type(*error))
+            .collect::<Vec<_>>();
+        effects.sort();
+        effects.dedup();
+        return effects;
+    }
     let Some(record) = records.iter().find(|record| {
         record.schema == "provider"
             && record.target.package == callable.package()
@@ -2851,11 +2993,46 @@ fn program_serves_routes(
     sources: &SourceMap,
     metadata_graph: &[crate::zpkg::PortableFrameworkRecord],
 ) -> bool {
-    metadata_graph.iter().any(|record| record.schema == "route")
-        && program
-            .functions
-            .iter()
-            .any(|function| is_framework_route_placeholder(function, sources))
+    program_serves_modules(program, sources, metadata_graph)
+        || metadata_graph.iter().any(|record| record.schema == "route")
+            && program
+                .functions
+                .iter()
+                .any(|function| is_framework_route_placeholder(function, sources))
+}
+
+/// Whether the program declares modules and asks for the routes of one.
+fn program_serves_modules(
+    program: &zirk_ast::Program,
+    sources: &SourceMap,
+    metadata_graph: &[crate::zpkg::PortableFrameworkRecord],
+) -> bool {
+    metadata_graph
+        .iter()
+        .any(|record| record.schema == "route_group")
+        && module_routes_placeholder(program, sources).is_some_and(|placeholder| {
+            sources.files().any(|(id, file)| {
+                id != placeholder.name.span.file && file.text().contains(MODULE_ROUTES)
+            })
+        })
+}
+
+/// The class of `std.http` that gives the routes of a module, and the function
+/// it calls, which is replaced by a generated one.
+const MODULE_ROUTES: &str = "HTTPModuleRoutes";
+const MODULE_ROUTES_FACTORY: &str = "_zirk_http_module_routes";
+
+pub(crate) fn module_routes_placeholder<'a>(
+    program: &'a zirk_ast::Program,
+    sources: &SourceMap,
+) -> Option<&'a zirk_ast::FnDecl> {
+    program.functions.iter().find(|function| {
+        zirk_ast::declared_name(&function.name.name) == MODULE_ROUTES_FACTORY
+            && sources
+                .file(function.name.span.file)
+                .identity()
+                .is_some_and(|identity| identity.package == "std.http")
+    })
 }
 
 pub(crate) const FRAMEWORK_ROUTE_FACTORY: &str = "_zirk_framework_routes_create";

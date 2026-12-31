@@ -7245,6 +7245,14 @@ fn decode_framework_metadata_emission(
             "RouteErrorDescriptor",
             &["error_type", "status", "public_message"],
         ),
+        "route_step" => (
+            "RouteStepDescriptor",
+            &["handler", "step", "stage", "order"],
+        ),
+        "route_group" => (
+            "RouteGroupDescriptor",
+            &["controllers", "imports", "providers", "exports"],
+        ),
         "provider" => (
             "ProviderDescriptor",
             &[
@@ -7329,6 +7337,36 @@ fn decode_framework_metadata_emission(
             Some("apply the error mapping decorator to the route handler"),
         ));
     }
+    let misplaced = match schema.as_str() {
+        "route_step"
+            if !matches!(
+                target_kind,
+                DecoratorTargetKind::Function
+                    | DecoratorTargetKind::Method
+                    | DecoratorTargetKind::Class
+            ) =>
+        {
+            Some((
+                "a step runs around the routes of a function, a method or a class",
+                "apply the decorator to a route handler or to the class that declares the routes",
+            ))
+        }
+        "route_group" if target_kind != DecoratorTargetKind::Class => Some((
+            "a group of routes is named by the class that declares it",
+            "apply the decorator to a class",
+        )),
+        _ => None,
+    };
+    if let Some((cause, help)) = misplaced {
+        return Err(source_error(
+            sources,
+            Code::new("E0497"),
+            format!("decorator `@{decorator_name}` cannot emit `{schema}` metadata here"),
+            intrinsic.span,
+            cause,
+            Some(help),
+        ));
+    }
     let actual_fields = fields
         .iter()
         .map(|(name, _)| name.as_str())
@@ -7394,6 +7432,23 @@ fn decode_framework_metadata_emission(
                 ),
             ));
         }
+    }
+    if schema == "route_step"
+        && !fields.iter().any(|(name, value)| {
+            name == "stage"
+                && matches!(value, CompileTimeInput::String(stage) if matches!(stage.as_str(), "before" | "around"))
+        })
+    {
+        return Err(source_error(
+            sources,
+            Code::new("E0497"),
+            format!(
+                "decorator `@{decorator_name}` emitted a route step with an unknown stage for `{target_name}`"
+            ),
+            intrinsic.span,
+            "a step runs before the parameters are read, or around the call to the handler",
+            Some("use `before` or `around` as the stage"),
+        ));
     }
     if schema == "route_error" {
         let field = |name: &str| {

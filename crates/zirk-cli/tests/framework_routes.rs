@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static NEXT_CASE: AtomicU64 = AtomicU64::new(0);
 
-const FRAMEWORK: &str = r#"import { HTTPResponse, HTTPRouteHandler } from std.http;
+const FRAMEWORK: &str = r#"import { HTTPModuleRoutes, HTTPNext, HTTPRequest, HTTPResponder, HTTPResponse, HTTPRouteHandler, HTTPRouteStep } from std.http;
 class RouteDescriptor { construct(public method: String, public path: String, public handler: String, public response_type: String, public media_types: String) {} }
 class RouteParameterDescriptor { construct(public parameter: String, public position: String, public label: String, public type_name: String, public binding: String, public key: String, public validators: Array<String>) {} }
 class RouteErrorDescriptor { construct(public error_type: String, public status: Int32, public public_message: String) {} }
@@ -17,6 +17,17 @@ fn dec GetMethod(path: String) { method(target) { match target.transform { Augme
 fn dec Listed(handler: String) { class(target) { match target.transform { Augment(builder) => { builder.emit_metadata("route", RouteDescriptor("GET", "/listed", handler, "String", "text/plain")); } _ => {} } } }
 fn dec Fails(message: String) { function(target) { match target.transform { Augment(builder) => { builder.emit_metadata("route_error", RouteErrorDescriptor("Failure", 409, message)); } _ => {} } } }
 fn dec Bind(source: String, key: String, validators: Array<String>) { parameter(target) { match target.transform { Augment(builder) => { builder.emit_metadata("route_parameter", RouteParameterDescriptor(target.name, target.position, target.name, target.type_name, source, key, validators)); } _ => {} } } }
+class ProviderDescriptor { construct(public token: String, public qualifier: String, public implementation: String, public factory: String, public scope: String, public dependencies: Array<String>) {} }
+class RouteStepDescriptor { construct(public handler: String, public step: Class<HTTPRouteStep>, public stage: String, public order: Int32) {} }
+class RouteGroupDescriptor { construct(public controllers: Array<Class<Controller>>, public imports: Array<Class<Module>>, public providers: Array<String>, public exports: Array<String>) {} }
+share contract Controller {}
+share contract Module {}
+fn dec Provides(token: String) { function(target) { match target.transform { Augment(builder) => { builder.emit_metadata("provider", ProviderDescriptor(token, "", target.name, "", "application", no_strings())); } _ => {} } } }
+fn dec Injectable(scope: String) { class(target) { match target.transform { Augment(builder) => { mut needs: Array<String> = []; for member in target.members { if member.kind == "constructor" { for parameter in member.parameters { needs = [...needs, parameter.type_name]; } } } builder.emit_metadata("provider", ProviderDescriptor(target.name, "", target.name, "", scope, needs)); } _ => {} } } }
+fn dec Step(step: Class<HTTPRouteStep>, stage: String, order: Int32) { method(target) { match target.transform { Augment(builder) => { builder.emit_metadata("route_step", RouteStepDescriptor(target.name, step, stage, order)); } _ => {} } } }
+fn dec ClassStep(handler: String, step: Class<HTTPRouteStep>, stage: String, order: Int32) { class(target) { match target.transform { Augment(builder) => { builder.emit_metadata("route_step", RouteStepDescriptor(handler, step, stage, order)); } _ => {} } } }
+fn dec Group(controllers: Array<Class<Controller>>, imports: Array<Class<Module>>) { class(target) { match target.transform { Augment(builder) => { builder.emit_metadata("route_group", RouteGroupDescriptor(controllers, imports, no_strings(), no_strings())); } _ => {} } } }
+fn dec Owner(controllers: Array<Class<Controller>>, imports: Array<Class<Module>>, providers: Array<String>, exports: Array<String>) { class(target) { match target.transform { Augment(builder) => { builder.emit_metadata("route_group", RouteGroupDescriptor(controllers, imports, providers, exports)); } _ => {} } } }
 share class Failure implements Throwable {
     construct() {}
     message(): String { return "private detail"; }
@@ -348,4 +359,342 @@ fn metadata_text_cannot_add_code_to_the_generated_table() {
         generated.contains(r#"from_text(409, "busy \{stolen()\} \"now\"")"#),
         "{generated}"
     );
+}
+
+/// Two steps, the first of which can refuse with its own answer.
+const STEPS: &str = r#"
+share class Refused implements Throwable, HTTPResponder {
+    construct() {}
+    message(): String { return "refused"; }
+    code(): String { return "REFUSED"; }
+    cause(): Error? { return null; }
+    stack_trace(): StackTrace { return StackTrace(); }
+    to_response(): HTTPResponse { return HTTPResponse.from_text(403, "refused"); }
+}
+@Injectable("application") share class Guard implements HTTPRouteStep {
+    construct() {}
+    run(request: HTTPRequest, next: HTTPNext): HTTPResponse throws Refused { return next.proceed(request); }
+}
+@Injectable("application") share class Stopwatch implements HTTPRouteStep {
+    construct() {}
+    run(request: HTTPRequest, next: HTTPNext): HTTPResponse { return next.proceed(request); }
+}
+"#;
+
+fn position(generated: &str, text: &str) -> usize {
+    generated
+        .find(text)
+        .unwrap_or_else(|| panic!("no `{text}` in {generated}"))
+}
+
+#[test]
+fn steps_run_before_the_parameters_or_around_the_call() {
+    let generated = compile(
+        &format!(
+            r#"{STEPS}
+@ClassStep("", Stopwatch, "around", 0) @Injectable("request") share class Items {{
+    construct() {{}}
+    @Step(Guard, "before", 0) @GetMethod("/items/:id") show(@Bind("path", "id", no_strings()) id: Int32): HTTPResponse {{ return HTTPResponse.from_text(200, id.to_string()); }}
+    @GetMethod("/items") list(): HTTPResponse {{ return HTTPResponse.from_text(200, "all"); }}
+}}"#
+        ),
+        SERVE,
+    )
+    .expect("a route with steps compiles");
+    let routes = generated
+        .split("HTTPRouteHandler.create(")
+        .collect::<Vec<_>>();
+    let show = routes
+        .iter()
+        .find(|route| route.contains("\"/items/:id\""))
+        .expect("the route of `show`");
+    let list = routes
+        .iter()
+        .find(|route| route.contains("\"/items\""))
+        .expect("the route of `list`");
+    let guard = position(show, ".run(request_before_0, HTTPNext.create((request: ");
+    let parameter = position(show, "parameters.get(\"id\")");
+    let timer = position(show, ".run(request, HTTPNext.create((request_around_1: ");
+    let call = position(show, ".show(");
+    assert!(
+        guard < parameter,
+        "a guard runs before the parameters: {show}"
+    );
+    assert!(
+        parameter < timer && timer < call,
+        "an interceptor runs around the call: {show}"
+    );
+    assert!(
+        show.contains("catch Refused(error) { response_before_0 = error.to_response(); }"),
+        "{show}"
+    );
+    assert_eq!(list.matches(".run(").count(), 1, "only the class step");
+}
+
+#[test]
+fn a_step_needs_a_known_stage() {
+    let diagnostics = compile(
+        &format!(
+            r#"{STEPS}
+@Injectable("request") share class Items {{
+    construct() {{}}
+    @Step(Guard, "after", 0) @GetMethod("/items") list(): HTTPResponse {{ return HTTPResponse.from_text(200, "all"); }}
+}}"#
+        ),
+        SERVE,
+    )
+    .expect_err("`after` is not a stage");
+    assert!(
+        diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.message.contains("unknown stage")),
+        "{diagnostics:?}"
+    );
+}
+
+#[test]
+fn a_step_that_cannot_run_closes_the_program() {
+    let items = |class: &str, method: &str| {
+        format!(
+            r#"{STEPS}
+share class Loose implements HTTPRouteStep {{
+    construct() {{}}
+    run(request: HTTPRequest, next: HTTPNext): HTTPResponse {{ return next.proceed(request); }}
+}}
+{class} @Injectable("request") share class Items {{
+    construct() {{}}
+    {method} @GetMethod("/items") list(): HTTPResponse {{ return HTTPResponse.from_text(200, "all"); }}
+}}"#
+        )
+    };
+    assert_rejected(
+        &items("", r#"@Step(Loose, "before", 0)"#),
+        "list",
+        "its step `Loose` needs a provider of `Loose`",
+    );
+    assert_rejected(
+        &items(r#"@ClassStep("missing", Guard, "before", 0)"#, ""),
+        "missing",
+        "`Items` has no such method",
+    );
+}
+
+#[test]
+fn a_module_serves_the_controllers_it_reaches() {
+    let controller = |name: &str| {
+        format!(
+            r#"@Injectable("request") share class {name} implements Controller {{ construct() {{}} @GetMethod("/{name}") show(): HTTPResponse {{ return HTTPResponse.from_text(200, "ok"); }} }}"#
+        )
+    };
+    let modules = format!(
+        "{}\n{}\n{}\n{}",
+        controller("Users"),
+        controller("Items"),
+        controller("Loose"),
+        r#"@Group([Users], [ItemsModule]) share class AppModule implements Module { construct() {} }
+@Group([Items], [AppModule]) share class ItemsModule implements Module { construct() {} }"#
+    );
+    let main = r#"
+fn main(): Void {
+    try { inmut routes: List<HTTPRouteHandler> = HTTPModuleRoutes.of(AppModule); }
+    catch Throwable(_) {}
+}
+main();
+"#;
+    let generated = compile(&modules, main).expect("modules compile");
+    let app = &generated[position(&generated, "if module == AppModule {")..];
+    let app = &app[..position(app, "return routes; }")];
+    assert_eq!(app.matches("routes.add(").count(), 2, "{app}");
+    let loose = generated
+        .lines()
+        .find(|line| line.contains("\"/Loose\""))
+        .expect("the route of `Loose`");
+    let function = loose
+        .strip_prefix("fn ")
+        .and_then(|line| line.split('(').next())
+        .expect("its function");
+    assert!(!app.contains(function), "{app}");
+    assert!(
+        !generated.contains("_zirk_framework_routes_create"),
+        "the whole table is written only when the program asks for it"
+    );
+
+    let diagnostics = compile(
+        &format!(
+            r#"{}
+share class Plain implements Module {{ construct() {{}} }}
+@Group([Users], [Plain]) share class AppModule implements Module {{ construct() {{}} }}"#,
+            controller("Users")
+        ),
+        main,
+    )
+    .expect_err("`Plain` is not a module");
+    assert!(
+        diagnostics.iter().any(|diagnostic| {
+            diagnostic.message == "module `AppModule` cannot be served"
+                && diagnostic
+                    .cause
+                    .as_deref()
+                    .is_some_and(|cause| cause.contains("it imports `Plain`"))
+        }),
+        "{diagnostics:?}"
+    );
+}
+
+#[test]
+fn a_provider_can_fail_when_it_is_built() {
+    let store = |scope: &str| {
+        format!(
+            r#"@Injectable("{scope}") share class Store {{ construct() throws Failure {{ throw Failure(); }} name(): String {{ return "store"; }} }}
+@Injectable("request") share class Users {{ construct(private store: Store) {{}} @GetMethod("/users") show(): HTTPResponse {{ return HTTPResponse.from_text(200, this.store.name()); }} }}
+@Injectable("request") share class Items {{ construct(private store: Store) {{}} @GetMethod("/items") show(): HTTPResponse {{ return HTTPResponse.from_text(200, this.store.name()); }} }}"#
+        )
+    };
+    let generated = compile(&store("request"), SERVE).expect("a failure in a request is answered");
+    assert_eq!(
+        generated
+            .matches("catch Throwable(_) { return HTTPResponse.from_text(500, \"Internal Server Error\"); }")
+            .count(),
+        2,
+        "{generated}"
+    );
+    compile(
+        &store("application"),
+        "\nfn main(): Void { try { inmut routes: List<HTTPRouteHandler> = _zirk_framework_routes_create(); } catch Failure(_) {} }\nmain();\n",
+    )
+    .expect("a failure of the application reaches who asks for the routes");
+}
+
+#[test]
+fn each_class_receives_its_own_transient_provider() {
+    let program = |transient: &str| {
+        format!(
+            r#"{transient}
+@Injectable("application") share class Store {{ construct(private stamp: Stamp) {{}} }}
+@Injectable("request") share class Items {{ construct(private stamp: Stamp, private store: Store) {{}} @GetMethod("/items") show(): HTTPResponse {{ return HTTPResponse.from_text(200, "ok"); }} }}"#
+        )
+    };
+    let generated = compile(
+        &program(r#"@Injectable("transient") share class Stamp { construct() {} }"#),
+        SERVE,
+    )
+    .expect("a transient provider fits in every scope");
+    position(&generated, "Store(Stamp())");
+    position(&generated, "Items(_zirk_resolve_provider_");
+
+    let diagnostics = compile(
+        &program(
+            r#"share class Failed implements Error { construct() {} message(): String { return "failed"; } code(): String { return "FAILED"; } cause(): Error? { return null; } }
+@Injectable("transient") share class Stamp implements Resource<Failed> {
+    private mut closed: Boolean;
+    construct() { this.closed = false; }
+    is_closed(): Boolean { return this.closed; }
+    close(): Result<Void, Failed> { this.closed = true; return Error(Failed()); }
+}"#,
+        ),
+        SERVE,
+    )
+    .expect_err("nothing would close the copies");
+    assert!(
+        diagnostics
+            .iter()
+            .any(|diagnostic| format!("{diagnostic:?}").contains("nothing would close")),
+        "{diagnostics:?}"
+    );
+}
+
+const SERVE_MODULE: &str = r#"
+fn main(): Void {
+    try { inmut routes: List<HTTPRouteHandler> = HTTPModuleRoutes.of(AppModule); }
+    catch Throwable(_) {}
+}
+main();
+"#;
+
+/// `Users` receives `Store`, which `StoreModule` may own and export.
+fn store_modules(app: &str, store: &str) -> String {
+    format!(
+        r#"@Injectable("application") share class Store {{ construct() {{}} }}
+@Injectable("request") share class Users implements Controller {{ construct(private store: Store) {{}} @GetMethod("/users") show(): HTTPResponse {{ return HTTPResponse.from_text(200, "ok"); }} }}
+@Owner([Users], {app}) share class AppModule implements Module {{ construct() {{}} }}
+@Owner([], [], {store}) share class StoreModule implements Module {{ construct() {{}} }}
+@Owner([], [StoreModule], [], ["StoreModule"]) share class SharedModule implements Module {{ construct() {{}} }}"#
+    )
+}
+
+#[test]
+fn a_module_receives_what_it_owns_or_imports() {
+    for (app, store) in [
+        (r#"[], ["Store"], []"#, "[], []"),
+        ("[StoreModule], [], []", r#"["Store"], ["Store"]"#),
+        // A module can export one it imports.
+        ("[SharedModule], [], []", r#"["Store"], ["Store"]"#),
+    ] {
+        compile(&store_modules(app, store), SERVE_MODULE)
+            .unwrap_or_else(|errors| panic!("{app} / {store}: {errors:?}"));
+    }
+}
+
+#[test]
+fn a_provider_outside_the_module_names_the_list_to_complete() {
+    for (app, store, cause, help) in [
+        (
+            "[], [], []",
+            "[], []",
+            "`Users` receives `Store`",
+            "add `Store` to the `providers` of `AppModule`",
+        ),
+        (
+            "[StoreModule], [], []",
+            r#"["Store"], []"#,
+            "`Users` receives `Store`",
+            "add `Store` to the `exports` of `StoreModule`",
+        ),
+        (
+            "[], [], []",
+            r#"["Store"], ["Store"]"#,
+            "`Users` receives `Store`",
+            "add `StoreModule` to the `imports` of `AppModule`",
+        ),
+        (
+            r#"[], ["Store"], []"#,
+            r#"["Store"], []"#,
+            "already in the `providers` of",
+            "and import that module",
+        ),
+        (
+            r#"[], ["Store"], []"#,
+            r#"[], ["Store"]"#,
+            "it exports `Store`",
+            "export only what the module has or imports",
+        ),
+    ] {
+        let diagnostics = compile(&store_modules(app, store), SERVE_MODULE)
+            .expect_err("the module cannot use `Store`");
+        assert!(
+            diagnostics.iter().any(|diagnostic| {
+                diagnostic
+                    .cause
+                    .as_deref()
+                    .is_some_and(|text| text.contains(cause))
+                    && diagnostic
+                        .help
+                        .as_deref()
+                        .is_some_and(|text| text.contains(help))
+            }),
+            "{app} / {store}: {diagnostics:?}"
+        );
+    }
+}
+
+const PAGES: &str = r#"share contract Pages { first(): String; }
+class MemoryPages implements Pages { construct() {} first(): String { return "one"; } }
+@Provides("Pages") share fn pages(): Pages { return MemoryPages(); }
+@Injectable("request") share class Reader implements Controller { construct(private pages: Pages) {} @GetMethod("/pages") show(): HTTPResponse { return HTTPResponse.from_text(200, this.pages.first()); } }
+@Owner([Reader], [], [], []) share class AppModule implements Module { construct() {} }"#;
+
+#[test]
+fn a_class_can_receive_a_contract() {
+    compile(PAGES, SERVE).expect("the generated file imports the contract");
+    compile(PAGES, SERVE_MODULE).expect("no list can name a contract");
 }
