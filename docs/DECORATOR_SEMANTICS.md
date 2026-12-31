@@ -214,7 +214,12 @@ change the result, as an interceptor does:
 
 ```zirk
 class RouteStepDescriptor {
-    construct(public handler: String, public step: String, public stage: String, public order: Int32) { }
+    construct(
+        public handler: String,
+        public step: String,
+        public stage: String,
+        public order: Int32,
+    ) { }
 }
 ```
 
@@ -240,7 +245,12 @@ what it offers to the modules that import it.
 
 ```zirk
 class RouteGroupDescriptor {
-    construct(public controllers: Array<String>, public imports: Array<String>, public providers: Array<String>, public exports: Array<String>) { }
+    construct(
+        public controllers: Array<String>,
+        public imports: Array<String>,
+        public providers: Array<String>,
+        public exports: Array<String>,
+    ) { }
 }
 ```
 
