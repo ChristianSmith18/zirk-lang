@@ -4037,3 +4037,42 @@ main();
         "n\n5\no\n5\n<Null>\nn\n6\n",
     );
 }
+
+#[test]
+fn a_class_can_be_passed_stored_and_compared() {
+    assert_parity(
+        "class_values",
+        r#"
+import { stdout } from std.io;
+contract Guard { allows(): Boolean; }
+class LoginGuard implements Guard { allows(): Boolean { return true; } }
+class AdminGuard extends LoginGuard {}
+class OtherGuard implements Guard { allows(): Boolean { return false; } }
+class Holder {
+    public kind: Class<Guard>;
+    construct(kind: Class<Guard>) { this.kind = kind; }
+}
+fn is_login(kind: Class<Guard>): Boolean { return kind == LoginGuard; }
+fn named(kind: Class<Guard>?): String {
+    if kind == null { return "none"; }
+    if kind == AdminGuard { return "admin"; }
+    if OtherGuard == kind { return "other"; }
+    return "login";
+}
+fn main(): Void {
+    stdout.println(is_login(LoginGuard));
+    stdout.println(is_login(AdminGuard));
+    inmut holder = Holder(OtherGuard);
+    stdout.println(named(holder.kind));
+    stdout.println(holder.kind != OtherGuard);
+    inmut narrow: Class<LoginGuard> = AdminGuard;
+    stdout.println(named(narrow));
+    inmut kinds: List<Class<Guard>> = [LoginGuard, narrow, OtherGuard];
+    for kind in kinds { stdout.println(named(kind)); }
+    stdout.println(named(null));
+}
+main();
+"#,
+        "true\nfalse\nother\nfalse\nadmin\nlogin\nadmin\nother\nnone\n",
+    );
+}

@@ -58,6 +58,29 @@ repeatable fn dec Middleware(name: String) {
 
 Optional `requires decorators [...]`, `before decorators [...]`, and `after decorators [...]` clauses validate dependencies between different decorators. They never reorder source. Self-reference and direct or indirect cycles are compile-time errors.
 
+A parameter of type `Class<T>` takes the name of a class that is `T`, extends it, or implements it, so a misspelled or unsuitable class is an error where it is written:
+
+```zirk
+contract Guard {
+    allows(user: String): Boolean;
+}
+
+class LoginGuard implements Guard {
+    allows(user: String): Boolean { return user != ""; }
+}
+
+fn dec Guards(...guards: Class<Guard>) {
+    method(target) { }
+}
+
+class Items {
+    @Guards(LoginGuard)
+    list(): String { return "all"; }
+}
+```
+
+Inside a decorator, `guard.name` and `guard.package_name` tell which class it is. In a running program a `Class<T>` can only be passed, stored, and compared with `==` and `!=`: it does not create objects, and no function finds a class from text.
+
 An optional `implements` clause names the families of the decorator: contracts without members, such as `fn dec Get(path: String) implements RouteDecorator { ... }`. A class decorator reads them in `applied.families` to tell the decorators of its framework from others.
 
 ---

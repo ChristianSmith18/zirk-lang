@@ -1775,6 +1775,13 @@ pub struct CheckedProgram {
     /// Interned `Weak<T>` referent types, indexed by the id their
     /// [`Base::Weak`] carries (roadmap Phase 4e, `fase-4e-weak`, design D1).
     pub weak_types: Vec<Type>,
+    /// The `T` of each `Class<T>`, indexed by the id its [`Base::ClassRef`]
+    /// carries.
+    pub class_ref_types: Vec<Type>,
+    /// The names that are values of `Class<T>`, by their span, each with the
+    /// identity of its class: declared name, package and module, with `|`
+    /// between them.
+    pub class_values: HashMap<Span, String>,
     /// Interned `NativeSlice<T>` element types, indexed by the id their
     /// [`Base::NativeSlice`] carries (roadmap Phase 4e,
     /// `fase-4e-native-slice`, design D1).
@@ -2132,6 +2139,7 @@ impl CheckedProgram {
                 singleton_values: &self.singleton_values,
                 pointer_types: &self.pointer_types,
                 weak_types: &self.weak_types,
+                class_ref_types: &self.class_ref_types,
                 native_slice_types: &self.native_slice_types,
                 native_slice_mut_types: &self.native_slice_mut_types,
                 dependent_types: &self.dependent_types,
@@ -2396,6 +2404,11 @@ impl<'a> OwnershipDeriver<'a> {
                     }
                 })
                 .unwrap_or(no),
+            // It is constant text, whatever class it names.
+            Base::ClassRef(_) => OwnershipProperties {
+                transfer: true,
+                share: true,
+            },
             Base::Range(id) => self
                 .range_types
                 .get(id as usize)
@@ -2945,6 +2958,7 @@ struct Names<'t> {
     singleton_values: &'t [CanonicalConst],
     pointer_types: &'t [Type],
     weak_types: &'t [Type],
+    class_ref_types: &'t [Type],
     native_slice_types: &'t [Type],
     native_slice_mut_types: &'t [Type],
     dependent_types: &'t [Type],
@@ -3117,6 +3131,13 @@ impl TypeNames for Names<'_> {
 
     fn pointer_element(&self, id: u32) -> Type {
         self.pointer_types
+            .get(id as usize)
+            .copied()
+            .unwrap_or(Type::UNKNOWN)
+    }
+
+    fn class_ref_element(&self, id: u32) -> Type {
+        self.class_ref_types
             .get(id as usize)
             .copied()
             .unwrap_or(Type::UNKNOWN)
@@ -3670,6 +3691,8 @@ struct Checker<'a> {
     /// Interned `Weak<T>` referent types, indexed by the id their
     /// [`Base::Weak`] carries (roadmap Phase 4e, `fase-4e-weak`, design D1).
     weak_types: Vec<Type>,
+    class_ref_types: Vec<Type>,
+    class_values: HashMap<Span, String>,
     /// Interned `NativeSlice<T>` element types, indexed by the id their
     /// [`Base::NativeSlice`] carries (roadmap Phase 4e,
     /// `fase-4e-native-slice`, design D1).
@@ -4806,6 +4829,8 @@ impl<'a> Checker<'a> {
             variant_constructions: HashMap::new(),
             pointer_types: Vec::new(),
             weak_types: Vec::new(),
+            class_ref_types: Vec::new(),
+            class_values: HashMap::new(),
             native_slice_types: Vec::new(),
             native_slice_mut_types: Vec::new(),
             dependent_types: Vec::new(),
@@ -5629,6 +5654,7 @@ impl<'a> Checker<'a> {
                 singleton_values: &self.singleton_values,
                 pointer_types: &self.pointer_types,
                 weak_types: &self.weak_types,
+                class_ref_types: &self.class_ref_types,
                 native_slice_types: &self.native_slice_types,
                 native_slice_mut_types: &self.native_slice_mut_types,
                 dependent_types: &self.dependent_types,
@@ -6050,6 +6076,8 @@ impl<'a> Checker<'a> {
             native_exceptions: self.native_exceptions,
             pointer_types: self.pointer_types,
             weak_types: self.weak_types,
+            class_ref_types: self.class_ref_types,
+            class_values: self.class_values,
             native_slice_types: self.native_slice_types,
             native_slice_mut_types: self.native_slice_mut_types,
             dependent_types: self.dependent_types,
@@ -6768,6 +6796,7 @@ impl<'a> Checker<'a> {
                 is_spread: argument.is_spread,
                 ty: actual,
                 expression: argument.value.clone(),
+                classes: self.class_values_in(argument.span),
                 span: argument.span,
             });
         }
@@ -6790,6 +6819,18 @@ impl<'a> Checker<'a> {
             }
         }
         typed
+    }
+
+    /// The identities of the classes named as values inside `span`, in order.
+    fn class_values_in(&self, span: Span) -> Vec<String> {
+        let mut found = self
+            .class_values
+            .iter()
+            .filter(|(at, _)| at.file == span.file && at.start >= span.start && at.end <= span.end)
+            .map(|(at, identity)| (at.start, identity.clone()))
+            .collect::<Vec<_>>();
+        found.sort();
+        found.into_iter().map(|(_, identity)| identity).collect()
     }
 
     /// Raw decorator syntax is never accepted as ordinary checked runtime
@@ -11988,6 +12029,10 @@ impl<'a> Checker<'a> {
                 .get(id as usize)
                 .is_some_and(|e| inside(*e)),
             Base::Set(id) => self.set_types.get(id as usize).is_some_and(|e| inside(*e)),
+            Base::ClassRef(id) => self
+                .class_ref_types
+                .get(id as usize)
+                .is_some_and(|e| inside(*e)),
             Base::Map(id) => self
                 .map_types
                 .get(id as usize)
@@ -12046,6 +12091,7 @@ impl<'a> Checker<'a> {
                 .map_or_else(Vec::new, |cell| vec![cell.payload]),
             Base::Pointer(id) => one(&self.pointer_types, id),
             Base::Weak(id) => one(&self.weak_types, id),
+            Base::ClassRef(id) => one(&self.class_ref_types, id),
             Base::NativeSlice(id) => one(&self.native_slice_types, id),
             Base::NativeSliceMut(id) => one(&self.native_slice_mut_types, id),
             Base::Dependent(id) => one(&self.dependent_types, id),
@@ -12085,6 +12131,7 @@ impl<'a> Checker<'a> {
             | Base::Stack(id)
             | Base::PriorityQueue(id)
             | Base::Set(id)
+            | Base::ClassRef(id)
             | Base::Range(id) => self
                 .list_or_collection_element_type(ty.base, id)
                 .is_some_and(|element| self.type_references_any_param(element, ids)),
@@ -12119,6 +12166,7 @@ impl<'a> Checker<'a> {
             | Base::Stack(_)
             | Base::PriorityQueue(_) => &self.list_types,
             Base::Set(_) => &self.set_types,
+            Base::ClassRef(_) => &self.class_ref_types,
             Base::Range(_) => &self.range_types,
             _ => return None,
         };
@@ -13791,6 +13839,12 @@ impl<'a> Checker<'a> {
                 self.array_types[expected_id as usize],
                 subst,
             ),
+            (Base::ClassRef(actual_id), Base::ClassRef(expected_id)) => self
+                .type_matches_with_subst(
+                    self.class_ref_types[actual_id as usize],
+                    self.class_ref_types[expected_id as usize],
+                    subst,
+                ),
             (Base::Set(actual_id), Base::Set(expected_id)) => self.type_matches_with_subst(
                 self.set_types[actual_id as usize],
                 self.set_types[expected_id as usize],
@@ -14392,6 +14446,20 @@ impl<'a> Checker<'a> {
             return self.callable_signature_relation(expected_id, actual_id, budget, active);
         }
 
+        // Only the identity of the class is there, so naming a class that
+        // satisfies more than what is expected is always safe.
+        if let (Base::ClassRef(expected_id), Base::ClassRef(actual_id)) =
+            (expected.base, actual.base)
+        {
+            return Ok((expected.nullable || !actual.nullable)
+                && self.assignable_relation_inner(
+                    self.class_ref_types[expected_id as usize],
+                    self.class_ref_types[actual_id as usize],
+                    budget,
+                    active,
+                )?);
+        }
+
         if let (Base::Instance(expected_id), Base::Instance(actual_id)) =
             (expected.base, actual.base)
         {
@@ -14941,6 +15009,15 @@ impl<'a> Checker<'a> {
                     Base::PriorityQueue(_) => Base::PriorityQueue(new_id),
                     _ => Base::Stack(new_id),
                 }
+            }
+            Base::ClassRef(id) => {
+                let class = *self.class_ref_types.get(id as usize)?;
+                let class = self.substitute_relation_type(class, subst)?;
+                Base::ClassRef(
+                    self.class_ref_types
+                        .iter()
+                        .position(|candidate| *candidate == class)? as u32,
+                )
             }
             Base::Set(id) => {
                 let element =
@@ -17307,6 +17384,7 @@ impl<'a> Checker<'a> {
                 Base::Singleton(id) => (43, id),
                 Base::Pointer(id) => (19, id),
                 Base::Weak(id) => (20, id),
+                Base::ClassRef(id) => (60, id),
                 Base::NativeSlice(id) => (21, id),
                 Base::NativeSliceMut(id) => (22, id),
                 Base::Dependent(id) => (23, id),
@@ -17361,6 +17439,7 @@ impl<'a> Checker<'a> {
                 | Base::Instant
                 | Base::TimeZone
                 | Base::ZonedDateTime
+                | Base::ClassRef(_)
                 | Base::Regex
                 | Base::Enum(_)
                 | Base::Array(_)
@@ -18250,6 +18329,113 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// `Class<T>`, where `T` is a class or a contract.
+    fn resolve_class_ref_type_ref(&mut self, reference: &TypeRef) -> Type {
+        let [argument] = reference.arguments.as_slice() else {
+            self.error(
+                codes::TYPE_MISMATCH,
+                reference.span,
+                "`Class<T>` takes exactly one type argument",
+                format!("found {} type argument(s)", reference.arguments.len()),
+                Some("write `Class<T>`, where `T` is what the class has to satisfy".into()),
+            );
+            return Type::UNKNOWN;
+        };
+        let class = self.resolve_type(argument);
+        if class.is_unknown() {
+            return Type::UNKNOWN;
+        }
+        if class.nullable
+            || !matches!(
+                class.base,
+                Base::Class(_)
+                    | Base::Instance(_)
+                    | Base::Contract(_)
+                    | Base::ContractInstance(_)
+                    | Base::Param(_)
+            )
+        {
+            let name = self.name(class);
+            self.error(
+                codes::TYPE_MISMATCH,
+                argument.span,
+                format!("`{name}` is neither a class nor a contract"),
+                "`Class<T>` names a class that is `T`, extends it or implements it",
+                Some("use a class or a contract as `T`".into()),
+            );
+            return Type::UNKNOWN;
+        }
+        Type::of(Base::ClassRef(self.intern_class_ref_type(class)))
+    }
+
+    fn intern_class_ref_type(&mut self, class: Type) -> u32 {
+        if let Some(index) = self.class_ref_types.iter().position(|&t| t == class) {
+            return index as u32;
+        }
+        self.class_ref_types.push(class);
+        (self.class_ref_types.len() - 1) as u32
+    }
+
+    /// The class a bare name stands for, unless a variable or a function has
+    /// that name.
+    fn named_class(&mut self, ident: &Ident) -> Option<u32> {
+        if self.scopes.lookup(&ident.name).is_some() {
+            return None;
+        }
+        let declared = self.resolved_name(&ident.name, ident.span);
+        if self.functions.contains_key(&declared) {
+            return None;
+        }
+        self.static_class_id(&ident.name, ident.span)
+    }
+
+    /// The name of a class written where a `Class<T>` is expected. `None` for
+    /// any other name, which is read as usual. Whether the class satisfies `T`
+    /// is for whoever expects it to check.
+    fn check_class_value(&mut self, ident: &Ident) -> Option<Type> {
+        let Some(id) = self.named_class(ident) else {
+            let declared = self.resolved_name(&ident.name, ident.span);
+            if self.scopes.lookup(&ident.name).is_some() || self.contract_id(&declared).is_none() {
+                return None;
+            }
+            self.error(
+                codes::TYPE_MISMATCH,
+                ident.span,
+                format!("`{}` is a contract, not a class", ident.name),
+                "a value of `Class<T>` names one class",
+                Some("name a class that implements it".into()),
+            );
+            return Some(Type::UNKNOWN);
+        };
+        let class = &self.classes[id as usize];
+        let declared = class.span;
+        let name = zirk_ast::declared_name(&class.name).to_owned();
+        if !class.type_params.is_empty() {
+            self.error(
+                codes::TYPE_MISMATCH,
+                ident.span,
+                format!("`{name}` has type parameters, so it cannot be a value"),
+                "`Class<T>` names one class, and a generic class stands for many",
+                Some("declare a class without type parameters that extends it".into()),
+            );
+            return Some(Type::UNKNOWN);
+        }
+        self.record_semantic_reference(ident.span, declared, ReferenceRole::Read);
+        let file = self.sources.file(declared.file);
+        let identity = file.identity().map_or_else(
+            || format!("{name}|local|{}", file.name()),
+            |identity| {
+                format!(
+                    "{name}|{}|{}",
+                    identity.package, identity.canonical_module_path
+                )
+            },
+        );
+        self.class_values.insert(ident.span, identity);
+        let id = self.intern_class_ref_type(Type::of(Base::Class(id)));
+        Some(Type::of(Base::ClassRef(id)))
+    }
+
     /// Interns a `Weak<T>` referent type, returning the id its
     /// [`Base::Weak`] carries.
     fn intern_weak_type(&mut self, referent: Type) -> u32 {
@@ -18605,7 +18791,7 @@ impl<'a> Checker<'a> {
             Base::Decimal => Some(CollectionHashEq::Decimal),
             Base::Boolean => Some(CollectionHashEq::Boolean),
             Base::Char => Some(CollectionHashEq::Text(CollectionTextKind::Char)),
-            Base::String | Base::TimeZone | Base::ZonedDateTime => {
+            Base::String | Base::TimeZone | Base::ZonedDateTime | Base::ClassRef(_) => {
                 Some(CollectionHashEq::Text(CollectionTextKind::String))
             }
             // Temporal scalars use the same canonical integer bytes in IR;
@@ -18870,6 +19056,7 @@ impl<'a> Checker<'a> {
             | Base::ZonedDateTime
             | Base::Period
             | Base::TimeShift
+            | Base::ClassRef(_)
             | Base::Weak(_)
             | Base::Object
             | Base::Dynamic => true,
@@ -19055,6 +19242,8 @@ impl<'a> Checker<'a> {
             && self.may_write_sync_name(&reference.name, reference.span)
         {
             Some(self.resolve_sync_type_ref(reference, kind))
+        } else if reference.name == "Class" && self.class_id("Class").is_none() {
+            Some(self.resolve_class_ref_type_ref(reference))
         } else if reference.name == "Weak" {
             Some(self.resolve_weak_type_ref(reference))
         } else if reference.name == "NativeSlice" {
@@ -21008,6 +21197,10 @@ impl<'a> Checker<'a> {
                     Base::PriorityQueue(_) => Base::PriorityQueue(id),
                     _ => unreachable!(),
                 }
+            }
+            Base::ClassRef(id) => {
+                let class = self.substitute_type(self.class_ref_types[id as usize], subst);
+                Base::ClassRef(self.intern_class_ref_type(class))
             }
             Base::Set(id) => {
                 let element = self.substitute_type(self.set_types[id as usize], subst);
@@ -23902,6 +24095,7 @@ impl<'a> Checker<'a> {
             | Base::Time
             | Base::DateTime
             | Base::Instant
+            | Base::ClassRef(_)
             // A `Range<T>` is three scalars — copying it copies them all.
             | Base::Range(_)
             | Base::Null => true,
@@ -26500,6 +26694,12 @@ impl<'a> Checker<'a> {
                 self.reflect.queries.insert(ident.span, query);
                 self.reflect_type().unwrap_or(Type::UNKNOWN)
             }
+            Expr::Path(ident)
+                if expected.is_some_and(|ty| matches!(ty.base, Base::ClassRef(_))) =>
+            {
+                self.check_class_value(ident)
+                    .unwrap_or_else(|| self.check_path(ident))
+            }
             Expr::Path(ident) => self.check_path(ident),
             Expr::Unary(e) => self.check_unary(e, expected),
             Expr::Binary(e) => self.check_binary(e, expected),
@@ -28062,12 +28262,25 @@ impl<'a> Checker<'a> {
                 .then_some(t)
         };
 
-        self.expected_type = operand_expected;
+        // `kind == LoginGuard`: a class is a value next to another one.
+        let compares = matches!(expr.op, BinaryOp::Eq | BinaryOp::NotEq);
+        let named = match &*expr.left {
+            Expr::Path(name) if compares => self.named_class(name),
+            _ => None,
+        }
+        .map(|class| {
+            let id = self.intern_class_ref_type(Type::of(Base::Class(class)));
+            Type::of(Base::ClassRef(id))
+        });
+
+        self.expected_type = operand_expected.or(named);
         let mut left = self.check_expr(&expr.left);
 
         // Steer the right literal only from a concrete-typed *non-literal*
         // sibling — two bare literals keep their own defaults and combine.
-        self.expected_type = operand_expected.or_else(|| {
+        let class_hint =
+            (compares && matches!(left.base, Base::ClassRef(_))).then(|| left.without_null());
+        self.expected_type = operand_expected.or(class_hint).or_else(|| {
             (is_num_literal(&expr.right) && !is_num_literal(&expr.left))
                 .then(|| numeric_hint(left))
                 .flatten()
@@ -33058,6 +33271,14 @@ impl<'a> Checker<'a> {
                 return Type::of(Base::Int(IntWidth::I64));
             }
             Base::TimeZone if member.name == "canonical_identifier" => return Type::STRING,
+            // A decorator writes code that names the class. A running program
+            // only has its identity.
+            Base::ClassRef(_)
+                if self.decorator_expansion_mode
+                    && matches!(member.name.as_str(), "name" | "package_name") =>
+            {
+                return Type::STRING;
+            }
             Base::ZonedDateTime => match member.name.as_str() {
                 "instant" => return Type::INSTANT,
                 "zone" => return Type::TIME_ZONE,
@@ -43290,7 +43511,9 @@ impl<'a> Checker<'a> {
                     expr.callee.span(),
                     format!("`{name}` is not a function"),
                     "only a function or a closure can be called",
-                    None,
+                    matches!(callee.base, Base::ClassRef(_)).then(|| {
+                        "a `Class<T>` value only identifies a class: write the name of the class to create an object".into()
+                    }),
                 );
             }
             for arg in &expr.args {
@@ -44202,6 +44425,19 @@ impl<'a> Checker<'a> {
                     );
                 }
             }
+            Base::ClassRef(declared) => {
+                if let Base::ClassRef(actual) = actual.without_null().base {
+                    let declared = self.class_ref_types[declared as usize];
+                    let actual = self.class_ref_types[actual as usize];
+                    self.unify_declared_with_actual(
+                        declared,
+                        actual,
+                        substitution,
+                        call_span,
+                        name,
+                    );
+                }
+            }
             Base::Set(declared) => {
                 if let Base::Set(actual) = actual.without_null().base {
                     let declared = self.set_types[declared as usize];
@@ -44742,6 +44978,10 @@ impl<'a> Checker<'a> {
                 let pointee = self.substitute(self.pointer_types[id as usize], substitution);
                 Base::Pointer(self.intern_pointer_type(pointee))
             }
+            Base::ClassRef(id) => {
+                let class = self.substitute(self.class_ref_types[id as usize], substitution);
+                Base::ClassRef(self.intern_class_ref_type(class))
+            }
             Base::Weak(id) => {
                 let referent = self.substitute(self.weak_types[id as usize], substitution);
                 Base::Weak(self.intern_weak_type(referent))
@@ -44956,6 +45196,10 @@ impl<'a> Checker<'a> {
                 .list_types
                 .get(id as usize)
                 .is_some_and(|element| self.type_contains_symbolic_param(*element, seen)),
+            Base::ClassRef(id) => self
+                .class_ref_types
+                .get(id as usize)
+                .is_some_and(|class| self.type_contains_symbolic_param(*class, seen)),
             Base::Set(id) => self
                 .set_types
                 .get(id as usize)
@@ -45155,6 +45399,7 @@ impl<'a> Checker<'a> {
                                 | Base::Instance(_)
                                 | Base::ContractInstance(_)
                         ) && matches!(&arg.value, Expr::Call(_) | Expr::Field(_)))
+                        || matches!((t.base, &arg.value), (Base::ClassRef(_), Expr::Path(_)))
                         || literal_hint
                 }
             });

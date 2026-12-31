@@ -447,3 +447,79 @@ main();
         );
     }
 }
+
+#[test]
+fn a_decorator_takes_classes_and_others_read_which() {
+    let workspace = Workspace::new(
+        r#"package acme.trace;
+share contract Guard { allows(): Boolean; }
+share class OpenGuard implements Guard { allows(): Boolean { return true; } }
+share fn dec Guards(...guards: Class<Guard>) { method(target) {} }
+share fn dec Only(guard: Class<Guard> = OpenGuard, others: List<Class<Guard>> = []) {
+    method(target) { match target.transform { Inspect(context) => {
+        target.note("own " + guard.name + " of " + guard.package_name);
+    } _ => {} } }
+}
+share fn dec Listed() {
+    class(target) { match target.transform { Inspect(context) => {
+        for member in target.members {
+            for applied in member.decorators {
+                mut text: String = applied.name + " on " + member.name;
+                for argument in applied.arguments {
+                    text = text + " " + argument.name + "=" + argument.value + "@" + argument.package_name;
+                    for value in argument.values { text = text + "," + value; }
+                    for owner in argument.package_names { text = text + ";" + owner; }
+                }
+                target.note(text);
+            }
+        }
+    } _ => {} } }
+}
+"#,
+    );
+    workspace.pack();
+    let application = r#"import { Guard, Guards, Listed, Only, OpenGuard -> Open } from acme.trace;
+import { LoginGuard } from "./guards";
+@Listed class Items {
+    @Guards(LoginGuard, Open) show(): Int32 { return 1; }
+    @Only(LoginGuard, [Open]) list(): Int32 { return 2; }
+    @Only plain(): Int32 { return 3; }
+}
+class Other {}
+fn main(): Void { inmut items = Items(); }
+main();
+"#;
+    let check = |from: &str, source: &str| {
+        let project = workspace.project(from, source);
+        std::fs::write(
+            project.join("src/guards.zrk"),
+            "import { Guard } from acme.trace;\nshare class LoginGuard implements Guard { allows(): Boolean { return false; } }\n",
+        )
+        .unwrap();
+        let (installed, text) = workspace.zirk(&project, &["install"]);
+        assert!(installed, "{text}");
+        let output = workspace.command(&project, &["check", "."]);
+        (
+            output.status.success(),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        )
+    };
+    for from in ["trace", "trace.zpkg"] {
+        let (passed, text) = check(from, application);
+        assert!(passed, "{from}: {text}");
+        for expected in [
+            "Guards on show guards=@,LoginGuard,OpenGuard;acme.app;acme.trace",
+            "Only on list guard=LoginGuard@acme.app others=@,OpenGuard;acme.trace",
+            "Only on plain guard=OpenGuard@acme.trace others=@",
+            "own LoginGuard of acme.app",
+            "own OpenGuard of acme.trace",
+        ] {
+            assert!(text.contains(expected), "{from}, {expected}: {text}");
+        }
+        let (passed, text) = check(
+            from,
+            &application.replace("Guards(LoginGuard", "Guards(Other"),
+        );
+        assert!(!passed && text.contains("main.zrk:4"), "{from}: {text}");
+    }
+}

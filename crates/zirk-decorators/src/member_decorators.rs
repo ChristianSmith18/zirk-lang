@@ -164,7 +164,7 @@ fn describe(
             ),
             application.application_span,
             cause,
-            Some("use constant text, numbers, booleans, or lists of them"),
+            Some("use constant text, numbers, booleans, class names, or lists of them"),
         ))
     };
     let declaration = program
@@ -172,19 +172,25 @@ fn describe(
         .iter()
         .find(|declaration| declaration.span == application.decorator_span)
         .ok_or_else(|| unreadable("its declaration is not part of the program"))?;
-    let arguments =
-        runtime_wrapper_parameter_bindings(sources, resolved, program, declaration, application)
-            .map_err(|failure| unreadable(failure.cause.as_deref().unwrap_or(&failure.message)))?
-            .iter()
-            .map(|(parameter, value)| {
-                argument(parameter, value).ok_or_else(|| {
-                    unreadable(&format!(
-                        "the value of `{}` has no text form",
-                        parameter.name.name
-                    ))
-                })
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+    let arguments = runtime_wrapper_parameter_bindings(
+        sources,
+        resolved,
+        program,
+        declaration,
+        application,
+        Variadics::Listed,
+    )
+    .map_err(|failure| unreadable(failure.cause.as_deref().unwrap_or(&failure.message)))?
+    .iter()
+    .map(|(parameter, value)| {
+        argument(resolved, parameter, value).ok_or_else(|| {
+            unreadable(&format!(
+                "the value of `{}` has no text form",
+                parameter.name.name
+            ))
+        })
+    })
+    .collect::<Result<Vec<_>, _>>()?;
     let package = |declared: Span| {
         let identity = sources.file(declared.file).identity();
         identity.map_or_else(|| "local".to_owned(), |identity| identity.package.clone())
@@ -206,27 +212,43 @@ fn describe(
     })
 }
 
-fn argument(parameter: &Param, value: &Expr) -> Option<MemberDecoratorArgument> {
+fn argument(
+    resolved: &CheckedProgram,
+    parameter: &Param,
+    value: &Expr,
+) -> Option<MemberDecoratorArgument> {
+    // The declared name and the package of a class, or the text of a constant.
+    let constant = |value: &Expr| match value {
+        Expr::Path(name) => {
+            let mut identity = resolved.class_values.get(&name.span)?.split('|');
+            Some((identity.next()?.to_owned(), identity.next()?.to_owned()))
+        }
+        value => Some((constant_text(value)?, String::new())),
+    };
     let (text, values) = match value {
-        Expr::Null(_) => (String::new(), Vec::new()),
+        Expr::Null(_) => (Default::default(), Vec::new()),
         Expr::Collection(list) => {
             let values = list
                 .elements
                 .iter()
                 .map(|element| match element {
-                    CollectionElement::Scalar(value) => constant_text(value),
+                    CollectionElement::Scalar(value) => constant(value),
                     CollectionElement::Spread(_) => None,
                 })
                 .collect::<Option<Vec<_>>>()?;
-            (String::new(), values)
+            (Default::default(), values)
         }
-        value => (constant_text(value)?, Vec::new()),
+        value => (constant(value)?, Vec::new()),
     };
+    let (value_text, package) = text;
+    let (values, packages) = values.into_iter().unzip();
     Some(MemberDecoratorArgument {
         name: parameter.name.name.clone(),
         type_name: type_ref_display(&parameter.ty),
-        value: text,
+        value: value_text,
         values,
+        package,
+        packages,
         is_null: matches!(value, Expr::Null(_)),
     })
 }
@@ -255,6 +277,8 @@ pub(super) fn input(decorators: &[&MemberDecorator]) -> CompileTimeInput {
             text(&argument.value),
             CompileTimeInput::Value(Value::Boolean(argument.is_null)),
             CompileTimeInput::Sequence(argument.values.iter().map(text).collect()),
+            text(&argument.package),
+            CompileTimeInput::Sequence(argument.packages.iter().map(text).collect()),
         ])
     };
     CompileTimeInput::Sequence(

@@ -105,7 +105,10 @@ fn list_users(): Result<List<User>, HttpError> {
 }
 ```
 
-Parameters describe the typed configuration of each application. Effects used while evaluating arguments are build effects and follow section 13.
+Parameters describe the typed configuration of each application. A `Class<T>`
+parameter takes the name of a visible class without type parameters that is
+`T`, extends it, or implements it; the decorator reads its `name` and
+`package_name`. Effects used while evaluating arguments are build effects and follow section 13.
 
 ## 3. Supported targets
 
@@ -147,13 +150,16 @@ member lists the decorators applied to it in `member.decorators`:
 | Decorator | `name`, `package_name`, `arguments`, `families` |
 | Family | `name`, `package_name` |
 | Parameter | `name`, `type_name`, `visibility`, `mutability`, `position`, `is_optional`, `is_variadic`, `has_default`, `decorators` |
-| Argument | `name`, `type_name`, `value`, `is_null`, `values` |
+| Argument | `name`, `type_name`, `value`, `is_null`, `values`, `package_name`, `package_names` |
 
 `name` is the declared name, even when the file imports the decorator under
 another one, and `package_name` is the package that declares it (`local` for
 the application). There is one argument per parameter, with defaults applied:
-`value` is its text, and `values` holds the elements of a list. Arguments must
-be constant text, numbers, booleans, or lists of them; another value is an
+`value` is its text, and `values` holds the elements of a list or of a variadic
+parameter. For a class, given to a `Class<T>` parameter, the text is its
+declared name, and `package_name` (`package_names` in a list) is the package
+that declares it. Arguments must be constant text, numbers, booleans, class
+names, or lists of them; another value is an
 error at the application, only for classes whose decorator reads them. The
 members of other classes are not visible.
 

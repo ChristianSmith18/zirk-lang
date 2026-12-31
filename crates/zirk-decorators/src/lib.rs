@@ -794,6 +794,7 @@ fn decorator_cache_key(
                 argument.ty,
                 sources.slice(argument.span)
             ));
+            parts.push(format!("argument-classes:{:?}", argument.classes));
         }
     }
     for helper in prepared.helper_dependencies() {
@@ -2546,6 +2547,8 @@ fn decorator_target_metadata_classes(name: &str, span: Span) -> Vec<ClassDecl> {
             string_field("value"),
             boolean_field("is_null"),
             list_field("values", "String"),
+            string_field("package_name"),
+            list_field("package_names", "String"),
         ]),
     );
     let parameter = record_class(
@@ -4815,6 +4818,7 @@ fn expand_inner_round(
                     program,
                     declaration,
                     application,
+                    Variadics::Refused,
                 ) {
                     Ok(bindings) => bindings,
                     Err(diagnostic) => {
@@ -6530,12 +6534,21 @@ fn compile_time_input_expression(value: &CompileTimeInput, span: Span) -> Option
 /// bindings for a generated runtime wrapper. The checker interns evaluable
 /// scalar constants as singleton types, so a non-singleton expression fails
 /// closed instead of being copied into runtime code and re-evaluated.
+/// What to do with a `...values` parameter: a wrapper has no form for it, and
+/// whoever only reads the arguments gets a list.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Variadics {
+    Refused,
+    Listed,
+}
+
 fn runtime_wrapper_parameter_bindings(
     sources: &SourceMap,
     checked: &CheckedProgram,
     program: &Program,
     declaration: &DecoratorDecl,
     application: &zirk_sema::ResolvedDecoratorApplication,
+    variadics: Variadics,
 ) -> Result<Vec<(Param, Expr)>, Diagnostic> {
     let const_functions = wrapper_const_functions(program);
     let fail = |span, message: &str, cause: &str| {
@@ -6551,10 +6564,11 @@ fn runtime_wrapper_parameter_bindings(
             Some(message),
         )
     };
-    if declaration
-        .parameters
-        .iter()
-        .any(|parameter| parameter.variadic)
+    if variadics == Variadics::Refused
+        && declaration
+            .parameters
+            .iter()
+            .any(|parameter| parameter.variadic)
     {
         return Err(fail(
             application.application_span,
@@ -6564,6 +6578,7 @@ fn runtime_wrapper_parameter_bindings(
     }
 
     let mut values = vec![None; declaration.parameters.len()];
+    let mut repeated = Vec::new();
     // `CheckedProgram::expr_types` is indexed by source span. Give the
     // materialized nodes distinct spans so nested collection and object
     // literals cannot overwrite one another's checked type during rechecking.
@@ -6587,7 +6602,9 @@ fn runtime_wrapper_parameter_bindings(
                 next_positional += 1;
             }
             let index = (next_positional < values.len()).then_some(next_positional);
-            next_positional = next_positional.saturating_add(1);
+            if !index.is_some_and(|index| declaration.parameters[index].variadic) {
+                next_positional = next_positional.saturating_add(1);
+            }
             index
         };
         let Some(index) = index else {
@@ -6603,6 +6620,15 @@ fn runtime_wrapper_parameter_bindings(
                 "supply each runtime wrapper parameter once",
                 "the decorator parameter receives multiple values",
             ));
+        }
+        if takes_classes(&declaration.parameters[index].ty) {
+            let value = argument.expression.clone();
+            if declaration.parameters[index].variadic {
+                repeated.push(CollectionElement::Scalar(value));
+            } else {
+                values[index] = Some(value);
+            }
+            continue;
         }
         let evaluated;
         let value = match argument.ty.base {
@@ -6652,7 +6678,11 @@ fn runtime_wrapper_parameter_bindings(
                 "runtime wrappers receive detached constants only; handles, capabilities, and dynamic expressions are not captured",
             ));
         };
-        values[index] = Some(expression);
+        if declaration.parameters[index].variadic {
+            repeated.push(CollectionElement::Scalar(expression));
+        } else {
+            values[index] = Some(expression);
+        }
     }
 
     declaration
@@ -6662,7 +6692,12 @@ fn runtime_wrapper_parameter_bindings(
         .map(|(parameter, value)| {
             let expression = match value {
                 Some(expression) => expression,
+                None if parameter.variadic => Expr::Collection(CollectionLiteralExpr {
+                    elements: std::mem::take(&mut repeated),
+                    span: application.application_span,
+                }),
                 None => match parameter.default.as_ref() {
+                    Some(default) if takes_classes(&parameter.ty) => default.clone(),
                     Some(default) => {
                         let mut budget =
                             zirk_sema::type_budget::TypeComputationBudget::default();
@@ -6730,9 +6765,23 @@ fn runtime_wrapper_parameter_bindings(
             };
             let mut parameter = parameter.clone();
             parameter.decorators.clear();
+            if parameter.variadic {
+                let mut list = TypeRef::new("List", parameter.span);
+                list.arguments.push(parameter.ty);
+                parameter.ty = list;
+            }
             Ok((parameter, expression))
         })
         .collect()
+}
+
+/// Whether a parameter takes the name of a class, or a list of them.
+fn takes_classes(ty: &TypeRef) -> bool {
+    match (ty.name.as_str(), ty.arguments.as_slice()) {
+        ("Class", [_]) => true,
+        ("List" | "Array", [element]) => takes_classes(element),
+        _ => false,
+    }
 }
 
 fn wrapper_literal_from_source(expression: &Expr) -> Option<Expr> {

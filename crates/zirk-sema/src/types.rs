@@ -428,6 +428,9 @@ pub enum Base {
     /// restricted to a reference type (checked against `is_reference_type`
     /// at resolution, not stored here).
     Weak(u32),
+    /// `Class<T>`: the identity of a class that is `T` or satisfies it. The id
+    /// is the index of `T` in the checker's `class_ref_types` table.
+    ClassRef(u32),
     /// `NativeSlice<T>` (roadmap Phase 4e, `fase-4e-native-slice`, design
     /// D1), identified by the index of its element type `T` in the
     /// checker's `native_slice_types` table.
@@ -1009,6 +1012,7 @@ pub fn describe(ty: Type, names: &dyn TypeNames) -> String {
         Base::Singleton(id) => names.singleton_name(id),
         Base::Pointer(id) => format!("Pointer<{}>", describe(names.pointer_element(id), names)),
         Base::Weak(id) => format!("Weak<{}>", describe(names.weak_element(id), names)),
+        Base::ClassRef(id) => format!("Class<{}>", describe(names.class_ref_element(id), names)),
         Base::NativeSlice(id) => format!(
             "NativeSlice<{}>",
             describe(names.native_slice_element(id), names)
@@ -1075,6 +1079,7 @@ pub trait TypeNames {
     fn singleton_name(&self, id: u32) -> String;
     fn pointer_element(&self, id: u32) -> Type;
     fn weak_element(&self, id: u32) -> Type;
+    fn class_ref_element(&self, id: u32) -> Type;
     fn native_slice_element(&self, id: u32) -> Type;
     fn native_slice_mut_element(&self, id: u32) -> Type;
     fn dependent_element(&self, id: u32) -> Type;

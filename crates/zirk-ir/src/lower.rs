@@ -4631,6 +4631,7 @@ enum UnaryTypeTable {
     Atomic,
     Pointer,
     Weak,
+    ClassRef,
     NativeSlice,
     NativeSliceMut,
     Dependent,
@@ -4653,6 +4654,7 @@ fn materialize_unary_type(
         UnaryTypeTable::Atomic => checked.atomic_types.get(id as usize),
         UnaryTypeTable::Pointer => checked.pointer_types.get(id as usize),
         UnaryTypeTable::Weak => checked.weak_types.get(id as usize),
+        UnaryTypeTable::ClassRef => checked.class_ref_types.get(id as usize),
         UnaryTypeTable::NativeSlice => checked.native_slice_types.get(id as usize),
         UnaryTypeTable::NativeSliceMut => checked.native_slice_mut_types.get(id as usize),
         UnaryTypeTable::Dependent => checked.dependent_types.get(id as usize),
@@ -4670,6 +4672,7 @@ fn materialize_unary_type(
         UnaryTypeTable::Atomic => &mut checked.atomic_types,
         UnaryTypeTable::Pointer => &mut checked.pointer_types,
         UnaryTypeTable::Weak => &mut checked.weak_types,
+        UnaryTypeTable::ClassRef => &mut checked.class_ref_types,
         UnaryTypeTable::NativeSlice => &mut checked.native_slice_types,
         UnaryTypeTable::NativeSliceMut => &mut checked.native_slice_mut_types,
         UnaryTypeTable::Dependent => &mut checked.dependent_types,
@@ -4976,6 +4979,14 @@ fn materialize_specialized_type(
             };
             Base::Weak(id)
         }
+        Base::ClassRef(id) => {
+            let Some(id) =
+                materialize_unary_type(checked, UnaryTypeTable::ClassRef, id, substitution)
+            else {
+                return ty;
+            };
+            Base::ClassRef(id)
+        }
         Base::NativeSlice(id) => {
             let Some(id) =
                 materialize_unary_type(checked, UnaryTypeTable::NativeSlice, id, substitution)
@@ -5270,6 +5281,13 @@ fn substitute_specialized_type(
             )
             .map(|id| Type::of(Base::Weak(id)))
         }),
+        Base::ClassRef(id) => checked.class_ref_types.get(id as usize).and_then(|inner| {
+            find_type(
+                &checked.class_ref_types,
+                substitute_specialized_type(checked, *inner, substitution),
+            )
+            .map(|id| Type::of(Base::ClassRef(id)))
+        }),
         Base::NativeSlice(id) => checked
             .native_slice_types
             .get(id as usize)
@@ -5432,6 +5450,7 @@ fn type_parts(checked: &CheckedProgram, ty: Type) -> Vec<Type> {
         Base::Mutex(id) => vec![checked.mutex_types[id as usize].payload],
         Base::Pointer(id) => vec![checked.pointer_types[id as usize]],
         Base::Weak(id) => vec![checked.weak_types[id as usize]],
+        Base::ClassRef(id) => vec![checked.class_ref_types[id as usize]],
         Base::NativeSlice(id) => vec![checked.native_slice_types[id as usize]],
         Base::NativeSliceMut(id) => vec![checked.native_slice_mut_types[id as usize]],
         Base::Dependent(id) => vec![checked.dependent_types[id as usize]],
@@ -6228,6 +6247,17 @@ fn union_member_canonical_key(member: Base, checked: &CheckedProgram) -> Vec<u8>
             );
             return key;
         }
+        Base::ClassRef(id) => {
+            let mut key = vec![60];
+            key.extend_from_slice(
+                describe(
+                    Type::of(Base::ClassRef(id)),
+                    &TypeNamesResolver(checked, Naming::Written),
+                )
+                .as_bytes(),
+            );
+            return key;
+        }
         Base::Set(id) => {
             let mut key = vec![49];
             key.extend_from_slice(
@@ -6289,6 +6319,8 @@ fn ir_type(
         Base::Instant => IrType::Int(IntWidth::I128),
         // Time-zone identity is stored as its canonical immutable identifier.
         Base::TimeZone => IrType::String,
+        // The identity of the class, compared by content.
+        Base::ClassRef(_) => IrType::String,
         // A zoned instant is an opaque immutable canonical runtime string.
         Base::ZonedDateTime => IrType::String,
         // Period's four signed 32-bit fields use one canonical 128-bit word.
@@ -6890,6 +6922,9 @@ impl<'a> TypeNames for TypeNamesResolver<'a> {
     }
     fn pointer_element(&self, id: u32) -> Type {
         self.0.pointer_types[id as usize]
+    }
+    fn class_ref_element(&self, id: u32) -> Type {
+        self.0.class_ref_types[id as usize]
     }
     fn weak_element(&self, id: u32) -> Type {
         self.0.weak_types[id as usize]
@@ -8202,6 +8237,25 @@ impl<'a> FunctionLowering<'a> {
 
             // `Weak<T>` (roadmap Phase 4e, `fase-4e-weak`, design D1): same
             // treatment as `Pointer<T>` above.
+            if reference.name == "Class"
+                && reference.arguments.len() == 1
+                && !self
+                    .checked
+                    .classes
+                    .iter()
+                    .any(|class| class.name == "Class")
+            {
+                let class = self.resolve_written_type_with_nullability(&reference.arguments[0]);
+                let id = self
+                    .checked
+                    .class_ref_types
+                    .iter()
+                    .position(|&t| t == class)
+                    .expect("the checker interned every Class<T> it type-checked")
+                    as u32;
+                return Type::of(Base::ClassRef(id));
+            }
+
             if reference.name == "Weak" {
                 let referent = self.resolve_written_type_with_nullability(&reference.arguments[0]);
                 let id = self
@@ -13468,6 +13522,13 @@ impl<'a> FunctionLowering<'a> {
             ast::Expr::Char(lit) => {
                 let id = self.module.intern_string(&lit.value);
                 self.emit(InstKind::ConstChar(id), IrType::Char, span)
+            }
+
+            ast::Expr::Path(ident) if self.checked.class_values.contains_key(&ident.span) => {
+                let id = self
+                    .module
+                    .intern_string(&self.checked.class_values[&ident.span]);
+                self.emit(InstKind::ConstString(id), IrType::String, span)
             }
 
             ast::Expr::Path(ident) => {
@@ -38374,6 +38435,45 @@ impl<'a> FunctionLowering<'a> {
         ))
     }
 
+    /// The identity of a class up to its first `|`, or what follows it. See
+    /// `CheckedProgram::class_values`.
+    fn lower_class_identity_part(&mut self, identity: Operand, rest: bool, span: Span) -> Operand {
+        let int = IrType::Int(IntWidth::I64);
+        let mark = self.module.intern_string("|");
+        let mark = self.emit(InstKind::ConstString(mark), IrType::String, span);
+        let mut call = |callee: &str, args: Vec<Operand>, ty: IrType| {
+            self.emit(
+                InstKind::Call {
+                    callee: callee.to_string(),
+                    args,
+                },
+                ty,
+                span,
+            )
+        };
+        let at = call("zirk_str_find", vec![identity, mark], int);
+        let end = call("zirk_str_length", vec![identity], int);
+        let (start, end) = if rest {
+            let one = self.const_int_at(1, int, span);
+            let after = InstKind::Binary {
+                op: BinaryOp::Add,
+                left: at,
+                right: one,
+            };
+            (self.emit(after, int, span), end)
+        } else {
+            (self.const_int_at(0, int, span), at)
+        };
+        self.emit(
+            InstKind::Call {
+                callee: "zirk_str_substring".to_string(),
+                args: vec![identity, start, end],
+            },
+            IrType::String,
+            span,
+        )
+    }
+
     /// `d.year` / `t.hour` / `dt.date` (`date-and-time-types`): the read-only
     /// component projections of the civil temporal types. `DateTime`'s own
     /// components compose the two primitives — its `year` is the date
@@ -38397,6 +38497,7 @@ impl<'a> FunctionLowering<'a> {
                 | Base::Date
                 | Base::Time
                 | Base::DateTime
+                | Base::ClassRef(_)
         ) {
             return None;
         }
@@ -38430,6 +38531,14 @@ impl<'a> FunctionLowering<'a> {
                 _ => None,
             },
             Base::TimeZone if member == "canonical_identifier" => Some(receiver),
+            Base::ClassRef(_) if matches!(member, "name" | "package_name") => {
+                let part = self.lower_class_identity_part(receiver, false, span);
+                if member == "name" {
+                    return Some(part);
+                }
+                let rest = self.lower_class_identity_part(receiver, true, span);
+                Some(self.lower_class_identity_part(rest, false, span))
+            }
             Base::Period if matches!(member, "years" | "months" | "weeks" | "days") => {
                 let index = match member {
                     "years" => 0,

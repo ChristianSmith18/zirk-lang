@@ -236,6 +236,9 @@ pub struct TypedDecoratorArgument {
     pub is_spread: bool,
     pub ty: Type,
     pub expression: Expr,
+    /// The identity of each class the argument names as a value, in order, as
+    /// [`crate::CheckedProgram::class_values`] writes it.
+    pub classes: Vec<String>,
     pub span: Span,
 }
 
@@ -274,6 +277,10 @@ pub struct MemberDecoratorArgument {
     pub type_name: String,
     pub value: String,
     pub values: Vec<String>,
+    /// The package of the class `value` names, empty for any other value.
+    pub package: String,
+    /// The same for each of `values`.
+    pub packages: Vec<String>,
     pub is_null: bool,
 }
 

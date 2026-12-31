@@ -19,6 +19,7 @@ examples, and advice on choosing a type, begin with
 | Collections | `Array<T>`, `Array<T, N>`, `List<T>`, `Map<K, V>`, `Set<T>`, `Deque<T>`, `Queue<T>`, `Stack<T>`, `PriorityQueue<T>`, `Range<T>` | bundled `std.collections` facade re-exports canonical built-in identities; Map/Set aggregate Hash/Equal coverage remains partial | empty where meaningful |
 | Callable | `Function(P...) => R`; `Fn(P...) => R` | signature-compatible callable identity with compiler-managed environment | no implicit default |
 | Product | `Tuple<T...>` | immutable heterogeneous value with constant `[N]` access | component defaults where explicitly constructed |
+| Class identity | `Class<T>` | names one class that is `T`, extends it or implements it; compared with `==` | no implicit default |
 | Managed observation | `Weak<T>` | non-owning managed reference; upgrades through `T?` | no implicit default |
 | Native memory | `Pointer<T>`, `NativeSlice<T>`, `NativeSliceMut<T>` | unsafe raw address or bounded dependent native view | null only for raw pointer |
 | Concurrency | `Job<T>`, `Channel<T>`, `Thread.run`; `Thread<T>` lifecycle specified | `Job<T>` is a one-consume branch handle; channels and managed callback execution are delivered | no implicit default |
