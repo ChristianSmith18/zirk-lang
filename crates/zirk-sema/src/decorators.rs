@@ -556,6 +556,15 @@ impl DecoratorPhasePayload {
     }
 }
 
+/// Whether a parameter takes the name of a class, or a list of them.
+pub fn takes_classes(ty: &zirk_ast::TypeRef) -> bool {
+    match (ty.name.as_str(), ty.arguments.as_slice()) {
+        ("Class", [_]) => true,
+        ("List" | "Array", [element]) => takes_classes(element),
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -685,14 +694,5 @@ mod tests {
                 .builder()
                 .permits(DecoratorBuildOperation::AddDescriptor)
         );
-    }
-}
-
-/// Whether a parameter takes the name of a class, or a list of them.
-pub fn takes_classes(ty: &zirk_ast::TypeRef) -> bool {
-    match (ty.name.as_str(), ty.arguments.as_slice()) {
-        ("Class", [_]) => true,
-        ("List" | "Array", [element]) => takes_classes(element),
-        _ => false,
     }
 }
