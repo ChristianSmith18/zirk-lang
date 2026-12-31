@@ -27,6 +27,11 @@
 - [ ] 4.3 Lower it as a value; verify passing, storing, and comparing in compiled programs, and in the interpreter if it supports classes.
 - [ ] 4.4 Document what it can and cannot do.
 
-## 5. Close
+## 5. Environment files
 
-- [ ] 5.1 Run the full suite and `openspec validate --strict`.
+- [ ] 5.1 Add `std.environment::file`; verify the default and the named file, precedence, permissions, the format, and that errors show no values.
+- [ ] 5.2 Document it.
+
+## 6. Close
+
+- [ ] 6.1 Run the full suite and `openspec validate --strict`.

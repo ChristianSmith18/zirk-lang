@@ -1,0 +1,173 @@
+package std.environment;
+
+import { Environment, EnvironmentError, EnvironmentParsable, SecretError, SecretString } from std.environment;
+import { File, FileError } from std.fs::fs;
+import { Path } from std.path::path;
+
+// `Syntax` carries the number of the line and nothing of its text, which may
+// hold a secret.
+share enum EnvFileError {
+    NotFound,
+    PermissionDenied,
+    InvalidEncoding,
+    TooLarge,
+    Syntax(line: Int32),
+    Platform,
+}
+
+// Variables of an environment file, behind those of the system: a variable of
+// the file is used only when the system does not have it.
+share class EnvFile {
+    private inmut values: Map<String, String>;
+
+    private construct(values: Map<String, String>) { this.values = values; }
+
+    // Reads `path`, or `.env` when it is not given. Only the default file may
+    // be absent.
+    static load(path: String? = null): Result<EnvFile, EnvFileError> {
+        return match File.read_text(Path(path ?? ".env"), 1048576) {
+            Ok(text) => EnvFile.parse(text);
+            Error(error) => match error {
+                FileError.NotFound => if path == null { EnvFile.parse("") } else {
+                    EnvFile.failed(EnvFileError.NotFound)
+                };
+                FileError.PermissionDenied => EnvFile.failed(EnvFileError.PermissionDenied);
+                FileError.Decoding => EnvFile.failed(EnvFileError.InvalidEncoding);
+                FileError.Limit => EnvFile.failed(EnvFileError.TooLarge);
+                _ => EnvFile.failed(EnvFileError.Platform);
+            };
+        };
+    }
+
+    get<T from EnvironmentParsable<T> = String>(name: String): Result<T, EnvironmentError> {
+        return match Environment.require(name) {
+            Ok(text) => EnvFile.converted<T>(text);
+            Error(error) => match error {
+                EnvironmentError.Missing => match this.values.get(name) {
+                    null => Error<T, EnvironmentError>(EnvironmentError.Missing);
+                    text => EnvFile.converted<T>(text);
+                };
+                _ => Error<T, EnvironmentError>(error);
+            };
+        };
+    }
+
+    contains(name: String): Result<Boolean, EnvironmentError> {
+        return match Environment.contains(name) {
+            Ok(found) => Ok(found || this.values.contains_key(name));
+            Error(error) => Error(error);
+        };
+    }
+
+    get_secret(name: String): Result<SecretString, SecretError> {
+        return match Environment.get_secret(name) {
+            Ok(secret) => Ok(secret);
+            Error(error) => match error {
+                SecretError.Missing => match this.values.get(name) {
+                    null => Error(SecretError.Missing);
+                    text => Ok(SecretString(text));
+                };
+                _ => Error(error);
+            };
+        };
+    }
+
+    #override to_string(): String { return "<environment file>"; }
+
+    private static failed(error: EnvFileError): Result<EnvFile, EnvFileError> {
+        return Error(error);
+    }
+
+    private static converted<T from EnvironmentParsable<T>>(text: String): Result<T, EnvironmentError> {
+        return match T.parse(text) {
+            Ok(value) => Ok<T, EnvironmentError>(value);
+            Error(_) => Error<T, EnvironmentError>(EnvironmentError.Parse);
+        };
+    }
+
+    private static parse(text: String): Result<EnvFile, EnvFileError> {
+        mut values: Map<String, String> = Map();
+        mut number: Int32 = 0;
+        for written in text.lines() {
+            number = number + 1;
+            // Some editors start a file with a byte order mark.
+            mut line = written.trim();
+            if number == 1 { line = line.replace("\u{FEFF}", "").trim(); }
+            if line == "" || line.starts_with("#") { continue; }
+            if line.starts_with("export ") { line = line.substring(7, line.length).trim(); }
+            inmut equals = line.find("=");
+            if equals == null { return EnvFile.failed(EnvFileError.Syntax(number)); }
+            inmut name = line.substring(0, equals).trim();
+            inmut value = EnvFile.value(line.substring(equals + 1, line.length).trim());
+            if value == null || !EnvFile.is_name(name) {
+                return EnvFile.failed(EnvFileError.Syntax(number));
+            }
+            values.set(name, value);
+        }
+        return Ok(EnvFile(values));
+    }
+
+    private static is_name(name: String): Boolean {
+        mut first = true;
+        for letter in name.chars() {
+            inmut word = letter == '_' || letter.is_ascii() && letter.is_alphabetic();
+            if !word && (first || !letter.is_ascii() || !letter.is_digit()) { return false; }
+            first = false;
+        }
+        return !first;
+    }
+
+    // The value of a line, or null when its quotes do not match.
+    private static value(written: String): String? {
+        inmut quoted = written.starts_with("\"") || written.starts_with("'");
+        inmut raw = written.starts_with("'");
+        mut value = "";
+        mut opened = false;
+        mut closed = false;
+        mut escaped = false;
+        mut spaced = true;
+        for letter in written.chars() {
+            if closed {
+                // Only a comment may follow the closing quote.
+                if letter == '#' && spaced { return value; }
+                if !letter.is_whitespace() { return null; }
+                spaced = true;
+                continue;
+            }
+            if !quoted {
+                if letter == '#' && spaced { break; }
+                spaced = letter.is_whitespace();
+                value = value + letter.to_string();
+                continue;
+            }
+            if !opened {
+                opened = true;
+                continue;
+            }
+            if escaped {
+                escaped = false;
+                value = value + match letter {
+                    'n' => "\n";
+                    'r' => "\r";
+                    't' => "\t";
+                    '"' => "\"";
+                    '\\' => "\\";
+                    _ => "\\" + letter.to_string();
+                };
+                continue;
+            }
+            if !raw && letter == '\\' {
+                escaped = true;
+                continue;
+            }
+            if letter == '"' && !raw || letter == '\'' && raw {
+                closed = true;
+                spaced = false;
+                continue;
+            }
+            value = value + letter.to_string();
+        }
+        if quoted && !closed { return null; }
+        return if quoted { value } else { value.trim() };
+    }
+}

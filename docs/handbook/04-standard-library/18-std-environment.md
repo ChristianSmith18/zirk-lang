@@ -131,6 +131,50 @@ inmut port = Env.get<Int32>(name:);
 
 `name:` means `name: name`; it does not perform positional name matching.
 
+## Environment files
+
+`EnvFile` reads variables from a file, for the machine of a developer or for a
+setting that changes with each environment:
+
+```zirk
+import { EnvFile } from std.environment::file;
+
+match EnvFile.load() {
+    Ok(settings) => {
+        inmut port = settings.get<Int32>("PORT") ?? 3000;
+        inmut database = settings.get("DATABASE_URL");
+    }
+    Error(error) => report_file_error(error);
+}
+```
+
+| API | Type |
+| --- | --- |
+| `EnvFile.load()` | `Result<EnvFile, EnvFileError>`; reads `.env` in the working directory |
+| `EnvFile.load(path)` | the same, from another file, such as `"production.env"` |
+| `settings.get<T>(name)` | `Result<T, EnvironmentError>`; `T` defaults to `String` |
+| `settings.contains(name)` | `Result<Boolean, EnvironmentError>` |
+| `settings.get_secret(name)` | `Result<SecretString, SecretError>` |
+
+- The system wins: the file is used only for a variable the system does not
+  have. When the program may not read that name, the answer is
+  `PermissionDenied`, even if the file has it.
+- `.env` may be absent, and then only the system answers. A file given by name
+  must exist: otherwise the result is `EnvFileError.NotFound`.
+- Loading a file does not load another one, and does not change the environment
+  of the process or of its children.
+- Reading the file needs `filesystem.read` for its path, and each variable
+  needs its usual permission.
+
+Each line is `NAME=value`. Blank lines, lines that start with `#`, and the word
+`export` before the name are ignored, and so is a ` #` comment after the value.
+Text in single quotes is taken as written; text in double quotes accepts `\n`,
+`\r`, `\t`, `\"`, and `\\`. A value takes one line, the last of two equal names
+is used, and `$NAME` is not replaced. A line that cannot be read gives
+`EnvFileError.Syntax(line)`, with its number and never its text.
+
+Keep files with secrets out of version control.
+
 ## Permissions and non-disclosure
 
 The manifest declares `environment.read`, `environment.list_names`, or

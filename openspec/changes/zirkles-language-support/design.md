@@ -20,3 +20,14 @@ Classes with type parameters are left out: `Class<Box<Int32>>` would need an ide
 It goes last because it crosses every stage of the compiler.
 
 The identity is the package and declared name of the class, lowered as constant text and compared by content. The numeric index of a class changes between separately compiled packages, so it cannot be the identity. The text itself is not reachable from the program.
+
+### Environment files
+`EnvFile.load()` reads `.env`, and `EnvFile.load("production.env")` reads that file and no other. The result is a value the program keeps: the environment of the process stays immutable, so two parts of a program cannot surprise each other.
+
+**The system wins.** Whoever deploys can change a setting without editing a file, and a forgotten `.env` cannot replace the settings of a server. The file is used only when the system says the variable is missing. If the permission is denied, the answer is the denial: falling back to the file would hide that the system may have another value.
+
+**A missing `.env` is not an error**, because servers normally have none. A file requested by name must exist. A file that exists but cannot be read, or is malformed, is always an error.
+
+**Format**: `NAME=value` per line, an optional `export`, blank lines, and `#` comments. Single quotes keep the text as it is; double quotes accept `\n`, `\r`, `\t`, `\"`, and `\\`. The last of two equal names wins. There is no expansion of `$NAME`: the text stays as written. A malformed line is reported by its number, never with its text.
+
+It lives in `std.environment::file`, not in `std.environment`, for the reason `std.json::stream` is apart: it is built on `std.fs`, and a program that only reads variables should not compile the file system library. `std.http` imports `std.environment`, so every web program would pay for it.
