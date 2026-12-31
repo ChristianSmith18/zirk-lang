@@ -30,6 +30,11 @@ const OUTPUT_DIR: &str = "build";
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    #[cfg(all(feature = "backend", unix))]
+    if args.first().map(String::as_str) == Some(zirk_cli::loaded::SUBCOMMAND) {
+        // The program takes over the first thread of this process.
+        std::process::exit(zirk_cli::loaded::run(&args[1..]));
+    }
     std::process::exit(zirk_cli::on_compiler_stack(|| dispatch(&args)));
 }
 
@@ -62,6 +67,7 @@ fn dispatch(args: &[String]) -> i32 {
         Some("build") => compile(&args[1..], Action::Build),
         #[cfg(feature = "backend")]
         Some("run") => compile(&args[1..], Action::Run),
+        Some("watch") => watch(&args[1..]),
 
         Some("--version" | "-V") => {
             println!("zirk {VERSION}");
@@ -1139,64 +1145,9 @@ fn compile(args: &[String], action: Action) -> i32 {
         );
     }
 
-    let directory_argument = files.first().is_some_and(|file| {
-        let path = std::path::Path::new(file);
-        path.is_dir() || path.file_name().is_some_and(|name| name == ".zkinit")
-    });
-    let pathless = files.is_empty() || (action == Action::Run && directory_argument);
-
-    if files.len() > 1 {
-        return fail(
-            codes::NOT_IMPLEMENTED,
-            "several source files were given",
-            "this version of the compiler processes a single file",
-            Some("multi-file projects with `.zkinit` arrive in Phase 6"),
-        );
-    }
-
-    let project_start = if let Some(file) = files.first() {
-        let path = std::path::Path::new(file);
-        if path.is_dir() || path.file_name().is_some_and(|name| name == ".zkinit") {
-            path
-        } else {
-            std::path::Path::new(".")
-        }
-    } else {
-        std::path::Path::new(".")
-    };
-    let path = if pathless {
-        let command = if action == Action::Run {
-            "zirk run"
-        } else {
-            "zirk build"
-        };
-        match frontend::project_manifest(command, project_start) {
-            Ok((manifest_path, zirk_cli::project::ProjectKind::Application)) => manifest_path,
-            Ok(_) => {
-                let verb = if action == Action::Run {
-                    "start"
-                } else {
-                    "build"
-                };
-                return fail(
-                    codes::INVALID_PROJECT,
-                    &format!("pathless `{command}` cannot {verb} a package project"),
-                    "a package has a reusable root, not an application entry",
-                    Some("provide an explicit source file to run within the package context"),
-                );
-            }
-            Err(diagnostic) => {
-                eprint!("{}", diagnostic.render_colored(color));
-                return 1;
-            }
-        }
-    } else {
-        let raw = std::path::Path::new(files[0]);
-        if raw.is_dir() || raw.file_name().is_some_and(|name| name == ".zkinit") {
-            raw.to_path_buf()
-        } else {
-            frontend::resolve_source_path(files[0].as_str())
-        }
+    let path = match source_path(&files, action == Action::Run, action_name(action), color) {
+        Ok(path) => path,
+        Err(code) => return code,
     };
 
     if action == Action::Build {
@@ -1300,6 +1251,114 @@ fn compile(args: &[String], action: Action) -> i32 {
         }
         Action::Run => start(&path, &executable, json, color),
     }
+}
+
+#[cfg(feature = "backend")]
+fn action_name(action: Action) -> &'static str {
+    match action {
+        Action::Build => "zirk build",
+        Action::Run => "zirk run",
+    }
+}
+
+/// The source or manifest that `files` name for `command`, which `starts` a
+/// program or only builds it. The error is the exit code, already explained.
+#[cfg(feature = "backend")]
+fn source_path(
+    files: &[&String],
+    starts: bool,
+    command: &str,
+    color: zirk_diagnostics::Color,
+) -> Result<PathBuf, i32> {
+    let directory_argument = files.first().is_some_and(|file| {
+        let path = std::path::Path::new(file);
+        path.is_dir() || path.file_name().is_some_and(|name| name == ".zkinit")
+    });
+    let pathless = files.is_empty() || (starts && directory_argument);
+
+    if files.len() > 1 {
+        return Err(fail(
+            codes::NOT_IMPLEMENTED,
+            "several source files were given",
+            "this version of the compiler processes a single file",
+            Some("multi-file projects with `.zkinit` arrive in Phase 6"),
+        ));
+    }
+
+    let project_start = if let Some(file) = files.first() {
+        let path = std::path::Path::new(file);
+        if path.is_dir() || path.file_name().is_some_and(|name| name == ".zkinit") {
+            path
+        } else {
+            std::path::Path::new(".")
+        }
+    } else {
+        std::path::Path::new(".")
+    };
+    Ok(if pathless {
+        match frontend::project_manifest(command, project_start) {
+            Ok((manifest_path, zirk_cli::project::ProjectKind::Application)) => manifest_path,
+            Ok(_) => {
+                let verb = if starts { "start" } else { "build" };
+                return Err(fail(
+                    codes::INVALID_PROJECT,
+                    &format!("pathless `{command}` cannot {verb} a package project"),
+                    "a package has a reusable root, not an application entry",
+                    Some("provide an explicit source file to run within the package context"),
+                ));
+            }
+            Err(diagnostic) => {
+                eprint!("{}", diagnostic.render_colored(color));
+                return Err(1);
+            }
+        }
+    } else {
+        let raw = std::path::Path::new(files[0]);
+        if raw.is_dir() || raw.file_name().is_some_and(|name| name == ".zkinit") {
+            raw.to_path_buf()
+        } else {
+            frontend::resolve_source_path(files[0].as_str())
+        }
+    })
+}
+
+/// Builds a program again on every change, and runs the last one that built.
+#[cfg(all(feature = "backend", unix))]
+fn watch(args: &[String]) -> i32 {
+    let color = frontend::resolve_color(color_choice(args).as_deref());
+    let mut files = Vec::new();
+    for argument in args {
+        if !argument.starts_with("--") {
+            files.push(argument);
+        } else if argument != "--json" && !argument.starts_with("--color=") {
+            return fail(
+                codes::INVALID_USAGE,
+                &format!(
+                    "unknown option for `zirk watch`: `{}`",
+                    escape_display(argument)
+                ),
+                "it takes the project or a source file, `--json` and `--color=<choice>`",
+                Some("use `zirk run` for a release build or one with debug information"),
+            );
+        }
+    }
+    let path = match source_path(&files, true, "zirk watch", color) {
+        Ok(path) => path,
+        Err(code) => return code,
+    };
+    let json = args.iter().any(|argument| argument == "--json");
+    zirk_cli::watch::run(&path, std::path::Path::new(OUTPUT_DIR), json, color)
+}
+
+/// A program is replaced with Unix signals.
+#[cfg(not(all(feature = "backend", unix)))]
+fn watch(_args: &[String]) -> i32 {
+    fail(
+        codes::NOT_IMPLEMENTED,
+        "`zirk watch` is not available in this build",
+        "it needs the compiler backend and a Unix host",
+        None,
+    )
 }
 
 /// Starts the program built from `path` with the permissions it has now.
@@ -1675,6 +1734,7 @@ fn help() {
         println!("      --release      optimize the generated code");
         println!("  run [file]         compile and run");
         println!("      --release      optimize the generated code");
+        println!("  watch [file]       run, and start again on every change");
     }
     println!("  new <name>         create an application with a test");
     println!("  add <package>      add a dependency and lock it (--dev)");

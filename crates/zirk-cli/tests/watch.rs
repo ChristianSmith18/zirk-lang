@@ -1,0 +1,179 @@
+//! `zirk watch` runs the last version that built, and nothing it left behind.
+
+#![cfg(all(feature = "backend", unix))]
+
+use std::io::{BufRead, BufReader, Read};
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{Receiver, channel};
+use std::time::{Duration, Instant};
+
+const PATIENCE: Duration = Duration::from_secs(120);
+
+struct Session {
+    directory: PathBuf,
+    child: Child,
+    lines: Receiver<String>,
+}
+
+impl Session {
+    fn start(name: &str, program: &str) -> Self {
+        let directory =
+            std::env::temp_dir().join(format!("zirk-watch-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).expect("create");
+        std::fs::write(directory.join("program.zrk"), program).expect("write");
+        let mut child = Command::new(env!("CARGO_BIN_EXE_zirk"))
+            .args(["watch", "program.zrk"])
+            .current_dir(&directory)
+            .env("HOME", &directory)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("start zirk watch");
+        let (send, lines) = channel();
+        let streams: [Box<dyn Read + Send>; 2] = [
+            Box::new(child.stdout.take().expect("stdout")),
+            Box::new(child.stderr.take().expect("stderr")),
+        ];
+        for stream in streams {
+            let send = send.clone();
+            std::thread::spawn(move || {
+                for line in BufReader::new(stream).lines().map_while(Result::ok) {
+                    let _ = send.send(line);
+                }
+            });
+        }
+        Self {
+            directory,
+            child,
+            lines,
+        }
+    }
+
+    fn write(&self, program: &str) {
+        std::fs::write(self.directory.join("program.zrk"), program).expect("write");
+    }
+
+    /// The lines up to the first one that contains `text`.
+    fn wait_for(&self, text: &str) -> Vec<String> {
+        let start = Instant::now();
+        let mut seen = Vec::new();
+        while let Ok(line) = self
+            .lines
+            .recv_timeout(PATIENCE.saturating_sub(start.elapsed()))
+        {
+            let found = line.contains(text);
+            seen.push(line);
+            if found {
+                return seen;
+            }
+        }
+        panic!("`{text}` did not appear in {seen:#?}");
+    }
+
+    fn interrupt(&mut self) -> Option<i32> {
+        // SAFETY: the child is not waited for yet, so its number is its own.
+        unsafe { libc::kill(self.child.id() as libc::pid_t, libc::SIGINT) };
+        let start = Instant::now();
+        while start.elapsed() < PATIENCE {
+            if let Some(status) = self.child.try_wait().expect("wait") {
+                return status.code();
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("zirk watch did not end");
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = std::fs::remove_dir_all(&self.directory);
+    }
+}
+
+fn says(text: &str) -> String {
+    format!("import {{ println }} from std.io::stdout;\nprintln(\"{text}\");\n")
+}
+
+#[test]
+fn a_change_runs_the_new_program() {
+    let mut session = Session::start("change", &says("first"));
+    session.wait_for("first");
+    session.wait_for("the program ended");
+    session.write(&says("second"));
+    session.wait_for("second");
+    assert_eq!(session.interrupt(), Some(130));
+}
+
+#[test]
+fn a_mistake_is_reported_until_it_is_corrected() {
+    let mut session = Session::start("mistake", &says("first"));
+    session.wait_for("the program ended");
+    session.write("println(;\n");
+    session.wait_for("the build failed");
+    session.write(&says("corrected"));
+    session.wait_for("corrected");
+    session.interrupt();
+}
+
+#[test]
+fn saving_the_same_text_builds_nothing() {
+    let mut session = Session::start("same", &says("first"));
+    session.wait_for("the program ended");
+    session.write(&says("first"));
+    std::thread::sleep(Duration::from_millis(300));
+    session.write(&says("second"));
+    let seen = session.wait_for("second");
+    assert!(!seen.iter().any(|line| line == "first"), "{seen:#?}");
+    session.interrupt();
+}
+
+/// Errors cross the runtime, recursion reaches the limit of the stack, and
+/// tasks and objects behave as in an executable.
+#[test]
+fn a_loaded_program_does_what_an_executable_does() {
+    for name in ["recursion_levels", "task_stack_large_frames"] {
+        let source = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/corpus/valid")
+            .join(name)
+            .with_extension("zrk");
+        let program = std::fs::read_to_string(source).expect("read");
+        let mut session = Session::start(name, &program);
+        let mut loaded = session.wait_for("the program ended");
+        loaded.retain(|line| !line.starts_with("zirk watch:"));
+        session.interrupt();
+        let output = Command::new(env!("CARGO_BIN_EXE_zirk"))
+            .args(["run", "program.zrk"])
+            .current_dir(&session.directory)
+            .env("HOME", &session.directory)
+            .output()
+            .expect("run zirk");
+        let expected = String::from_utf8_lossy(&output.stdout);
+        assert!(!loaded.is_empty());
+        assert_eq!(loaded, expected.lines().collect::<Vec<_>>(), "{name}");
+    }
+}
+
+#[test]
+fn an_operation_without_permission_is_refused() {
+    let program = "import { File } from std.fs::fs;
+import { Path } from std.path::path;
+import { println } from std.io::stdout;
+
+match File.read_text(Path.of(\"program.zrk\"), 4096) {
+    Error(error) => println(\"refused\");
+    Ok(text) => println(text);
+}
+";
+    let mut session = Session::start("refused", program);
+    let seen = session.wait_for("refused");
+    assert!(
+        !seen.iter().any(|line| line.contains("import")),
+        "{seen:#?}"
+    );
+    session.interrupt();
+}

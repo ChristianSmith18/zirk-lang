@@ -52,6 +52,8 @@ pub mod bench_command;
 pub mod driver;
 #[cfg(feature = "backend")]
 mod link_needs;
+#[cfg(all(feature = "backend", unix))]
+pub mod loaded;
 #[cfg(feature = "backend")]
 mod precompiled;
 #[cfg(feature = "backend")]
@@ -64,6 +66,8 @@ pub mod test_command;
 mod test_report;
 #[cfg(all(feature = "backend", unix))]
 mod test_snapshot;
+#[cfg(all(feature = "backend", unix))]
+pub mod watch;
 
 /// Stack for a thread that compiles. What walks a program is recursive, and
 /// this holds a chain of `zirk_parser::MAX_CHAIN_LINKS` operators, in an

@@ -299,7 +299,7 @@ fn callable_dispatch_signature<'ctx>(
 
 /// Translates an IR module into an LLVM module.
 pub fn emit<'ctx>(context: &'ctx Context, module: &ir::Module, name: &str) -> LlvmModule<'ctx> {
-    emit_inner(context, module, name, None, false, false)
+    emit_inner(context, module, name, None, false, false, false)
 }
 
 /// Translates an IR module into LLVM IR and attaches source-level DWARF data.
@@ -313,7 +313,7 @@ pub fn emit_with_sources<'ctx>(
     name: &str,
     sources: &SourceMap,
 ) -> LlvmModule<'ctx> {
-    emit_inner(context, module, name, Some(sources), false, false)
+    emit_inner(context, module, name, Some(sources), false, false, false)
 }
 
 /// [`emit`], for a module the optimizer will run over: functions that recurse
@@ -324,7 +324,16 @@ pub(crate) fn emit_for_optimization<'ctx>(
     name: &str,
     optimized: bool,
 ) -> LlvmModule<'ctx> {
-    emit_inner(context, module, name, None, true, optimized)
+    emit_inner(context, module, name, None, true, optimized, false)
+}
+
+/// [`emit`], for code that a running process loads instead of a linker.
+pub(crate) fn emit_for_loading<'ctx>(
+    context: &'ctx Context,
+    module: &ir::Module,
+    name: &str,
+) -> LlvmModule<'ctx> {
+    emit_inner(context, module, name, None, false, false, true)
 }
 
 fn emit_inner<'ctx>(
@@ -334,6 +343,7 @@ fn emit_inner<'ctx>(
     sources: Option<&SourceMap>,
     pass_stack_limits: bool,
     optimized: bool,
+    loaded: bool,
 ) -> LlvmModule<'ctx> {
     let llvm = context.create_module(name);
     if sources.is_some() {
@@ -346,7 +356,7 @@ fn emit_inner<'ctx>(
     let builder = context.create_builder();
     let debug = sources.map(|sources| DebugContext::new(context, &llvm, sources));
 
-    let runtime = runtime::declare(context, &llvm);
+    let runtime = runtime::declare(context, &llvm, loaded);
 
     // Every function is declared before any body is emitted, so a call can
     // reference a function defined further down the file.
@@ -21098,8 +21108,8 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
     fn stack_exhausted(&self) -> IntValue<'ctx> {
         let probe = self.entry_alloca(self.context.i8_type(), "stack_probe");
         let word = self.context.i64_type();
-        let cell = self.runtime.stack_limit.as_pointer_value();
-        let limit = self.current_stack_limit();
+        let cell = self.stack_limit_cell();
+        let limit = self.stack_limit_in(cell);
         let address = self
             .builder
             .build_ptr_to_int(probe, word, "frame_address")
@@ -21114,8 +21124,25 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
     /// The limit of the running stack: handed down by the caller, or read from
     /// this thread's copy.
     fn current_stack_limit(&self) -> IntValue<'ctx> {
+        self.stack_limit
+            .unwrap_or_else(|| self.stack_limit_in(self.stack_limit_cell()))
+    }
+
+    fn stack_limit_cell(&self) -> PointerValue<'ctx> {
+        match self.runtime.stack_limit {
+            runtime::StackLimit::InModule(cell) => cell.as_pointer_value(),
+            runtime::StackLimit::InRuntime(find) => self
+                .builder
+                .build_call(find, &[], "stack_limit_cell")
+                .expect("ask for the stack limit")
+                .try_as_basic_value()
+                .unwrap_basic()
+                .into_pointer_value(),
+        }
+    }
+
+    fn stack_limit_in(&self, cell: PointerValue<'ctx>) -> IntValue<'ctx> {
         self.stack_limit.unwrap_or_else(|| {
-            let cell = self.runtime.stack_limit.as_pointer_value();
             self.builder
                 .build_load(self.context.i64_type(), cell, "stack_limit")
                 .expect("read the stack limit")

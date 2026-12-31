@@ -57,7 +57,9 @@ Each stage is useful alone, is measured before the next one starts, and can be t
 ## Decisions
 
 ### Reachable functions
-Lowering already yields every function. Before generating, a walk from the entry point follows calls, function values, and the tables of each class and contract. A table counts as used when its class is created or named in reachable code. When in doubt the function stays: a function left over costs time, and one left out would not link, so a mistake is an error at build time and never a wrong program. Precompiled packages keep what they export.
+The driver tells the generator which symbols other objects of the program call. LLVM then drops what neither they nor the entry reach, before any machine code is made. It decides from the emitted code, where a table or a stored address counts as a use like a call does, so nothing about contracts, closures, or generated routes has to be repeated here. Emitting that code first costs 4 % of the time.
+
+Checking comes before, so a mistake in unused code is still reported. A build with debug information keeps every function, for breakpoints.
 
 ### Reusing generated code
 The functions are divided into groups by the file they come from. Each group becomes its own object. The key of an object is the digest of the exact input of LLVM for that group, with the target, the options, and the compiler. Building that input takes 4 % of the time; machine code takes 35 %. Since the key is the whole input, a stale object cannot be taken for a current one.
@@ -93,4 +95,4 @@ Calls between functions of the user go through a table, only under `zirk watch`.
 An object made with the old layout is never given to code that expects the new one. In a Zirkles server, editing a handler is the first case. Adding a route changes the generated table of routes, which is a function, so it is meant to be the first case too; this needs a trial.
 
 ### Permissions
-Restarting creates a new program, and today a `y` ends with the program. With stage 5 the program does not end, but its code changes. The proposal is that, inside one `zirk watch`, an answer remains valid for the same operation asked by the same package, until `watch` closes. An operation not asked before is always asked, and nothing is saved. This widens what a `y` means: code edited after the answer runs with it. It is not implemented without the owner's approval.
+`zirk watch` asks and remembers as `zirk run` does. Under `zirk run` an answer is already saved for the package, in the signed store of the user, so a restart does not ask again, and no rule changes. An operation not asked before is always asked. The rule that a `y` lasts until the program ends is for an executable opened directly, which `watch` never does.

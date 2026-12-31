@@ -1,0 +1,458 @@
+//! `zirk watch`: builds a program on every change and runs the last one that
+//! built.
+//!
+//! The files are looked at many times each second instead of asking the system
+//! to report changes: a build reads few files, looking at them costs a
+//! fraction of a millisecond, and it works the same however an editor saves.
+
+use std::collections::BTreeMap;
+use std::os::unix::fs::MetadataExt;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use zirk_diagnostics::Color;
+use zirk_runtime_core::display::escape_display;
+
+use crate::project::{self, Capability, ProjectManifest};
+use crate::reuse::Input;
+use crate::{approvals, driver, frontend, loaded};
+
+const LOOK_EVERY: Duration = Duration::from_millis(15);
+/// An editor may write a file in several steps.
+const SETTLED_AFTER: Duration = Duration::from_millis(5);
+/// How long a program has to finish its work before it is ended.
+const TIME_TO_END: Duration = Duration::from_secs(5);
+/// Files of a directory that are looked at after a build that failed.
+const MOST_FILES: usize = 20_000;
+
+/// Watches the program at `path` until the user interrupts it.
+pub fn run(path: &Path, output_dir: &Path, json: bool, color: Color) -> i32 {
+    let Some(interruptions) = Interruptions::listen() else {
+        eprintln!("ERROR: could not listen to the signals of this process");
+        return 1;
+    };
+    let library = if loaded::supported() {
+        match loaded::runtime_library() {
+            Ok(library) => Some(library),
+            Err(diagnostic) => {
+                eprint!("{}", diagnostic.render_colored(color));
+                return 1;
+            }
+        }
+    } else {
+        None
+    };
+    let terminal = Terminal::now();
+    let mut program = Program::default();
+    let mut files = Files::new(path);
+    let mut changed: Option<PathBuf> = None;
+    loop {
+        let start = Instant::now();
+        files.look_before_building();
+        // A mistake of the compiler must not end the session.
+        let compilation = std::panic::catch_unwind(|| match &library {
+            Some(_) => driver::compile_for_loading(path, output_dir),
+            None => driver::compile(path, output_dir),
+        });
+        let Ok(compilation) = compilation else {
+            say("the compiler failed; waiting for a change");
+            match files.wait(&mut program, &interruptions, &terminal) {
+                Some(file) => changed = Some(file),
+                None => return end(program, &interruptions, &terminal),
+            }
+            continue;
+        };
+        if !compilation.sink.is_empty() {
+            eprint!("{}", frontend::render(&compilation.sink, json, color));
+        }
+        let built = compilation.executable.is_some() || !compilation.objects.is_empty();
+        if built {
+            files.built_from(&compilation.inputs);
+        }
+        if interruptions.count() > 0 {
+            return end(program, &interruptions, &terminal);
+        }
+        // What was just built may be old already: then only the next one runs.
+        if built && !files.look().is_empty() {
+            continue;
+        }
+        if built {
+            let command = match (&library, &compilation.executable) {
+                (Some(library), _) => load_command(library, &compilation.objects, path, json),
+                (None, Some(executable)) => launch_command(executable, path, json),
+                (None, None) => Err("the build left no program".to_owned()),
+            };
+            program.end(&interruptions, &terminal);
+            match command.and_then(|mut command| command.spawn().map_err(|e| e.to_string())) {
+                Ok(child) => {
+                    let took = start.elapsed().as_secs_f64();
+                    match &changed {
+                        Some(file) => {
+                            say(&format!("{} changed, ready in {took:.2} s", shown(file)));
+                        }
+                        None => say(&format!("ready in {took:.2} s, watching for changes")),
+                    }
+                    program.child = Some(child);
+                }
+                Err(error) => say(&format!("could not start the program: {error}")),
+            }
+        } else if program.child.is_some() {
+            say("the build failed; the previous version keeps running");
+        } else {
+            say("the build failed; waiting for a change");
+        }
+        match files.wait(&mut program, &interruptions, &terminal) {
+            Some(file) => changed = Some(file),
+            None => return end(program, &interruptions, &terminal),
+        }
+    }
+}
+
+fn end(mut program: Program, interruptions: &Interruptions, terminal: &Terminal) -> i32 {
+    program.end(interruptions, terminal);
+    130
+}
+
+/// The messages of `watch` go where the errors go, apart from the output of
+/// the program.
+fn say(message: &str) {
+    eprintln!("zirk watch: {message}");
+}
+
+fn shown(path: &Path) -> String {
+    let directory = std::env::current_dir().and_then(|directory| directory.canonicalize());
+    let relative = directory
+        .ok()
+        .and_then(|directory| path.strip_prefix(directory).ok());
+    escape_display(&relative.unwrap_or(path).display().to_string()).into_owned()
+}
+
+/// `executable` with the permissions the program at `path` has now, as
+/// `zirk run` starts it.
+fn launch_command(executable: &Path, path: &Path, json: bool) -> Result<Command, String> {
+    let grant = approvals::runtime_token_for_path(path).map_err(|error| error.to_string())?;
+    let environment =
+        approvals::runtime_environment_for_path(path).map_err(|error| error.to_string())?;
+    let mut command = driver::runtime_command(executable, grant.as_deref(), environment.as_ref());
+    if json {
+        command.env("ZIRK_RUNTIME_DIAGNOSTIC_JSON", "1");
+    }
+    Ok(command)
+}
+
+fn load_command(
+    library: &Path,
+    objects: &[PathBuf],
+    path: &Path,
+    json: bool,
+) -> Result<Command, String> {
+    let compiler = std::env::current_exe().map_err(|error| error.to_string())?;
+    let mut command = launch_command(&compiler, path, json)?;
+    let name = objects
+        .first()
+        .map(|object| object.with_extension(""))
+        .unwrap_or_default();
+    command
+        .arg0(name)
+        .args(loaded::arguments(library, objects).map_err(|error| error.to_string())?);
+    Ok(command)
+}
+
+/// The program that is running, if any.
+#[derive(Default)]
+struct Program {
+    child: Option<Child>,
+}
+
+impl Program {
+    /// Notices a program that ended by itself.
+    fn check(&mut self, terminal: &Terminal) {
+        let Some(child) = &mut self.child else { return };
+        let Ok(Some(status)) = child.try_wait() else {
+            return;
+        };
+        self.child = None;
+        terminal.restore();
+        if !status.success() {
+            say(&format!("the program ended with {status}"));
+        } else {
+            say("the program ended; waiting for a change");
+        }
+    }
+
+    /// Asks the program to end, and ends it if it does not or if the user
+    /// insists.
+    fn end(&mut self, interruptions: &Interruptions, terminal: &Terminal) {
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
+        let patience = interruptions.count().max(1);
+        let asked = Instant::now();
+        // SAFETY: the child is not waited for yet, so its number is its own.
+        unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
+        while let Ok(None) = child.try_wait() {
+            if asked.elapsed() > TIME_TO_END || interruptions.count() > patience {
+                let _ = child.kill();
+                let _ = child.wait();
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        terminal.restore();
+    }
+}
+
+/// How many times the user or the system asked this process to end.
+struct Interruptions(Arc<AtomicUsize>);
+
+impl Interruptions {
+    fn listen() -> Option<Self> {
+        let count = Arc::new(AtomicUsize::new(0));
+        for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+            let count = Arc::clone(&count);
+            // SAFETY: the action only adds to an atomic number.
+            unsafe {
+                signal_hook::low_level::register(signal, move || {
+                    count.fetch_add(1, Ordering::Relaxed);
+                })
+            }
+            .ok()?;
+        }
+        Some(Self(count))
+    }
+
+    fn count(&self) -> usize {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
+/// The settings of the terminal before any program ran. One that is ended may
+/// leave it without echo, or worse.
+struct Terminal(Option<libc::termios>);
+
+impl Terminal {
+    fn now() -> Self {
+        // SAFETY: the structure is only read once the call has filled it.
+        unsafe {
+            let mut settings = std::mem::zeroed();
+            Self((libc::tcgetattr(0, &mut settings) == 0).then_some(settings))
+        }
+    }
+
+    fn restore(&self) {
+        if let Some(settings) = &self.0 {
+            // SAFETY: these are the settings the terminal reported.
+            unsafe { libc::tcsetattr(0, libc::TCSANOW, settings) };
+        }
+    }
+}
+
+/// Tells whether a file was written without reading it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Stamp([i64; 6]);
+
+impl Stamp {
+    fn of(path: &Path) -> Option<Self> {
+        let metadata = std::fs::metadata(path).ok()?;
+        Some(Self([
+            metadata.ino() as i64,
+            metadata.len() as i64,
+            metadata.mtime(),
+            metadata.mtime_nsec(),
+            metadata.ctime(),
+            metadata.ctime_nsec(),
+        ]))
+    }
+}
+
+struct Seen {
+    stamp: Option<Stamp>,
+    content: Option<Input>,
+}
+
+/// The files whose change makes another build.
+struct Files {
+    root: PathBuf,
+    manifest: PathBuf,
+    project: Option<ProjectManifest>,
+    seen: BTreeMap<PathBuf, Seen>,
+    /// What the last program that built was made from.
+    last_good: Vec<PathBuf>,
+}
+
+impl Files {
+    fn new(path: &Path) -> Self {
+        let source = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        let manifest = project::discover(path).unwrap_or_else(|| {
+            let directory = if source.is_dir() {
+                source.as_path()
+            } else {
+                source.parent().unwrap_or(&source)
+            };
+            directory.join(".zkinit")
+        });
+        Self {
+            root: manifest.parent().unwrap_or(&source).to_path_buf(),
+            project: None,
+            seen: BTreeMap::new(),
+            last_good: vec![source],
+            manifest,
+        }
+    }
+
+    /// A build that fails does not tell what it read, so until one succeeds
+    /// every source of the project counts.
+    fn look_before_building(&mut self) {
+        self.seen.clear();
+        self.project = project::read_manifest(&self.manifest).ok();
+        let mut paths = self.last_good.clone();
+        paths.extend([self.manifest.clone(), self.lockfile()]);
+        sources_within(&self.root, &mut paths);
+        for path in paths {
+            self.see(path);
+        }
+    }
+
+    fn see(&mut self, path: PathBuf) {
+        // The stamp goes first: a change in between is seen later.
+        let stamp = Stamp::of(&path);
+        let content = Input::read(&path);
+        self.seen.insert(path, Seen { stamp, content });
+    }
+
+    fn lockfile(&self) -> PathBuf {
+        self.manifest.with_file_name("zirk.lock")
+    }
+
+    /// Only the files of a successful build count from here on, as that build
+    /// read them.
+    fn built_from(&mut self, inputs: &[Input]) {
+        let mut seen = std::mem::take(&mut self.seen);
+        self.last_good = inputs
+            .iter()
+            .map(|input| input.path().to_path_buf())
+            .collect();
+        for path in [self.manifest.clone(), self.lockfile()] {
+            if let Some(file) = seen.remove(&path) {
+                self.seen.insert(path, file);
+            }
+        }
+        for input in inputs {
+            let path = input.path().to_path_buf();
+            let stamp = Stamp::of(&path).filter(|_| input.is_current());
+            let content = Some(input.clone());
+            self.seen.insert(path, Seen { stamp, content });
+        }
+    }
+
+    /// The files that are not as they were.
+    fn look(&mut self) -> Vec<PathBuf> {
+        let mut changed = Vec::new();
+        for (path, seen) in &mut self.seen {
+            let stamp = Stamp::of(path);
+            if stamp == seen.stamp {
+                continue;
+            }
+            // Saved without changing it, or touched.
+            if seen.content.as_ref().is_some_and(Input::is_current) {
+                seen.stamp = stamp;
+                continue;
+            }
+            changed.push(path.clone());
+        }
+        if changed == [self.manifest.clone()] && self.only_approved() {
+            self.see(self.manifest.clone());
+            changed.clear();
+        }
+        changed
+    }
+
+    /// Whether the manifest only gained requirements, which the program does
+    /// by itself when the user approves an operation.
+    fn only_approved(&mut self) -> bool {
+        let Ok(now) = project::read_manifest(&self.manifest) else {
+            return false;
+        };
+        let gained = match &self.project {
+            Some(before) => {
+                before.requires.is_subset(&now.requires)
+                    && without_requires(before) == without_requires(&now)
+            }
+            // A script that belonged to no project has one from then on.
+            None => !now.requires.is_empty(),
+        };
+        if gained {
+            self.project = Some(now);
+        }
+        gained
+    }
+
+    /// Waits for a change and returns one of the files, or `None` when the
+    /// user interrupts.
+    fn wait(
+        &mut self,
+        program: &mut Program,
+        interruptions: &Interruptions,
+        terminal: &Terminal,
+    ) -> Option<PathBuf> {
+        loop {
+            if interruptions.count() > 0 {
+                return None;
+            }
+            program.check(terminal);
+            if let Some(file) = self.look().into_iter().next() {
+                let mut last = Stamp::of(&file);
+                loop {
+                    std::thread::sleep(SETTLED_AFTER);
+                    let now = Stamp::of(&file);
+                    if now == last && now.is_some() || interruptions.count() > 0 {
+                        break;
+                    }
+                    if now.is_none() && last.is_none() {
+                        break;
+                    }
+                    last = now;
+                }
+                return Some(file);
+            }
+            std::thread::sleep(LOOK_EVERY);
+        }
+    }
+}
+
+fn without_requires(manifest: &ProjectManifest) -> String {
+    let mut manifest = manifest.clone();
+    manifest.requires = std::collections::BTreeSet::<Capability>::new();
+    project::format_manifest(&manifest)
+}
+
+fn sources_within(root: &Path, paths: &mut Vec<PathBuf>) {
+    let mut directories = vec![root.to_path_buf()];
+    let mut entries_left = MOST_FILES;
+    while let Some(directory) = directories.pop() {
+        let Ok(entries) = std::fs::read_dir(&directory) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            entries_left = entries_left.saturating_sub(1);
+            if entries_left == 0 {
+                return;
+            }
+            let name = entry.file_name();
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir() {
+                if !name.to_string_lossy().starts_with('.') && name != "build" {
+                    directories.push(entry.path());
+                }
+            } else if Path::new(&name).extension().is_some_and(|end| end == "zrk") {
+                paths.push(entry.path());
+            }
+        }
+    }
+}

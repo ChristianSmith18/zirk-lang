@@ -11,7 +11,7 @@ After a one-line change, `zirk run` on a small Zirkles server takes 1.8 seconds.
 - With an HTTP server, a restart lets the requests in progress finish.
 - In the last stage, a change inside functions is applied to the running program, which keeps its memory and connections. Other changes restart it.
 
-**Needs the owner's decision:** whether a `y` given to a permission question is valid for every restart while `zirk watch` stays open. Until it is approved, each restart asks as `zirk run` does.
+The owner approved the plan on 31 December 2026. Permissions keep the rules of `zirk run`.
 
 ## Capabilities
 

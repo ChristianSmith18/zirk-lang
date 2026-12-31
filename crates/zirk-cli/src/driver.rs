@@ -13,7 +13,8 @@ use std::process::Command;
 use std::process::ExitStatus;
 pub use zirk_codegen_llvm::CodegenOptimizationLevel;
 use zirk_codegen_llvm::{
-    compile_to_object, compile_to_object_with_debug_info, compile_to_object_with_optimization,
+    compile_to_object, compile_to_object_for_loading, compile_to_object_with_debug_info,
+    compile_to_object_with_optimization,
 };
 use zirk_diagnostics::{Diagnostic, DiagnosticSink};
 
@@ -34,6 +35,18 @@ pub struct Compilation {
     pub sink: DiagnosticSink,
     /// The files of the user that were loaded, as they were read.
     pub inputs: Vec<crate::reuse::Input>,
+    /// What [`compile_for_loading`] made instead of an executable.
+    pub objects: Vec<PathBuf>,
+}
+
+/// What a compilation ends with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Product {
+    Executable,
+    /// An executable with source-level DWARF.
+    Debuggable,
+    /// Objects for a running process to load.
+    Objects,
 }
 
 impl Compilation {
@@ -42,6 +55,7 @@ impl Compilation {
             executable: None,
             sink,
             inputs: Vec::new(),
+            objects: Vec::new(),
         }
     }
 }
@@ -59,7 +73,7 @@ pub fn compile_editing(
     optimization: CodegenOptimizationLevel,
     edit: crate::frontend::ProgramEdit<'_>,
 ) -> Compilation {
-    compile_internal(path, output_dir, optimization, false, edit)
+    compile_internal(path, output_dir, optimization, Product::Executable, edit)
 }
 
 /// Compiles a source file at an explicit optimization level. `--release`
@@ -69,7 +83,24 @@ pub fn compile_with_optimization(
     output_dir: &Path,
     optimization: CodegenOptimizationLevel,
 ) -> Compilation {
-    compile_internal(path, output_dir, optimization, false, &|_, _| {})
+    compile_internal(
+        path,
+        output_dir,
+        optimization,
+        Product::Executable,
+        &|_, _| {},
+    )
+}
+
+/// Compiles a source file into objects for [`crate::loaded`] to run.
+pub fn compile_for_loading(path: &Path, output_dir: &Path) -> Compilation {
+    compile_internal(
+        path,
+        output_dir,
+        CodegenOptimizationLevel::None,
+        Product::Objects,
+        &|_, _| {},
+    )
 }
 
 /// Compiles a native executable with source-level DWARF for native debugging.
@@ -78,16 +109,23 @@ pub fn compile_with_debug_info(
     output_dir: &Path,
     optimization: CodegenOptimizationLevel,
 ) -> Compilation {
-    compile_internal(path, output_dir, optimization, true, &|_, _| {})
+    compile_internal(
+        path,
+        output_dir,
+        optimization,
+        Product::Debuggable,
+        &|_, _| {},
+    )
 }
 
 fn compile_internal(
     path: &Path,
     output_dir: &Path,
     optimization: CodegenOptimizationLevel,
-    debug_info: bool,
+    product: Product,
     edit: crate::frontend::ProgramEdit<'_>,
 ) -> Compilation {
+    let debug_info = product == Product::Debuggable;
     let mut sink = DiagnosticSink::new();
 
     let Some(crate::frontend::FrontendResult {
@@ -272,6 +310,8 @@ fn compile_internal(
 
     let emission = if debug_info {
         compile_to_object_with_debug_info(&ir, &stem, &sources, &object, optimization)
+    } else if product == Product::Objects {
+        compile_to_object_for_loading(&ir, &stem, &object)
     } else if optimization == CodegenOptimizationLevel::None {
         compile_to_object(&ir, &stem, &object)
     } else {
@@ -289,7 +329,9 @@ fn compile_internal(
             package.object_stem,
             object_extension()
         ));
-        let emission = if optimization == CodegenOptimizationLevel::None {
+        let emission = if product == Product::Objects {
+            compile_to_object_for_loading(&package.module, &package.object_stem, &package_object)
+        } else if optimization == CodegenOptimizationLevel::None {
             compile_to_object(&package.module, &package.object_stem, &package_object)
         } else {
             compile_to_object_with_optimization(
@@ -306,6 +348,14 @@ fn compile_internal(
         link_objects.push(package_object);
     }
 
+    if product == Product::Objects {
+        return Compilation {
+            executable: None,
+            sink,
+            inputs,
+            objects: link_objects,
+        };
+    }
     if let Err(diagnostic) = link(&link_objects, &executable, debug_info) {
         sink.emit(*diagnostic);
         return Compilation::failed(sink);
@@ -334,6 +384,7 @@ fn compile_internal(
         executable: Some(executable),
         sink,
         inputs,
+        objects: Vec::new(),
     }
 }
 
@@ -1165,7 +1216,7 @@ fn wire_portable_package_dependencies(packages: &mut [PortablePackageLink]) -> R
     Ok(())
 }
 
-fn linker_help() -> &'static str {
+pub(crate) fn linker_help() -> &'static str {
     if cfg!(target_os = "macos") {
         "run `xcode-select --install` to install the Command Line Tools, which provide the Apple clang and macOS SDK that native builds need"
     } else {
@@ -1246,7 +1297,7 @@ fn strip_debug_info_args() -> &'static [&'static str] {
 }
 
 /// System libraries the runtime needs, per platform.
-fn system_libraries() -> Vec<String> {
+pub(crate) fn system_libraries() -> Vec<String> {
     if cfg!(windows) {
         return [
             "advapi32",

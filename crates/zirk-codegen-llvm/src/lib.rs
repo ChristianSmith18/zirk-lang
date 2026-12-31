@@ -20,6 +20,8 @@ mod c_abi;
 mod emit;
 mod frames;
 mod live_roots;
+#[cfg(unix)]
+pub mod loading;
 mod recursion;
 mod roots;
 mod runtime;
@@ -612,6 +614,20 @@ pub fn compile_to_object_with_optimization(
         leave_out_unreachable(&llvm, called)?;
     }
     emit_object_for_host_with_optimization(&llvm, output, optimization)
+}
+
+/// Compiles an IR module without optimizing it, for [`loading`] to run it.
+pub fn compile_to_object_for_loading(
+    module: &zirk_ir::Module,
+    name: &str,
+    output: &Path,
+) -> DiagnosticResult<()> {
+    let context = inkwell::context::Context::create();
+    let llvm = emit::emit_for_loading(&context, module, name);
+    if let Some(called) = &module.called_from_outside {
+        leave_out_unreachable(&llvm, called)?;
+    }
+    emit_object_for_host_with_optimization(&llvm, output, CodegenOptimizationLevel::None)
 }
 
 /// Removes the functions that neither the entry of the program nor another

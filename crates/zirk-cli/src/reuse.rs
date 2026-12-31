@@ -39,7 +39,7 @@ struct Conditions {
 /// Tells a replaced file from the one seen before without reading it. Used
 /// only for the toolchain, which takes too long to read.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct FileIdentity {
+pub(crate) struct FileIdentity {
     path: PathBuf,
     length: u64,
     modified: Option<u128>,
@@ -49,7 +49,7 @@ struct FileIdentity {
 }
 
 impl FileIdentity {
-    fn of(path: &Path) -> Option<Self> {
+    pub(crate) fn of(path: &Path) -> Option<Self> {
         let path = path.canonicalize().ok()?;
         let metadata = std::fs::metadata(&path).ok()?;
         #[cfg(unix)]
@@ -88,7 +88,11 @@ pub struct Input {
 }
 
 impl Input {
-    fn read(path: &Path) -> Option<Self> {
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub(crate) fn read(path: &Path) -> Option<Self> {
         match std::fs::read(path) {
             Ok(bytes) => Some(Self {
                 path: path.to_path_buf(),
@@ -104,7 +108,7 @@ impl Input {
         }
     }
 
-    fn is_current(&self) -> bool {
+    pub(crate) fn is_current(&self) -> bool {
         Self::read(&self.path).as_ref() == Some(self)
     }
 }
@@ -411,7 +415,7 @@ fn environment() -> Option<BTreeMap<String, String>> {
 }
 
 /// The digest of a program that only this user can have written.
-fn own_program_digest(path: &Path) -> Option<String> {
+pub(crate) fn own_program_digest(path: &Path) -> Option<String> {
     let metadata = std::fs::symlink_metadata(path).ok()?;
     if !metadata.file_type().is_file() {
         return None;
