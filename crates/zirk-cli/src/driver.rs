@@ -308,10 +308,11 @@ fn compile_internal(
     let object = output_dir.join(format!("{stem}{}", object_extension()));
     let executable = output_dir.join(exe_name(&stem));
 
+    let mut link_objects = vec![object.clone()];
     let emission = if debug_info {
         compile_to_object_with_debug_info(&ir, &stem, &sources, &object, optimization)
     } else if product == Product::Objects {
-        compile_to_object_for_loading(&ir, &stem, &object)
+        compile_to_object_for_loading(&ir, &stem, &object).map(|objects| link_objects = objects)
     } else if optimization == CodegenOptimizationLevel::None {
         compile_to_object(&ir, &stem, &object)
     } else {
@@ -322,15 +323,16 @@ fn compile_internal(
         return Compilation::failed(sink);
     }
 
-    let mut link_objects = vec![object.clone()];
     for package in &portable_packages {
         let package_object = output_dir.join(format!(
             "package-{}{}",
             package.object_stem,
             object_extension()
         ));
+        let mut written = vec![package_object.clone()];
         let emission = if product == Product::Objects {
             compile_to_object_for_loading(&package.module, &package.object_stem, &package_object)
+                .map(|objects| written = objects)
         } else if optimization == CodegenOptimizationLevel::None {
             compile_to_object(&package.module, &package.object_stem, &package_object)
         } else {
@@ -345,7 +347,7 @@ fn compile_internal(
             sink.emit(*diagnostic);
             return Compilation::failed(sink);
         }
-        link_objects.push(package_object);
+        link_objects.extend(written);
     }
 
     if product == Product::Objects {
