@@ -454,8 +454,8 @@ fn emit_inner<'ctx>(
         .map(|layout| {
             let ptr = context.ptr_type(AddressSpace::default());
 
-            let table_of = |symbols: &[String], name: &str| {
-                let entries: Vec<PointerValue> = symbols
+            let entries_of = |symbols: &[String]| -> Vec<PointerValue> {
+                symbols
                     .iter()
                     .map(|symbol| {
                         functions
@@ -466,14 +466,19 @@ fn emit_inner<'ctx>(
                             .as_global_value()
                             .as_pointer_value()
                     })
-                    .collect();
-                let array = ptr.const_array(&entries);
+                    .collect()
+            };
+            let table_of_entries = |entries: &[_], name: &str| {
+                let array = ptr.const_array(entries);
                 let global = llvm.add_global(array.get_type(), None, name);
                 global.set_initializer(&array);
                 global.set_constant(true);
                 global.set_linkage(Linkage::Private);
                 global.as_pointer_value()
             };
+
+            let table_of =
+                |symbols: &[String], name: &str| table_of_entries(&entries_of(symbols), name);
 
             let methods = table_of(&layout.methods, &format!("zk.vtable.{}", layout.name));
 
@@ -491,13 +496,34 @@ fn emit_inner<'ctx>(
             for &ancestor in &layout.ancestors {
                 fields.push(word.const_int(u64::from(ancestor), false).into());
             }
-            fields.push(word.const_int(layout.contracts.len() as u64, false).into());
+            let tables = layout.contracts.len() + layout.abstracts.len();
+            fields.push(word.const_int(tables as u64, false).into());
             for table in &layout.contracts {
                 let symbol = format!("zk.itable.{}.{}", layout.name, table.contract);
                 fields.push(word.const_int(u64::from(table.contract), false).into());
                 let mut dispatch = table.methods.clone();
                 dispatch.extend(table.specializations.iter().cloned());
                 fields.push(table_of(&dispatch, &symbol).into());
+            }
+
+            // The abstract classes it adopts follow in the same list, under
+            // ids of their own: the methods, then the offset of each field.
+            let struct_type = object_struct(
+                context,
+                layout,
+                &module.closures,
+                &module.values,
+                &module.enums,
+            );
+            for table in &layout.abstracts {
+                let mut entries = entries_of(&table.methods);
+                entries.extend(table.fields.iter().map(|&index| {
+                    const_field_offset(context, struct_type, &[index + OBJECT_HEADER_FIELDS])
+                        .const_to_pointer(ptr)
+                }));
+                let symbol = format!("zk.abstract.{}.{}", layout.name, table.class);
+                fields.push(word.const_int(abstract_table_id(table.class), false).into());
+                fields.push(table_of_entries(&entries, &symbol).into());
             }
 
             // Appended after the contract tables (`fase-4e-colector-mark-sweep`,
@@ -507,13 +533,6 @@ fn emit_inner<'ctx>(
             // section, so this is purely additive — every existing reader
             // above (`zirk_rt_contract_table`, `zirk_rt_check_cast`,
             // `zirk_rt_is_instance`) still stops exactly where it always did.
-            let struct_type = object_struct(
-                context,
-                layout,
-                &module.closures,
-                &module.values,
-                &module.enums,
-            );
             let mut gc_paths: Vec<Vec<u32>> = Vec::new();
             for (index, field) in layout.fields.iter().enumerate() {
                 if field.ty.is_managed_reference(module) && direct_union_type(field.ty).is_none() {
@@ -1845,6 +1864,12 @@ fn collection_union_root_metadata<'ctx>(
         global.as_pointer_value(),
         word.const_int(words.len() as u64, false),
     )
+}
+
+/// The id of an abstract class's table among an object's contract tables,
+/// past every contract's own id.
+fn abstract_table_id(class: u32) -> u64 {
+    (1 << 32) | u64::from(class)
 }
 
 /// The byte offset `path` (design D6, [`gc_reference_paths`]) reaches inside
@@ -6800,6 +6825,72 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
         }
     }
 
+    /// One entry of the table where the object keeps the members of an
+    /// abstract class: its methods, then the offset of each of its fields.
+    fn abstract_entry(
+        &self,
+        receiver: PointerValue<'ctx>,
+        class: u32,
+        entry: u32,
+    ) -> PointerValue<'ctx> {
+        let ptr = self.context.ptr_type(AddressSpace::default());
+        let id = self
+            .context
+            .i64_type()
+            .const_int(abstract_table_id(class), false);
+        let descriptor = self
+            .builder
+            .build_load(ptr, receiver, "descriptor")
+            .expect("load the descriptor");
+        let table = self
+            .builder
+            .build_call(
+                self.runtime.contract_table,
+                &[descriptor.into(), id.into()],
+                "abstract_table",
+            )
+            .expect("find the abstract class's table")
+            .try_as_basic_value()
+            .basic()
+            .expect("the table lookup returns a pointer")
+            .into_pointer_value();
+        let offset = self.context.i32_type().const_int(u64::from(entry), false);
+        let slot = unsafe {
+            self.builder
+                .build_in_bounds_gep(ptr, table, &[offset], "abstract_slot")
+                .expect("a verified module names a member the abstract class has")
+        };
+        self.builder
+            .build_load(ptr, slot, "abstract_entry")
+            .expect("load the member")
+            .into_pointer_value()
+    }
+
+    /// The address of a field of an object seen as an abstract class, or
+    /// `None` when `class` is not abstract and the offset is fixed.
+    fn abstract_field_pointer(
+        &self,
+        object: PointerValue<'ctx>,
+        class: u32,
+        index: u32,
+    ) -> Option<PointerValue<'ctx>> {
+        let table = self.module.objects[class as usize].abstract_table(class)?;
+        let entry = table.methods.len() as u32 + index;
+        let offset = self
+            .builder
+            .build_ptr_to_int(
+                self.abstract_entry(object, class, entry),
+                self.context.i64_type(),
+                "field_offset",
+            )
+            .expect("read the field's offset");
+        Some(unsafe {
+            self.builder
+                .build_in_bounds_gep(self.context.i8_type(), object, &[offset], "field_ptr")
+                .expect("address the field")
+        })
+    }
+
     /// The address of one field inside an object or value struct.
     fn field_pointer(&self, object: ir::Operand, index: u32) -> PointerValue<'ctx> {
         let object_ty = self.value_types[&object.0];
@@ -6807,6 +6898,9 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
 
         match object_ty {
             ir::IrType::Object(id) => {
+                if let Some(pointer) = self.abstract_field_pointer(ptr, id, index) {
+                    return pointer;
+                }
                 let layout = &self.module.objects[id as usize];
                 let struct_type = object_struct(
                     self.context,
@@ -6876,6 +6970,9 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 } else {
                     ptr
                 };
+                if let Some(pointer) = self.abstract_field_pointer(object_value, id, index) {
+                    return pointer;
+                }
                 self.builder
                     .build_struct_gep(
                         struct_type,
@@ -8811,34 +8908,44 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
             } => {
                 let receiver = self.operand(*object).into_pointer_value();
 
-                // The descriptor lives in the header, so which body runs is
-                // decided by the object itself and not by the static type of
-                // whoever is holding it. Its first field is the method table.
-                let ptr = self.context.ptr_type(AddressSpace::default());
-                let descriptor = self
-                    .builder
-                    .build_load(ptr, receiver, "descriptor")
-                    .expect("load the descriptor")
-                    .into_pointer_value();
-                let table = self
-                    .builder
-                    .build_load(ptr, descriptor, "vtable")
-                    .expect("load the method table")
-                    .into_pointer_value();
-
-                // The table is an array of pointers, so the slot is the base
-                // displaced by the index.
-                let offset = self.context.i32_type().const_int(u64::from(*index), false);
-                let slot = unsafe {
-                    self.builder
-                        .build_in_bounds_gep(ptr, table, &[offset], "method_slot")
-                        .expect("a verified module calls a method the table has")
+                let abstract_class = match self.value_types[&object.0] {
+                    ir::IrType::Object(id) if self.module.objects[id as usize].is_abstract(id) => {
+                        Some(id)
+                    }
+                    _ => None,
                 };
-                let target = self
-                    .builder
-                    .build_load(ptr, slot, "method")
-                    .expect("load the method")
-                    .into_pointer_value();
+                let target = if let Some(class) = abstract_class {
+                    self.abstract_entry(receiver, class, *index)
+                } else {
+                    // The descriptor lives in the header, so which body runs
+                    // is decided by the object itself and not by the static
+                    // type of whoever is holding it. Its first field is the
+                    // method table.
+                    let ptr = self.context.ptr_type(AddressSpace::default());
+                    let descriptor = self
+                        .builder
+                        .build_load(ptr, receiver, "descriptor")
+                        .expect("load the descriptor")
+                        .into_pointer_value();
+                    let table = self
+                        .builder
+                        .build_load(ptr, descriptor, "vtable")
+                        .expect("load the method table")
+                        .into_pointer_value();
+
+                    // The table is an array of pointers, so the slot is the
+                    // base displaced by the index.
+                    let offset = self.context.i32_type().const_int(u64::from(*index), false);
+                    let slot = unsafe {
+                        self.builder
+                            .build_in_bounds_gep(ptr, table, &[offset], "method_slot")
+                            .expect("a verified module calls a method the table has")
+                    };
+                    self.builder
+                        .build_load(ptr, slot, "method")
+                        .expect("load the method")
+                        .into_pointer_value()
+                };
 
                 let basic_values: Vec<BasicValueEnum> = std::iter::once(receiver.into())
                     .chain(args.iter().map(|a| self.operand(*a)))
