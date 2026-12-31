@@ -486,6 +486,7 @@ fn run_main_with_deadline_policy(
         },
         terminate_on_deadline,
     );
+    network_future::settle();
     let _ = std::panic::take_hook();
 
     let shutdown_signal = executor::take_host_shutdown_signal();
