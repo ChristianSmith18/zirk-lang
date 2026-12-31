@@ -326,6 +326,24 @@ fn announce_pool_event() {
     }
 }
 
+/// Native network resources are scoped to their creating task. Closes any
+/// handles the program did not explicitly release.
+fn close_task_network(task: TaskId) {
+    crate::network_api::close_task_streams(task);
+    crate::http_api::close_task_streams(task);
+    crate::http_api::close_task_uploads(task);
+    crate::http_api::close_task_server_producers(task);
+    crate::http_api::close_task_server_controls(task);
+}
+
+/// Gives up what the work done so far by the current task left open, as its
+/// end would, for a task that goes on with unrelated work.
+pub(crate) fn end_work_of_current_task() {
+    let task = current_task();
+    close_task_network(task);
+    crate::process::task_ended(task);
+}
+
 /// Requests cancellation from a native reactor thread. The executor remains
 /// the sole writer of task state; this bounded queue transfers the request to
 /// its next scheduling turn and wakes it if it is parked on native I/O.
@@ -1189,14 +1207,8 @@ impl Executor {
 
     fn complete(&mut self, task: TaskId, outcome: TaskOutcome, state: TaskState) {
         debug_assert!(state.is_terminal());
-        // Native network resources are scoped to their creating task. Close
-        // any handles the program did not explicitly release before making
-        // the task's terminal outcome observable to joiners.
-        crate::network_api::close_task_streams(task);
-        crate::http_api::close_task_streams(task);
-        crate::http_api::close_task_uploads(task);
-        crate::http_api::close_task_server_producers(task);
-        crate::http_api::close_task_server_controls(task);
+        // Before the task's terminal outcome is observable to joiners.
+        close_task_network(task);
         self.service_task_completed(task, state, &outcome);
         let was_nonterminal = self
             .registry

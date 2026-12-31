@@ -105,6 +105,16 @@ pub(crate) fn forget(task: TaskId) {
 }
 
 #[cfg(test)]
+pub(crate) fn recorded(task: TaskId) -> bool {
+    tasks().contains_key(&task)
+}
+
+#[cfg(test)]
+pub(crate) fn record_for_test() {
+    with_causes(|_| ());
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

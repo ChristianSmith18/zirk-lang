@@ -297,6 +297,96 @@ impl RequestDispatch {
     }
 }
 
+/// A request read from a connection, on its way to the handler.
+type ReceivedRequest = (
+    HttpRequestValues,
+    AcceptEncoding,
+    tokio::sync::oneshot::Sender<HttpResponseValues>,
+    Arc<RequestTaskCancellation>,
+    Arc<std::sync::atomic::AtomicBool>,
+);
+
+/// How long the task that answers a connection waits for another request
+/// before it gives its stack back.
+const ANSWERING_TASK_IDLE: Duration = Duration::from_secs(1);
+
+/// Answers `first` and the requests that follow it closely, one after another
+/// in one task apart from the serving one, so that an expired or disconnected
+/// request cancels the handler and not the server. Returns the queue once the
+/// requests pause or one was cancelled.
+fn answer_in_one_task<H>(
+    first: ReceivedRequest,
+    requests: tokio::sync::mpsc::Receiver<ReceivedRequest>,
+    next_handler: Arc<std::sync::Mutex<impl FnMut() -> H + Send + 'static>>,
+    limits: ServerLimits,
+    transfer_timeout: Duration,
+) -> Result<tokio::sync::mpsc::Receiver<ReceivedRequest>, HttpRuntimeError>
+where
+    H: FnOnce(HttpRequestValues) -> HttpResponseValues + Send + 'static,
+{
+    let executor = crate::executor::current_executor_id();
+    // Outlives the task, which a cancellation may end anywhere.
+    let queue = Arc::new(tokio::sync::Mutex::new(requests));
+    let task_queue = Arc::clone(&queue);
+    let failure = Arc::new(std::sync::Mutex::new(None));
+    let task_failure = Arc::clone(&failure);
+    let (running, finished) = tokio::sync::oneshot::channel();
+    let task = crate::executor::try_spawn(move || {
+        // Dropped when the task ends, however it ends.
+        let _running: tokio::sync::oneshot::Sender<()> = running;
+        let mut requests = task_queue
+            .try_lock()
+            .expect("the serving task waits for this one");
+        let mut next = Some(first);
+        while let Some((request, accepted, response_tx, cancellation, expired)) = next {
+            let handler = next_handler
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)();
+            cancellation.register(executor, crate::executor::current_task());
+            let answered = RequestDispatch {
+                limits,
+                cancellation,
+                expired,
+                response_tx,
+                accepted: Some(accepted),
+                transfer_timeout,
+            }
+            .respond(request, handler, HandlerDeadline::Reactor);
+            match answered {
+                Ok(()) => {}
+                // Its cancellation is on the way to this task.
+                Err(HttpRuntimeError::Timeout) => return 0,
+                Err(error) => {
+                    *task_failure
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(error);
+                    return 0;
+                }
+            }
+            crate::executor::end_work_of_current_task();
+            next = crate::network_future::block_on_current(async {
+                tokio::time::timeout(ANSWERING_TASK_IDLE, requests.recv()).await
+            })
+            .ok()
+            .and_then(Result::ok)
+            .flatten();
+        }
+        0
+    })
+    .map_err(|_| HttpRuntimeError::Transport)?;
+    join_handler_task(task, finished);
+    let failure = failure
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    if let Some(error) = failure {
+        return Err(error);
+    }
+    Arc::into_inner(queue)
+        .map(tokio::sync::Mutex::into_inner)
+        .ok_or(HttpRuntimeError::Transport)
+}
+
 /// The protocol side of one dispatched request. The reactor enforces the
 /// handler's time as well, so the client is answered even while a handler that
 /// never yields is blocking the executor. Giving up drops the guard, which
@@ -7101,7 +7191,7 @@ fn serve_http1_requests<H>(
     transfer_timeout: Duration,
     limits: ServerLimits,
     kept: Option<Arc<crate::http_reuse::KeptConnection>>,
-    mut next_handler: impl FnMut() -> H,
+    mut next_handler: impl FnMut() -> H + Send + 'static,
 ) -> Result<(), HttpRuntimeError>
 where
     H: FnOnce(HttpRequestValues) -> HttpResponseValues + Send + 'static,
@@ -7226,24 +7316,19 @@ where
         ended.map_err(|_| HttpRuntimeError::Protocol)
     });
     if let Some(kept) = kept {
+        let next_handler = Arc::new(std::sync::Mutex::new(next_handler));
         // The connection ends by itself: its clock, the body limits and the
         // handler limit bound every wait.
-        while let Some((request, accepted, response_tx, cancellation, expired)) =
-            crate::network_future::block_on_current(request_rx.recv())
-                .map_err(map_network_future)?
+        while let Some(first) = crate::network_future::block_on_current(request_rx.recv())
+            .map_err(map_network_future)?
         {
-            let handled = RequestDispatch {
+            request_rx = answer_in_one_task(
+                first,
+                request_rx,
+                Arc::clone(&next_handler),
                 limits,
-                cancellation,
-                expired,
-                response_tx,
-                accepted: Some(accepted),
                 transfer_timeout,
-            }
-            .run_in_task(request, next_handler());
-            if !matches!(handled, Ok(()) | Err(HttpRuntimeError::Timeout)) {
-                return handled;
-            }
+            )?;
         }
         let ended = crate::network_future::block_on_current(connection_task)
             .map_err(map_network_future)?
