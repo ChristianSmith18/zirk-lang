@@ -128,12 +128,13 @@ fn used(file: &SourceFile, tokens: &[Token], name: &str, ignored: &dyn Fn(usize)
 
 /// Whether the program needs the file at `path` for more than its names: it has
 /// decorators, which can declare a route or a provider, or statements that run,
-/// or it imports such a file.
-fn acts_when_imported(path: &Path, visited: &mut BTreeSet<PathBuf>) -> bool {
+/// or it imports such a file. Only regular files inside `root`, which is
+/// canonical, are read.
+fn acts_when_imported(path: &Path, root: &Path, visited: &mut BTreeSet<PathBuf>) -> bool {
     let Ok(path) = path.canonicalize() else {
         return false;
     };
-    if visited.contains(&path) {
+    if visited.contains(&path) || !path.starts_with(root) || !path.is_file() {
         return false;
     }
     let Ok(text) = std::fs::read_to_string(&path) else {
@@ -153,7 +154,15 @@ fn acts_when_imported(path: &Path, visited: &mut BTreeSet<PathBuf>) -> bool {
             .imports
             .iter()
             .filter_map(|import| imported_file(&path, import))
-            .any(|imported| acts_when_imported(&imported, visited))
+            .any(|imported| acts_when_imported(&imported, root, visited))
+}
+
+/// The canonical folder whose files the imports of the file at `path` can name:
+/// that of its project, or its own when it has none.
+fn import_root(path: &Path) -> Option<PathBuf> {
+    let path = path.canonicalize().ok()?;
+    let inside = crate::project::discover(&path).unwrap_or(path);
+    inside.parent()?.canonicalize().ok()
 }
 
 /// The file of the same project that `import`, written in `path`, names.
@@ -180,6 +189,7 @@ fn unused_imports(
             .iter()
             .any(|import| import.span.start <= at && at < import.span.end)
     };
+    let root = import_root(path);
     for import in &program.imports {
         let unused = |item: &&ImportName| {
             let bound = item.bound_name();
@@ -189,8 +199,9 @@ fn unused_imports(
         // Without any of its names the import would go, and the file with it.
         if !names.is_empty()
             && names.len() == import.names.len()
-            && imported_file(path, import)
-                .is_some_and(|imported| acts_when_imported(&imported, &mut BTreeSet::new()))
+            && let Some(root) = &root
+            && let Some(imported) = imported_file(path, import)
+            && acts_when_imported(&imported, root, &mut BTreeSet::new())
         {
             continue;
         }

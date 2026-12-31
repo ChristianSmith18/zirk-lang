@@ -271,6 +271,29 @@ fn lint_keeps_an_import_that_brings_in_decorators_or_statements() {
     let (status, output) = main("import { routes, other } from \"./routes\";\nother();\n");
     assert_eq!(status, 1, "{output}");
     assert!(output.contains("`routes` is imported"), "{output}");
+
+    // A file outside the project, or one that is not regular, is not read.
+    let inner = project.join("inner");
+    std::fs::create_dir(&inner).expect("create");
+    std::fs::write(
+        inner.join("main.zrk"),
+        "import { routes } from \"../routes\";\n",
+    )
+    .expect("write");
+    let (status, output) = zirk(&inner, &["lint"]);
+    assert_eq!(status, 1, "{output}");
+    #[cfg(unix)]
+    for target in ["/dev/zero", "../routes.zrk"] {
+        std::fs::write(
+            inner.join("main.zrk"),
+            "import { linked } from \"./linked\";\n",
+        )
+        .expect("write");
+        std::os::unix::fs::symlink(target, inner.join("linked.zrk")).expect("link");
+        let (status, output) = zirk(&inner, &["lint"]);
+        assert_eq!(status, 1, "{target}: {output}");
+        std::fs::remove_file(inner.join("linked.zrk")).expect("remove");
+    }
     let _ = std::fs::remove_dir_all(project);
 }
 
