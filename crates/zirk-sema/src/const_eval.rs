@@ -44,6 +44,18 @@ pub struct ConstEnumVariant {
     pub payload_types: Vec<String>,
 }
 
+/// Answers which enum variant a name such as `Color.Red` stands for. Few
+/// constants name one, so the answer is worked out when it is asked for.
+pub trait ConstEnumVariants {
+    fn variant(&self, key: &str) -> Option<ConstEnumVariant>;
+}
+
+impl ConstEnumVariants for HashMap<String, ConstEnumVariant> {
+    fn variant(&self, key: &str) -> Option<ConstEnumVariant> {
+        self.get(key).cloned()
+    }
+}
+
 pub fn validate_const_function(
     function: &ConstFunction,
     const_function_names: &HashSet<String>,
@@ -232,7 +244,7 @@ pub fn evaluate_with_enum_variants(
     expression: &Expr,
     budget: &mut TypeComputationBudget,
     functions: &HashMap<String, ConstFunction>,
-    enum_variants: &HashMap<String, ConstEnumVariant>,
+    enum_variants: &dyn ConstEnumVariants,
 ) -> Result<CanonicalConst, ConstEvalError> {
     let value = evaluate_inner(
         expression,
@@ -267,7 +279,7 @@ fn evaluate_inner(
     expression: &Expr,
     budget: &mut TypeComputationBudget,
     functions: &HashMap<String, ConstFunction>,
-    enum_variants: &HashMap<String, ConstEnumVariant>,
+    enum_variants: &dyn ConstEnumVariants,
     locals: &HashMap<String, CanonicalConst>,
 ) -> Result<CanonicalConst, ConstEvalError> {
     match budget.with_depth(BudgetKind::ConstantCallDepth, |budget| {
@@ -289,7 +301,7 @@ fn evaluate_inner_body(
     expression: &Expr,
     budget: &mut TypeComputationBudget,
     functions: &HashMap<String, ConstFunction>,
-    enum_variants: &HashMap<String, ConstEnumVariant>,
+    enum_variants: &dyn ConstEnumVariants,
     locals: &HashMap<String, CanonicalConst>,
 ) -> Result<CanonicalConst, ConstEvalError> {
     budget
@@ -510,9 +522,9 @@ fn evaluate_inner_body(
 fn enum_constant_value(
     key: &str,
     span: Span,
-    enum_variants: &HashMap<String, ConstEnumVariant>,
+    enum_variants: &dyn ConstEnumVariants,
 ) -> Result<CanonicalConst, ConstEvalError> {
-    let Some(spec) = enum_variants.get(key) else {
+    let Some(spec) = enum_variants.variant(key) else {
         return Err(ConstEvalError::at(
             span,
             ConstEvalErrorKind::UnsupportedExpression,
@@ -591,7 +603,7 @@ fn evaluate_constructor(
     call: &zirk_ast::CallExpr,
     budget: &mut TypeComputationBudget,
     functions: &HashMap<String, ConstFunction>,
-    enum_variants: &HashMap<String, ConstEnumVariant>,
+    enum_variants: &dyn ConstEnumVariants,
     locals: &HashMap<String, CanonicalConst>,
 ) -> Result<CanonicalConst, ConstEvalError> {
     let temporal_method_receiver = match call.callee.as_ref() {
@@ -855,7 +867,7 @@ fn evaluate_constructor(
         }
         return Ok(value);
     }
-    if let Some(spec) = enum_variants.get(&constructor) {
+    if let Some(spec) = enum_variants.variant(&constructor) {
         if values.len() != spec.payload_types.len()
             || values
                 .iter()
