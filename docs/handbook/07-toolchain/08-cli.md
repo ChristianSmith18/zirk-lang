@@ -133,7 +133,8 @@ files execute file-scope statements; no user `fn main` is required.
 
 `check` analyzes without generating code, `build` produces artifacts without
 running the application, and `run` builds and starts it. Without a file, the
-program takes the name of the project: `build/<name>`. Target selection uses
+program takes the name of the project: `build/<name>`, with `_` in place of its
+dots, because macOS does not start some names that have an ending. Target selection uses
 the explicit CLI `--target`, then an application's `build_targets` list, then
 host detection; `run` always chooses the host target.
 

@@ -18,19 +18,19 @@
 - [x] 3.7 Serve routes that return a class, a list of a class, `String`, or `Void`; verify the generated table and a real request.
 - [x] 3.8 Answer with `to_response()` for errors that implement `HTTPResponder`, subclasses first; verify with a real request.
 - [x] 3.9 Add `HTTPResponse.add_header`; verify repeated, invalid, and forbidden headers, and the limits.
-- [ ] 3.10 Match the dependencies of a class provider with the parameters of its constructor; verify the plan, each error, and a real request.
+- [x] 3.10 Match the dependencies of a class provider with the parameters of its constructor; verify the plan, each error, and a real request.
 
 ## 4. `Class<T>`
 
-- [ ] 4.1 Add the type and its checks: a class that satisfies `T`, one that does not, a contract, an unknown name, a generic class, and a variable that shadows a class; verify each in tests.
-- [ ] 4.2 Accept it as a decorator argument, alone and in a list, and report it to other decorators; verify from another file, a source package, and a `.zpkg`.
-- [ ] 4.3 Lower it as a value; verify passing, storing, and comparing in compiled programs, and in the interpreter if it supports classes.
-- [ ] 4.4 Document what it can and cannot do.
+- [x] 4.1 Add the type and its checks: a class that satisfies `T`, one that does not, a contract, an unknown name, a generic class, and a variable that shadows a class; verify each in tests.
+- [x] 4.2 Accept it as a decorator argument, alone and in a list, and report it to other decorators; verify from another file, a source package, and a `.zpkg`.
+- [x] 4.3 Lower it as a value; verify passing, storing, and comparing in compiled programs, and in the interpreter if it supports classes.
+- [x] 4.4 Document what it can and cannot do.
 
 ## 5. Environment files
 
-- [ ] 5.1 Add `std.environment::file`; verify the default and the named file, precedence, permissions, the format, and that errors show no values.
-- [ ] 5.2 Document it.
+- [x] 5.1 Add `std.environment::file`; verify the default and the named file, precedence, permissions, the format, and that errors show no values.
+- [x] 5.2 Document it.
 
 ## 6. Close
 

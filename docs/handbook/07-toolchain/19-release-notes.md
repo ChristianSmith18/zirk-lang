@@ -96,7 +96,7 @@ Commands and permissions:
 - `zirk check`, `zirk-check`, and `zirk build` without a file use the entry of
   the project.
 - `zirk build` and `zirk run` without a file name the program after the project,
-  `build/<name>`, instead of `build/.zkinit`.
+  `build/<name>`, instead of `build/.zkinit`. The dots of the name become `_`.
 - `zirk openapi` writes the version of the project.
 - `zirk generate` does not write into a folder that holds other content.
 - A program whose `main` is declared and never called is reported as `W0467`.
