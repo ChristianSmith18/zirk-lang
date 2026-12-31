@@ -554,6 +554,9 @@ pub struct PreparedCompileTimeCallable {
     entry: String,
     helper_dependencies: Vec<CompileTimeFunctionIdentity>,
     application_metadata: Option<CompileTimeInput>,
+    /// The class each name written as a `Class<T>` value stands for. The text
+    /// of a decorator does not say it: an import or an alias does.
+    class_values: HashMap<Span, String>,
 }
 
 fn default_compile_time_budget(
@@ -762,11 +765,11 @@ fn decorator_cache_key(
         format!("project-globals:{globals:?}"),
         format!("target-block:{}", sources.slice(target.span)),
     ];
-    if let Some(declaration) = program
+    let declaration = program
         .decorator_declarations
         .iter()
-        .find(|declaration| declaration.name.name == group.decorator_name)
-    {
+        .find(|declaration| declaration.name.name == group.decorator_name);
+    if let Some(declaration) = declaration {
         parts.push(format!(
             "decorator:{}:{}:{}",
             declaration.name.name,
@@ -797,6 +800,19 @@ fn decorator_cache_key(
             parts.push(format!("argument-classes:{:?}", argument.classes));
         }
     }
+    let helpers = prepared.helper_dependencies().iter();
+    let mut classes = helpers
+        .map(|helper| helper.span)
+        .chain(declaration.map(|declaration| declaration.span))
+        .flat_map(|within| {
+            prepared.class_values.iter().filter(move |(at, _)| {
+                at.file == within.file && at.start >= within.start && at.end <= within.end
+            })
+        })
+        .map(|(at, class)| (source_name(sources, *at), at.start, class))
+        .collect::<Vec<_>>();
+    classes.sort_unstable();
+    parts.push(format!("named-classes:{classes:?}"));
     for helper in prepared.helper_dependencies() {
         parts.push(format!(
             "helper:{}:{}:{}",
@@ -1065,6 +1081,7 @@ pub fn lower_compile_time_callable_with_budget(
         entry,
         helper_dependencies,
         application_metadata: None,
+        class_values: checked.class_values.clone(),
     })
 }
 
@@ -14776,6 +14793,48 @@ mod tests {
                 assert!(expanded.cache_stats.executions > 0);
             }
             previous = Some(expanded.cache_stats);
+        }
+        let _ = std::fs::remove_dir_all(cache_directory);
+    }
+
+    #[test]
+    fn persistent_cache_key_tracks_the_class_behind_a_name() {
+        let base = "class MemberDescriptor { construct(public name: String, public type_name: String, public visibility: String, public mutability: String, public is_static: Boolean) {} }\n\
+            contract Guard {}\n\
+            class First implements Guard {}\n\
+            class Other implements Guard {}\n\
+            type Chosen = First;\n\
+            fn dec Generated(guard: Class<Guard> = Chosen) { class(target) { match target.transform {\n\
+                Augment(builder) => { builder.add_member(MemberDescriptor(\"made_\" + guard.name, \"Int32\", \"public\", \"immutable\", false)); }\n\
+                _ => {}\n\
+            } } }\n\
+            @Generated class Widget {}";
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock is after the Unix epoch")
+            .as_nanos();
+        let cache_directory =
+            std::env::temp_dir().join(format!("zirk-decorator-cache-class-{unique}"));
+        for class in ["First", "Other"] {
+            let source = base.replace("Chosen = First", &format!("Chosen = {class}"));
+            let (mut sources, program, mut sink) = parsed(&source);
+            let expanded = expand_with_project_cache(
+                &mut sources,
+                &program,
+                &[],
+                &cache_directory,
+                "/test/project",
+                &mut sink,
+            )
+            .unwrap_or_else(|| panic!("{}", sink.render(zirk_diagnostics::RenderStyle::Human)));
+            assert!(expanded.cache_stats.executions > 0, "{class}");
+            let widget = expanded
+                .program
+                .classes
+                .iter()
+                .find(|found| found.name.name == "Widget")
+                .unwrap();
+            assert_eq!(widget.fields[0].name.name, format!("made_{class}"));
         }
         let _ = std::fs::remove_dir_all(cache_directory);
     }
