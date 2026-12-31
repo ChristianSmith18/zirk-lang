@@ -36,6 +36,11 @@ When a build fails, `zirk watch` SHALL show its diagnostics and leave the previo
 - **WHEN** only the body of a handler of a server changes
 - **THEN** the next request uses the new code, and the objects and connections of the server remain
 
+#### Scenario: A function that already ran
+
+- **WHEN** the body of a function that runs when the program starts changes, such as the constructor of a singleton
+- **THEN** the program restarts, because the change would otherwise do nothing
+
 #### Scenario: A new field
 
 - **WHEN** a class gains a field

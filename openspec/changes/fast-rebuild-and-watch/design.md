@@ -106,5 +106,11 @@ Calls between functions of the user go through a table, only under `zirk watch`.
 
 An object made with the old layout is never given to code that expects the new one. In a Zirkles server, editing a handler is the first case. Adding a route changes the generated table of routes, which is a function, so it is meant to be the first case too; this needs a trial.
 
+The build already knows most of the answer. The objects of a build say which shares were written. If the tables of the module are the same, the share of the types was not written, and every changed function keeps its signature, then no layout, global, or descriptor changed, and the new shares can be loaded beside the old ones. They take the types and the globals from the first load.
+
+That is not enough: a function that already ran would not run again. Changing what the program does when it starts, such as the constructor of a singleton or the function that registers the routes, would seem to be applied and do nothing. So a change is applied only when every changed function is reached from the functions that answer requests and from nothing that runs at the start. The checker already finds the functions that answer requests and everything they may run. Any other change restarts the program, and a program that is not a server always restarts.
+
+A restart loses what the program held in memory, and applying a change keeps it. A person who wants a clean start asks for it with a key.
+
 ### Permissions
 `zirk watch` asks and remembers as `zirk run` does. Under `zirk run` an answer is already saved for the package, in the signed store of the user, so a restart does not ask again, and no rule changes. An operation not asked before is always asked. The rule that a `y` lasts until the program ends is for an executable opened directly, which `watch` never does.
