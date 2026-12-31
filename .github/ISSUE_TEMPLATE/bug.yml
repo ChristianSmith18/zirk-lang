@@ -1,48 +1,54 @@
 name: Bug
-description: Algo del compilador o del toolchain no funciona como debería
+description: Something in Zirk doesn't work the way it should
 labels: [bug]
 body:
   - type: markdown
     attributes:
       value: |
-        Antes de abrir: Zirk está en **Fase 0** y todavía no compila código Zirk.
-        Que `zirk run` no funcione no es un bug, es el estado del proyecto.
-        Ver el README para lo que sí funciona hoy.
+        Zirk is in active development, so some things don't exist yet. The [feature status](https://github.com/ChristianSmith18/zirk-lang/blob/develop/docs/init/ZIRK_FEATURE_STATUS.md) says what works today.
+
+        Issues are public. Leave out passwords, keys and private code.
 
   - type: textarea
-    id: que-paso
+    id: what-happened
     attributes:
-      label: Qué pasó
-      description: Qué esperabas y qué ocurrió en su lugar.
+      label: What happened?
+      description: Tell us what you expected and what you got instead.
     validations:
       required: true
 
   - type: textarea
-    id: reproducir
+    id: program
     attributes:
-      label: Cómo reproducirlo
-      description: Pasos mínimos. Si hay código, incluilo completo.
-      render: shell
+      label: The smallest program that shows it
+      description: Paste the whole program. If it needs a `.zkinit`, paste that too.
+      render: text
     validations:
       required: true
 
   - type: textarea
-    id: entorno
+    id: output
     attributes:
-      label: Entorno
-      description: |
-        Salida de:
-        ```
-        rustc --version
-        $LLVM_SYS_201_PREFIX/bin/llvm-config --version
-        uname -sm
-        ```
-      render: shell
+      label: The command and everything it printed
+      placeholder: |
+        zirk run main.zrk
+        error[E0401]: ...
+      render: text
     validations:
       required: true
 
-  - type: textarea
-    id: salida
+  - type: input
+    id: system
     attributes:
-      label: Salida completa del error
-      render: shell
+      label: Your system
+      placeholder: macOS 26 on Apple silicon
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: Your Zirk version
+      description: If you built Zirk yourself, use what `git rev-parse --short HEAD` prints in its folder. If you used the playground, say so.
+    validations:
+      required: true

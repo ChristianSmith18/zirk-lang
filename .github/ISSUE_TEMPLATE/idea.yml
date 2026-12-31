@@ -1,0 +1,30 @@
+name: Question or idea
+description: Something in the docs is unclear, or you want to add or change something
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Planning to change the language, the standard library or the `zirk` command? Start here, before you write the code.
+
+  - type: textarea
+    id: what
+    attributes:
+      label: What is your question or idea?
+      description: If something you read is unclear or contradicts another page, link to it and quote the part.
+    validations:
+      required: true
+
+  - type: textarea
+    id: why
+    attributes:
+      label: What are you trying to do?
+      description: A real case helps more than a general one.
+    validations:
+      required: true
+
+  - type: textarea
+    id: example
+    attributes:
+      label: An example
+      description: Show the code you would like to write, or the code whose result you can't predict.
+      render: text
