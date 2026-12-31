@@ -471,6 +471,67 @@ share class UserService { construct(clock: Clock) {} }
 }
 
 #[test]
+fn a_class_provider_takes_its_dependencies_through_its_constructor() {
+    let plan = |class: &str, dependencies: &str| {
+        let project = TempProject::new();
+        project.write(
+            "main.zrk",
+            &format!(
+                r#"class ProviderDescriptor {{ construct(public token: String, public qualifier: String, public implementation: String, public factory: String, public scope: String, public dependencies: Array<String>) {{}} }}
+fn dec Provided(dependencies: Array<String>) {{ class(target) {{ match target.transform {{ Augment(builder) => {{ builder.emit_metadata("provider", ProviderDescriptor(target.name, "", target.name, "", "request", dependencies)); }} _ => {{}} }} }} }}
+fn none(): Array<String> {{ return []; }}
+@Provided(none()) class Clock {{}}
+@Provided(none()) class Store {{ construct() {{}} }}
+@Provided({dependencies}) class Items {{ {class} }}
+fn main(): Void {{}}
+main();
+"#
+            ),
+        );
+        let mut sink = zirk_diagnostics::DiagnosticSink::new();
+        zirk_cli::frontend::run_frontend(&project.path("main.zrk"), &mut sink)
+            .map(|frontend| {
+                frontend
+                    .provider_plan
+                    .dependencies
+                    .iter()
+                    .map(|dependency| dependency.provider.declaration().to_owned())
+                    .collect::<Vec<_>>()
+            })
+            .ok_or_else(|| sink.render(zirk_diagnostics::RenderStyle::Human))
+    };
+    let both = "construct(private clock: Clock, private store: Store) {}";
+    assert_eq!(
+        plan(both, r#"["Clock", "Store"]"#).unwrap(),
+        ["Clock", "Store"]
+    );
+    assert_eq!(
+        plan(
+            "construct(count: Int32) {} construct(store: Store) {}",
+            r#"["Store"]"#
+        )
+        .unwrap(),
+        ["Store"]
+    );
+    for (class, dependencies, expected) in [
+        (
+            both,
+            r#"["Store", "Clock"]"#,
+            "has type `Clock` but declares dependency token `Store`",
+        ),
+        (both, r#"["Clock"]"#, "has required parameter `store`"),
+        (
+            "",
+            r#"["Clock"]"#,
+            "declares 1 dependencies for 0 typed parameters",
+        ),
+    ] {
+        let error = plan(class, dependencies).unwrap_err();
+        assert!(error.contains(expected), "{error}");
+    }
+}
+
+#[test]
 fn invalid_generated_provider_factory_fails_with_provider_provenance() {
     let project = TempProject::new();
     project.write(

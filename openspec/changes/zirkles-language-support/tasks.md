@@ -18,6 +18,7 @@
 - [x] 3.7 Serve routes that return a class, a list of a class, `String`, or `Void`; verify the generated table and a real request.
 - [x] 3.8 Answer with `to_response()` for errors that implement `HTTPResponder`, subclasses first; verify with a real request.
 - [x] 3.9 Add `HTTPResponse.add_header`; verify repeated, invalid, and forbidden headers, and the limits.
+- [ ] 3.10 Match the dependencies of a class provider with the parameters of its constructor; verify the plan, each error, and a real request.
 
 ## 4. `Class<T>`
 

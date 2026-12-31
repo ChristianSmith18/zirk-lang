@@ -8524,6 +8524,10 @@ share fn dec Provide(token: String, scope: String) { function(target) { match ta
 share fn dec Route(path: String) { function(target) { match target.transform { Augment(builder) => { builder.emit_metadata("route", RouteDescriptor("POST", path, target.name, "String", "text/plain")); } _ => {} } } }
 share fn dec Answer(path: String) { function(target) { match target.transform { Augment(builder) => { builder.emit_metadata("route", RouteDescriptor("POST", path, target.name, target.type_name, "application/json")); } _ => {} } } }
 share fn dec MapError(error_type: String, status: Int32, public_message: String) { function(target) { match target.transform { Augment(builder) => { builder.emit_metadata("route_error", RouteErrorDescriptor(error_type, status, public_message)); } _ => {} } } }
+share fn dec Controller(path: String, dependencies: Array<String>) { class(target) { match target.transform { Augment(builder) => {
+    builder.emit_metadata("provider", ProviderDescriptor(target.name, "", target.name, "", "request", dependencies));
+    builder.emit_metadata("route", RouteDescriptor("POST", path, "show", "String", "text/plain"));
+} _ => {} } } }
 share fn dec Inject() { parameter(target) { match target.transform { Augment(builder) => { builder.emit_metadata("route_parameter", RouteParameterDescriptor(target.name, target.position, target.name, target.type_name, "dependency", "", no_strings())); } _ => {} } } }
 share fn dec Path(key: String, validators: Array<String>) { parameter(target) { match target.transform { Augment(builder) => { builder.emit_metadata("route_parameter", RouteParameterDescriptor(target.name, target.position, target.name, target.type_name, "path", key, validators)); } _ => {} } } }
 share fn dec Body(validators: Array<String>) { parameter(target) { match target.transform { Augment(builder) => { builder.emit_metadata("route_parameter", RouteParameterDescriptor(target.name, target.position, target.name, target.type_name, "json_body", "", validators)); } _ => {} } } }
@@ -8581,12 +8585,16 @@ share class RequestService implements Resource<Error> {
     std::fs::write(
         project.join("src/routes.zrk"),
         r#"import { HTTPResponse } from std.http;
-import { Answer, Route, MapError, Inject, Path, Body, no_strings } from "./framework";
+import { Answer, Controller, Route, MapError, Inject, Path, Body, no_strings } from "./framework";
 import { ApplicationService, RequestService } from "./services";
 import { Missing, ServiceFailure } from "./errors";
 import { JSONCodec } from std.json;
 share class Plain { private secret: String; construct(public id: Int32, public name: String) { this.secret = "hidden"; } }
 share class Coded implements JSONCodec<Coded> { construct(public id: Int32) {} }
+@Controller("/injected", ["ApplicationService"]) share class Greeter {
+    construct(private service: ApplicationService) {}
+    show(): String { return "closed: " + this.service.is_closed().to_string(); }
+}
 @Answer("/plain") share fn plain(): Plain { return Plain(1, "one"); }
 @Answer("/plains") share fn plains(): List<Plain> { return [Plain(1, "one"), Plain(2, "two")]; }
 @Answer("/coded") share fn coded(): Coded { return Coded(3); }
@@ -8616,7 +8624,7 @@ fn main(): Void {{
         Error(_) => stdout.println("route registration failed");
         Ok(_) => match HTTPServer.bind("tcp://{address}") {{
             Error(_) => stdout.println("server bind failed");
-            Ok(listener) => match router.serve(listener, 10) {{
+            Ok(listener) => match router.serve(listener, 11) {{
                 Error(_) => stdout.println("server failed");
                 Ok(_) => stdout.println("served");
             }}
@@ -8734,6 +8742,7 @@ fn main(): Void {{
             ("/text", ""),
             ("/empty", ""),
             ("/missing", ""),
+            ("/injected", ""),
         ] {
             // This generated application compiles several framework modules
             // before it binds the listener. Under a full workspace run, allow
@@ -8813,6 +8822,7 @@ fn main(): Void {{
         (&bodies[7], 200, "text/plain", "plain text"),
         (&bodies[8], 204, "", ""),
         (&bodies[9], 404, "text/plain", "no such item"),
+        (&bodies[10], 200, "text/plain", "closed: false"),
     ] {
         assert!(
             answer.starts_with(&format!("HTTP/1.1 {status}")),
@@ -8844,7 +8854,7 @@ fn main(): Void {{
         normalize(&String::from_utf8_lossy(&output.stdout)).trim(),
         format!(
             "{}application-closed\nserved",
-            "request-closed\n".repeat(10)
+            "request-closed\n".repeat(11)
         )
     );
 }
