@@ -91,6 +91,8 @@ Commands and permissions:
 - A standalone script holds its own approvals, copying over an existing file
   asks for approval, and a permission nobody can be asked about, because standard
   error is redirected, is denied.
+- A compiled program started without `zirk run` can be given a permission: `y`
+  counts until that program ends and is not saved. Before, it was denied anyway.
 - `zirk check`, `zirk-check`, and `zirk build` without a file use the entry of
   the project.
 - `zirk build` and `zirk run` without a file name the program after the project,
