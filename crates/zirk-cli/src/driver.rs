@@ -226,10 +226,14 @@ fn compile_internal(
         return Compilation::failed(sink);
     }
 
-    let stem = path
-        .file_stem()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "program".to_string());
+    let built_as_project = path.is_dir() || path.file_name().is_some_and(|name| name == ".zkinit");
+    let stem = match project.as_ref() {
+        Some(project) if built_as_project => project_program_name(&project.manifest.name),
+        _ => path
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "program".to_string()),
+    };
 
     if let Err(error) = std::fs::create_dir_all(output_dir) {
         sink.emit(
@@ -308,6 +312,28 @@ fn compile_internal(
     Compilation {
         executable: Some(executable),
         sink,
+    }
+}
+
+/// The file name of the program of the project called `name`. A project can
+/// have any name, so what could leave the output directory or hide the file is
+/// taken out.
+fn project_program_name(name: &str) -> String {
+    let last = name.rsplit(['/', '\\']).next().unwrap_or(name);
+    let file: String = last
+        .trim()
+        .trim_start_matches('.')
+        .chars()
+        .map(|c| match c {
+            '-' | '_' | '.' => c,
+            c if c.is_alphanumeric() => c,
+            _ => '_',
+        })
+        .collect();
+    if file.is_empty() {
+        "program".to_string()
+    } else {
+        file
     }
 }
 
