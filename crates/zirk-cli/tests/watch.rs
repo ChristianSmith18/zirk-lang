@@ -236,3 +236,31 @@ fn a_body_changes_again_and_again() {
     session.wait_for("3 6 é");
     session.interrupt();
 }
+
+/// A warning is told after every change, where it is then, and does not make
+/// the rest of the program be built again.
+#[test]
+fn a_program_with_a_warning_changes_too() {
+    let program = |body: &str| {
+        format!(
+            "import {{ println }} from std.io::stdout;\n\
+             contract Named {{ name(): String; }}\n\
+             fn text(): String {{ {body} }}\n\
+             class Thing implements Named {{\n    #override name(): String {{ return text(); }}\n}}\n\
+             println(Thing().name());\n"
+        )
+    };
+    let mut session = Session::start("warning", &program("return \"first\";"));
+    let seen = session.wait_for("first");
+    assert!(
+        seen.iter().any(|line| line.contains("program.zrk:5:")),
+        "{seen:#?}"
+    );
+    session.write(&program("\n\nreturn \"second\";"));
+    let seen = session.wait_for("second");
+    assert!(
+        seen.iter().any(|line| line.contains("program.zrk:7:")),
+        "{seen:#?}"
+    );
+    session.interrupt();
+}

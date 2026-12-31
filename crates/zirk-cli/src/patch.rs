@@ -202,23 +202,23 @@ pub(crate) fn replace_body(program: &mut FrontendResult, path: &Path, text: &str
     Some(())
 }
 
-/// Checks the program again. The answer is `None` when there is anything to
-/// tell about it.
-pub(crate) fn check(program: &mut FrontendResult) -> Option<()> {
-    let origin = program.origin.as_ref()?;
+/// Checks the program again. Returns whether it has no errors.
+pub(crate) fn check(program: &mut FrontendResult, sink: &mut DiagnosticSink) -> bool {
+    let Some(origin) = &program.origin else {
+        return false;
+    };
     program.sources.truncate(origin.files);
-    let mut sink = DiagnosticSink::new();
     let checked = zirk_sema::check_to_lower(
         &mut program.sources,
         &program.program,
         &origin.globals,
-        &mut sink,
+        sink,
     );
-    if !sink.is_empty() {
-        return None;
+    if sink.has_errors() {
+        return false;
     }
     program.checked = checked;
-    Some(())
+    true
 }
 
 fn encloses(outer: Span, inner: Span) -> bool {
@@ -311,6 +311,10 @@ mod tests {
     struct Copy {
         directory: PathBuf,
         entry: PathBuf,
+    }
+
+    fn checks(program: &mut FrontendResult) -> bool {
+        check(program, &mut DiagnosticSink::new())
     }
 
     fn next_copy() -> usize {
@@ -494,7 +498,10 @@ mod tests {
                 changes += 1;
             }
         }
-        check(&mut program).expect("the changed program has nothing wrong");
+        assert!(
+            checks(&mut program),
+            "the changed program has nothing wrong"
+        );
         let (code, _) = generated(&program, &mut parts, &kept_code);
         let fresh_code = copy.directory.join("fresh");
         let (from_nothing, _) = generated(&program, &mut Default::default(), &fresh_code);
@@ -625,7 +632,7 @@ mod tests {
                 assert!(!change(old, new), "{new}");
             }
             assert!(change("this.count += 1;", "this.count += 2;"));
-            check(&mut program).expect("the changed program");
+            assert!(checks(&mut program), "the changed program");
         });
     }
 
@@ -636,20 +643,20 @@ mod tests {
             let mut program = copy.build().expect("the program");
             let wrong = PROGRAM.replace("this.count += 1;", "\n\nthis.count += \"é\";");
             replace_body(&mut program, &copy.entry, &wrong).expect("a change inside");
-            assert!(check(&mut program).is_none());
+            assert!(!checks(&mut program));
             let right = PROGRAM.replace("this.count += 1;", "\n\nthis.count += 3;");
             replace_body(&mut program, &copy.entry, &right).expect("a change inside");
-            check(&mut program).expect("the corrected program");
+            assert!(checks(&mut program), "the corrected program");
             let mut parts = Default::default();
             let code = copy.directory.join("code");
             let (before, _) = generated(&program, &mut parts, &code);
             assert_eq!(generated(&program, &mut parts, &code), (before, 0));
             let other = right.replace("+= 3;", "+= 4;");
             replace_body(&mut program, &copy.entry, &other).expect("a change inside");
-            check(&mut program).expect("the changed program");
+            assert!(checks(&mut program), "the changed program");
             assert_eq!(generated(&program, &mut parts, &code).1, 1);
             replace_body(&mut program, &copy.entry, &right).expect("a change inside");
-            check(&mut program).expect("the corrected program");
+            assert!(checks(&mut program), "the corrected program");
             std::fs::write(&copy.entry, &right).expect("write");
             let fresh = copy.build().expect("a build from the start");
             assert_eq!(lowered(&program), lowered(&fresh));

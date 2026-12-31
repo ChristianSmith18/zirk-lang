@@ -175,25 +175,33 @@ impl Session {
             .kept
             .take()
             .and_then(|kept| kept.changed_as_the_files(&self.path));
-        if let Some(kept) = kept.take_if(|kept| crate::patch::check(&mut kept.program).is_some()) {
-            let compilation = self.finish(&kept.program, DiagnosticSink::new());
+        let mut sink = DiagnosticSink::new();
+        if let Some(kept) = kept.take_if(|kept| crate::patch::check(&mut kept.program, &mut sink)) {
+            let compilation = self.finish(&kept.program, sink);
             self.kept = Some(kept);
             return compilation;
         }
-        // It has an error, or a warning, and a build from the start tells it
-        // as every other build does.
+        // It has an error, and a build from the start tells it as every other
+        // build does.
         let surroundings = crate::reuse::Surroundings::of(&self.path);
         let mut sink = DiagnosticSink::new();
-        let Some(program) =
+        let Some(mut program) =
             crate::frontend::run_frontend_to_build(&self.path, &|_, _| {}, &mut sink)
         else {
             self.kept = kept;
             return Compilation::failed(sink);
         };
-        let silent = sink.is_empty();
+        // What was told has to be told again after a change, so it must come
+        // from the check that is repeated.
+        let repeated = sink.is_empty() || {
+            let mut again = DiagnosticSink::new();
+            crate::patch::check(&mut program, &mut again)
+                && sink.suppressed() + again.suppressed() == 0
+                && sink.diagnostics() == again.diagnostics()
+        };
         let compilation = self.finish(&program, sink);
         self.kept = surroundings
-            .filter(|_| silent && !compilation.sink.has_errors())
+            .filter(|_| repeated && !compilation.sink.has_errors())
             .map(|surroundings| Kept {
                 program,
                 surroundings,

@@ -77,7 +77,7 @@ Only a process that stays open does this; nothing checked is written to disk.
 
 It is done in two steps. The first keeps the program after its decorators ran. When a file changes, it is parsed again, whole. If it is what it was in everything but the inside of one function, the new body goes into the kept program, which is then checked and lowered as always. Loading the files and running the decorators, more than a quarter of the time in `items`, is saved, and there is no record of who uses what that could be wrong.
 
-A build starts from the beginning when the change is outside a function; when the type of the function is inferred from its body; when the body can run at compile time or a decorator can use it; when a decorator put it somewhere else or generated rules that look at every body; when the manifest or a package changed; and when the program has anything to tell, so that an error or a warning always comes from an ordinary build.
+A build starts from the beginning when the change is outside a function; when the type of the function is inferred from its body; when the body can run at compile time or a decorator can use it; when a decorator put it somewhere else or generated rules that look at every body; when the manifest or a package changed; when the change has an error, which an ordinary build tells; and when the program has a warning that the check alone does not give again.
 
 Positions identify everything the compiler knows about a program. So that a new line does not move every function after it, positions go on meaning the text that was read first, and the new body gets positions after its end. The source file turns them into the real line and column.
 
