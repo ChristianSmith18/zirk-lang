@@ -8851,12 +8851,11 @@ fn main(): Void {{
         "{}",
         bodies[1]
     );
+    // Only the two requests that reached the handler of `/scope/:id` used the
+    // provider of the request.
     assert_eq!(
         normalize(&String::from_utf8_lossy(&output.stdout)).trim(),
-        format!(
-            "{}application-closed\nserved",
-            "request-closed\n".repeat(11)
-        )
+        "request-closed\nrequest-closed\napplication-closed\nserved"
     );
 }
 

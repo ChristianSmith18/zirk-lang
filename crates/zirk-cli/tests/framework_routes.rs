@@ -742,9 +742,9 @@ fn a_contract_is_answered_by_the_class_the_module_lists() {
     let provider = |class: &str| {
         let line = generated
             .lines()
-            .find(|line| line.contains(&format!("{class}();")))
+            .find(|line| line.contains("_value_") && line.contains(&format!("{class}()")))
             .unwrap_or_else(|| panic!("no `{class}` in {generated}"));
-        line.split("provider_value_")
+        line.split("_value_")
             .nth(1)
             .and_then(|rest| rest.split(':').next())
             .expect("its number")

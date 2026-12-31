@@ -3250,18 +3250,10 @@ pub(crate) fn validate_framework_metadata_graph(
         }
         keys.insert(key, record);
     }
-    let _ = validate_portable_route_parameter_bindings(records)?;
     Ok(())
 }
 
 pub(crate) fn build_portable_route_parameter_bindings(
-    records: &[PortableFrameworkRecord],
-    contracts: &crate::contract_providers::ContractProviders<'_>,
-) -> Result<Vec<PortableRouteParameterBinding>, ProjectError> {
-    validate_portable_route_parameter_bindings(records, contracts)
-}
-
-fn validate_portable_route_parameter_bindings(
     records: &[PortableFrameworkRecord],
     contracts: &crate::contract_providers::ContractProviders<'_>,
 ) -> Result<Vec<PortableRouteParameterBinding>, ProjectError> {

@@ -292,14 +292,14 @@ fn a_provider_that_fails_answers_500_only_where_it_is_used() {
             r#"@Injectable("request") share class Faulty { construct() throws Broken { throw Broken(); } }
 @Controller("/faulty") share class Unlucky implements Controlled {
     construct(private faulty: Faulty) {}
-    @Get("/") show(): String { return "never"; }
+    @Get("/plain") show(): String { return "never"; }
     @Guards(KeyGuard) @Get("/guarded") guarded(): String { return "never"; }
 }
 @Module([Items, Unlucky], [KeysModule], [Marker, Faulty], [])"#,
         );
     assert_ne!(application, APPLICATION);
     let requests = [
-        ("/faulty/", "", ""),
+        ("/faulty/plain", "", ""),
         // The guard refuses before the controller is created.
         ("/faulty/guarded", "", ""),
         ("/faulty/guarded", "X-Key: open\r\n", ""),
