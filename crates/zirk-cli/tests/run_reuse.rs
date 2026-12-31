@@ -173,10 +173,7 @@ fn a_change_in_a_local_package_is_noticed() {
     .expect("write");
     std::fs::write(library.join("src/package.zrk"), word("packaged")).expect("write");
     let added = project.zirk(&["add", "words", "--path", "../words"]);
-    project.write(
-        "src/word.zrk",
-        "import { word as inner } from words;\n\nshare fn word(): String {\n    return inner();\n}\n",
-    );
+    project.write("src/main.zrk", &MAIN.replace("\"./word\"", "words"));
     let (output, _) = project.run();
     assert_eq!(output, "packaged\n", "{added}");
     project.settle();
