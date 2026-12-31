@@ -3890,11 +3890,14 @@ impl<'module> Interpreter<'module> {
             } => {
                 let receiver = self.value(frame_index, *object)?;
                 let layout = self.object_layout(frame_index, *object)?;
-                let callee = self
-                    .module
-                    .objects
-                    .get(layout as usize)
-                    .and_then(|layout| layout.methods.get(*index as usize))
+                let callee = match self.abstract_view(frame_index, *object) {
+                    Some(table) => table.methods.get(*index as usize),
+                    None => self
+                        .module
+                        .objects
+                        .get(layout as usize)
+                        .and_then(|layout| layout.methods.get(*index as usize)),
+                }
                     .cloned()
                     .ok_or_else(|| {
                         ExecutionFault::Internal(format!(
@@ -6352,6 +6355,7 @@ impl<'module> Interpreter<'module> {
                         "LoadField reads a non-aggregate value".into(),
                     ));
                 };
+                let index = &self.field_position(frame_index, *object, *index);
                 let Some(entry) = self.heap.get(id) else {
                     return Err(ExecutionFault::Internal(
                         "LoadField reads a missing heap value".into(),
@@ -6410,6 +6414,7 @@ impl<'module> Interpreter<'module> {
                     ));
                 };
                 let value = self.value(frame_index, *value)?;
+                let index = &self.field_position(frame_index, *object, *index);
                 let Some(HeapEntry::Object { layout, fields, .. }) = self.heap.get_mut(id) else {
                     return Err(ExecutionFault::Internal(
                         "StoreField writes a heap value that is not an object".into(),
@@ -11107,6 +11112,37 @@ impl<'module> Interpreter<'module> {
             .map(|instruction| instruction.ty)
     }
 
+    /// How the object in `operand` supplies the members of the abstract class
+    /// the code sees it as. `None` when it is seen as its own class or a base
+    /// of it, whose indices are the object's own.
+    fn abstract_view(
+        &self,
+        frame_index: usize,
+        operand: zirk_ir::Operand,
+    ) -> Option<&zirk_ir::AbstractTable> {
+        let Ok(Value::Heap(id)) = self.value(frame_index, operand) else {
+            return None;
+        };
+        let Some(HeapEntry::Object { layout, .. }) = self.heap.get(id) else {
+            return None;
+        };
+        let layout = self.module.objects.get(*layout as usize)?;
+        if layout.abstracts.is_empty() {
+            return None;
+        }
+        match self.operand_type(frame_index, operand)? {
+            IrType::Object(class) => layout.abstract_table(class),
+            _ => None,
+        }
+    }
+
+    /// The position in the object of a field named through `operand`.
+    fn field_position(&self, frame_index: usize, operand: zirk_ir::Operand, index: u32) -> u32 {
+        self.abstract_view(frame_index, operand)
+            .and_then(|table| table.fields.get(index as usize).copied())
+            .unwrap_or(index)
+    }
+
     fn object_layout(
         &self,
         frame_index: usize,
@@ -12649,6 +12685,7 @@ mod tests {
             contracts: Vec::new(),
             methods: Vec::new(),
             ancestors,
+            abstracts: Vec::new(),
         };
         let module = Module {
             functions: vec![main],
@@ -13223,6 +13260,7 @@ mod tests {
                 contracts: vec![],
                 methods: vec![],
                 ancestors: vec![0],
+                abstracts: Vec::new(),
             }],
             ..Module::default()
         };
@@ -14925,6 +14963,7 @@ mod tests {
                     specializations: Vec::new(),
                 }],
                 ancestors: Vec::new(),
+                abstracts: Vec::new(),
             }],
             contracts: vec![ContractLayout {
                 name: "Readable".into(),
@@ -14979,6 +15018,7 @@ mod tests {
                 contracts: Vec::new(),
                 methods: Vec::new(),
                 ancestors: Vec::new(),
+                abstracts: Vec::new(),
             }],
             ..Module::default()
         };
@@ -15081,6 +15121,7 @@ mod tests {
                 contracts: Vec::new(),
                 methods: Vec::new(),
                 ancestors: Vec::new(),
+                abstracts: Vec::new(),
             }],
             ..Module::default()
         };
@@ -15150,6 +15191,7 @@ mod tests {
                 contracts: Vec::new(),
                 methods: Vec::new(),
                 ancestors: Vec::new(),
+                abstracts: Vec::new(),
             }],
             ..Module::default()
         };
@@ -15756,6 +15798,7 @@ mod tests {
             contracts: Vec::new(),
             methods: Vec::new(),
             ancestors,
+            abstracts: Vec::new(),
         };
         let module = Module {
             functions: vec![main],
@@ -16404,6 +16447,7 @@ mod tests {
                 contracts: Vec::new(),
                 methods: Vec::new(),
                 ancestors: vec![0],
+                abstracts: Vec::new(),
             }],
             functions: vec![Function {
                 name: "main".into(),
@@ -16508,6 +16552,7 @@ mod tests {
                 contracts: Vec::new(),
                 methods: Vec::new(),
                 ancestors: vec![0],
+                abstracts: Vec::new(),
             }],
             functions: vec![Function {
                 name: "main".into(),
@@ -16631,6 +16676,7 @@ mod tests {
                 contracts: Vec::new(),
                 methods: Vec::new(),
                 ancestors: vec![0],
+                abstracts: Vec::new(),
             }],
             functions: vec![Function {
                 name: "main".into(),

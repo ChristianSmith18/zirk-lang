@@ -2688,6 +2688,7 @@ fn thread_run_emits_managed_callback_adapter_and_rooted_output_abi() {
             contracts: vec![],
             methods: vec![],
             ancestors: vec![0],
+            abstracts: Vec::new(),
         }],
         ..Module::default()
     };

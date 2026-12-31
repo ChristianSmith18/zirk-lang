@@ -1,0 +1,44 @@
+// An error that is caught by its own class is still any of the types it
+// implements.
+import { stdout } from std.io;
+import { JSON, JsonConversionError } from std.json;
+
+class Limit implements RuntimeError {
+    private inmut detail: String;
+
+    construct(detail: String) { this.detail = detail; }
+
+    message(): String { return this.detail; }
+    code(): String { return "LIMIT"; }
+    cause(): Error? { return null; }
+    stack_trace(): StackTrace { return StackTrace(); }
+}
+
+fn optional(error: Throwable?): String { return error == null ? "none" : "some"; }
+
+fn text(error: Error): String { return error.message(); }
+
+fn throwable(error: Throwable): String { return error.code(); }
+
+fn last(): Throwable? {
+    mut found: Throwable? = null;
+    try { throw InvalidArgumentError("kept"); } catch InvalidArgumentError(error) { found = error; }
+    return found;
+}
+
+fn main(): Void {
+    try { throw JsonConversionError("wrong"); } catch JsonConversionError(error) {
+        stdout.println(optional(error) + " " + text(error));
+        stdout.println(throwable(error) == error.code());
+        mut errors: List<Throwable> = [];
+        errors.add(error);
+        errors.add(Limit("own"));
+        for one in errors { stdout.println(one.message()); }
+    }
+    try { throw Limit("full"); } catch Limit(error) { stdout.println(optional(error) + " " + throwable(error)); }
+    inmut kept: Throwable? = last();
+    if kept != null { stdout.println(kept.message()); }
+    stdout.println(optional(null));
+}
+
+main();
