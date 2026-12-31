@@ -4,6 +4,7 @@
 | --- | --- |
 | `new`, `init` | Create or initialize a project |
 | `run`, `build`, `check` | Execute, produce artifacts, or analyze only |
+| `watch` | Run, and start again on every change |
 | `test`, `bench` | Run correctness or performance suites |
 | `format`, `lint` | Canonical formatting and static analysis |
 | `prepare` | Audit permissions, targets, and publication |
@@ -17,6 +18,25 @@ Commands provide deterministic output and `--json` where automation requires
 it. `--dry-run` resolves and displays a plan without executing build/runtime
 code. `check` stops before LLVM. CI never prompts, and `build` never treats a
 manifest edit as permission consent.
+
+## Running while you edit: `watch`
+
+`zirk watch [FILE]` builds and runs the project, or one source file, and does it
+again each time one of its files is saved. It is available on macOS and Linux.
+
+- A program that does not build shows its errors, and the previous version keeps
+  running.
+- Before a new version starts, the previous one receives the signal of a request
+  to end and has five seconds to finish. What it held in memory is lost.
+- If the program ends by itself, the command waits for the next change.
+- Permissions are those of `zirk run`, and are asked for in the same way.
+- Saving a change that only touches comments and moves nothing builds nothing.
+- The program is built without optimization. Measure speed with
+  `zirk build --release`.
+
+Changing the inside of a function is the fastest case, because the rest of the
+program is kept from the previous build. `--json` and `--color=CHOICE` are the
+only options. Ctrl-C ends the program and the command.
 
 ## Query commands: `info` and `api`
 
