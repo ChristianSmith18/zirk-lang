@@ -363,7 +363,9 @@ share class UserService { construct() {} }
     assert!(zirk_cli::frontend::run_frontend(&project.path("main.zrk"), &mut sink).is_none());
     assert!(
         sink.diagnostics().iter().any(|diagnostic| {
-            diagnostic.message.contains("framework metadata graph")
+            diagnostic
+                .message
+                .contains("framework route parameter metadata is invalid")
                 && diagnostic
                     .cause
                     .as_deref()
@@ -669,12 +671,6 @@ fn main(): Void {}
             .functions
             .contains_key("_zirk_application_scope_create")
     );
-    assert!(
-        frontend
-            .checked
-            .functions
-            .contains_key("_zirk_request_scope_create")
-    );
     let provider_ir = zirk_ir::lower(&frontend.program, &frontend.checked);
     assert!(zirk_ir::verify(&provider_ir).is_ok());
     let construction_calls = provider_ir
@@ -737,12 +733,6 @@ fn main(): Void {}
             .functions
             .contains_key("_zirk_application_scope_create")
     );
-    assert!(
-        frontend
-            .checked
-            .functions
-            .contains_key("_zirk_request_scope_create")
-    );
     let generated_source = frontend
         .sources
         .files()
@@ -750,14 +740,16 @@ fn main(): Void {}
         .map(|(_, source)| source.text())
         .expect("generated provider and route source");
     assert!(generated_source.contains("mut application: _zirk_application_scope"));
-    assert!(generated_source.contains("mut request_scope: _zirk_request_scope"));
+    assert!(
+        generated_source.contains("mut request_scope: _zirk_request_scope = _zirk_request_scope(")
+    );
     assert!(generated_source.contains("request_scope.provider_1()"));
     assert!(generated_source.contains("HTTPRouteHandler.create(\"GET\", \"/scope/:id\""));
     assert!(generated_source.contains("Int32.parse(_zirk_route_0_arg_0_raw)"));
     assert!(generated_source.contains("JSON.parse(_zirk_route_0_arg_1_text)"));
     assert!(generated_source.contains("Int32.parse(_zirk_route_0_arg_1_serialized)"));
     assert!(generated_source.contains("_zirk_framework_route_0("));
-    assert!(generated_source.contains("_ = this._provider_1.close();"));
+    assert!(generated_source.contains("if held_1 != null { _ = held_1.close(); }"));
     assert!(generated_source.contains("finally { request_scope.close(); }"));
 
     let module = zirk_ir::lower(&frontend.program, &frontend.checked);
