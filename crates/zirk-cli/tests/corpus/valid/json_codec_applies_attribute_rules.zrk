@@ -10,6 +10,25 @@ fn dec Min(size: Int32) {
     }
 }
 
+fn dec Least(size: Int32) {
+    parameter(target) {
+        match target.transform {
+            Augment(builder) => { builder.require_at_least(size); }
+            _ => { }
+        }
+    }
+}
+
+class Counted implements JSONCodec<Counted> {
+    @Min(3)
+    public mut name: String;
+    public mut count: Int32;
+    construct(name: String, @Least(3) count: Int32) {
+        this.name = name;
+        this.count = count;
+    }
+}
+
 class Changing implements JSONCodec<Changing> {
     @Min(3)
     public mut name: String;
@@ -34,7 +53,15 @@ class FixedDefault implements JSONCodec<FixedDefault> {
     construct() { }
 }
 
+fn counted(text: String): String {
+    try { return Counted.decode_json(JSON.parse(text)).count.to_string(); }
+    catch JsonConversionError(error) { return error.message(); }
+}
+
 fn main(): Void {
+    stdout.println(counted("\{\"name\":\"lamp\",\"count\":5\}"));
+    stdout.println(counted("\{\"name\":\"lamp\",\"count\":1\}"));
+    stdout.println(counted("\{\"name\":\"a\",\"count\":5\}"));
     for text in ["\{\"name\":\"lamp\"\}", "\{\"name\":\"a\"\}"] {
         try { stdout.println(Changing.decode_json(JSON.parse(text)).name); }
         catch JsonConversionError(error) { stdout.println(error.message()); }

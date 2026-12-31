@@ -1,3 +1,6 @@
+5
+@Least requires `count` to be at least 3
+@Min requires `name` to have at least 3 graphemes
 lamp
 lamp
 lamp

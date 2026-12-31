@@ -237,10 +237,12 @@ fn json_codec_added_rules(constructor: &ConstructDecl) -> Vec<Stmt> {
         .iter()
         .filter(|statement| {
             let at = statement.span();
+            // The rules of a parameter already ran when the codec called the
+            // constructor, and name what only exists there.
             at == constructor.span
                 || at.file != written.file
-                || at.start < written.start
-                || at.end > written.end
+                || at.end <= constructor.span.start
+                || at.start >= written.end
         })
         .cloned()
         .collect()
