@@ -1,0 +1,620 @@
+//! Changes the body of a function in a program that is already checked.
+//!
+//! Loading the files of a program and running its decorators takes longer than
+//! checking it, and gives the same as before when only the inside of a
+//! function changed. A process that stays open can then put the new body in
+//! the program it has.
+//!
+//! The file is parsed again, whole, and has to be what it was in everything
+//! but one body. What a decorator, the loader or an inferred signature may
+//! take from that body is ruled out one by one. Every doubt means building
+//! from the start: a change that is refused here only costs time.
+
+use std::path::Path;
+
+use zirk_ast::{Block, ClassDecl, Program};
+use zirk_diagnostics::{DiagnosticSink, SourceFile, Span};
+use zirk_lexer::{StrPart, Token, TokenKind};
+use zirk_sema::ProjectGlobalSpec;
+
+use crate::frontend::{FrontendResult, NAMES_LOOKED_UP_IN_TEXT, ReadBodies};
+use crate::modules::{Unit, parse_file};
+
+/// The text of a file grows with every change. Past this it is time to start
+/// again.
+const MOST_TEXT: usize = 4 * 1024 * 1024;
+
+/// What the program was made from.
+pub(crate) struct Origin {
+    units: Vec<Unit>,
+    globals: Vec<ProjectGlobalSpec>,
+    reads_places: bool,
+    read_bodies: ReadBodies,
+    /// The files the program has. Checking it may add others.
+    files: usize,
+}
+
+impl Origin {
+    pub(crate) fn new(
+        units: Vec<Unit>,
+        globals: Vec<ProjectGlobalSpec>,
+        read_bodies: ReadBodies,
+        sources: &zirk_diagnostics::SourceMap,
+    ) -> Self {
+        // A decorator that asks where its target is depends on every change
+        // before it.
+        let reads_places = sources.files().any(|(_, file)| {
+            ["source_start", "source_end"]
+                .iter()
+                .any(|name| file.text().contains(name))
+        });
+        Self {
+            units,
+            globals,
+            reads_places,
+            read_bodies,
+            files: sources.files().count(),
+        }
+    }
+}
+
+/// A body and the declaration it belongs to.
+struct Declared {
+    span: Span,
+    /// Nothing outside the body depends on what is in it.
+    contained: bool,
+}
+
+/// Calls `visit` with every body that a declaration of `program` has.
+fn each_body(program: &mut Program, visit: &mut dyn FnMut(Declared, &mut Block)) {
+    fn class(decl: &mut ClassDecl, visit: &mut dyn FnMut(Declared, &mut Block)) {
+        for constructor in &mut decl.constructors {
+            let declared = Declared {
+                span: constructor.span,
+                contained: true,
+            };
+            visit(declared, &mut constructor.body);
+        }
+        methods(&mut decl.methods, visit);
+        for nested in &mut decl.nested {
+            class(nested, visit);
+        }
+    }
+    fn methods(methods: &mut [zirk_ast::MethodDecl], visit: &mut dyn FnMut(Declared, &mut Block)) {
+        for method in methods {
+            if let Some(body) = &mut method.body {
+                let declared = Declared {
+                    span: method.span,
+                    // Otherwise its type is the one of what it returns.
+                    contained: method.return_type.is_some(),
+                };
+                visit(declared, body);
+            }
+        }
+    }
+    for function in &mut program.functions {
+        let declared = Declared {
+            span: function.span,
+            contained: function.return_type.is_some() && !function.is_const,
+        };
+        visit(declared, &mut function.body);
+    }
+    for decl in &mut program.classes {
+        class(decl, visit);
+    }
+    for contract in &mut program.contracts {
+        methods(&mut contract.methods, visit);
+    }
+    for module in &mut program.modules {
+        each_body(&mut module.body, visit);
+    }
+}
+
+/// Puts what the file at `path` contains now, `text`, in the program, if only
+/// the inside of one function changed. Otherwise the program is left as it
+/// was and the answer is `None`.
+pub(crate) fn replace_body(program: &mut FrontendResult, path: &Path, text: &str) -> Option<()> {
+    let origin = program.origin.as_mut()?;
+    if origin.reads_places || origin.read_bodies.every {
+        return None;
+    }
+    let named = (program.sources.files())
+        .filter(|(_, source)| Path::new(source.name()) == path)
+        .map(|(id, _)| id)
+        .collect::<Vec<_>>();
+    // The body of a decorator has its own copy of the file for each use.
+    let [id] = named[..] else {
+        return None;
+    };
+    let file = program.sources.file(id);
+    if file.identity()?.package != "local" || file.text().len() + text.len() > MOST_TEXT {
+        return None;
+    }
+    let before = file.written();
+    // What the loader and the compiler look for in the text itself.
+    let same = |finds: &dyn Fn(&str) -> bool| finds(before) == finds(text);
+    if !same(&zirk_sema::stdlib::uses_collection_pipeline)
+        || !same(&zirk_sema::stdlib::uses_reflect)
+        || !NAMES_LOOKED_UP_IN_TEXT
+            .iter()
+            .all(|name| same(&|text| text.contains(name)))
+    {
+        return None;
+    }
+    let unit = (origin.units.iter_mut()).find(|unit| unit.program.span.file == id)?;
+    // A name is read as another when nothing in the whole package uses it for
+    // something else.
+    let own = zirk_sema::isolation::qualified_name("local", "");
+    if !unit.program.module_reexports.is_empty()
+        || unit.renames.values().any(|name| name.starts_with(&own))
+    {
+        return None;
+    }
+
+    let place = changed_body(file, &mut unit.program, text)?;
+    if !place.contained
+        || (origin.read_bodies.used.iter()).any(|used| encloses(*used, place.declaration))
+    {
+        return None;
+    }
+    let file = file.edited(text, place.body.start + 1, place.body.end - 1)?;
+    let mut sink = DiagnosticSink::new();
+    let read = SourceFile::new(file.name(), text);
+    let tokens = zirk_lexer::tokenize(&read, &mut sink);
+    let tokens = tokens.into_iter().map(|token| placed(&file, token));
+    let renames = unit.renames.clone();
+    let mut now = parse_file(&file, tokens.collect(), |_| renames, &mut sink);
+    if !sink.is_empty() {
+        return None;
+    }
+
+    let nothing = || Block {
+        statements: Vec::new(),
+        span: place.body,
+    };
+    // Both programs trade that body, so they are the same when nothing else
+    // changed.
+    let old = trade(&mut unit.program, &place, nothing())?;
+    let Some(new) = trade(&mut now.program, &place, nothing()) else {
+        trade(&mut unit.program, &place, old);
+        return None;
+    };
+    let mut found = 0;
+    let mut as_written = true;
+    each_body(&mut program.program, &mut |declared, body| {
+        if declared.span == place.declaration {
+            found += 1;
+            as_written &= *body == old;
+        }
+    });
+    // A decorator may have changed the body, or put it somewhere else.
+    if now.program != unit.program || found == 0 || !as_written {
+        trade(&mut unit.program, &place, old);
+        return None;
+    }
+    each_body(&mut program.program, &mut |declared, body| {
+        if declared.span == place.declaration {
+            *body = new.clone();
+        }
+    });
+    trade(&mut unit.program, &place, new);
+    program.sources.replace(id, file);
+    Some(())
+}
+
+/// Checks the program again. The answer is `None` when there is anything to
+/// tell about it.
+pub(crate) fn check(program: &mut FrontendResult) -> Option<()> {
+    let origin = program.origin.as_ref()?;
+    program.sources.truncate(origin.files);
+    let mut sink = DiagnosticSink::new();
+    let checked = zirk_sema::check_to_lower(
+        &mut program.sources,
+        &program.program,
+        &origin.globals,
+        &mut sink,
+    );
+    if !sink.is_empty() {
+        return None;
+    }
+    program.checked = checked;
+    Some(())
+}
+
+fn encloses(outer: Span, inner: Span) -> bool {
+    outer.file == inner.file && outer.start <= inner.start && inner.end <= outer.end
+}
+
+struct Place {
+    declaration: Span,
+    body: Span,
+    contained: bool,
+}
+
+/// The smallest body of `program` that has every difference between what
+/// `file` contained and `now`.
+fn changed_body(file: &SourceFile, program: &mut Program, now: &str) -> Option<Place> {
+    let before = file.written().as_bytes();
+    let now = now.as_bytes();
+    let shortest = before.len().min(now.len());
+    let same_start = (0..shortest)
+        .take_while(|&at| before[at] == now[at])
+        .count();
+    let same_end = (0..shortest - same_start)
+        .take_while(|&at| before[before.len() - 1 - at] == now[now.len() - 1 - at])
+        .count();
+    let changed = same_start as u32..(before.len() - same_end) as u32;
+
+    let mut place: Option<Place> = None;
+    each_body(program, &mut |declared, body| {
+        let span = body.span;
+        if span.file != file.id() || span.len() < 2 {
+            return;
+        }
+        let open = file.position_in_written(span.start);
+        let close = file.position_in_written(span.end - 1);
+        if before.get(open as usize) == Some(&b'{')
+            && before.get(close as usize) == Some(&b'}')
+            && open < changed.start
+            && changed.end <= close
+            && place
+                .as_ref()
+                .is_none_or(|place| encloses(place.body, span))
+        {
+            place = Some(Place {
+                declaration: declared.span,
+                body: span,
+                contained: declared.contained,
+            });
+        }
+    });
+    place
+}
+
+/// Puts `block` in the place of the body at `place`, which it returns.
+fn trade(program: &mut Program, place: &Place, block: Block) -> Option<Block> {
+    let mut block = Some(block);
+    let mut old = None;
+    each_body(program, &mut |declared, body| {
+        if declared.span == place.declaration
+            && body.span == place.body
+            && let Some(block) = block.take()
+        {
+            old = Some(std::mem::replace(body, block));
+        }
+    });
+    old
+}
+
+/// `token`, read from what `file` contains, at the position that `file` gives
+/// to it.
+fn placed(file: &SourceFile, mut token: Token) -> Token {
+    let place = |span: Span| file.span_of_written(span.start, span.end);
+    token.span = place(token.span);
+    if let TokenKind::InterpolatedStr(parts) = &mut token.kind {
+        for part in parts {
+            if let StrPart::Expr { span, .. } = part {
+                *span = place(*span);
+            }
+        }
+    }
+    token
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::*;
+
+    /// A copy of a program of the repository, to change it.
+    struct Copy {
+        directory: PathBuf,
+        entry: PathBuf,
+    }
+
+    fn next_copy() -> usize {
+        static COPIES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    impl Copy {
+        fn new(name: &str) -> Self {
+            let demos = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../demo");
+            Self::of(&demos.join(name))
+        }
+
+        fn of(original: &Path) -> Self {
+            let name = original.file_name().expect("a name");
+            let directory = std::env::temp_dir()
+                .canonicalize()
+                .expect("the directory for temporary files")
+                .join(format!("zirk-patch-{}-{}", std::process::id(), next_copy()));
+            let _ = std::fs::remove_dir_all(&directory);
+            let entry = directory.join(name);
+            copy(original, &entry);
+            Self { directory, entry }
+        }
+
+        fn written(name: &str, text: &str) -> Self {
+            let directory = std::env::temp_dir()
+                .canonicalize()
+                .expect("the directory for temporary files")
+                .join(format!("zirk-patch-{}-{name}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&directory);
+            std::fs::create_dir_all(&directory).expect("create");
+            let entry = directory.join("program.zrk");
+            std::fs::write(&entry, text).expect("write");
+            Self { directory, entry }
+        }
+
+        fn build(&self) -> Option<FrontendResult> {
+            let mut sink = DiagnosticSink::new();
+            let program =
+                crate::frontend::run_frontend_to_build(&self.entry, &|_, _| {}, &mut sink);
+            for diagnostic in sink.diagnostics() {
+                println!("{}: {diagnostic:?}", self.entry.display());
+            }
+            program.filter(|_| sink.is_empty())
+        }
+    }
+
+    impl Drop for Copy {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.directory);
+        }
+    }
+
+    fn copy(from: &Path, to: &Path) {
+        if from.is_dir() {
+            std::fs::create_dir_all(to).expect("create");
+            for entry in std::fs::read_dir(from).expect("read") {
+                let entry = entry.expect("read");
+                if entry.file_name() != "build" {
+                    copy(&entry.path(), &to.join(entry.file_name()));
+                }
+            }
+        } else {
+            std::fs::create_dir_all(to.parent().expect("a directory")).expect("create");
+            std::fs::copy(from, to).expect("copy");
+        }
+    }
+
+    /// The lowered program, with the places of its files as a build from the
+    /// start gives them.
+    fn lowered(program: &FrontendResult) -> String {
+        let text = format!("{:?}", zirk_ir::lower(&program.program, &program.checked));
+        let bytes = text.as_bytes();
+        let mut out = String::with_capacity(text.len());
+        let mut file = 0;
+        let mut at = 0;
+        while at < bytes.len() {
+            let start = at;
+            while at < bytes.len() && !bytes[at].is_ascii_digit() {
+                at += 1;
+            }
+            out.push_str(&text[start..at]);
+            let digits = at;
+            while at < bytes.len() && bytes[at].is_ascii_digit() {
+                at += 1;
+            }
+            let Ok(number) = text[digits..at].parse::<u32>() else {
+                out.push_str(&text[digits..at]);
+                continue;
+            };
+            let known = program.sources.files().nth(file as usize);
+            // What is generated can have places after the end of the file.
+            let place = |offset| {
+                known.map(|(_, file)| {
+                    let end = file.written().len() as u32;
+                    file.position_in_written(offset).min(end)
+                })
+            };
+            let number = if out.ends_with("FileId(") {
+                file = number;
+                number
+            } else if out.ends_with("start: ") {
+                place(number).unwrap_or(number)
+            } else if out.ends_with("end: ") && number > 0 {
+                place(number - 1).map_or(number, |end| end + 1)
+            } else if bytes.get(at) == Some(&b'.')
+                && bytes.get(at + 1).is_some_and(u8::is_ascii_digit)
+            {
+                // `kind.file.position` is how what a place generates is named.
+                file = number;
+                number
+            } else if out.ends_with(&format!("{file}.")) {
+                place(number).unwrap_or(number)
+            } else {
+                number
+            };
+            out.push_str(&number.to_string());
+        }
+        out
+    }
+
+    /// Writes something new in every function of the program, one after the
+    /// other, and compares the result with a build from the start. Returns how
+    /// many changes were made without one.
+    fn change_everything(copy: &Copy) -> Option<usize> {
+        let mut program = copy.build()?;
+        let mut declarations = Vec::new();
+        let origin = program.origin.as_mut().expect("what it was made from");
+        for unit in &mut origin.units {
+            let constructors = (unit.program.classes.iter())
+                .flat_map(|class| &class.constructors)
+                .map(|constructor| constructor.span)
+                .collect::<Vec<_>>();
+            each_body(&mut unit.program, &mut |declared, body| {
+                let first = !constructors.contains(&declared.span);
+                declarations.push((declared.span, body.span, first));
+            });
+        }
+        let mut changes = 0;
+        for (index, (declaration, body, statement)) in declarations.into_iter().enumerate() {
+            let source = program.sources.file(declaration.file);
+            if source.identity().map(|identity| identity.package.as_str()) != Some("local") {
+                continue;
+            }
+            let path = PathBuf::from(source.name());
+            let mut text = source.written().to_owned();
+            let inside = source.position_in_written(body.start) as usize + 1;
+            let added = if statement {
+                format!("\n    // é\n    inmut added_{index}: Int32 = {index};\n")
+            } else {
+                "\n    // é\n".to_owned()
+            };
+            text.insert_str(inside, &added);
+            if replace_body(&mut program, &path, &text).is_some() {
+                std::fs::write(&path, &text).expect("write");
+                changes += 1;
+            }
+        }
+        check(&mut program).expect("the changed program has nothing wrong");
+        let fresh = copy.build().expect("a build from the start agrees");
+        let (kept, fresh) = (lowered(&program), lowered(&fresh));
+        if kept != fresh {
+            let at = kept
+                .bytes()
+                .zip(fresh.bytes())
+                .take_while(|(a, b)| a == b)
+                .count();
+            let around = |text: &str| {
+                let text = text.as_bytes();
+                let shown = &text[at.saturating_sub(300)..(at + 200).min(text.len())];
+                String::from_utf8_lossy(shown).into_owned()
+            };
+            panic!(
+                "{}:\nkept  {}\nfresh {}",
+                copy.entry.display(),
+                around(&kept),
+                around(&fresh)
+            );
+        }
+        Some(changes)
+    }
+
+    #[test]
+    fn a_changed_program_is_the_one_a_build_from_the_start_gives() {
+        std::thread::scope(|scope| {
+            for name in [
+                "09-clases-y-objetos.zrk",
+                "12-genericos-y-contratos.zrk",
+                "22-concurrencia-estructurada.zrk",
+                "46-json-codecs-generados.zrk",
+                "62-fastapi-service",
+                "63-nestjs-modules",
+            ] {
+                scope.spawn(move || {
+                    crate::on_compiler_stack(|| {
+                        let changes = change_everything(&Copy::new(name));
+                        assert!(
+                            changes.is_some_and(|changes| changes > 0),
+                            "{name}: {changes:?}"
+                        );
+                    });
+                });
+            }
+        });
+    }
+
+    #[test]
+    #[ignore = "takes minutes; the test above has some of these programs"]
+    fn every_demo_can_change() {
+        let demos = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../demo");
+        let mut paths = Vec::new();
+        for directory in [demos.join("fixtures"), demos] {
+            for entry in std::fs::read_dir(directory).expect("read") {
+                paths.push(entry.expect("read").path());
+            }
+        }
+        paths.retain(|path| path.is_dir() || path.extension().is_some_and(|end| end == "zrk"));
+        paths.sort();
+        let next = std::sync::Mutex::new(paths.into_iter());
+        std::thread::scope(|scope| {
+            for _ in 0..3 {
+                scope.spawn(|| {
+                    loop {
+                        let Some(path) = next.lock().expect("the list").next() else {
+                            break;
+                        };
+                        if !path.ends_with("fixtures") {
+                            crate::on_compiler_stack(|| {
+                                println!(
+                                    "{}: {:?}",
+                                    path.display(),
+                                    change_everything(&Copy::of(&path))
+                                );
+                            });
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    const PROGRAM: &str = "import { stdout } from std.io;\n\
+        const fn twice(value: Int32): Int32 { return value * 2; }\n\
+        fn inferred(): Int32 { return 1; }\n\
+        fn shown() { return 1; }\n\
+        class Counter {\n\
+            private mut count: Int32 = 0;\n\
+            next(): Int32 { this.count += 1; return this.count; }\n\
+        }\n\
+        fn main(): Void { stdout.println(\"{Counter().next()} {inferred()} {shown()}\"); }\n\
+        main();\n";
+
+    #[test]
+    fn only_a_change_inside_a_function_is_put_in_the_program() {
+        crate::on_compiler_stack(|| {
+            let copy = Copy::written("refused", PROGRAM);
+            let mut program = copy.build().expect("the program");
+            let mut change = |old: &str, new: &str| {
+                assert_eq!(PROGRAM.matches(old).count(), 1, "{old}");
+                replace_body(&mut program, &copy.entry, &PROGRAM.replace(old, new)).is_some()
+            };
+            for (old, new) in [
+                ("inferred(): Int32 {", "inferred(): Int64 {"),
+                ("count: Int32 = 0", "count: Int32 = 1"),
+                ("main();\n", "main();\nmain();\n"),
+                ("class Counter", "class Meter"),
+                // What it returns is its type.
+                ("shown() { return 1;", "shown() { return \"1\";"),
+                // The compiler may run it.
+                ("value * 2", "value * 3"),
+                // The body ends before, or later.
+                (
+                    "Int32 { return 1; }",
+                    "Int32 { return 1; } fn other(): Void { }",
+                ),
+                ("Int32 { return 1; }", "Int32 { return 1; // }"),
+                ("Int32 { return 1; }", "Int32 { return \"; }"),
+                ("this.count += 1;", "this.count += ;"),
+                ("import { stdout }", "import { stderr, stdout }"),
+                // The loader adds a library for this.
+                ("this.count += 1;", "[1].map((x: Int32): Int32 => x);"),
+            ] {
+                assert!(!change(old, new), "{new}");
+            }
+            assert!(change("this.count += 1;", "this.count += 2;"));
+            check(&mut program).expect("the changed program");
+        });
+    }
+
+    #[test]
+    fn a_mistake_is_told_and_then_corrected() {
+        crate::on_compiler_stack(|| {
+            let copy = Copy::written("mistake", PROGRAM);
+            let mut program = copy.build().expect("the program");
+            let wrong = PROGRAM.replace("this.count += 1;", "\n\nthis.count += \"é\";");
+            replace_body(&mut program, &copy.entry, &wrong).expect("a change inside");
+            assert!(check(&mut program).is_none());
+            let right = PROGRAM.replace("this.count += 1;", "\n\nthis.count += 3;");
+            replace_body(&mut program, &copy.entry, &right).expect("a change inside");
+            check(&mut program).expect("the corrected program");
+            std::fs::write(&copy.entry, &right).expect("write");
+            let fresh = copy.build().expect("a build from the start");
+            assert_eq!(lowered(&program), lowered(&fresh));
+        });
+    }
+}

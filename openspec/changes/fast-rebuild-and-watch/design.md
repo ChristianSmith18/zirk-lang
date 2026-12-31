@@ -69,9 +69,17 @@ Names and numbers inside a group must not change because of another group. Today
 Objects live with the records of built programs, private to the user, and their content is verified before use. Release builds keep one group: the optimizer works across functions.
 
 ### Keeping what was checked
-Only a process that stays open does this; nothing checked is written to disk. A function body is checked again when its text or a declaration it used changed. Declarations are always checked. A decorator runs again when its text, its target, or what it read changed. If the set of declarations changes, everything that could see it is checked again.
+Only a process that stays open does this; nothing checked is written to disk.
 
-This is the largest and riskiest stage, because the checker works on a whole program. A test mode builds both ways and compares diagnostics and generated code; the corpus and the examples run in it.
+It is done in two steps. The first keeps the program after its decorators ran. When a file changes, it is parsed again, whole. If it is what it was in everything but the inside of one function, the new body goes into the kept program, which is then checked and lowered as always. Loading the files and running the decorators, more than a quarter of the time in `items`, is saved, and there is no record of who uses what that could be wrong.
+
+A build starts from the beginning when the change is outside a function; when the type of the function is inferred from its body; when the body can run at compile time or a decorator can use it; when a decorator put it somewhere else or generated rules that look at every body; when the manifest or a package changed; and when the program has anything to tell, so that an error or a warning always comes from an ordinary build.
+
+Positions identify everything the compiler knows about a program. So that a new line does not move every function after it, positions go on meaning the text that was read first, and the new body gets positions after its end. The source file turns them into the real line and column.
+
+The second step, if measuring shows that it is worth it, keeps the state of the checker before the body that changed.
+
+A test changes every function of several programs of the repository, one after the other, and compares the lowered program with the one of a build from the start.
 
 ### Watching
 `zirk watch` takes the arguments of `zirk run`. It watches the sources, the local packages, `.zkinit`, and `zirk.lock`: the files a build recorded as its inputs. Changes that arrive together make one build. A build overtaken by a new change is cancelled.

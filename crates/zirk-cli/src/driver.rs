@@ -92,15 +92,107 @@ pub fn compile_with_optimization(
     )
 }
 
-/// Compiles a source file into objects for [`crate::loaded`] to run.
-pub fn compile_for_loading(path: &Path, output_dir: &Path) -> Compilation {
-    compile_internal(
-        path,
-        output_dir,
-        CodegenOptimizationLevel::None,
-        Product::Objects,
-        &|_, _| {},
-    )
+/// Builds one program many times, as it changes.
+pub struct Session {
+    path: PathBuf,
+    output_dir: PathBuf,
+    product: Product,
+    kept: Option<Kept>,
+}
+
+/// A program that was built, to change it instead of loading it again.
+struct Kept {
+    program: crate::frontend::FrontendResult,
+    surroundings: crate::reuse::Surroundings,
+}
+
+impl Session {
+    /// With `loading` it makes objects for [`crate::loaded`] to run instead of
+    /// an executable.
+    pub fn new(path: &Path, output_dir: &Path, loading: bool) -> Self {
+        Self {
+            path: path.to_path_buf(),
+            output_dir: output_dir.to_path_buf(),
+            product: if loading {
+                Product::Objects
+            } else {
+                Product::Executable
+            },
+            kept: None,
+        }
+    }
+
+    /// Builds the program as its files are now.
+    pub fn build(&mut self) -> Compilation {
+        // What is kept is put back only once it is known to be right.
+        let mut kept = self
+            .kept
+            .take()
+            .and_then(|kept| kept.changed_as_the_files(&self.path));
+        if let Some(kept) = kept.take_if(|kept| crate::patch::check(&mut kept.program).is_some()) {
+            let compilation = self.finish(&kept.program, DiagnosticSink::new());
+            self.kept = Some(kept);
+            return compilation;
+        }
+        // It has an error, or a warning, and a build from the start tells it
+        // as every other build does.
+        let surroundings = crate::reuse::Surroundings::of(&self.path);
+        let mut sink = DiagnosticSink::new();
+        let Some(program) =
+            crate::frontend::run_frontend_to_build(&self.path, &|_, _| {}, &mut sink)
+        else {
+            self.kept = kept;
+            return Compilation::failed(sink);
+        };
+        let silent = sink.is_empty();
+        let compilation = self.finish(&program, sink);
+        self.kept = surroundings
+            .filter(|_| silent && !compilation.sink.has_errors())
+            .map(|surroundings| Kept {
+                program,
+                surroundings,
+            });
+        compilation
+    }
+
+    fn finish(
+        &self,
+        program: &crate::frontend::FrontendResult,
+        sink: DiagnosticSink,
+    ) -> Compilation {
+        finish(
+            &self.path,
+            &self.output_dir,
+            CodegenOptimizationLevel::None,
+            self.product,
+            program,
+            sink,
+        )
+    }
+}
+
+impl Kept {
+    /// This program with the bodies that its files have now, or `None` when
+    /// something else changed.
+    fn changed_as_the_files(mut self, path: &Path) -> Option<Self> {
+        if crate::reuse::Surroundings::of(path)? != self.surroundings {
+            return None;
+        }
+        for index in 0..self.program.inputs.len() {
+            let before = &self.program.inputs[index];
+            let (now, content) = crate::reuse::Input::read_with_content(before.path())?;
+            if now == *before {
+                continue;
+            }
+            if !now.is_in_the_place_of(before) {
+                return None;
+            }
+            let text = String::from_utf8(content).ok()?;
+            crate::patch::replace_body(&mut self.program, now.path(), &text)?;
+            self.program.inputs[index] = now;
+        }
+        Some(self)
+    }
 }
 
 /// Compiles a native executable with source-level DWARF for native debugging.
@@ -125,10 +217,24 @@ fn compile_internal(
     product: Product,
     edit: crate::frontend::ProgramEdit<'_>,
 ) -> Compilation {
-    let debug_info = product == Product::Debuggable;
     let mut sink = DiagnosticSink::new();
+    match crate::frontend::run_frontend_to_build(path, edit, &mut sink) {
+        Some(program) => finish(path, output_dir, optimization, product, &program, sink),
+        None => Compilation::failed(sink),
+    }
+}
 
-    let Some(crate::frontend::FrontendResult {
+/// Generates the code of a program that is checked.
+fn finish(
+    path: &Path,
+    output_dir: &Path,
+    optimization: CodegenOptimizationLevel,
+    product: Product,
+    program: &crate::frontend::FrontendResult,
+    mut sink: DiagnosticSink,
+) -> Compilation {
+    let debug_info = product == Product::Debuggable;
+    let crate::frontend::FrontendResult {
         program,
         checked,
         sources,
@@ -136,13 +242,10 @@ fn compile_internal(
         project,
         inputs,
         ..
-    }) = crate::frontend::run_frontend_editing(path, edit, &mut sink)
-    else {
-        return Compilation::failed(sink);
-    };
+    } = program;
 
-    let mut ir = zirk_ir::lower(&program, &checked);
-    let mut portable_packages = match load_portable_package_links(&module_roots) {
+    let mut ir = zirk_ir::lower(program, checked);
+    let mut portable_packages = match load_portable_package_links(module_roots) {
         Ok(packages) => packages,
         Err(error) => {
             sink.emit(
@@ -272,7 +375,7 @@ fn compile_internal(
     }
 
     if let Some(project) = project.as_ref()
-        && let Err(error) = validate_package_abis(&ir, &program, &sources, &module_roots, project)
+        && let Err(error) = validate_package_abis(&ir, program, sources, module_roots, project)
     {
         sink.emit(
             Diagnostic::error(
@@ -310,7 +413,7 @@ fn compile_internal(
 
     let mut link_objects = vec![object.clone()];
     let emission = if debug_info {
-        compile_to_object_with_debug_info(&ir, &stem, &sources, &object, optimization)
+        compile_to_object_with_debug_info(&ir, &stem, sources, &object, optimization)
     } else if product == Product::Objects {
         compile_to_object_for_loading(&ir, &stem, &object).map(|objects| link_objects = objects)
     } else if optimization == CodegenOptimizationLevel::None {
@@ -354,7 +457,7 @@ fn compile_internal(
         return Compilation {
             executable: None,
             sink,
-            inputs,
+            inputs: inputs.clone(),
             objects: link_objects,
         };
     }
@@ -369,7 +472,7 @@ fn compile_internal(
 
     if let Some(project) = project.as_ref()
         && project.manifest.kind == crate::project::ProjectKind::Package
-        && let Err(error) = write_compiled_package_union_metadata(&ir, &program, &sources, project)
+        && let Err(error) = write_compiled_package_union_metadata(&ir, program, sources, project)
     {
         sink.emit(
             Diagnostic::error(
@@ -385,7 +488,7 @@ fn compile_internal(
     Compilation {
         executable: Some(executable),
         sink,
-        inputs,
+        inputs: inputs.clone(),
         objects: Vec::new(),
     }
 }

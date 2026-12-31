@@ -22,7 +22,9 @@ use crate::types::{
     SyncKind, TupleType, Type, TypeNames, TypeParamInfo, VariantMapping, describe, is_ffi_safe,
     pending_type,
 };
+use std::borrow::Cow;
 use std::cell::RefCell;
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 mod contract_defaults;
@@ -1529,6 +1531,7 @@ pub struct CheckedProgram {
     /// Program after compiler-owned source transformations such as generated
     /// `JSONCodec<T>` methods. Backends lower this tree so generated bodies
     /// and the checked metadata always describe the same declarations.
+    /// `None` when nothing was transformed.
     pub expanded_program: Option<Program>,
     /// Compiler-resolved declarations and uses for editor tooling. Identities
     /// are valid only for this checked snapshot.
@@ -2940,6 +2943,19 @@ pub fn check_with_globals(
     Checker::with_project_globals(sources, sink, globals).run(program, false)
 }
 
+/// [`check_with_globals`] for a program that will only be lowered: the result
+/// has no semantic index and no type map, which only tools read.
+pub fn check_to_lower(
+    sources: &mut SourceMap,
+    program: &Program,
+    globals: &[ProjectGlobalSpec],
+    sink: &mut DiagnosticSink,
+) -> CheckedProgram {
+    let mut checker = Checker::with_project_globals(sources, sink, globals);
+    checker.for_tools = false;
+    checker.run(program, false)
+}
+
 /// Checks a project while allowing an editor to stop obsolete type work.
 /// Cancellation is cooperative: expression and statement traversal observe
 /// the shared flag and return `Never`. A cancelled analysis yields `None` so
@@ -3341,6 +3357,8 @@ struct Checker<'a> {
     /// return expression is a direct `parameter is Type` test.
     type_predicate_functions: HashMap<String, (usize, Type)>,
     resolved_semantic_references: Vec<UnresolvedSemanticReference>,
+    /// Where each reference is in `resolved_semantic_references`.
+    semantic_reference_at: HashMap<Span, usize>,
     semantic_owners: HashMap<Span, Span>,
     /// The constructor each `ClassName(...)` selected, by the name's span,
     /// for the semantic index.
@@ -3415,6 +3433,8 @@ struct Checker<'a> {
     decorator_expansion_mode: bool,
     /// The declarations whose bodies are checked, when not all of them are.
     only_bodies: Option<Vec<Span>>,
+    /// Whether to build what editors and other tools ask about.
+    for_tools: bool,
     decorated_class_ids: HashSet<u32>,
     /// Set while the arguments of decorators are checked. They are erased
     /// before the recheck, so a class counts only with the contracts it
@@ -4705,6 +4725,7 @@ impl<'a> Checker<'a> {
             has_non_ascii_names: false,
             type_predicate_functions: HashMap::new(),
             resolved_semantic_references: Vec::new(),
+            semantic_reference_at: HashMap::new(),
             semantic_owners: HashMap::new(),
             semantic_constructor_calls: HashMap::new(),
             pattern_singletons: HashMap::new(),
@@ -4751,6 +4772,7 @@ impl<'a> Checker<'a> {
             classes: Vec::new(),
             decorator_expansion_mode: false,
             only_bodies: None,
+            for_tools: true,
             decorated_class_ids: HashSet::new(),
             only_declared_contracts: false,
             contracts: Vec::new(),
@@ -5739,15 +5761,14 @@ impl<'a> Checker<'a> {
 
     fn run(mut self, program: &Program, decorator_expansion: bool) -> CheckedProgram {
         self.decorator_expansion_mode = decorator_expansion;
-        let mut expanded_program = program.clone();
-        let program = &mut expanded_program;
+        let mut program = Cow::Borrowed(program);
 
         if !decorator_expansion {
-            self.reject_unexpanded_decorators(program);
+            self.reject_unexpanded_decorators(&program);
         }
-        self.check_testing_declarations(program);
+        self.check_testing_declarations(&program);
 
-        self.register_const_functions(program);
+        self.register_const_functions(&program);
         self.register_native_iteration_contracts();
         self.register_native_clone_contract();
         self.register_native_functions();
@@ -5759,9 +5780,9 @@ impl<'a> Checker<'a> {
         self.register_native_resource_contract();
         self.register_native_transferable_resource_contract();
         self.register_native_resource_failure_enum();
-        self.check_confusable_declarations(program);
-        self.record_imports(program);
-        self.declare_type_aliases(program);
+        self.check_confusable_declarations(&program);
+        self.record_imports(&program);
+        self.declare_type_aliases(&program);
 
         // Every class and enum name is registered before contracts, whose
         // signatures may name one.
@@ -5797,7 +5818,9 @@ impl<'a> Checker<'a> {
         for c in &program.contracts {
             self.declare_contract(c);
         }
-        self.expand_json_codec_classes(program);
+        self.expand_json_codec_classes(&mut program);
+        let expanded = program;
+        let program: &Program = &expanded;
 
         for decl in Self::class_decls_flat(program) {
             if let Some(id) = self.class_decl_id(decl) {
@@ -6042,7 +6065,7 @@ impl<'a> Checker<'a> {
 
         self.check_generic_obligations();
 
-        let (type_map, semantic_index) = if declarations_only {
+        let (type_map, semantic_index) = if declarations_only || !self.for_tools {
             (Vec::new(), SemanticIndex::default())
         } else {
             let type_map = self.build_type_map(program);
@@ -6051,7 +6074,10 @@ impl<'a> Checker<'a> {
         };
         CheckedProgram {
             declarations_only,
-            expanded_program: Some(program.clone()),
+            expanded_program: match expanded {
+                Cow::Owned(program) => Some(program),
+                Cow::Borrowed(_) => None,
+            },
             semantic_index,
             functions: self.functions,
             decorator_declarations: self.decorator_declarations,
@@ -6997,7 +7023,7 @@ impl<'a> Checker<'a> {
     /// Expands self-implementing JSON codec classes to ordinary methods
     /// before declaration and conformance checks. The methods then use the
     /// same checker, IR, interpreter, and native paths as handwritten code.
-    fn expand_json_codec_classes(&mut self, program: &mut Program) {
+    fn expand_json_codec_classes(&mut self, program: &mut Cow<'_, Program>) {
         let Some(json_codec_contract) = self.contracts.iter().position(|contract| {
             self.is_declared_by(&contract.name, contract.span, "std.json", "JSONCodec")
         }) else {
@@ -7030,6 +7056,10 @@ impl<'a> Checker<'a> {
             json_codec_contract as u32,
             &mut generated_types,
         );
+        if generated_types.is_empty() {
+            return;
+        }
+        let program = program.to_mut();
         let generated_enums = program
             .enums
             .iter()
@@ -8114,25 +8144,18 @@ impl<'a> Checker<'a> {
         if span.start == span.end || target_span.start == target_span.end {
             return;
         }
-        if let Some(existing) = self
-            .resolved_semantic_references
-            .iter_mut()
-            .find(|reference| reference.span == span)
-        {
-            *existing = UnresolvedSemanticReference {
-                span,
-                target_span,
-                role,
-                rename_target_span: None,
-            };
-        } else {
-            self.resolved_semantic_references
-                .push(UnresolvedSemanticReference {
-                    span,
-                    target_span,
-                    role,
-                    rename_target_span: None,
-                });
+        let reference = UnresolvedSemanticReference {
+            span,
+            target_span,
+            role,
+            rename_target_span: None,
+        };
+        match self.semantic_reference_at.entry(span) {
+            Entry::Occupied(at) => self.resolved_semantic_references[*at.get()] = reference,
+            Entry::Vacant(at) => {
+                at.insert(self.resolved_semantic_references.len());
+                self.resolved_semantic_references.push(reference);
+            }
         }
     }
 

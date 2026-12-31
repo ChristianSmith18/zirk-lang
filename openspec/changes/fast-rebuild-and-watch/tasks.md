@@ -21,7 +21,9 @@
 ## 4. Keeping what was checked
 
 - [x] 4.0 Check the bodies of a program with decorators once, and not at each step of the expansion; verify the same lowered program and the same diagnostics over every program of the repository.
-- [ ] 4.1 Record what each function body and decorator used, and check again only what changed.
+- [x] 4.1 Put a changed body in the program that was built, without loading it or running its decorators again.
+- [ ] 4.1a Do the same in a program that has warnings, which now starts from the beginning.
+- [ ] 4.1b Keep the state of the checker before that body, if measuring shows it is worth it.
 - [ ] 4.2 Compare with a full build over the corpus, the examples, and generated edits.
 - [ ] 4.3 Measure `items` and the memory of `zirk watch` after many changes.
 

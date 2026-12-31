@@ -55,6 +55,8 @@ mod link_needs;
 #[cfg(all(feature = "backend", unix))]
 pub mod loaded;
 #[cfg(feature = "backend")]
+mod patch;
+#[cfg(feature = "backend")]
 mod precompiled;
 #[cfg(feature = "backend")]
 pub mod reuse;

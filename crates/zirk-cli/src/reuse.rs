@@ -119,6 +119,14 @@ impl Input {
         }
     }
 
+    /// Whether this is `other` with another content.
+    pub(crate) fn is_in_the_place_of(&self, other: &Self) -> bool {
+        self.path == other.path
+            && self.canonical == other.canonical
+            && self.digest.is_some()
+            && other.digest.is_some()
+    }
+
     pub(crate) fn is_current(&self) -> bool {
         Self::read(&self.path).as_ref() == Some(self)
     }
@@ -202,6 +210,43 @@ impl Packages {
             read_tree(&root.join(".zirk"), &mut inputs)?;
         }
         Some(inputs)
+    }
+}
+
+/// What a build reads besides sources: the manifest, the packages it leads to
+/// and their files.
+#[derive(PartialEq, Eq)]
+pub(crate) struct Surroundings {
+    manifest_files: Vec<Input>,
+    packages: Option<Packages>,
+    package_files: Vec<Input>,
+}
+
+impl Surroundings {
+    /// `None` when they cannot be known.
+    pub(crate) fn of(path: &Path) -> Option<Self> {
+        let Some(manifest) = project::discover(path) else {
+            return Some(Self {
+                manifest_files: Vec::new(),
+                packages: None,
+                package_files: Vec::new(),
+            });
+        };
+        let manifest_files = vec![
+            Input::read(&manifest)?,
+            Input::read(&manifest.with_file_name("zirk.lock"))?,
+        ];
+        let (packages, manifest) = Packages::resolve(&manifest)?;
+        // A generator is a program of the project: what it reads is not known
+        // here.
+        if !manifest.generators.is_empty() {
+            return None;
+        }
+        Some(Self {
+            manifest_files,
+            package_files: packages.files()?,
+            packages: Some(packages),
+        })
     }
 }
 

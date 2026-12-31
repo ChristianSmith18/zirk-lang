@@ -50,15 +50,16 @@ pub fn run(path: &Path, output_dir: &Path, json: bool, color: Color) -> i32 {
     let mut program = Program::default();
     let mut files = Files::new(path);
     let mut changed: Option<PathBuf> = None;
+    let new_session = || driver::Session::new(path, output_dir, library.is_some());
+    let mut session = new_session();
     loop {
         let start = Instant::now();
         files.look_before_building();
         // A mistake of the compiler must not end the session.
-        let compilation = std::panic::catch_unwind(|| match &library {
-            Some(_) => driver::compile_for_loading(path, output_dir),
-            None => driver::compile(path, output_dir),
-        });
+        let compilation =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| session.build()));
         let Ok(compilation) = compilation else {
+            session = new_session();
             say("the compiler failed; waiting for a change");
             match files.wait(&mut program, &interruptions, &terminal) {
                 Some(file) => changed = Some(file),

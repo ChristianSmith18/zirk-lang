@@ -540,6 +540,11 @@ pub struct ExpansionResult {
     pub origins: Vec<ExpansionOrigin>,
     /// Typed, target-local metadata records for compiler-owned aggregation.
     pub framework_metadata: Vec<TargetMetadataEmission>,
+    /// The functions and classes that decorators may run. Only told when the
+    /// bodies are left for the end.
+    pub used_by_decorators: Vec<Span>,
+    /// Whether what was generated depends on every body of the program.
+    pub reads_every_body: bool,
 }
 
 /// Source identity retained for a verified compile-time helper dependency.
@@ -4614,9 +4619,16 @@ fn expand_inner_round(
             cache_stats,
             origins: Vec::new(),
             framework_metadata: Vec::new(),
+            used_by_decorators: Vec::new(),
+            reads_every_body: false,
         });
     }
 
+    let used_by_decorators = if leave_bodies {
+        needed::used_by_decorators(program)
+    } else {
+        Vec::new()
+    };
     let mut resolved = match &cancellation {
         _ if leave_bodies => check_declarations(
             sources,
@@ -4624,7 +4636,7 @@ fn expand_inner_round(
             globals,
             true,
             // Whether a decorator is pure depends on the bodies it uses.
-            needed::used_by_decorators(program),
+            used_by_decorators.clone(),
             cancellation.clone(),
             sink,
         )?,
@@ -5392,7 +5404,8 @@ fn expand_inner_round(
         return None;
     }
     // Rules look for the assignments of a field, which are in the bodies.
-    let complete = (leave_bodies && !staged_generated_validators.is_empty())
+    let reads_every_body = !staged_generated_validators.is_empty();
+    let complete = (leave_bodies && reads_every_body)
         .then(|| check_for_decorator_expansion_with_globals(sources, program, globals, sink));
     if !apply_staged_generated_validators(
         sources,
@@ -5474,6 +5487,8 @@ fn expand_inner_round(
         }
         merge_resolved_decorator_applications(&mut resolved, &next.resolved);
         next.resolved = resolved;
+        next.used_by_decorators.extend(used_by_decorators);
+        next.reads_every_body |= reads_every_body;
         return Some(next);
     }
     erase_program_decorators(&mut erased);
@@ -5533,6 +5548,8 @@ fn expand_inner_round(
         cache_stats,
         origins: origins.clone(),
         framework_metadata: staged_framework_metadata,
+        used_by_decorators,
+        reads_every_body,
     })
 }
 
@@ -17466,9 +17483,12 @@ fn main(): Void { inmut user: User = User(); inmut id: Int32 = user.id; }
 "#;
         let (mut sources, program, mut sink) = parsed(source);
         let expanded = expand(&mut sources, &program, &mut sink).expect("later round succeeds");
-        assert_eq!(
-            expanded.checked.expanded_program.as_ref(),
-            Some(&expanded.program),
+        assert!(
+            expanded
+                .checked
+                .expanded_program
+                .as_ref()
+                .is_none_or(|checked| *checked == expanded.program),
             "the final checked snapshot and returned program stay synchronized"
         );
         assert!(

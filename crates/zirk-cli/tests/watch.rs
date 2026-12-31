@@ -206,3 +206,33 @@ match File.read_text(Path.of(\"program.zrk\"), 4096) {
     );
     session.interrupt();
 }
+
+/// Bodies that change one after the other, with a mistake between them, leave
+/// what a build from the start would.
+#[test]
+fn a_body_changes_again_and_again() {
+    let program = |body: &str, last: &str| {
+        format!(
+            "import {{ println }} from std.io::stdout;\n\
+             class Counter {{\n    private mut count: Int32 = 0;\n\
+             \x20   next(): Int32 {{ {body} return this.count; }}\n}}\n\
+             fn last(): String {{ {last} }}\n\
+             fn main(): Void {{\n    inmut counter: Counter = Counter();\n\
+             \x20   println(\"{{counter.next()}} {{counter.next()}} {{last()}}\");\n}}\n\
+             main();\n"
+        )
+    };
+    let mut session = Session::start("bodies", &program("this.count += 1;", "return \"a\";"));
+    session.wait_for("1 2 a");
+    session.write(&program("\n\n\nthis.count += 2;\n", "return \"a\";"));
+    session.wait_for("2 4 a");
+    session.write(&program("\n\n\nthis.count += 2;\n", "\nreturn 1;"));
+    let seen = session.wait_for("the build failed");
+    assert!(
+        seen.iter().any(|line| line.contains("program.zrk:11:")),
+        "{seen:#?}"
+    );
+    session.write(&program("this.count += 3;", "return \"é\";"));
+    session.wait_for("3 6 é");
+    session.interrupt();
+}

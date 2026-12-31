@@ -28,6 +28,9 @@ pub struct FrontendResult {
     /// for an analysis that builds nothing.
     #[cfg(feature = "backend")]
     pub inputs: Vec<crate::reuse::Input>,
+    /// What a process that stays open needs to change this program.
+    #[cfg(feature = "backend")]
+    pub(crate) origin: Option<crate::patch::Origin>,
 }
 
 /// Loads, parses, resolves, and checks the program rooted at `path`.
@@ -35,16 +38,26 @@ pub struct FrontendResult {
 /// On failure it returns `None` and `sink` contains the diagnostics that
 /// explain why. On success it returns the merged program and the checked tree.
 pub fn run_frontend(path: &Path, sink: &mut DiagnosticSink) -> Option<FrontendResult> {
-    run_frontend_editing(path, &|_, _| {}, sink)
+    run_frontend_twice(path, &|_, _| {}, true, sink)
 }
 
 /// A change to the loaded program made before it is checked.
 pub type ProgramEdit<'a> = &'a dyn Fn(&mut zirk_ast::Program, &SourceMap);
 
-/// [`run_frontend`] with `edit` applied to the merged program.
-pub fn run_frontend_editing(
+/// [`run_frontend`] for a program that will only be built, with `edit` applied
+/// to the merged program. The result has nothing that only tools read.
+pub fn run_frontend_to_build(
     path: &Path,
     edit: ProgramEdit<'_>,
+    sink: &mut DiagnosticSink,
+) -> Option<FrontendResult> {
+    run_frontend_twice(path, edit, false, sink)
+}
+
+fn run_frontend_twice(
+    path: &Path,
+    edit: ProgramEdit<'_>,
+    for_tools: bool,
     sink: &mut DiagnosticSink,
 ) -> Option<FrontendResult> {
     // Each step of the expansion of decorators, and of what a framework
@@ -53,7 +66,8 @@ pub fn run_frontend_editing(
     // attempt that checks everything at each step, so that it is always the
     // first one of the program as it was written.
     let mut attempt = DiagnosticSink::new();
-    if let Some(result) = run_frontend_checking(path, edit, Bodies::Once, &mut attempt)
+    if let Some(result) =
+        run_frontend_checking(path, edit, Bodies::Once { for_tools }, &mut attempt)
         && !attempt.has_errors()
     {
         sink.carry_dropped(&attempt);
@@ -70,7 +84,33 @@ pub fn run_frontend_editing(
 enum Bodies {
     EveryStep,
     /// Only when nothing else will change the program.
-    Once,
+    Once {
+        for_tools: bool,
+    },
+}
+
+/// The bodies that the expansion of a program depends on.
+#[derive(Default)]
+pub(crate) struct ReadBodies {
+    /// Those of the functions and classes at these places.
+    pub used: Vec<zirk_diagnostics::Span>,
+    pub every: bool,
+}
+
+/// The check of a program that nothing else will change.
+fn check_complete(
+    sources: &mut SourceMap,
+    program: &zirk_ast::Program,
+    globals: &[zirk_sema::ProjectGlobalSpec],
+    bodies: Bodies,
+    sink: &mut DiagnosticSink,
+) -> zirk_sema::CheckedProgram {
+    match bodies {
+        Bodies::Once { for_tools: false } => {
+            zirk_sema::check_to_lower(sources, program, globals, sink)
+        }
+        _ => zirk_sema::check_with_globals(sources, program, globals, sink),
+    }
 }
 
 fn run_frontend_checking(
@@ -132,7 +172,8 @@ fn run_frontend_checking(
             .with_help("reinstall the package artifact with `zirk install`"),
         );
     }
-    let (program, checked, decorator_origins, framework_metadata) = expansion?;
+    #[cfg_attr(not(feature = "backend"), allow(unused_variables))]
+    let (program, checked, decorator_origins, framework_metadata, read_bodies) = expansion?;
     if sink.has_errors() {
         return None;
     }
@@ -184,7 +225,7 @@ fn run_frontend_checking(
         sink,
     )?;
     let checked = if checked.declarations_only {
-        let checked = zirk_sema::check_with_globals(&mut loaded.sources, &program, &globals, sink);
+        let checked = check_complete(&mut loaded.sources, &program, &globals, bodies, sink);
         if sink.has_errors() {
             return None;
         }
@@ -204,11 +245,15 @@ fn run_frontend_checking(
         component_template_maps,
         persistence_mapping_maps,
         provider_plan,
-        sources: loaded.sources,
         module_roots: loaded.module_roots,
         project: loaded.project,
         #[cfg(feature = "backend")]
         inputs,
+        #[cfg(feature = "backend")]
+        origin: (bodies != Bodies::EveryStep).then(|| {
+            crate::patch::Origin::new(loaded.units, globals, read_bodies, &loaded.sources)
+        }),
+        sources: loaded.sources,
     })
 }
 
@@ -245,7 +290,7 @@ pub fn run_frontend_lenient_with_overlay(
         return None;
     }
     let globals = project_global_specs(loaded.project.as_ref());
-    let (program, checked, decorator_origins, framework_metadata) = check_and_expand_decorators(
+    let (program, checked, decorator_origins, framework_metadata, _) = check_and_expand_decorators(
         &mut loaded.sources,
         &program,
         &globals,
@@ -317,6 +362,8 @@ pub fn run_frontend_lenient_with_overlay(
         project: loaded.project,
         #[cfg(feature = "backend")]
         inputs: Vec::new(),
+        #[cfg(feature = "backend")]
+        origin: None,
     })
 }
 
@@ -402,13 +449,20 @@ pub fn run_frontend_ide_with_overlay_cancellable(
                 .expanded_program
                 .clone()
                 .unwrap_or_else(|| program.clone());
-            Some((expanded, checked, Vec::new(), Vec::new()))
+            Some((
+                expanded,
+                checked,
+                Vec::new(),
+                Vec::new(),
+                ReadBodies::default(),
+            ))
         }
         None => Some((
             program.clone(),
             zirk_sema::check_with_globals(&mut loaded.sources, &program, &globals, sink),
             Vec::new(),
             Vec::new(),
+            ReadBodies::default(),
         )),
     };
     if let Err(error) =
@@ -423,7 +477,7 @@ pub fn run_frontend_ide_with_overlay_cancellable(
             .with_help("reinstall the package artifact with `zirk install`"),
         );
     }
-    let (program, checked, decorator_origins, framework_metadata) = analysis?;
+    let (program, checked, decorator_origins, framework_metadata, _) = analysis?;
     if cancellation
         .as_ref()
         .is_some_and(|token| token.load(Ordering::Relaxed))
@@ -493,6 +547,8 @@ pub fn run_frontend_ide_with_overlay_cancellable(
         project: loaded.project,
         #[cfg(feature = "backend")]
         inputs: Vec::new(),
+        #[cfg(feature = "backend")]
+        origin: None,
     })
 }
 
@@ -3138,6 +3194,7 @@ fn check_and_expand_decorators(
     zirk_sema::CheckedProgram,
     Vec<zirk_decorators::ExpansionOrigin>,
     Vec<zirk_decorators::TargetMetadataEmission>,
+    ReadBodies,
 )> {
     if program.decorator_syntax_spans.is_empty() && program.decorator_declarations.is_empty() {
         let checked = match cancellation {
@@ -3148,17 +3205,23 @@ fn check_and_expand_decorators(
                 cancellation,
                 sink,
             )?,
-            None => zirk_sema::check_with_globals(sources, program, globals, sink),
+            None => check_complete(sources, program, globals, bodies, sink),
         };
         let expanded = checked
             .expanded_program
             .clone()
             .unwrap_or_else(|| program.clone());
-        return Some((expanded, checked, Vec::new(), Vec::new()));
+        return Some((
+            expanded,
+            checked,
+            Vec::new(),
+            Vec::new(),
+            ReadBodies::default(),
+        ));
     }
     let cache_context = project.map(project_decorator_cache_context);
     let result = match (cancellation, cache_context) {
-        (None, cache) if bodies == Bodies::Once => {
+        (None, cache) if bodies != Bodies::EveryStep => {
             zirk_decorators::expand_before_checking_bodies(sources, program, globals, cache, sink)?
         }
         (Some(cancellation), Some((directory, identity))) => {
@@ -3189,6 +3252,10 @@ fn check_and_expand_decorators(
         result.checked,
         result.origins,
         result.framework_metadata,
+        ReadBodies {
+            used: result.used_by_decorators,
+            every: result.reads_every_body,
+        },
     ))
 }
 
