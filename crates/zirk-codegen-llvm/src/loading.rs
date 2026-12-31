@@ -8,7 +8,7 @@ use llvm_sys::error::{LLVMDisposeErrorMessage, LLVMErrorRef, LLVMGetErrorMessage
 use llvm_sys::orc2::lljit::*;
 use llvm_sys::orc2::*;
 
-/// Loads `objects`, made by [`crate::compile_to_object_for_loading`], against
+/// Loads `objects`, made by [`crate::Parts`], against
 /// the runtime in `library`, and calls their `main`. Returns its exit code.
 ///
 /// # Safety

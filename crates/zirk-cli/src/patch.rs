@@ -433,11 +433,35 @@ mod tests {
         out
     }
 
+    /// The machine code of the program, by the name of each object, and how
+    /// many objects had to be written.
+    fn generated(
+        program: &FrontendResult,
+        parts: &mut zirk_codegen_llvm::Parts,
+        directory: &Path,
+    ) -> (Vec<(PathBuf, Vec<u8>)>, usize) {
+        std::fs::create_dir_all(directory).expect("create");
+        let mut ir = zirk_ir::lower(&program.program, &program.checked);
+        ir.called_from_outside = Some(Default::default());
+        let objects = parts
+            .write(&ir, "program", &directory.join("program.o"))
+            .expect("generate the code");
+        let written = objects.iter().filter(|object| object.written).count();
+        let read = |object: zirk_codegen_llvm::Object| {
+            let name = object.path.file_name().expect("a name").into();
+            (name, std::fs::read(object.path).expect("read"))
+        };
+        (objects.into_iter().map(read).collect(), written)
+    }
+
     /// Writes something new in every function of the program, one after the
     /// other, and compares the result with a build from the start. Returns how
     /// many changes were made without one.
     fn change_everything(copy: &Copy) -> Option<usize> {
         let mut program = copy.build()?;
+        let mut parts = zirk_codegen_llvm::Parts::default();
+        let kept_code = copy.directory.join("kept");
+        generated(&program, &mut parts, &kept_code);
         let mut declarations = Vec::new();
         let origin = program.origin.as_mut().expect("what it was made from");
         for unit in &mut origin.units {
@@ -471,6 +495,10 @@ mod tests {
             }
         }
         check(&mut program).expect("the changed program has nothing wrong");
+        let (code, _) = generated(&program, &mut parts, &kept_code);
+        let fresh_code = copy.directory.join("fresh");
+        let (from_nothing, _) = generated(&program, &mut Default::default(), &fresh_code);
+        assert!(code == from_nothing, "{}: the code", copy.entry.display());
         let fresh = copy.build().expect("a build from the start agrees");
         let (kept, fresh) = (lowered(&program), lowered(&fresh));
         if kept != fresh {
@@ -610,6 +638,16 @@ mod tests {
             replace_body(&mut program, &copy.entry, &wrong).expect("a change inside");
             assert!(check(&mut program).is_none());
             let right = PROGRAM.replace("this.count += 1;", "\n\nthis.count += 3;");
+            replace_body(&mut program, &copy.entry, &right).expect("a change inside");
+            check(&mut program).expect("the corrected program");
+            let mut parts = Default::default();
+            let code = copy.directory.join("code");
+            let (before, _) = generated(&program, &mut parts, &code);
+            assert_eq!(generated(&program, &mut parts, &code), (before, 0));
+            let other = right.replace("+= 3;", "+= 4;");
+            replace_body(&mut program, &copy.entry, &other).expect("a change inside");
+            check(&mut program).expect("the changed program");
+            assert_eq!(generated(&program, &mut parts, &code).1, 1);
             replace_body(&mut program, &copy.entry, &right).expect("a change inside");
             check(&mut program).expect("the corrected program");
             std::fs::write(&copy.entry, &right).expect("write");

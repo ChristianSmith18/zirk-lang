@@ -14,8 +14,9 @@
 
 ## 3. Reuse of generated code
 
-- [ ] 3.1 Give functions and layouts names that do not depend on other files; verify that a change in one file leaves the others' input equal.
-- [ ] 3.2 Generate one object for each group and reuse it by digest; verify a change in a body, a signature, a class layout, an option, the compiler, and a damaged object.
+- [x] 3.1 Keep the positions, and so the names, of the functions that a change does not touch.
+- [x] 3.2 Generate each share of the functions in its own object, only when what it depends on changed; verify that every object is the one generated from nothing.
+- [ ] 3.2a Keep the shares when only a closure or a type instance is added.
 - [ ] 3.3 Measure `items`, the first build included.
 
 ## 4. Keeping what was checked

@@ -14,6 +14,7 @@ use std::time::{Duration, SystemTime};
 
 use zirk_diagnostics::Diagnostic;
 
+use crate::driver::Object;
 use crate::reuse::{FileIdentity, digest, own_program_digest, records_directory};
 use crate::{codes, driver};
 
@@ -100,11 +101,11 @@ fn remove_unused(directory: &Path) {
 }
 
 /// The arguments that make this compiler run `objects`.
-pub(crate) fn arguments(library: &Path, objects: &[PathBuf]) -> std::io::Result<Vec<String>> {
+pub(crate) fn arguments(library: &Path, objects: &[Object]) -> std::io::Result<Vec<String>> {
     let mut arguments = vec![SUBCOMMAND.to_owned(), utf8(library)?];
     for object in objects {
-        arguments.push(utf8(object)?);
-        arguments.push(digest(&std::fs::read(object)?));
+        arguments.push(utf8(&object.path)?);
+        arguments.push(object.digest.clone());
     }
     Ok(arguments)
 }

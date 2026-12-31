@@ -26,9 +26,11 @@ mod parts;
 mod recursion;
 mod roots;
 mod runtime;
+mod scan;
 mod shared_frames;
 
 pub use emit::{emit, emit_with_sources};
+pub use parts::{Object, Parts};
 pub use runtime::symbols;
 
 use inkwell::OptimizationLevel;
@@ -615,26 +617,6 @@ pub fn compile_to_object_with_optimization(
         leave_out_unreachable(&llvm, called)?;
     }
     emit_object_for_host_with_optimization(&llvm, output, optimization)
-}
-
-/// Compiles an IR module without optimizing it, for [`loading`] to run it.
-/// Returns the objects it wrote: `output`, and more of them for a large program.
-pub fn compile_to_object_for_loading(
-    module: &zirk_ir::Module,
-    name: &str,
-    output: &Path,
-) -> DiagnosticResult<Vec<std::path::PathBuf>> {
-    let context = inkwell::context::Context::create();
-    let llvm = emit::emit_for_loading(&context, module, name);
-    if let Some(called) = &module.called_from_outside {
-        leave_out_unreachable(&llvm, called)?;
-    }
-    expect_word_alignment(&llvm);
-    verify(
-        &llvm,
-        &target_machine(&host_triple(), CodegenOptimizationLevel::None)?,
-    )?;
-    parts::write_objects(&llvm, name, output)
 }
 
 /// Removes the functions that neither the entry of the program nor another

@@ -62,11 +62,15 @@ The driver tells the generator which symbols other objects of the program call. 
 Checking comes before, so a mistake in unused code is still reported. A build with debug information keeps every function, for breakpoints.
 
 ### Reusing generated code
-The functions are divided into groups by the file they come from. Each group becomes its own object. The key of an object is the digest of the exact input of LLVM for that group, with the target, the options, and the compiler. Building that input takes 4 % of the time; machine code takes 35 %. Since the key is the whole input, a stale object cannot be taken for a current one.
+Without optimization every function is compiled alone. A function always goes to the same one of 32 shares, by its name, and each share is an object. One more has the tables of the types and the entry of the program.
 
-Names and numbers inside a group must not change because of another group. Today lambdas and class layouts are numbered over the whole program, so a new lambda would invalidate every group after it. Names come from the file and the position within it instead.
+A share is written again when its key changes. The key has everything the code depends on: the lowered form of its functions, the signature of what they call, and every table of the module. The lowered form is read through its serialized form, so a field added later cannot be forgotten. A literal counts by its text and not by its number, so a new one does not change the functions after it.
 
-Objects live with the records of built programs, private to the user, and their content is verified before use. Release builds keep one group: the optimizer works across functions.
+It is decided before any code is generated, because translating the program to LLVM takes almost as long as compiling it. What the program reaches is decided there too: a function reaches what its lowered form mentions and what it used when its code was generated. When generating shows something that was not mentioned, the shares are planned again before the build ends.
+
+A new class, list type or closure changes the tables, and then everything is generated again, in parallel. Nothing is kept on disk after `zirk watch` ends. The loader still compares each object with the digest of what the compiler wrote.
+
+A test generates the code after changing every function of several programs, keeping what it can, and compares every object with one generated from nothing.
 
 ### Keeping what was checked
 Only a process that stays open does this; nothing checked is written to disk.

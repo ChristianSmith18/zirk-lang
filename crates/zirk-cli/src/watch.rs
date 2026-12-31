@@ -147,7 +147,7 @@ fn launch_command(executable: &Path, path: &Path, json: bool) -> Result<Command,
 
 fn load_command(
     library: &Path,
-    objects: &[PathBuf],
+    objects: &[driver::Object],
     path: &Path,
     json: bool,
 ) -> Result<Command, String> {
@@ -155,7 +155,7 @@ fn load_command(
     let mut command = launch_command(&compiler, path, json)?;
     let name = objects
         .first()
-        .map(|object| object.with_extension(""))
+        .map(|object| object.path.with_extension("").with_extension(""))
         .unwrap_or_default();
     command
         .arg0(name)

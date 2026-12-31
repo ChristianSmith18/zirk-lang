@@ -3665,6 +3665,7 @@ version = "0.0.0"
 dependencies = [
  "inkwell",
  "llvm-sys",
+ "serde",
  "zirk-ast",
  "zirk-diagnostics",
  "zirk-ir",
