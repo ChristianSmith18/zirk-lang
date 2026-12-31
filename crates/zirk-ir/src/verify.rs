@@ -52,6 +52,10 @@ pub fn verify(module: &Module) -> Result<(), Vec<IrError>> {
     verify_functions(module, &functions)
 }
 
+const MOST_THREADS: usize = 8;
+/// Fewer than these take less time than starting a thread.
+const FUNCTIONS_WORTH_A_THREAD: usize = 32;
+
 /// Verifies module layouts and only the bodies named by `function_names`.
 /// This supports static execution profiles that prove and execute a reachable
 /// call graph without rejecting unrelated runtime-only function bodies.
@@ -77,19 +81,47 @@ pub fn verify_functions(
         for function in &module.functions {
             functions.entry(&function.name).or_insert(function);
         }
-        for function in module
+        let wanted: Vec<&Function> = module
             .functions
             .iter()
             .filter(|function| function_names.contains(&function.name))
-        {
-            verify_function(
-                module,
-                &functions,
-                function,
-                &direct_effects,
-                &mutex_callback_functions,
-                &mut errors,
-            );
+            .collect();
+        let verify = |some: &[&Function]| {
+            let mut errors = Vec::new();
+            for function in some {
+                verify_function(
+                    module,
+                    &functions,
+                    function,
+                    &direct_effects,
+                    &mutex_callback_functions,
+                    &mut errors,
+                );
+            }
+            errors
+        };
+        let threads = std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .min(MOST_THREADS)
+            .min(wanted.len() / FUNCTIONS_WORTH_A_THREAD);
+        if threads < 2 {
+            errors = verify(&wanted);
+        } else {
+            // Joined in the order of the functions, so the errors are too.
+            errors = std::thread::scope(|scope| {
+                let verify = &verify;
+                let parts: Vec<_> = wanted
+                    .chunks(wanted.len().div_ceil(threads))
+                    .map(|some| scope.spawn(move || verify(some)))
+                    .collect();
+                parts
+                    .into_iter()
+                    .flat_map(|part| {
+                        part.join()
+                            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                    })
+                    .collect()
+            });
         }
     }
 
