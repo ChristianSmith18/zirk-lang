@@ -277,7 +277,7 @@ mod relief {
     /// because of them.
     const LAST_TURNS: usize = 16;
     /// How long the end of the program waits for its turn at the reactor.
-    const LAST_WAIT: Duration = Duration::from_millis(20);
+    const LAST_WAIT: Duration = Duration::from_millis(100);
 
     /// Ends the operations that the program stopped, before the process does.
     /// Windows resets the connections that a process still has when it ends,
@@ -296,6 +296,14 @@ mod relief {
         let _place = Place::take();
         if STANDING_IN.load(Ordering::SeqCst) {
             STEP_ASIDE.notify_one();
+        }
+        // Until the native thread leaves the reactor, waiting on it here would
+        // not run its tasks.
+        while STANDING_IN.load(Ordering::SeqCst) {
+            if Instant::now() >= deadline {
+                return;
+            }
+            std::thread::sleep(Duration::from_micros(50));
         }
         runtime.block_on(async {
             for _ in 0..LAST_TURNS {
@@ -1015,18 +1023,25 @@ mod tests {
             }
         }
 
-        for _ in 0..200 {
-            let dropped = [(); 2].map(|()| Arc::new(AtomicBool::new(false)));
-            let [on_tokio, beside] = dropped.clone().map(|flag| async move {
+        for round in 0..200 {
+            let dropped = [(); 3].map(|()| Arc::new(AtomicBool::new(false)));
+            let [on_tokio, beside, inner] = dropped.clone().map(|flag| async move {
                 let _drop_flag = DropFlag(flag);
                 std::future::pending::<()>().await;
             });
+            // As a request owns the task of its connection.
+            let inner = spawn_on_reactor(inner);
             let operations = (
                 spawn_on_reactor(on_tokio),
-                ConnectionPlace::first().spawn(beside),
+                ConnectionPlace::first().spawn(async move {
+                    let _inner = inner;
+                    beside.await;
+                }),
             );
             settle();
             assert!(dropped.iter().all(|flag| !flag.load(Ordering::Acquire)));
+            // The native thread runs the reactor in some rounds.
+            std::thread::sleep(std::time::Duration::from_micros(round * 15));
             drop(operations);
             settle();
             assert!(dropped.iter().all(|flag| flag.load(Ordering::Acquire)));
