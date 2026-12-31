@@ -1,0 +1,11 @@
+@Between requires `count` to be at least 1
+count 3
+@Between requires `count` to be at most 3
+@Between requires `price` to be at most 10
+3 1.5
+@Between requires `count` to be at most 3
+@Between requires `count` to be at least 1
+2
+2 2.5
+@Between requires `count` to be at most 3
+@Between requires `price` to be at most 10

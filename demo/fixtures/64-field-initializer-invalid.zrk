@@ -1,0 +1,24 @@
+class FieldInitializerDescriptor {
+    construct(public field: String, public function: String, public arguments: Array<String>) { }
+}
+
+fn stored(name: String): String {
+    return "value of " + name;
+}
+
+fn dec Read(field: String, name: String) {
+    class(target) {
+        match target.transform {
+            Augment(builder) => {
+                builder.initialize_field(FieldInitializerDescriptor(field, "stored", [name]));
+            }
+            _ => { }
+        }
+    }
+}
+
+// `stored` never returns null, so the value of the field would never be used.
+@Read("path", "PATH")
+class Settings {
+    path: String = "/";
+}
