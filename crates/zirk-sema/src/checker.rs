@@ -3359,6 +3359,10 @@ struct Checker<'a> {
     /// augmentation, where missing or invalid members remain errors.
     decorator_expansion_mode: bool,
     decorated_class_ids: HashSet<u32>,
+    /// Set while the arguments of decorators are checked. They are erased
+    /// before the recheck, so a class counts only with the contracts it
+    /// declares, not with those a decorator may add to it.
+    only_declared_contracts: bool,
     contracts: Vec<ContractType>,
     invalid_json_codec_implementations: HashSet<Span>,
     fn_types: Vec<FnType>,
@@ -4688,6 +4692,7 @@ impl<'a> Checker<'a> {
             classes: Vec::new(),
             decorator_expansion_mode: false,
             decorated_class_ids: HashSet::new(),
+            only_declared_contracts: false,
             contracts: Vec::new(),
             invalid_json_codec_implementations: HashSet::new(),
             fn_types: Vec::new(),
@@ -5796,7 +5801,11 @@ impl<'a> Checker<'a> {
             self.declare_extern_fn(e);
         }
 
+        self.relation_memo.borrow_mut().clear();
+        self.only_declared_contracts = true;
         self.check_decorator_declarations_and_applications(program);
+        self.only_declared_contracts = false;
+        self.relation_memo.borrow_mut().clear();
 
         self.infer_return_types(program);
         self.verify_pending_signatures();
@@ -14431,6 +14440,7 @@ impl<'a> Checker<'a> {
                 && matches!(expected.base, Base::Contract(_) | Base::ContractInstance(_))
                 && (!actual.nullable || expected.nullable))
             || (self.decorator_expansion_mode
+                && !self.only_declared_contracts
                 && matches!(actual.base, Base::Class(id) if self.decorated_class_ids.contains(&id))
                 && matches!(expected.base, Base::Contract(_) | Base::ContractInstance(_)))
             || self.is_subclass_of(actual, expected)

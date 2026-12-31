@@ -14815,6 +14815,39 @@ mod tests {
         let _ = std::fs::remove_dir_all(cache_directory);
     }
 
+    /// The arguments are gone when the expanded program is checked, so the first
+    /// check has to refuse them.
+    #[test]
+    fn a_class_argument_must_declare_the_contract_that_the_decorator_asks_for() {
+        for (argument, accepted) in [
+            ("One(Yes)", true),
+            ("One(No)", false),
+            ("Many(Yes, No)", false),
+            ("Many(No)", false),
+            ("Listed([Yes, No])", false),
+            ("Listed([Yes])", true),
+        ] {
+            let source = format!(
+                "contract Guard {{}}\n\
+                class Yes implements Guard {{ construct() {{}} }}\n\
+                class No {{ construct() {{}} }}\n\
+                fn dec One(guard: Class<Guard>) {{ function(target) {{}} }}\n\
+                fn dec Many(...guards: Class<Guard>) {{ function(target) {{}} }}\n\
+                fn dec Listed(guards: List<Class<Guard>> = []) {{ function(target) {{}} }}\n\
+                @{argument} fn main(): Void {{}}"
+            );
+            let (mut sources, program, mut sink) = parsed(&source);
+            let expanded = expand(&mut sources, &program, &mut sink);
+            let rendered = sink.render(zirk_diagnostics::RenderStyle::Human);
+            assert_eq!(expanded.is_some(), accepted, "{argument}: {rendered}");
+            assert_eq!(
+                rendered.contains("Class<No>"),
+                !accepted,
+                "{argument}: {rendered}"
+            );
+        }
+    }
+
     #[test]
     fn persistent_cache_key_tracks_the_class_behind_a_name() {
         let base = "class MemberDescriptor { construct(public name: String, public type_name: String, public visibility: String, public mutability: String, public is_static: Boolean) {} }\n\

@@ -81,6 +81,8 @@ class Items {
 
 Inside a decorator, `guard.name` and `guard.package_name` tell which class it is. In a running program a `Class<T>` can only be passed, stored, and compared with `==` and `!=`: it does not create objects, and no function finds a class from text.
 
+A class given to a decorator must declare the contract with `implements`: one that another decorator adds does not count.
+
 An optional `implements` clause names the families of the decorator: contracts without members, such as `fn dec Get(path: String) implements RouteDecorator { ... }`. A class decorator reads them in `applied.families` to tell the decorators of its framework from others.
 
 ---
