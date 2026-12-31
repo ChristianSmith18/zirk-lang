@@ -715,3 +715,69 @@ fn a_step_that_nothing_would_close_is_refused() {
         "a `Resource` that nothing would close",
     );
 }
+
+/// `Reader` receives the contract `Pages`, which two classes implement.
+fn page_modules(app: &str, other: &str) -> String {
+    format!(
+        r#"share contract Pages {{ first(): String; }}
+@Injectable("application") share class MemoryPages implements Pages {{ construct() {{}} first(): String {{ return "memory"; }} }}
+@Injectable("application") share class FilePages implements Pages {{ construct() {{}} first(): String {{ return "file"; }} }}
+@Injectable("request") share class Reader implements Controller {{ construct(private pages: Pages) {{}} @GetMethod("/pages") show(): HTTPResponse {{ return HTTPResponse.from_text(200, this.pages.first()); }} }}
+@Injectable("request") share class Other implements Controller {{ construct(private pages: Pages) {{}} @GetMethod("/other") show(): HTTPResponse {{ return HTTPResponse.from_text(200, this.pages.first()); }} }}
+@Owner([Reader], {app}) share class AppModule implements Module {{ construct() {{}} }}
+@Owner([Other], {other}) share class OtherModule implements Module {{ construct() {{}} }}"#
+    )
+}
+
+#[test]
+fn a_contract_is_answered_by_the_class_the_module_lists() {
+    let generated = compile(
+        &page_modules(
+            r#"[OtherModule], ["MemoryPages"], []"#,
+            r#"[], ["FilePages"], []"#,
+        ),
+        SERVE_MODULE,
+    )
+    .expect("each module chooses its class");
+    let provider = |class: &str| {
+        let line = generated
+            .lines()
+            .find(|line| line.contains(&format!("{class}();")))
+            .unwrap_or_else(|| panic!("no `{class}` in {generated}"));
+        line.split("provider_value_")
+            .nth(1)
+            .and_then(|rest| rest.split(':').next())
+            .expect("its number")
+            .to_owned()
+    };
+    for (controller, class) in [("Reader", "MemoryPages"), ("Other", "FilePages")] {
+        position(
+            &generated,
+            &format!("{controller}(application.provider_{}())", provider(class)),
+        );
+    }
+}
+
+#[test]
+fn two_classes_for_a_contract_are_an_error() {
+    for (app, other) in [
+        (r#"[], ["MemoryPages", "FilePages"], []"#, "[], [], []"),
+        (
+            r#"[OtherModule], ["MemoryPages"], []"#,
+            r#"[], ["FilePages"], ["FilePages"]"#,
+        ),
+    ] {
+        let diagnostics = compile(&page_modules(app, other), SERVE_MODULE)
+            .expect_err("nothing says which class to use");
+        assert!(
+            diagnostics.iter().any(|diagnostic| {
+                diagnostic.cause.as_deref().is_some_and(|cause| {
+                    cause.contains(
+                        "receives `Pages`, and `FilePages` and `MemoryPages` implement it",
+                    )
+                })
+            }),
+            "{diagnostics:?}"
+        );
+    }
+}

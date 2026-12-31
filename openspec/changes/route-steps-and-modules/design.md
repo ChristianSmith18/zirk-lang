@@ -20,3 +20,6 @@ Decorators add their checks to constructors. A generated codec also writes field
 
 ### A module lists its providers
 The owner chose explicit lists, as in NestJS, over deducing the module from the folder of a file. A class of a module receives what its module has in `providers` and what the modules it imports have in `exports`. A provider belongs to one module: NestJS would silently create one copy per module, and here an application provider is always a single object. The check runs only for programs that serve a module.
+
+### A listed class answers for its contracts
+The owner preferred plain classes in `providers` over a `Bind(contract, class)` entry. The compiler knows which classes implement a contract, so listing the class already says which one to use. Only the providers in reach count, and two candidates are an error. A provider that declares the contract itself wins.

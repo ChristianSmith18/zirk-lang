@@ -55,6 +55,20 @@ A function SHALL be able to provide a value of a contract, and a class SHALL rec
 - **WHEN** a function provides `Pages` and a controller of a module receives `Pages`
 - **THEN** the program compiles and the controller uses the value of the function
 
+### Requirement: Classes answer for contracts
+
+When a class asks for a contract that no provider declares, it SHALL receive the provider whose class implements it, among those its group can receive, or among all of them when the class belongs to no group. Two such providers SHALL be a compile-time error that names both.
+
+#### Scenario: Choosing an implementation
+
+- **WHEN** `Reader` receives the contract `Pages` and its module lists only `MemoryPages`, which implements it
+- **THEN** `Reader` receives the `MemoryPages` of the application
+
+#### Scenario: Two implementations
+
+- **WHEN** the module lists `MemoryPages` and `FilePages`, and both implement `Pages`
+- **THEN** the program does not compile
+
 ### Requirement: Transient providers belong to who asks
 
 A provider of any scope SHALL be able to depend on a transient one, and each class that asks for it SHALL receive its own copy. A transient provider SHALL NOT depend on a request one. Asking for a transient provider that is a `Resource`, from a provider, a route or a step, SHALL be a compile-time error, because nothing would close it.

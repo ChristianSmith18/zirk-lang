@@ -252,8 +252,13 @@ A class of a module, or a step of its routes, receives only providers that are i
 the `providers` of that module or in the `exports` of a module it imports. A
 module can also export a module it imports. A provider belongs to one module, so
 an `application` one is a single object however many modules import it. Anything
-else is an error that names the list to complete. The lists name classes, so a
-function that provides a contract belongs to no module, and all can receive it. A program that does not ask for
+else is an error that names the list to complete. A function
+that provides a contract belongs to no module, and all can receive it.
+
+A class can also ask for a contract that no provider declares. It receives the
+provider that implements it, among the ones its module can receive, so choosing
+an implementation is listing its class. When two implement it, the program does
+not compile. Without modules, every provider counts. A program that does not ask for
 the routes of a module has none of these rules.
 
 Constructors and methods also list their parameters in `member.parameters`, and

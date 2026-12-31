@@ -21,6 +21,7 @@ pub mod build_record;
 pub mod bundled;
 pub mod codes;
 pub mod component_templates;
+mod contract_providers;
 pub mod dependencies;
 pub mod doc;
 pub mod format;

@@ -14,6 +14,7 @@
 - [ ] 2.4 Accept `Class<Object>`, and compare a `Class<T>` of any `T` with a class.
 - [ ] 2.5 Give each class its own transient provider; verify two consumers of different scopes.
 - [ ] 2.6 Import the contract that a function provides.
+- [ ] 2.7 Answer for a contract with the listed class that implements it; verify two modules with different classes, and two classes in one.
 
 ## 3. Close
 

@@ -102,6 +102,7 @@ pub fn run_frontend_editing(
             &loaded,
             &framework_metadata,
             package_framework_metadata.clone(),
+            &checked,
             sink,
         )?;
     let mut program = checked.expanded_program.clone().unwrap_or(program);
@@ -207,6 +208,7 @@ pub fn run_frontend_lenient_with_overlay(
             &loaded,
             &framework_metadata,
             package_framework_metadata.clone(),
+            &checked,
             sink,
         )?;
     let mut program = checked.expanded_program.clone().unwrap_or(program);
@@ -379,6 +381,7 @@ pub fn run_frontend_ide_with_overlay_cancellable(
             &loaded,
             &framework_metadata,
             package_framework_metadata.clone(),
+            &checked,
             sink,
         )?;
     let mut program = checked.expanded_program.clone().unwrap_or(program);
@@ -503,6 +506,7 @@ fn aggregate_framework_metadata_graph(
     loaded: &crate::modules::Crate,
     local: &[zirk_decorators::TargetMetadataEmission],
     mut package_records: Vec<crate::zpkg::PortableFrameworkRecord>,
+    checked: &zirk_sema::CheckedProgram,
     sink: &mut DiagnosticSink,
 ) -> Option<(
     Vec<crate::zpkg::PortableFrameworkRecord>,
@@ -563,8 +567,9 @@ fn aggregate_framework_metadata_graph(
         );
         return None;
     }
+    let contracts = crate::contract_providers::ContractProviders::new(&package_records, checked);
     let route_parameter_bindings =
-        match crate::zpkg::build_portable_route_parameter_bindings(&package_records) {
+        match crate::zpkg::build_portable_route_parameter_bindings(&package_records, &contracts) {
             Ok(bindings) => bindings,
             Err(error) => {
                 sink.emit(
@@ -577,7 +582,10 @@ fn aggregate_framework_metadata_graph(
                 return None;
             }
         };
-    let provider_plan = match crate::zpkg::resolve_framework_provider_graph(&package_records) {
+    let provider_plan = match crate::zpkg::resolve_framework_provider_graph(
+        &package_records,
+        &contracts,
+    ) {
         Ok(plan) => plan,
         Err(error) => {
             sink.emit(
