@@ -57,7 +57,7 @@ A function SHALL be able to provide a value of a contract, and a class SHALL rec
 
 ### Requirement: Transient providers belong to who asks
 
-A provider of any scope SHALL be able to depend on a transient one, and each class that asks for it SHALL receive its own copy. A transient provider SHALL NOT depend on a request one. Keeping a transient provider that is a `Resource` SHALL be a compile-time error, because nothing would close it.
+A provider of any scope SHALL be able to depend on a transient one, and each class that asks for it SHALL receive its own copy. A transient provider SHALL NOT depend on a request one. Asking for a transient provider that is a `Resource`, from a provider, a route or a step, SHALL be a compile-time error, because nothing would close it.
 
 #### Scenario: Two classes ask for the same transient provider
 

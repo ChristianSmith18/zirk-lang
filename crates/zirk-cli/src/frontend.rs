@@ -2415,27 +2415,24 @@ fn append_provider_scope_containers(
     // A provider that keeps a transient one owns that copy, and nothing would
     // close it when it is a resource.
     let refuse_kept_resource = |consumer: &zirk_decorators::ProviderConstructionStep| {
-        let mut pending = vec![consumer];
-        while let Some(step) = pending.pop() {
-            for dependency in dependencies_for(step) {
-                let provider = step_of(dependency.provider.stable_id())?;
-                if provider.scope != ProviderScope::Transient {
-                    continue;
-                }
-                if type_implements_resource(
+        let resource = dependencies_for(consumer)
+            .into_iter()
+            .find_map(|dependency| {
+                transient_resource(
+                    steps,
+                    &plan.dependencies,
+                    &value_types,
                     checked,
-                    &value_types[provider.implementation.stable_id()],
-                ) {
-                    return Err(format!(
-                        "provider `{}` keeps the transient provider `{}`, which is a `Resource` that nothing would close; give it the scope `request` or `application`",
-                        consumer.implementation.declaration(),
-                        provider.implementation.declaration()
-                    ));
-                }
-                pending.push(provider);
-            }
+                    step_of(dependency.provider.stable_id()).ok()?,
+                )
+            });
+        match resource {
+            Some(resource) => Err(format!(
+                "provider `{}` keeps the transient provider `{resource}`, which is a `Resource` that nothing would close; give it the scope `request` or `application`",
+                consumer.implementation.declaration(),
+            )),
+            None => Ok(()),
         }
-        Ok(())
     };
     let effect_suffix = |step: &zirk_decorators::ProviderConstructionStep| {
         let effects = factory_effects
@@ -2900,6 +2897,41 @@ pub(crate) fn type_implements_resource(
             .get(*instance as usize)
             .is_some_and(|instance| instance.contract as usize == resource_contract)
     })
+}
+
+/// The transient `Resource` that asking for `provider` creates: itself, or one
+/// it receives. Nobody closes a transient value.
+pub(crate) fn transient_resource<'a>(
+    steps: &'a [zirk_decorators::ProviderConstructionStep],
+    dependencies: &[zirk_decorators::ResolvedProviderDependency],
+    value_types: &std::collections::HashMap<String, String>,
+    checked: &zirk_sema::CheckedProgram,
+    provider: &'a zirk_decorators::ProviderConstructionStep,
+) -> Option<&'a str> {
+    let mut pending = vec![provider];
+    while let Some(step) = pending.pop() {
+        if step.scope != zirk_decorators::ProviderScope::Transient {
+            continue;
+        }
+        if value_types
+            .get(step.implementation.stable_id())
+            .is_some_and(|ty| type_implements_resource(checked, ty))
+        {
+            return Some(step.implementation.declaration());
+        }
+        // The plan has no cycles.
+        pending.extend(
+            dependencies
+                .iter()
+                .filter(|dependency| dependency.consumer == step.implementation)
+                .filter_map(|dependency| {
+                    steps
+                        .iter()
+                        .find(|step| step.implementation == dependency.provider)
+                }),
+        );
+    }
+    None
 }
 
 /// What calling a provider's function or constructor can throw.

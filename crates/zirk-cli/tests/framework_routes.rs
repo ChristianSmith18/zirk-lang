@@ -698,3 +698,20 @@ fn a_class_can_receive_a_contract() {
     compile(PAGES, SERVE).expect("the generated file imports the contract");
     compile(PAGES, SERVE_MODULE).expect("no list can name a contract");
 }
+
+#[test]
+fn a_step_that_nothing_would_close_is_refused() {
+    assert_rejected(
+        r#"share class Failed implements Error { construct() {} message(): String { return "failed"; } code(): String { return "FAILED"; } cause(): Error? { return null; } }
+@Injectable("transient") share class Session implements HTTPRouteStep, Resource<Failed> {
+    private mut closed: Boolean;
+    construct() { this.closed = false; }
+    run(request: HTTPRequest, next: HTTPNext): HTTPResponse { return next.proceed(request); }
+    is_closed(): Boolean { return this.closed; }
+    close(): Result<Void, Failed> { this.closed = true; return Error(Failed()); }
+}
+@Injectable("request") share class Items { construct() {} @Step(Session, "before", 0) @GetMethod("/items") show(): HTTPResponse { return HTTPResponse.from_text(200, "ok"); } }"#,
+        "show",
+        "a `Resource` that nothing would close",
+    );
+}

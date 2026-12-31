@@ -17,7 +17,7 @@ use crate::component_templates::zirk_string_literal;
 use crate::frontend::{
     FRAMEWORK_ROUTE_FACTORY, is_framework_route_placeholder, module_routes_placeholder,
     portable_component_field, portable_framework_string, provider_declaration_file,
-    relative_import_path,
+    relative_import_path, transient_resource,
 };
 use crate::zpkg::{
     PortableFrameworkRecord, PortableFrameworkValue, PortableRouteParameterBinding,
@@ -2079,6 +2079,18 @@ fn resolve_provider(
     let index = *context.indices.get(id).ok_or_else(missing)?;
     if context.value_types.get(id).map(String::as_str) != Some(type_name) {
         return Err(missing());
+    }
+    if let Some(resource) = transient_resource(
+        context.steps,
+        context.dependencies,
+        context.value_types,
+        context.checked,
+        provider,
+    ) {
+        return Err((
+            format!("receives the transient `{resource}`, a `Resource` that nothing would close"),
+            format!("give `{resource}` the scope `request` or `application`"),
+        ));
     }
     let application = context.application.is_some();
     let request = context.request.is_some();
