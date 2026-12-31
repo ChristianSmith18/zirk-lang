@@ -43,6 +43,16 @@ function pathMatches(names) {
     });
 }
 
+/**
+ * Copies of `name` shipped next to the installed compiler. PATH usually links
+ * only `zirk`, so its companion tools are found through the real location.
+ */
+function besideCompiler(name) {
+    const file = process.platform === 'win32' ? `${name}.exe` : name;
+    return [...new Set(pathMatches(['zirk']).map(compiler => path.join(path.dirname(realPath(compiler)), file)))]
+        .filter(isFile);
+}
+
 function buildOutputs(roots, names) {
     return roots.flatMap(root => names.flatMap(name => ['debug', 'release']
         .map(profile => path.join(root, 'target', profile, name))
@@ -127,4 +137,4 @@ function createExecutableResolver({ vscode, memento, log, onConfirmed, onActive 
     return { resolve, reset };
 }
 
-module.exports = { createExecutableResolver };
+module.exports = { besideCompiler, createExecutableResolver };
