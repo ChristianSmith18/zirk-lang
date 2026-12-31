@@ -1,0 +1,23 @@
+import { stdout } from std.io;
+
+fn main(): Void {
+    inmut big: Int128 = 123456789012345678901234567890;
+    mut integers: Array<Int128> = Array(3);
+    for mut i: Int64 = 0; i < 3; i++ { integers[i] = big + (i as Int128); }
+    integers[1] = integers[0] + integers[2];
+    for value in integers { stdout.println(value.to_string()); }
+
+    mut floats: Array<Float128> = Array(3);
+    for mut i: Int64 = 0; i < 3; i++ { floats[i] = (i as Float128) + (0.5 as Float128); }
+    floats[0] = floats[1] + floats[2];
+    for value in floats { stdout.println(value.to_string()); }
+
+    mut pairs: Array<Tuple<Int32, Int128>> = Array((1, big), (2, big + 1));
+    pairs[0] = pairs[1];
+    for pair in pairs { stdout.println(pair.to_string()); }
+
+    mut listed: List<Int128> = List(big, big + 2);
+    listed.add(listed[0] + listed[1]);
+    for value in listed { stdout.println(value.to_string()); }
+}
+main();

@@ -37,7 +37,7 @@ fn runtime() -> &'static tokio::runtime::Runtime {
     })
 }
 
-pub(crate) use relief::{drive_while_idle, wake_driver};
+pub(crate) use relief::{drive_while_idle, settle, wake_driver};
 
 /// Operations that whoever runs the first reactor polls by itself, instead of
 /// giving them to Tokio's scheduler. That one asks the system for news between
@@ -271,6 +271,51 @@ mod relief {
             }
         }
         true
+    }
+
+    /// Turns of the reactor that let stopped operations end, and those that end
+    /// because of them.
+    const LAST_TURNS: usize = 16;
+    /// How long the end of the program waits for its turn at the reactor.
+    const LAST_WAIT: Duration = Duration::from_millis(100);
+
+    /// Ends the operations that the program stopped, before the process does.
+    /// Windows resets the connections that a process still has when it ends,
+    /// instead of closing them.
+    pub(crate) fn settle() {
+        let Some(runtime) = super::NETWORK_RUNTIME.get() else {
+            return;
+        };
+        let deadline = Instant::now() + LAST_WAIT;
+        while TAKEN.swap(true, Ordering::AcqRel) {
+            if Instant::now() >= deadline {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let _place = Place::take();
+        if STANDING_IN.load(Ordering::SeqCst) {
+            STEP_ASIDE.notify_one();
+        }
+        // Until the native thread leaves the reactor, waiting on it here would
+        // not run its tasks.
+        while STANDING_IN.load(Ordering::SeqCst) {
+            if Instant::now() >= deadline {
+                return;
+            }
+            std::thread::sleep(Duration::from_micros(50));
+        }
+        runtime.block_on(async {
+            for _ in 0..LAST_TURNS {
+                poll_fn(|context| {
+                    super::beside::poll(context);
+                    std::task::Poll::Ready(())
+                })
+                .await;
+                tokio::task::yield_now().await;
+            }
+            super::beside::leave();
+        });
     }
 
     struct Place;
@@ -967,6 +1012,40 @@ mod tests {
             0
         });
         assert!(matches!(outcome, crate::task::TaskOutcome::Value(0)));
+    }
+
+    #[test]
+    fn stopped_operations_end_before_the_program_does() {
+        struct DropFlag(Arc<AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        for round in 0..200 {
+            let dropped = [(); 3].map(|()| Arc::new(AtomicBool::new(false)));
+            let [on_tokio, beside, inner] = dropped.clone().map(|flag| async move {
+                let _drop_flag = DropFlag(flag);
+                std::future::pending::<()>().await;
+            });
+            // As a request owns the task of its connection.
+            let inner = spawn_on_reactor(inner);
+            let operations = (
+                spawn_on_reactor(on_tokio),
+                ConnectionPlace::first().spawn(async move {
+                    let _inner = inner;
+                    beside.await;
+                }),
+            );
+            settle();
+            assert!(dropped.iter().all(|flag| !flag.load(Ordering::Acquire)));
+            // The native thread runs the reactor in some rounds.
+            std::thread::sleep(std::time::Duration::from_micros(round * 15));
+            drop(operations);
+            settle();
+            assert!(dropped.iter().all(|flag| flag.load(Ordering::Acquire)));
+        }
     }
 
     #[test]
