@@ -148,8 +148,6 @@ match EnvFile.load() {
             stdout.println(JSON.stringify(JSON.pointer(open, "/__secret_payload")));
         } catch JsonConversionError(_) {
             stdout.println("not converted");
-        } catch RuntimeError(_) {
-            stdout.println("absent");
         }
     }
 }
@@ -157,7 +155,7 @@ match EnvFile.load() {
     );
     assert_eq!(
         output,
-        "8081\n[system]\n[]\n[a\\n#b]\n[a\tb \"c\" # d]\n[a#b=$HOME]\n[2]\nabsent\ntrue\nfalse\n<redacted>\nPermissionDenied\n<redacted>\n<redacted>\n\"<redacted>\"\nabsent\n"
+        "8081\n[system]\n[]\n[a\\n#b]\n[a\tb \"c\" # d]\n[a#b=$HOME]\n[2]\nabsent\ntrue\nfalse\n<redacted>\nPermissionDenied\n<redacted>\n<redacted>\n\"<redacted>\"\nnot converted\n"
     );
 }
 

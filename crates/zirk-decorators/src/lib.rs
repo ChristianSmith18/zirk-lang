@@ -4909,6 +4909,7 @@ fn expand_inner_round(
                     program,
                     group.applications.first(),
                     target,
+                    &declaration.parameters,
                     &declaration.name.name,
                     group.target_name.as_str(),
                 )
@@ -12542,6 +12543,7 @@ fn target_reports(
     program: &Program,
     application: Option<&zirk_sema::ResolvedDecoratorApplication>,
     target: &DecoratorTargetBlock,
+    parameters: &[Param],
     decorator_name: &str,
     target_name: &str,
 ) -> Result<Vec<TargetReport>, &'static str> {
@@ -12562,6 +12564,7 @@ fn target_reports(
     };
     let context = TargetDiagnosticContext {
         binding: &target.binding.name,
+        parameters,
         decorator_name,
         target_name,
         target_kind: kind,
@@ -12586,6 +12589,7 @@ fn target_reports(
 
 struct TargetDiagnosticContext<'a> {
     binding: &'a str,
+    parameters: &'a [Param],
     decorator_name: &'a str,
     target_name: &'a str,
     target_kind: &'a str,
@@ -12707,6 +12711,9 @@ fn target_diagnostic_expression(
         return Err("target diagnostic intrinsics require one positional string expression");
     }
     let Some(message) = target_message(&call.args[0].value, context) else {
+        if reads_a_parameter(&call.args[0].value, context.parameters) {
+            return Err("the message needs the arguments of the application");
+        }
         return Err(
             "target diagnostic messages may use only strings and immutable target metadata",
         );
@@ -12766,6 +12773,26 @@ fn target_diagnostic_condition(
             Some(context.contracts.iter().any(|name| name == &contract))
         }
         _ => None,
+    }
+}
+
+/// Whether the text of a message comes from a parameter of the decorator, which
+/// only its execution can tell.
+fn reads_a_parameter(expression: &Expr, parameters: &[Param]) -> bool {
+    match expression {
+        Expr::Path(name) => parameters
+            .iter()
+            .any(|parameter| parameter.name.name == name.name),
+        Expr::Field(field) => reads_a_parameter(&field.object, parameters),
+        Expr::Binary(binary) => {
+            reads_a_parameter(&binary.left, parameters)
+                || reads_a_parameter(&binary.right, parameters)
+        }
+        Expr::Interpolated(value) => value.parts.iter().any(|part| {
+            matches!(part, InterpolatedPart::Expr(expression)
+                if reads_a_parameter(expression, parameters))
+        }),
+        _ => false,
     }
 }
 

@@ -324,6 +324,7 @@ fn a_program_is_named_after_its_project_and_stays_in_the_build_folder() {
     for (name, file) in [
         ("hello", "hello"),
         ("@acme/web.api", "web.api"),
+        ("acme.App", "acme_App"),
         ("../../../.out side", "out_side"),
         ("..", "program"),
     ] {

@@ -38441,18 +38441,14 @@ impl<'a> FunctionLowering<'a> {
         let int = IrType::Int(IntWidth::I64);
         let mark = self.module.intern_string("|");
         let mark = self.emit(InstKind::ConstString(mark), IrType::String, span);
-        let mut call = |callee: &str, args: Vec<Operand>, ty: IrType| {
-            self.emit(
-                InstKind::Call {
-                    callee: callee.to_string(),
-                    args,
-                },
-                ty,
-                span,
-            )
-        };
-        let at = call("zirk_str_find", vec![identity, mark], int);
-        let end = call("zirk_str_length", vec![identity], int);
+        let at = self.emit(
+            InstKind::Call {
+                callee: "zirk_str_find".to_string(),
+                args: vec![identity, mark],
+            },
+            int,
+            span,
+        );
         let (start, end) = if rest {
             let one = self.const_int_at(1, int, span);
             let after = InstKind::Binary {
@@ -38460,6 +38456,8 @@ impl<'a> FunctionLowering<'a> {
                 left: at,
                 right: one,
             };
+            // An end past the text is read as its end.
+            let end = self.const_int_at(i64::MAX.into(), int, span);
             (self.emit(after, int, span), end)
         } else {
             (self.const_int_at(0, int, span), at)

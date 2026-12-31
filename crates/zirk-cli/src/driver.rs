@@ -317,7 +317,9 @@ fn compile_internal(
 
 /// The file name of the program of the project called `name`. A project can
 /// have any name, so what could leave the output directory or hide the file is
-/// taken out.
+/// taken out. macOS reads a file that ends in `.app` as an application folder
+/// and kills it when it starts, so that ending is written `_app`, on every
+/// system alike.
 fn project_program_name(name: &str) -> String {
     let last = name.rsplit(['/', '\\']).next().unwrap_or(name);
     let file: String = last
@@ -330,8 +332,11 @@ fn project_program_name(name: &str) -> String {
             _ => '_',
         })
         .collect();
+    let end = file.len().saturating_sub(4);
     if file.is_empty() {
         "program".to_string()
+    } else if file.is_char_boundary(end) && file[end..].eq_ignore_ascii_case(".app") {
+        format!("{}_{}", &file[..end], &file[end + 1..])
     } else {
         file
     }

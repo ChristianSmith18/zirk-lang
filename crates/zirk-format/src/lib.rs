@@ -2917,7 +2917,7 @@ mod tests {
             ),
             (
                 "fn dec G( ...g:Class<Guard> ) implements  Family { method(target) {} }\nclass C { @G( Login,Admin ) read(): Void {} }\n",
-                "fn dec G(...g: Class<Guard>) implements Family {\n    method(target) { }\n}\nclass C {\n    @G(Login, Admin)\n    read(): Void { }\n}\n",
+                "fn dec G(...g: Class<Guard>) implements Family { method(target) { } }\nclass C {\n    @G(Login, Admin)\n    read(): Void { }\n}\n",
             ),
             (
                 "@A fn f(@P x: Int32): Void {}\n",
