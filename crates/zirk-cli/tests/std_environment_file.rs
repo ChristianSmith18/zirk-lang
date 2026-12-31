@@ -13,6 +13,7 @@ use zirk_runtime_core::permission_grant::{
 const READ: &str = r#"
 import { EnvFile, EnvFileError } from std.environment::file;
 import { stdout } from std.io;
+import { JSON } from std.json;
 
 fn why(error: EnvFileError): String {
     return match error {
@@ -140,13 +141,21 @@ match EnvFile.load() {
         match settings.get_secret("TOKEN") { Ok(token) => stdout.println(token); Error(_) => stdout.println("no token"); }
         match settings.get("FORBIDDEN") { Ok(_) => stdout.println("shown"); Error(error) => stdout.println(error); }
         stdout.println(settings);
+        inmut open: Object = settings;
+        stdout.println(open);
+        stdout.println(JSON.stringify(open));
+        try {
+            stdout.println(JSON.stringify(JSON.pointer(open, "/__secret_payload")));
+        } catch RuntimeError(_) {
+            stdout.println("absent");
+        }
     }
 }
 "#,
     );
     assert_eq!(
         output,
-        "8081\n[system]\n[]\n[a\\n#b]\n[a\tb \"c\" # d]\n[a#b=$HOME]\n[2]\nabsent\ntrue\nfalse\n<redacted>\nPermissionDenied\n<environment file>\n"
+        "8081\n[system]\n[]\n[a\\n#b]\n[a\tb \"c\" # d]\n[a#b=$HOME]\n[2]\nabsent\ntrue\nfalse\n<redacted>\nPermissionDenied\n<redacted>\n<redacted>\n\"<redacted>\"\nabsent\n"
     );
 }
 

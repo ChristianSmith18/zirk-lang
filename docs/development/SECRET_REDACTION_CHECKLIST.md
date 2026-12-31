@@ -37,7 +37,8 @@ implementation.
 ## Inventory of rendering places
 
 A secret class is one with the `__secret_payload` field, declared by
-`std.environment.SecretString` or inherited from it. Serialization writes the
+`std.environment.SecretString` and `std.environment::file.EnvFile` or inherited
+from them. Serialization writes the
 marker `<redacted>`, dynamic property access reports the field as absent, and
 the debugger shows the marker.
 

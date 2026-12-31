@@ -18,9 +18,12 @@ share enum EnvFileError {
 // Variables of an environment file, behind those of the system: a variable of
 // the file is used only when the system does not have it.
 share class EnvFile {
-    private inmut values: Map<String, String>;
+    // The name keeps it out of dynamic access, serialization, traces, and the
+    // debugger, as in `SecretString`: a value of the file needs the permission
+    // for its name.
+    private inmut __secret_payload: Map<String, String>;
 
-    private construct(values: Map<String, String>) { this.values = values; }
+    private construct(values: Map<String, String>) { this.__secret_payload = values; }
 
     // Reads `path`, or `.env` when it is not given. Only the default file may
     // be absent.
@@ -43,7 +46,7 @@ share class EnvFile {
         return match Environment.require(name) {
             Ok(text) => EnvFile.converted<T>(text);
             Error(error) => match error {
-                EnvironmentError.Missing => match this.values.get(name) {
+                EnvironmentError.Missing => match this.__secret_payload.get(name) {
                     null => Error<T, EnvironmentError>(EnvironmentError.Missing);
                     text => EnvFile.converted<T>(text);
                 };
@@ -54,7 +57,7 @@ share class EnvFile {
 
     contains(name: String): Result<Boolean, EnvironmentError> {
         return match Environment.contains(name) {
-            Ok(found) => Ok(found || this.values.contains_key(name));
+            Ok(found) => Ok(found || this.__secret_payload.contains_key(name));
             Error(error) => Error(error);
         };
     }
@@ -63,7 +66,7 @@ share class EnvFile {
         return match Environment.get_secret(name) {
             Ok(secret) => Ok(secret);
             Error(error) => match error {
-                SecretError.Missing => match this.values.get(name) {
+                SecretError.Missing => match this.__secret_payload.get(name) {
                     null => Error(SecretError.Missing);
                     text => Ok(SecretString(text));
                 };
@@ -72,7 +75,7 @@ share class EnvFile {
         };
     }
 
-    #override to_string(): String { return "<environment file>"; }
+    #override to_string(): String { return "<redacted>"; }
 
     private static failed(error: EnvFileError): Result<EnvFile, EnvFileError> {
         return Error(error);
