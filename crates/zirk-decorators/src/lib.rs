@@ -9,6 +9,7 @@
 mod cache;
 mod framework_metadata;
 mod member_decorators;
+mod needed;
 mod together;
 mod wrapper_body;
 mod wrapper_spans;
@@ -39,7 +40,7 @@ use zirk_interpreter::{
 };
 pub use zirk_interpreter::{CompileTimeInput, Value};
 use zirk_sema::{
-    CheckedProgram, ProjectGlobalSpec, check_for_decorator_expansion,
+    CheckedProgram, ProjectGlobalSpec, check_declarations, check_for_decorator_expansion,
     check_for_decorator_expansion_with_globals,
     check_for_decorator_expansion_with_globals_cancellable, check_with_globals,
     check_with_globals_cancellable,
@@ -4406,6 +4407,32 @@ pub fn expand_with_project_cache(
     )
 }
 
+/// Expands without checking the bodies that decorators do not use, for a caller
+/// that then checks the complete program: [`ExpansionResult::checked`] has
+/// `declarations_only` set. `cache` is the directory and the project identity
+/// of [`expand_with_project_cache`].
+///
+/// An error here may be reported differently, or later, than by a complete
+/// expansion. A caller that shows errors expands again without this.
+pub fn expand_before_checking_bodies(
+    sources: &mut SourceMap,
+    program: &Program,
+    globals: &[ProjectGlobalSpec],
+    cache: Option<(std::path::PathBuf, String)>,
+    sink: &mut DiagnosticSink,
+) -> Option<ExpansionResult> {
+    expand_inner_with_limits_and_cache(
+        sources,
+        program,
+        globals,
+        None,
+        ExpansionLimits::default(),
+        cache.map(|(directory, identity)| cache::DecoratorExpansionCache::new(directory, identity)),
+        true,
+        sink,
+    )
+}
+
 /// Cancellable expansion entry point for IDE snapshots. Cancellation is
 /// observed at deterministic coordinator phase boundaries and inside semantic
 /// checking; no partial program or checked snapshot is returned.
@@ -4468,6 +4495,7 @@ fn expand_inner_with_cache(
         cancellation,
         ExpansionLimits::default(),
         cache,
+        false,
         sink,
     )
 }
@@ -4488,10 +4516,12 @@ fn expand_inner_with_limits(
         cancellation,
         expansion_limits,
         None,
+        false,
         sink,
     )
 }
 
+#[allow(clippy::too_many_arguments)] // The one entry point behind every form of expansion.
 fn expand_inner_with_limits_and_cache(
     sources: &mut SourceMap,
     program: &Program,
@@ -4499,6 +4529,7 @@ fn expand_inner_with_limits_and_cache(
     cancellation: Option<Arc<AtomicBool>>,
     expansion_limits: ExpansionLimits,
     mut cache: Option<cache::DecoratorExpansionCache>,
+    leave_bodies: bool,
     sink: &mut DiagnosticSink,
 ) -> Option<ExpansionResult> {
     let mut expansion_budget = ExpansionBudget::new(expansion_limits);
@@ -4518,6 +4549,7 @@ fn expand_inner_with_limits_and_cache(
         &mut generated_application_trace,
         &mut origins,
         &mut cache,
+        leave_bodies,
         sink,
     );
     attach_expansion_origins(sources, sink, &origins);
@@ -4536,6 +4568,7 @@ fn expand_inner_round(
     generated_application_trace: &mut Vec<String>,
     origins: &mut Vec<ExpansionOrigin>,
     cache: &mut Option<cache::DecoratorExpansionCache>,
+    leave_bodies: bool,
     sink: &mut DiagnosticSink,
 ) -> Option<ExpansionResult> {
     if is_cancelled(&cancellation) {
@@ -4543,6 +4576,15 @@ fn expand_inner_round(
     }
     if program.decorator_syntax_spans.is_empty() && program.decorator_declarations.is_empty() {
         let checked = match &cancellation {
+            _ if leave_bodies => check_declarations(
+                sources,
+                program,
+                globals,
+                false,
+                Vec::new(),
+                cancellation.clone(),
+                sink,
+            )?,
             Some(cancellation) => check_with_globals_cancellable(
                 sources,
                 program,
@@ -4576,6 +4618,16 @@ fn expand_inner_round(
     }
 
     let mut resolved = match &cancellation {
+        _ if leave_bodies => check_declarations(
+            sources,
+            program,
+            globals,
+            true,
+            // Whether a decorator is pure depends on the bodies it uses.
+            needed::used_by_decorators(program),
+            cancellation.clone(),
+            sink,
+        )?,
         Some(cancellation) => check_for_decorator_expansion_with_globals_cancellable(
             sources,
             program,
@@ -5339,10 +5391,13 @@ fn expand_inner_round(
     {
         return None;
     }
+    // Rules look for the assignments of a field, which are in the bodies.
+    let complete = (leave_bodies && !staged_generated_validators.is_empty())
+        .then(|| check_for_decorator_expansion_with_globals(sources, program, globals, sink));
     if !apply_staged_generated_validators(
         sources,
         &mut erased,
-        &resolved,
+        complete.as_ref().unwrap_or(&resolved),
         staged_generated_validators,
         sink,
     ) || sink.has_errors()
@@ -5376,6 +5431,7 @@ fn expand_inner_round(
             generated_application_trace,
             origins,
             cache,
+            leave_bodies,
             sink,
         )?;
         for emission in staged_framework_metadata {
@@ -5422,6 +5478,15 @@ fn expand_inner_round(
     }
     erase_program_decorators(&mut erased);
     let checked = match &cancellation {
+        _ if leave_bodies => check_declarations(
+            sources,
+            &erased,
+            globals,
+            false,
+            Vec::new(),
+            cancellation.clone(),
+            sink,
+        )?,
         Some(cancellation) => {
             check_with_globals_cancellable(sources, &erased, globals, cancellation.clone(), sink)?
         }

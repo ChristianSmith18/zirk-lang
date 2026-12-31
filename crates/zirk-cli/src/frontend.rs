@@ -47,6 +47,38 @@ pub fn run_frontend_editing(
     edit: ProgramEdit<'_>,
     sink: &mut DiagnosticSink,
 ) -> Option<FrontendResult> {
+    // Each step of the expansion of decorators, and of what a framework
+    // generates, checks the program that the next one changes. The first
+    // attempt checks the bodies once, at the end. An error is reported by the
+    // attempt that checks everything at each step, so that it is always the
+    // first one of the program as it was written.
+    let mut attempt = DiagnosticSink::new();
+    if let Some(result) = run_frontend_checking(path, edit, Bodies::Once, &mut attempt)
+        && !attempt.has_errors()
+    {
+        sink.carry_dropped(&attempt);
+        for warning in attempt.diagnostics() {
+            sink.emit(warning.clone());
+        }
+        return Some(result);
+    }
+    run_frontend_checking(path, edit, Bodies::EveryStep, sink)
+}
+
+/// When the bodies of a program with decorators are checked.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Bodies {
+    EveryStep,
+    /// Only when nothing else will change the program.
+    Once,
+}
+
+fn run_frontend_checking(
+    path: &Path,
+    edit: ProgramEdit<'_>,
+    bodies: Bodies,
+    sink: &mut DiagnosticSink,
+) -> Option<FrontendResult> {
     let mut loaded = load_target(path, sink)?;
     if sink.has_errors() {
         // Loading recovered enough to continue, but the errors already make the
@@ -85,6 +117,7 @@ pub fn run_frontend_editing(
         &globals,
         loaded.project.as_ref(),
         None,
+        bodies,
         sink,
     );
     if let Err(error) =
@@ -150,6 +183,15 @@ pub fn run_frontend_editing(
         None,
         sink,
     )?;
+    let checked = if checked.declarations_only {
+        let checked = zirk_sema::check_with_globals(&mut loaded.sources, &program, &globals, sink);
+        if sink.has_errors() {
+            return None;
+        }
+        checked
+    } else {
+        checked
+    };
 
     Some(FrontendResult {
         program,
@@ -209,6 +251,7 @@ pub fn run_frontend_lenient_with_overlay(
         &globals,
         loaded.project.as_ref(),
         None,
+        Bodies::EveryStep,
         sink,
     )?;
     let (framework_metadata_graph, provider_plan, route_parameter_bindings) =
@@ -343,6 +386,7 @@ pub fn run_frontend_ide_with_overlay_cancellable(
                 &globals,
                 loaded.project.as_ref(),
                 cancellation.clone(),
+                Bodies::EveryStep,
                 sink,
             )
         }
@@ -3084,6 +3128,7 @@ fn check_and_expand_decorators(
     globals: &[zirk_sema::ProjectGlobalSpec],
     project: Option<&crate::modules::ProjectContext>,
     cancellation: Option<Arc<AtomicBool>>,
+    bodies: Bodies,
     sink: &mut DiagnosticSink,
 ) -> Option<(
     zirk_ast::Program,
@@ -3110,6 +3155,9 @@ fn check_and_expand_decorators(
     }
     let cache_context = project.map(project_decorator_cache_context);
     let result = match (cancellation, cache_context) {
+        (None, cache) if bodies == Bodies::Once => {
+            zirk_decorators::expand_before_checking_bodies(sources, program, globals, cache, sink)?
+        }
         (Some(cancellation), Some((directory, identity))) => {
             zirk_decorators::expand_with_project_cache_cancellable(
                 sources,

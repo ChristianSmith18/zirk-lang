@@ -1521,6 +1521,9 @@ pub fn present_call(call: &CallExpr, field: &FieldExpr) -> CallExpr {
 /// The result of checking, for later stages.
 #[derive(Debug, Default, Clone)]
 pub struct CheckedProgram {
+    /// Set by [`check_declarations`]: some bodies were not checked, so the
+    /// program is not known to be right and cannot be lowered.
+    pub declarations_only: bool,
     /// Where the program asks for the identity of a type.
     pub reflect: crate::reflect::Reflect,
     /// Program after compiler-owned source transformations such as generated
@@ -2958,6 +2961,36 @@ pub fn check_with_globals_cancellable(
     (!cancellation.load(AtomicOrdering::Relaxed)).then_some(checked)
 }
 
+/// Checks the declarations of a program, and only the bodies of the functions
+/// and classes at `bodies`.
+///
+/// For a step of an expansion that asks about declarations, and whose program
+/// is checked complete later. An error in another body is not reported, and
+/// the result cannot be lowered. `None` when the work was cancelled.
+pub fn check_declarations(
+    sources: &mut SourceMap,
+    program: &Program,
+    globals: &[ProjectGlobalSpec],
+    decorator_expansion: bool,
+    bodies: Vec<Span>,
+    cancellation: Option<Arc<AtomicBool>>,
+    sink: &mut DiagnosticSink,
+) -> Option<CheckedProgram> {
+    let mut checker = match &cancellation {
+        Some(cancellation) => Checker::with_project_globals_and_cancellation(
+            sources,
+            sink,
+            globals,
+            cancellation.clone(),
+        ),
+        None => Checker::with_project_globals(sources, sink, globals),
+    };
+    checker.only_bodies = Some(bodies);
+    let checked = checker.run(program, decorator_expansion);
+    let cancelled = cancellation.is_some_and(|flag| flag.load(AtomicOrdering::Relaxed));
+    (!cancelled).then_some(checked)
+}
+
 /// Names types for diagnostics, given the checker's tables.
 struct Names<'t> {
     enums: &'t [EnumType],
@@ -3380,6 +3413,8 @@ struct Checker<'a> {
     /// this pass; the coordinator always rechecks the complete program after
     /// augmentation, where missing or invalid members remain errors.
     decorator_expansion_mode: bool,
+    /// The declarations whose bodies are checked, when not all of them are.
+    only_bodies: Option<Vec<Span>>,
     decorated_class_ids: HashSet<u32>,
     /// Set while the arguments of decorators are checked. They are erased
     /// before the recheck, so a class counts only with the contracts it
@@ -4715,6 +4750,7 @@ impl<'a> Checker<'a> {
             enums: Vec::new(),
             classes: Vec::new(),
             decorator_expansion_mode: false,
+            only_bodies: None,
             decorated_class_ids: HashSet::new(),
             only_declared_contracts: false,
             contracts: Vec::new(),
@@ -5866,10 +5902,15 @@ impl<'a> Checker<'a> {
 
         self.scopes.push();
         for c in Self::class_decls_flat(program) {
-            self.check_class(c);
+            if self.checks_body(c.span) {
+                self.check_class(c);
+            }
         }
         self.check_contract_defaults(program);
         for f in &program.functions {
+            if !self.checks_body(f.span) {
+                continue;
+            }
             // A body the inference pass already ran — in collect mode — is
             // not checked again: each diagnostic surfaces once (2.7).
             if self
@@ -5905,8 +5946,15 @@ impl<'a> Checker<'a> {
         self.validate_protected_cleanup_effects(&suspend_summaries);
         self.validate_thread_run_effects(&suspend_summaries, &worker_reach);
         self.validate_mutex_callback_effects(&suspend_summaries);
-        let http_routes = self.validate_strict_flow(program);
-        self.warn_uncalled_main(program);
+        let declarations_only = self.only_bodies.is_some();
+        let http_routes = if declarations_only {
+            Vec::new()
+        } else {
+            self.validate_strict_flow(program)
+        };
+        if !declarations_only {
+            self.warn_uncalled_main(program);
+        }
         let pure_builtin_error_constructors =
             self.native_exceptions.map_or_else(HashSet::new, |native| {
                 [
@@ -5994,9 +6042,15 @@ impl<'a> Checker<'a> {
 
         self.check_generic_obligations();
 
-        let type_map = self.build_type_map(program);
-        let semantic_index = self.build_semantic_index(program, &type_map);
+        let (type_map, semantic_index) = if declarations_only {
+            (Vec::new(), SemanticIndex::default())
+        } else {
+            let type_map = self.build_type_map(program);
+            let semantic_index = self.build_semantic_index(program, &type_map);
+            (type_map, semantic_index)
+        };
         CheckedProgram {
+            declarations_only,
             expanded_program: Some(program.clone()),
             semantic_index,
             functions: self.functions,
@@ -6135,6 +6189,15 @@ impl<'a> Checker<'a> {
                 transferable_resource: self.native_transferable,
             },
         }
+    }
+
+    /// Whether the body of the declaration at `span` is checked.
+    fn checks_body(&self, span: Span) -> bool {
+        self.only_bodies.as_ref().is_none_or(|bodies| {
+            bodies.iter().any(|body| {
+                body.file == span.file && body.start <= span.start && span.end <= body.end
+            })
+        })
     }
 
     fn check_decorator_declarations_and_applications(&mut self, program: &Program) {
