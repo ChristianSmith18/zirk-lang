@@ -1,0 +1,44 @@
+import { HTTPHeaders, HTTPResponse } from std.http;
+import { stdout } from std.io;
+
+fn show(response: HTTPResponse, name: String): Void {
+    match response.header_values(name) {
+        Ok(values) => { for value in values { stdout.println(name + ": " + value); } }
+        Error(_) => stdout.println(name + ": unreadable");
+    };
+}
+
+fn add(response: HTTPResponse, name: String, value: String): Void {
+    match response.add_header(name, value) {
+        Ok(_) => stdout.println("added " + name);
+        Error(error) => stdout.println(name + " " + error.to_string());
+    };
+}
+
+fn main(): Void {
+    mut response = HTTPResponse.from_text(200, "ok");
+    add(response, "Access-Control-Allow-Origin", "https://zirk.example");
+    add(response, "Vary", "Origin");
+    add(response, "vary", "Accept");
+    show(response, "content-type");
+    show(response, "access-control-allow-origin");
+    show(response, "vary");
+
+    add(response, "bad name", "value");
+    add(response, "x-split", "one\r\ntwo: 2");
+    add(response, "Content-Length", "1");
+    add(response, "Set-Cookie", "session=1");
+
+    mut full = HTTPResponse.from_bytes(200, []);
+    mut stored = 0;
+    mut index = 0;
+    while index < 300 {
+        match full.add_header("x-many", index.to_string()) {
+            Ok(_) => { stored += 1; }
+            Error(_) => { }
+        };
+        index += 1;
+    }
+    stdout.println(stored);
+}
+main();

@@ -111,6 +111,7 @@ const EXCLUDED: &[(&str, &str)] = &[
     ("dependent_local_only", "type Dependent"),
     ("extern_call", "`unsafe` journal blocks"),
     ("http_cookie_jar", "native HTTP transport"),
+    ("http_response_add_header", "native HTTP transport"),
     ("http_response_set_cookie", "native HTTP transport"),
     ("instant_now", "extern `zirk_rt_instant_now`"),
     ("native_slice_basic", "`unsafe` journal blocks"),

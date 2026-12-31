@@ -1004,7 +1004,17 @@ impl<'a> Parser<'a> {
         self.expect(&TokenKind::RParen, "to close the decorator parameter list");
 
         let mut dependencies = Vec::new();
+        let mut families = Vec::new();
         loop {
+            if self.eat_keyword(Keyword::Implements) {
+                while let Some(family) = self.parse_type_atom() {
+                    families.push(family);
+                    if !self.eat(&TokenKind::Comma) {
+                        break;
+                    }
+                }
+                continue;
+            }
             let (kind, word) = if self.is_contextual_word("requires") {
                 (DecoratorDependencyKind::Requires, "requires")
             } else if self.is_contextual_word("before") {
@@ -1101,6 +1111,7 @@ impl<'a> Parser<'a> {
             shared,
             repeatable,
             dependencies,
+            families,
             targets,
             span: start.to(full_end),
         })

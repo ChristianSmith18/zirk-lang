@@ -42,7 +42,8 @@ and permits the current operation. `n` stores no consent and denies that
 operation. Text typed before the question appears does not answer it. A
 non-interactive run, or one whose standard error is redirected so that the
 question would not be visible, denies the operation immediately and does not
-hang or infer approval.
+hang or infer approval. For a compiled program started directly, `y` lasts until
+the program ends and is neither saved nor recorded in the history.
 
 Consent belongs to the requester named in the prompt. Approving an environment
 variable for your application does not let a dependency read it, and approving

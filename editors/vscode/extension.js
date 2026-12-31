@@ -3,7 +3,7 @@ const { spawn, spawnSync } = require('node:child_process');
 const path = require('node:path');
 const fs = require('node:fs');
 const crypto = require('node:crypto');
-const { createExecutableResolver } = require('./executables');
+const { besideCompiler, createExecutableResolver } = require('./executables');
 
 const LANGUAGE_ID = 'zirk';
 const INIT_LANGUAGE_ID = 'zirk-init';
@@ -836,7 +836,9 @@ async function runInTerminal(executable, document) {
 
 /**
  * Finds the `zirk-lsp` executable: `zirk.lspPath`, a confirmed workspace
- * build, the extension's bundled binary, then PATH.
+ * build, the server shipped with the installed compiler, the extension's
+ * bundled binary, then PATH. The compiler's own server comes first so that the
+ * editor and `zirk check` always agree.
  */
 function findLanguageServer(context) {
     const folders = vscode.workspace.workspaceFolders?.map(folder => folder.uri)
@@ -846,7 +848,7 @@ function findLanguageServer(context) {
     return executables.resolve({
         setting: 'lspPath',
         configured: config.get('lspPath', ''),
-        installed: [path.join(context.extensionPath, 'bin', executableName)],
+        installed: [...besideCompiler('zirk-lsp'), path.join(context.extensionPath, 'bin', executableName)],
         names: ['zirk-lsp'],
         roots: [...new Set(folders.flatMap(collectSearchRoots))],
     });
@@ -1080,7 +1082,7 @@ function findDebugAdapter(context, configuration) {
     return executables.resolve({
         setting: 'dapPath',
         configured: config.get('dapPath', ''),
-        installed: [path.join(context.extensionPath, 'bin', executableName)],
+        installed: [...besideCompiler('zirk-dap'), path.join(context.extensionPath, 'bin', executableName)],
         names: ['zirk-dap'],
         roots: collectSearchRoots(documentUri),
     });

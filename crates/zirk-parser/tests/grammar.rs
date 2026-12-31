@@ -3210,6 +3210,24 @@ fn valid_unmodified_constructor_parameter_is_not_promoted() {
 }
 
 #[test]
+fn a_decorator_names_its_families_beside_the_order_constraints() {
+    let parsed = program(
+        "fn dec Query(path: String) requires decorators [Route] implements RouteDecorator, InputDecorator before decorators [Audit] { method(target) {} }",
+    );
+    let declaration = &parsed.decorator_declarations[0];
+    assert_eq!(
+        declaration
+            .families
+            .iter()
+            .map(|family| family.name.as_str())
+            .collect::<Vec<_>>(),
+        ["RouteDecorator", "InputDecorator"]
+    );
+    assert_eq!(declaration.dependencies.len(), 2);
+    assert_eq!(declaration.targets.len(), 1);
+}
+
+#[test]
 fn decorator_declarations_parse_repeatability_targets_and_order_constraints() {
     let source_text = "fn dec Pipeline(label: String)\n\
         requires decorators [Route]\n\

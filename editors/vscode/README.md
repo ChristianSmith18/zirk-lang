@@ -84,8 +84,8 @@ The extension reads these VS Code settings. The executable paths must be absolut
 - `zirk.checkOnSave` — run `zirk-check` automatically when a `.zrk` file is saved (default: `true`).
 - `zirk.checkOnType` — run `zirk-check` live while typing (default: `true`). The extension writes the current buffer to a hidden temporary `.zrk` next to the file so relative imports keep working, and removes it after each check.
 - `zirk.checkDelay` — debounce delay in milliseconds for live checking (default: `500`).
-- `zirk.lspPath` — the `zirk-lsp` language server. Leave empty to use the extension's bundled `bin` directory, then `PATH`. Build it with `cargo build -p zirk-lsp`.
-- `zirk.dapPath` — the `zirk-dap` interpreter adapter. Leave empty to use the extension's bundled `bin` directory, then `PATH`.
+- `zirk.lspPath` — the `zirk-lsp` language server. Leave empty to use the one shipped next to the installed `zirk`, then the extension's bundled `bin` directory, then `PATH`. Build it with `cargo build -p zirk-lsp`.
+- `zirk.dapPath` — the `zirk-dap` interpreter adapter. Leave empty to use the one shipped next to the installed `zirk`, then the extension's bundled `bin` directory, then `PATH`.
 - `zirk.nativeDebuggerPath` — `lldb-dap` or `lldb-vscode`. Leave empty to use `xcrun --find lldb-dap` on macOS and then `PATH`.
 
 `zirk-check` is the frontend-only validator and does not require LLVM. If you need build/run commands later, build the full `zirk` binary with the `backend` feature enabled.

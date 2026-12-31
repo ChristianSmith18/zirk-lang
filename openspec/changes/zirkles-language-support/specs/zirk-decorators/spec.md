@@ -1,0 +1,65 @@
+## ADDED Requirements
+
+### Requirement: Decorators read the parameters of members
+
+Each constructor and method in `target.members` SHALL list its parameters in source order, and each parameter SHALL list the decorators applied to it with their evaluated arguments. Arguments SHALL be evaluated only for decorators that read them.
+
+#### Scenario: Constructor injection
+
+- **WHEN** a class decorator reads the members of a class with `construct(private store: Store, @Named("audit") log: Log)`
+- **THEN** the constructor lists `store` of type `Store` and `log` of type `Log`, and `log` lists `Named` with the value `audit`
+
+### Requirement: Decorators declare families
+
+A decorator MAY declare with `implements` one or more visible contracts that have no methods, properties, or type parameters. Any other name SHALL be a compile-time error. Decorator metadata SHALL list every family, inherited ones included, with its declared name and package, and SHALL be the same for a decorator from a source package or an artifact.
+
+#### Scenario: Family inherited through a contract
+
+- **WHEN** `Get` implements `RouteDecorator`, which implements `ZirklesDecorator`
+- **THEN** a class decorator that reads `Get` on a method sees both families
+
+#### Scenario: Contract with methods
+
+- **WHEN** a decorator implements a contract that requires a method
+- **THEN** compilation fails at that name and explains that a family has no members
+
+### Requirement: Decorators are imported from the modules of a package
+
+A shared decorator in a module that a package publishes with `share mod` SHALL be importable from that module, like any other shared declaration.
+
+#### Scenario: Decorator in a module
+
+- **WHEN** a package publishes `share mod routing from "./routing"`, and an application writes `import { Get } from zirkles::routing`
+- **THEN** `@Get` resolves, from the source package and from its artifact
+
+### Requirement: Routes accept the QUERY method
+
+A route descriptor SHALL accept `QUERY` as its method. The API document SHALL declare a version that describes it.
+
+#### Scenario: Search route
+
+- **WHEN** a decorator emits a route with the method `QUERY`
+- **THEN** the generated table registers it and `zirk openapi` lists it under its path
+
+### Requirement: Routes convert the value a handler returns
+
+The generated table SHALL answer a class or a list of a class as JSON with status 200, `String` as text with status 200, `Void` with status 204, and `HTTPResponse` unchanged. A class SHALL be written by its `JSONCodec` when it has one, and otherwise by its public fields, only when they cannot show more than its type declares. Any other type SHALL be a compile-time error at the route.
+
+#### Scenario: Route that returns a class
+
+- **WHEN** a handler returns `Item`
+- **THEN** the client receives its public fields as JSON
+
+#### Scenario: Subclass with more fields
+
+- **WHEN** a handler returns `User`, which has no codec, and `Admin` extends it with another public field
+- **THEN** compilation fails at the route and asks for a codec or an `HTTPResponse`
+
+### Requirement: Errors choose their answer
+
+A thrown error that implements `HTTPResponder` SHALL answer with its `to_response()`, unless the route maps that error. An error SHALL be tried before the class it extends. Any other error SHALL answer 500 without details.
+
+#### Scenario: Not found
+
+- **WHEN** a handler throws `NotFoundException`, whose `to_response()` has status 404
+- **THEN** the client receives that response

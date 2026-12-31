@@ -244,6 +244,75 @@ fn decorator_import_aliases_require_shared_declarations_and_explicit_imports() {
 }
 
 #[test]
+fn a_decorator_family_is_a_contract_without_members() {
+    let (program, sink) = checked(
+        "contract AppDecorator {}\n\
+         contract RouteDecorator implements AppDecorator {}\n\
+         fn dec Get() implements RouteDecorator { method(target) {} }\n\
+         fn main(): Void {}",
+    );
+    assert!(
+        !sink
+            .diagnostics()
+            .iter()
+            .any(|diagnostic| diagnostic.code == codes::DECORATOR_FAMILY)
+    );
+    assert_eq!(
+        program.decorator_declarations[0]
+            .families
+            .iter()
+            .map(|family| family.name.as_str())
+            .collect::<Vec<_>>(),
+        ["RouteDecorator", "AppDecorator"]
+    );
+
+    for (declarations, families, message) in [
+        ("class Service {}", "Service", "`Service` is not a contract"),
+        ("", "Int32", "`Int32` is not a contract"),
+        (
+            "contract Named { name(): String; }",
+            "Named",
+            "`Named` cannot be a decorator family",
+        ),
+        (
+            "contract Named { name: String; } contract Route implements Named {}",
+            "Route",
+            "`Route` cannot be a decorator family",
+        ),
+        (
+            "contract Of<T> {}",
+            "Of<Int32>",
+            "`Of` cannot be a decorator family",
+        ),
+        (
+            "contract Route {}",
+            "Route, Route",
+            "`Route` is listed more than once",
+        ),
+    ] {
+        let (_, sink) = checked(&format!(
+            "{declarations}\nfn dec Get() implements {families} {{ method(target) {{}} }}\nfn main(): Void {{}}"
+        ));
+        assert!(
+            sink.diagnostics().iter().any(|diagnostic| {
+                diagnostic.code == codes::DECORATOR_FAMILY && diagnostic.message == message
+            }),
+            "{families}: {}",
+            sink.render(zirk_diagnostics::RenderStyle::Human)
+        );
+    }
+
+    let (_, unknown) =
+        checked("fn dec Get() implements Missing { method(target) {} }\nfn main(): Void {}");
+    assert!(
+        unknown
+            .diagnostics()
+            .iter()
+            .any(|diagnostic| diagnostic.code == codes::UNKNOWN_TYPE)
+    );
+}
+
+#[test]
 fn decorator_dependencies_validate_presence_order_and_report_both_applications() {
     let (_, missing) = checked(
         "@Documented fn route(): Void {}\n\

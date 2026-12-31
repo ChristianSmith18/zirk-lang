@@ -4142,7 +4142,7 @@ mod tests {
                 .new_text
                 .contains("target.error(\"syntax only\")")
         );
-        assert!(decorated_edit.new_text.contains("@Reject fn main"));
+        assert!(decorated_edit.new_text.contains("@Reject\nfn main"));
     }
 
     #[test]
@@ -4227,6 +4227,24 @@ mod tests {
         assert!(SEMANTIC_TOKEN_MODIFIERS.contains(&"declaration"));
         assert!(SEMANTIC_TOKEN_MODIFIERS.contains(&"reference"));
         assert!(SEMANTIC_TOKEN_MODIFIERS.contains(&"import"));
+    }
+
+    #[test]
+    fn decorator_families_and_class_values_have_no_errors_in_the_editor() {
+        let text = "contract Family {}\n\
+            contract Guard { allows(): Boolean; }\n\
+            class Login implements Guard { allows(): Boolean { return true; } }\n\
+            fn dec Guards(...guards: Class<Guard>) implements Family { method(target) {} }\n\
+            class Items {\n    @Guards(Login)\n    list(): Int32 { return 1; }\n}\n\
+            fn uses(kind: Class<Guard>): Boolean { return kind == Login; }\n\
+            fn main(): Void { inmut same = uses(Login); }\n";
+        let analysis = analyze(&scratch("families").join("ok.zrk"), text);
+        let errors = analysis
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.severity == Severity::Error)
+            .collect::<Vec<_>>();
+        assert!(errors.is_empty(), "{errors:?}");
     }
 
     #[test]

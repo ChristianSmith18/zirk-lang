@@ -157,6 +157,10 @@ pub fn standard_module(path: &str) -> Option<StandardModule> {
             package: "std.environment",
             module: "environment",
         }),
+        "std.environment::file" => Some(StandardModule {
+            package: "std.environment",
+            module: "file",
+        }),
         "std.http" => Some(StandardModule {
             package: "std.http",
             module: "http",

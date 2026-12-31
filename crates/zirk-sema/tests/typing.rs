@@ -11867,24 +11867,16 @@ fn invalid_arguments_to_an_implicit_constructor_are_rejected() {
 }
 
 #[test]
-fn promoted_field_use_outside_its_constructor_is_a_warning() {
-    let output = accepted_with_warnings(
+fn a_promoted_field_accepts_a_use_outside_its_constructor() {
+    accepted(
         "class User { construct(public name: String) { } greet(): String { return this.name; } } fn main(): Void { mut user = User(\"Ana\"); stdout.println(user.greet()); }",
-    );
-    assert!(
-        output.contains(codes::PROMOTED_FIELD_LEGIBILITY.as_str()),
-        "{output}"
     );
 }
 
 #[test]
-fn promoted_field_write_outside_its_constructor_is_a_warning() {
-    let output = accepted_with_warnings(
+fn a_promoted_field_accepts_a_write_outside_its_constructor() {
+    accepted(
         "class Counter { construct(public mut value: Int32) { this.value = value; } bump(): Void { this.value = 1; } } fn main(): Void { mut counter = Counter(0); counter.bump(); }",
-    );
-    assert!(
-        output.contains(codes::PROMOTED_FIELD_LEGIBILITY.as_str()),
-        "{output}"
     );
 }
 
@@ -15419,4 +15411,77 @@ fn invalid_generic_class_declared_twice() {
          fn main(): Void { }",
     );
     assert!(output.contains("`Box`"), "{output}");
+}
+
+const GUARDS: &str = "contract Guard { allows(name: String): Boolean; }\n\
+    class LoginGuard implements Guard { allows(name: String): Boolean { return name != \"\"; } }\n\
+    class AdminGuard extends LoginGuard {}\n\
+    class Items {}\n\
+    class Box<T> implements Guard { allows(name: String): Boolean { return true; } }\n\
+    fn uses(kind: Class<Guard>): Void {}\n\
+    fn pair<T>(kind: Class<T>, value: T): Void {}\n";
+
+#[test]
+fn a_class_that_satisfies_the_type_is_a_value() {
+    for body in [
+        "uses(LoginGuard); uses(AdminGuard);",
+        "inmut kind: Class<LoginGuard> = AdminGuard; uses(kind);",
+        "mut kinds: List<Class<Guard>> = [LoginGuard, AdminGuard]; kinds.add(LoginGuard);",
+        "inmut kinds: Array<Class<Guard>> = [LoginGuard, AdminGuard];",
+        "mut kinds: Map<String, Class<Guard>> = Map(); kinds.set(\"a\", AdminGuard);",
+        "mut kind: Class<Guard> = LoginGuard; kind = AdminGuard;",
+        "inmut one = (): Class<Guard> => { return LoginGuard; }; uses(one());",
+        "inmut kind: Class<Guard>? = null; if kind != null { uses(kind); }",
+        "inmut kind: Class<Guard> = LoginGuard;\n\
+         inmut same: Boolean = kind == LoginGuard; inmut other: Boolean = AdminGuard != kind;",
+        "pair(LoginGuard, LoginGuard());",
+    ] {
+        accepted(&format!("{GUARDS}{}", in_main(body)));
+    }
+}
+
+#[test]
+fn a_name_that_is_not_a_class_that_satisfies_the_type_is_rejected() {
+    for (body, expected) in [
+        ("uses(Items);", "Class<Guard>"),
+        ("uses(Guard);", "`Guard` is a contract, not a class"),
+        ("uses(Missing);", "`Missing`"),
+        ("uses(Box);", "`Box` has type parameters"),
+        ("inmut LoginGuard = 1; uses(LoginGuard);", "Int32"),
+        (
+            "inmut kind: Class<Guard> = LoginGuard; inmut wide: Class<LoginGuard> = kind;",
+            "Class<LoginGuard>",
+        ),
+        (
+            "inmut kind: Class<Int32>? = null;",
+            "neither a class nor a contract",
+        ),
+        (
+            "inmut kind: Class<Guard> = LoginGuard; inmut text = \"${kind}\";",
+            "Class<Guard>",
+        ),
+        (
+            "inmut kind: Class<Guard> = LoginGuard; inmut text = kind.name;",
+            "name",
+        ),
+    ] {
+        let output = rejected(&format!("{GUARDS}{}", in_main(body)));
+        assert!(output.contains(expected), "{body}: {output}");
+    }
+}
+
+#[test]
+fn a_class_value_does_not_create_objects() {
+    let output = rejected(&format!(
+        "{GUARDS}fn create(kind: Class<Guard>): Void {{ inmut made = kind(); }}\n{}",
+        in_main("create(LoginGuard);")
+    ));
+    assert!(output.contains("write the name of the class"), "{output}");
+}
+
+#[test]
+fn a_program_can_declare_its_own_class_named_class() {
+    accepted(
+        "class Class<T> { value: T? = null; }\nfn main(): Void { inmut held: Class<Int32> = Class<Int32>(); }",
+    );
 }

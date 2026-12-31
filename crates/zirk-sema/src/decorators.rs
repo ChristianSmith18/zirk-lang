@@ -208,6 +208,14 @@ pub struct CheckedDecoratorDependency {
     pub span: Span,
 }
 
+/// A contract without members that a decorator implements, directly or through
+/// another family. `span` is the declaration of the contract.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecoratorFamily {
+    pub name: String,
+    pub span: Span,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckedDecoratorDeclaration {
     pub name: String,
@@ -215,6 +223,7 @@ pub struct CheckedDecoratorDeclaration {
     pub repeatable: bool,
     pub parameters: Vec<CheckedDecoratorParameter>,
     pub dependencies: Vec<CheckedDecoratorDependency>,
+    pub families: Vec<DecoratorFamily>,
     pub targets: Vec<DecoratorTargetKind>,
     pub span: Span,
 }
@@ -227,6 +236,9 @@ pub struct TypedDecoratorArgument {
     pub is_spread: bool,
     pub ty: Type,
     pub expression: Expr,
+    /// The identity of each class the argument names as a value, in order, as
+    /// [`crate::CheckedProgram::class_values`] writes it.
+    pub classes: Vec<String>,
     pub span: Span,
 }
 
@@ -239,11 +251,13 @@ pub struct ResolvedDecoratorApplication {
     pub target_span: Span,
     pub application_span: Span,
     pub arguments: Vec<TypedDecoratorArgument>,
-    /// For a class, the decorators of its members, when this one reads them.
+    /// The decorators of the members of a class, and of the parameters of a
+    /// callable, when this one reads them.
     pub member_decorators: Vec<MemberDecorator>,
 }
 
-/// A decorator applied to a member, as the decorator of its class sees it.
+/// A decorator applied to a member or a parameter, as the decorator of the
+/// declaration that contains it sees it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MemberDecorator {
     pub member: Span,
@@ -251,6 +265,8 @@ pub struct MemberDecorator {
     pub name: String,
     pub package: String,
     pub arguments: Vec<MemberDecoratorArgument>,
+    /// The declared name and the package of each family.
+    pub families: Vec<(String, String)>,
 }
 
 /// The evaluated argument of one parameter: `values` for a list, and `value`
@@ -261,6 +277,10 @@ pub struct MemberDecoratorArgument {
     pub type_name: String,
     pub value: String,
     pub values: Vec<String>,
+    /// The package of the class `value` names, empty for any other value.
+    pub package: String,
+    /// The same for each of `values`.
+    pub packages: Vec<String>,
     pub is_null: bool,
 }
 
@@ -533,6 +553,15 @@ impl DecoratorPhasePayload {
             Self::Augment(_) => DecoratorPhase::Augment,
             Self::Wrap(_) => DecoratorPhase::Wrap,
         }
+    }
+}
+
+/// Whether a parameter takes the name of a class, or a list of them.
+pub fn takes_classes(ty: &zirk_ast::TypeRef) -> bool {
+    match (ty.name.as_str(), ty.arguments.as_slice()) {
+        ("Class", [_]) => true,
+        ("List" | "Array", [element]) => takes_classes(element),
+        _ => false,
     }
 }
 

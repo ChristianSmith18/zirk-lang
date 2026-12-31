@@ -3118,10 +3118,7 @@ pub(crate) fn validate_framework_metadata_graph(
                     )));
                 }
                 let method = method.to_ascii_uppercase();
-                if !matches!(
-                    method.as_str(),
-                    "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "OPTIONS" | "HEAD"
-                ) {
+                if !zirk_decorators::ROUTE_METHODS.contains(&method.as_str()) {
                     return Err(ProjectError(format!(
                         "unsupported framework route method `{method}` for `{}` at {}:{}",
                         record.target_name, record.application.file, record.application.start
@@ -3667,15 +3664,50 @@ fn portable_provider_dependencies(
             )));
         }
     };
-    let parameters = match target_metadata.get(16) {
-        Some(PortableFrameworkValue::Sequence(parameters)) => parameters,
-        _ => {
-            return Err(ProjectError(format!(
-                "provider `{}` target snapshot has no parameter list",
-                provider.target_name
-            )));
-        }
+    let missing_parameters = || {
+        ProjectError(format!(
+            "provider `{}` target snapshot has no parameter list",
+            provider.target_name
+        ))
     };
+    let Some(PortableFrameworkValue::Sequence(parameters)) = target_metadata.get(16) else {
+        return Err(missing_parameters());
+    };
+    if !matches!(target_metadata.get(1), Some(PortableFrameworkValue::String(kind)) if kind == "class")
+    {
+        return dependencies_of_parameters(provider, values, parameters);
+    }
+    // A class is created through a constructor, so the dependencies are its
+    // parameters. With several, the first that takes them is the one meant.
+    let Some(PortableFrameworkValue::Sequence(members)) = target_metadata.get(15) else {
+        return Err(missing_parameters());
+    };
+    let mut failure = None;
+    for member in members {
+        let PortableFrameworkValue::Record(fields) = member else {
+            continue;
+        };
+        if !matches!(fields.get(1), Some(PortableFrameworkValue::String(kind)) if kind == "constructor")
+        {
+            continue;
+        }
+        let Some(PortableFrameworkValue::Sequence(parameters)) = fields.get(9) else {
+            return Err(missing_parameters());
+        };
+        match dependencies_of_parameters(provider, values, parameters) {
+            Ok(dependencies) => return Ok(dependencies),
+            Err(error) => failure = failure.or(Some(error)),
+        }
+    }
+    failure.map_or_else(|| dependencies_of_parameters(provider, values, &[]), Err)
+}
+
+/// Pairs each dependency of a provider with the parameter it fills.
+fn dependencies_of_parameters(
+    provider: &PortableFrameworkRecord,
+    values: &[PortableFrameworkValue],
+    parameters: &[PortableFrameworkValue],
+) -> Result<Vec<zirk_decorators::ProviderDependency>, ProjectError> {
     if values.len() > parameters.len() {
         return Err(ProjectError(format!(
             "provider `{}` declares {} dependencies for {} typed parameters",

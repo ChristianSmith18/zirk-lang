@@ -195,6 +195,34 @@ test('a compiler shipped in the workspace is not run without confirmation', asyn
     assert.ok(session.prompts.some(prompt => prompt.includes(built['zirk-check'])));
 });
 
+test('the tools shipped with the installed compiler win over the bundled ones', { skip: process.platform === 'win32' }, async () => {
+    const { root, source } = project('project', []);
+    const compiler = file('zirk', 'bin', 'zirk');
+    const server = file('zirk', 'bin', 'zirk-lsp');
+    const debugAdapter = file('zirk', 'bin', 'zirk-dap');
+    file('extension', 'bin', 'zirk-lsp');
+    file('extension', 'bin', 'zirk-dap');
+    fs.mkdirSync(path.join(temporary, 'links'));
+    fs.symlinkSync(compiler, path.join(temporary, 'links', 'zirk'));
+    process.env.PATH = path.join(temporary, 'links');
+
+    const session = await open({ folders: [root] });
+
+    assert.deepEqual(session.servers, [server]);
+    assert.equal(await session.adapter(source), debugAdapter);
+});
+
+test('a server next to a compiler inside the workspace needs confirmation', { skip: process.platform === 'win32' }, async () => {
+    const { root, built } = project('project', ['zirk', 'zirk-lsp']);
+    fs.mkdirSync(path.join(temporary, 'links'));
+    fs.symlinkSync(built.zirk, path.join(temporary, 'links', 'zirk'));
+    process.env.PATH = path.join(temporary, 'links');
+
+    const session = await open({ folders: [root] });
+
+    assert.deepEqual(session.servers, []);
+});
+
 test('a confirmed path is used and remembered for the workspace', async () => {
     const { root, source, built } = project();
     install('zirk', 'zirk-check');

@@ -1,0 +1,5 @@
+package std.environment;
+
+// Loaded only for an import of `std.environment::file`, so that reading a
+// variable brings in no filesystem code.
+share mod file from "./file";

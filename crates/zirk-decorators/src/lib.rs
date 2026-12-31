@@ -44,6 +44,11 @@ use zirk_sema::{
     check_with_globals_cancellable,
 };
 
+/// The HTTP methods a route can declare.
+pub const ROUTE_METHODS: [&str; 8] = [
+    "GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD", "QUERY",
+];
+
 const MAX_EXPANSION_ROUNDS: usize = 3;
 const MAX_RUNTIME_WRAPPER_LAYERS: usize = 3;
 const MAX_GENERATED_NODES_PER_EXPANSION: usize = 10_000;
@@ -549,6 +554,9 @@ pub struct PreparedCompileTimeCallable {
     entry: String,
     helper_dependencies: Vec<CompileTimeFunctionIdentity>,
     application_metadata: Option<CompileTimeInput>,
+    /// The class each name written as a `Class<T>` value stands for. The text
+    /// of a decorator does not say it: an import or an alias does.
+    class_values: HashMap<Span, String>,
 }
 
 fn default_compile_time_budget(
@@ -757,11 +765,11 @@ fn decorator_cache_key(
         format!("project-globals:{globals:?}"),
         format!("target-block:{}", sources.slice(target.span)),
     ];
-    if let Some(declaration) = program
+    let declaration = program
         .decorator_declarations
         .iter()
-        .find(|declaration| declaration.name.name == group.decorator_name)
-    {
+        .find(|declaration| declaration.name.name == group.decorator_name);
+    if let Some(declaration) = declaration {
         parts.push(format!(
             "decorator:{}:{}:{}",
             declaration.name.name,
@@ -789,8 +797,22 @@ fn decorator_cache_key(
                 argument.ty,
                 sources.slice(argument.span)
             ));
+            parts.push(format!("argument-classes:{:?}", argument.classes));
         }
     }
+    let helpers = prepared.helper_dependencies().iter();
+    let mut classes = helpers
+        .map(|helper| helper.span)
+        .chain(declaration.map(|declaration| declaration.span))
+        .flat_map(|within| {
+            prepared.class_values.iter().filter(move |(at, _)| {
+                at.file == within.file && at.start >= within.start && at.end <= within.end
+            })
+        })
+        .map(|(at, class)| (source_name(sources, *at), at.start, class))
+        .collect::<Vec<_>>();
+    classes.sort_unstable();
+    parts.push(format!("named-classes:{classes:?}"));
     for helper in prepared.helper_dependencies() {
         parts.push(format!(
             "helper:{}:{}:{}",
@@ -1059,6 +1081,7 @@ pub fn lower_compile_time_callable_with_budget(
         entry,
         helper_dependencies,
         application_metadata: None,
+        class_values: checked.class_values.clone(),
     })
 }
 
@@ -2435,6 +2458,7 @@ fn decorator_target_metadata_classes(name: &str, span: Span) -> Vec<ClassDecl> {
     let type_parameter_name = format!("{name}.type_parameter");
     let decorator_name = format!("{name}.decorator");
     let argument_name = format!("{name}.argument");
+    let family_name = format!("{name}.family");
     let string_field = |name: &str| FieldDecl {
         name: Ident::new(name, span),
         decorators: Vec::new(),
@@ -2512,7 +2536,10 @@ fn decorator_target_metadata_classes(name: &str, span: Span) -> Vec<ClassDecl> {
             .into_iter()
             .map(string_field)
             .chain(["is_static", "has_body"].into_iter().map(boolean_field))
-            .chain(std::iter::once(list_field("decorators", &decorator_name)))
+            .chain([
+                list_field("decorators", &decorator_name),
+                list_field("parameters", &parameter_name),
+            ])
             .collect(),
         ),
     );
@@ -2522,7 +2549,12 @@ fn decorator_target_metadata_classes(name: &str, span: Span) -> Vec<ClassDecl> {
             string_field("name"),
             string_field("package_name"),
             list_field("arguments", &argument_name),
+            list_field("families", &family_name),
         ]),
+    );
+    let family = record_class(
+        &family_name,
+        strict_fields(["name", "package_name"].map(string_field).into()),
     );
     let argument = record_class(
         &argument_name,
@@ -2532,6 +2564,8 @@ fn decorator_target_metadata_classes(name: &str, span: Span) -> Vec<ClassDecl> {
             string_field("value"),
             boolean_field("is_null"),
             list_field("values", "String"),
+            string_field("package_name"),
+            list_field("package_names", "String"),
         ]),
     );
     let parameter = record_class(
@@ -2556,6 +2590,7 @@ fn decorator_target_metadata_classes(name: &str, span: Span) -> Vec<ClassDecl> {
                         .into_iter()
                         .map(boolean_field),
                 )
+                .chain(std::iter::once(list_field("decorators", &decorator_name)))
                 .collect(),
         ),
     );
@@ -2608,6 +2643,7 @@ fn decorator_target_metadata_classes(name: &str, span: Span) -> Vec<ClassDecl> {
     );
     vec![
         argument,
+        family,
         decorator,
         member,
         parameter,
@@ -2785,7 +2821,7 @@ fn decorator_target_metadata_input(
         CompileTimeInput::Sequence(
             data.parameters
                 .into_iter()
-                .map(TargetParameterMetadata::into_input)
+                .map(|parameter| parameter.into_input(&application.member_decorators))
                 .collect(),
         ),
         CompileTimeInput::Sequence(
@@ -2976,6 +3012,7 @@ struct TargetMemberMetadata {
     mutability: String,
     is_static: bool,
     has_body: bool,
+    parameters: Vec<TargetParameterMetadata>,
     span: Span,
 }
 
@@ -2995,6 +3032,12 @@ impl TargetMemberMetadata {
             CompileTimeInput::Value(Value::Boolean(self.is_static)),
             CompileTimeInput::Value(Value::Boolean(self.has_body)),
             member_decorators::input(&own),
+            CompileTimeInput::Sequence(
+                self.parameters
+                    .into_iter()
+                    .map(|parameter| parameter.into_input(decorators))
+                    .collect(),
+            ),
         ])
     }
 }
@@ -3009,10 +3052,35 @@ struct TargetParameterMetadata {
     is_optional: bool,
     is_variadic: bool,
     has_default: bool,
+    span: Span,
 }
 
 impl TargetParameterMetadata {
-    fn into_input(self) -> CompileTimeInput {
+    fn from_parameter(parameter: &Param, position: usize) -> Self {
+        Self {
+            name: parameter.name.name.clone(),
+            type_name: type_ref_display(&parameter.ty),
+            visibility: parameter
+                .promoted
+                .map(|promoted| promoted.visibility.as_str().to_owned())
+                .unwrap_or_default(),
+            mutability: parameter
+                .promoted
+                .map(|promoted| mutability_name(promoted.mutability).to_owned())
+                .unwrap_or_default(),
+            position,
+            is_optional: parameter.optional,
+            is_variadic: parameter.variadic,
+            has_default: parameter.default.is_some(),
+            span: parameter.span,
+        }
+    }
+
+    fn into_input(self, decorators: &[zirk_sema::MemberDecorator]) -> CompileTimeInput {
+        let own = decorators
+            .iter()
+            .filter(|decorator| decorator.member == self.span)
+            .collect::<Vec<_>>();
         CompileTimeInput::Record(vec![
             CompileTimeInput::String(self.name),
             CompileTimeInput::String(self.type_name),
@@ -3028,6 +3096,7 @@ impl TargetParameterMetadata {
             CompileTimeInput::Value(Value::Boolean(self.is_optional)),
             CompileTimeInput::Value(Value::Boolean(self.is_variadic)),
             CompileTimeInput::Value(Value::Boolean(self.has_default)),
+            member_decorators::input(&own),
         ])
     }
 }
@@ -3133,21 +3202,8 @@ fn find_decorator_target_data(
         parameters
             .iter()
             .enumerate()
-            .map(|(position, parameter)| TargetParameterMetadata {
-                name: parameter.name.name.clone(),
-                type_name: type_ref_display(&parameter.ty),
-                visibility: parameter
-                    .promoted
-                    .map(|promoted| promoted.visibility.as_str().to_owned())
-                    .unwrap_or_default(),
-                mutability: parameter
-                    .promoted
-                    .map(|promoted| mutability_name(promoted.mutability).to_owned())
-                    .unwrap_or_default(),
-                position,
-                is_optional: parameter.optional,
-                is_variadic: parameter.variadic,
-                has_default: parameter.default.is_some(),
+            .map(|(position, parameter)| {
+                TargetParameterMetadata::from_parameter(parameter, position)
             })
             .collect()
     }
@@ -3179,6 +3235,7 @@ fn find_decorator_target_data(
             mutability: mutability_name(field.mutability).into(),
             is_static: field.is_static,
             has_body: false,
+            parameters: Vec::new(),
             span: field.span,
         }
     }
@@ -3202,6 +3259,7 @@ fn find_decorator_target_data(
             mutability: String::new(),
             is_static: method.is_static,
             has_body: method.body.is_some(),
+            parameters: parameters_metadata(&method.params),
             span: method.span,
         }
     }
@@ -3224,6 +3282,7 @@ fn find_decorator_target_data(
             mutability: String::new(),
             is_static: false,
             has_body: true,
+            parameters: parameters_metadata(&constructor.params),
             span: constructor.span,
         }
     }
@@ -3233,22 +3292,7 @@ fn find_decorator_target_data(
         data.position = position.to_string();
         data.is_optional = parameter.optional;
         data.is_variadic = parameter.variadic;
-        data.parameters = vec![TargetParameterMetadata {
-            name: parameter.name.name.clone(),
-            type_name: type_ref_display(&parameter.ty),
-            visibility: parameter
-                .promoted
-                .map(|promoted| promoted.visibility.as_str().to_owned())
-                .unwrap_or_default(),
-            mutability: parameter
-                .promoted
-                .map(|promoted| mutability_name(promoted.mutability).to_owned())
-                .unwrap_or_default(),
-            position,
-            is_optional: parameter.optional,
-            is_variadic: parameter.variadic,
-            has_default: parameter.default.is_some(),
-        }];
+        data.parameters = vec![TargetParameterMetadata::from_parameter(parameter, position)];
         if let Some(promoted) = parameter.promoted {
             data.visibility = promoted.visibility.as_str().to_owned();
             data.mutability = mutability_name(promoted.mutability).to_owned();
@@ -4791,6 +4835,7 @@ fn expand_inner_round(
                     program,
                     declaration,
                     application,
+                    Variadics::Refused,
                 ) {
                     Ok(bindings) => bindings,
                     Err(diagnostic) => {
@@ -4864,6 +4909,7 @@ fn expand_inner_round(
                     program,
                     group.applications.first(),
                     target,
+                    &declaration.parameters,
                     &declaration.name.name,
                     group.target_name.as_str(),
                 )
@@ -5403,10 +5449,7 @@ fn validate_framework_metadata_collisions(
             continue;
         };
         let method = method.to_ascii_uppercase();
-        if !matches!(
-            method.as_str(),
-            "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "OPTIONS" | "HEAD"
-        ) {
+        if !ROUTE_METHODS.contains(&method.as_str()) {
             sink.emit(source_error(
                 sources,
                 Code::new("E0497"),
@@ -5416,7 +5459,7 @@ fn validate_framework_metadata_collisions(
                 ),
                 emission.application_span,
                 "route method must be one of the supported HTTP methods",
-                Some("use GET, POST, PUT, PATCH, DELETE, OPTIONS, or HEAD"),
+                Some("use GET, POST, PUT, PATCH, DELETE, OPTIONS, HEAD, or QUERY"),
             ));
             valid = false;
             continue;
@@ -6504,17 +6547,26 @@ fn compile_time_input_expression(value: &CompileTimeInput, span: Span) -> Option
     }
 }
 
-#[allow(clippy::result_large_err)] // Staging returns diagnostics by value and boxes only at external boundaries.
+/// What to do with a `...values` parameter: a wrapper has no form for it, and
+/// whoever only reads the arguments gets a list.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Variadics {
+    Refused,
+    Listed,
+}
+
 /// Converts one checked application into immutable, source-independent
 /// bindings for a generated runtime wrapper. The checker interns evaluable
 /// scalar constants as singleton types, so a non-singleton expression fails
 /// closed instead of being copied into runtime code and re-evaluated.
+#[allow(clippy::result_large_err)] // Staging returns diagnostics by value and boxes only at external boundaries.
 fn runtime_wrapper_parameter_bindings(
     sources: &SourceMap,
     checked: &CheckedProgram,
     program: &Program,
     declaration: &DecoratorDecl,
     application: &zirk_sema::ResolvedDecoratorApplication,
+    variadics: Variadics,
 ) -> Result<Vec<(Param, Expr)>, Diagnostic> {
     let const_functions = wrapper_const_functions(program);
     let fail = |span, message: &str, cause: &str| {
@@ -6530,10 +6582,11 @@ fn runtime_wrapper_parameter_bindings(
             Some(message),
         )
     };
-    if declaration
-        .parameters
-        .iter()
-        .any(|parameter| parameter.variadic)
+    if variadics == Variadics::Refused
+        && declaration
+            .parameters
+            .iter()
+            .any(|parameter| parameter.variadic)
     {
         return Err(fail(
             application.application_span,
@@ -6543,6 +6596,7 @@ fn runtime_wrapper_parameter_bindings(
     }
 
     let mut values = vec![None; declaration.parameters.len()];
+    let mut repeated = Vec::new();
     // `CheckedProgram::expr_types` is indexed by source span. Give the
     // materialized nodes distinct spans so nested collection and object
     // literals cannot overwrite one another's checked type during rechecking.
@@ -6566,7 +6620,9 @@ fn runtime_wrapper_parameter_bindings(
                 next_positional += 1;
             }
             let index = (next_positional < values.len()).then_some(next_positional);
-            next_positional = next_positional.saturating_add(1);
+            if !index.is_some_and(|index| declaration.parameters[index].variadic) {
+                next_positional = next_positional.saturating_add(1);
+            }
             index
         };
         let Some(index) = index else {
@@ -6582,6 +6638,15 @@ fn runtime_wrapper_parameter_bindings(
                 "supply each runtime wrapper parameter once",
                 "the decorator parameter receives multiple values",
             ));
+        }
+        if zirk_sema::decorators::takes_classes(&declaration.parameters[index].ty) {
+            let value = argument.expression.clone();
+            if declaration.parameters[index].variadic {
+                repeated.push(CollectionElement::Scalar(value));
+            } else {
+                values[index] = Some(value);
+            }
+            continue;
         }
         let evaluated;
         let value = match argument.ty.base {
@@ -6631,7 +6696,11 @@ fn runtime_wrapper_parameter_bindings(
                 "runtime wrappers receive detached constants only; handles, capabilities, and dynamic expressions are not captured",
             ));
         };
-        values[index] = Some(expression);
+        if declaration.parameters[index].variadic {
+            repeated.push(CollectionElement::Scalar(expression));
+        } else {
+            values[index] = Some(expression);
+        }
     }
 
     declaration
@@ -6641,7 +6710,12 @@ fn runtime_wrapper_parameter_bindings(
         .map(|(parameter, value)| {
             let expression = match value {
                 Some(expression) => expression,
+                None if parameter.variadic => Expr::Collection(CollectionLiteralExpr {
+                    elements: std::mem::take(&mut repeated),
+                    span: application.application_span,
+                }),
                 None => match parameter.default.as_ref() {
+                    Some(default) if zirk_sema::decorators::takes_classes(&parameter.ty) => default.clone(),
                     Some(default) => {
                         let mut budget =
                             zirk_sema::type_budget::TypeComputationBudget::default();
@@ -6709,6 +6783,11 @@ fn runtime_wrapper_parameter_bindings(
             };
             let mut parameter = parameter.clone();
             parameter.decorators.clear();
+            if parameter.variadic {
+                let mut list = TypeRef::new("List", parameter.span);
+                list.arguments.push(parameter.ty);
+                parameter.ty = list;
+            }
             Ok((parameter, expression))
         })
         .collect()
@@ -12464,6 +12543,7 @@ fn target_reports(
     program: &Program,
     application: Option<&zirk_sema::ResolvedDecoratorApplication>,
     target: &DecoratorTargetBlock,
+    parameters: &[Param],
     decorator_name: &str,
     target_name: &str,
 ) -> Result<Vec<TargetReport>, &'static str> {
@@ -12484,6 +12564,7 @@ fn target_reports(
     };
     let context = TargetDiagnosticContext {
         binding: &target.binding.name,
+        parameters,
         decorator_name,
         target_name,
         target_kind: kind,
@@ -12508,6 +12589,7 @@ fn target_reports(
 
 struct TargetDiagnosticContext<'a> {
     binding: &'a str,
+    parameters: &'a [Param],
     decorator_name: &'a str,
     target_name: &'a str,
     target_kind: &'a str,
@@ -12629,6 +12711,9 @@ fn target_diagnostic_expression(
         return Err("target diagnostic intrinsics require one positional string expression");
     }
     let Some(message) = target_message(&call.args[0].value, context) else {
+        if reads_a_parameter(&call.args[0].value, context.parameters) {
+            return Err("the message needs the arguments of the application");
+        }
         return Err(
             "target diagnostic messages may use only strings and immutable target metadata",
         );
@@ -12688,6 +12773,26 @@ fn target_diagnostic_condition(
             Some(context.contracts.iter().any(|name| name == &contract))
         }
         _ => None,
+    }
+}
+
+/// Whether the text of a message comes from a parameter of the decorator, which
+/// only its execution can tell.
+fn reads_a_parameter(expression: &Expr, parameters: &[Param]) -> bool {
+    match expression {
+        Expr::Path(name) => parameters
+            .iter()
+            .any(|parameter| parameter.name.name == name.name),
+        Expr::Field(field) => reads_a_parameter(&field.object, parameters),
+        Expr::Binary(binary) => {
+            reads_a_parameter(&binary.left, parameters)
+                || reads_a_parameter(&binary.right, parameters)
+        }
+        Expr::Interpolated(value) => value.parts.iter().any(|part| {
+            matches!(part, InterpolatedPart::Expr(expression)
+                if reads_a_parameter(expression, parameters))
+        }),
+        _ => false,
     }
 }
 
@@ -14477,6 +14582,135 @@ mod tests {
         let _ = std::fs::remove_dir_all(cache_directory);
     }
 
+    /// Expands `source` and returns the names of the fields of `class`.
+    fn expanded_field_names(source: &str, class: &str) -> Vec<String> {
+        let (mut sources, program, mut sink) = parsed(source);
+        let result = expand(&mut sources, &program, &mut sink)
+            .unwrap_or_else(|| panic!("{}", sink.render(zirk_diagnostics::RenderStyle::Human)));
+        let class = result
+            .program
+            .classes
+            .iter()
+            .find(|candidate| candidate.name.name == class)
+            .expect("the class remains");
+        class
+            .fields
+            .iter()
+            .map(|field| field.name.name.clone())
+            .collect()
+    }
+
+    const MEMBER_DESCRIPTOR: &str = "class MemberDescriptor { construct(public name: String, public type_name: String, public visibility: String, public mutability: String, public is_static: Boolean) {} }\n";
+
+    #[test]
+    fn a_class_decorator_reads_the_parameters_of_its_constructor() {
+        let source = format!(
+            "{MEMBER_DESCRIPTOR}\
+            class Store {{ construct() {{}} }}\n\
+            class Log {{ construct() {{}} }}\n\
+            fn dec Named(value: String) {{ parameter(target) {{}} }}\n\
+            fn dec Injectable() {{ class(target) {{ match target.transform {{ Augment(builder) => {{\n\
+                for member in target.members {{ if member.kind == \"constructor\" {{ for parameter in member.parameters {{\n\
+                    mut name: String = parameter.name + \"_\" + parameter.type_name;\n\
+                    for applied in parameter.decorators {{ for argument in applied.arguments {{ name = name + \"_\" + applied.name + \"_\" + argument.value; }} }}\n\
+                    builder.add_member(MemberDescriptor(name, \"Int32\", \"public\", \"immutable\", true));\n\
+                }} }} }}\n\
+            }} _ => {{}} }} }} }}\n\
+            @Injectable class Service {{ construct(private store: Store, @Named(\"audit\") log: Log) {{}} }}"
+        );
+        assert_eq!(
+            expanded_field_names(&source, "Service"),
+            ["store_Store", "log_Log_Named_audit"]
+        );
+    }
+
+    #[test]
+    fn a_class_decorator_reads_the_parameters_of_its_methods() {
+        let source = format!(
+            "{MEMBER_DESCRIPTOR}\
+            fn dec Path(name: String = \"\") {{ parameter(target) {{}} }}\n\
+            fn dec Controller() {{ class(target) {{ match target.transform {{ Augment(builder) => {{\n\
+                for member in target.members {{ for parameter in member.parameters {{ for applied in parameter.decorators {{\n\
+                    builder.add_member(MemberDescriptor(member.name + \"_\" + parameter.name + \"_\" + applied.name, \"Int32\", \"public\", \"immutable\", true));\n\
+                }} }} }}\n\
+            }} _ => {{}} }} }} }}\n\
+            @Controller class Items {{ construct() {{}} show(@Path id: Int32, plain: Int32): Void {{}} }}\n\
+            class Other {{ construct() {{}} hidden(@Path id: Int32): Void {{}} }}"
+        );
+        assert_eq!(expanded_field_names(&source, "Items"), ["show_id_Path"]);
+        assert!(expanded_field_names(&source, "Other").is_empty());
+    }
+
+    #[test]
+    fn a_method_decorator_reads_the_decorators_of_its_parameters() {
+        let source = "fn dec Path(name: String) { parameter(target) {} }\n\
+            fn dec Get() { method(target) { for parameter in target.parameters { for applied in parameter.decorators {\n\
+                for argument in applied.arguments { target.error(parameter.name + \" \" + applied.name + \" \" + argument.value); }\n\
+            } } } }\n\
+            class Items { construct() {} @Get show(@Path(\"code\") id: Int32): Void {} }";
+        let (mut sources, program, mut sink) = parsed(source);
+        assert!(expand(&mut sources, &program, &mut sink).is_none());
+        let rendered = sink.render(zirk_diagnostics::RenderStyle::Human);
+        assert!(rendered.contains("id Path code"), "{rendered}");
+    }
+
+    #[test]
+    fn a_class_decorator_reads_the_families_of_other_decorators() {
+        let source = format!(
+            "{MEMBER_DESCRIPTOR}\
+            contract AppDecorator {{}}\n\
+            contract RouteDecorator implements AppDecorator {{}}\n\
+            contract InputDecorator implements AppDecorator {{}}\n\
+            fn dec Query(name: String = \"\") implements RouteDecorator, InputDecorator {{ method(target) {{}} parameter(target) {{}} }}\n\
+            fn dec Foreign() {{ method(target) {{}} }}\n\
+            fn dec Controller() {{ class(target) {{ match target.transform {{ Augment(builder) => {{\n\
+                for member in target.members {{ for applied in member.decorators {{\n\
+                    mut name: String = applied.name;\n\
+                    for family in applied.families {{ name = name + \"_\" + family.package_name + \"_\" + family.name; }}\n\
+                    builder.add_member(MemberDescriptor(name, \"Int32\", \"public\", \"immutable\", true));\n\
+                }} }}\n\
+            }} _ => {{}} }} }} }}\n\
+            @Controller class Items {{ construct() {{}} @Query find(): Void {{}} @Foreign other(): Void {{}} }}"
+        );
+        assert_eq!(
+            expanded_field_names(&source, "Items"),
+            [
+                "Query_local_RouteDecorator_local_AppDecorator_local_InputDecorator",
+                "Foreign"
+            ]
+        );
+    }
+
+    /// An enum value has no text form, so describing it is an error.
+    #[test]
+    fn parameter_decorators_are_described_only_for_the_decorators_that_read_them() {
+        let program = |body: &str| {
+            format!(
+                "enum Mode {{ Fast, Slow }}\n\
+                fn dec Tuned(mode: Mode) {{ parameter(target) {{}} }}\n\
+                fn dec Reader() {{ class(target) {{ {body} }} }}\n\
+                @Reader class Items {{ construct(@Tuned(Mode.Fast) speed: Int32) {{}} }}"
+            )
+        };
+        let expands = |body: &str| {
+            let source = program(body);
+            let (mut sources, program, mut sink) = parsed(&source);
+            let expanded = expand(&mut sources, &program, &mut sink).is_some();
+            (expanded, sink.render(zirk_diagnostics::RenderStyle::Human))
+        };
+        let (expanded, rendered) =
+            expands("for member in target.members { for applied in member.decorators { } }");
+        assert!(expanded, "{rendered}");
+        let (expanded, rendered) = expands(
+            "for member in target.members { for parameter in member.parameters { for applied in parameter.decorators { } } }",
+        );
+        assert!(!expanded);
+        assert!(
+            rendered.contains("cannot read the arguments of `@Tuned`"),
+            "{rendered}"
+        );
+    }
+
     #[test]
     fn persistent_cache_key_tracks_arguments_helpers_decorator_and_project_globals() {
         let base = "class MemberDescriptor { construct(public name: String, public type_name: String, public visibility: String, public mutability: String, public is_static: Boolean) {} }\n\
@@ -14577,6 +14811,81 @@ mod tests {
                 assert!(expanded.cache_stats.executions > 0);
             }
             previous = Some(expanded.cache_stats);
+        }
+        let _ = std::fs::remove_dir_all(cache_directory);
+    }
+
+    /// The arguments are gone when the expanded program is checked, so the first
+    /// check has to refuse them.
+    #[test]
+    fn a_class_argument_must_declare_the_contract_that_the_decorator_asks_for() {
+        for (argument, accepted) in [
+            ("One(Yes)", true),
+            ("One(No)", false),
+            ("Many(Yes, No)", false),
+            ("Many(No)", false),
+            ("Listed([Yes, No])", false),
+            ("Listed([Yes])", true),
+        ] {
+            let source = format!(
+                "contract Guard {{}}\n\
+                class Yes implements Guard {{ construct() {{}} }}\n\
+                class No {{ construct() {{}} }}\n\
+                fn dec One(guard: Class<Guard>) {{ function(target) {{}} }}\n\
+                fn dec Many(...guards: Class<Guard>) {{ function(target) {{}} }}\n\
+                fn dec Listed(guards: List<Class<Guard>> = []) {{ function(target) {{}} }}\n\
+                @{argument} fn main(): Void {{}}"
+            );
+            let (mut sources, program, mut sink) = parsed(&source);
+            let expanded = expand(&mut sources, &program, &mut sink);
+            let rendered = sink.render(zirk_diagnostics::RenderStyle::Human);
+            assert_eq!(expanded.is_some(), accepted, "{argument}: {rendered}");
+            assert_eq!(
+                rendered.contains("Class<No>"),
+                !accepted,
+                "{argument}: {rendered}"
+            );
+        }
+    }
+
+    #[test]
+    fn persistent_cache_key_tracks_the_class_behind_a_name() {
+        let base = "class MemberDescriptor { construct(public name: String, public type_name: String, public visibility: String, public mutability: String, public is_static: Boolean) {} }\n\
+            contract Guard {}\n\
+            class First implements Guard {}\n\
+            class Other implements Guard {}\n\
+            type Chosen = First;\n\
+            fn dec Generated(guard: Class<Guard> = Chosen) { class(target) { match target.transform {\n\
+                Augment(builder) => { builder.add_member(MemberDescriptor(\"made_\" + guard.name, \"Int32\", \"public\", \"immutable\", false)); }\n\
+                _ => {}\n\
+            } } }\n\
+            @Generated class Widget {}";
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock is after the Unix epoch")
+            .as_nanos();
+        let cache_directory =
+            std::env::temp_dir().join(format!("zirk-decorator-cache-class-{unique}"));
+        for class in ["First", "Other"] {
+            let source = base.replace("Chosen = First", &format!("Chosen = {class}"));
+            let (mut sources, program, mut sink) = parsed(&source);
+            let expanded = expand_with_project_cache(
+                &mut sources,
+                &program,
+                &[],
+                &cache_directory,
+                "/test/project",
+                &mut sink,
+            )
+            .unwrap_or_else(|| panic!("{}", sink.render(zirk_diagnostics::RenderStyle::Human)));
+            assert!(expanded.cache_stats.executions > 0, "{class}");
+            let widget = expanded
+                .program
+                .classes
+                .iter()
+                .find(|found| found.name.name == "Widget")
+                .unwrap();
+            assert_eq!(widget.fields[0].name.name, format!("made_{class}"));
         }
         let _ = std::fs::remove_dir_all(cache_directory);
     }

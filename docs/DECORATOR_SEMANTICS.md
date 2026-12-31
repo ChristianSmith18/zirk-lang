@@ -105,7 +105,10 @@ fn list_users(): Result<List<User>, HttpError> {
 }
 ```
 
-Parameters describe the typed configuration of each application. Effects used while evaluating arguments are build effects and follow section 13.
+Parameters describe the typed configuration of each application. A `Class<T>`
+parameter takes the name of a visible class without type parameters that is
+`T`, extends it, or implements it; the decorator reads its `name` and
+`package_name`. Effects used while evaluating arguments are build effects and follow section 13.
 
 ## 3. Supported targets
 
@@ -144,14 +147,19 @@ member lists the decorators applied to it in `member.decorators`:
 
 | Value | Fields |
 | --- | --- |
-| Decorator | `name`, `package_name`, `arguments` |
-| Argument | `name`, `type_name`, `value`, `is_null`, `values` |
+| Decorator | `name`, `package_name`, `arguments`, `families` |
+| Family | `name`, `package_name` |
+| Parameter | `name`, `type_name`, `visibility`, `mutability`, `position`, `is_optional`, `is_variadic`, `has_default`, `decorators` |
+| Argument | `name`, `type_name`, `value`, `is_null`, `values`, `package_name`, `package_names` |
 
 `name` is the declared name, even when the file imports the decorator under
 another one, and `package_name` is the package that declares it (`local` for
 the application). There is one argument per parameter, with defaults applied:
-`value` is its text, and `values` holds the elements of a list. Arguments must
-be constant text, numbers, booleans, or lists of them; another value is an
+`value` is its text, and `values` holds the elements of a list or of a variadic
+parameter. For a class, given to a `Class<T>` parameter, the text is its
+declared name, and `package_name` (`package_names` in a list) is the package
+that declares it. Arguments must be constant text, numbers, booleans, class
+names, or lists of them; another value is an
 error at the application, only for classes whose decorator reads them. The
 members of other classes are not visible.
 
@@ -178,8 +186,61 @@ share fn dec Controller(prefix: String) {
 }
 ```
 
+The generated table turns what a handler returns into the response: a class or
+a list of a class is written as JSON, by its `JSONCodec` when it has one and
+otherwise with its public fields; `String` is text,
+`Void` is a 204 without content, and `HTTPResponse` is sent unchanged. An error
+that the handler throws and that implements `HTTPResponder` of `std.http`
+answers with its own `to_response()`; a `route_error` of the route wins over it,
+and any other error is a 500 that tells the client nothing about its cause.
+
+A class without a codec is refused when writing its fields could show more than
+its type declares: a subclass that adds public fields, a field whose class has
+its own `JSONCodec`, or a field typed as a contract. Give the class a codec, or
+return `HTTPResponse`.
+
 A route that a class decorator emits belongs to the public method its `handler`
 names.
+
+Constructors and methods also list their parameters in `member.parameters`, and
+each parameter lists its own decorators. The constructor is the member whose
+`kind` is `"constructor"`. A `function` or `method` target reads the same from
+`target.parameters`. This is how a framework finds what to inject:
+
+```zirk
+share fn dec Named(value: String) { parameter(target) { } }
+
+share fn dec Injectable() {
+    class(target) { match target.transform { Inspect(context) => {
+                for member in target.members {
+                    if member.kind == "constructor" {
+                        for parameter in member.parameters {
+                            target.note(parameter.name + ": " + parameter.type_name);
+                        }
+                    }
+                }
+            } _ => { } } }
+}
+```
+
+### Families
+
+A decorator says what it is for with `implements`, followed by one or more
+contracts. They are its families:
+
+```zirk
+share contract WebDecorator { }
+share contract RouteDecorator implements WebDecorator { }
+
+share fn dec Get(path: String = "") implements RouteDecorator { method(target) { } }
+```
+
+A family is a contract without methods, properties, or type parameters, because
+a decorator has nowhere to implement them. `applied.families` lists the families
+in the order written, each followed by the ones its contract implements: `Get`
+is in `RouteDecorator` and in `WebDecorator`. The compiler does not give
+families a meaning; a framework reads them to recognize its own decorators and
+to report the ones it does not know.
 
 ### Decorators from a package
 
@@ -526,10 +587,8 @@ Zirk 1.x has no `runtime fn dec`, automatic decorator retention, or `Reflection.
 ```zirk
 @Controller("/users")
 class UserController {
-    @Get("/:id") find(
-        @Path("id") id: UserId,
-        @Inject() service: UserService,
-    ): Result<User, HttpError> {
+    @Get("/:id")
+    find(@Path("id") id: UserId, @Inject() service: UserService): Result<User, HttpError> {
         return service.find(id);
     }
 }
@@ -564,9 +623,12 @@ class UserService {
 
 ```zirk
 class CreateUser {
-    @Length(min: 2, max: 100) mut name: String;
+    @Length(min: 2, max: 100)
+    mut name: String;
 
-    @Email() @SerializedName("email_address") mut email: String;
+    @Email()
+    @SerializedName("email_address")
+    mut email: String;
 }
 ```
 

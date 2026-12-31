@@ -846,7 +846,7 @@ fn lint(args: &[String]) -> i32 {
             .to_string();
         let name = escape_display(&name).into_owned();
         match std::fs::read_to_string(&path) {
-            Ok(text) => zirk_cli::lint::lint(&mut sources, name, text, &mut sink),
+            Ok(text) => zirk_cli::lint::lint(&mut sources, name, &path, text, &mut sink),
             Err(error) => {
                 return fail(
                     codes::UNREADABLE_FILE,
@@ -979,14 +979,20 @@ fn openapi(args: &[String]) -> i32 {
     if !sink.is_empty() {
         eprint!("{}", frontend::render(&sink, json, color));
     }
-    let title = result
-        .project
-        .as_ref()
-        .map_or("Zirk API", |project| project.manifest.name.as_str());
+    let (title, version) = result.project.as_ref().map_or(
+        ("Zirk API", zirk_cli::framework_openapi::DEFAULT_API_VERSION),
+        |project| {
+            (
+                project.manifest.name.as_str(),
+                project.manifest.version.as_str(),
+            )
+        },
+    );
     let document = match zirk_cli::framework_openapi::generate_for_program(
         &result.framework_metadata_graph,
         &result.route_parameter_bindings,
         title,
+        version,
         &result.checked,
         &result.sources,
     ) {

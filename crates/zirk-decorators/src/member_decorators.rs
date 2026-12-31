@@ -3,10 +3,15 @@
 
 use super::*;
 use zirk_ast::{CollectionElement, UnaryOp};
-use zirk_sema::{MemberDecorator, MemberDecoratorArgument, ResolvedDecoratorApplication};
+use zirk_sema::{
+    DecoratorApplicationGroup, MemberDecorator, MemberDecoratorArgument,
+    ResolvedDecoratorApplication,
+};
 
-/// Records in each class application the decorators of the class's members,
-/// for the decorators that read `member.decorators`. Evaluating the arguments
+/// Records in each application the decorators of the declarations its target
+/// contains: the members of a class, for the decorators that read
+/// `member.decorators`, and the parameters of a constructor, method, or
+/// function, for those that also read `parameters`. Evaluating the arguments
 /// for the others would only reject values that nobody asks for.
 pub(super) fn attach(
     sources: &SourceMap,
@@ -16,28 +21,32 @@ pub(super) fn attach(
 ) -> bool {
     let mut attached = Vec::new();
     for (index, group) in resolved.decorator_application_groups.iter().enumerate() {
-        if group.target_kind != DecoratorTargetKind::Class
-            || !reads_member_decorators(sources, program, &group.decorator_name)
-        {
+        let reads = |word| reads_word(sources, program, group, word);
+        if !reads("decorators") {
             continue;
         }
-        let Some(class) = find_class(&program.classes, group.target_span) else {
-            continue;
-        };
-        let members = class
-            .fields
-            .iter()
-            .map(|field| field.span)
-            .chain(class.methods.iter().map(|method| method.span))
-            .collect::<HashSet<_>>();
+        let parameters = reads("parameters");
+        let mut visible = HashSet::new();
+        if group.target_kind == DecoratorTargetKind::Class {
+            let Some(class) = find_class(&program.classes, group.target_span) else {
+                continue;
+            };
+            visible.extend(class.fields.iter().map(|field| field.span));
+            visible.extend(class.methods.iter().map(|method| method.span));
+            if parameters {
+                let constructors = class.constructors.iter().map(|item| &item.params);
+                let methods = class.methods.iter().map(|item| &item.params);
+                visible.extend(constructors.chain(methods).flatten().map(|item| item.span));
+            }
+        } else if parameters {
+            visible.extend(callable_parameters(program, group.target_span));
+        }
         let decorators = resolved
             .decorator_applications
             .iter()
             .filter(|application| {
-                matches!(
-                    application.target_kind,
-                    DecoratorTargetKind::Method | DecoratorTargetKind::Attribute
-                ) && members.contains(&application.target_span)
+                application.target_kind != DecoratorTargetKind::Class
+                    && visible.contains(&application.target_span)
             })
             .map(|application| {
                 describe(
@@ -65,19 +74,66 @@ pub(super) fn attach(
     true
 }
 
-fn reads_member_decorators(sources: &SourceMap, program: &Program, decorator: &str) -> bool {
+/// Whether the block that handles this target mentions a metadata field.
+fn reads_word(
+    sources: &SourceMap,
+    program: &Program,
+    group: &DecoratorApplicationGroup,
+    field: &str,
+) -> bool {
     program
         .decorator_declarations
         .iter()
-        .filter(|declaration| declaration.name.name == decorator)
+        .filter(|declaration| declaration.name.name == group.decorator_name)
         .flat_map(|declaration| &declaration.targets)
-        .filter(|target| target.kind == DecoratorTargetKind::Class)
+        .filter(|target| target.kind == group.target_kind)
         .any(|target| {
             sources
                 .slice(target.span)
                 .split(|letter: char| !letter.is_alphanumeric() && letter != '_')
-                .any(|word| word == "decorators")
+                .any(|word| word == field)
         })
+}
+
+/// The parameters of the function or method at `target`, or of the callable
+/// that declares the parameter at `target`.
+fn callable_parameters(program: &Program, target: Span) -> Vec<Span> {
+    fn methods<'a>(classes: &'a [ClassDecl], found: &mut Vec<(Span, &'a [Param])>) {
+        for class in classes {
+            found.extend(
+                class
+                    .methods
+                    .iter()
+                    .map(|item| (item.span, &item.params[..])),
+            );
+            found.extend(
+                class
+                    .constructors
+                    .iter()
+                    .map(|item| (item.span, &item.params[..])),
+            );
+            methods(&class.nested, found);
+        }
+    }
+    let mut callables = program
+        .functions
+        .iter()
+        .map(|item| (item.span, &item.params[..]))
+        .chain(program.contracts.iter().flat_map(|contract| {
+            contract
+                .methods
+                .iter()
+                .map(|item| (item.span, &item.params[..]))
+        }))
+        .collect::<Vec<_>>();
+    methods(&program.classes, &mut callables);
+    callables
+        .into_iter()
+        .find(|(span, parameters)| {
+            *span == target || parameters.iter().any(|parameter| parameter.span == target)
+        })
+        .map(|(_, parameters)| parameters.iter().map(|parameter| parameter.span).collect())
+        .unwrap_or_default()
 }
 
 fn find_class(classes: &[ClassDecl], span: Span) -> Option<&ClassDecl> {
@@ -108,7 +164,7 @@ fn describe(
             ),
             application.application_span,
             cause,
-            Some("use constant text, numbers, booleans, or lists of them"),
+            Some("use constant text, numbers, booleans, class names, or lists of them"),
         ))
     };
     let declaration = program
@@ -116,49 +172,83 @@ fn describe(
         .iter()
         .find(|declaration| declaration.span == application.decorator_span)
         .ok_or_else(|| unreadable("its declaration is not part of the program"))?;
-    let arguments =
-        runtime_wrapper_parameter_bindings(sources, resolved, program, declaration, application)
-            .map_err(|failure| unreadable(failure.cause.as_deref().unwrap_or(&failure.message)))?
-            .iter()
-            .map(|(parameter, value)| {
-                argument(parameter, value).ok_or_else(|| {
-                    unreadable(&format!(
-                        "the value of `{}` has no text form",
-                        parameter.name.name
-                    ))
-                })
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-    let identity = sources.file(declaration.span.file).identity();
+    let arguments = runtime_wrapper_parameter_bindings(
+        sources,
+        resolved,
+        program,
+        declaration,
+        application,
+        Variadics::Listed,
+    )
+    .map_err(|failure| unreadable(failure.cause.as_deref().unwrap_or(&failure.message)))?
+    .iter()
+    .map(|(parameter, value)| {
+        argument(resolved, parameter, value).ok_or_else(|| {
+            unreadable(&format!(
+                "the value of `{}` has no text form",
+                parameter.name.name
+            ))
+        })
+    })
+    .collect::<Result<Vec<_>, _>>()?;
+    let package = |declared: Span| {
+        let identity = sources.file(declared.file).identity();
+        identity.map_or_else(|| "local".to_owned(), |identity| identity.package.clone())
+    };
+    let families = resolved
+        .decorator_declarations
+        .iter()
+        .find(|checked| checked.span == declaration.span)
+        .into_iter()
+        .flat_map(|checked| &checked.families)
+        .map(|family| (family.name.clone(), package(family.span)))
+        .collect();
     Ok(MemberDecorator {
         member: application.target_span,
         name,
-        package: identity.map_or_else(|| "local".to_owned(), |identity| identity.package.clone()),
+        package: package(declaration.span),
         arguments,
+        families,
     })
 }
 
-fn argument(parameter: &Param, value: &Expr) -> Option<MemberDecoratorArgument> {
+fn argument(
+    resolved: &CheckedProgram,
+    parameter: &Param,
+    value: &Expr,
+) -> Option<MemberDecoratorArgument> {
+    // The declared name and the package of a class, or the text of a constant.
+    let constant = |value: &Expr| match value {
+        Expr::Path(name) => {
+            let mut identity = resolved.class_values.get(&name.span)?.split('|');
+            Some((identity.next()?.to_owned(), identity.next()?.to_owned()))
+        }
+        value => Some((constant_text(value)?, String::new())),
+    };
     let (text, values) = match value {
-        Expr::Null(_) => (String::new(), Vec::new()),
+        Expr::Null(_) => (Default::default(), Vec::new()),
         Expr::Collection(list) => {
             let values = list
                 .elements
                 .iter()
                 .map(|element| match element {
-                    CollectionElement::Scalar(value) => constant_text(value),
+                    CollectionElement::Scalar(value) => constant(value),
                     CollectionElement::Spread(_) => None,
                 })
                 .collect::<Option<Vec<_>>>()?;
-            (String::new(), values)
+            (Default::default(), values)
         }
-        value => (constant_text(value)?, Vec::new()),
+        value => (constant(value)?, Vec::new()),
     };
+    let (value_text, package) = text;
+    let (values, packages) = values.into_iter().unzip();
     Some(MemberDecoratorArgument {
         name: parameter.name.name.clone(),
         type_name: type_ref_display(&parameter.ty),
-        value: text,
+        value: value_text,
         values,
+        package,
+        packages,
         is_null: matches!(value, Expr::Null(_)),
     })
 }
@@ -187,6 +277,8 @@ pub(super) fn input(decorators: &[&MemberDecorator]) -> CompileTimeInput {
             text(&argument.value),
             CompileTimeInput::Value(Value::Boolean(argument.is_null)),
             CompileTimeInput::Sequence(argument.values.iter().map(text).collect()),
+            text(&argument.package),
+            CompileTimeInput::Sequence(argument.packages.iter().map(text).collect()),
         ])
     };
     CompileTimeInput::Sequence(
@@ -197,6 +289,15 @@ pub(super) fn input(decorators: &[&MemberDecorator]) -> CompileTimeInput {
                     text(&decorator.name),
                     text(&decorator.package),
                     CompileTimeInput::Sequence(decorator.arguments.iter().map(argument).collect()),
+                    CompileTimeInput::Sequence(
+                        decorator
+                            .families
+                            .iter()
+                            .map(|(name, package)| {
+                                CompileTimeInput::Record(vec![text(name), text(package)])
+                            })
+                            .collect(),
+                    ),
                 ])
             })
             .collect(),

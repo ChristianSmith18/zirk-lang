@@ -220,8 +220,13 @@ fn reaches_approval_store(capability: &str, resource: &str, operation: Option<&s
     if let Some(store) = STORE.get() {
         return reaches_directory(store, resource, operation);
     }
-    let Some(store) = std::env::var_os("ZIRK_RUNTIME_SECURITY_DIR").map(PathBuf::from) else {
-        return false;
+    // A program started directly is not told where the store is, and must not
+    // reach it either. When its place is unknown, so is what reaches it.
+    let store = std::env::var_os("ZIRK_RUNTIME_SECURITY_DIR")
+        .map(PathBuf::from)
+        .or_else(|| Some(approval_key_path()?.parent()?.to_path_buf()));
+    let Some(store) = store else {
+        return true;
     };
     match store.canonicalize() {
         Ok(canonical) => reaches_directory(STORE.get_or_init(|| canonical), resource, operation),
@@ -295,6 +300,7 @@ fn request_resource_for(identity: &str, capability: &str, resource: &str) -> boo
             resource,
             None,
             &requester,
+            started_directly(),
         )
     );
     if io::stderr().flush().is_err() {
@@ -314,28 +320,9 @@ fn request_resource_for(identity: &str, capability: &str, resource: &str) -> boo
     };
     let mut updated = current;
     add(&mut updated);
-    if identity == APPLICATION_REQUESTER {
-        if !add_manifest_requirement(capability) {
-            warn_denied(capability, resource, &requester);
-            return false;
-        }
-    } else if !ensure_manifest_exists() {
+    if !save_approval(identity, capability, resource, &requester, add) {
         warn_denied(capability, resource, &requester);
         return false;
-    }
-    if persist_scope(add).is_err() {
-        warn_denied(capability, resource, &requester);
-        return false;
-    }
-    if append_approval_history(
-        PermissionHistoryAction::Approved,
-        capability,
-        resource,
-        &requester,
-    )
-    .is_err()
-    {
-        eprintln!("zirk warning: permission was saved but its history event could not be recorded");
     }
     if let Some(live) = LIVE_SCOPES.get() {
         *live
@@ -406,6 +393,7 @@ pub fn request_filesystem_operation(
             resource,
             Some(filesystem_extent_label(extent)),
             &requester,
+            started_directly(),
         )
     );
     if io::stderr().flush().is_err() {
@@ -425,32 +413,19 @@ pub fn request_filesystem_operation(
     };
     let mut updated = current;
     add(&mut updated);
-    if should_add_direct_requirement() {
-        if !add_manifest_requirement(capability) {
-            warn_scoped_denial(capability, resource, operation, extent, &requester);
-            return false;
-        }
-    } else if !ensure_manifest_exists() {
-        warn_scoped_denial(capability, resource, operation, extent, &requester);
-        return false;
-    }
-    if persist_scope(add).is_err() {
-        warn_scoped_denial(capability, resource, operation, extent, &requester);
-        return false;
-    }
     let history_resource = format!(
         "{resource} [operation={operation}, extent={}]",
         filesystem_extent_label(extent)
     );
-    if append_approval_history(
-        PermissionHistoryAction::Approved,
+    if !save_approval(
+        &requested.requester,
         capability,
         &history_resource,
         &requester,
-    )
-    .is_err()
-    {
-        eprintln!("zirk warning: permission was saved but its history event could not be recorded");
+        add,
+    ) {
+        warn_scoped_denial(capability, resource, operation, extent, &requester);
+        return false;
     }
     if let Some(live) = LIVE_SCOPES.get() {
         *live
@@ -738,11 +713,17 @@ fn prompt_text(
     resource: &str,
     extent: Option<&str>,
     requester: &str,
+    until_exit: bool,
 ) -> String {
     let question = if extent.is_some() { "scoped" } else { "exact" };
+    let duration = if until_exit {
+        " until the program ends"
+    } else {
+        ""
+    };
     let extent = extent.map_or_else(String::new, |extent| format!("  Extent: {extent}\n"));
     format!(
-        "Zirk permission request\n  Project: {}\n  Operation: {}\n  Capability: {}\n  Resource: {}\n{extent}  Requested by: {}\nAllow this {question} operation? [y/N] ",
+        "Zirk permission request\n  Project: {}\n  Operation: {}\n  Capability: {}\n  Resource: {}\n{extent}  Requested by: {}\nAllow this {question} operation{duration}? [y/N] ",
         escape_display(project),
         escape_display(operation),
         escape_display(capability),
@@ -805,8 +786,56 @@ fn warn_scoped_denial(
     }
 }
 
-fn should_add_direct_requirement() -> bool {
-    active_requester() == APPLICATION_REQUESTER
+/// Whether nobody but the user started this program. The launcher names the
+/// project and where its approvals are kept; without any of that there is
+/// nowhere to keep an answer, so it counts until the program ends.
+fn started_directly() -> bool {
+    lacks_launcher(|name| std::env::var_os(name).is_some())
+}
+
+fn lacks_launcher(is_set: impl Fn(&str) -> bool) -> bool {
+    ![
+        RUNTIME_GRANT_ENV,
+        "ZIRK_RUNTIME_PROJECT_ID",
+        "ZIRK_RUNTIME_MANIFEST",
+        "ZIRK_RUNTIME_MANIFEST_DIGEST",
+        "ZIRK_RUNTIME_SECURITY_DIR",
+    ]
+    .into_iter()
+    .any(is_set)
+}
+
+/// Keeps an answer the user just gave, and says whether it counts. Without a
+/// project to keep it for, this process alone remembers it.
+fn save_approval(
+    identity: &str,
+    capability: &str,
+    resource: &str,
+    requester: &str,
+    add: impl FnOnce(&mut PermissionScopes),
+) -> bool {
+    if started_directly() {
+        return true;
+    }
+    let declared = if identity == APPLICATION_REQUESTER {
+        add_manifest_requirement(capability)
+    } else {
+        ensure_manifest_exists()
+    };
+    if !declared || persist_scope(add).is_err() {
+        return false;
+    }
+    if append_approval_history(
+        PermissionHistoryAction::Approved,
+        capability,
+        resource,
+        requester,
+    )
+    .is_err()
+    {
+        eprintln!("zirk warning: permission was saved but its history event could not be recorded");
+    }
+    true
 }
 
 fn add_manifest_requirement(capability: &str) -> bool {
@@ -1322,13 +1351,24 @@ pub(crate) fn declared_secret(name: &str) -> bool {
 }
 
 /// The keyed digest of `data` under the key of the approval store, creating the
-/// key as saving a first approval would. `None` when no store is reachable,
-/// which is also when no approval can be saved.
+/// key as saving a first approval would. A program started directly, whose
+/// approvals end with it, makes a key of its own instead. `None` when no store
+/// is reachable, which is also when no approval can be saved.
 #[cfg(unix)]
 pub(crate) fn consent_digest(data: &[u8]) -> Option<String> {
     let key = approval_key_path()
         .and_then(|path| read_approval_key(&path).ok())
         .or_else(|| {
+            if started_directly() {
+                static OWN: OnceLock<Option<Vec<u8>>> = OnceLock::new();
+                return OWN
+                    .get_or_init(|| {
+                        let mut key = vec![0u8; 32];
+                        getrandom::getrandom(&mut key).ok()?;
+                        Some(key)
+                    })
+                    .clone();
+            }
             let security = PathBuf::from(std::env::var_os("ZIRK_RUNTIME_SECURITY_DIR")?);
             private_storage::create_dir_all(&security).ok()?;
             secure_directory(&security).ok()?;
@@ -1383,10 +1423,18 @@ mod tests {
                 .map(|line| line.split(':').next().unwrap_or_default().to_owned())
                 .collect::<Vec<_>>()
         };
-        let prompt = prompt_text(hostile, hostile, hostile, hostile, Some("exact"), hostile);
+        let prompt = prompt_text(
+            hostile,
+            hostile,
+            hostile,
+            hostile,
+            Some("exact"),
+            hostile,
+            true,
+        );
         assert_eq!(
             labels(&prompt),
-            labels(&prompt_text("p", "o", "c", "r", Some("exact"), "q"))
+            labels(&prompt_text("p", "o", "c", "r", Some("exact"), "q", true))
         );
         let warning = denial_text(hostile, hostile, hostile);
         assert_eq!(warning.lines().count(), 1);
@@ -1423,6 +1471,26 @@ mod tests {
         }
         assert!(!reaches("/home/ana", Some("directory.entries")));
         assert!(!reaches("/home/ana/.local/share/zirk/security-notes", None));
+    }
+
+    #[test]
+    fn an_answer_is_only_forgotten_when_no_launcher_named_a_project() {
+        assert!(lacks_launcher(|_| false));
+        // A launcher that failed to name everything still has to save it.
+        for name in [
+            RUNTIME_GRANT_ENV,
+            "ZIRK_RUNTIME_PROJECT_ID",
+            "ZIRK_RUNTIME_MANIFEST",
+            "ZIRK_RUNTIME_MANIFEST_DIGEST",
+            "ZIRK_RUNTIME_SECURITY_DIR",
+        ] {
+            assert!(!lacks_launcher(|set| set == name), "{name}");
+        }
+        let prompt = |until_exit| prompt_text("p", "o", "c", "r", None, "q", until_exit);
+        assert!(
+            prompt(true).ends_with("Allow this exact operation until the program ends? [y/N] ")
+        );
+        assert!(prompt(false).ends_with("Allow this exact operation? [y/N] "));
     }
 
     #[test]
@@ -1509,9 +1577,9 @@ mod tests {
     #[test]
     fn direct_requirement_write_distinguishes_application_from_dependency_identity() {
         set_active_requester(c"local");
-        assert!(should_add_direct_requirement());
+        assert_eq!(active_requester(), APPLICATION_REQUESTER);
         set_active_requester(c"parser");
-        assert!(!should_add_direct_requirement());
+        assert_ne!(active_requester(), APPLICATION_REQUESTER);
         crate::context::requester::swap(std::ptr::null());
     }
 
@@ -1604,11 +1672,19 @@ mod tests {
         assert!(!inside("/bad-\u{fffd}/file", "\0/bad-\\xFF"));
 
         let shown = |path| {
-            prompt_text("app", "read a file", "filesystem.read", path, None, "app")
-                .lines()
-                .find(|line| line.contains("Resource:"))
-                .unwrap()
-                .to_owned()
+            prompt_text(
+                "app",
+                "read a file",
+                "filesystem.read",
+                path,
+                None,
+                "app",
+                false,
+            )
+            .lines()
+            .find(|line| line.contains("Resource:"))
+            .unwrap()
+            .to_owned()
         };
         assert_eq!(
             shown("\0/tmp/bad-\\xFF"),

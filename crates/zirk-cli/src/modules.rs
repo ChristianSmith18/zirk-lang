@@ -788,6 +788,12 @@ impl Loader<'_> {
                             if path == "std.json::stream" {
                                 self.load_bundled("json/stream_package.zrk", Some((file, *span)));
                             }
+                            if path == "std.environment::file" {
+                                self.load_bundled(
+                                    "environment/file_package.zrk",
+                                    Some((file, *span)),
+                                );
+                            }
                         }
                         continue;
                     }

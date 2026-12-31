@@ -511,8 +511,7 @@ and initializes a field with the same name. For example,
 explicit field declarations followed by assignments from the parameters. The
 parameter remains available in the constructor body. Promotion is restricted
 to a single `class construct`; it cannot be variadic or duplicate a declared
-field. A promoted field used from another method produces a legibility warning
-suggesting an explicit declaration.
+field. A promoted field is an ordinary field: every method may use it.
 
 A class with no written `construct` has an implicit zero-argument constructor.
 It is not materialized in source or tooling. For a subclass it invokes an
@@ -860,7 +859,8 @@ new error or permission effect.
 Applications evaluate top-to-bottom and compose outer-to-inner. Optional
 `requires decorators [...]`, `before decorators [...]`, and
 `after decorators [...]` validate visible source order without reordering it.
-Self-reference and dependency cycles are invalid. Contiguous applications of a
+Self-reference and dependency cycles are invalid. `implements` names the
+families of a decorator, which are contracts without members. Contiguous applications of a
 `repeatable fn dec` form one ordered expansion with explicit `applications`
 payloads and typed `application.arguments`.
 

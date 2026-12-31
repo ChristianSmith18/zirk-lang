@@ -134,7 +134,7 @@ information MUST require a narrow permission and return typed denial.
 
 ### Requirement: Interactive consent is requested at the protected operation
 
-When a protected operation is reached without a matching saved consent, an interactive CLI SHALL ask at that operation boundary and show the application identity, exact capability and concrete resource, requesting package, dependency path, and operation being attempted. The initial prompt SHALL offer a clear yes/no decision. Approval SHALL persist the exact scope and allow the current operation; rejection SHALL deny only that operation and SHALL NOT edit `.zkinit` or the approval store. A process without an interactive terminal SHALL deny the operation and emit a warning without hanging or assuming consent. No permission phase selection or broad `all` choice SHALL be inferred from a yes/no response.
+When a protected operation is reached without a matching saved consent, an interactive CLI SHALL ask at that operation boundary and show the application identity, exact capability and concrete resource, requesting package, dependency path, and operation being attempted. The initial prompt SHALL offer a clear yes/no decision. Approval SHALL persist the exact scope and allow the current operation, except in a compiled program that no launcher started, where it SHALL last only until that process ends; rejection SHALL deny only that operation and SHALL NOT edit `.zkinit` or the approval store. A process without an interactive terminal SHALL deny the operation and emit a warning without hanging or assuming consent. No permission phase selection or broad `all` choice SHALL be inferred from a yes/no response.
 
 #### Scenario: User approves a dynamic listener
 - **WHEN** an HTTP library attempts to listen on `127.0.0.1:8087` without saved consent
@@ -145,6 +145,12 @@ When a protected operation is reached without a matching saved consent, an inter
 - **WHEN** a server requests an OS-assigned port on `127.0.0.1` without saved consent
 - **THEN** the prompt identifies the bind address and that the operating system will select the port
 - **AND** a yes response permits that bind request and the runtime reports the actual endpoint after binding
+
+#### Scenario: A compiled program is started without the launcher
+- **WHEN** a compiled program that no Zirk launcher started reaches an unapproved operation in an interactive terminal
+- **THEN** the prompt says that approval lasts until the program ends
+- **AND** a yes response permits that exact scope for that process only, without writing a manifest, an approval record, or a history event
+- **AND** consent saved for the project is not reused, and access to the approval store stays denied
 
 #### Scenario: User rejects a protected operation
 - **WHEN** the user answers no to a request for a filesystem path

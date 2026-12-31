@@ -968,12 +968,16 @@ fn bundled_standard_sources(
             }
         }
     }
-    // The JSON stream module is loaded only when imported by name, as its file
-    // adapters are built on `std.fs`.
-    let json_stream = imports.iter().any(|import| {
-        matches!(&import.source, ImportSource::Package { path, .. } if path == "std.json::stream")
-    });
-    if json_stream {
+    // These modules are loaded only when imported by name, as they are built
+    // on `std.fs`.
+    let imports_module = |module: &str| {
+        imports.iter().any(
+            |import| matches!(&import.source, ImportSource::Package { path, .. } if path == module),
+        )
+    };
+    let json_stream = imports_module("std.json::stream");
+    let environment_file = imports_module("std.environment::file");
+    if json_stream || environment_file {
         required_packages.insert("fs".into());
         required_packages.insert("path".into());
     }
@@ -1083,6 +1087,9 @@ fn bundled_standard_sources(
         let mut package_modules = package_modules;
         if package == "json" && json_stream {
             package_modules.push(("stream", bundled_text("json/stream.zrk")));
+        }
+        if package == "environment" && environment_file {
+            package_modules.push(("file", bundled_text("environment/file.zrk")));
         }
         for (name, source) in package_modules {
             let module_path = format!("/stdlib/std/{package}/{name}.zrk");
@@ -3500,6 +3507,23 @@ fn main(): Void {
                 .collect();
             assert_eq!(output, expected);
         }
+    }
+
+    #[test]
+    fn browser_rejects_an_environment_file_by_its_permission() {
+        let response = run(stream_request(
+            "import { stdout } from std.io;\nimport { EnvFile } from std.environment::file;\nfn main(): Void { match EnvFile.load() { Ok(_) => stdout.println(\"read\"); Error(_) => stdout.println(\"error\"); } }",
+        ));
+        assert!(
+            matches!(
+                response.failure,
+                Some(crate::contract::Failure {
+                    kind: FailureKind::Capability,
+                    ..
+                })
+            ),
+            "{response:?}"
+        );
     }
 
     #[test]

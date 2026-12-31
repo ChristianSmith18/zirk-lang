@@ -2,7 +2,7 @@
   "name": "zirk-lang",
   "displayName": "Zirk Language Support",
   "description": "Syntax, compiler diagnostics, semantic navigation, authoring support, versioned quick fixes, build/run commands, and language support for Zirk",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "publisher": "ChristianSmith",
   "author": "Christian Smith",
   "icon": "images/icon.png",
@@ -71,13 +71,13 @@
           "type": "string",
           "default": "",
           "scope": "machine",
-          "description": "Absolute path to the zirk-lsp language server executable. If empty, the extension uses its bin directory or PATH; a workspace build runs only after you confirm it. When the server runs it provides live diagnostics, hover, document/workspace symbols, formatting, definition/type definition, references, safe rename, completion and resolution, signature help, inlay hints, quick fixes, highlights, and semantic tokens; without it semantic editor features are unavailable and the CLI bridge remains the fallback."
+          "description": "Absolute path to the zirk-lsp language server executable. If empty, the extension uses the one shipped with the installed zirk, its bin directory, or PATH; a workspace build runs only after you confirm it. When the server runs it provides live diagnostics, hover, document/workspace symbols, formatting, definition/type definition, references, safe rename, completion and resolution, signature help, inlay hints, quick fixes, highlights, and semantic tokens; without it semantic editor features are unavailable and the CLI bridge remains the fallback."
         },
         "zirk.dapPath": {
           "type": "string",
           "default": "",
           "scope": "machine",
-          "description": "Absolute path to the zirk-dap interpreter debug adapter. If empty, the extension uses its bin directory or PATH; a workspace build runs only after you confirm it."
+          "description": "Absolute path to the zirk-dap interpreter debug adapter. If empty, the extension uses the one shipped with the installed zirk, its bin directory, or PATH; a workspace build runs only after you confirm it."
         },
         "zirk.nativeDebuggerPath": {
           "type": "string",

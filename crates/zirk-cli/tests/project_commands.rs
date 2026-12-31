@@ -240,6 +240,113 @@ fn lint_reports_findings_in_both_forms_and_chooses_what_fails() {
 }
 
 #[test]
+fn lint_keeps_an_import_that_brings_in_decorators_or_statements() {
+    let project = directory("lint-effects");
+    for (name, text) in [
+        ("plain", "share fn plain(): Int32 { return 1; }\n"),
+        (
+            "routes",
+            "@test\nshare fn routes(): Void { }\nshare fn other(): Void { }\n",
+        ),
+        ("runs", "share fn runs(): Void { }\nruns();\n"),
+        (
+            "through",
+            "import { routes } from \"./routes\";\nimport { through } from \"./through\";\nshare fn through(): Void { routes(); }\n",
+        ),
+    ] {
+        std::fs::write(project.join(format!("{name}.zrk")), text).expect("write");
+    }
+    let main = |text: &str| {
+        std::fs::write(project.join("main.zrk"), text).expect("write");
+        zirk(&project, &["lint", "main.zrk"])
+    };
+    for name in ["routes", "runs", "through"] {
+        let (status, output) = main(&format!("import {{ {name} }} from \"./{name}\";\n"));
+        assert_eq!((status, output.as_str()), (0, ""), "{name}: {output}");
+    }
+    let (status, output) = main("import { plain } from \"./plain\";\n");
+    assert_eq!(status, 1, "{output}");
+    assert!(output.contains("unused-import"), "{output}");
+    // The other name keeps the file.
+    let (status, output) = main("import { routes, other } from \"./routes\";\nother();\n");
+    assert_eq!(status, 1, "{output}");
+    assert!(output.contains("`routes` is imported"), "{output}");
+
+    // A file outside the project, or one that is not regular, is not read.
+    let inner = project.join("inner");
+    std::fs::create_dir(&inner).expect("create");
+    std::fs::write(
+        inner.join("main.zrk"),
+        "import { routes } from \"../routes\";\n",
+    )
+    .expect("write");
+    let (status, output) = zirk(&inner, &["lint"]);
+    assert_eq!(status, 1, "{output}");
+    #[cfg(unix)]
+    for target in ["/dev/zero", "../routes.zrk"] {
+        std::fs::write(
+            inner.join("main.zrk"),
+            "import { linked } from \"./linked\";\n",
+        )
+        .expect("write");
+        std::os::unix::fs::symlink(target, inner.join("linked.zrk")).expect("link");
+        let (status, output) = zirk(&inner, &["lint"]);
+        assert_eq!(status, 1, "{target}: {output}");
+        std::fs::remove_file(inner.join("linked.zrk")).expect("remove");
+    }
+    let _ = std::fs::remove_dir_all(project);
+}
+
+#[test]
+fn openapi_writes_the_version_of_the_project() {
+    let parent = directory("openapi-version");
+    let (status, output) = zirk(&parent, &["new", "hello"]);
+    assert_eq!(status, 0, "{output}");
+    let project = parent.join("hello");
+    let manifest = std::fs::read_to_string(project.join(".zkinit")).expect("a manifest");
+    let changed = manifest.replace("0.1.0", "3.2.1");
+    assert_ne!(changed, manifest);
+    std::fs::write(project.join(".zkinit"), changed).expect("write");
+    let (status, output) = zirk(&project, &["openapi"]);
+    assert_eq!(status, 0, "{output}");
+    assert!(output.contains("\"version\": \"3.2.1\""), "{output}");
+    let _ = std::fs::remove_dir_all(parent);
+}
+
+#[cfg(feature = "backend")]
+#[test]
+fn a_program_is_named_after_its_project_and_stays_in_the_build_folder() {
+    let parent = directory("build-name");
+    let (status, output) = zirk(&parent, &["new", "hello"]);
+    assert_eq!(status, 0, "{output}");
+    let project = parent.join("hello");
+    let manifest = std::fs::read_to_string(project.join(".zkinit")).expect("a manifest");
+    for (name, file) in [
+        ("hello", "hello"),
+        ("@acme/web.api", "web_api"),
+        ("acme.app", "acme_app"),
+        ("../../../.out side", "out_side"),
+        ("..", "program"),
+    ] {
+        std::fs::write(
+            project.join(".zkinit"),
+            manifest.replace("\"hello\"", &format!("\"{name}\"")),
+        )
+        .expect("write");
+        let _ = std::fs::remove_dir_all(project.join("build"));
+        let (status, output) = zirk(&project, &["build"]);
+        assert_eq!(status, 0, "{output}");
+        let program = format!("{file}{}", std::env::consts::EXE_SUFFIX);
+        assert!(
+            entries(&project.join("build")).contains(&program),
+            "{name}: {output}"
+        );
+        assert!(entries(&parent) == ["hello"], "{name}");
+    }
+    let _ = std::fs::remove_dir_all(parent);
+}
+
+#[test]
 fn doc_writes_the_page_of_a_project_inside_its_build_folder() {
     let parent = directory("doc");
     let (status, output) = zirk(&parent, &["new", "hello"]);

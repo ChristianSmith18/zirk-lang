@@ -1,0 +1,12 @@
+added Access-Control-Allow-Origin
+added Vary
+added vary
+content-type: text/plain; charset=utf-8
+access-control-allow-origin: https://zirk.example
+vary: Origin
+vary: Accept
+bad name InvalidName
+x-split InvalidValue
+Content-Length ForbiddenName
+Set-Cookie ForbiddenName
+256

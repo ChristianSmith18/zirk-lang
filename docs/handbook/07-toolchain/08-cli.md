@@ -80,7 +80,7 @@ not parse gets its syntax errors. Findings are warnings in the same form as
 | Rule | Reports |
 | --- | --- |
 | `unused-binding` | a `mut` or `inmut` name that is never read; `_name` is exempt |
-| `unused-import` | an imported name the file never mentions |
+| `unused-import` | an imported name the file never mentions; an import kept only for a file of the project with decorators or file-scope statements is exempt |
 | `empty-catch` | a `catch` with no statements and no comment saying why |
 
 `// lint: allow(rule, rule)` allows those rules on its line, or on the next one
@@ -132,7 +132,9 @@ and requirements. A standalone file uses standalone import rules. Source entry
 files execute file-scope statements; no user `fn main` is required.
 
 `check` analyzes without generating code, `build` produces artifacts without
-running the application, and `run` builds and starts it. Target selection uses
+running the application, and `run` builds and starts it. Without a file, the
+program takes the name of the project: `build/<name>`, with `_` in place of its
+dots, because macOS does not start some names that have an ending. Target selection uses
 the explicit CLI `--target`, then an application's `build_targets` list, then
 host detection; `run` always chooses the host target.
 
