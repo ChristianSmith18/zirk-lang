@@ -587,10 +587,8 @@ Zirk 1.x has no `runtime fn dec`, automatic decorator retention, or `Reflection.
 ```zirk
 @Controller("/users")
 class UserController {
-    @Get("/:id") find(
-        @Path("id") id: UserId,
-        @Inject() service: UserService,
-    ): Result<User, HttpError> {
+    @Get("/:id")
+    find(@Path("id") id: UserId, @Inject() service: UserService): Result<User, HttpError> {
         return service.find(id);
     }
 }
@@ -625,9 +623,12 @@ class UserService {
 
 ```zirk
 class CreateUser {
-    @Length(min: 2, max: 100) mut name: String;
+    @Length(min: 2, max: 100)
+    mut name: String;
 
-    @Email() @SerializedName("email_address") mut email: String;
+    @Email()
+    @SerializedName("email_address")
+    mut email: String;
 }
 ```
 

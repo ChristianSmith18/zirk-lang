@@ -9,7 +9,8 @@
 use std::collections::HashSet;
 use std::ops::Range;
 use zirk_ast::{
-    Block, ClassDecl, ContractDecl, EnumDecl, Expr, FieldDecl, MethodDecl, Program, Stmt,
+    Block, ClassDecl, ContractDecl, DecoratorApplication, EnumDecl, Expr, FieldDecl, MethodDecl,
+    Program, Stmt,
 };
 use zirk_diagnostics::{DiagnosticSink, SourceFile};
 use zirk_lexer::{Keyword, Token, TokenKind};
@@ -392,6 +393,14 @@ pub fn format_with_warnings(name: &str, text: &str) -> Result<FormatResult, Stri
     if let Some(start) = disabled_start {
         disabled_ranges.push(start..text.len());
     }
+    let placed = place_decorators(text, &tokens, &disabled_ranges);
+    if placed != text {
+        let result = format_with_warnings(name, &placed)?;
+        if !same_tokens(text, &result.source) {
+            return Err(changed_program(name));
+        }
+        return Ok(result);
+    }
     let declarations = format_declaration_headers(text, &program, &tokens);
     let source = if disabled_ranges.is_empty() {
         let declarations = normalize_comment_attachment(&declarations);
@@ -409,11 +418,157 @@ pub fn format_with_warnings(name: &str, text: &str) -> Result<FormatResult, Stri
         normalize_outside_disabled(&declarations, &disabled_ranges)
     };
     if !same_tokens(text, &source) {
-        return Err(format!(
-            "{name}: formatting would change the program, so the file was left as it is; this is a formatter bug\n"
-        ));
+        return Err(changed_program(name));
     }
     Ok(FormatResult { source, warnings })
+}
+
+fn changed_program(name: &str) -> String {
+    format!(
+        "{name}: formatting would change the program, so the file was left as it is; this is a formatter bug\n"
+    )
+}
+
+/// Puts each decorator of a declaration on a line of its own, above what it
+/// decorates. The decorators of a parameter stay beside it: they are the ones
+/// written directly inside parentheses.
+///
+/// A body written on one line that holds such a decorator gets a line for each
+/// of its members. Placed source comes back unchanged.
+fn place_decorators(source: &str, tokens: &[Token], disabled: &[Range<usize>]) -> String {
+    struct Open {
+        paren: bool,
+        /// The indentation of what sits directly inside.
+        indent: String,
+        token: usize,
+        decorated: bool,
+    }
+    let tokens = tokens
+        .iter()
+        .filter(|token| !matches!(token.kind, TokenKind::Eof))
+        .collect::<Vec<_>>();
+    let indent_at = |offset: usize| {
+        let line = source[..offset].rfind('\n').map_or(0, |found| found + 1);
+        leading_indent(&source[line..])
+    };
+    // Which token starts a line, and with what indentation.
+    let mut breaks: Vec<(usize, String)> = Vec::new();
+    // The delimiters around each token, and the members of each open brace
+    // that need a line only if a decorator turns up inside it.
+    let mut open: Vec<Open> = Vec::new();
+    let mut members: Vec<Vec<usize>> = Vec::new();
+    for (index, token) in tokens.iter().enumerate() {
+        let closes = matches!(
+            token.kind,
+            TokenKind::RParen | TokenKind::RBracket | TokenKind::RBrace
+        );
+        if closes && let Some(closed) = open.pop() {
+            let inside = members.pop().unwrap_or_default();
+            if closed.decorated {
+                breaks.extend(
+                    inside
+                        .into_iter()
+                        .map(|member| (member, closed.indent.clone())),
+                );
+                breaks.push((index, indent_at(tokens[closed.token].span.start as usize)));
+            }
+        } else if !closes && let Some(around) = open.last() {
+            let previous = &tokens[index - 1].kind;
+            let starts_member = !around.paren
+                && (index == around.token + 1
+                    || matches!(previous, TokenKind::Semicolon)
+                    || matches!(previous, TokenKind::RBrace)
+                        && matches!(
+                            token.kind,
+                            TokenKind::Identifier(_)
+                                | TokenKind::Keyword(_)
+                                | TokenKind::At
+                                | TokenKind::Hash
+                        ));
+            if starts_member && let Some(inside) = members.last_mut() {
+                inside.push(index);
+            }
+        }
+        if matches!(token.kind, TokenKind::At) && open.last().is_none_or(|around| !around.paren) {
+            let indent = open.last_mut().map_or_else(String::new, |around| {
+                around.decorated = true;
+                around.indent.clone()
+            });
+            let end = decorator_last_token(&tokens, index);
+            if index > 0 {
+                breaks.push((index, indent.clone()));
+            }
+            breaks.push((end + 1, indent));
+        }
+        if matches!(
+            token.kind,
+            TokenKind::LParen | TokenKind::LBracket | TokenKind::LBrace
+        ) {
+            let start = token.span.start as usize;
+            open.push(Open {
+                paren: !matches!(token.kind, TokenKind::LBrace),
+                indent: format!("{}{}", indent_at(start), " ".repeat(INDENT_WIDTH)),
+                token: index,
+                decorated: false,
+            });
+            members.push(Vec::new());
+        }
+    }
+    breaks.sort_by_key(|(index, _)| *index);
+    breaks.dedup_by_key(|(index, _)| *index);
+    let mut output = source.to_owned();
+    for (index, indent) in breaks.into_iter().rev() {
+        let (Some(previous), Some(next)) = (tokens.get(index - 1), tokens.get(index)) else {
+            continue;
+        };
+        let start = previous.span.end as usize;
+        let end = next.span.start as usize;
+        let protected = disabled
+            .iter()
+            .any(|range| range.start < end + 1 && start < range.end);
+        let gap = &source[start..end];
+        if !protected && !gap.contains('\n') {
+            output.replace_range(start..end, &format!("{}\n{indent}", gap.trim_end()));
+        }
+    }
+    output
+}
+
+/// The index of the last token of the decorator whose `@` is at `at`.
+fn decorator_last_token(tokens: &[&Token], at: usize) -> usize {
+    let name = at + 1;
+    if !matches!(
+        tokens.get(name + 1).map(|token| &token.kind),
+        Some(TokenKind::LParen)
+    ) {
+        return name;
+    }
+    let mut depth = 0usize;
+    for (index, token) in tokens.iter().enumerate().skip(name + 1) {
+        match token.kind {
+            TokenKind::LParen => depth += 1,
+            TokenKind::RParen => {
+                depth -= 1;
+                if depth == 0 {
+                    return index;
+                }
+            }
+            _ => {}
+        }
+    }
+    name
+}
+
+/// Where a member starts once its decorators, which have lines of their own,
+/// are left out.
+fn undecorated_start(tokens: &[Token], start: usize, decorators: &[DecoratorApplication]) -> usize {
+    let Some(last) = decorators.last() else {
+        return start;
+    };
+    let next = tokens.partition_point(|token| token.span.start < last.span.end);
+    tokens
+        .get(next)
+        .map_or(start, |token| token.span.start as usize)
 }
 
 /// Canonical block indentation is determined from braces in source text, not
@@ -1162,7 +1317,7 @@ fn collect_class_header_replacements(
 ) {
     collect_braced_header_replacement(source, class.span.start as usize, replacements);
     for field in &class.fields {
-        replacements.push(format_field_replacement(source, field));
+        replacements.push(format_field_replacement(source, tokens, field));
     }
     for construct in &class.constructors {
         collect_callable_replacements(
@@ -1273,8 +1428,8 @@ fn collect_long_call_replacements(
     }
 }
 
-fn format_field_replacement(source: &str, field: &FieldDecl) -> Replacement {
-    let start = field.span.start as usize;
+fn format_field_replacement(source: &str, tokens: &[Token], field: &FieldDecl) -> Replacement {
+    let start = undecorated_start(tokens, field.span.start as usize, &field.decorators);
     let end = field.span.end as usize;
     let prefix = collapse_inline_whitespace(&source[start..field.name.span.start as usize]);
     let prefix = if prefix.is_empty() {
@@ -1320,8 +1475,8 @@ fn collect_method_header_replacement(
     method: &MethodDecl,
     replacements: &mut Vec<Replacement>,
 ) {
+    let start = undecorated_start(tokens, method.span.start as usize, &method.decorators);
     let Some(body) = &method.body else {
-        let start = method.span.start as usize;
         // A method span without a body ends at its name. Look for a real
         // terminator after the return type, never punctuation in a literal.
         // Leave the header alone if its optional semicolon is absent or the
@@ -1369,7 +1524,7 @@ fn collect_method_header_replacement(
     collect_callable_replacements(
         source,
         tokens,
-        method.span.start as usize,
+        start,
         method.name.span.end as usize,
         body,
         replacements,
@@ -2754,6 +2909,67 @@ mod tests {
     }
 
     #[test]
+    fn decorators_go_above_what_they_decorate_except_for_parameters() {
+        for (source, expected) in [
+            (
+                "@A(1) @B share class C {\n    @D mut x: Int32;\n    // why\n    @E(\"/:id\") @F read(@P(\"id\") id: Int32, @Q q: String): Void {}\n    construct(@P id: Int32) {}\n}\n",
+                "@A(1)\n@B\nshare class C {\n    @D\n    mut x: Int32;\n    // why\n    @E(\"/:id\")\n    @F\n    read(@P(\"id\") id: Int32, @Q q: String): Void { }\n    construct(@P id: Int32) { }\n}\n",
+            ),
+            (
+                "@A fn f(@P x: Int32): Void {}\n",
+                "@A\nfn f(@P x: Int32): Void { }\n",
+            ),
+            (
+                "class C { @A x: Int32; y: Int32; @B read(): Void {} }\n",
+                "class C {\n    @A\n    x: Int32;\n    y: Int32;\n    @B\n    read(): Void { }\n}\n",
+            ),
+            (
+                "class C {\n    #override @A read(): Void {}\n    @A #override write(): Void {}\n}\n",
+                "class C {\n    #override\n    @A\n    read(): Void { }\n    @A\n    #override write(): Void { }\n}\n",
+            ),
+            (
+                "@A // first\n@B class C {\n    @D // why\n    read(): Void {}\n}\n",
+                "@A // first\n@B\nclass C {\n    @D // why\n    read(): Void { }\n}\n",
+            ),
+        ] {
+            let formatted = format("placed.zrk", source).unwrap();
+            assert_eq!(formatted, expected);
+            assert_eq!(format("placed.zrk", &formatted).unwrap(), formatted);
+        }
+    }
+
+    #[test]
+    fn a_decorated_method_breaks_its_parameters_only_for_its_own_width() {
+        let source = std::format!(
+            "class C {{\n    @Route(\"{}\") read(first: Int32, second: Int32): Void {{}}\n}}\n",
+            "a".repeat(70)
+        );
+        let formatted = super::format("wide.zrk", &source).unwrap();
+        assert!(
+            formatted.contains("\n    read(first: Int32, second: Int32): Void { }\n"),
+            "{formatted}"
+        );
+    }
+
+    #[test]
+    fn decorators_in_a_disabled_region_stay_where_they_are() {
+        let source = "// zirk-compiler: fmt off\n@A fn f(): Void {}\n// zirk-compiler: fmt on\n@B fn g(): Void {}\n";
+        assert_eq!(
+            format("off.zrk", source).unwrap(),
+            "// zirk-compiler: fmt off\n@A fn f(): Void {}\n// zirk-compiler: fmt on\n@B\nfn g(): Void {}\n"
+        );
+    }
+
+    #[test]
+    fn a_range_moves_the_decorators_of_its_declaration() {
+        let source = "class C {\n    @A read(): Void {}\n    @B write(): Void {}\n}\n";
+        assert_eq!(
+            ranged(source, "write", "write"),
+            "class C {\n    @A read(): Void {}\n    @B\n    write(): Void { }\n}\n"
+        );
+    }
+
+    #[test]
     fn decorator_declarations_and_applications_round_trip_without_reordering() {
         let source = "fn dec Observe(label: String)\n\
             requires decorators [Route]\n\
@@ -2790,7 +3006,7 @@ mod tests {
             fn run(@Parameter value: Int32): Void {}\n";
         let formatted = format("decorators.zrk", source).unwrap();
         assert!(
-            formatted.contains("@First(1) @Second\nfn run(@Parameter value: Int32): Void"),
+            formatted.contains("@First(1)\n@Second\nfn run(@Parameter value: Int32): Void"),
             "{formatted}"
         );
         assert!(

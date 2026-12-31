@@ -18,6 +18,20 @@ normalizes tabs, and preserves `'''` literal layout. Leading comments follow
 the next construct, trailing comments stay on their line after one space, and
 comments in a broken list remain on their own list-indented line.
 
+Each decorator of a class, field, method, or function takes a line of its own,
+above what it decorates. The decorators of a parameter stay beside it:
+
+```zirk
+@Controller("/items")
+share class Items {
+    @Get("/:id")
+    @Auth
+    show(@Path id: Int64): HTTPResponse {
+        return Response().empty();
+    }
+}
+```
+
 Use `// zirk-compiler: fmt off` and `// zirk-compiler: fmt on` to retain a
 region byte-for-byte. Directives do not nest; an unclosed `fmt off` continues
 to EOF. The formatter cannot reorder effects, change imports, rewrite explicit
