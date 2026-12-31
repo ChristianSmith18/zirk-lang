@@ -5,6 +5,7 @@
 
 ## 2. `zirk watch`
 
+- [ ] 2.0 Load the objects in a separate process with the runtime; verify exceptions, threads, a server answering requests, permissions, and an ordinary executable where loading is not supported.
 - [ ] 2.1 Watch the inputs of the last build and restart the program; verify a source, a new import, a local package, `.zkinit`, several files saved together, and a change during a build.
 - [ ] 2.2 Keep the previous program when a build fails; verify the error is shown and the server still answers.
 - [ ] 2.3 End the program and its children on a restart and on Ctrl-C; verify no process is left.
@@ -23,9 +24,11 @@
 - [ ] 4.2 Compare with a full build over the corpus, the examples, and generated edits.
 - [ ] 4.3 Measure `items` and the memory of `zirk watch` after many changes.
 
-## 5. Handing over a server
+## 5. Replacing functions in a running program
 
-- [ ] 5.1 Pass the listening socket to the next program; verify under load that no request is cut or refused.
+- [ ] 5.1 Replace bodies and add functions; verify calls in progress, closures, tables of classes and contracts, and collections during a replacement.
+- [ ] 5.2 Restart, and say why, when a layout, a global, or the start of the program changes; verify that no old object reaches new code.
+- [ ] 5.3 Try it with Zirkles under load: a handler and a new route, keeping connections and singletons.
 
 ## 6. Close
 

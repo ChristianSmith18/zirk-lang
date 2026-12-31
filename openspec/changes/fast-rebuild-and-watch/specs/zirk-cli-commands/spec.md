@@ -2,12 +2,12 @@
 
 ### Requirement: `zirk watch` restarts a program when its files change
 
-`zirk watch` SHALL accept the arguments of `zirk run`, build and start the program, and build it again when a file the build used changes. After a successful build it SHALL end the previous program and start the new one. Changes that arrive together SHALL cause one restart.
+`zirk watch` SHALL accept the arguments of `zirk run`, build and start the program, and build it again when a file the build used changes. After a successful build it SHALL apply the change to the running program, or end it and start the new one. Changes that arrive together SHALL be applied once.
 
 #### Scenario: Saving a source
 
 - **WHEN** a source of the program is saved while `zirk watch` is open
-- **THEN** the program is built, the previous one ends, and the new one starts
+- **THEN** the program is built and the new code takes the place of the previous one
 
 ### Requirement: A failed build does not stop the program
 
@@ -26,3 +26,17 @@ When a build fails, `zirk watch` SHALL show its diagnostics and leave the previo
 
 - **WHEN** the user presses Ctrl-C
 - **THEN** the program receives the signal, has a limited time to finish, and no process of it remains
+
+### Requirement: A running program receives only changes that fit it
+
+`zirk watch` SHALL apply a change to the running program only when no layout, global, or initialization changed. Otherwise it SHALL restart the program and say why. Code SHALL never receive an object made with another layout.
+
+#### Scenario: The body of a handler
+
+- **WHEN** only the body of a handler of a server changes
+- **THEN** the next request uses the new code, and the objects and connections of the server remain
+
+#### Scenario: A new field
+
+- **WHEN** a class gains a field
+- **THEN** the program restarts and `zirk watch` says that the class changed
