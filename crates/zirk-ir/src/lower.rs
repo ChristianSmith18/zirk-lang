@@ -27854,18 +27854,14 @@ impl<'a> FunctionLowering<'a> {
             self.terminate(Terminator::Jump(continue_block));
         }
 
-        for frame in &catches {
+        // By position: several clauses can use the same name.
+        for (frame, clause) in catches.iter().zip(&stmt.catches) {
             self.current = frame.handler;
             self.scopes.push(HashMap::new());
             self.scopes
                 .last_mut()
                 .expect("just pushed")
                 .insert(frame.name.clone(), frame.slot);
-            let clause = stmt
-                .catches
-                .iter()
-                .find(|c| c.binding.name == frame.name)
-                .expect("built from the same list");
             let previous_catch = self
                 .current_catch
                 .replace((frame.slot, IrType::Object(frame.class)));

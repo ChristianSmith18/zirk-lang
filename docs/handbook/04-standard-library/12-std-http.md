@@ -1197,6 +1197,13 @@ becomes a generic 500 response without exposing the error value; the listener
 continues serving later requests. Decorator-based middleware and strict
 preemption of CPU-only work remain future work.
 
+A step that belongs to one generated route implements `HTTPRouteStep`, whose
+`run(request, next)` works like a middleware and is an object the application
+injects. `HTTPModuleRoutes.of(module)` returns the generated routes that a
+module reaches, ready for `HTTPRouter.register_route_table`. Both are for
+frameworks built with decorators; see
+[decorator semantics](../../DECORATOR_SEMANTICS.md).
+
 `HTTPRouteHandler.invoke(request, values)` calls one stored route callback with
 the supplied ordered parameter values. `HTTPMiddleware.invoke(request, next)`
 calls one middleware callback directly. Normal applications should register

@@ -1261,53 +1261,79 @@ fn compile(args: &[String], action: Action) -> i32 {
     }
 
     let output_dir = PathBuf::from(OUTPUT_DIR);
+    // A build with debug information leaves more than the program behind.
+    let launch = (action == Action::Run && !debug_info)
+        .then(|| {
+            let optimization = format!("{optimization:?}");
+            let format = format!("json={json} color={color:?}");
+            zirk_cli::reuse::Launch::new(&path, &[&optimization, &format])
+        })
+        .flatten();
+    if let Some(reused) = launch.as_ref().and_then(zirk_cli::reuse::Launch::reuse) {
+        eprint!("{}", reused.diagnostics);
+        return start(&path, &reused.executable, json, color);
+    }
     let compilation = if debug_info {
         driver::compile_with_debug_info(&path, &output_dir, optimization)
     } else {
         driver::compile_with_optimization(&path, &output_dir, optimization)
     };
 
-    if !compilation.sink.is_empty() {
-        eprint!("{}", frontend::render(&compilation.sink, json, color));
-    }
+    let diagnostics = if compilation.sink.is_empty() {
+        String::new()
+    } else {
+        frontend::render(&compilation.sink, json, color)
+    };
+    eprint!("{diagnostics}");
 
     let Some(executable) = compilation.executable else {
         return 1;
     };
+    if let Some(launch) = launch {
+        launch.remember(&compilation.inputs, &executable, diagnostics);
+    }
 
     match action {
         Action::Build => {
             println!("{}", executable.display());
             0
         }
-        Action::Run => {
-            let grant = match zirk_cli::approvals::runtime_token_for_path(&path) {
-                Ok(grant) => grant,
-                Err(error) => {
-                    eprintln!("ERROR: {error}");
-                    return 1;
-                }
-            };
-            let runtime_environment = match zirk_cli::approvals::runtime_environment_for_path(&path)
-            {
-                Ok(environment) => environment,
-                Err(error) => {
-                    eprintln!("ERROR: {error}");
-                    return 1;
-                }
-            };
-            match driver::run_with_runtime_permissions(
-                &executable,
-                grant.as_deref(),
-                json,
-                runtime_environment.as_ref(),
-            ) {
-                Ok(code) => code,
-                Err(diagnostic) => {
-                    eprint!("{}", diagnostic.render_colored(color));
-                    1
-                }
-            }
+        Action::Run => start(&path, &executable, json, color),
+    }
+}
+
+/// Starts the program built from `path` with the permissions it has now.
+#[cfg(feature = "backend")]
+fn start(
+    path: &std::path::Path,
+    executable: &std::path::Path,
+    json: bool,
+    color: zirk_diagnostics::Color,
+) -> i32 {
+    let grant = match zirk_cli::approvals::runtime_token_for_path(path) {
+        Ok(grant) => grant,
+        Err(error) => {
+            eprintln!("ERROR: {error}");
+            return 1;
+        }
+    };
+    let runtime_environment = match zirk_cli::approvals::runtime_environment_for_path(path) {
+        Ok(environment) => environment,
+        Err(error) => {
+            eprintln!("ERROR: {error}");
+            return 1;
+        }
+    };
+    match driver::run_with_runtime_permissions(
+        executable,
+        grant.as_deref(),
+        json,
+        runtime_environment.as_ref(),
+    ) {
+        Ok(code) => code,
+        Err(diagnostic) => {
+            eprint!("{}", diagnostic.render_colored(color));
+            1
         }
     }
 }
