@@ -37,6 +37,19 @@ pub fn framework_metadata_record_schema(
             ("status", "Int32"),
             ("public_message", "String"),
         ],
+        // A field of type `Class<T>` holds the identity of the class as text.
+        "RouteStepDescriptor" => &[
+            ("handler", "String"),
+            ("step", "String"),
+            ("stage", "String"),
+            ("order", "Int32"),
+        ],
+        "RouteGroupDescriptor" => &[
+            ("controllers", "Array<String>"),
+            ("imports", "Array<String>"),
+            ("providers", "Array<String>"),
+            ("exports", "Array<String>"),
+        ],
         "ProviderDescriptor" => &[
             ("token", "String"),
             ("qualifier", "String"),
@@ -82,6 +95,8 @@ pub fn framework_metadata_schema_record_type(schema: &str) -> Option<&'static st
         "route" => Some("RouteDescriptor"),
         "route_parameter" => Some("RouteParameterDescriptor"),
         "route_error" => Some("RouteErrorDescriptor"),
+        "route_step" => Some("RouteStepDescriptor"),
+        "route_group" => Some("RouteGroupDescriptor"),
         "provider" => Some("ProviderDescriptor"),
         "component" => Some("ComponentDescriptor"),
         "persistence" => Some("PersistenceDescriptor"),
@@ -839,15 +854,13 @@ pub fn resolve_provider_graph(
     })
 }
 
-/// A transient instance may not capture a request instance because the
-/// generated transient factory can also be called outside a request. Treat
-/// transient as the shortest lifetime for static graph validation; this keeps
-/// every retained dependency at least as long-lived as its consumer.
+/// Whether the dependency would end before its consumer. A transient one never
+/// does: each consumer receives its own copy and keeps it. It may not capture a
+/// request instance, because an application provider can ask for one too.
 fn provider_scope_is_shorter(provider: ProviderScope, consumer: ProviderScope) -> bool {
     match consumer {
-        ProviderScope::Application => provider != ProviderScope::Application,
-        ProviderScope::Request => provider == ProviderScope::Transient,
-        ProviderScope::Transient => provider == ProviderScope::Request,
+        ProviderScope::Application | ProviderScope::Transient => provider == ProviderScope::Request,
+        ProviderScope::Request => false,
     }
 }
 
@@ -1724,8 +1737,7 @@ mod tests {
         ));
 
         let short_lived = [
-            (ProviderScope::Application, ProviderScope::Transient),
-            (ProviderScope::Request, ProviderScope::Transient),
+            (ProviderScope::Application, ProviderScope::Request),
             (ProviderScope::Transient, ProviderScope::Request),
         ];
         for (consumer_scope, dependency_scope) in short_lived {
@@ -1747,6 +1759,8 @@ mod tests {
 
         let valid_scope_edges = [
             (ProviderScope::Application, ProviderScope::Application),
+            (ProviderScope::Application, ProviderScope::Transient),
+            (ProviderScope::Request, ProviderScope::Transient),
             (ProviderScope::Request, ProviderScope::Application),
             (ProviderScope::Request, ProviderScope::Request),
             (ProviderScope::Transient, ProviderScope::Application),

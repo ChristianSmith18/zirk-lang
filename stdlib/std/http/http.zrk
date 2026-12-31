@@ -4411,6 +4411,28 @@ share class HTTPNext {
     }
 }
 
+// Runs around a route, with an object the application injects. A guard answers
+// by itself or lets the request continue with `next.proceed(request)`; what
+// `proceed` returns can be changed before it reaches the client. An error that
+// implements `HTTPResponder` answers for the step, as it does for a route.
+share contract HTTPRouteStep {
+    run(request: HTTPRequest, next: HTTPNext): HTTPResponse throws Throwable;
+}
+
+// The routes of the controllers that a module reaches. The compiler writes the
+// answer of each module of the program, so any other class is an error. The
+// objects of the application are created here, and what their constructors
+// throw reaches the caller.
+share class HTTPModuleRoutes {
+    static of<T>(module: Class<T>): List<HTTPRouteHandler> throws Throwable {
+        return _zirk_http_module_routes(module);
+    }
+}
+
+fn _zirk_http_module_routes<T>(module: Class<T>): List<HTTPRouteHandler> throws Throwable {
+    throw InvalidArgumentError("the class is not a module of this program");
+}
+
 share class HTTPMiddleware {
     private inmut callback: Fn(HTTPRequest, HTTPNext) => HTTPResponse;
 

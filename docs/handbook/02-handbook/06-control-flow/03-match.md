@@ -36,6 +36,8 @@ match status {
 
 Statement form controls execution without returning a value. Expression form returns the selected branch value and must be exhaustive. Patterns may bind data, but those bindings exist only in the branch.
 
+A `match` in which every branch returns or throws ends its function: no `return` is needed after it.
+
 Zirk does not use special `capture` or `yield` syntax to extract a match result; branch expressions provide it directly.
 
 ---

@@ -226,6 +226,28 @@ fn json_codec_declared_fields(class: &ClassDecl) -> (Vec<FieldDecl>, bool) {
     (fields, true)
 }
 
+/// The checks that decorators such as `require_min_length` added to a
+/// constructor. They keep the place of the decorator, which is outside the
+/// constructor the user wrote, or is the whole of the one the compiler added.
+fn json_codec_added_rules(constructor: &ConstructDecl) -> Vec<Stmt> {
+    let written = constructor.body.span;
+    constructor
+        .body
+        .statements
+        .iter()
+        .filter(|statement| {
+            let at = statement.span();
+            // The rules of a parameter already ran when the codec called the
+            // constructor, and name what only exists there.
+            at == constructor.span
+                || at.file != written.file
+                || at.end <= constructor.span.start
+                || at.start >= written.end
+        })
+        .cloned()
+        .collect()
+}
+
 /// More than this and a class is read the ordinary way, so that classes that
 /// use others many times do not make a very long program.
 const MOST_ROW_SHAPE: usize = 4096;
@@ -3381,6 +3403,8 @@ struct Checker<'a> {
     concurrent_each_plans: HashMap<Span, ConcurrentEachPlan>,
     matches: HashMap<Span, Type>,
     match_arm_types: HashMap<Span, Type>,
+    /// `match` statements in which every case returns or throws.
+    returning_matches: HashSet<Span>,
     tuple_matches: HashSet<Span>,
     type_test_targets: HashMap<Span, Type>,
     checked_cast_targets: HashMap<Span, Type>,
@@ -4711,6 +4735,7 @@ impl<'a> Checker<'a> {
             matches: HashMap::new(),
             match_arm_types: HashMap::new(),
             tuple_matches: HashSet::new(),
+            returning_matches: HashSet::new(),
             type_test_targets: HashMap::new(),
             checked_cast_targets: HashMap::new(),
             variant_accesses: std::collections::HashSet::new(),
@@ -7323,6 +7348,41 @@ impl<'a> Checker<'a> {
                         name = class.name.name,
                     )
                 };
+                // A constructor that rejects the values makes the document
+                // invalid. Fields with a default receive the decoded value
+                // outside the user's constructors, so the rules that a
+                // decorator added to them are checked once more at the end.
+                let validations = class
+                    .constructors
+                    .first()
+                    .map(json_codec_added_rules)
+                    .unwrap_or_default();
+                let construct_instance = if class
+                    .constructors
+                    .iter()
+                    .any(|constructor| constructor.throws.is_some())
+                {
+                    let created = format!("mut __json_instance: {} = ", class.name.name);
+                    let (before, after) = construct_instance
+                        .split_once(&created)
+                        .expect("every form of the codec creates the instance this way");
+                    format!(
+                        "{before}mut __json_instance: {name};\ntry {{\n__json_instance = {after}\n{validate}}} catch JsonConversionError(__json_error) {{ throw __json_error; }} catch Throwable(__json_error) {{ throw JsonConversionError(__json_error.message()); }}",
+                        name = class.name.name,
+                        validate = if validations.is_empty() {
+                            ""
+                        } else {
+                            "__json_instance.__json_validate();\n"
+                        },
+                    )
+                } else {
+                    construct_instance
+                };
+                let validate_method = if validations.is_empty() {
+                    ""
+                } else {
+                    "__json_validate(): Void throws Throwable {}\n"
+                };
                 // The same, with each field in the cell of its column.
                 let decode_cells = if row_shape.is_some() {
                     let mut code = String::new();
@@ -7437,6 +7497,7 @@ impl<'a> Checker<'a> {
                          {write_fields}\n\
                          _ = JSON.__codec_write_close(__json_writer, true);\n\
                      }}\n\
+                     {validate_method}\
                      }}\n{generated_constructor}",
                     name = class.name.name,
                     construct_instance = construct_instance,
@@ -7472,7 +7533,9 @@ impl<'a> Checker<'a> {
                     );
                     continue;
                 };
-                if generated_sink.has_errors() || generated_class.methods.len() != 12 {
+                let expected_methods = if validations.is_empty() { 12 } else { 13 };
+                if generated_sink.has_errors() || generated_class.methods.len() != expected_methods
+                {
                     checker.error(
                         codes::NOT_LOWERED,
                         class.span,
@@ -7488,6 +7551,14 @@ impl<'a> Checker<'a> {
                 class
                     .methods
                     .extend(generated_class.methods.iter().cloned());
+                if !validations.is_empty()
+                    && let Some(body) = class
+                        .methods
+                        .last_mut()
+                        .and_then(|method| method.body.as_mut())
+                {
+                    body.statements = validations;
+                }
                 if uses_immutable_default_constructor
                     && let Some(generated_target_class) = generated
                         .classes
@@ -14475,13 +14546,12 @@ impl<'a> Checker<'a> {
         if let (Base::ClassRef(expected_id), Base::ClassRef(actual_id)) =
             (expected.base, actual.base)
         {
+            let wanted = self.class_ref_types[expected_id as usize];
+            let named = self.class_ref_types[actual_id as usize];
             return Ok((expected.nullable || !actual.nullable)
-                && self.assignable_relation_inner(
-                    self.class_ref_types[expected_id as usize],
-                    self.class_ref_types[actual_id as usize],
-                    budget,
-                    active,
-                )?);
+                && (wanted.base == Base::Object
+                    || named.base != Base::Object
+                        && self.assignable_relation_inner(wanted, named, budget, active)?));
         }
 
         if let (Base::Instance(expected_id), Base::Instance(actual_id)) =
@@ -18323,7 +18393,8 @@ impl<'a> Checker<'a> {
         }
     }
 
-    /// `Class<T>`, where `T` is a class or a contract.
+    /// `Class<T>`, where `T` is a class or a contract, or `Object` for any
+    /// class.
     fn resolve_class_ref_type_ref(&mut self, reference: &TypeRef) -> Type {
         let [argument] = reference.arguments.as_slice() else {
             self.error(
@@ -18347,6 +18418,7 @@ impl<'a> Checker<'a> {
                     | Base::Contract(_)
                     | Base::ContractInstance(_)
                     | Base::Param(_)
+                    | Base::Object
             )
         {
             let name = self.name(class);
@@ -18355,7 +18427,7 @@ impl<'a> Checker<'a> {
                 argument.span,
                 format!("`{name}` is neither a class nor a contract"),
                 "`Class<T>` names a class that is `T`, extends it or implements it",
-                Some("use a class or a contract as `T`".into()),
+                Some("use a class or a contract as `T`, or `Object` for any class".into()),
             );
             return Type::UNKNOWN;
         }
@@ -30715,64 +30787,12 @@ impl<'a> Checker<'a> {
         ty
     }
 
-    /// Checks a `match` used as a statement, reporting whether it returns.
+    /// Checks a `match` used as a statement, reporting whether it returns: it
+    /// does when it covers every case and each arm returns or throws.
     fn check_match_statement(&mut self, expr: &MatchExpr) -> bool {
+        self.returning_matches.remove(&expr.span);
         self.check_match(expr, false, None);
-
-        // Only an exhaustive match can guarantee anything: with a case left
-        // uncovered, execution can fall past it.
-        let scrutinee = self
-            .matches
-            .get(&expr.span)
-            .copied()
-            .unwrap_or(Type::UNKNOWN);
-        let covers_everything = expr
-            .arms
-            .iter()
-            .any(|a| self.pattern_is_irrefutable(&a.pattern, scrutinee))
-            || self.tuple_matches.contains(&expr.span)
-            || self.matches.get(&expr.span).is_some_and(|scrutinee| {
-                matches!(scrutinee.base, Base::Enum(_)) && !scrutinee.nullable
-            });
-
-        covers_everything && self.arms_all_return(expr)
-    }
-
-    /// Whether every arm of a `match` ends in a return.
-    ///
-    /// The arms were already checked; this walks them again only to ask about
-    /// control flow, which is cheap and keeps `check_match` about types.
-    fn arms_all_return(&mut self, expr: &MatchExpr) -> bool {
-        expr.arms.iter().all(|arm| match &arm.body {
-            ArmBody::Block(b) => b.statements.iter().any(|s| self.returns_always(s)),
-            ArmBody::Expr(_) => false,
-        })
-    }
-
-    /// Whether a statement guarantees a return, without re-reporting errors.
-    fn returns_always(&self, stmt: &Stmt) -> bool {
-        match stmt {
-            Stmt::Return(_) => true,
-            Stmt::Block(b) => b.statements.iter().any(|s| self.returns_always(s)),
-            Stmt::If(i) => {
-                let then_returns = i
-                    .then_branch
-                    .statements
-                    .iter()
-                    .any(|s| self.returns_always(s));
-                then_returns
-                    && match &i.else_branch {
-                        Some(ElseBranch::Block(b)) => {
-                            b.statements.iter().any(|s| self.returns_always(s))
-                        }
-                        Some(ElseBranch::If(nested)) => {
-                            self.returns_always(&Stmt::If((**nested).clone()))
-                        }
-                        None => false,
-                    }
-            }
-            _ => false,
-        }
+        self.returning_matches.contains(&expr.span)
     }
 
     /// `match ... with binding` (roadmap Phase 4c) requires a `Result<R,Err>`
@@ -30958,6 +30978,7 @@ impl<'a> Checker<'a> {
         }
 
         let mut arm_types: Vec<(Type, Span)> = Vec::new();
+        let mut every_arm_returns = !expr.arms.is_empty();
         let mut arm_flows = Vec::new();
         let mut covered: Vec<String> = Vec::new();
         let mut has_wildcard = false;
@@ -31119,6 +31140,7 @@ impl<'a> Checker<'a> {
                     (Type::VOID, returns)
                 }
             };
+            every_arm_returns &= arm_returns;
             let exit = self.branch_exit(arm_returns);
             self.scopes.pop();
             arm_moves.push((self.scopes.move_snapshot(), exit));
@@ -31145,6 +31167,9 @@ impl<'a> Checker<'a> {
         };
         if !exhaustive {
             arm_flows.push(incoming_flow.clone());
+        }
+        if exhaustive && every_arm_returns {
+            self.returning_matches.insert(expr.span);
         }
         if arm_flows.is_empty() {
             self.flow_state.restore(incoming_flow.clone());
@@ -45868,8 +45893,23 @@ impl<'a> Checker<'a> {
         );
     }
 
+    /// Whether one side is a `Class<T>` whose `T` is a type parameter or
+    /// `Object`: it can name any class, so comparing it with another one has an answer.
+    fn compares_open_class(&self, left: Type, right: Type) -> bool {
+        let (Base::ClassRef(left_id), Base::ClassRef(right_id)) = (left.base, right.base) else {
+            return false;
+        };
+        left.nullable == right.nullable
+            && [left_id, right_id].into_iter().any(|id| {
+                matches!(
+                    self.class_ref_types[id as usize].base,
+                    Base::Param(_) | Base::Object
+                )
+            })
+    }
+
     fn expect_same(&mut self, left: Type, right: Type, expr: &BinaryExpr) {
-        if left.unify(right).is_some() {
+        if left.unify(right).is_some() || self.compares_open_class(left, right) {
             return;
         }
 

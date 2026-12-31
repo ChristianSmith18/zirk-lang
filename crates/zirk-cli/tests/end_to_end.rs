@@ -8851,12 +8851,11 @@ fn main(): Void {{
         "{}",
         bodies[1]
     );
+    // Only the two requests that reached the handler of `/scope/:id` used the
+    // provider of the request.
     assert_eq!(
         normalize(&String::from_utf8_lossy(&output.stdout)).trim(),
-        format!(
-            "{}application-closed\nserved",
-            "request-closed\n".repeat(11)
-        )
+        "request-closed\nrequest-closed\napplication-closed\nserved"
     );
 }
 
@@ -26291,3 +26290,6 @@ fn a_chain_of_25_optional_calls_costs_what_its_links_cost() {
         "1"
     );
 }
+
+#[path = "end_to_end/framework_modules.rs"]
+mod framework_modules;

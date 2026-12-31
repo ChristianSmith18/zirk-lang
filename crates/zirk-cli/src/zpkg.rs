@@ -3225,6 +3225,7 @@ pub(crate) fn validate_framework_metadata_graph(
                     field("qualifier").unwrap_or("")
                 )
             }),
+            "route_group" => Some(format!("route group {}", record.target.id)),
             "component" => field("component").map(|component| format!("component {component}")),
             "persistence" => field("table").map(|table| format!("persistence table {table}")),
             _ => None,
@@ -3249,18 +3250,12 @@ pub(crate) fn validate_framework_metadata_graph(
         }
         keys.insert(key, record);
     }
-    let _ = validate_portable_route_parameter_bindings(records)?;
     Ok(())
 }
 
 pub(crate) fn build_portable_route_parameter_bindings(
     records: &[PortableFrameworkRecord],
-) -> Result<Vec<PortableRouteParameterBinding>, ProjectError> {
-    validate_portable_route_parameter_bindings(records)
-}
-
-fn validate_portable_route_parameter_bindings(
-    records: &[PortableFrameworkRecord],
+    contracts: &crate::contract_providers::ContractProviders<'_>,
 ) -> Result<Vec<PortableRouteParameterBinding>, ProjectError> {
     let mut positions = std::collections::BTreeSet::new();
     let mut bindings = Vec::new();
@@ -3469,6 +3464,10 @@ fn validate_portable_route_parameter_bindings(
                 route.target_name
             )));
         }
+        let type_name = match binding {
+            "dependency" => contracts.choose(route, type_name)?.unwrap_or(type_name),
+            _ => type_name,
+        };
         if binding == "dependency" {
             let candidates = records
                 .iter()
@@ -3534,6 +3533,7 @@ fn validate_portable_route_parameter_bindings(
 
 pub(crate) fn resolve_framework_provider_graph(
     records: &[PortableFrameworkRecord],
+    contracts: &crate::contract_providers::ContractProviders<'_>,
 ) -> Result<zirk_decorators::ProviderPlan, ProjectError> {
     let provider_records = records
         .iter()
@@ -3582,7 +3582,13 @@ pub(crate) fn resolve_framework_provider_graph(
                     .target,
             )?)
         };
-        let dependencies = portable_provider_dependencies(record, field("dependencies"))?;
+        let mut dependencies = portable_provider_dependencies(record, field("dependencies"))?;
+        for dependency in &mut dependencies {
+            if let Some(token) = contracts.choose(record, dependency.token.as_str())? {
+                dependency.token = zirk_decorators::ProviderToken::new(token)
+                    .map_err(|error| ProjectError(error.to_string()))?;
+            }
+        }
         providers.push(zirk_decorators::ProviderDescriptor {
             token: zirk_decorators::ProviderToken::new(token)
                 .map_err(|error| ProjectError(error.to_string()))?,
