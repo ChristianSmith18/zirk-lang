@@ -251,7 +251,7 @@ impl RequestDispatch {
         if timeout.is_zero() || !crate::executor::in_executor_task() {
             return Err(HttpRuntimeError::InvalidRequest);
         }
-        let response = handler(request);
+        let response = crate::network_future::answer_time::of(|| handler(request));
         // The protocol side reads the clock.
         if self.expired.load(std::sync::atomic::Ordering::Acquire) {
             return Err(HttpRuntimeError::Timeout);

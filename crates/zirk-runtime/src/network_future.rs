@@ -9,7 +9,7 @@
 
 use std::future::Future;
 use std::pin::{Pin, pin};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll, Wake, Waker};
 use tokio::task::JoinHandle;
@@ -347,15 +347,16 @@ fn processors() -> usize {
     *PROCESSORS.get_or_init(|| std::thread::available_parallelism().map_or(1, usize::from))
 }
 
+/// The program, both reactors, and one for everything else.
+const PROCESSORS_FOR_TWO: usize = 4;
+
 /// The reactor that shares the connections of a busy server, or `None` where
 /// it would only take time from the thread that runs the program.
 fn second_runtime() -> Option<&'static tokio::runtime::Runtime> {
-    /// The program, both reactors, and one for everything else.
-    const FEWEST_PROCESSORS: usize = 4;
     static SECOND: OnceLock<Option<tokio::runtime::Runtime>> = OnceLock::new();
     SECOND
         .get_or_init(|| {
-            (processors() >= FEWEST_PROCESSORS)
+            (processors() >= PROCESSORS_FOR_TWO)
                 .then(|| new_reactor("zirk-network-reactor-2").ok())
                 .flatten()
         })
@@ -409,7 +410,11 @@ impl ConnectionPlace {
             .map(|served| served.load(Ordering::Relaxed))
             .sum();
         let before = CROWDED.load(Ordering::Relaxed);
-        let now = processors() > 1 && Self::crowded(before, served);
+        let now = match processors() {
+            1 => false,
+            2..PROCESSORS_FOR_TWO => answer_time::is_long() && Self::crowded(before, served),
+            _ => Self::crowded(before, served),
+        };
         if now != before {
             CROWDED.store(now, Ordering::Relaxed);
             relief::hurry();
@@ -454,6 +459,98 @@ impl Drop for ConnectionPlace {
     fn drop(&mut self) {
         SERVED[usize::from(self.second.is_some())].fetch_sub(1, Ordering::Relaxed);
         Self::count();
+    }
+}
+
+/// How long the program takes to answer a request, apart from the network.
+///
+/// With few processors a crowd has a single reactor. Handing it each request
+/// costs more than it saves when the program has almost nothing to do.
+pub(crate) mod answer_time {
+    use super::*;
+    use std::sync::Mutex;
+    use std::time::Instant;
+
+    /// Requests from one that is timed to the next.
+    const EVERY: u32 = 32;
+    /// Nanoseconds from which the help pays for itself, measured without it.
+    /// The same answer takes about 700 more with it, since the request comes
+    /// from another processor, so this is also when to stop asking for it.
+    pub(super) const LONG: u64 = 1_900;
+    /// The least time between two changes, in nanoseconds.
+    pub(super) const HOLD: u64 = 50_000_000;
+    const LONGEST_HOLD: u64 = 10_000_000_000;
+
+    static ASKED: AtomicU32 = AtomicU32::new(0);
+    static USUAL: AtomicU64 = AtomicU64::new(0);
+    static IS_LONG: AtomicBool = AtomicBool::new(false);
+    static CHANGES: Mutex<Changes> = Mutex::new(Changes {
+        last: None,
+        hold: HOLD,
+    });
+
+    /// When the answer last changed, and how long it must stay as it is.
+    pub(super) struct Changes {
+        pub(super) last: Option<Instant>,
+        pub(super) hold: u64,
+    }
+
+    impl Changes {
+        /// Whether it may change now. An answer near the limit waits longer
+        /// each time, so it does not spend its time changing.
+        pub(super) fn allows(&mut self, now: Instant) -> bool {
+            if let Some(last) = self.last {
+                let since = u64::try_from((now - last).as_nanos()).unwrap_or(u64::MAX);
+                if since < self.hold {
+                    return false;
+                }
+                self.hold = if since < self.hold * 4 {
+                    (self.hold * 2).min(LONGEST_HOLD)
+                } else {
+                    HOLD
+                };
+            }
+            self.last = Some(now);
+            true
+        }
+    }
+
+    pub(super) fn is_long() -> bool {
+        IS_LONG.load(Ordering::Relaxed)
+    }
+
+    /// Runs what answers a request, and times one of every few.
+    pub(crate) fn of<T>(answer: impl FnOnce() -> T) -> T {
+        if !(2..PROCESSORS_FOR_TWO).contains(&processors())
+            || !ASKED.fetch_add(1, Ordering::Relaxed).is_multiple_of(EVERY)
+        {
+            return answer();
+        }
+        let started = Instant::now();
+        let answered = answer();
+        let took = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        let usual = usual_after(USUAL.load(Ordering::Relaxed), took);
+        USUAL.store(usual, Ordering::Relaxed);
+        let now = usual >= LONG;
+        if now != is_long()
+            && CHANGES
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .allows(started)
+        {
+            IS_LONG.store(now, Ordering::Relaxed);
+            ConnectionPlace::count();
+        }
+        answered
+    }
+
+    /// Follows a change within a few samples. A single one that was
+    /// interrupted counts for at most twice the usual.
+    pub(super) fn usual_after(usual: u64, took: u64) -> u64 {
+        if usual == 0 {
+            return took.max(1);
+        }
+        (usual * 7 + took.min(usual * 2)).div_ceil(8)
     }
 }
 
@@ -793,6 +890,37 @@ mod tests {
         assert!(ConnectionPlace::crowded(false, few + 1));
         assert!(ConnectionPlace::crowded(true, few));
         assert!(!ConnectionPlace::crowded(true, few / 2));
+    }
+
+    #[test]
+    fn what_usually_takes_an_answer_follows_a_change_but_not_one_interruption() {
+        use answer_time::{LONG, usual_after};
+        let quick = usual_after(0, 400);
+        assert_eq!(quick, 400);
+        assert!(usual_after(quick, 5_000_000) < LONG);
+        let slower = (0..40).fold(quick, |usual, _| usual_after(usual, 4_000));
+        assert!(slower >= LONG, "{slower}");
+        let quick_again = (0..40).fold(slower, |usual, _| usual_after(usual, 400));
+        assert!(quick_again < LONG, "{quick_again}");
+    }
+
+    #[test]
+    fn an_answer_near_the_limit_changes_less_and_less_often() {
+        use answer_time::{Changes, HOLD};
+        let mut changes = Changes {
+            last: None,
+            hold: HOLD,
+        };
+        let start = std::time::Instant::now();
+        let step = std::time::Duration::from_nanos(HOLD);
+        // It asks for a change at every step.
+        let made: Vec<u32> = (0..64)
+            .filter(|&at| changes.allows(start + step * at))
+            .collect();
+        assert_eq!(made, [0, 1, 3, 7, 15, 31, 63]);
+        // Once it has settled for long, it may change soon again.
+        assert!(changes.allows(start + step * 10_000));
+        assert!(changes.allows(start + step * 10_001));
     }
 
     #[test]
