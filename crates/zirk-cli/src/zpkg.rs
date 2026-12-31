@@ -3118,10 +3118,7 @@ pub(crate) fn validate_framework_metadata_graph(
                     )));
                 }
                 let method = method.to_ascii_uppercase();
-                if !matches!(
-                    method.as_str(),
-                    "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "OPTIONS" | "HEAD"
-                ) {
+                if !zirk_decorators::ROUTE_METHODS.contains(&method.as_str()) {
                     return Err(ProjectError(format!(
                         "unsupported framework route method `{method}` for `{}` at {}:{}",
                         record.target_name, record.application.file, record.application.start

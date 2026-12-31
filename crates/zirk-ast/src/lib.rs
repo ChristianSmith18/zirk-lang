@@ -555,6 +555,8 @@ pub struct DecoratorDecl {
     pub shared: bool,
     pub repeatable: bool,
     pub dependencies: Vec<DecoratorDependency>,
+    /// The contracts named by `implements`: the families of the decorator.
+    pub families: Vec<TypeRef>,
     pub targets: Vec<DecoratorTargetBlock>,
     pub span: Span,
 }
@@ -663,6 +665,7 @@ mod decorator_ast_tests {
             shared: true,
             repeatable: true,
             dependencies: vec![dependency],
+            families: Vec::new(),
             targets,
             span: Span::new(98, 130),
         };

@@ -185,12 +185,24 @@ fn describe(
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
-    let identity = sources.file(declaration.span.file).identity();
+    let package = |declared: Span| {
+        let identity = sources.file(declared.file).identity();
+        identity.map_or_else(|| "local".to_owned(), |identity| identity.package.clone())
+    };
+    let families = resolved
+        .decorator_declarations
+        .iter()
+        .find(|checked| checked.span == declaration.span)
+        .into_iter()
+        .flat_map(|checked| &checked.families)
+        .map(|family| (family.name.clone(), package(family.span)))
+        .collect();
     Ok(MemberDecorator {
         member: application.target_span,
         name,
-        package: identity.map_or_else(|| "local".to_owned(), |identity| identity.package.clone()),
+        package: package(declaration.span),
         arguments,
+        families,
     })
 }
 
@@ -253,6 +265,15 @@ pub(super) fn input(decorators: &[&MemberDecorator]) -> CompileTimeInput {
                     text(&decorator.name),
                     text(&decorator.package),
                     CompileTimeInput::Sequence(decorator.arguments.iter().map(argument).collect()),
+                    CompileTimeInput::Sequence(
+                        decorator
+                            .families
+                            .iter()
+                            .map(|(name, package)| {
+                                CompileTimeInput::Record(vec![text(name), text(package)])
+                            })
+                            .collect(),
+                    ),
                 ])
             })
             .collect(),

@@ -6084,6 +6084,7 @@ impl<'a> Checker<'a> {
                 .iter()
                 .map(|parameter| self.resolve_type(&parameter.ty))
                 .collect::<Vec<_>>();
+            let families = self.decorator_families(program, declaration);
             let checked = crate::decorators::CheckedDecoratorDeclaration {
                 name: declaration.name.name.clone(),
                 shared: declaration.shared,
@@ -6116,6 +6117,7 @@ impl<'a> Checker<'a> {
                         span: dependency.span,
                     })
                     .collect(),
+                families,
                 targets: declaration
                     .targets
                     .iter()
@@ -6292,6 +6294,85 @@ impl<'a> Checker<'a> {
             resolved_by_target.push((occurrence, resolved_indices));
         }
         self.validate_decorator_applications_by_target(&declarations, &resolved_by_target);
+    }
+
+    /// Checks the `implements` clause of a decorator and returns its families,
+    /// with the ones each contract brings along.
+    fn decorator_families(
+        &mut self,
+        program: &Program,
+        declaration: &DecoratorDecl,
+    ) -> Vec<crate::decorators::DecoratorFamily> {
+        let mut named = Vec::new();
+        let mut families = Vec::<crate::decorators::DecoratorFamily>::new();
+        for family in &declaration.families {
+            let errors = self.sink.len();
+            let resolved = self.resolve_type(family);
+            if self.sink.has_errors_since(errors) {
+                continue;
+            }
+            let contract = match resolved.base {
+                Base::Contract(id) if !resolved.nullable => id,
+                Base::ContractInstance(_) => {
+                    self.error(
+                        codes::DECORATOR_FAMILY,
+                        family.span,
+                        format!("`{}` cannot be a decorator family", family.name),
+                        "a family is a contract without type parameters",
+                        None,
+                    );
+                    continue;
+                }
+                _ => {
+                    self.error(
+                        codes::DECORATOR_FAMILY,
+                        family.span,
+                        format!("`{}` is not a contract", family.name),
+                        "`implements` on a decorator names its families, which are contracts",
+                        Some(format!("declare `contract {} {{}}`", family.name)),
+                    );
+                    continue;
+                }
+            };
+            if named.contains(&contract) {
+                self.error(
+                    codes::DECORATOR_FAMILY,
+                    family.span,
+                    format!("`{}` is listed more than once", family.name),
+                    "a decorator names each family once",
+                    None,
+                );
+                continue;
+            }
+            named.push(contract);
+            for id in self.transitive_contracts(contract) {
+                let name = self.contracts[id as usize].name.clone();
+                let Some(found) = program.contracts.iter().find(|item| item.name.name == name)
+                else {
+                    continue;
+                };
+                if !found.methods.is_empty() || !found.properties.is_empty() {
+                    self.error(
+                        codes::DECORATOR_FAMILY,
+                        family.span,
+                        format!("`{}` cannot be a decorator family", family.name),
+                        format!(
+                            "`{}` has members, and a decorator cannot implement them",
+                            zirk_ast::declared_name(&name)
+                        ),
+                        Some("use a contract without members".into()),
+                    );
+                    break;
+                }
+                if !families.iter().any(|item| item.span == found.span) {
+                    families.push(crate::decorators::DecoratorFamily {
+                        name: zirk_ast::declared_name(&name).to_owned(),
+                        span: found.span,
+                    });
+                }
+            }
+        }
+        families
     }
 
     fn validate_decorator_dependency_graph(
@@ -8469,6 +8550,14 @@ impl<'a> Checker<'a> {
                 module
                     .body
                     .type_aliases
+                    .iter()
+                    .filter(|decl| decl.shared)
+                    .map(|decl| decl.name.name.clone()),
+            );
+            members.extend(
+                module
+                    .body
+                    .decorator_declarations
                     .iter()
                     .filter(|decl| decl.shared)
                     .map(|decl| decl.name.name.clone()),

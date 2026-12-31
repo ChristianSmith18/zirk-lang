@@ -44,6 +44,11 @@ use zirk_sema::{
     check_with_globals_cancellable,
 };
 
+/// The HTTP methods a route can declare.
+pub const ROUTE_METHODS: [&str; 8] = [
+    "GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD", "QUERY",
+];
+
 const MAX_EXPANSION_ROUNDS: usize = 3;
 const MAX_RUNTIME_WRAPPER_LAYERS: usize = 3;
 const MAX_GENERATED_NODES_PER_EXPANSION: usize = 10_000;
@@ -2435,6 +2440,7 @@ fn decorator_target_metadata_classes(name: &str, span: Span) -> Vec<ClassDecl> {
     let type_parameter_name = format!("{name}.type_parameter");
     let decorator_name = format!("{name}.decorator");
     let argument_name = format!("{name}.argument");
+    let family_name = format!("{name}.family");
     let string_field = |name: &str| FieldDecl {
         name: Ident::new(name, span),
         decorators: Vec::new(),
@@ -2525,7 +2531,12 @@ fn decorator_target_metadata_classes(name: &str, span: Span) -> Vec<ClassDecl> {
             string_field("name"),
             string_field("package_name"),
             list_field("arguments", &argument_name),
+            list_field("families", &family_name),
         ]),
+    );
+    let family = record_class(
+        &family_name,
+        strict_fields(["name", "package_name"].map(string_field).into()),
     );
     let argument = record_class(
         &argument_name,
@@ -2612,6 +2623,7 @@ fn decorator_target_metadata_classes(name: &str, span: Span) -> Vec<ClassDecl> {
     );
     vec![
         argument,
+        family,
         decorator,
         member,
         parameter,
@@ -3170,7 +3182,9 @@ fn find_decorator_target_data(
         parameters
             .iter()
             .enumerate()
-            .map(|(position, parameter)| TargetParameterMetadata::from_parameter(parameter, position))
+            .map(|(position, parameter)| {
+                TargetParameterMetadata::from_parameter(parameter, position)
+            })
             .collect()
     }
 
@@ -5413,10 +5427,7 @@ fn validate_framework_metadata_collisions(
             continue;
         };
         let method = method.to_ascii_uppercase();
-        if !matches!(
-            method.as_str(),
-            "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "OPTIONS" | "HEAD"
-        ) {
+        if !ROUTE_METHODS.contains(&method.as_str()) {
             sink.emit(source_error(
                 sources,
                 Code::new("E0497"),
@@ -5426,7 +5437,7 @@ fn validate_framework_metadata_collisions(
                 ),
                 emission.application_span,
                 "route method must be one of the supported HTTP methods",
-                Some("use GET, POST, PUT, PATCH, DELETE, OPTIONS, or HEAD"),
+                Some("use GET, POST, PUT, PATCH, DELETE, OPTIONS, HEAD, or QUERY"),
             ));
             valid = false;
             continue;
@@ -14498,7 +14509,11 @@ mod tests {
             .iter()
             .find(|candidate| candidate.name.name == class)
             .expect("the class remains");
-        class.fields.iter().map(|field| field.name.name.clone()).collect()
+        class
+            .fields
+            .iter()
+            .map(|field| field.name.name.clone())
+            .collect()
     }
 
     const MEMBER_DESCRIPTOR: &str = "class MemberDescriptor { construct(public name: String, public type_name: String, public visibility: String, public mutability: String, public is_static: Boolean) {} }\n";
@@ -14555,6 +14570,33 @@ mod tests {
         assert!(rendered.contains("id Path code"), "{rendered}");
     }
 
+    #[test]
+    fn a_class_decorator_reads_the_families_of_other_decorators() {
+        let source = format!(
+            "{MEMBER_DESCRIPTOR}\
+            contract AppDecorator {{}}\n\
+            contract RouteDecorator implements AppDecorator {{}}\n\
+            contract InputDecorator implements AppDecorator {{}}\n\
+            fn dec Query(name: String = \"\") implements RouteDecorator, InputDecorator {{ method(target) {{}} parameter(target) {{}} }}\n\
+            fn dec Foreign() {{ method(target) {{}} }}\n\
+            fn dec Controller() {{ class(target) {{ match target.transform {{ Augment(builder) => {{\n\
+                for member in target.members {{ for applied in member.decorators {{\n\
+                    mut name: String = applied.name;\n\
+                    for family in applied.families {{ name = name + \"_\" + family.package_name + \"_\" + family.name; }}\n\
+                    builder.add_member(MemberDescriptor(name, \"Int32\", \"public\", \"immutable\", true));\n\
+                }} }}\n\
+            }} _ => {{}} }} }} }}\n\
+            @Controller class Items {{ construct() {{}} @Query find(): Void {{}} @Foreign other(): Void {{}} }}"
+        );
+        assert_eq!(
+            expanded_field_names(&source, "Items"),
+            [
+                "Query_local_RouteDecorator_local_AppDecorator_local_InputDecorator",
+                "Foreign"
+            ]
+        );
+    }
+
     /// An enum value has no text form, so describing it is an error.
     #[test]
     fn parameter_decorators_are_described_only_for_the_decorators_that_read_them() {
@@ -14579,7 +14621,10 @@ mod tests {
             "for member in target.members { for parameter in member.parameters { for applied in parameter.decorators { } } }",
         );
         assert!(!expanded);
-        assert!(rendered.contains("cannot read the arguments of `@Tuned`"), "{rendered}");
+        assert!(
+            rendered.contains("cannot read the arguments of `@Tuned`"),
+            "{rendered}"
+        );
     }
 
     #[test]

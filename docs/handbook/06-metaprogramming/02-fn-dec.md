@@ -58,6 +58,8 @@ repeatable fn dec Middleware(name: String) {
 
 Optional `requires decorators [...]`, `before decorators [...]`, and `after decorators [...]` clauses validate dependencies between different decorators. They never reorder source. Self-reference and direct or indirect cycles are compile-time errors.
 
+An optional `implements` clause names the families of the decorator: contracts without members, such as `fn dec Get(path: String) implements RouteDecorator { ... }`. A class decorator reads them in `applied.families` to tell the decorators of its framework from others.
+
 ---
 
 **Previous:** [← Decorators](01-decorators.md) · **Next:** [ Decorator Targets](03-decorator-targets.md)

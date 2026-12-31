@@ -208,6 +208,14 @@ pub struct CheckedDecoratorDependency {
     pub span: Span,
 }
 
+/// A contract without members that a decorator implements, directly or through
+/// another family. `span` is the declaration of the contract.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecoratorFamily {
+    pub name: String,
+    pub span: Span,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckedDecoratorDeclaration {
     pub name: String,
@@ -215,6 +223,7 @@ pub struct CheckedDecoratorDeclaration {
     pub repeatable: bool,
     pub parameters: Vec<CheckedDecoratorParameter>,
     pub dependencies: Vec<CheckedDecoratorDependency>,
+    pub families: Vec<DecoratorFamily>,
     pub targets: Vec<DecoratorTargetKind>,
     pub span: Span,
 }
@@ -253,6 +262,8 @@ pub struct MemberDecorator {
     pub name: String,
     pub package: String,
     pub arguments: Vec<MemberDecoratorArgument>,
+    /// The declared name and the package of each family.
+    pub families: Vec<(String, String)>,
 }
 
 /// The evaluated argument of one parameter: `values` for a list, and `value`

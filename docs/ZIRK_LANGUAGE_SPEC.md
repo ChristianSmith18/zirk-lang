@@ -859,7 +859,8 @@ new error or permission effect.
 Applications evaluate top-to-bottom and compose outer-to-inner. Optional
 `requires decorators [...]`, `before decorators [...]`, and
 `after decorators [...]` validate visible source order without reordering it.
-Self-reference and dependency cycles are invalid. Contiguous applications of a
+Self-reference and dependency cycles are invalid. `implements` names the
+families of a decorator, which are contracts without members. Contiguous applications of a
 `repeatable fn dec` form one ordered expansion with explicit `applications`
 payloads and typed `application.arguments`.
 

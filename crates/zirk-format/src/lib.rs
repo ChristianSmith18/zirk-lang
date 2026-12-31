@@ -2757,6 +2757,7 @@ mod tests {
     fn decorator_declarations_and_applications_round_trip_without_reordering() {
         let source = "fn dec Observe(label: String)\n\
             requires decorators [Route]\n\
+            implements RouteDecorator, InputDecorator\n\
             before decorators [Cache]\n\
             after decorators [Audit] {\n\
                 class(target) {}\n\
@@ -2822,6 +2823,7 @@ mod tests {
             ]
         );
         assert_eq!(parsed.decorator_declarations[0].dependencies.len(), 3);
+        assert_eq!(parsed.decorator_declarations[0].families.len(), 2);
         assert!(parsed.decorator_declarations[1].repeatable);
         let function_target = &parsed.decorator_declarations[0].targets[2];
         let Stmt::Expr(statement) = &function_target.body.statements[0] else {

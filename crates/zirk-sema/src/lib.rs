@@ -51,7 +51,7 @@ pub use decorators::{
     CheckedDecoratorDeclaration, CheckedDecoratorDependency, CheckedDecoratorParameter,
     DecoratorApplicationGroup, DecoratorApplicationRecord, DecoratorArgument,
     DecoratorAugmentationPayload, DecoratorBuildOperation, DecoratorBuilder,
-    DecoratorCallableSignature, DecoratorContext, DecoratorInspectionPayload,
+    DecoratorCallableSignature, DecoratorContext, DecoratorFamily, DecoratorInspectionPayload,
     DecoratorMemberSnapshot, DecoratorOnlyType, DecoratorOnlyValue, DecoratorParameterSnapshot,
     DecoratorPhase, DecoratorPhasePayload, DecoratorPhasePayloadError, DecoratorTargetMetadata,
     DecoratorTargetMetadataError, DecoratorTargetSnapshot, DecoratorTypeParameter,
@@ -360,6 +360,8 @@ pub mod codes {
     pub const DUPLICATE_DECORATOR_ARGUMENT: Code = Code::new("E0493");
     /// A decorator dependency is missing, self-referential, cyclic, or ordered incorrectly.
     pub const DECORATOR_DEPENDENCY: Code = Code::new("E0494");
+    /// A decorator implements something other than a contract without members.
+    pub const DECORATOR_FAMILY: Code = Code::new("E0516");
     /// A repeatable group is separated or a non-repeatable decorator is duplicated.
     pub const DECORATOR_REPEATABILITY: Code = Code::new("E0495");
     /// A decorator body reaches an effectful or unclassified operation.
