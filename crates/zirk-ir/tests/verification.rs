@@ -3396,7 +3396,8 @@ fn abstract_class_tables_are_checked_against_both_layouts() {
     };
     assert!(verify(&sound()).is_ok(), "{:?}", verify(&sound()));
 
-    let broken: [(&str, fn(&mut Vec<ObjectLayout>)); 9] = [
+    type Damage = fn(&mut Vec<ObjectLayout>);
+    let broken: [(&str, Damage); 9] = [
         ("does not hold what it requires", |o| {
             o[1].abstracts[0].fields = vec![0, 2]
         }),
