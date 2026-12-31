@@ -145,6 +145,28 @@ fn a_connection_carries_several_requests() {
 }
 
 #[test]
+fn a_question_about_the_whole_server_leaves_the_next_request_its_host() {
+    let host = || hyper::http::uri::Authority::from_static("example.com");
+    let server = LastServer::default();
+    for target in ["*", ":81/", "@other.test/", "", "?a"] {
+        assert!(server.url(false, host(), target).is_err(), "{target}");
+        let next = server.url(false, host(), "/next?a=1").unwrap();
+        assert_eq!(next.as_str(), "http://example.com/next?a=1");
+    }
+    let other = hyper::http::uri::Authority::from_static("other.test");
+    let next = server.url(false, other, "/").unwrap();
+    assert_eq!(next.as_str(), "http://other.test/");
+
+    let (answers, seen) = send(format!("OPTIONS * HTTP/1.1\r\nHost: x\r\n\r\n{GET}"));
+    assert_eq!(answers.len(), 2);
+    assert_eq!(paths(&seen), ["/", "/next"]);
+
+    let (answers, seen) = send("GET * HTTP/1.1\r\nHost: x\r\n\r\n");
+    assert!(answers[0].starts_with("http/1.1 400"), "{answers:?}");
+    assert!(seen.is_empty(), "{seen:?}");
+}
+
+#[test]
 fn a_peer_that_asks_to_close_is_obeyed() {
     let (answers, seen) = send(format!(
         "GET /last HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n{GET}"

@@ -308,6 +308,7 @@ impl Url {
             None => (target, None),
         };
         let mut next = self.0.clone();
+        next.set_fragment(None);
         next.set_query(None);
         next.set_path(path);
         next.set_query(query);

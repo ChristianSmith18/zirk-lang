@@ -7470,6 +7470,10 @@ impl LastServer {
         authority: hyper::http::uri::Authority,
         target: &str,
     ) -> Result<zirk_runtime_core::http_values::Url, HttpRuntimeError> {
+        // Right after the authority, anything else would be read as part of it.
+        if !target.starts_with('/') {
+            return Err(HttpRuntimeError::InvalidRequest);
+        }
         let mut last = self
             .0
             .lock()
@@ -7523,7 +7527,11 @@ async fn parse_incoming_request(
     let authority = request_authority(request.uri(), request.headers())
         .ok_or(HttpRuntimeError::InvalidRequest)?;
     let uri = request.uri();
-    let target = uri.path_and_query().map_or("/", |value| value.as_str());
+    let target = match uri.path_and_query().map_or("/", |value| value.as_str()) {
+        // The server as a whole, which only OPTIONS can ask about.
+        "*" if request.method() == hyper::Method::OPTIONS => "/",
+        target => target,
+    };
     let url = server.url(secure, authority, target)?;
     let (parts, mut body) = request.into_parts();
     let headers = Headers::received(parts.headers).map_err(|_| HttpRuntimeError::InvalidRequest)?;
