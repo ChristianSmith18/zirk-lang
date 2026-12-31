@@ -242,7 +242,7 @@ fn send(
     headers: &str,
     body: &str,
 ) -> Result<(u16, String), String> {
-    let deadline = std::time::Instant::now() + STARTUP_TIMEOUT;
+    let deadline = std::time::Instant::now() + startup_timeout();
     let mut stream = loop {
         match std::net::TcpStream::connect(address) {
             Ok(stream) => break stream,
