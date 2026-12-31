@@ -46,9 +46,10 @@ pub(crate) fn class_of(size: usize) -> Option<usize> {
 const MAX_SLOTS: usize = (BLOCK_BYTES - FIRST_SLOT) / CLASS_SIZES[0];
 const WORDS: usize = MAX_SLOTS.div_ceil(64);
 /// The longest run a thread takes, in bytes. A thread's first run of a class is
-/// [`FIRST_RUN_BYTES`] long, and each refill doubles it up to this, which is
-/// all of a block: the threads that allocate much then seldom meet.
-const LARGEST_RUN_BYTES: usize = BLOCK_BYTES;
+/// [`FIRST_RUN_BYTES`] long, and each refill doubles it up to this. Shorter
+/// ones make the threads that allocate much meet more often; a whole block is
+/// slower when there is only one.
+const LARGEST_RUN_BYTES: usize = BLOCK_BYTES / 2;
 pub(crate) const FIRST_RUN_BYTES: usize = 512;
 
 #[repr(C)]
