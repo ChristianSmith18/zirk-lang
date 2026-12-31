@@ -197,13 +197,17 @@ arguments:
 ```zirk
 @suite(name: "UserService")
 class UserServiceTests {
-    @before_each prepare() { }
+    @before_each
+    prepare() { }
 
-    @test(name: "creates an active user") creates_active_user() { }
+    @test(name: "creates an active user")
+    creates_active_user() { }
 
-    @test(name: "rejects a duplicate email") rejects_duplicate_email() { }
+    @test(name: "rejects a duplicate email")
+    rejects_duplicate_email() { }
 
-    @after_each cleanup() { }
+    @after_each
+    cleanup() { }
 }
 ```
 
@@ -244,15 +248,20 @@ The hooks of a suite are methods without parameters:
 ```zirk
 @suite
 class Server {
-    @before_all start_suite() { }
+    @before_all
+    start_suite() { }
 
-    @before_each prepare() { }
+    @before_each
+    prepare() { }
 
-    @test responds() { }
+    @test
+    responds() { }
 
-    @after_each cleanup() { }
+    @after_each
+    cleanup() { }
 
-    @after_all stop_suite() { }
+    @after_all
+    stop_suite() { }
 }
 ```
 
