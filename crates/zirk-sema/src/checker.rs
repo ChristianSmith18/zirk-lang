@@ -6112,6 +6112,17 @@ impl<'a> Checker<'a> {
                 .iter()
                 .map(|parameter| self.resolve_type(&parameter.ty))
                 .collect::<Vec<_>>();
+            // Whoever reads the arguments of an application needs the class
+            // that a default names, as it does for a written one.
+            for (parameter, expected) in declaration.parameters.iter().zip(&parameter_types) {
+                if let Some(default) = &parameter.default
+                    && crate::decorators::takes_classes(&parameter.ty)
+                {
+                    self.expected_type = Some(*expected);
+                    let actual = self.check_expr(default);
+                    self.expect_assignable(*expected, actual, default.span(), "default value");
+                }
+            }
             let families = self.decorator_families(program, declaration);
             let checked = crate::decorators::CheckedDecoratorDeclaration {
                 name: declaration.name.name.clone(),

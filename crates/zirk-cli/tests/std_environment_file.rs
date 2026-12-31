@@ -13,7 +13,7 @@ use zirk_runtime_core::permission_grant::{
 const READ: &str = r#"
 import { EnvFile, EnvFileError } from std.environment::file;
 import { stdout } from std.io;
-import { JSON } from std.json;
+import { JSON, JsonConversionError } from std.json;
 
 fn why(error: EnvFileError): String {
     return match error {
@@ -143,9 +143,11 @@ match EnvFile.load() {
         stdout.println(settings);
         inmut open: Object = settings;
         stdout.println(open);
-        stdout.println(JSON.stringify(open));
         try {
+            stdout.println(JSON.stringify(open));
             stdout.println(JSON.stringify(JSON.pointer(open, "/__secret_payload")));
+        } catch JsonConversionError(_) {
+            stdout.println("not converted");
         } catch RuntimeError(_) {
             stdout.println("absent");
         }

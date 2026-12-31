@@ -47,8 +47,8 @@ share class EnvFile {
             Ok(text) => EnvFile.converted<T>(text);
             Error(error) => match error {
                 EnvironmentError.Missing => match this.__secret_payload.get(name) {
-                    null => Error<T, EnvironmentError>(EnvironmentError.Missing);
-                    text => EnvFile.converted<T>(text);
+                    Ok(text) => EnvFile.converted<T>(text);
+                    Error(_) => Error<T, EnvironmentError>(EnvironmentError.Missing);
                 };
                 _ => Error<T, EnvironmentError>(error);
             };
@@ -67,8 +67,8 @@ share class EnvFile {
             Ok(secret) => Ok(secret);
             Error(error) => match error {
                 SecretError.Missing => match this.__secret_payload.get(name) {
-                    null => Error(SecretError.Missing);
-                    text => Ok(SecretString(text));
+                    Ok(text) => Ok(SecretString(text));
+                    Error(_) => Error(SecretError.Missing);
                 };
                 _ => Error(error);
             };

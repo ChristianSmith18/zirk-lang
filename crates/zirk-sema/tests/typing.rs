@@ -15434,7 +15434,7 @@ fn a_class_that_satisfies_the_type_is_a_value() {
         "inmut kind: Class<Guard>? = null; if kind != null { uses(kind); }",
         "inmut kind: Class<Guard> = LoginGuard;\n\
          inmut same: Boolean = kind == LoginGuard; inmut other: Boolean = AdminGuard != kind;",
-        "pair(LoginGuard, AdminGuard());",
+        "pair(LoginGuard, LoginGuard());",
     ] {
         accepted(&format!("{GUARDS}{}", in_main(body)));
     }

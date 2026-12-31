@@ -6638,7 +6638,7 @@ fn runtime_wrapper_parameter_bindings(
                 "the decorator parameter receives multiple values",
             ));
         }
-        if takes_classes(&declaration.parameters[index].ty) {
+        if zirk_sema::decorators::takes_classes(&declaration.parameters[index].ty) {
             let value = argument.expression.clone();
             if declaration.parameters[index].variadic {
                 repeated.push(CollectionElement::Scalar(value));
@@ -6714,7 +6714,7 @@ fn runtime_wrapper_parameter_bindings(
                     span: application.application_span,
                 }),
                 None => match parameter.default.as_ref() {
-                    Some(default) if takes_classes(&parameter.ty) => default.clone(),
+                    Some(default) if zirk_sema::decorators::takes_classes(&parameter.ty) => default.clone(),
                     Some(default) => {
                         let mut budget =
                             zirk_sema::type_budget::TypeComputationBudget::default();
@@ -6790,15 +6790,6 @@ fn runtime_wrapper_parameter_bindings(
             Ok((parameter, expression))
         })
         .collect()
-}
-
-/// Whether a parameter takes the name of a class, or a list of them.
-fn takes_classes(ty: &TypeRef) -> bool {
-    match (ty.name.as_str(), ty.arguments.as_slice()) {
-        ("Class", [_]) => true,
-        ("List" | "Array", [element]) => takes_classes(element),
-        _ => false,
-    }
 }
 
 fn wrapper_literal_from_source(expression: &Expr) -> Option<Expr> {
