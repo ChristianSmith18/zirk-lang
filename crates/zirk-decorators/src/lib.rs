@@ -6547,11 +6547,6 @@ fn compile_time_input_expression(value: &CompileTimeInput, span: Span) -> Option
     }
 }
 
-#[allow(clippy::result_large_err)] // Staging returns diagnostics by value and boxes only at external boundaries.
-/// Converts one checked application into immutable, source-independent
-/// bindings for a generated runtime wrapper. The checker interns evaluable
-/// scalar constants as singleton types, so a non-singleton expression fails
-/// closed instead of being copied into runtime code and re-evaluated.
 /// What to do with a `...values` parameter: a wrapper has no form for it, and
 /// whoever only reads the arguments gets a list.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -6560,6 +6555,11 @@ enum Variadics {
     Listed,
 }
 
+/// Converts one checked application into immutable, source-independent
+/// bindings for a generated runtime wrapper. The checker interns evaluable
+/// scalar constants as singleton types, so a non-singleton expression fails
+/// closed instead of being copied into runtime code and re-evaluated.
+#[allow(clippy::result_large_err)] // Staging returns diagnostics by value and boxes only at external boundaries.
 fn runtime_wrapper_parameter_bindings(
     sources: &SourceMap,
     checked: &CheckedProgram,
