@@ -2472,6 +2472,33 @@ fn invalid_return_of_the_wrong_type() {
 }
 
 #[test]
+fn valid_match_in_which_every_case_returns_or_throws() {
+    for body in [
+        "match k { Kind.A => { return 1; } Kind.B => { throw InvalidArgumentError(\"b\"); } }",
+        "match r { Ok(v) => { return v; } Error(e) => { throw e; } }",
+        "match b { true => { return 1; } false => { return 2; } }",
+        "match k { Kind.A => { match b { true => { return 1; } false => { return 2; } } } Kind.B => { return 3; } }",
+        "match k { Kind.A => { try { return 1; } catch Throwable(_) { return 2; } } _ => { return 3; } }",
+    ] {
+        accepted(&format!(
+            "enum Kind {{ A, B }}\n\
+             fn f(k: Kind, b: Boolean, r: Result<Int32, InvalidArgumentError>): Int32 throws InvalidArgumentError {{ {body} }}\n\
+             fn main(): Void {{ }}"
+        ));
+    }
+}
+
+#[test]
+fn invalid_match_with_a_case_that_goes_on() {
+    let output = rejected(
+        "enum Kind { A, B }\n\
+         fn f(k: Kind): Int32 { match k { Kind.A => { return 1; } Kind.B => { } } }\n\
+         fn main(): Void { }",
+    );
+    assert!(output.contains(codes::MISSING_RETURN.as_str()), "{output}");
+}
+
+#[test]
 fn invalid_path_without_a_return() {
     // Without the `else` branch, falling through returns nothing.
     let output = rejected("fn f(a: Boolean): Int32 { if a { return 1; } }\nfn main(): Void { }");
@@ -15468,6 +15495,34 @@ fn a_name_that_is_not_a_class_that_satisfies_the_type_is_rejected() {
         let output = rejected(&format!("{GUARDS}{}", in_main(body)));
         assert!(output.contains(expected), "{body}: {output}");
     }
+}
+
+#[test]
+fn object_stands_for_any_class() {
+    accepted(&format!(
+        "{GUARDS}fn takes(kinds: Array<Class<Object>>): Boolean {{ return kinds[0] == Items; }}\n{}",
+        in_main(
+            "inmut found: Boolean = takes([LoginGuard, Items]); inmut kind: Class<Guard> = LoginGuard; takes([kind]);"
+        )
+    ));
+    let output = rejected(&format!(
+        "{GUARDS}fn takes(kind: Class<Object>): Void {{ uses(kind); }}\n{}",
+        in_main("takes(LoginGuard);")
+    ));
+    assert!(output.contains("Class<Guard>"), "{output}");
+}
+
+#[test]
+fn a_class_value_of_any_class_compares_with_a_name() {
+    accepted(&format!(
+        "{GUARDS}fn is_items<T>(kind: Class<T>): Boolean {{ return kind == Items; }}\n{}",
+        in_main("inmut found: Boolean = is_items(LoginGuard);")
+    ));
+    let output = rejected(&format!(
+        "{GUARDS}fn is_items(kind: Class<Guard>): Boolean {{ return kind == Items; }}\n{}",
+        in_main("inmut found: Boolean = is_items(LoginGuard);")
+    ));
+    assert!(output.contains("cannot compare"), "{output}");
 }
 
 #[test]
