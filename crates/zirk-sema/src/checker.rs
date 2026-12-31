@@ -6741,7 +6741,10 @@ impl<'a> Checker<'a> {
                     }
                 }
             } else {
-                while next_positional < parameters.len() && assigned[next_positional] {
+                while next_positional < parameters.len()
+                    && assigned[next_positional]
+                    && !parameters[next_positional].variadic
+                {
                     next_positional += 1;
                 }
                 if next_positional < parameters.len() {
@@ -29121,10 +29124,11 @@ impl<'a> Checker<'a> {
                 }
             };
             // A written union element type admits each of its members; lowering
-            // injects every scalar element into the union.
+            // injects every scalar element into the union. A `Class<T>` element
+            // needs nothing: every class value has the same form.
             let union_member = expected_element.is_some()
                 && matches!(item, CollectionElement::Scalar(_))
-                && matches!(element.base, Base::Union(_))
+                && matches!(element.base, Base::Union(_) | Base::ClassRef(_))
                 && matches!(self.assignable_relation(element, item_element), Ok(true));
             if element.is_unknown() {
                 // An inferred element type takes arrays of any length.

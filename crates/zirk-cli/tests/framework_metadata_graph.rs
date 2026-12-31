@@ -480,9 +480,9 @@ fn a_class_provider_takes_its_dependencies_through_its_constructor() {
                 r#"class ProviderDescriptor {{ construct(public token: String, public qualifier: String, public implementation: String, public factory: String, public scope: String, public dependencies: Array<String>) {{}} }}
 fn dec Provided(dependencies: Array<String>) {{ class(target) {{ match target.transform {{ Augment(builder) => {{ builder.emit_metadata("provider", ProviderDescriptor(target.name, "", target.name, "", "request", dependencies)); }} _ => {{}} }} }} }}
 fn none(): Array<String> {{ return []; }}
-@Provided(none()) class Clock {{}}
-@Provided(none()) class Store {{ construct() {{}} }}
-@Provided({dependencies}) class Items {{ {class} }}
+@Provided(none()) share class Clock {{}}
+@Provided(none()) share class Store {{ construct() {{}} }}
+@Provided({dependencies}) share class Items {{ {class} }}
 fn main(): Void {{}}
 main();
 "#

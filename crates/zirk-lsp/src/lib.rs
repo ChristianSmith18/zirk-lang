@@ -4242,7 +4242,7 @@ mod tests {
         let errors = analysis
             .diagnostics
             .iter()
-            .filter(|diagnostic| diagnostic.severity == Some(DiagnosticSeverity::ERROR))
+            .filter(|diagnostic| diagnostic.severity == Severity::Error)
             .collect::<Vec<_>>();
         assert!(errors.is_empty(), "{errors:?}");
     }

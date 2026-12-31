@@ -15426,7 +15426,11 @@ fn a_class_that_satisfies_the_type_is_a_value() {
     for body in [
         "uses(LoginGuard); uses(AdminGuard);",
         "inmut kind: Class<LoginGuard> = AdminGuard; uses(kind);",
-        "inmut kinds: List<Class<Guard>> = [LoginGuard, AdminGuard];",
+        "mut kinds: List<Class<Guard>> = [LoginGuard, AdminGuard]; kinds.add(LoginGuard);",
+        "inmut kinds: Array<Class<Guard>> = [LoginGuard, AdminGuard];",
+        "mut kinds: Map<String, Class<Guard>> = Map(); kinds.set(\"a\", AdminGuard);",
+        "mut kind: Class<Guard> = LoginGuard; kind = AdminGuard;",
+        "inmut one = (): Class<Guard> => { return LoginGuard; }; uses(one());",
         "inmut kind: Class<Guard>? = null; if kind != null { uses(kind); }",
         "inmut kind: Class<Guard> = LoginGuard;\n\
          inmut same: Boolean = kind == LoginGuard; inmut other: Boolean = AdminGuard != kind;",

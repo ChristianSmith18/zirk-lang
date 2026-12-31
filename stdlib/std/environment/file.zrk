@@ -149,7 +149,7 @@ share class EnvFile {
             }
             if escaped {
                 escaped = false;
-                value = value + match letter {
+                inmut kept = match letter {
                     'n' => "\n";
                     'r' => "\r";
                     't' => "\t";
@@ -157,6 +157,7 @@ share class EnvFile {
                     '\\' => "\\";
                     _ => "\\" + letter.to_string();
                 };
+                value = value + kept;
                 continue;
             }
             if !raw && letter == '\\' {
