@@ -1,0 +1,15 @@
+import { HTTPResponse } from std.http;
+import { stdout } from std.io;
+
+class Timer {
+    construct(public laps: Int32) { }
+
+    static sleep(laps: Int32): Timer { return Timer(laps); }
+}
+
+fn main(): Void {
+    inmut response: HTTPResponse = HTTPResponse.from_text(200, "ready");
+    stdout.println(Timer.sleep(3).laps.to_string() + " " + response.status_code().to_string());
+}
+
+main();
