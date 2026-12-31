@@ -1191,7 +1191,7 @@ fn verify_function(
 
     let raising = stack_overflow_blocks(function);
     for block in &function.blocks {
-        let mut defined_here: Vec<ValueId> = Vec::new();
+        let mut defined_here: HashSet<ValueId> = HashSet::new();
         let mut open_borrows: HashMap<ValueId, u32> = HashMap::new();
 
         for (index, inst) in block.instructions.iter().enumerate() {
@@ -1356,7 +1356,7 @@ fn verify_function(
                     report(format!("{position}: value {result:?} is defined twice"));
                 }
                 values.insert(result, (block.id, inst.ty));
-                defined_here.push(result);
+                defined_here.insert(result);
             }
         }
 

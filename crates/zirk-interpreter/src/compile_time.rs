@@ -653,7 +653,7 @@ fn preflight_compile_time_functions(
 /// invocation. The executor has no host capability and deterministic resource
 /// limits are enforced by the existing interpreter fuel and heap meters.
 pub struct CompileTimeExecutor {
-    module: Module,
+    module: Arc<Module>,
     entry: String,
     verified_functions: HashSet<String>,
     limits: CompileTimeLimits,
@@ -674,11 +674,12 @@ impl CompileTimeExecutor {
     /// Constructs an executor that consumes a shared whole-compilation
     /// budget as well as its per-invocation limits.
     pub fn new_with_budget(
-        module: Module,
+        module: impl Into<Arc<Module>>,
         entry: impl Into<String>,
         limits: CompileTimeLimits,
         budget: CompileTimeBudget,
     ) -> Result<Self, Vec<CapabilityFailure>> {
+        let module = module.into();
         let entry = entry.into();
         limits
             .interpreter_limits()

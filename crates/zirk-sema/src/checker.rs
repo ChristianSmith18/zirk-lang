@@ -17072,12 +17072,11 @@ impl<'a> Checker<'a> {
             TypeValue::Temporal { .. } => unreachable!("temporal values return above"),
         };
         let mut budget = crate::type_budget::TypeComputationBudget::default();
-        let enum_variants = self.const_enum_variants();
         match crate::const_eval::evaluate_with_enum_variants(
             &expression,
             &mut budget,
             &self.const_functions,
-            &enum_variants,
+            &*self,
         ) {
             Ok(value) => self.resolve_singleton_value(value, span),
             Err(error) => {
@@ -17144,12 +17143,11 @@ impl<'a> Checker<'a> {
 
     fn evaluate_pattern_constant(&mut self, expression: &Expr) -> Type {
         let mut budget = crate::type_budget::TypeComputationBudget::default();
-        let enum_variants = self.const_enum_variants();
         match crate::const_eval::evaluate_with_enum_variants(
             expression,
             &mut budget,
             &self.const_functions,
-            &enum_variants,
+            &*self,
         ) {
             Ok(value) => self.intern_singleton_value(value),
             Err(error) => {
@@ -17161,12 +17159,11 @@ impl<'a> Checker<'a> {
 
     fn resolve_constant_expression(&mut self, expression: &Expr, span: Span) -> Type {
         let mut budget = crate::type_budget::TypeComputationBudget::default();
-        let enum_variants = self.const_enum_variants();
         match crate::const_eval::evaluate_with_enum_variants(
             expression,
             &mut budget,
             &self.const_functions,
-            &enum_variants,
+            &*self,
         ) {
             Ok(value) => self.resolve_singleton_value(value, span),
             Err(crate::const_eval::ConstEvalError {
@@ -17185,33 +17182,6 @@ impl<'a> Checker<'a> {
                 Type::UNKNOWN
             }
         }
-    }
-
-    fn const_enum_variants(&self) -> HashMap<String, crate::const_eval::ConstEnumVariant> {
-        let mut variants = HashMap::new();
-        for enumeration in &self.enums {
-            // Generic enum payloads require type substitution and must not be
-            // assigned a guessed canonical identity in constant evaluation.
-            if !enumeration.type_params.is_empty() {
-                continue;
-            }
-            for variant in &enumeration.variants {
-                let key = format!("{}.{}", enumeration.name, variant.name);
-                variants.insert(
-                    key,
-                    crate::const_eval::ConstEnumVariant {
-                        enum_identity: enumeration.name.clone(),
-                        variant_identity: format!("{}::{}", enumeration.name, variant.name),
-                        payload_types: variant
-                            .associated
-                            .iter()
-                            .map(|field| self.name(field.ty))
-                            .collect(),
-                    },
-                );
-            }
-        }
-        variants
     }
 
     fn resolve_singleton_value(&mut self, value: CanonicalConst, span: Span) -> Type {
@@ -30094,12 +30064,11 @@ impl<'a> Checker<'a> {
 
     fn evaluate_candidate_constant(&self, expression: &Expr) -> Option<CanonicalConst> {
         let mut budget = crate::type_budget::TypeComputationBudget::default();
-        let enum_variants = self.const_enum_variants();
         crate::const_eval::evaluate_with_enum_variants(
             expression,
             &mut budget,
             &self.const_functions,
-            &enum_variants,
+            self,
         )
         .ok()
     }
@@ -46652,6 +46621,10 @@ fn is_numeric_element(ty: Type) -> bool {
 /// The view classes are the pipeline's own, and a program cannot write their
 /// names, so diagnostics describe them.
 fn readable_view_names(mut name: String) -> String {
+    // Asked for nearly every type, and almost none has one.
+    if !name.contains("__Zirk") {
+        return name;
+    }
     for family in ["List", "Array", "Deque"] {
         for (internal, readable) in [("View<", "<"), ("View", "")] {
             name = name.replace(
@@ -46661,6 +46634,34 @@ fn readable_view_names(mut name: String) -> String {
         }
     }
     name
+}
+
+impl crate::const_eval::ConstEnumVariants for Checker<'_> {
+    fn variant(&self, key: &str) -> Option<crate::const_eval::ConstEnumVariant> {
+        // The last declaration of a name is the one that counts.
+        self.enums.iter().rev().find_map(|enumeration| {
+            // Generic enum payloads require type substitution and must not be
+            // assigned a guessed canonical identity in constant evaluation.
+            if !enumeration.type_params.is_empty() {
+                return None;
+            }
+            let name = key.strip_prefix(&enumeration.name)?.strip_prefix('.')?;
+            let variant = enumeration
+                .variants
+                .iter()
+                .rev()
+                .find(|variant| variant.name == name)?;
+            Some(crate::const_eval::ConstEnumVariant {
+                enum_identity: enumeration.name.clone(),
+                variant_identity: format!("{}::{}", enumeration.name, variant.name),
+                payload_types: variant
+                    .associated
+                    .iter()
+                    .map(|field| self.name(field.ty))
+                    .collect(),
+            })
+        })
+    }
 }
 
 fn has_natural_order(ty: Type) -> bool {
