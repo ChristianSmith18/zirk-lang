@@ -25,10 +25,18 @@ class User {
 }
 ```
 
-Use promotion for data carried only by construction. Accessing a promoted field
-from another method emits a legibility warning; declare the field explicitly
-when it is a broader part of the class API. Promotion requires one constructor
-and cannot be used for a variadic parameter.
+A promoted field is an ordinary field: every method of the class may use it.
+This is the short way to keep the services a class depends on:
+
+```zirk
+class ItemsService {
+    construct(private store: ItemStore) { }
+
+    count(): UInt64 { return this.store.count(); }
+}
+```
+
+Promotion requires one constructor and cannot be used for a variadic parameter.
 
 A class with no `construct` receives an implicit `construct() {}`. It is an
 implementation convenience, not a source member: outlines and formatting keep

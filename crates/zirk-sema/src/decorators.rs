@@ -239,11 +239,13 @@ pub struct ResolvedDecoratorApplication {
     pub target_span: Span,
     pub application_span: Span,
     pub arguments: Vec<TypedDecoratorArgument>,
-    /// For a class, the decorators of its members, when this one reads them.
+    /// The decorators of the members of a class, and of the parameters of a
+    /// callable, when this one reads them.
     pub member_decorators: Vec<MemberDecorator>,
 }
 
-/// A decorator applied to a member, as the decorator of its class sees it.
+/// A decorator applied to a member or a parameter, as the decorator of the
+/// declaration that contains it sees it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MemberDecorator {
     pub member: Span,

@@ -511,8 +511,7 @@ and initializes a field with the same name. For example,
 explicit field declarations followed by assignments from the parameters. The
 parameter remains available in the constructor body. Promotion is restricted
 to a single `class construct`; it cannot be variadic or duplicate a declared
-field. A promoted field used from another method produces a legibility warning
-suggesting an explicit declaration.
+field. A promoted field is an ordinary field: every method may use it.
 
 A class with no written `construct` has an implicit zero-argument constructor.
 It is not materialized in source or tooling. For a subclass it invokes an

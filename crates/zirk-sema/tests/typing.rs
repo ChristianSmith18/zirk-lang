@@ -11867,24 +11867,16 @@ fn invalid_arguments_to_an_implicit_constructor_are_rejected() {
 }
 
 #[test]
-fn promoted_field_use_outside_its_constructor_is_a_warning() {
-    let output = accepted_with_warnings(
+fn a_promoted_field_accepts_a_use_outside_its_constructor() {
+    accepted(
         "class User { construct(public name: String) { } greet(): String { return this.name; } } fn main(): Void { mut user = User(\"Ana\"); stdout.println(user.greet()); }",
-    );
-    assert!(
-        output.contains(codes::PROMOTED_FIELD_LEGIBILITY.as_str()),
-        "{output}"
     );
 }
 
 #[test]
-fn promoted_field_write_outside_its_constructor_is_a_warning() {
-    let output = accepted_with_warnings(
+fn a_promoted_field_accepts_a_write_outside_its_constructor() {
+    accepted(
         "class Counter { construct(public mut value: Int32) { this.value = value; } bump(): Void { this.value = 1; } } fn main(): Void { mut counter = Counter(0); counter.bump(); }",
-    );
-    assert!(
-        output.contains(codes::PROMOTED_FIELD_LEGIBILITY.as_str()),
-        "{output}"
     );
 }
 

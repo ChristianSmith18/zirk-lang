@@ -2512,7 +2512,10 @@ fn decorator_target_metadata_classes(name: &str, span: Span) -> Vec<ClassDecl> {
             .into_iter()
             .map(string_field)
             .chain(["is_static", "has_body"].into_iter().map(boolean_field))
-            .chain(std::iter::once(list_field("decorators", &decorator_name)))
+            .chain([
+                list_field("decorators", &decorator_name),
+                list_field("parameters", &parameter_name),
+            ])
             .collect(),
         ),
     );
@@ -2556,6 +2559,7 @@ fn decorator_target_metadata_classes(name: &str, span: Span) -> Vec<ClassDecl> {
                         .into_iter()
                         .map(boolean_field),
                 )
+                .chain(std::iter::once(list_field("decorators", &decorator_name)))
                 .collect(),
         ),
     );
@@ -2785,7 +2789,7 @@ fn decorator_target_metadata_input(
         CompileTimeInput::Sequence(
             data.parameters
                 .into_iter()
-                .map(TargetParameterMetadata::into_input)
+                .map(|parameter| parameter.into_input(&application.member_decorators))
                 .collect(),
         ),
         CompileTimeInput::Sequence(
@@ -2976,6 +2980,7 @@ struct TargetMemberMetadata {
     mutability: String,
     is_static: bool,
     has_body: bool,
+    parameters: Vec<TargetParameterMetadata>,
     span: Span,
 }
 
@@ -2995,6 +3000,12 @@ impl TargetMemberMetadata {
             CompileTimeInput::Value(Value::Boolean(self.is_static)),
             CompileTimeInput::Value(Value::Boolean(self.has_body)),
             member_decorators::input(&own),
+            CompileTimeInput::Sequence(
+                self.parameters
+                    .into_iter()
+                    .map(|parameter| parameter.into_input(decorators))
+                    .collect(),
+            ),
         ])
     }
 }
@@ -3009,10 +3020,35 @@ struct TargetParameterMetadata {
     is_optional: bool,
     is_variadic: bool,
     has_default: bool,
+    span: Span,
 }
 
 impl TargetParameterMetadata {
-    fn into_input(self) -> CompileTimeInput {
+    fn from_parameter(parameter: &Param, position: usize) -> Self {
+        Self {
+            name: parameter.name.name.clone(),
+            type_name: type_ref_display(&parameter.ty),
+            visibility: parameter
+                .promoted
+                .map(|promoted| promoted.visibility.as_str().to_owned())
+                .unwrap_or_default(),
+            mutability: parameter
+                .promoted
+                .map(|promoted| mutability_name(promoted.mutability).to_owned())
+                .unwrap_or_default(),
+            position,
+            is_optional: parameter.optional,
+            is_variadic: parameter.variadic,
+            has_default: parameter.default.is_some(),
+            span: parameter.span,
+        }
+    }
+
+    fn into_input(self, decorators: &[zirk_sema::MemberDecorator]) -> CompileTimeInput {
+        let own = decorators
+            .iter()
+            .filter(|decorator| decorator.member == self.span)
+            .collect::<Vec<_>>();
         CompileTimeInput::Record(vec![
             CompileTimeInput::String(self.name),
             CompileTimeInput::String(self.type_name),
@@ -3028,6 +3064,7 @@ impl TargetParameterMetadata {
             CompileTimeInput::Value(Value::Boolean(self.is_optional)),
             CompileTimeInput::Value(Value::Boolean(self.is_variadic)),
             CompileTimeInput::Value(Value::Boolean(self.has_default)),
+            member_decorators::input(&own),
         ])
     }
 }
@@ -3133,22 +3170,7 @@ fn find_decorator_target_data(
         parameters
             .iter()
             .enumerate()
-            .map(|(position, parameter)| TargetParameterMetadata {
-                name: parameter.name.name.clone(),
-                type_name: type_ref_display(&parameter.ty),
-                visibility: parameter
-                    .promoted
-                    .map(|promoted| promoted.visibility.as_str().to_owned())
-                    .unwrap_or_default(),
-                mutability: parameter
-                    .promoted
-                    .map(|promoted| mutability_name(promoted.mutability).to_owned())
-                    .unwrap_or_default(),
-                position,
-                is_optional: parameter.optional,
-                is_variadic: parameter.variadic,
-                has_default: parameter.default.is_some(),
-            })
+            .map(|(position, parameter)| TargetParameterMetadata::from_parameter(parameter, position))
             .collect()
     }
 
@@ -3179,6 +3201,7 @@ fn find_decorator_target_data(
             mutability: mutability_name(field.mutability).into(),
             is_static: field.is_static,
             has_body: false,
+            parameters: Vec::new(),
             span: field.span,
         }
     }
@@ -3202,6 +3225,7 @@ fn find_decorator_target_data(
             mutability: String::new(),
             is_static: method.is_static,
             has_body: method.body.is_some(),
+            parameters: parameters_metadata(&method.params),
             span: method.span,
         }
     }
@@ -3224,6 +3248,7 @@ fn find_decorator_target_data(
             mutability: String::new(),
             is_static: false,
             has_body: true,
+            parameters: parameters_metadata(&constructor.params),
             span: constructor.span,
         }
     }
@@ -3233,22 +3258,7 @@ fn find_decorator_target_data(
         data.position = position.to_string();
         data.is_optional = parameter.optional;
         data.is_variadic = parameter.variadic;
-        data.parameters = vec![TargetParameterMetadata {
-            name: parameter.name.name.clone(),
-            type_name: type_ref_display(&parameter.ty),
-            visibility: parameter
-                .promoted
-                .map(|promoted| promoted.visibility.as_str().to_owned())
-                .unwrap_or_default(),
-            mutability: parameter
-                .promoted
-                .map(|promoted| mutability_name(promoted.mutability).to_owned())
-                .unwrap_or_default(),
-            position,
-            is_optional: parameter.optional,
-            is_variadic: parameter.variadic,
-            has_default: parameter.default.is_some(),
-        }];
+        data.parameters = vec![TargetParameterMetadata::from_parameter(parameter, position)];
         if let Some(promoted) = parameter.promoted {
             data.visibility = promoted.visibility.as_str().to_owned();
             data.mutability = mutability_name(promoted.mutability).to_owned();
@@ -14475,6 +14485,101 @@ mod tests {
         assert_eq!(fields, ["six", "two"]);
         assert!(stats.hits > 0 && stats.executions > 0, "{stats:?}");
         let _ = std::fs::remove_dir_all(cache_directory);
+    }
+
+    /// Expands `source` and returns the names of the fields of `class`.
+    fn expanded_field_names(source: &str, class: &str) -> Vec<String> {
+        let (mut sources, program, mut sink) = parsed(source);
+        let result = expand(&mut sources, &program, &mut sink)
+            .unwrap_or_else(|| panic!("{}", sink.render(zirk_diagnostics::RenderStyle::Human)));
+        let class = result
+            .program
+            .classes
+            .iter()
+            .find(|candidate| candidate.name.name == class)
+            .expect("the class remains");
+        class.fields.iter().map(|field| field.name.name.clone()).collect()
+    }
+
+    const MEMBER_DESCRIPTOR: &str = "class MemberDescriptor { construct(public name: String, public type_name: String, public visibility: String, public mutability: String, public is_static: Boolean) {} }\n";
+
+    #[test]
+    fn a_class_decorator_reads_the_parameters_of_its_constructor() {
+        let source = format!(
+            "{MEMBER_DESCRIPTOR}\
+            class Store {{ construct() {{}} }}\n\
+            class Log {{ construct() {{}} }}\n\
+            fn dec Named(value: String) {{ parameter(target) {{}} }}\n\
+            fn dec Injectable() {{ class(target) {{ match target.transform {{ Augment(builder) => {{\n\
+                for member in target.members {{ if member.kind == \"constructor\" {{ for parameter in member.parameters {{\n\
+                    mut name: String = parameter.name + \"_\" + parameter.type_name;\n\
+                    for applied in parameter.decorators {{ for argument in applied.arguments {{ name = name + \"_\" + applied.name + \"_\" + argument.value; }} }}\n\
+                    builder.add_member(MemberDescriptor(name, \"Int32\", \"public\", \"immutable\", true));\n\
+                }} }} }}\n\
+            }} _ => {{}} }} }} }}\n\
+            @Injectable class Service {{ construct(private store: Store, @Named(\"audit\") log: Log) {{}} }}"
+        );
+        assert_eq!(
+            expanded_field_names(&source, "Service"),
+            ["store_Store", "log_Log_Named_audit"]
+        );
+    }
+
+    #[test]
+    fn a_class_decorator_reads_the_parameters_of_its_methods() {
+        let source = format!(
+            "{MEMBER_DESCRIPTOR}\
+            fn dec Path(name: String = \"\") {{ parameter(target) {{}} }}\n\
+            fn dec Controller() {{ class(target) {{ match target.transform {{ Augment(builder) => {{\n\
+                for member in target.members {{ for parameter in member.parameters {{ for applied in parameter.decorators {{\n\
+                    builder.add_member(MemberDescriptor(member.name + \"_\" + parameter.name + \"_\" + applied.name, \"Int32\", \"public\", \"immutable\", true));\n\
+                }} }} }}\n\
+            }} _ => {{}} }} }} }}\n\
+            @Controller class Items {{ construct() {{}} show(@Path id: Int32, plain: Int32): Void {{}} }}\n\
+            class Other {{ construct() {{}} hidden(@Path id: Int32): Void {{}} }}"
+        );
+        assert_eq!(expanded_field_names(&source, "Items"), ["show_id_Path"]);
+        assert!(expanded_field_names(&source, "Other").is_empty());
+    }
+
+    #[test]
+    fn a_method_decorator_reads_the_decorators_of_its_parameters() {
+        let source = "fn dec Path(name: String) { parameter(target) {} }\n\
+            fn dec Get() { method(target) { for parameter in target.parameters { for applied in parameter.decorators {\n\
+                for argument in applied.arguments { target.error(parameter.name + \" \" + applied.name + \" \" + argument.value); }\n\
+            } } } }\n\
+            class Items { construct() {} @Get show(@Path(\"code\") id: Int32): Void {} }";
+        let (mut sources, program, mut sink) = parsed(source);
+        assert!(expand(&mut sources, &program, &mut sink).is_none());
+        let rendered = sink.render(zirk_diagnostics::RenderStyle::Human);
+        assert!(rendered.contains("id Path code"), "{rendered}");
+    }
+
+    /// An enum value has no text form, so describing it is an error.
+    #[test]
+    fn parameter_decorators_are_described_only_for_the_decorators_that_read_them() {
+        let program = |body: &str| {
+            format!(
+                "enum Mode {{ Fast, Slow }}\n\
+                fn dec Tuned(mode: Mode) {{ parameter(target) {{}} }}\n\
+                fn dec Reader() {{ class(target) {{ {body} }} }}\n\
+                @Reader class Items {{ construct(@Tuned(Mode.Fast) speed: Int32) {{}} }}"
+            )
+        };
+        let expands = |body: &str| {
+            let source = program(body);
+            let (mut sources, program, mut sink) = parsed(&source);
+            let expanded = expand(&mut sources, &program, &mut sink).is_some();
+            (expanded, sink.render(zirk_diagnostics::RenderStyle::Human))
+        };
+        let (expanded, rendered) =
+            expands("for member in target.members { for applied in member.decorators { } }");
+        assert!(expanded, "{rendered}");
+        let (expanded, rendered) = expands(
+            "for member in target.members { for parameter in member.parameters { for applied in parameter.decorators { } } }",
+        );
+        assert!(!expanded);
+        assert!(rendered.contains("cannot read the arguments of `@Tuned`"), "{rendered}");
     }
 
     #[test]

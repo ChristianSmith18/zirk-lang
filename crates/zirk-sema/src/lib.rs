@@ -125,8 +125,6 @@ pub mod codes {
     pub const PROMOTION_OUTSIDE_CLASS_CONSTRUCT: Code = Code::new("E0479");
     /// A variadic parameter cannot become one field.
     pub const PROMOTED_VARIADIC: Code = Code::new("E0480");
-    /// A promoted field is used outside the constructor that declares it.
-    pub const PROMOTED_FIELD_LEGIBILITY: Code = Code::new("W0465");
     /// An implicit subclass constructor calls its zero-argument base constructor.
     pub const IMPLICIT_SUPER: Code = Code::new("W0466");
     /// The entry file declares `main` and nothing calls it.

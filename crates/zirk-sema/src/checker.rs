@@ -5048,7 +5048,6 @@ impl<'a> Checker<'a> {
                     default: None,
                     is_static: false,
                     owner: class_id,
-                    promoted: false,
                 },
                 FieldInfo {
                     name: "haystack".to_string(),
@@ -5059,7 +5058,6 @@ impl<'a> Checker<'a> {
                     default: None,
                     is_static: false,
                     owner: class_id,
-                    promoted: false,
                 },
                 FieldInfo {
                     name: "start".to_string(),
@@ -5070,7 +5068,6 @@ impl<'a> Checker<'a> {
                     default: None,
                     is_static: false,
                     owner: class_id,
-                    promoted: false,
                 },
                 FieldInfo {
                     name: "end".to_string(),
@@ -5081,7 +5078,6 @@ impl<'a> Checker<'a> {
                     default: None,
                     is_static: false,
                     owner: class_id,
-                    promoted: false,
                 },
                 FieldInfo {
                     name: "regex".to_string(),
@@ -5092,7 +5088,6 @@ impl<'a> Checker<'a> {
                     default: None,
                     is_static: false,
                     owner: class_id,
-                    promoted: false,
                 },
             ],
             constructors: Vec::new(),
@@ -9810,7 +9805,6 @@ impl<'a> Checker<'a> {
                     default: None,
                     is_static: false,
                     owner: id,
-                    promoted: false,
                 }],
                 // `construct(reason: String)`: one parameter, no user-visible
                 // body — `zirk-ir::lower_construction`'s own special case for
@@ -13154,7 +13148,6 @@ impl<'a> Checker<'a> {
                 default: None,
                 is_static: false,
                 owner: id,
-                promoted: false,
             });
         }
 
@@ -13242,7 +13235,6 @@ impl<'a> Checker<'a> {
                 owner: id,
                 default: field.default.clone(),
                 is_static: field.is_static,
-                promoted: false,
             });
         }
 
@@ -13326,7 +13318,6 @@ impl<'a> Checker<'a> {
                 owner: id,
                 default: None,
                 is_static: false,
-                promoted: true,
             });
         }
 
@@ -24966,23 +24957,6 @@ impl<'a> Checker<'a> {
 
         if !in_own_constructor
             && let Base::Class(id) = object.base
-            && let Some(info) = self.classes[id as usize].field(&field.name.name).cloned()
-            && info.promoted
-        {
-            self.warning(
-                codes::PROMOTED_FIELD_LEGIBILITY,
-                info.span,
-                format!(
-                    "promoted field `{}` is used outside its constructor",
-                    field.name.name
-                ),
-                "the field is declared by a constructor parameter",
-                Some("declare the field explicitly when it is part of the class API".into()),
-            );
-        }
-
-        if !in_own_constructor
-            && let Base::Class(id) = object.base
             && let Some(info) = self.classes[id as usize].field(&field.name.name)
             && info.mutability == Mutability::Immutable
         {
@@ -33189,21 +33163,6 @@ impl<'a> Checker<'a> {
         let declared = field.span;
         let owner = field.owner;
         self.record_semantic_reference(member.span, declared, ReferenceRole::MemberRead);
-
-        // A generated codec reads the fields the class declares; that is not
-        // the program using them.
-        if field.promoted && !self.in_constructor && !self.in_generated_codec(member.span) {
-            self.warning(
-                codes::PROMOTED_FIELD_LEGIBILITY,
-                declared,
-                format!(
-                    "promoted field `{}` is used outside its constructor",
-                    member.name
-                ),
-                "the field is declared by a constructor parameter",
-                Some("declare the field explicitly when it is part of the class API".into()),
-            );
-        }
 
         if field.is_static {
             self.error(
@@ -46708,7 +46667,6 @@ mod borrowed_view_checker_tests {
                 owner: 0,
                 default: None,
                 is_static: false,
-                promoted: false,
             }],
         );
         let named_id = checker.classes.len() as u32;
@@ -46741,7 +46699,6 @@ mod borrowed_view_checker_tests {
                 owner: 1,
                 default: None,
                 is_static: false,
-                promoted: false,
             }],
         );
         let generic_id = checker.classes.len() as u32;
@@ -46999,7 +46956,6 @@ mod borrowed_view_checker_tests {
                     owner: 0,
                     default: None,
                     is_static: false,
-                    promoted: false,
                 }],
             ));
             checker.classes.push(minimal_class(
@@ -47013,7 +46969,6 @@ mod borrowed_view_checker_tests {
                     owner: 1,
                     default: None,
                     is_static: false,
-                    promoted: false,
                 }],
             ));
             Base::Class(0)
@@ -47036,7 +46991,6 @@ mod borrowed_view_checker_tests {
                     owner: 0,
                     default: None,
                     is_static: false,
-                    promoted: false,
                 }],
             ));
             checker.classes.push(minimal_class("Child", Vec::new()));
