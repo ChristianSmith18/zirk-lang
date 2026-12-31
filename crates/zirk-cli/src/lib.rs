@@ -50,7 +50,11 @@ pub mod bench_command;
 #[cfg(feature = "backend")]
 pub mod driver;
 #[cfg(feature = "backend")]
+mod link_needs;
+#[cfg(feature = "backend")]
 mod precompiled;
+#[cfg(feature = "backend")]
+pub mod reuse;
 #[cfg(all(feature = "backend", unix))]
 mod test_child;
 #[cfg(all(feature = "backend", unix))]

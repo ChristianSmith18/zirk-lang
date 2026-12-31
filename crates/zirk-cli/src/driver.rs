@@ -32,6 +32,8 @@ pub enum Action {
 pub struct Compilation {
     pub executable: Option<PathBuf>,
     pub sink: DiagnosticSink,
+    /// The files of the user that were loaded, as they were read.
+    pub inputs: Vec<crate::reuse::Input>,
 }
 
 impl Compilation {
@@ -39,6 +41,7 @@ impl Compilation {
         Self {
             executable: None,
             sink,
+            inputs: Vec::new(),
         }
     }
 }
@@ -93,6 +96,7 @@ fn compile_internal(
         sources,
         module_roots,
         project,
+        inputs,
         ..
     }) = crate::frontend::run_frontend_editing(path, edit, &mut sink)
     else {
@@ -312,6 +316,7 @@ fn compile_internal(
     Compilation {
         executable: Some(executable),
         sink,
+        inputs,
     }
 }
 
@@ -344,6 +349,11 @@ fn project_program_name(name: &str) -> String {
 /// can carry these same bounded bytes when that artifact format is introduced.
 const COMPILED_PACKAGE_UNION_METADATA: &str = "union-package-metadata.zku";
 const COMPILED_PACKAGE_GENERIC_CONTRACT_METADATA: &str = "generic-contract-metadata.zkc";
+/// The files a build may read from the `build` directory of a package.
+pub(crate) const COMPILED_PACKAGE_METADATA: [&str; 2] = [
+    COMPILED_PACKAGE_UNION_METADATA,
+    COMPILED_PACKAGE_GENERIC_CONTRACT_METADATA,
+];
 const MAX_COMPILED_PACKAGE_UNION_METADATA_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
@@ -730,13 +740,27 @@ fn link(
     // code asks for, so without them it fails just when they are needed.
     // `-dead_strip_dylibs` does not do: it counts what dead code asks for.
     let mut output = None;
+    let mut unknown = None;
     if cfg!(target_os = "macos") {
-        output = Some(run(Vec::new())?).filter(|output| output.status.success());
+        let needs = crate::link_needs::LinkNeeds::of(objects, &runtime);
+        let known = needs.as_ref().and_then(crate::link_needs::LinkNeeds::known);
+        if known != Some(true) {
+            output = Some(run(Vec::new())?).filter(|output| output.status.success());
+        }
+        if known.is_none() {
+            unknown = needs;
+        }
     }
+    let without_frameworks = output.is_some();
     let output = match output {
         Some(output) => output,
         None => run(system_libraries())?,
     };
+    if let Some(needs) = unknown
+        && output.status.success()
+    {
+        needs.remember(!without_frameworks);
+    }
 
     if !output.status.success() {
         // Both streams are included: on Windows the linker writes the
@@ -1260,7 +1284,7 @@ fn system_libraries() -> Vec<String> {
 }
 
 /// Finds the runtime static library.
-fn locate_runtime() -> Result<PathBuf, Box<Diagnostic>> {
+pub(crate) fn locate_runtime() -> Result<PathBuf, Box<Diagnostic>> {
     let name = if cfg!(windows) {
         "zirk_runtime.lib"
     } else {
@@ -1292,7 +1316,7 @@ fn locate_runtime() -> Result<PathBuf, Box<Diagnostic>> {
         })
 }
 
-fn link_driver() -> PathBuf {
+pub(crate) fn link_driver() -> PathBuf {
     // The same criterion as the sanity check: prefer the pinned installation.
     if let Ok(prefix) = std::env::var("LLVM_SYS_201_PREFIX") {
         let candidate = Path::new(&prefix).join("bin").join(exe_name("clang"));

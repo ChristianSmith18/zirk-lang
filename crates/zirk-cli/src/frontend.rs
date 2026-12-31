@@ -24,6 +24,10 @@ pub struct FrontendResult {
     pub sources: SourceMap,
     pub module_roots: crate::modules::ModuleRoots,
     pub project: Option<crate::modules::ProjectContext>,
+    /// The files of the user that a build loaded, as they were read. Empty
+    /// for an analysis that builds nothing.
+    #[cfg(feature = "backend")]
+    pub inputs: Vec<crate::reuse::Input>,
 }
 
 /// Loads, parses, resolves, and checks the program rooted at `path`.
@@ -50,6 +54,8 @@ pub fn run_frontend_editing(
         // result is one that a backend pass may attempt to lower.
         return None;
     }
+    #[cfg(feature = "backend")]
+    let inputs = crate::reuse::loaded_inputs(&loaded.sources);
     let package_framework_metadata = load_package_framework_metadata(&loaded, sink)?;
 
     let mut program = merge(&mut loaded, sink);
@@ -158,6 +164,8 @@ pub fn run_frontend_editing(
         sources: loaded.sources,
         module_roots: loaded.module_roots,
         project: loaded.project,
+        #[cfg(feature = "backend")]
+        inputs,
     })
 }
 
@@ -262,6 +270,8 @@ pub fn run_frontend_lenient_with_overlay(
         sources: loaded.sources,
         module_roots: loaded.module_roots,
         project: loaded.project,
+        #[cfg(feature = "backend")]
+        inputs: Vec::new(),
     })
 }
 
@@ -434,6 +444,8 @@ pub fn run_frontend_ide_with_overlay_cancellable(
         sources: loaded.sources,
         module_roots: loaded.module_roots,
         project: loaded.project,
+        #[cfg(feature = "backend")]
+        inputs: Vec::new(),
     })
 }
 
