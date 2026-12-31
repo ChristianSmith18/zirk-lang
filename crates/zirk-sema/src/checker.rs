@@ -29998,7 +29998,7 @@ impl<'a> Checker<'a> {
             expression,
             &mut budget,
             &self.const_functions,
-            &*self,
+            self,
         )
         .ok()
     }
