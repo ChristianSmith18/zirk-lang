@@ -55,6 +55,12 @@ mod priority_queue;
 mod network_api {
     pub(crate) fn close_task_streams(_: crate::task::TaskId) {}
 }
+mod network_future {
+    pub(crate) fn wake_driver() {}
+    pub(crate) fn drive_while_idle(_: std::time::Duration, _: std::time::Duration) -> bool {
+        false
+    }
+}
 mod http_api {
     pub(crate) fn close_task_streams(_: crate::task::TaskId) {}
     pub(crate) fn close_task_server_controls(_: crate::task::TaskId) {}

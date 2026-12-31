@@ -144,6 +144,93 @@ fn a_connection_carries_several_requests() {
     assert_eq!(used, 3);
 }
 
+/// What a handler leaves open ends with its request, although the next request
+/// of the connection is answered by the same task.
+#[test]
+fn requests_that_follow_closely_share_a_task_and_nothing_else() {
+    let _gc_guard = crate::collector::test_support::test_guard();
+    within(2 * BOUND, || {
+        let (stream, accepted) = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let stream = connect(listener.local_addr().unwrap());
+            let accepted = listener.accept().unwrap().0;
+            accepted.set_nonblocking(true).unwrap();
+            (stream, accepted)
+        };
+        let peer = std::thread::spawn(move || {
+            let mut stream = stream;
+            for pause in [0, 0, 1_500] {
+                std::thread::sleep(Duration::from_millis(pause));
+                stream.write_all(GET.as_bytes()).unwrap();
+                assert!(read_one(&mut stream).unwrap().0.contains(" 200 "));
+            }
+        });
+        let tasks = Arc::new(Mutex::new(Vec::new()));
+        let calls = Arc::clone(&tasks);
+        Executor::new().run_with_root(move || {
+            let server = spawn(move || {
+                let accepted =
+                    block_on_current(
+                        async move { tokio::net::TcpStream::from_std(accepted).unwrap() },
+                    )
+                    .unwrap();
+                let budget = Budget::new(u64::MAX);
+                let (_phase, updates) = tokio::sync::watch::channel(Phase::Open);
+                assert!(budget.take());
+                let _ = serve_kept_http1(
+                    HttpServerIo::from(accepted),
+                    false,
+                    BOUND,
+                    BOUND,
+                    ServerLimits::default(),
+                    Reuse {
+                        budget,
+                        phase: updates,
+                    },
+                    move |_: HttpRequestValues| {
+                        let task = crate::executor::current_task();
+                        let left = crate::network_cause::recorded(task);
+                        crate::network_cause::record_for_test();
+                        calls.lock().unwrap().push((task, left));
+                        simple_response(200, b"")
+                    },
+                );
+                0
+            });
+            await_task(server);
+            0
+        });
+        peer.join().unwrap();
+        let tasks = tasks.lock().unwrap();
+        assert_eq!(tasks.len(), 3);
+        assert_eq!(tasks[0].0, tasks[1].0);
+        assert_ne!(tasks[1].0, tasks[2].0, "the pause ended the first task");
+        assert!(tasks.iter().all(|(_, left)| !left), "{tasks:?}");
+    });
+}
+
+#[test]
+fn a_question_about_the_whole_server_leaves_the_next_request_its_host() {
+    let host = || hyper::http::uri::Authority::from_static("example.com");
+    let server = LastServer::default();
+    for target in ["*", ":81/", "@other.test/", "", "?a"] {
+        assert!(server.url(false, host(), target).is_err(), "{target}");
+        let next = server.url(false, host(), "/next?a=1").unwrap();
+        assert_eq!(next.as_str(), "http://example.com/next?a=1");
+    }
+    let other = hyper::http::uri::Authority::from_static("other.test");
+    let next = server.url(false, other, "/").unwrap();
+    assert_eq!(next.as_str(), "http://other.test/");
+
+    let (answers, seen) = send(format!("OPTIONS * HTTP/1.1\r\nHost: x\r\n\r\n{GET}"));
+    assert_eq!(answers.len(), 2);
+    assert_eq!(paths(&seen), ["/", "/next"]);
+
+    let (answers, seen) = send("GET * HTTP/1.1\r\nHost: x\r\n\r\n");
+    assert!(answers[0].starts_with("http/1.1 400"), "{answers:?}");
+    assert!(seen.is_empty(), "{seen:?}");
+}
+
 #[test]
 fn a_peer_that_asks_to_close_is_obeyed() {
     let (answers, seen) = send(format!(

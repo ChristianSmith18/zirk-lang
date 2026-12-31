@@ -296,6 +296,25 @@ impl Url {
         Self::parse(resolved.as_str())
     }
 
+    /// The URL of another request target of the same server. The same as parsing
+    /// it whole, without reading the authority again. `None` for a target that
+    /// does not start at the root, which only a whole URL can judge.
+    pub fn with_target(&self, target: &str) -> Option<Self> {
+        if !target.starts_with('/') || target.contains('#') {
+            return None;
+        }
+        let (path, query) = match target.split_once('?') {
+            Some((path, query)) => (path, Some(query)),
+            None => (target, None),
+        };
+        let mut next = self.0.clone();
+        next.set_fragment(None);
+        next.set_query(None);
+        next.set_path(path);
+        next.set_query(query);
+        Some(Self(next))
+    }
+
     /// Returns a copy with one additional query pair, percent-encoding both
     /// components according to `application/x-www-form-urlencoded` rules.
     pub fn with_query(&self, name: &str, value: &str) -> Self {
@@ -942,6 +961,39 @@ mod tests {
             queried.without_query().as_str(),
             "https://example.com/a%20b#part"
         );
+    }
+
+    #[test]
+    fn another_target_of_a_server_gives_the_url_that_parsing_it_whole_gives() {
+        const PIECES: [&str; 26] = [
+            "/", "//", ".", "..", "%2e", "%2E%2e", "\\", "a", "B", "?", "&", "=", "%", "%zz",
+            "%20", "+", ":", "@", "\"", "'", "<", "{", "|", "^", "`", "ñ",
+        ];
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        for base in [
+            "http://Example.com:80",
+            "https://[::1]:8443",
+            "http://10.0.0.1:8080",
+        ] {
+            // What the last request asked for must leave no trace.
+            let last = Url::parse(&format!("{base}/last/../one?with=query")).unwrap();
+            for _ in 0..20_000 {
+                let mut target = String::from("/");
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1);
+                for step in 0..(state >> 60) {
+                    let piece = (state >> (step * 3)) as usize ^ (state >> 32) as usize;
+                    target.push_str(PIECES[(piece + step as usize) % PIECES.len()]);
+                }
+                let whole = Url::parse(&format!("{base}{target}")).ok();
+                assert_eq!(last.with_target(&target), whole, "{base}{target}");
+            }
+        }
+        let last = Url::parse("http://example.com/").unwrap();
+        for other in ["*", "", "example.org:443", "/a#b"] {
+            assert_eq!(last.with_target(other), None);
+        }
     }
 
     #[test]

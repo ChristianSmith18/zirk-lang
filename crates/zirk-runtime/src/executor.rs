@@ -321,8 +321,27 @@ fn announce_pool_event() {
         true,
     );
     if !was_set {
+        crate::network_future::wake_driver();
         cv.notify_all();
     }
+}
+
+/// Native network resources are scoped to their creating task. Closes any
+/// handles the program did not explicitly release.
+fn close_task_network(task: TaskId) {
+    crate::network_api::close_task_streams(task);
+    crate::http_api::close_task_streams(task);
+    crate::http_api::close_task_uploads(task);
+    crate::http_api::close_task_server_producers(task);
+    crate::http_api::close_task_server_controls(task);
+}
+
+/// Gives up what the work done so far by the current task left open, as its
+/// end would, for a task that goes on with unrelated work.
+pub(crate) fn end_work_of_current_task() {
+    let task = current_task();
+    close_task_network(task);
+    crate::process::task_ended(task);
 }
 
 /// Requests cancellation from a native reactor thread. The executor remains
@@ -459,6 +478,12 @@ fn wait_pool_event(timeout: Duration) {
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
             break;
+        }
+        drop(set);
+        let drove = crate::network_future::drive_while_idle(left, SIGNAL_POLL);
+        set = flag.lock().unwrap();
+        if drove || *set {
+            continue;
         }
         set = cv.wait_timeout(set, left.min(SIGNAL_POLL)).unwrap().0;
     }
@@ -1182,14 +1207,8 @@ impl Executor {
 
     fn complete(&mut self, task: TaskId, outcome: TaskOutcome, state: TaskState) {
         debug_assert!(state.is_terminal());
-        // Native network resources are scoped to their creating task. Close
-        // any handles the program did not explicitly release before making
-        // the task's terminal outcome observable to joiners.
-        crate::network_api::close_task_streams(task);
-        crate::http_api::close_task_streams(task);
-        crate::http_api::close_task_uploads(task);
-        crate::http_api::close_task_server_producers(task);
-        crate::http_api::close_task_server_controls(task);
+        // Before the task's terminal outcome is observable to joiners.
+        close_task_network(task);
         self.service_task_completed(task, state, &outcome);
         let was_nonterminal = self
             .registry

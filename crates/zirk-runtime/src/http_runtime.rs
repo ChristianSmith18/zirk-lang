@@ -245,9 +245,9 @@ impl RequestDispatch {
         if timeout.is_zero() || !crate::executor::in_executor_task() {
             return Err(HttpRuntimeError::InvalidRequest);
         }
-        let started = std::time::Instant::now();
         let response = handler(request);
-        if started.elapsed() >= timeout {
+        // The protocol side reads the clock.
+        if self.expired.load(std::sync::atomic::Ordering::Acquire) {
             return Err(HttpRuntimeError::Timeout);
         }
         if crate::executor::current_task_cancel_requested() {
@@ -295,6 +295,96 @@ impl RequestDispatch {
             .take()
             .map_or(Ok(()), Err)
     }
+}
+
+/// A request read from a connection, on its way to the handler.
+type ReceivedRequest = (
+    HttpRequestValues,
+    AcceptEncoding,
+    tokio::sync::oneshot::Sender<HttpResponseValues>,
+    Arc<RequestTaskCancellation>,
+    Arc<std::sync::atomic::AtomicBool>,
+);
+
+/// How long the task that answers a connection waits for another request
+/// before it gives its stack back.
+const ANSWERING_TASK_IDLE: Duration = Duration::from_secs(1);
+
+/// Answers `first` and the requests that follow it closely, one after another
+/// in one task apart from the serving one, so that an expired or disconnected
+/// request cancels the handler and not the server. Returns the queue once the
+/// requests pause or one was cancelled.
+fn answer_in_one_task<H>(
+    first: ReceivedRequest,
+    requests: tokio::sync::mpsc::Receiver<ReceivedRequest>,
+    next_handler: Arc<std::sync::Mutex<impl FnMut() -> H + Send + 'static>>,
+    limits: ServerLimits,
+    transfer_timeout: Duration,
+) -> Result<tokio::sync::mpsc::Receiver<ReceivedRequest>, HttpRuntimeError>
+where
+    H: FnOnce(HttpRequestValues) -> HttpResponseValues + Send + 'static,
+{
+    let executor = crate::executor::current_executor_id();
+    // Outlives the task, which a cancellation may end anywhere.
+    let queue = Arc::new(tokio::sync::Mutex::new(requests));
+    let task_queue = Arc::clone(&queue);
+    let failure = Arc::new(std::sync::Mutex::new(None));
+    let task_failure = Arc::clone(&failure);
+    let (running, finished) = tokio::sync::oneshot::channel();
+    let task = crate::executor::try_spawn(move || {
+        // Dropped when the task ends, however it ends.
+        let _running: tokio::sync::oneshot::Sender<()> = running;
+        let mut requests = task_queue
+            .try_lock()
+            .expect("the serving task waits for this one");
+        let mut next = Some(first);
+        while let Some((request, accepted, response_tx, cancellation, expired)) = next {
+            let handler = next_handler
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)();
+            cancellation.register(executor, crate::executor::current_task());
+            let answered = RequestDispatch {
+                limits,
+                cancellation,
+                expired,
+                response_tx,
+                accepted: Some(accepted),
+                transfer_timeout,
+            }
+            .respond(request, handler, HandlerDeadline::Reactor);
+            match answered {
+                Ok(()) => {}
+                // Its cancellation is on the way to this task.
+                Err(HttpRuntimeError::Timeout) => return 0,
+                Err(error) => {
+                    *task_failure
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(error);
+                    return 0;
+                }
+            }
+            crate::executor::end_work_of_current_task();
+            next = crate::network_future::block_on_current(async {
+                tokio::time::timeout(ANSWERING_TASK_IDLE, requests.recv()).await
+            })
+            .ok()
+            .and_then(Result::ok)
+            .flatten();
+        }
+        0
+    })
+    .map_err(|_| HttpRuntimeError::Transport)?;
+    join_handler_task(task, finished);
+    let failure = failure
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    if let Some(error) = failure {
+        return Err(error);
+    }
+    Arc::into_inner(queue)
+        .map(tokio::sync::Mutex::into_inner)
+        .ok_or(HttpRuntimeError::Transport)
 }
 
 /// The protocol side of one dispatched request. The reactor enforces the
@@ -6515,6 +6605,7 @@ fn serve_http2_offloaded(
                     DEFAULT_HTTP_SERVER_TIMEOUTS.response_idle,
                     transfer_timeout,
                     &limits,
+                    &LastServer::default(),
                 )
                 .await
                 {
@@ -6742,11 +6833,13 @@ fn serve_http2_many_offloaded(
     let headers_tx: Http2ShutdownSignal = Arc::new(std::sync::Mutex::new(Some(headers_tx)));
     let activity = Activity::new();
     let admissions = Arc::clone(&activity);
+    let last_server = Arc::new(LastServer::default());
     let server = crate::network_future::spawn_on_reactor(async move {
         let service = hyper::service::service_fn(move |request: Request<hyper::body::Incoming>| {
             let request_tx = request_tx.clone();
             let shutdown_tx = Arc::clone(&shutdown_tx);
             let admitted = Arc::clone(&admitted);
+            let last_server = Arc::clone(&last_server);
             let headers_tx = Arc::clone(&headers_tx);
             let stream = admissions.admit();
             let tracked = |response: Response<_>| {
@@ -6768,6 +6861,7 @@ fn serve_http2_many_offloaded(
                         timeouts.response_idle,
                         transfer_timeout,
                         &limits,
+                        &last_server,
                     )
                     .await
                     {
@@ -7097,7 +7191,7 @@ fn serve_http1_requests<H>(
     transfer_timeout: Duration,
     limits: ServerLimits,
     kept: Option<Arc<crate::http_reuse::KeptConnection>>,
-    mut next_handler: impl FnMut() -> H,
+    mut next_handler: impl FnMut() -> H + Send + 'static,
 ) -> Result<(), HttpRuntimeError>
 where
     H: FnOnce(HttpRequestValues) -> HttpResponseValues + Send + 'static,
@@ -7108,10 +7202,12 @@ where
     let (request_tx, mut request_rx) = tokio::sync::mpsc::channel(1);
     let oversized = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let oversized_for_service = Arc::clone(&oversized);
+    let server = Arc::new(LastServer::default());
     let service = hyper::service::service_fn(move |request: Request<hyper::body::Incoming>| {
         let request_tx = request_tx.clone();
         let oversized = Arc::clone(&oversized_for_service);
         let kept = kept_for_service.clone();
+        let server = Arc::clone(&server);
         let in_flight = kept.as_ref().map(|kept| kept.arrive());
         async move {
             let parsed = if oversized.load(std::sync::atomic::Ordering::Acquire) {
@@ -7123,6 +7219,7 @@ where
                     timeouts.response_idle,
                     transfer_timeout,
                     &limits,
+                    &server,
                 )
                 .await
             };
@@ -7219,24 +7316,19 @@ where
         ended.map_err(|_| HttpRuntimeError::Protocol)
     });
     if let Some(kept) = kept {
+        let next_handler = Arc::new(std::sync::Mutex::new(next_handler));
         // The connection ends by itself: its clock, the body limits and the
         // handler limit bound every wait.
-        while let Some((request, accepted, response_tx, cancellation, expired)) =
-            crate::network_future::block_on_current(request_rx.recv())
-                .map_err(map_network_future)?
+        while let Some(first) = crate::network_future::block_on_current(request_rx.recv())
+            .map_err(map_network_future)?
         {
-            let handled = RequestDispatch {
+            request_rx = answer_in_one_task(
+                first,
+                request_rx,
+                Arc::clone(&next_handler),
                 limits,
-                cancellation,
-                expired,
-                response_tx,
-                accepted: Some(accepted),
                 transfer_timeout,
-            }
-            .run_in_task(request, next_handler());
-            if !matches!(handled, Ok(()) | Err(HttpRuntimeError::Timeout)) {
-                return handled;
-            }
+            )?;
         }
         let ended = crate::network_future::block_on_current(connection_task)
             .map_err(map_network_future)?
@@ -7444,12 +7536,55 @@ fn request_authority(
         .filter(|authority| !authority.as_str().contains('@'))
 }
 
+/// The server that the last request of a connection named, which the next one
+/// nearly always names again.
+#[derive(Default)]
+struct LastServer(
+    std::sync::Mutex<
+        Option<(
+            hyper::http::uri::Authority,
+            zirk_runtime_core::http_values::Url,
+        )>,
+    >,
+);
+
+impl LastServer {
+    fn url(
+        &self,
+        secure: bool,
+        authority: hyper::http::uri::Authority,
+        target: &str,
+    ) -> Result<zirk_runtime_core::http_values::Url, HttpRuntimeError> {
+        // Right after the authority, anything else would be read as part of it.
+        if !target.starts_with('/') {
+            return Err(HttpRuntimeError::InvalidRequest);
+        }
+        let mut last = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((named, url)) = &*last
+            && named.as_str() == authority.as_str()
+            && let Some(url) = url.with_target(target)
+        {
+            return Ok(url);
+        }
+        let scheme = if secure { "https" } else { "http" };
+        let whole = [scheme, "://", authority.as_str(), target].concat();
+        let url = zirk_runtime_core::http_values::Url::parse(&whole)
+            .map_err(|_| HttpRuntimeError::InvalidRequest)?;
+        *last = Some((authority, url.clone()));
+        Ok(url)
+    }
+}
+
 async fn parse_incoming_request(
     request: Request<hyper::body::Incoming>,
     secure: bool,
     body_idle_timeout: Duration,
     body_timeout: Duration,
     limits: &ServerLimits,
+    server: &LastServer,
 ) -> Result<HttpRequestValues, HttpRuntimeError> {
     let method = match request.method().as_str() {
         "GET" => zirk_runtime_core::http_values::HttpMethod::Get,
@@ -7476,12 +7611,13 @@ async fn parse_incoming_request(
         && request.body().size_hint().lower() > limits.body_bytes as u64;
     let authority = request_authority(request.uri(), request.headers())
         .ok_or(HttpRuntimeError::InvalidRequest)?;
-    let scheme = if secure { "https" } else { "http" };
     let uri = request.uri();
-    let target = uri.path_and_query().map_or("/", |value| value.as_str());
-    let whole = [scheme, "://", authority.as_str(), target].concat();
-    let url = zirk_runtime_core::http_values::Url::parse(&whole)
-        .map_err(|_| HttpRuntimeError::InvalidRequest)?;
+    let target = match uri.path_and_query().map_or("/", |value| value.as_str()) {
+        // The server as a whole, which only OPTIONS can ask about.
+        "*" if request.method() == hyper::Method::OPTIONS => "/",
+        target => target,
+    };
+    let url = server.url(secure, authority, target)?;
     let (parts, mut body) = request.into_parts();
     let headers = Headers::received(parts.headers).map_err(|_| HttpRuntimeError::InvalidRequest)?;
     headers
