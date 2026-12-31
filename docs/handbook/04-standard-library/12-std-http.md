@@ -1117,6 +1117,9 @@ HTTPResponse.try_with_headers(200, body, headers)
 `try_from_*` constructors validate the status range and buffered-body limit;
 JSON serialization and syntax validation remain the caller's responsibility.
 Use `try_with_headers` to attach a validated repeated-header collection.
+`response.add_header(name, value)` adds one header to a response that already
+exists, which is what a middleware needs. It checks the name and the value like
+`HTTPHeaders.add`, and rejects `Set-Cookie`, which goes through `set_cookie`.
 
 For a JSON body, write a regular object literal. Keys and values are Zirk
 expressions; an interpolated quoted key is converted to its string value:

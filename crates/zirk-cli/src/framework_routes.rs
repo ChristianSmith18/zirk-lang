@@ -129,10 +129,140 @@ const MAX_FIELDS: usize = 128;
 const MAX_SCALAR_BYTES: usize = 8 * 1024;
 const MAX_BODY_BYTES: usize = 1024 * 1024;
 
+/// What the client receives when the handler throws `type_name`.
 struct ErrorMapping {
     type_name: String,
-    status: u16,
-    public_message: String,
+    answer: ErrorAnswer,
+}
+
+enum ErrorAnswer {
+    /// The route declares it.
+    Mapped { status: u16, public_message: String },
+    /// The error implements `HTTPResponder`.
+    Own,
+}
+
+/// How the value a handler returns becomes a response.
+#[derive(PartialEq, Eq)]
+enum Answer {
+    Response,
+    Text,
+    /// A class, or a list of one.
+    Json {
+        list: bool,
+        codec: AnswerCodec,
+    },
+    Empty,
+}
+
+/// How a class is written as JSON.
+#[derive(PartialEq, Eq)]
+enum AnswerCodec {
+    /// It has no codec: its public fields.
+    Fields,
+    /// It is its own `JSONCodec`.
+    Itself,
+    /// The expression that creates its codec.
+    Declared(String),
+}
+
+/// Decides how a route answers with the value its handler returns.
+fn resolve_answer(
+    context: &RouteContext<'_>,
+    returns: zirk_sema::Type,
+    imports: &mut BTreeSet<String>,
+) -> Result<Answer, ArgumentFailure> {
+    let checked = context.checked;
+    let refuse = || {
+        (
+            format!("the handler returns `{}`", checked.describe_type(returns)),
+            "return a class, a list of a class, `String`, `Void`, or `HTTPResponse`".to_owned(),
+        )
+    };
+    let (element, list) = match returns.base {
+        _ if returns.nullable => return Err(refuse()),
+        zirk_sema::Base::Void => return Ok(Answer::Empty),
+        zirk_sema::Base::String => return Ok(Answer::Text),
+        _ if checked.describe_type(returns).ends_with("HTTPResponse") => {
+            return Ok(Answer::Response);
+        }
+        zirk_sema::Base::List(id) => (checked.list_types[id as usize], true),
+        _ => (returns, false),
+    };
+    if element.nullable
+        || !matches!(
+            element.base,
+            zirk_sema::Base::Class(_) | zirk_sema::Base::Instance(_)
+        )
+    {
+        return Err(refuse());
+    }
+    imports.insert("import { JSON } from std.json;".to_owned());
+    let name = checked.describe_type(element);
+    let codecs = json_codecs(checked, context.sources, &name);
+    let codec = if codecs.is_empty() {
+        AnswerCodec::Fields
+    } else if codecs.iter().any(|codec| codec.name == name) {
+        AnswerCodec::Itself
+    } else {
+        match body_codec(checked, context.sources, &name) {
+            Ok(BodyCodec::Declared(codec)) => {
+                let import = class_import(context, codec).filter(|_| codec.shared);
+                imports.insert(import.ok_or_else(|| {
+                    (
+                        format!(
+                            "the handler returns `{name}`, written by `{}`, which is not shared",
+                            codec.name
+                        ),
+                        format!("declare it as `share class {}`", codec.name),
+                    )
+                })?);
+                AnswerCodec::Declared(format!("{}()", codec.name))
+            }
+            Ok(BodyCodec::Generated) => AnswerCodec::Itself,
+            Err(cause) => {
+                return Err((
+                    format!("the handler returns `{name}`, {cause}"),
+                    "keep one codec class without constructor parameters, or return `HTTPResponse`"
+                        .to_owned(),
+                ));
+            }
+        }
+    };
+    Ok(Answer::Json { list, codec })
+}
+
+impl Answer {
+    /// The statements that call the handler and hand over the response:
+    /// `target` is `return` or `response =`.
+    fn statement(&self, target: &str, call: &str) -> String {
+        let value = "_zirk_route_value";
+        // The codec that writes `item`, when the class has one.
+        let codec_of = |codec: &AnswerCodec, item: &str| match codec {
+            AnswerCodec::Fields => None,
+            AnswerCodec::Itself => Some(item.to_owned()),
+            AnswerCodec::Declared(codec) => Some(codec.clone()),
+        };
+        match self {
+            Self::Response => format!("{target} {call};"),
+            Self::Text => format!("{target} HTTPResponse.from_text(200, {call});"),
+            Self::Json { list, codec } => match (codec_of(codec, value), list) {
+                (None, _) => format!(
+                    "inmut {value} = {call}; {target} HTTPResponse.from_json_text(200, JSON.stringify({value}));"
+                ),
+                (Some(codec), false) => format!(
+                    "inmut {value} = {call}; {target} HTTPResponse.from_json_text(200, JSON.encode({value}, {codec}));"
+                ),
+                (Some(_), true) => {
+                    let codec = codec_of(codec, "item").unwrap_or_default();
+                    format!(
+                        "mut {value}: List<Dynamic> = List(); for item in {call} {{ {value}.add({codec}.encode(item)); }} {target} HTTPResponse.from_json_text(200, JSON.stringify({value}));"
+                    )
+                }
+            },
+            Self::Empty => format!("{call}; {target} HTTPResponse.from_bytes(204, []);"),
+        }
+    }
 }
 
 /// A route with everything the generated table needs.
@@ -144,6 +274,7 @@ struct ResolvedRoute<'a> {
     callee: String,
     prelude: Vec<String>,
     arguments: Vec<String>,
+    answer: Answer,
     errors: Vec<ErrorMapping>,
     throws: bool,
     has_unmapped_error: bool,
@@ -273,23 +404,31 @@ fn resolve_route<'a>(
     field("response_type")?;
     // `HTTPResponse` is the transport adapter returned by a generated handler.
     // The descriptor separately declares the body schema consumed by OpenAPI.
-    let returns = checked.describe_type(handler.returns);
-    if !returns.ends_with("HTTPResponse") {
-        return Err(fail(
-            format!("the handler returns `{returns}`"),
-            "return `HTTPResponse` from the handler",
-        ));
-    }
+    let answer = resolve_answer(context, handler.returns, &mut imports)
+        .map_err(|(cause, help)| fail(cause, &help))?;
+    let writes_json = matches!(answer, Answer::Json { .. });
 
     let thrown = handler
         .throws
         .iter()
         .map(|error| checked.describe_type(*error))
         .collect::<Vec<_>>();
-    let errors = resolve_error_mappings(context, record, &thrown, &fail)?;
-    let has_unmapped_error = thrown
-        .iter()
-        .any(|error| !errors.iter().any(|mapping| mapping.type_name == *error));
+    let mut errors = resolve_error_mappings(context, record, &thrown, &fail)?;
+    for error in &thrown {
+        if !errors.iter().any(|mapping| mapping.type_name == *error) && is_responder(context, error)
+        {
+            errors.push(ErrorMapping {
+                type_name: error.clone(),
+                answer: ErrorAnswer::Own,
+            });
+        }
+    }
+    // An error is caught before the class it extends.
+    errors.sort_by_key(|mapping| std::cmp::Reverse(ancestors(checked, &mapping.type_name)));
+    let has_unmapped_error = writes_json
+        || thrown
+            .iter()
+            .any(|error| !errors.iter().any(|mapping| mapping.type_name == *error));
 
     for mapping in &errors {
         let import = checked
@@ -358,8 +497,10 @@ fn resolve_route<'a>(
         callee: handler.callee,
         prelude,
         arguments,
+        answer,
         errors,
-        throws: !thrown.is_empty(),
+        // Writing the JSON can fail too.
+        throws: !thrown.is_empty() || writes_json,
         has_unmapped_error,
     })
 }
@@ -550,11 +691,39 @@ fn resolve_error_mappings(
         }
         mappings.push(ErrorMapping {
             type_name: type_name.to_owned(),
-            status,
-            public_message: public_message.to_owned(),
+            answer: ErrorAnswer::Mapped {
+                status,
+                public_message: public_message.to_owned(),
+            },
         });
     }
     Ok(mappings)
+}
+
+/// Whether a class implements `HTTPResponder` of `std.http`.
+fn is_responder(context: &RouteContext<'_>, type_name: &str) -> bool {
+    let checked = context.checked;
+    let class = checked.classes.iter().find(|class| class.name == type_name);
+    class.is_some_and(|class| {
+        class.contracts.iter().any(|id| {
+            let contract = &checked.contracts[*id as usize];
+            zirk_ast::declared_name(&contract.name) == "HTTPResponder"
+                && context
+                    .sources
+                    .file(contract.span.file)
+                    .identity()
+                    .is_some_and(|identity| identity.package == "std.http")
+        })
+    })
+}
+
+/// How many classes `type_name` extends, directly or not.
+fn ancestors(checked: &zirk_sema::CheckedProgram, type_name: &str) -> usize {
+    let class = checked.classes.iter().find(|class| class.name == type_name);
+    std::iter::successors(class, |class| {
+        class.base.map(|base| &checked.classes[base as usize])
+    })
+    .count()
 }
 
 fn handler_import_source(
@@ -885,19 +1054,13 @@ pub(crate) enum BodyCodec<'a> {
     Declared(&'a zirk_sema::ClassType),
 }
 
-pub(crate) fn body_codec<'a>(
+/// The classes that implement `JSONCodec` of `std.json` for a class.
+pub(crate) fn json_codecs<'a>(
     checked: &'a zirk_sema::CheckedProgram,
     sources: &SourceMap,
     type_name: &str,
-) -> Result<BodyCodec<'a>, &'static str> {
-    let Some(target) = checked
-        .classes
-        .iter()
-        .position(|class| class.name == type_name)
-    else {
-        return Err("which is neither `Int32` nor a class of the program");
-    };
-    let implements = |class: &zirk_sema::ClassType| {
+) -> Vec<&'a zirk_sema::ClassType> {
+    let implements = |class: &&zirk_sema::ClassType| {
         class.contract_instances.iter().any(|instance| {
             let Some(instance) = checked.contract_instances.get(*instance as usize) else {
                 return false;
@@ -911,17 +1074,28 @@ pub(crate) fn body_codec<'a>(
                     .identity()
                     .is_some_and(|identity| identity.package == "std.json")
                 && matches!(instance.args.as_slice(), [argument]
-                    if checked.describe_type(*argument) == checked.classes[target].name)
+                    if checked.describe_type(*argument) == type_name)
         })
     };
-    let own = &checked.classes[target];
-    if implements(own) && own.method("decode_json").is_some() {
+    checked.classes.iter().filter(implements).collect()
+}
+
+pub(crate) fn body_codec<'a>(
+    checked: &'a zirk_sema::CheckedProgram,
+    sources: &SourceMap,
+    type_name: &str,
+) -> Result<BodyCodec<'a>, &'static str> {
+    let Some(own) = checked.classes.iter().find(|class| class.name == type_name) else {
+        return Err("which is neither `Int32` nor a class of the program");
+    };
+    let implementing = json_codecs(checked, sources, type_name);
+    if own.method("decode_json").is_some()
+        && implementing.iter().any(|class| class.name == own.name)
+    {
         return Ok(BodyCodec::Generated);
     }
-    let mut codecs = checked.classes.iter().filter(|class| {
-        implements(class)
-            && (class.constructors.is_empty()
-                || class.constructors.iter().any(|params| params.is_empty()))
+    let mut codecs = implementing.into_iter().filter(|class| {
+        class.constructors.is_empty() || class.constructors.iter().any(|params| params.is_empty())
     });
     match (codecs.next(), codecs.next()) {
         (Some(codec), None) => Ok(BodyCodec::Declared(codec)),
@@ -1085,13 +1259,27 @@ fn registration(context: &RouteContext<'_>, route: &ResolvedRoute<'_>) -> String
         if !closes_request {
             body.push_str("mut response: HTTPResponse = HTTPResponse.from_text(500, \"Internal Server Error\"); ");
         }
-        body.push_str(&format!("try {{ response = {call}; }}"));
+        body.push_str(&format!(
+            "try {{ {} }}",
+            route.answer.statement("response =", &call)
+        ));
         for mapping in &route.errors {
+            let (binding, response) = match &mapping.answer {
+                ErrorAnswer::Mapped {
+                    status,
+                    public_message,
+                } => (
+                    "_",
+                    format!(
+                        "HTTPResponse.from_text({status}, {})",
+                        zirk_string_literal(public_message)
+                    ),
+                ),
+                ErrorAnswer::Own => ("error", "error.to_response()".to_owned()),
+            };
             body.push_str(&format!(
-                " catch {}(_) {{ response = HTTPResponse.from_text({}, {}); }}",
-                mapping.type_name,
-                mapping.status,
-                zirk_string_literal(&mapping.public_message)
+                " catch {}({binding}) {{ response = {response}; }}",
+                mapping.type_name
             ));
         }
         // The error itself stays out of the response: its message may carry
@@ -1100,9 +1288,9 @@ fn registration(context: &RouteContext<'_>, route: &ResolvedRoute<'_>) -> String
             body.push_str(" catch Throwable(_) { response = HTTPResponse.from_text(500, \"Internal Server Error\"); }");
         }
     } else if closes_request {
-        body.push_str(&format!("response = {call};"));
+        body.push_str(&route.answer.statement("response =", &call));
     } else {
-        body.push_str(&format!("return {call};"));
+        body.push_str(&route.answer.statement("return", &call));
     }
     if closes_request {
         body.push_str(" } finally { request_scope.close(); } return response;");

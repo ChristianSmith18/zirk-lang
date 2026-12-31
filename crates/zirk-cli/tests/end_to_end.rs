@@ -8522,6 +8522,7 @@ share class RouteParameterDescriptor { construct(public parameter: String, publi
 share fn no_strings(): Array<String> { return []; }
 share fn dec Provide(token: String, scope: String) { function(target) { match target.transform { Augment(builder) => { builder.emit_metadata("provider", ProviderDescriptor(token, "", target.name, "", scope, no_strings())); } _ => {} } } }
 share fn dec Route(path: String) { function(target) { match target.transform { Augment(builder) => { builder.emit_metadata("route", RouteDescriptor("POST", path, target.name, "String", "text/plain")); } _ => {} } } }
+share fn dec Answer(path: String) { function(target) { match target.transform { Augment(builder) => { builder.emit_metadata("route", RouteDescriptor("POST", path, target.name, target.type_name, "application/json")); } _ => {} } } }
 share fn dec MapError(error_type: String, status: Int32, public_message: String) { function(target) { match target.transform { Augment(builder) => { builder.emit_metadata("route_error", RouteErrorDescriptor(error_type, status, public_message)); } _ => {} } } }
 share fn dec Inject() { parameter(target) { match target.transform { Augment(builder) => { builder.emit_metadata("route_parameter", RouteParameterDescriptor(target.name, target.position, target.name, target.type_name, "dependency", "", no_strings())); } _ => {} } } }
 share fn dec Path(key: String, validators: Array<String>) { parameter(target) { match target.transform { Augment(builder) => { builder.emit_metadata("route_parameter", RouteParameterDescriptor(target.name, target.position, target.name, target.type_name, "path", key, validators)); } _ => {} } } }
@@ -8531,7 +8532,16 @@ share fn dec Body(validators: Array<String>) { parameter(target) { match target.
     .unwrap();
     std::fs::write(
         project.join("src/errors.zrk"),
-        r#"share class ServiceFailure implements Throwable {
+        r#"import { HTTPResponder, HTTPResponse } from std.http;
+share class Missing implements Throwable, HTTPResponder {
+    construct() {}
+    message(): String { return "missing"; }
+    code(): String { return "MISSING"; }
+    cause(): Error? { return null; }
+    stack_trace(): StackTrace { return StackTrace(); }
+    to_response(): HTTPResponse { return HTTPResponse.from_text(404, "no such item"); }
+}
+share class ServiceFailure implements Throwable {
     construct() {}
     message(): String { return "internal secret must not escape"; }
     code(): String { return "SERVICE_FAILURE"; }
@@ -8571,9 +8581,19 @@ share class RequestService implements Resource<Error> {
     std::fs::write(
         project.join("src/routes.zrk"),
         r#"import { HTTPResponse } from std.http;
-import { Route, MapError, Inject, Path, Body, no_strings } from "./framework";
+import { Answer, Route, MapError, Inject, Path, Body, no_strings } from "./framework";
 import { ApplicationService, RequestService } from "./services";
-import { ServiceFailure } from "./errors";
+import { Missing, ServiceFailure } from "./errors";
+import { JSONCodec } from std.json;
+share class Plain { private secret: String; construct(public id: Int32, public name: String) { this.secret = "hidden"; } }
+share class Coded implements JSONCodec<Coded> { construct(public id: Int32) {} }
+@Answer("/plain") share fn plain(): Plain { return Plain(1, "one"); }
+@Answer("/plains") share fn plains(): List<Plain> { return [Plain(1, "one"), Plain(2, "two")]; }
+@Answer("/coded") share fn coded(): Coded { return Coded(3); }
+@Answer("/codeds") share fn codeds(): List<Coded> { return [Coded(3), Coded(4)]; }
+@Answer("/text") share fn text(): String { return "plain text"; }
+@Answer("/empty") share fn empty(): Void {}
+@Answer("/missing") share fn missing(): Plain throws Missing { throw Missing(); }
 @MapError("ServiceFailure", 503, "service unavailable") @Route("/scope/:id") share fn scoped(@Path("id", ["min:1"]) id: Int32, @Body(no_strings()) count: Int32, @Inject application: ApplicationService, @Inject request: RequestService): HTTPResponse throws ServiceFailure {
     if id == 9 { throw ServiceFailure(); }
     mut application_visit: Int32 = application.next();
@@ -8588,7 +8608,7 @@ import { ServiceFailure } from "./errors";
         format!(
             r#"import {{ HTTPRouter, HTTPServer }} from std.http;
 import {{ stdout }} from std.io;
-import {{ scoped }} from "./routes";
+import {{ scoped, plain, plains, coded, codeds, text, empty, missing }} from "./routes";
 import {{ make_application_service, make_request_service }} from "./services";
 fn main(): Void {{
     mut router: HTTPRouter = HTTPRouter();
@@ -8596,7 +8616,7 @@ fn main(): Void {{
         Error(_) => stdout.println("route registration failed");
         Ok(_) => match HTTPServer.bind("tcp://{address}") {{
             Error(_) => stdout.println("server bind failed");
-            Ok(listener) => match router.serve(listener, 3) {{
+            Ok(listener) => match router.serve(listener, 10) {{
                 Error(_) => stdout.println("server failed");
                 Ok(_) => stdout.println("served");
             }}
@@ -8615,10 +8635,12 @@ fn main(): Void {{
                 frontend_diagnostics.render(zirk_diagnostics::RenderStyle::Human)
             )
         });
-    let api_document = zirk_cli::framework_openapi::generate(
+    let api_document = zirk_cli::framework_openapi::generate_for_program(
         &frontend.framework_metadata_graph,
         &frontend.route_parameter_bindings,
         "Generated scopes fixture",
+        &frontend.checked,
+        &frontend.sources,
     )
     .expect("typed generated HTTP metadata must produce an API document");
     let api_document: serde_json::Value =
@@ -8637,6 +8659,12 @@ fn main(): Void {{
         api_document["paths"]["/scope/{id}"]["post"]["responses"]["503"]["description"],
         "service unavailable"
     );
+    assert_eq!(
+        api_document["components"]["schemas"]["Plain"]["required"],
+        serde_json::json!(["id", "name"]),
+        "private fields stay out of the document"
+    );
+    assert!(api_document["paths"]["/empty"]["post"]["responses"]["204"].is_object());
     assert!(
         frontend
             .checked
@@ -8695,7 +8723,18 @@ fn main(): Void {{
 
     let client_result = (|| -> Result<Vec<String>, String> {
         let mut bodies = Vec::new();
-        for (request_path, body) in [("/scope/2", "3"), ("/scope/0", "0"), ("/scope/9", "3")] {
+        for (request_path, body) in [
+            ("/scope/2", "3"),
+            ("/scope/0", "0"),
+            ("/scope/9", "3"),
+            ("/plain", ""),
+            ("/plains", ""),
+            ("/coded", ""),
+            ("/codeds", ""),
+            ("/text", ""),
+            ("/empty", ""),
+            ("/missing", ""),
+        ] {
             // This generated application compiles several framework modules
             // before it binds the listener. Under a full workspace run, allow
             // enough time for that first native build to finish.
@@ -8751,6 +8790,37 @@ fn main(): Void {{
         "declared application errors use the safe public message: {}",
         bodies[2]
     );
+    for (answer, status, content_type, body) in [
+        (
+            &bodies[3],
+            200,
+            "application/json",
+            r#"{"id":1,"name":"one"}"#,
+        ),
+        (
+            &bodies[4],
+            200,
+            "application/json",
+            r#"[{"id":1,"name":"one"},{"id":2,"name":"two"}]"#,
+        ),
+        (&bodies[5], 200, "application/json", r#"{"id":3}"#),
+        (
+            &bodies[6],
+            200,
+            "application/json",
+            r#"[{"id":3},{"id":4}]"#,
+        ),
+        (&bodies[7], 200, "text/plain", "plain text"),
+        (&bodies[8], 204, "", ""),
+        (&bodies[9], 404, "text/plain", "no such item"),
+    ] {
+        assert!(
+            answer.starts_with(&format!("HTTP/1.1 {status}")),
+            "{answer}"
+        );
+        assert!(answer.contains(content_type), "{answer}");
+        assert!(answer.ends_with(&format!("\n{body}")), "{answer}");
+    }
     assert!(
         !bodies[2].contains("internal secret"),
         "internal error details must not reach the client"
@@ -8772,7 +8842,10 @@ fn main(): Void {{
     );
     assert_eq!(
         normalize(&String::from_utf8_lossy(&output.stdout)).trim(),
-        "request-closed\nrequest-closed\nrequest-closed\napplication-closed\nserved"
+        format!(
+            "{}application-closed\nserved",
+            "request-closed\n".repeat(10)
+        )
     );
 }
 

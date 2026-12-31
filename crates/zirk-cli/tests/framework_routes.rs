@@ -109,6 +109,20 @@ fn routes_without_providers_are_served() {
 }
 
 #[test]
+fn a_route_can_declare_the_query_method() {
+    let generated = compile(
+        r#"fn dec Query(path: String) { function(target) { match target.transform { Augment(builder) => { builder.emit_metadata("route", RouteDescriptor("QUERY", path, target.name, target.type_name, "text/plain")); } _ => {} } } }
+        @Query("/search") share fn search(): HTTPResponse { return HTTPResponse.from_text(200, "ok"); }"#,
+        SERVE,
+    )
+    .expect("a QUERY route compiles");
+    assert!(
+        generated.contains("HTTPRouteHandler.create(\"QUERY\", \"/search\""),
+        "{generated}"
+    );
+}
+
+#[test]
 fn a_decorated_route_tells_whether_it_is_independent() {
     let (_, routes) = compile_with_routes(
         r#"import { stdout } from std.io;
@@ -144,6 +158,66 @@ fn unmapped_errors_are_served_as_a_bounded_internal_error() {
 }
 
 #[test]
+fn a_route_answers_with_the_value_its_handler_returns() {
+    let generated = compile(
+        r#"share class Item { construct(public id: Int32) {} }
+        @Get("/one") share fn one(): Item { return Item(1); }
+        @Get("/all") share fn all(): List<Item> { return [Item(1)]; }
+        @Get("/text") share fn text(): String { return "ok"; }
+        @Get("/empty") share fn empty(): Void {}"#,
+        SERVE,
+    )
+    .expect("the values a route can return compile");
+    for answer in [
+        "inmut _zirk_route_value = _zirk_framework_route_0(); response = HTTPResponse.from_json_text(200, JSON.stringify(_zirk_route_value));",
+        "inmut _zirk_route_value = _zirk_framework_route_1(); response = HTTPResponse.from_json_text(200, JSON.stringify(_zirk_route_value));",
+        "return HTTPResponse.from_text(200, _zirk_framework_route_2());",
+        "_zirk_framework_route_3(); return HTTPResponse.from_bytes(204, []);",
+    ] {
+        assert!(generated.contains(answer), "{answer}: {generated}");
+    }
+}
+
+#[test]
+fn a_returned_class_is_written_by_its_codec() {
+    let generated = compile(
+        r#"import { JSONCodec } from std.json;
+        share class Item implements JSONCodec<Item> { construct(public id: Int32) {} }
+        @Get("/one") share fn one(): Item { return Item(1); }
+        @Get("/all") share fn all(): List<Item> { return [Item(1)]; }"#,
+        SERVE,
+    )
+    .expect("a class with a generated codec compiles");
+    assert!(
+        generated.contains("JSON.encode(_zirk_route_value, _zirk_route_value)"),
+        "{generated}"
+    );
+    assert!(generated.contains("add(item.encode(item))"), "{generated}");
+}
+
+#[test]
+fn an_error_that_is_a_responder_chooses_its_answer() {
+    let generated = compile(
+        r#"import { HTTPResponder } from std.http;
+        share class Refused extends Failure implements HTTPResponder {
+            construct() { super(); }
+            to_response(): HTTPResponse { return HTTPResponse.from_text(403, "refused"); }
+        }
+        share class Hidden extends Refused { construct() { super(); } }
+        @Get("/refused") share fn refused(): HTTPResponse throws Refused | Hidden { throw Hidden(); }"#,
+        SERVE,
+    )
+    .expect("a route with a responder error compiles");
+    let position =
+        |text: &str| (generated.find(text)).unwrap_or_else(|| panic!("no `{text}` in {generated}"));
+    assert!(
+        position("catch Hidden(error) { response = error.to_response(); }")
+            < position("catch Refused(error) { response = error.to_response(); }")
+    );
+    assert!(!generated.contains("catch Throwable"), "{generated}");
+}
+
+#[test]
 fn routes_that_cannot_be_served_are_diagnosed() {
     let response = r#"return HTTPResponse.from_text(200, "ok");"#;
     assert_rejected(
@@ -154,9 +228,9 @@ fn routes_that_cannot_be_served_are_diagnosed() {
         "needs a provider of `Items`",
     );
     assert_rejected(
-        r#"@Get("/text") share fn text(): String { return "ok"; }"#,
-        "text",
-        "returns `String`",
+        r#"@Get("/count") share fn count(): Int32 { return 1; }"#,
+        "count",
+        "returns `Int32`",
     );
     assert_rejected(
         &format!(r#"@Get("/open") share fn open(id: Int32): HTTPResponse {{ {response} }}"#),
@@ -216,8 +290,8 @@ fn a_route_declared_by_a_class_needs_one_of_its_public_methods() {
 #[test]
 fn every_unserved_route_is_reported_in_one_run() {
     let diagnostics = compile(
-        r#"@Get("/a") share fn first(): String { return "a"; }
-@Get("/b") share fn second(): String { return "b"; }"#,
+        r#"@Get("/a") share fn first(): Int32 { return 1; }
+@Get("/b") share fn second(): Int32 { return 2; }"#,
         SERVE,
     )
     .expect_err("both routes are rejected");

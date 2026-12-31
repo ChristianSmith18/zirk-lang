@@ -1604,6 +1604,12 @@ share class CookieJar {
 
 // A deliberately small first public response surface. The opaque response
 // body remains a managed Byte array and status_code preserves extension codes.
+// An error that chooses its own answer. When a route throws one, the client
+// receives what `to_response` returns.
+share contract HTTPResponder {
+    to_response(): HTTPResponse;
+}
+
 share class HTTPResponse {
     private inmut status_code_value: Int32;
     private mut body_value: Array<Byte>;
@@ -2021,6 +2027,45 @@ share class HTTPResponse {
 
     private static body_bytes_error(error: HTTPError): Result<Array<Byte>, HTTPError> {
         return Error<Array<Byte>, HTTPError>(error);
+    }
+
+    // Adds one header after the ones the response has, repeated names included.
+    // Cookies go through `set_cookie`, which checks and protects them.
+    add_header(name: String, value: String): Result<Void, HTTPHeaderError> {
+        if name.to_lowercase() == "set-cookie" {
+            return Error<Void, HTTPHeaderError>(HTTPHeaderError.ForbiddenName);
+        }
+        mut added: HTTPHeaders = HTTPHeaders.create();
+        return match added.add(name, value) {
+            Error(error) => Error<Void, HTTPHeaderError>(error);
+            Ok(_) => this.append_header_block(added.encode_for_transport());
+        };
+    }
+
+    // `block` holds one encoded field after its count of four bytes.
+    private append_header_block(block: Array<Byte>): Result<Void, HTTPHeaderError> {
+        mut existing = this.header_data;
+        mut count: UInt64 = existing[0] as UInt64 + existing[1] as UInt64 * 256;
+        mut size: UInt64 = existing.length + block.length - 4;
+        if count >= 256 { return Error<Void, HTTPHeaderError>(HTTPHeaderError.TooManyFields); }
+        if size > 65536 { return Error<Void, HTTPHeaderError>(HTTPHeaderError.HeadersTooLarge); }
+        count += 1;
+        mut encoded: Array<Byte> = Array(size);
+        mut index: UInt64 = 0;
+        while index < existing.length {
+            encoded[index] = existing[index];
+            index += 1;
+        }
+        encoded[0] = (count % 256) as Byte;
+        encoded[1] = (count / 256) as Byte;
+        mut read: UInt64 = 4;
+        while read < block.length {
+            encoded[index] = block[read];
+            index += 1;
+            read += 1;
+        }
+        this.header_data = encoded;
+        return Ok(HTTPResponse.no_value());
     }
 
     // Appends one `Set-Cookie` field; the value is marked as sensitive.

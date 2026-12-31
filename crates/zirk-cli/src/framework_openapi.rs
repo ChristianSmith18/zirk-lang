@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::framework_routes::{BodyCodec, body_codec};
+use crate::framework_routes::{BodyCodec, body_codec, json_codecs};
 use crate::zpkg::{
     PortableFrameworkRecord, PortableFrameworkValue, PortableRouteParameterBinding,
     PortableSourceRange,
@@ -153,7 +153,13 @@ fn generate_document(
             response.insert("content".into(), serde_json::Value::Object(content));
         }
         let mut responses = BTreeMap::new();
-        responses.insert("200".to_owned(), serde_json::Value::Object(response));
+        let returns_nothing = matches!(
+            &route.target_metadata,
+            PortableFrameworkValue::Record(fields)
+                if matches!(fields.get(2), Some(PortableFrameworkValue::String(name)) if name == "Void")
+        );
+        let success = if returns_nothing { "204" } else { "200" };
+        responses.insert(success.to_owned(), serde_json::Value::Object(response));
         for error in records
             .iter()
             .filter(|record| record.schema == "route_error" && record.target.id == route.target.id)
@@ -184,8 +190,10 @@ fn generate_document(
             .or_default()
             .insert(method, serde_json::Value::Object(operation));
     }
+    // OpenAPI describes the QUERY method from version 3.2 on.
+    let has_query = paths.values().any(|path| path.contains_key("query"));
     let mut document = serde_json::json!({
-        "openapi": "3.1.0",
+        "openapi": if has_query { "3.2.0" } else { "3.1.0" },
         "info": { "title": title, "version": "1.0.0" },
         "paths": paths,
     });
@@ -305,12 +313,15 @@ impl Schemas<'_> {
         Some(schema)
     }
 
-    /// A reference to the schema of a class with a generated codec. A codec
-    /// written by hand can use any JSON form, so its class has no schema.
+    /// A reference to the schema of a class with a generated codec, or of one
+    /// without a codec, whose public fields are its JSON form. A codec written
+    /// by hand can use any form, so its class has no schema.
     fn class_schema(&mut self, name: &str) -> Option<serde_json::Value> {
         let (checked, sources) = self.program?;
         let class = checked.classes.iter().find(|class| class.name == name)?;
-        if !matches!(body_codec(checked, sources, name), Ok(BodyCodec::Generated)) {
+        if !json_codecs(checked, sources, name).is_empty()
+            && !matches!(body_codec(checked, sources, name), Ok(BodyCodec::Generated))
+        {
             return None;
         }
         let reference = serde_json::json!({ "$ref": format!("#/components/schemas/{name}") });
@@ -322,7 +333,11 @@ impl Schemas<'_> {
             .insert(name.to_owned(), serde_json::Value::Null);
         let mut properties = serde_json::Map::new();
         let mut required = Vec::new();
-        for field in class.fields.iter().filter(|field| !field.is_static) {
+        for field in class
+            .fields
+            .iter()
+            .filter(|field| !field.is_static && field.visibility == zirk_ast::Visibility::Public)
+        {
             let schema = self.schema_for(&checked.describe_type(field.ty))?;
             properties.insert(field.name.clone(), schema);
             if field.default.is_none() {
@@ -494,6 +509,19 @@ mod tests {
                 ["schema"]["type"],
             "string"
         );
+    }
+
+    #[test]
+    fn a_query_route_needs_the_version_that_describes_it() {
+        let mut route = route("String");
+        let PortableFrameworkValue::TypedRecord { fields, .. } = &mut route.descriptor else {
+            unreachable!()
+        };
+        fields[0].1 = PortableFrameworkValue::String("QUERY".into());
+        let text = generate(&[route], &[binding("Int32")], "User API").unwrap();
+        let document: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(document["openapi"], "3.2.0");
+        assert!(document["paths"]["/users/{id}"]["query"].is_object());
     }
 
     #[test]
