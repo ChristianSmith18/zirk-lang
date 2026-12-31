@@ -159,6 +159,14 @@ const EXCLUDED: &[(&str, &str)] = &[
         "temporal_monotonic_clock",
         "extern `zirk_rt_datetime_now_local`",
     ),
+    (
+        "classes_named_like_the_library",
+        "extern `zirk_rt_monotonic_nanos`",
+    ),
+    (
+        "local_time_keeps_the_fraction",
+        "extern `zirk_rt_datetime_now_local`",
+    ),
     ("timer_every_stops", "structured concurrency"),
     ("timer_sleep_yields", "timers"),
     ("top_level_branches", "structured concurrency"),

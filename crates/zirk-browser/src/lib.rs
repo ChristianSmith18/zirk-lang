@@ -988,7 +988,7 @@ fn bundled_standard_sources(
         required_packages.insert("net".into());
         required_packages.insert("json".into());
     }
-    if required_packages.contains("system") {
+    if required_packages.contains("system") || required_packages.contains("fs") {
         required_packages.insert("path".into());
     }
     if uses_pipeline {
