@@ -4142,7 +4142,7 @@ mod tests {
                 .new_text
                 .contains("target.error(\"syntax only\")")
         );
-        assert!(decorated_edit.new_text.contains("@Reject fn main"));
+        assert!(decorated_edit.new_text.contains("@Reject\nfn main"));
     }
 
     #[test]
