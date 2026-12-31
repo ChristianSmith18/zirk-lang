@@ -19,4 +19,4 @@
 
 ## 3. Close
 
-- [ ] 3.1 Run the full suite and `openspec validate --strict`.
+- [x] 3.1 Run the full suite and `openspec validate --strict`: all green on macOS arm64 at 7cca9070 on 2026-12-31, 5300 tests.
