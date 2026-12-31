@@ -207,7 +207,7 @@ impl RequestDispatch {
             }
             HandlerDeadline::Reactor => self.run_handler(request, handler, timeout),
         };
-        let response = match answered {
+        let mut response = match answered {
             Ok(response) => response,
             Err(HttpRuntimeError::Timeout) => {
                 self.expired
@@ -218,6 +218,12 @@ impl RequestDispatch {
             Err(error) => return Err(error),
         };
         let response = match &self.accepted {
+            Some(accepted) if is_sent_as_it_is(&response, accepted) => {
+                if response.body.len() >= MINIMUM_COMPRESSIBLE_BODY_BYTES {
+                    append_vary_accept_encoding(&mut response.headers)?;
+                }
+                response
+            }
             Some(accepted) => {
                 crate::network_future::block_on_current(prepare_server_response(response, accepted))
                     .map_err(map_network_future)?
@@ -1203,11 +1209,30 @@ fn decode_buffered_http3_response(
 /// Negotiates and compresses buffered and streamed server representations.
 /// Streaming codecs use bounded queues, and generated handler callbacks remain
 /// on their owning Zirk task.
+/// Bodies shorter than this are not worth encoding.
+const MINIMUM_COMPRESSIBLE_BODY_BYTES: usize = 512;
+
+/// Whether a response is a whole body that neither side wants encoded, which
+/// [`prepare_server_response`] would leave as it is.
+fn is_sent_as_it_is(response: &HttpResponseValues, accepted: &AcceptEncoding) -> bool {
+    response.body_stream.is_none()
+        && response.body_producer.is_none()
+        && response.body.len() <= MAX_HTTP_BUFFERED_BODY_BYTES
+        && accepted.quality(ContentCoding::Identity) > 0
+        && accepted
+            .negotiate(&[
+                ContentCoding::Brotli,
+                ContentCoding::Gzip,
+                ContentCoding::Deflate,
+            ])
+            .is_none()
+        && response.headers.get("content-encoding").is_none()
+}
+
 async fn prepare_server_response(
     mut response: HttpResponseValues,
     accepted: &AcceptEncoding,
 ) -> Result<HttpResponseValues, HttpRuntimeError> {
-    const MINIMUM_COMPRESSIBLE_BODY_BYTES: usize = 512;
     let body_is_streamed = response.body_stream.is_some() || response.body_producer.is_some();
     if !body_is_streamed && response.body.len() > MAX_HTTP_BUFFERED_BODY_BYTES {
         return Ok(simple_response(
@@ -7470,50 +7495,34 @@ impl Drop for RequestCancellationGuard {
     }
 }
 
+/// The task that runs a request's handler, and whether it has to stop. Each
+/// side writes its part and then reads the other's, so one of them, at least,
+/// sees both.
 #[derive(Default)]
 pub(crate) struct RequestTaskCancellation {
-    state: std::sync::Mutex<RequestTaskCancellationState>,
-}
-
-#[derive(Default)]
-struct RequestTaskCancellationState {
-    task: Option<crate::task::TaskId>,
-    cancelled: bool,
+    task: std::sync::OnceLock<crate::task::TaskId>,
+    cancelled: std::sync::atomic::AtomicBool,
 }
 
 impl RequestTaskCancellation {
     pub(crate) fn register(&self, executor: u64, task: crate::task::TaskId) {
-        let cancel_now = {
-            let mut state = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            state.task = Some(task);
-            state.cancelled
-        };
-        if cancel_now {
+        let _ = self.task.set(task);
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+        if self.is_cancelled() {
             let _ = crate::executor::request_external_cancel(executor, task);
         }
     }
 
     pub(crate) fn is_cancelled(&self) -> bool {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .cancelled
+        self.cancelled.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     fn cancel(&self, executor: u64) {
-        let task = {
-            let mut state = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            state.cancelled = true;
-            state.task
-        };
-        if let Some(task) = task {
-            let _ = crate::executor::request_external_cancel(executor, task);
+        self.cancelled
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+        if let Some(task) = self.task.get() {
+            let _ = crate::executor::request_external_cancel(executor, *task);
         }
     }
 }

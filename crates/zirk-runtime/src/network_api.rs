@@ -201,38 +201,36 @@ fn insert_network_handle<T>(registry: &Mutex<HashMap<u64, T>>, handle: u64, valu
 /// fallback prevents abandoned handles from surviving task completion.
 pub(crate) fn close_task_streams(owner: TaskId) {
     crate::network_cause::forget(owner);
-    local_streams()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .retain(|_, entry| entry.owner != owner);
-    local_listeners()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .retain(|_, entry| entry.owner != owner);
-    udp_sockets()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .retain(|_, entry| entry.owner != owner);
-    let mut registry = streams()
+    drop_owned(&LOCAL_STREAMS, |entry| entry.owner == owner);
+    drop_owned(&LOCAL_LISTENERS, |entry| entry.owner == owner);
+    drop_owned(&UDP_SOCKETS, |entry| entry.owner == owner);
+    drop_owned(&STREAMS, |entry| entry.owner == owner);
+    drop_owned(&TLS_STREAMS, |entry| entry.owner == owner);
+    drop_owned(&TLS_SERVER_STREAMS, |entry| entry.owner == owner);
+    drop_owned(&TLS_LISTENERS, |entry| entry.owner == owner);
+    drop_owned(&LISTENERS, |entry| entry.owner == owner);
+}
+
+/// Handles by number, in a table that exists once the program opens the first.
+pub(crate) type Handles<T> = OnceLock<Mutex<HashMap<u64, T>>>;
+
+/// Removes the entries that `owned` accepts and returns them. It runs at the
+/// end of every task, so a table that nobody used costs nothing.
+pub(crate) fn take_owned<T>(handles: &Handles<T>, owned: impl Fn(&T) -> bool) -> Vec<T> {
+    let Some(handles) = handles.get() else {
+        return Vec::new();
+    };
+    let mut handles = handles
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    registry.retain(|_, entry| entry.owner != owner);
-    tls_streams()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .retain(|_, entry| entry.owner != owner);
-    tls_server_streams()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .retain(|_, entry| entry.owner != owner);
-    tls_listeners()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .retain(|_, entry| entry.owner != owner);
-    listeners()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .retain(|_, entry| entry.owner != owner);
+    handles
+        .extract_if(|_, entry| owned(entry))
+        .map(|(_, entry)| entry)
+        .collect()
+}
+
+fn drop_owned<T>(handles: &Handles<T>, owned: impl Fn(&T) -> bool) {
+    drop(take_owned(handles, owned));
 }
 
 fn with_udp_socket<T>(

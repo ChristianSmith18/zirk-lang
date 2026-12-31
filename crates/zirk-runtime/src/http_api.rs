@@ -13,6 +13,7 @@ use std::time::{Instant, SystemTime};
 use zeroize::Zeroizing;
 
 use crate::http_runtime::HttpResponseValues;
+use crate::network_api::take_owned;
 use crate::task::TaskId;
 use sha2::{Digest, Sha256};
 use zirk_runtime_core::http_cache::{CachedHttpResponse, HttpResponseCache};
@@ -777,20 +778,7 @@ pub(crate) fn http_server_control_shutdown_receiver(
 /// Owner-task exit is also a shutdown request. Other tasks can continue to
 /// hold copies of the public value, but its capability is then revoked.
 pub(crate) fn close_task_server_controls(owner: TaskId) {
-    let removed = {
-        let mut controls = http_server_controls()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let handles = controls
-            .iter()
-            .filter_map(|(handle, control)| (control.owner == owner).then_some(*handle))
-            .collect::<Vec<_>>();
-        handles
-            .into_iter()
-            .filter_map(|handle| controls.remove(&handle))
-            .collect::<Vec<_>>()
-    };
-    for control in removed {
+    for control in take_owned(&HTTP_SERVER_CONTROLS, |control| control.owner == owner) {
         control.shutdown.send_replace(true);
     }
 }
@@ -976,20 +964,7 @@ pub(crate) fn take_http_server_producer(handle: u64) -> Result<HttpServerBodyPro
 }
 
 pub(crate) fn close_task_server_producers(owner: TaskId) {
-    let removed = {
-        let mut producers = http_server_producers()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let handles = producers
-            .iter()
-            .filter_map(|(handle, producer)| (producer.owner == owner).then_some(*handle))
-            .collect::<Vec<_>>();
-        handles
-            .into_iter()
-            .filter_map(|handle| producers.remove(&handle))
-            .collect::<Vec<_>>()
-    };
-    for producer in removed {
+    for producer in take_owned(&HTTP_SERVER_PRODUCERS, |producer| producer.owner == owner) {
         if producer.root_handle != 0 {
             crate::zirk_rt_global_root_remove(producer.root_handle);
         }
@@ -1815,10 +1790,7 @@ fn create_http_upload(bytes: &[u8], owner: TaskId) -> Result<u64, ()> {
 }
 
 pub(crate) fn close_task_uploads(owner: TaskId) {
-    http_uploads()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .retain(|_, upload| upload.owner != owner);
+    drop(take_owned(&HTTP_UPLOADS, |upload| upload.owner == owner));
 }
 
 struct OwnedHttpStream {
@@ -1837,14 +1809,8 @@ fn streams() -> &'static Mutex<HashMap<u64, OwnedHttpStream>> {
 /// Drops all response streams left open by a task before its completion is
 /// observable. Dropping the runtime stream aborts its owned connection.
 pub(crate) fn close_task_streams(owner: TaskId) {
-    streams()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .retain(|_, entry| entry.owner != owner);
-    http_websockets()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .retain(|_, entry| entry.owner != owner);
+    drop(take_owned(&STREAMS, |entry| entry.owner == owner));
+    drop(take_owned(&HTTP_WEBSOCKETS, |entry| entry.owner == owner));
 }
 
 /// Closes shareable HTTP clients after every task in their executor has
