@@ -229,7 +229,125 @@ fn resolve_answer(
             }
         }
     };
+    // A subclass with its own codec would write itself in place of the class.
+    if codec == AnswerCodec::Itself
+        && let zirk_sema::Base::Class(id) = element.base
+        && let Some(other) = subclasses(checked, id)
+            .find(|other| !json_codecs(checked, context.sources, &other.name).is_empty())
+    {
+        return Err((
+            format!(
+                "the handler returns `{name}`, {}",
+                shows_more(other, &checked.classes[id as usize])
+            ),
+            "return the subclass, or `HTTPResponse`".to_owned(),
+        ));
+    }
+    if codec == AnswerCodec::Fields {
+        only_declared_fields(checked, context.sources, element).map_err(|cause| {
+            (
+                format!("the handler returns `{name}`, {cause}"),
+                format!(
+                    "say what the client receives: declare `share class {name} implements JSONCodec<{name}>`, or return `HTTPResponse`"
+                ),
+            )
+        })?;
+    }
     Ok(Answer::Json { list, codec })
+}
+
+/// The classes that extend a class, directly or not.
+fn subclasses(
+    checked: &zirk_sema::CheckedProgram,
+    class: u32,
+) -> impl Iterator<Item = &zirk_sema::ClassType> {
+    checked.classes.iter().filter(move |other| {
+        std::iter::successors(other.base, |base| checked.classes[*base as usize].base)
+            .any(|base| base == class)
+    })
+}
+
+fn shows_more(subclass: &zirk_sema::ClassType, class: &zirk_sema::ClassType) -> String {
+    format!(
+        "and `{}`, which extends `{}`, would show more than `{}` declares",
+        subclass.name, class.name, class.name
+    )
+}
+
+/// Checks that writing the public fields of `returned` shows only what its
+/// type declares. `JSON.stringify` writes the object it finds, so a subclass
+/// would add its own fields, and a class with a codec would skip that codec.
+fn only_declared_fields(
+    checked: &zirk_sema::CheckedProgram,
+    sources: &SourceMap,
+    returned: zirk_sema::Type,
+) -> Result<(), String> {
+    let mut pending = vec![returned.base];
+    let mut seen = Vec::new();
+    while let Some(base) = pending.pop() {
+        if seen.contains(&base) {
+            continue;
+        }
+        seen.push(base);
+        let id = match base {
+            zirk_sema::Base::List(id) => {
+                pending.push(checked.list_types[id as usize].base);
+                continue;
+            }
+            zirk_sema::Base::Array(id) => {
+                pending.push(checked.array_types[id as usize].base);
+                continue;
+            }
+            zirk_sema::Base::Contract(_)
+            | zirk_sema::Base::ContractInstance(_)
+            | zirk_sema::Base::Intersection(_)
+            | zirk_sema::Base::Object => {
+                let name = checked.describe_type(zirk_sema::Type::of(base));
+                return Err(format!(
+                    "which has a field of type `{name}` that can hold any class"
+                ));
+            }
+            zirk_sema::Base::Class(id) => id,
+            zirk_sema::Base::Instance(id) => {
+                let instance = &checked.generic_instances[id as usize];
+                pending.extend(instance.args.iter().map(|argument| argument.base));
+                instance.class
+            }
+            _ => continue,
+        };
+        let class = &checked.classes[id as usize];
+        if !json_codecs(checked, sources, &class.name).is_empty() {
+            return Err(format!(
+                "which holds `{}`, and its `JSONCodec` would not be used",
+                class.name
+            ));
+        }
+        let shown = |class: &zirk_sema::ClassType| {
+            class
+                .fields
+                .iter()
+                .filter(|field| {
+                    !field.is_static && field.visibility == zirk_ast::Visibility::Public
+                })
+                .count()
+        };
+        for other in subclasses(checked, id) {
+            if shown(other) > shown(class) || !json_codecs(checked, sources, &other.name).is_empty()
+            {
+                return Err(shows_more(other, class));
+            }
+        }
+        pending.extend(
+            class
+                .fields
+                .iter()
+                .filter(|field| {
+                    !field.is_static && field.visibility == zirk_ast::Visibility::Public
+                })
+                .map(|field| field.ty.base),
+        );
+    }
+    Ok(())
 }
 
 impl Answer {

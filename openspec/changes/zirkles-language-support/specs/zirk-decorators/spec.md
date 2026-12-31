@@ -43,12 +43,17 @@ A route descriptor SHALL accept `QUERY` as its method. The API document SHALL de
 
 ### Requirement: Routes convert the value a handler returns
 
-The generated table SHALL answer a class or a list of a class as JSON with status 200, `String` as text with status 200, `Void` with status 204, and `HTTPResponse` unchanged. Any other type SHALL be a compile-time error at the route.
+The generated table SHALL answer a class or a list of a class as JSON with status 200, `String` as text with status 200, `Void` with status 204, and `HTTPResponse` unchanged. A class SHALL be written by its `JSONCodec` when it has one, and otherwise by its public fields, only when they cannot show more than its type declares. Any other type SHALL be a compile-time error at the route.
 
 #### Scenario: Route that returns a class
 
 - **WHEN** a handler returns `Item`
 - **THEN** the client receives its public fields as JSON
+
+#### Scenario: Subclass with more fields
+
+- **WHEN** a handler returns `User`, which has no codec, and `Admin` extends it with another public field
+- **THEN** compilation fails at the route and asks for a codec or an `HTTPResponse`
 
 ### Requirement: Errors choose their answer
 

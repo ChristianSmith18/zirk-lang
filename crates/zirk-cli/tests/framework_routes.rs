@@ -196,6 +196,32 @@ fn a_returned_class_is_written_by_its_codec() {
 }
 
 #[test]
+fn a_returned_class_cannot_show_more_than_it_declares() {
+    assert_rejected(
+        r#"share class User { construct(public name: String) {} }
+        share class Admin extends User { public token: String; construct() { super("a"); this.token = "t"; } }
+        @Get("/user") share fn user(): User { return Admin(); }"#,
+        "user",
+        "`Admin`, which extends `User`, would show more",
+    );
+    assert_rejected(
+        r#"import { JSONCodec } from std.json;
+        share class Card implements JSONCodec<Card> { construct(public last: String) {} }
+        share class Order { construct(public cards: List<Card>) {} }
+        @Get("/order") share fn order(): Order { return Order([Card("1")]); }"#,
+        "order",
+        "its `JSONCodec` would not be used",
+    );
+    assert_rejected(
+        r#"share contract Owner { name(): String; }
+        share class Pet { public owner: Owner?; construct() { this.owner = null; } }
+        @Get("/pet") share fn pet(): Pet { return Pet(); }"#,
+        "pet",
+        "can hold any class",
+    );
+}
+
+#[test]
 fn an_error_that_is_a_responder_chooses_its_answer() {
     let generated = compile(
         r#"import { HTTPResponder } from std.http;

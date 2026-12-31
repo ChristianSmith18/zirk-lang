@@ -188,6 +188,11 @@ that the handler throws and that implements `HTTPResponder` of `std.http`
 answers with its own `to_response()`; a `route_error` of the route wins over it,
 and any other error is a 500 that tells the client nothing about its cause.
 
+A class without a codec is refused when writing its fields could show more than
+its type declares: a subclass that adds public fields, a field whose class has
+its own `JSONCodec`, or a field typed as a contract. Give the class a codec, or
+return `HTTPResponse`.
+
 A route that a class decorator emits belongs to the public method its `handler`
 names.
 
