@@ -5,8 +5,10 @@
 //! place gives the same answer and this only decides which is faster. Handing
 //! a request over and taking its answer back has a cost, so a route goes
 //! elsewhere once it usually takes well over that cost, and only while other
-//! connections are open: a single one has nobody to share the time with. With
-//! one processor nothing ever does.
+//! connections are open: a single one has nobody to share the time with. For a
+//! route that takes much longer the cost is nothing, and it always goes
+//! elsewhere: the thread of the program could not even see a new connection
+//! until it ended. With one processor nothing ever does.
 
 use std::cell::Cell;
 use std::ffi::c_void;
@@ -22,6 +24,8 @@ const ROUTES: usize = 1024;
 const EVERY: u32 = 32;
 /// Nanoseconds that a route usually takes from which it is handed over.
 const LONG: u64 = 50_000;
+/// From which it is handed over even while no other connection is open.
+const VERY_LONG: u64 = 1_000_000;
 
 /// What [`zirk_rt_route_place`] answers, other than when the function started.
 const UNTIMED: u64 = 0;
@@ -49,6 +53,12 @@ impl Route {
                 .asked
                 .fetch_add(1, Ordering::Relaxed)
                 .is_multiple_of(EVERY)
+    }
+
+    fn is_worth_handing_over(&self, processors: usize, connections: usize) -> bool {
+        processors > 1
+            && self.is_long.load(Ordering::Relaxed)
+            && (connections > 1 || self.usual.load(Ordering::Relaxed) >= VERY_LONG)
     }
 
     fn took(&self, nanoseconds: u64) {
@@ -100,11 +110,11 @@ pub extern "C" fn zirk_rt_route_place(route: u64) -> u64 {
     else {
         return UNTIMED;
     };
-    if crate::network_future::processors() < 2 {
+    let processors = crate::network_future::processors();
+    if processors < 2 {
         return UNTIMED;
     }
-    if route.is_long.load(Ordering::Relaxed)
-        && crate::network_future::open_connections() > 1
+    if route.is_worth_handing_over(processors, crate::network_future::open_connections())
         && crate::executor::in_executor_task()
         && crate::managed_blocking::ROUTE_WORKERS.are_ready()
     {
@@ -211,6 +221,33 @@ mod tests {
             route.took(LONG / 4);
         }
         assert!(!route.is_long.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn a_single_connection_hands_over_only_what_takes_very_long() {
+        let route = route();
+        route.took(LONG * 2);
+        assert!(!route.is_worth_handing_over(2, 1));
+        assert!(route.is_worth_handing_over(2, 2));
+        for _ in 0..100 {
+            route.took(VERY_LONG);
+        }
+        assert!(route.is_worth_handing_over(2, 1));
+    }
+
+    #[test]
+    fn one_processor_never_hands_over() {
+        let route = route();
+        route.took(VERY_LONG * 10);
+        assert!(!route.is_worth_handing_over(1, 100));
+        assert!(route.is_worth_handing_over(2, 100));
+    }
+
+    #[test]
+    fn a_short_route_is_never_handed_over() {
+        let route = route();
+        route.took(LONG / 2);
+        assert!(!route.is_worth_handing_over(64, 100));
     }
 
     #[test]

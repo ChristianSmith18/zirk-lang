@@ -10048,7 +10048,7 @@ fn main(): Void {{
             return text("together");
         }}
         mut turn: Int32 = 0;
-        while turn < 30000 && meetings.load() == before {{ _ = spin(20000); turn = turn + 1; }}
+        while turn < 10000 && meetings.load() == before {{ _ = spin(20000); turn = turn + 1; }}
         _ = inside.fetch_sub(1);
         return text(if meetings.load() == before {{ "alone" }} else {{ "together" }});
     }});

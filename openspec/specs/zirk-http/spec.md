@@ -401,9 +401,10 @@ SHALL return successfully and SHALL NOT enqueue duplicate shutdown work.
 ### Requirement: Long routes run on several processors only when that is safe and faster
 A native server SHALL run a route's function on another thread only when the
 compiler proved the function independent of every other request, and only while
-measurements of that route say that its function takes long, more than one
-connection is open, and the machine has at least two processors. It SHALL need
-no configuration. The response, the errors, the handler deadline, and the
+measurements of that route say that its function takes long and the machine has
+at least two processors. While a single connection is open, it SHALL do so only
+if the function takes so long that handing it over costs nothing by comparison.
+It SHALL need no configuration. The response, the errors, the handler deadline, and the
 cancellation of a request SHALL be the same on either thread. A configured limit
 of handlers SHALL count the ones that run on other threads.
 

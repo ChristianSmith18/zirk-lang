@@ -1113,7 +1113,9 @@ this holds:
   the others on the thread of the program.
 - The function usually takes 50 microseconds or more. The server measures each
   route as it runs, so one that becomes short comes back.
-- The machine has two processors or more, and more than one connection is open.
+- More than one connection is open, or the function usually takes a millisecond
+  or more.
+- The machine has two processors or more.
 
 Every other request is answered on the thread of the program, where a short one
 is faster. Answers, errors, and time limits are the same in both places.
