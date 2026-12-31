@@ -37,6 +37,10 @@ static MANAGED_WORKERS: Workers = Workers {
 /// Most threads that answer requests handed over by the server.
 const MAX_ROUTE_WORKERS: usize = 32;
 
+/// What a task of the server has, so that a function recurses as deep on either
+/// thread, and a little for the frames below it.
+const ROUTE_STACK_BYTES: usize = crate::context::DEFAULT_TASK_STACK_BYTES + (64 << 10);
+
 /// For the requests that the server hands over. They compute until they end,
 /// so sharing their threads with native work would leave it waiting.
 pub(crate) static ROUTE_WORKERS: Workers = Workers {
@@ -45,7 +49,11 @@ pub(crate) static ROUTE_WORKERS: Workers = Workers {
         ManagedBlockingPool::start(
             route_workers(processors(MAX_ROUTE_WORKERS)),
             MAX_QUEUE_CAPACITY,
-            "zirk-route",
+            || {
+                thread::Builder::new()
+                    .name("zirk-route".to_owned())
+                    .stack_size(ROUTE_STACK_BYTES)
+            },
             None,
         )
     },
@@ -521,7 +529,7 @@ impl ManagedBlockingPool {
         Self::start(
             worker_count,
             queue_capacity,
-            "zirk-blocking",
+            || thread::Builder::new().name("zirk-blocking".to_owned()),
             Some(reservation),
         )
     }
@@ -530,7 +538,7 @@ impl ManagedBlockingPool {
     fn start(
         worker_count: usize,
         queue_capacity: usize,
-        name: &str,
+        new_thread: fn() -> thread::Builder,
         worker_reservation: Option<WorkerReservation>,
     ) -> Result<Self, NewPoolError> {
         let shared = Arc::new(Shared {
@@ -544,12 +552,9 @@ impl ManagedBlockingPool {
             queue_capacity,
         });
         let mut workers = Vec::with_capacity(worker_count);
-        for index in 0..worker_count {
+        for _ in 0..worker_count {
             let worker_shared = Arc::clone(&shared);
-            match thread::Builder::new()
-                .name(format!("{name}-{index}"))
-                .spawn(move || worker_loop(worker_shared))
-            {
+            match new_thread().spawn(move || worker_loop(worker_shared)) {
                 Ok(worker) => workers.push(worker),
                 Err(error) => {
                     {
