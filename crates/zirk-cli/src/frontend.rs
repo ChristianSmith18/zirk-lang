@@ -3035,6 +3035,9 @@ fn program_serves_modules(
 /// The class of `std.http` that gives the routes of a module, and the function
 /// it calls, which is replaced by a generated one.
 const MODULE_ROUTES: &str = "HTTPModuleRoutes";
+/// The names whose presence anywhere in a file, even in a comment, changes the
+/// program.
+pub(crate) const NAMES_LOOKED_UP_IN_TEXT: [&str; 2] = [MODULE_ROUTES, FRAMEWORK_ROUTE_FACTORY];
 const MODULE_ROUTES_FACTORY: &str = "_zirk_http_module_routes";
 
 pub(crate) fn module_routes_placeholder<'a>(

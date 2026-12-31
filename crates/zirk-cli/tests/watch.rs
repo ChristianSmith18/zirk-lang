@@ -18,11 +18,18 @@ struct Session {
 
 impl Session {
     fn start(name: &str, program: &str) -> Self {
+        Self::start_with(name, program, None)
+    }
+
+    fn start_with(name: &str, program: &str, manifest: Option<&str>) -> Self {
         let directory =
             std::env::temp_dir().join(format!("zirk-watch-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&directory);
         std::fs::create_dir_all(&directory).expect("create");
         std::fs::write(directory.join("program.zrk"), program).expect("write");
+        if let Some(manifest) = manifest {
+            std::fs::write(directory.join(".zkinit"), manifest).expect("write");
+        }
         let mut child = Command::new(env!("CARGO_BIN_EXE_zirk"))
             .args(["watch", "program.zrk"])
             .current_dir(&directory)
@@ -129,6 +136,28 @@ fn saving_the_same_text_builds_nothing() {
     session.write(&says("second"));
     let seen = session.wait_for("second");
     assert!(!seen.iter().any(|line| line == "first"), "{seen:#?}");
+    session.interrupt();
+}
+
+#[test]
+fn a_comment_leaves_the_program_running() {
+    let program = says("first");
+    let mut session = Session::start("comment", &program);
+    session.wait_for("the program ended");
+    // A script without a project is identified by its whole text.
+    session.write(&format!("{program}// a comment\n"));
+    session.wait_for("the program ended");
+    session.interrupt();
+
+    let manifest = "project { name: \"comment\"; version: \"0.1.0\"; type: application; \
+                    entry: \"program.zrk\"; }\n";
+    let mut session = Session::start_with("comment-project", &program, Some(manifest));
+    session.wait_for("the program ended");
+    session.write(&format!("{program}// a comment\n"));
+    let seen = session.wait_for("nothing to build");
+    assert!(!seen.iter().any(|line| line == "first"), "{seen:#?}");
+    session.write(&format!("// a comment\n{}", says("second")));
+    session.wait_for("second");
     session.interrupt();
 }
 

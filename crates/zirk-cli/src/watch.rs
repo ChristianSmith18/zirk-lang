@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use zirk_diagnostics::Color;
+use zirk_diagnostics::{Color, DiagnosticSink, SourceFile};
 use zirk_runtime_core::display::escape_display;
 
 use crate::project::{self, Capability, ProjectManifest};
@@ -272,6 +272,34 @@ impl Stamp {
 struct Seen {
     stamp: Option<Stamp>,
     content: Option<Input>,
+    /// The text of a source that is in the program that runs.
+    text: Option<String>,
+}
+
+/// Whether two texts of a source make the same program: only their comments
+/// differ, and every other thing is at the same line and column, since the
+/// errors of a program show where they happened.
+fn same_code(before: &str, now: &str) -> bool {
+    let code = |text: &str| {
+        let source = SourceFile::new("", text);
+        let mut sink = DiagnosticSink::new();
+        let mut tokens = zirk_lexer::tokenize(&source, &mut sink);
+        // The end of the file is nowhere in the program.
+        tokens.pop();
+        sink.is_empty().then(|| {
+            tokens
+                .iter()
+                .map(|token| {
+                    let place = source.line_column(token.span.start);
+                    (place, source.slice(token.span).to_owned())
+                })
+                .collect::<Vec<_>>()
+        })
+    };
+    frontend::NAMES_LOOKED_UP_IN_TEXT
+        .iter()
+        .all(|name| before.contains(name) == now.contains(name))
+        && code(before).is_some_and(|before| Some(before) == code(now))
 }
 
 /// The files whose change makes another build.
@@ -321,7 +349,14 @@ impl Files {
         // The stamp goes first: a change in between is seen later.
         let stamp = Stamp::of(&path);
         let content = Input::read(&path);
-        self.seen.insert(path, Seen { stamp, content });
+        self.seen.insert(
+            path,
+            Seen {
+                stamp,
+                content,
+                text: None,
+            },
+        );
     }
 
     fn lockfile(&self) -> PathBuf {
@@ -343,10 +378,43 @@ impl Files {
         }
         for input in inputs {
             let path = input.path().to_path_buf();
-            let stamp = Stamp::of(&path).filter(|_| input.is_current());
-            let content = Some(input.clone());
-            self.seen.insert(path, Seen { stamp, content });
+            let stamp = Stamp::of(&path);
+            let current = Input::read_with_content(&path).filter(|(content, _)| content == input);
+            // A package is identified by its files, comments included.
+            let ours = project::discover(&path).as_ref() == Some(&self.manifest);
+            let seen = Seen {
+                stamp: stamp.filter(|_| current.is_some()),
+                content: Some(input.clone()),
+                text: current
+                    .filter(|_| ours)
+                    .and_then(|(_, bytes)| String::from_utf8(bytes).ok()),
+            };
+            self.seen.insert(path, seen);
         }
+    }
+
+    /// Whether the change of `path` leaves the program that runs as it is.
+    /// From then on the file counts as it is now.
+    fn only_comments(&mut self, path: &Path) -> bool {
+        let Some(seen) = self.seen.get_mut(path) else {
+            return false;
+        };
+        let stamp = Stamp::of(path);
+        let Some((content, bytes)) = Input::read_with_content(path) else {
+            return false;
+        };
+        let (Some(before), Ok(now)) = (&seen.text, String::from_utf8(bytes)) else {
+            return false;
+        };
+        if !same_code(before, &now) {
+            return false;
+        }
+        *seen = Seen {
+            stamp,
+            content: Some(content),
+            text: Some(now),
+        };
+        true
     }
 
     /// The files that are not as they were.
@@ -417,6 +485,13 @@ impl Files {
                     }
                     last = now;
                 }
+                if interruptions.count() == 0 && self.only_comments(&file) {
+                    say(&format!(
+                        "only comments changed in {}, nothing to build",
+                        shown(&file)
+                    ));
+                    continue;
+                }
                 return Some(file);
             }
             std::thread::sleep(LOOK_EVERY);
@@ -454,5 +529,35 @@ fn sources_within(root: &Path, paths: &mut Vec<PathBuf>) {
                 paths.push(entry.path());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_comment_that_moves_nothing_leaves_the_same_code() {
+        let before = "fn main(): Void {} // one\nmain();\n";
+        for same in [
+            "fn main(): Void {} // another\nmain();\n",
+            "fn main(): Void {}\nmain();\n",
+            "fn main(): Void {} // one\nmain(); // two\n// three\n",
+        ] {
+            assert!(same_code(before, same), "{same}");
+        }
+        for other in [
+            // Errors would show another line, or another column.
+            "// one\nfn main(): Void {}\nmain();\n",
+            "/* one */ fn main(): Void {}\nmain();\n",
+            "fn main(): Void {} // one\n",
+            "fn main(): Void {} // one\nMain();\n",
+            "fn main(): Void {} /* one\nmain();\n",
+            "fn main(): Void {} // HTTPModuleRoutes\nmain();\n",
+        ] {
+            assert!(!same_code(before, other), "{other}");
+        }
+        assert!(!same_code("a(\"// x\");", "a(\"// y\");"));
+        assert!(!same_code("a(\"${b /* x */}\");", "a(\"${b /* y */}\");"));
     }
 }

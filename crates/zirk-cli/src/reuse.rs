@@ -93,17 +93,28 @@ impl Input {
     }
 
     pub(crate) fn read(path: &Path) -> Option<Self> {
+        Self::read_with_content(path).map(|(input, _)| input)
+    }
+
+    /// The content is empty when there is no file.
+    pub(crate) fn read_with_content(path: &Path) -> Option<(Self, Vec<u8>)> {
         match std::fs::read(path) {
-            Ok(bytes) => Some(Self {
-                path: path.to_path_buf(),
-                canonical: path.canonicalize().ok()?,
-                digest: Some(digest(&bytes)),
-            }),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(Self {
-                path: path.to_path_buf(),
-                canonical: path.to_path_buf(),
-                digest: None,
-            }),
+            Ok(bytes) => Some((
+                Self {
+                    path: path.to_path_buf(),
+                    canonical: path.canonicalize().ok()?,
+                    digest: Some(digest(&bytes)),
+                },
+                bytes,
+            )),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some((
+                Self {
+                    path: path.to_path_buf(),
+                    canonical: path.to_path_buf(),
+                    digest: None,
+                },
+                Vec::new(),
+            )),
             Err(_) => None,
         }
     }
