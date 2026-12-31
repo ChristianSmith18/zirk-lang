@@ -14,4 +14,4 @@
 
 ## 3. Close
 
-- [ ] 3.1 Run the full suite and `openspec validate --strict`.
+- [x] 3.1 Run the full suite and `openspec validate --strict`.
