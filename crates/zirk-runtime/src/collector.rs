@@ -486,8 +486,8 @@ thread_local! {
 /// executor.
 mod heap {
     use std::cell::RefCell;
-    use std::sync::Mutex;
     use std::sync::atomic::{AtomicPtr, Ordering};
+    use std::sync::{Mutex, MutexGuard};
 
     pub(super) struct HeapState {
         /// Bytes charged to live slots and large objects — compared against
@@ -599,6 +599,25 @@ mod heap {
     /// Runs `f` against whichever heap is current: the published executor heap
     /// if this thread is in the executor's world, else this thread's bootstrap
     /// heap.
+    /// How often a thread asks for a held heap before it sleeps.
+    const TRIES: usize = 500;
+
+    /// Locks the heap, trying for a moment before the thread sleeps: it is held
+    /// for less time than a thread takes to sleep and wake up.
+    #[inline]
+    fn lock_soon(state: &Mutex<HeapState>) -> MutexGuard<'_, HeapState> {
+        if let Ok(held) = state.try_lock() {
+            return held;
+        }
+        for _ in 0..TRIES {
+            std::hint::spin_loop();
+            if let Ok(held) = state.try_lock() {
+                return held;
+            }
+        }
+        state.lock().unwrap()
+    }
+
     pub(super) fn with_heap<R>(f: impl FnOnce(&mut HeapState) -> R) -> R {
         if in_executor_world() {
             let published = PUBLISHED_HEAP.load(Ordering::Acquire);
@@ -611,7 +630,7 @@ mod heap {
             // `IN_EXECUTOR_WORLD` set while that run is in progress. Concurrent
             // access is serialized by the inner `Mutex`.
             let heap: &PublishedHeap = unsafe { &*published };
-            f(&mut heap.state.lock().unwrap())
+            f(&mut lock_soon(&heap.state))
         } else {
             BOOTSTRAP_HEAP.with(|h| f(&mut h.borrow_mut()))
         }
@@ -1586,10 +1605,13 @@ fn on_executor_thread() -> bool {
 /// collecting inline: every participant must be quiescent and its roots
 /// published before mark/sweep begins.
 pub(crate) fn maybe_collect(incoming: usize) {
-    let over_threshold = with_heap(|heap| heap.live_bytes + incoming > heap.threshold);
-    if !over_threshold {
-        return;
+    if with_heap(|heap| heap.live_bytes + incoming > heap.threshold) {
+        collect_or_wait();
     }
+}
+
+/// Collects now, or takes part in a collection with the other threads.
+fn collect_or_wait() {
     if executor_has_concurrent_mutators() {
         stw::request_collection();
         crate::executor::notify_pool_event();
@@ -1717,11 +1739,22 @@ fn refill(class: usize) {
         MUTATOR_ID.get().is_none_or(|id| !stw::is_quiescent(id)),
         "a mutator allocated while blocked"
     );
-    maybe_collect(blocks::CLASS_SIZES[class]);
-    with_heap(|heap| {
+    let take = |heap: &mut heap::HeapState| {
         let budget = heap.threshold.saturating_sub(heap.live_bytes);
         heap.live_bytes += blocks::take_run(&mut heap.space, class, budget, MUTATOR_ID.get());
+    };
+    // Threads that allocate at once meet at this lock, so it is taken once.
+    let taken = with_heap(|heap| {
+        let fits = heap.live_bytes + blocks::CLASS_SIZES[class] <= heap.threshold;
+        if fits {
+            take(heap);
+        }
+        fits
     });
+    if !taken {
+        collect_or_wait();
+        with_heap(take);
+    }
 }
 
 /// Stores a fresh object's descriptor, recording the teardown that objects of
@@ -1734,7 +1767,12 @@ fn refill(class: usize) {
 pub(crate) unsafe fn set_descriptor(object: *mut c_void, descriptor: *mut c_void) {
     unsafe { *(object as *mut *mut c_void) = descriptor };
     if owes_teardown(descriptor) {
-        with_heap(|heap| heap.space.set_teardown(object as usize));
+        // SAFETY: the thread that has just allocated the object is running.
+        let noted = heap::published_id()
+            .is_some_and(|heap| unsafe { blocks::set_small_teardown(heap, object as usize) });
+        if !noted {
+            with_heap(|heap| heap.space.set_teardown(object as usize));
+        }
     }
 }
 

@@ -541,6 +541,7 @@ fn listen<T: Send + 'static>(
                     reuse: true,
                     max_connections,
                     max_handlers: 4,
+                    counts_elsewhere: true,
                     header_timeout: BOUND,
                     drain_timeout: BOUND,
                     server: ServerLimits::default(),

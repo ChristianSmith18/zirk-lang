@@ -1532,8 +1532,12 @@ pub struct CheckedProgram {
     /// `may_suspend == true`; consumers must never treat it as non-suspending.
     pub suspend_summaries: HashMap<Span, EffectSummary>,
     /// The functions that answer HTTP requests, and what keeps each one from
-    /// running for several requests at once. It informs and changes nothing.
+    /// running for several requests at once.
     pub http_routes: Vec<HttpRoute>,
+    /// The functions that a server may run on other threads, by where the
+    /// program gives them, with the number of the route. Empty unless whoever
+    /// lowers the program calls [`CheckedProgram::share_independent_routes`].
+    pub shared_routes: HashMap<Span, u64>,
     /// Compiler-bundled standard-stream implementation modules, keyed by
     /// their source file. Lowering uses this only to give their generated
     /// functions collision-free internal symbols and to select their private
@@ -1959,6 +1963,16 @@ struct Shapes {
 }
 
 impl CheckedProgram {
+    /// Lets the server run the independent routes on several threads. Only for
+    /// a target with threads: elsewhere every route runs as it is written.
+    pub fn share_independent_routes(&mut self) {
+        self.shared_routes = (self.http_routes.iter())
+            .filter(|route| route.obstacles.is_empty())
+            .filter_map(|route| route.handler)
+            .zip(0..)
+            .collect();
+    }
+
     /// Whether two types are the same but for the lengths of `T[n]` anywhere
     /// in them, which makes no difference to how a value is laid out.
     pub fn same_shape(&self, left: Type, right: Type) -> bool {
@@ -5954,6 +5968,7 @@ impl<'a> Checker<'a> {
             pattern_singletons: self.pattern_singletons,
             suspend_summaries,
             http_routes,
+            shared_routes: HashMap::new(),
             standard_stream_source_modules: self.standard_stream_source_modules,
             native_stringifiable: self.native_stringifiable,
             enums: self.enums,

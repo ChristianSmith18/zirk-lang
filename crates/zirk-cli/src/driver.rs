@@ -89,7 +89,7 @@ fn compile_internal(
 
     let Some(crate::frontend::FrontendResult {
         program,
-        checked,
+        mut checked,
         sources,
         module_roots,
         project,
@@ -98,6 +98,7 @@ fn compile_internal(
     else {
         return Compilation::failed(sink);
     };
+    checked.share_independent_routes();
 
     let mut ir = zirk_ir::lower(&program, &checked);
     let mut portable_packages = match load_portable_package_links(&module_roots) {

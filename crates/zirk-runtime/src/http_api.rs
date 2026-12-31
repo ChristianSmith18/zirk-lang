@@ -986,7 +986,8 @@ pub struct HttpServerServeHttp3Out {
 
 /// Serves the connections of an owner-task listener concurrently until the
 /// admission bound, the optional shutdown control or an accept failure. A zero
-/// `control_handle` means the call has no shutdown control.
+/// `control_handle` means the call has no shutdown control, and a zero
+/// `max_handlers` the default one, which the program did not choose.
 ///
 /// # Safety
 /// `out` must point to writable storage and a non-null callback must satisfy
@@ -1011,7 +1012,7 @@ pub unsafe extern "C-unwind" fn zirk_http_server_serve_listener(
     let result = (|| {
         let callback = callback.ok_or(HttpRuntimeError::Protocol)?;
         if !(1..=256).contains(&max_connections)
-            || !(1..=64).contains(&max_handlers)
+            || max_handlers > 64
             || !(1..=3_600_000).contains(&header_timeout_ms)
             || drain_timeout_ms > 3_600_000
         {
@@ -1023,7 +1024,11 @@ pub unsafe extern "C-unwind" fn zirk_http_server_serve_listener(
             // ones have a control, no bound, or both.
             reuse: control_handle != 0 || max_accepted == u64::MAX,
             max_connections: max_connections as usize,
-            max_handlers: max_handlers as usize,
+            max_handlers: match max_handlers {
+                0 => crate::http_serve::DEFAULT_HANDLERS,
+                chosen => chosen as usize,
+            },
+            counts_elsewhere: max_handlers != 0,
             header_timeout: std::time::Duration::from_millis(header_timeout_ms),
             drain_timeout: std::time::Duration::from_millis(drain_timeout_ms),
             server: server_limits,

@@ -17,6 +17,7 @@ mod compound;
 #[path = "lower_equality.rs"]
 mod equality;
 mod instantiate;
+mod routes;
 mod temporal_library;
 mod unions;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque, hash_map::DefaultHasher};
@@ -13016,6 +13017,7 @@ impl<'a> FunctionLowering<'a> {
     fn lower_expr(&mut self, expr: &ast::Expr) -> Operand {
         let value = self.lower_expr_as_written(expr);
         let value = self.read_as_member_view(value, expr.span());
+        let value = self.share_route(value, expr.span());
         if let Some(&fit) = self.checked.array_fits.get(&expr.span()) {
             return self.lower_array_fit(value, fit, expr.span());
         }
@@ -44840,6 +44842,11 @@ impl<'a> FunctionLowering<'a> {
     fn lower_thread_run_call(&mut self, call: &ast::CallExpr, span: Span) -> Operand {
         let arg = call.args.first().expect("sema validates Thread.run arity");
         let callable = self.lower_expr(&arg.value);
+        self.lower_thread_run(callable, span)
+    }
+
+    /// Runs `callable`, which takes nothing, on another thread and waits for it.
+    fn lower_thread_run(&mut self, callable: Operand, span: Span) -> Operand {
         let callable_ty = self.type_of_operand(callable);
         let IrType::Callable(layout_id) = callable_ty else {
             return self.emit(InstKind::Undefined, IrType::Void, span);

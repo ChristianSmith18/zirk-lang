@@ -8,9 +8,11 @@
 //! connection can reach them.
 
 use crate::http_reuse::{Budget, Phase, Reuse};
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use zirk_runtime_core::http_values::HttpRequestValues;
 
@@ -26,6 +28,9 @@ use crate::task::TaskId;
 const POLL: Duration = Duration::from_millis(2);
 /// Wait before accepting again when descriptors or buffers are exhausted.
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
+
+/// Handlers running at the same time in a server that does not say how many.
+pub(crate) const DEFAULT_HANDLERS: usize = 4;
 
 /// A listener the serving loop can admit connections from.
 pub(crate) enum Listener {
@@ -49,6 +54,8 @@ pub(crate) struct Limits {
     pub max_connections: usize,
     /// Handlers running at the same time.
     pub max_handlers: usize,
+    /// Whether that includes the ones that run on other threads.
+    pub counts_elsewhere: bool,
     /// Time a peer has to finish the handshake and send its request headers.
     pub header_timeout: Duration,
     /// Time admitted requests get after a shutdown request.
@@ -118,26 +125,60 @@ fn reap(tasks: &mut Vec<TaskId>) {
     });
 }
 
-struct HandlerSlot(Arc<AtomicUsize>);
+thread_local! {
+    /// The place of the last handler that started, with its task, for a server
+    /// that does not count the handlers that run on other threads.
+    static LAST_SLOT: RefCell<Option<(TaskId, Rc<HandlerSlot>)>> = const { RefCell::new(None) };
+}
+
+/// The place of a running handler among those that may run at the same time.
+struct HandlerSlot(Cell<Option<OwnedSemaphorePermit>>);
 
 impl HandlerSlot {
-    /// Waits cooperatively until fewer than `limit` handlers are running.
-    fn acquire(running: &Arc<AtomicUsize>, limit: usize) -> Option<Self> {
-        while running.load(Ordering::Acquire) >= limit {
-            if crate::executor::current_task_cancel_requested() {
-                return None;
+    /// Waits for a place, in order of arrival. `None` once the task is asked
+    /// to cancel.
+    fn acquire(places: &Arc<Semaphore>) -> Option<Self> {
+        let place = match Arc::clone(places).try_acquire_owned() {
+            Ok(place) => place,
+            Err(_) => {
+                let place = Arc::clone(places).acquire_owned();
+                crate::network_future::block_on_current(place).ok()?.ok()?
             }
-            crate::executor::sleep(POLL.as_nanos() as i64);
+        };
+        Some(Self(Cell::new(Some(place))))
+    }
+
+    /// Runs `handler` in this place, which it leaves early if it goes to
+    /// another thread.
+    fn run_leaving<T>(self, handler: impl FnOnce() -> T) -> T {
+        /// However the handler ends, a cancellation included.
+        struct Leave(TaskId, Rc<HandlerSlot>);
+
+        impl Drop for Leave {
+            fn drop(&mut self) {
+                self.1.0.take();
+                LAST_SLOT.with_borrow_mut(|last| last.take_if(|(owner, _)| *owner == self.0));
+            }
         }
-        running.fetch_add(1, Ordering::AcqRel);
-        Some(Self(Arc::clone(running)))
+
+        let task = crate::executor::current_task();
+        let slot = Rc::new(self);
+        LAST_SLOT.set(Some((task, Rc::clone(&slot))));
+        let _leave = Leave(task, slot);
+        handler()
     }
 }
 
-impl Drop for HandlerSlot {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
-    }
+/// The handler of the current task goes to another thread, so another one can
+/// start on this one.
+pub(crate) fn leave_handler_slot() {
+    LAST_SLOT.with_borrow(|last| {
+        if let Some((owner, slot)) = last
+            && *owner == crate::executor::current_task()
+        {
+            slot.0.take();
+        }
+    });
 }
 
 /// Admits and serves connections until the admission bound, a shutdown request
@@ -153,7 +194,7 @@ pub(crate) fn serve_listener<H>(
 where
     H: Fn(HttpRequestValues) -> HttpResponseValues + Clone + Send + 'static,
 {
-    let running = Arc::new(AtomicUsize::new(0));
+    let places = Arc::new(Semaphore::new(limits.max_handlers));
     let mut tasks = Vec::new();
     let budget = Budget::new(limits.max_accepted);
     let (phase, phase_updates) = tokio::sync::watch::channel(Phase::Open);
@@ -217,18 +258,16 @@ where
             }
         };
         let handler = handler.clone();
-        let running = Arc::clone(&running);
-        let max_handlers = limits.max_handlers;
+        let places = Arc::clone(&places);
+        let counts_elsewhere = limits.counts_elsewhere;
         let header_timeout = limits.header_timeout;
         let server = limits.server;
         let reuse = reuse.clone();
         // At executor task capacity the connection is dropped, which closes it.
         if let Ok(task) = crate::executor::try_spawn(move || {
-            let gated = move |request: HttpRequestValues| match HandlerSlot::acquire(
-                &running,
-                max_handlers,
-            ) {
-                Some(_slot) => handler(request),
+            let gated = move |request: HttpRequestValues| match HandlerSlot::acquire(&places) {
+                Some(_slot) if counts_elsewhere => handler(request),
+                Some(slot) => slot.run_leaving(|| handler(request)),
                 None => handler_expired(),
             };
             // A failure belongs to this connection: its peer has already been
@@ -328,6 +367,7 @@ mod tests {
     use std::cell::RefCell;
     use std::collections::VecDeque;
     use std::io::{Read, Write};
+    use std::sync::atomic::Ordering;
 
     enum Step {
         Fail(AcceptError),
@@ -398,6 +438,7 @@ mod tests {
                         reuse: false,
                         max_connections: 4,
                         max_handlers: 4,
+                        counts_elsewhere: true,
                         header_timeout: Duration::from_secs(5),
                         drain_timeout: Duration::from_secs(5),
                         server: ServerLimits::default(),
@@ -427,8 +468,7 @@ mod tests {
                 let refused = Arc::new(std::sync::atomic::AtomicBool::new(false));
                 let report = Arc::clone(&refused);
                 let waiter = crate::executor::spawn(move || {
-                    let running = Arc::new(AtomicUsize::new(1));
-                    let slot = HandlerSlot::acquire(&running, 1);
+                    let slot = HandlerSlot::acquire(&Arc::new(Semaphore::new(0)));
                     report.store(slot.is_none(), Ordering::SeqCst);
                     0
                 });

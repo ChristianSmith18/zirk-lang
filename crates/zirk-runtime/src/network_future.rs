@@ -387,7 +387,7 @@ fn new_reactor(name: &str) -> std::io::Result<tokio::runtime::Runtime> {
         .build()
 }
 
-fn processors() -> usize {
+pub(crate) fn processors() -> usize {
     static PROCESSORS: OnceLock<usize> = OnceLock::new();
     *PROCESSORS.get_or_init(|| std::thread::available_parallelism().map_or(1, usize::from))
 }
@@ -410,6 +410,15 @@ fn second_runtime() -> Option<&'static tokio::runtime::Runtime> {
 
 /// Connections that each reactor serves.
 static SERVED: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
+
+/// Server connections open now.
+pub(crate) fn open_connections() -> usize {
+    SERVED
+        .iter()
+        .map(|served| served.load(Ordering::Relaxed))
+        .sum()
+}
+
 /// Whether the first reactor has more connections than the thread of the
 /// program serves by itself faster than with help.
 static CROWDED: AtomicBool = AtomicBool::new(false);
@@ -450,10 +459,7 @@ impl ConnectionPlace {
     }
 
     fn count() {
-        let served = SERVED
-            .iter()
-            .map(|served| served.load(Ordering::Relaxed))
-            .sum();
+        let served = open_connections();
         let before = CROWDED.load(Ordering::Relaxed);
         let now = match processors() {
             1 => false,

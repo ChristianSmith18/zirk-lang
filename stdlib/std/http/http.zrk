@@ -4141,6 +4141,7 @@ share class HTTPServer {
         };
     }
 
+    // Zero handler tasks stand for the default number.
     // Serves a bounded number of accepted connections on one listener,
     // concurrently and with the default HTTPServerOptions bounds. Returns once
     // they have all finished; a connection that fails counts as one of them.
@@ -4156,7 +4157,7 @@ share class HTTPServer {
             0,
             max_requests,
             128,
-            4,
+            0,
             10000,
             30000,
             (request: HTTPRequest): HTTPResponse =>
@@ -4177,7 +4178,7 @@ share class HTTPServer {
             0,
             max_requests,
             128,
-            4,
+            0,
             10000,
             30000,
             (request: HTTPRequest): HTTPResponse =>

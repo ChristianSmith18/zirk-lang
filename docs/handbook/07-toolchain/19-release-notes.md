@@ -106,6 +106,9 @@ Commands and permissions:
 
 ### Added
 
+- An HTTP server answers the routes that take long on several processors, when the
+  compiler proved that they do not depend on each other. `zirk info FILE --routes`
+  tells which ones may.
 - `std.process`, `std.sync`, `std.system`, `std.testing` with `zirk test` and
   `zirk bench`, and type identity in `std.reflect`.
 - Printing a URL, an HTTP request, or a response leaves out its query values,

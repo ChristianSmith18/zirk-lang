@@ -398,6 +398,27 @@ SHALL return successfully and SHALL NOT enqueue duplicate shutdown work.
 - **WHEN** a handler runs CPU-only code past its deadline
 - **THEN** the runtime requests cancellation and reports that completion awaits a cancellation safe point rather than claiming hard preemption
 
+### Requirement: Long routes run on several processors only when that is safe and faster
+A native server SHALL run a route's function on another thread only when the
+compiler proved the function independent of every other request, and only while
+measurements of that route say that its function takes long, more than one
+connection is open, and the machine has at least two processors. It SHALL need
+no configuration. The response, the errors, the handler deadline, and the
+cancellation of a request SHALL be the same on either thread. A configured limit
+of handlers SHALL count the ones that run on other threads.
+
+#### Scenario: Two requests to a long independent route
+- **WHEN** two connections ask at once for an independent route that usually takes long, on a machine with two processors
+- **THEN** both functions run at the same time and the thread of the program goes on admitting requests
+
+#### Scenario: A short or dependent route
+- **WHEN** a route usually answers within microseconds, or its function changes or reads a value that another request changes
+- **THEN** the server runs it on the thread of the program
+
+#### Scenario: One processor
+- **WHEN** the program may use one processor
+- **THEN** no request is handed to another thread
+
 ### Requirement: WebSocket supports the negotiated HTTP/3 bootstrap
 
 The existing WebSocket API SHALL support WebSocket over HTTP/3 using the HTTP/3 extended CONNECT mechanism defined by [RFC 9220](https://www.rfc-editor.org/rfc/rfc9220.html) when the peer and runtime negotiate the required capability. Origin, subprotocol, message size, close handshake, network permissions, and task ownership SHALL remain equivalent to the existing HTTP/1.1 and HTTP/2 APIs. Unsupported peers SHALL fail or use an explicitly allowed lower HTTP version without weakening origin checks.

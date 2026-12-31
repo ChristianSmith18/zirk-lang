@@ -29,7 +29,7 @@ columns counted in Unicode characters.
 | --- | --- |
 | `zirk info FILE:LINE:COLUMN` | The symbol at a position: kind, type, signature, documentation, and definition |
 | `zirk info FILE:LINE:COLUMN --references` | The same, plus its references in the loaded program |
-| `zirk info FILE --routes` | Which HTTP routes could run on several threads, and what keeps each of the others on one |
+| `zirk info FILE --routes` | Which HTTP routes may run on several threads, and what keeps each of the others on one |
 | `zirk api TARGET [NAME]` | The public API of a source file, a project directory, or a standard-library package such as `std.path`; `NAME` keeps one declaration and its members |
 
 Add `--json` for one JSON object on standard output. The line and column of
@@ -111,17 +111,18 @@ defined at /project/geometry.zrk:2:10
 }
 ```
 
-`--routes` only informs: every handler still runs on the thread of the program.
-A route could run on several threads when everything it does is known to the
+A route may run on several threads when everything it does is known to the
 compiler, needs no console, file, connection, task, or lock, and touches no
 shared value that the program changes. When the compiler cannot tell, it says
-that the route needs one thread. A file with errors gives no answer.
+that the route needs one thread. A file with errors gives no answer. Whether a
+server sends a route to other threads also depends on [how long it takes to
+answer](../04-standard-library/12-std-http.md#routes-on-several-threads).
 
 ```text
-Get /health (/project/server.zrk:20:9): could run on several threads
+Get /health (/project/server.zrk:20:9): may run on several threads
 Get /visit (/project/server.zrk:21:9): needs one thread
   /project/server.zrk:21:145: it changes `visits`, which other requests share
-Zirk still runs every route on one thread; this only informs.
+A server sends a route that may to other threads only while it takes long to answer.
 ```
 
 <!-- example: zirk api geometry.zrk -->

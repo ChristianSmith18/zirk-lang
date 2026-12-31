@@ -1325,7 +1325,7 @@ fn readable_routes(answer: &RoutesAnswer) -> String {
     let mut output = String::new();
     for route in &answer.routes {
         let verdict = if route.independent {
-            "could run on several threads"
+            "may run on several threads"
         } else {
             "needs one thread"
         };
@@ -1343,7 +1343,9 @@ fn readable_routes(answer: &RoutesAnswer) -> String {
             output.push_str(&format!("  {at}{}\n", shown(&obstacle.reason)));
         }
     }
-    output.push_str("Zirk still runs every route on one thread; this only informs.\n");
+    output.push_str(
+        "A server sends a route that may to other threads only while it takes long to answer.\n",
+    );
     output
 }
 
