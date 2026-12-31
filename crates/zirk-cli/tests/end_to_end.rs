@@ -24970,7 +24970,7 @@ main();
             .output()
             .expect("run the compiler");
         assert!(output.status.success(), "{output:?}");
-        String::from_utf8_lossy(&output.stdout).into_owned()
+        normalize(&String::from_utf8_lossy(&output.stdout))
     };
     let checked = run(&[]);
     assert_eq!(checked.lines().count(), 20 * 6 * 6 * 2 + 6 + 1, "{checked}");
