@@ -508,10 +508,10 @@ main();
         let (passed, text) = check(from, application);
         assert!(passed, "{from}: {text}");
         for expected in [
-            "Guards on show guards=@,LoginGuard,OpenGuard;acme.app;acme.trace",
-            "Only on list guard=LoginGuard@acme.app others=@,OpenGuard;acme.trace",
+            "Guards on show guards=@,LoginGuard,OpenGuard;local;acme.trace",
+            "Only on list guard=LoginGuard@local others=@,OpenGuard;acme.trace",
             "Only on plain guard=OpenGuard@acme.trace others=@",
-            "own LoginGuard of acme.app",
+            "own LoginGuard of local",
             "own OpenGuard of acme.trace",
         ] {
             assert!(text.contains(expected), "{from}, {expected}: {text}");
