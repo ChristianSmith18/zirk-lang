@@ -41,12 +41,19 @@ pub(super) fn attach(
         } else if parameters {
             visible.extend(callable_parameters(program, group.target_span));
         }
+        // A parameter that declares a field has each decorator once.
+        let mut seen = HashSet::new();
         let decorators = resolved
             .decorator_applications
             .iter()
             .filter(|application| {
                 application.target_kind != DecoratorTargetKind::Class
                     && visible.contains(&application.target_span)
+                    && seen.insert((
+                        &application.decorator_name,
+                        application.target_span,
+                        application.application_span,
+                    ))
             })
             .map(|application| {
                 describe(

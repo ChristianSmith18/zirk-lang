@@ -35,3 +35,7 @@
 ## 6. Close
 
 - [x] 6.1 Run the full suite and `openspec validate --strict`.
+
+## 7. Rules on promoted parameters
+
+- [ ] 7.1 Run the `attribute` target of a decorator on a `construct` parameter that declares a field; verify construction, JSON, a later assignment, and the errors.

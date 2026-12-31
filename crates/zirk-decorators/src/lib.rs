@@ -3431,11 +3431,11 @@ fn find_decorator_target_data(
             );
             return true;
         }
-        for field in &class.fields {
+        for field in declared_fields(class) {
             if application.target_kind == DecoratorTargetKind::Attribute
                 && field.span == application.target_span
             {
-                data.ty = type_ref_display(&field.ty);
+                data.ty = type_ref_display(field.ty);
                 data.visibility = field.visibility.as_str().to_owned();
                 data.mutability = mutability_name(field.mutability).to_owned();
                 data.type_parameters = type_parameters_metadata(&class.type_params);
@@ -9578,29 +9578,15 @@ fn apply_staged_generated_validators(
     for validator in &validators {
         let supported = match &validator.rule {
             GeneratedValidationRule::NonEmptyString => {
-                find_class_with_field(&program.classes, validator.target_span).is_some_and(
-                    |class| {
-                        class.fields.iter().any(|field| {
-                            field.span == validator.target_span
-                                && field.ty.name == "String"
-                                && field.ty.arguments.is_empty()
-                                && !field.is_static
-                        })
-                    },
-                )
+                find_field(&program.classes, validator.target_span).is_some_and(|field| {
+                    field.ty.name == "String" && field.ty.arguments.is_empty() && !field.is_static
+                })
             }
             GeneratedValidationRule::MinimumStringLength(_)
             | GeneratedValidationRule::MaximumStringLength(_) => {
-                find_class_with_field(&program.classes, validator.target_span).is_some_and(
-                    |class| {
-                        class.fields.iter().any(|field| {
-                            field.span == validator.target_span
-                                && field.ty.name == "String"
-                                && field.ty.arguments.is_empty()
-                                && !field.is_static
-                        })
-                    },
-                )
+                find_field(&program.classes, validator.target_span).is_some_and(|field| {
+                    field.ty.name == "String" && field.ty.arguments.is_empty() && !field.is_static
+                })
             }
             GeneratedValidationRule::MinimumNumeric(bound)
             | GeneratedValidationRule::MaximumNumeric(bound) => {
@@ -9661,17 +9647,16 @@ fn apply_staged_generated_validators(
         match &validator.rule {
             rule if validator.is_on_field() => {
                 let numeric_type = numeric_field_type(program, validator.target_span);
+                let Some(field_name) = find_field(&program.classes, validator.target_span)
+                    .map(|field| field.name.to_owned())
+                else {
+                    return false;
+                };
                 let Some(class) =
                     find_class_with_field_mut(&mut program.classes, validator.target_span)
                 else {
                     return false;
                 };
-                let field_name = class
-                    .fields
-                    .iter()
-                    .find(|field| field.span == validator.target_span)
-                    .map(|field| field.name.name.clone())
-                    .expect("prevalidated generated attribute target");
                 let validation = match rule {
                     GeneratedValidationRule::NonEmptyString => nonempty_field_check(
                         &field_name,
@@ -10706,21 +10691,51 @@ fn apply_field_assignment_validators(
     lambdas_valid
 }
 
-fn find_class_with_field(classes: &[ClassDecl], span: Span) -> Option<&ClassDecl> {
-    for class in classes {
-        if class.fields.iter().any(|field| field.span == span) {
-            return Some(class);
-        }
-        if let Some(nested) = find_class_with_field(&class.nested, span) {
-            return Some(nested);
-        }
-    }
-    None
+/// A field, however its class declares it.
+struct DeclaredField<'a> {
+    name: &'a str,
+    ty: &'a TypeRef,
+    visibility: Visibility,
+    mutability: Mutability,
+    is_static: bool,
+    span: Span,
+}
+
+/// The fields of a class, with the ones that `construct` declares.
+fn declared_fields(class: &ClassDecl) -> impl Iterator<Item = DeclaredField<'_>> {
+    let written = class.fields.iter().map(|field| DeclaredField {
+        name: &field.name.name,
+        ty: &field.ty,
+        visibility: field.visibility,
+        mutability: field.mutability,
+        is_static: field.is_static,
+        span: field.span,
+    });
+    let parameters = class.constructors.iter().flat_map(|item| &item.params);
+    written.chain(parameters.filter_map(|parameter| {
+        let promoted = parameter.promoted?;
+        Some(DeclaredField {
+            name: &parameter.name.name,
+            ty: &parameter.ty,
+            visibility: promoted.visibility,
+            mutability: promoted.mutability,
+            is_static: false,
+            span: parameter.span,
+        })
+    }))
+}
+
+fn find_field(classes: &[ClassDecl], span: Span) -> Option<DeclaredField<'_>> {
+    classes.iter().find_map(|class| {
+        declared_fields(class)
+            .find(|field| field.span == span)
+            .or_else(|| find_field(&class.nested, span))
+    })
 }
 
 fn find_class_with_field_mut(classes: &mut [ClassDecl], span: Span) -> Option<&mut ClassDecl> {
     for class in classes {
-        if class.fields.iter().any(|field| field.span == span) {
+        if declared_fields(class).any(|field| field.span == span) {
             return Some(class);
         }
         if let Some(nested) = find_class_with_field_mut(&mut class.nested, span) {
@@ -11090,12 +11105,9 @@ fn visit_program_lambdas_mut(
 
 /// The type of a field that can hold numeric rules.
 fn numeric_field_type(program: &Program, span: Span) -> Option<String> {
-    find_class_with_field(&program.classes, span)?
-        .fields
-        .iter()
-        .find(|field| {
-            field.span == span
-                && !field.is_static
+    find_field(&program.classes, span)
+        .filter(|field| {
+            !field.is_static
                 && field.ty.arguments.is_empty()
                 && !field.ty.nullable
                 && field.ty.union_with.is_empty()

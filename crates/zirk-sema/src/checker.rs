@@ -3947,6 +3947,10 @@ struct DecoratorTargetOccurrence {
     name: String,
     span: Span,
     applications: Vec<DecoratorApplication>,
+    /// A `construct` parameter that declares a field is two targets, first
+    /// the parameter and then the field. Each decorator uses the ones it
+    /// supports.
+    promoted: bool,
 }
 
 fn push_decorator_target(
@@ -3981,6 +3985,7 @@ fn push_decorator_target(
             name,
             span,
             applications: applications.to_vec(),
+            promoted: false,
         });
     }
 }
@@ -4007,6 +4012,7 @@ fn collect_class_decorator_targets(
     }
     for constructor in &class.constructors {
         for parameter in &constructor.params {
+            let first = targets.len();
             push_decorator_target(
                 targets,
                 DecoratorTargetKind::Parameter,
@@ -4014,6 +4020,18 @@ fn collect_class_decorator_targets(
                 parameter.span,
                 &parameter.decorators,
             );
+            if parameter.promoted.is_some() {
+                push_decorator_target(
+                    targets,
+                    DecoratorTargetKind::Attribute,
+                    parameter.name.name.clone(),
+                    parameter.span,
+                    &parameter.decorators,
+                );
+                for target in &mut targets[first..] {
+                    target.promoted = true;
+                }
+            }
         }
     }
     for method in &class.methods {
@@ -6315,9 +6333,18 @@ impl<'a> Checker<'a> {
         collect_lambda_decorator_targets(program, &mut targets);
 
         let mut resolved_by_target = Vec::new();
+        // The decorators of promoted parameters that also support a field.
+        let mut on_fields = HashMap::<Span, crate::decorators::ResolvedDecoratorApplication>::new();
         for occurrence in targets {
             let mut resolved_indices = Vec::new();
             for application in occurrence.applications.iter().cloned() {
+                if occurrence.promoted && occurrence.kind == DecoratorTargetKind::Attribute {
+                    if let Some(resolved) = on_fields.remove(&application.span) {
+                        self.decorator_applications.push(resolved);
+                        resolved_indices.push(self.decorator_applications.len() - 1);
+                    }
+                    continue;
+                }
                 let resolved_name =
                     self.resolved_name(&application.name.name, application.name.span);
                 let candidates = declarations_by_name
@@ -6371,11 +6398,11 @@ impl<'a> Checker<'a> {
                     continue;
                 }
                 let declaration = accessible.pop().expect("one accessible declaration");
-                if !declaration
-                    .targets
-                    .iter()
-                    .any(|target| target.kind == occurrence.kind)
-                {
+                let supports = |kind: DecoratorTargetKind| {
+                    declaration.targets.iter().any(|target| target.kind == kind)
+                };
+                let on_field = occurrence.promoted && supports(DecoratorTargetKind::Attribute);
+                if !supports(occurrence.kind) && !on_field {
                     self.error(
                         codes::DECORATOR_WRONG_TARGET,
                         application.span,
@@ -6389,17 +6416,29 @@ impl<'a> Checker<'a> {
                     );
                 }
                 let arguments = self.check_decorator_arguments(&declaration, &application);
-                self.decorator_applications
-                    .push(crate::decorators::ResolvedDecoratorApplication {
-                        decorator_name: declaration.name.name.clone(),
-                        decorator_span: declaration.span,
-                        target_kind: occurrence.kind,
-                        target_name: occurrence.name.clone(),
-                        target_span: occurrence.span,
-                        application_span: application.span,
-                        arguments,
-                        member_decorators: Vec::new(),
-                    });
+                let resolved = crate::decorators::ResolvedDecoratorApplication {
+                    decorator_name: declaration.name.name.clone(),
+                    decorator_span: declaration.span,
+                    target_kind: occurrence.kind,
+                    target_name: occurrence.name.clone(),
+                    target_span: occurrence.span,
+                    application_span: application.span,
+                    arguments,
+                    member_decorators: Vec::new(),
+                };
+                if on_field {
+                    on_fields.insert(
+                        application.span,
+                        crate::decorators::ResolvedDecoratorApplication {
+                            target_kind: DecoratorTargetKind::Attribute,
+                            ..resolved.clone()
+                        },
+                    );
+                    if !supports(occurrence.kind) {
+                        continue;
+                    }
+                }
+                self.decorator_applications.push(resolved);
                 resolved_indices.push(self.decorator_applications.len() - 1);
             }
             resolved_by_target.push((occurrence, resolved_indices));
@@ -6643,7 +6682,17 @@ impl<'a> Checker<'a> {
                 .iter()
                 .map(|index| self.decorator_applications[*index].decorator_name.clone())
                 .collect::<Vec<_>>();
-            let present = names.iter().cloned().collect::<HashSet<_>>();
+            // On a promoted parameter, a decorator may require one that only
+            // supports the field.
+            let present = resolved_by_target
+                .iter()
+                .filter(|(other, _)| {
+                    other.span == occurrence.span
+                        && (other.kind == occurrence.kind || other.promoted && occurrence.promoted)
+                })
+                .flat_map(|(_, indices)| indices)
+                .map(|index| self.decorator_applications[*index].decorator_name.clone())
+                .collect::<HashSet<_>>();
 
             for (position, index) in source_order.iter().copied().enumerate() {
                 let application_name = self.decorator_applications[index].decorator_name.clone();

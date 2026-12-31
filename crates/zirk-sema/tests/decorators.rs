@@ -175,6 +175,65 @@ fn lambda_parameters_are_collected_as_parameter_targets() {
 }
 
 #[test]
+fn a_promoted_parameter_is_also_a_field_for_its_decorators() {
+    use zirk_ast::DecoratorTargetKind::{Attribute, Parameter};
+    let (checked, sink) = checked(
+        "class Item {\n\
+             construct(@Both @Field public name: String, @Both plain: String) {}\n\
+         }\n\
+         fn dec Both() requires decorators [Field] { parameter(target) {} attribute(target) {} }\n\
+         fn dec Field() { attribute(target) {} }\n\
+         fn main(): Void {}",
+    );
+    let found = checked
+        .decorator_applications
+        .iter()
+        .map(|item| (item.decorator_name.as_str(), item.target_kind))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        found,
+        [
+            ("Both", Parameter),
+            ("Both", Attribute),
+            ("Field", Attribute),
+            ("Both", Parameter),
+        ]
+    );
+    // Only the parameter without a field lacks the decorator it requires.
+    let missing = sink
+        .diagnostics()
+        .iter()
+        .filter(|diagnostic| diagnostic.code == codes::DECORATOR_DEPENDENCY)
+        .count();
+    assert_eq!(missing, 1);
+}
+
+#[test]
+fn a_field_decorator_needs_a_parameter_that_declares_a_field() {
+    for (parameter, target) in [
+        ("@Field name: String", "attribute"),
+        ("@OnClass public name: String", "class"),
+    ] {
+        let name = if target == "class" {
+            "OnClass"
+        } else {
+            "Field"
+        };
+        let (_, sink) = checked(&format!(
+            "class Item {{ construct({parameter}) {{}} }}\n\
+             fn dec {name}() {{ {target}(target) {{}} }}\n\
+             fn main(): Void {{}}"
+        ));
+        let wrong = sink
+            .diagnostics()
+            .iter()
+            .filter(|diagnostic| diagnostic.code == codes::DECORATOR_WRONG_TARGET)
+            .count();
+        assert_eq!(wrong, 1, "{parameter}");
+    }
+}
+
+#[test]
 fn a_resolved_decorator_rejects_a_target_kind_it_does_not_declare() {
     let (_, sink) = checked(
         "@ClassOnly fn run(): Void {}\n\

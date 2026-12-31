@@ -63,3 +63,12 @@ A thrown error that implements `HTTPResponder` SHALL answer with its `to_respons
 
 - **WHEN** a handler throws `NotFoundException`, whose `to_response()` has status 404
 - **THEN** the client receives that response
+
+### Requirement: Promoted parameters are parameters and fields
+
+A decorator on a `construct` parameter that declares a field SHALL run its `parameter` target and its `attribute` target, or the only one it has. The rules of the `attribute` target SHALL guard the field as they do for a field written in the class. A decorator with neither target SHALL be a compile-time error.
+
+#### Scenario: Length rule on a promoted parameter
+
+- **WHEN** a class declares `construct(@Length(3, 40) public name: String)`, and `Length` has both targets
+- **THEN** building it with `"la"`, or reading it from JSON, fails with `InvalidArgumentError` or `JsonConversionError`
