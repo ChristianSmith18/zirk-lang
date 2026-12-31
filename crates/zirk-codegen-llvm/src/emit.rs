@@ -239,7 +239,7 @@ fn filesystem_operation(binding: &str) -> Option<i32> {
 /// not become one — and frees the name `main` for the C entrypoint the runtime
 /// needs. The scheme is internal and will be revisited when packages arrive in
 /// Phase 8.
-const FUNCTION_PREFIX: &str = "zk_";
+pub(crate) const FUNCTION_PREFIX: &str = "zk_";
 
 /// Generated application body. Source-level `main` is an ordinary function.
 const ENTRYPOINT: &str = "$zirk.entry";

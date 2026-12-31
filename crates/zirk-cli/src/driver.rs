@@ -170,6 +170,23 @@ fn compile_internal(
         return Compilation::failed(sink);
     }
 
+    // A debug build keeps every function, so that a breakpoint can be put in
+    // one that nothing calls yet.
+    if !debug_info {
+        let calls = |module: &zirk_ir::Module| {
+            let names = module.externs.iter().map(|function| function.name.clone());
+            names.collect::<std::collections::BTreeSet<_>>()
+        };
+        let mut outside = calls(&ir);
+        for package in &portable_packages {
+            outside.extend(calls(&package.module));
+        }
+        for package in &mut portable_packages {
+            package.module.called_from_outside = Some(outside.clone());
+        }
+        ir.called_from_outside = Some(outside);
+    }
+
     // A malformed IR is a compiler bug, not a user error. It is reported as
     // such so nobody wastes time looking for the mistake in their own code.
     if let Err(errors) = zirk_ir::verify(&ir) {

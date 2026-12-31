@@ -29,7 +29,7 @@ pub use emit::{emit, emit_with_sources};
 pub use runtime::symbols;
 
 use inkwell::OptimizationLevel;
-use inkwell::module::Module;
+use inkwell::module::{Linkage, Module};
 use inkwell::passes::PassBuilderOptions;
 use inkwell::targets::{
     CodeModel, FileType, InitializationConfig, RelocMode, Target, TargetMachine, TargetTriple,
@@ -608,7 +608,47 @@ pub fn compile_to_object_with_optimization(
     let context = inkwell::context::Context::create();
     let optimized = optimization.pipeline().is_some();
     let llvm = emit::emit_for_optimization(&context, module, name, optimized);
+    if let Some(called) = &module.called_from_outside {
+        leave_out_unreachable(&llvm, called)?;
+    }
     emit_object_for_host_with_optimization(&llvm, output, optimization)
+}
+
+/// Removes the functions that neither the entry of the program nor another
+/// object can reach. A program carries the library modules it imports whole, and
+/// machine code for what the linker drops takes most of the time of a build.
+///
+/// LLVM decides it from the emitted code, where a table or a stored address
+/// counts as a use like a call does.
+fn leave_out_unreachable(
+    module: &Module<'_>,
+    called_from_outside: &std::collections::BTreeSet<String>,
+) -> DiagnosticResult<()> {
+    let hidden: Vec<_> = module
+        .get_functions()
+        .filter(|function| {
+            let name = function.get_name().to_string_lossy();
+            function.count_basic_blocks() > 0
+                && function.get_linkage() == Linkage::External
+                && name.starts_with(emit::FUNCTION_PREFIX)
+                && !called_from_outside.contains(name.as_ref())
+        })
+        .map(|function| {
+            function.set_linkage(Linkage::Internal);
+            function.get_name().to_owned()
+        })
+        .collect();
+    let machine = target_machine(&host_triple(), CodegenOptimizationLevel::None)?;
+    module
+        .run_passes("globaldce", &machine, PassBuilderOptions::create())
+        .map_err(|error| compiler_bug("could not drop unused code", error.to_string()))?;
+    // The ones that stay are seen from outside as before, and compiled alike.
+    for name in hidden {
+        if let Some(function) = module.get_function(&name.to_string_lossy()) {
+            function.set_linkage(Linkage::External);
+        }
+    }
+    Ok(())
 }
 
 /// The module to emit: an optimized build without debug information first
