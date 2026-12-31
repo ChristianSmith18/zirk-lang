@@ -1205,7 +1205,10 @@ injects. `HTTPModule.create(module)` creates the objects of an application once:
 its `routes()` are the generated routes that the module reaches, ready for
 `HTTPRouter.register_route_table`, and its `step(class)` is an injected
 `HTTPModuleStep` that `HTTPRouter.add_step` runs around every request.
-`HTTPModuleRoutes.of(module)` returns only the routes. They are for frameworks
+`HTTPModuleRoutes.of(module)` returns only the routes. Both accept a second
+argument, a function that receives an `HTTPModuleEvent` for each module and each
+object while the application starts; an `HTTPModuleError` names the object that
+could not be created. They are for frameworks
 built with decorators; see
 [decorator semantics](../../DECORATOR_SEMANTICS.md).
 

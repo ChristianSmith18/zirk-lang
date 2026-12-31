@@ -2,7 +2,9 @@
 //!
 //! A class can ask for a contract that no provider declares. The provider is
 //! then the one whose class implements the contract, among those the module of
-//! the class can receive. Two of them are an error, never a silent choice.
+//! the class can receive. One from its own module or from an import of it comes
+//! before the ones of the global modules. Two at the same distance are an
+//! error, never a silent choice.
 
 use std::collections::{BTreeSet, HashSet};
 
@@ -38,16 +40,20 @@ impl<'a> ContractProviders<'a> {
             return Ok(None);
         }
         let reachable = self.reachable(consumer);
-        let chosen = self
-            .providers()
-            .filter(|(token, _)| self.implements(token, wanted))
-            .filter(|(_, provider)| {
-                reachable
-                    .as_ref()
-                    .is_none_or(|reachable| reachable.contains(provider.target.id.as_str()))
-            })
-            .map(|(token, _)| token)
-            .collect::<BTreeSet<_>>();
+        let among = |reachable: Option<&HashSet<&'a str>>| {
+            self.providers()
+                .filter(|(token, _)| self.implements(token, wanted))
+                .filter(|(_, provider)| {
+                    reachable
+                        .is_none_or(|reachable| reachable.contains(provider.target.id.as_str()))
+                })
+                .map(|(token, _)| token)
+                .collect::<BTreeSet<_>>()
+        };
+        let mut chosen = among(reachable.as_ref());
+        if chosen.is_empty() && reachable.is_some() {
+            chosen = among(Some(&self.exported(self.global_modules())));
+        }
         let mut tokens = chosen.iter().copied();
         match (tokens.next(), tokens.next()) {
             (Some(token), None) => Ok(Some(token)),
@@ -114,16 +120,34 @@ impl<'a> ContractProviders<'a> {
         let mut reachable = HashSet::new();
         for owner in owners {
             reachable.extend(self.listed_providers(owner, "providers"));
-            let mut seen = HashSet::new();
-            let mut pending = self.listed_modules(owner, "imports");
-            while let Some(module) = pending.pop() {
-                if seen.insert(module.target.id.as_str()) {
-                    reachable.extend(self.listed_providers(module, "exports"));
-                    pending.extend(self.listed_modules(module, "exports"));
-                }
-            }
+            reachable.extend(self.exported(self.listed_modules(owner, "imports")));
         }
         Some(reachable)
+    }
+
+    /// What these modules offer, with the modules that they export in turn.
+    fn exported(&self, mut pending: Vec<&'a PortableFrameworkRecord>) -> HashSet<&'a str> {
+        let mut exported = HashSet::new();
+        let mut seen = HashSet::new();
+        while let Some(module) = pending.pop() {
+            if seen.insert(module.target.id.as_str()) {
+                exported.extend(self.listed_providers(module, "exports"));
+                pending.extend(self.listed_modules(module, "exports"));
+            }
+        }
+        exported
+    }
+
+    /// The global modules that some module imports.
+    fn global_modules(&self) -> Vec<&'a PortableFrameworkRecord> {
+        self.modules()
+            .filter(|global| {
+                crate::framework_routes::is_global_module(global)
+                    && self
+                        .modules()
+                        .any(|module| listed(module, "imports").any(|name| names(name, global)))
+            })
+            .collect()
     }
 
     fn modules(&self) -> impl Iterator<Item = &'a PortableFrameworkRecord> {

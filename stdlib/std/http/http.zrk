@@ -4464,10 +4464,133 @@ share class HTTPModuleStep implements HTTPRouteStep {
     }
 }
 
+share enum HTTPModuleEventKind { Module, Provider, Controller }
+
+// What happens while the application of a module starts. A module comes after
+// the modules it imports and before its own classes. A class comes twice, in
+// the order of creation: without `elapsed` just before its constructor runs,
+// and with the time that it took. Classes that each request creates do not
+// come.
+share class HTTPModuleEvent {
+    construct(
+        public inmut kind: HTTPModuleEventKind,
+        // The class, or the type that a function provides.
+        public inmut name: String,
+        // The module that declares it, or no text when none does.
+        public inmut module: String,
+        // Whether that module is global.
+        public inmut global: Boolean,
+        public inmut elapsed: Duration? = null,
+    ) {}
+}
+
+// The application of a module could not create one of its objects. `cause` is
+// the error of the constructor.
+share class HTTPModuleError implements RuntimeError {
+    public inmut name: String;
+    public inmut module: String;
+    private inmut original: Throwable;
+
+    construct(name: String, module: String, original: Throwable) {
+        this.name = name;
+        this.module = module;
+        this.original = original;
+    }
+
+    message(): String {
+        inmut place = this.module == "" ? "" : " of `" + this.module + "`";
+        return "could not create `" + this.name + "`" + place + ": " + this.original.message();
+    }
+
+    code(): String { return this.original.code(); }
+
+    cause(): Error? { return this.original; }
+
+    stack_trace(): StackTrace { return StackTrace(); }
+}
+
+// Tells an observer what the application of a module creates. The compiler
+// writes the calls.
+share class HTTPModuleStart {
+    private inmut observer: Fn(HTTPModuleEvent) => Void;
+    private inmut modules: List<HTTPModuleEvent>;
+    private inmut objects: List<HTTPModuleEvent>;
+    // How many modules come before each object.
+    private inmut before: List<UInt64>;
+    private mut announced: UInt64 = 0;
+    private mut current: HTTPModuleEvent? = null;
+    private mut started: Int64 = 0;
+
+    private construct(
+        observer: Fn(HTTPModuleEvent) => Void,
+        modules: List<HTTPModuleEvent>,
+        objects: List<HTTPModuleEvent>,
+        before: List<UInt64>,
+    ) {
+        this.observer = observer;
+        this.modules = modules;
+        this.objects = objects;
+        this.before = before;
+    }
+
+    static of(
+        observer: Fn(HTTPModuleEvent) => Void,
+        modules: List<HTTPModuleEvent>,
+        objects: List<HTTPModuleEvent>,
+        before: List<UInt64>,
+    ): HTTPModuleStart {
+        return HTTPModuleStart(observer, modules, objects, before);
+    }
+
+    static silent(): HTTPModuleStart {
+        return HTTPModuleStart((event: HTTPModuleEvent): Void => {}, [], [], []);
+    }
+
+    creating(index: UInt64): Void {
+        if index >= this.objects.length { return; }
+        this.announce(this.before[index]);
+        inmut event = this.objects[index];
+        this.current = event;
+        this.tell(event);
+        this.started = HTTPModuleStart.now_native();
+    }
+
+    created(): Void {
+        inmut event = this.current;
+        if event == null { return; }
+        inmut elapsed = Duration(nanoseconds: HTTPModuleStart.now_native() - this.started);
+        this.current = null;
+        this.tell(HTTPModuleEvent(event.kind, event.name, event.module, event.global, elapsed));
+    }
+
+    finish(): Void { this.announce(this.modules.length); }
+
+    failed(error: Throwable): Throwable {
+        inmut event = this.current;
+        if event == null { return error; }
+        return HTTPModuleError(event.name, event.module, error);
+    }
+
+    private announce(count: UInt64): Void {
+        while this.announced < count {
+            this.tell(this.modules[this.announced]);
+            this.announced += 1;
+        }
+    }
+
+    private tell(event: HTTPModuleEvent): Void {
+        mut observer: Fn(HTTPModuleEvent) => Void = this.observer;
+        observer(event);
+    }
+
+    private static now_native(): Int64 { return 0; }
+}
+
 // The application of a module: its objects, created once, with the routes of
 // the controllers that the module reaches. The compiler writes the answer for
 // each module of the program, so any other class is an error. What the
-// constructors of the objects throw reaches the caller of `create`.
+// constructors of the objects throw reaches the caller of `create` as the cause
+// of an `HTTPModuleError`, which names the object.
 share class HTTPModule {
     private inmut name: String;
     private inmut routes_value: List<HTTPRouteHandler>;
@@ -4483,8 +4606,11 @@ share class HTTPModule {
         this.steps = steps;
     }
 
-    static create<T>(module: Class<T>): HTTPModule throws Throwable {
-        return _zirk_http_module(module);
+    static create<T>(
+        module: Class<T>,
+        observer: Fn(HTTPModuleEvent) => Void = (event: HTTPModuleEvent): Void => {},
+    ): HTTPModule throws Throwable {
+        return _zirk_http_module(module, observer);
     }
 
     static of(
@@ -4513,12 +4639,18 @@ share class HTTPModule {
 
 // Only the routes of a module. Every call creates the objects again.
 share class HTTPModuleRoutes {
-    static of<T>(module: Class<T>): List<HTTPRouteHandler> throws Throwable {
-        return HTTPModule.create(module).routes();
+    static of<T>(
+        module: Class<T>,
+        observer: Fn(HTTPModuleEvent) => Void = (event: HTTPModuleEvent): Void => {},
+    ): List<HTTPRouteHandler> throws Throwable {
+        return HTTPModule.create(module, observer).routes();
     }
 }
 
-fn _zirk_http_module<T>(module: Class<T>): HTTPModule throws Throwable {
+fn _zirk_http_module<T>(
+    module: Class<T>,
+    observer: Fn(HTTPModuleEvent) => Void,
+): HTTPModule throws Throwable {
     throw InvalidArgumentError("the class is not a module of this program");
 }
 

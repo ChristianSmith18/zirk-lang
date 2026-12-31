@@ -2947,7 +2947,7 @@ fn validate_portable_framework_descriptor(
             record.schema
         )));
     }
-    let schema = zirk_decorators::framework_metadata_record_schema(type_name)
+    let schema = zirk_decorators::framework_metadata_record_fields(type_name, field_types.len())
         .ok_or_else(|| ProjectError(format!("unknown portable framework record `{type_name}`")))?;
     let actual_fields = field_types
         .iter()

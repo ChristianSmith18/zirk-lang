@@ -251,9 +251,14 @@ class RouteGroupDescriptor {
         public imports: Array<String>,
         public providers: Array<String>,
         public exports: Array<String>,
+        public global: Boolean = false,
     ) { }
 }
 ```
+
+`global` is optional. Once any module imports a global one, every module
+receives what it exports, as if it imported it too. Its other providers stay
+private.
 
 `HTTPModule.create(AppModule)` of `std.http` creates the application providers
 once and keeps them. Any package can call it, also with a parameter of type
@@ -267,6 +272,16 @@ once and keeps them. Any package can call it, also with a parameter of type
   a module it imports, as a class or from a function; otherwise it throws
   `InvalidArgumentError`, which names the class and the module.
 
+Both calls take an observer, `(event: HTTPModuleEvent): Void => { ... }`, that
+runs while the application starts. A module is announced after the ones it
+imports and before its own classes. An object is announced twice, in the order
+of creation: just before its constructor, with a null `elapsed`, and after it,
+with the time it took. An event also has its `kind` (`Module`, `Provider` or
+`Controller`), the `name`, the `module` that declares it, and whether that module
+is `global`. What each request creates is not announced. When a constructor
+throws, the call throws an `HTTPModuleError` that names the class and its module
+and has the original error in `cause()`.
+
 `HTTPModuleRoutes.of(AppModule)` returns only the routes, and every call creates
 the providers again. A router serves the routes and the steps of one
 application.
@@ -276,16 +291,17 @@ The steps of the application and the route of a request receive the same
 step get their answer as in a route.
 
 A class of a module, or a step of its routes, receives only providers that are in
-the `providers` of that module or in the `exports` of a module it imports. A
-module can also export a module it imports. A provider belongs to one module, so
+the `providers` of that module or in the `exports` of a module it imports or of a
+global one. A module can also export a module it imports. A provider belongs to one module, so
 an `application` one is a single object however many modules import it. Anything
 else is an error that names the list to complete. A function
 that provides a contract belongs to no module, and all can receive it.
 
 A class can also ask for a contract that no provider declares. It receives the
 provider that implements it, among the ones its module can receive, so choosing
-an implementation is listing its class. When two implement it, the program does
-not compile. Without modules, every provider counts. A program that does not ask for
+an implementation is listing its class. The providers of the module and of its
+imports come before the ones of the global modules. When two of the same group
+implement it, the program does not compile. Without modules, every provider counts. A program that does not ask for
 the routes of a module has none of these rules.
 
 Constructors and methods also list their parameters in `member.parameters`, and
