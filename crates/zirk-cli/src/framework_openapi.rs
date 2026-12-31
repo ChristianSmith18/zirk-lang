@@ -19,6 +19,9 @@ pub struct OpenApiError {
     pub source: PortableSourceRange,
 }
 
+/// The version of an API that no project gives one.
+pub const DEFAULT_API_VERSION: &str = "1.0.0";
+
 /// Produces canonical OpenAPI JSON. The input contains only compiler-checked
 /// route records and typed bindings, so output needs no runtime reflection.
 pub fn generate(
@@ -26,7 +29,13 @@ pub fn generate(
     bindings: &[PortableRouteParameterBinding],
     title: &str,
 ) -> Result<String, OpenApiError> {
-    generate_document(records, bindings, title, Schemas::default())
+    generate_document(
+        records,
+        bindings,
+        title,
+        DEFAULT_API_VERSION,
+        Schemas::default(),
+    )
 }
 
 /// Like [`generate`], and also describes the classes whose JSON form the
@@ -35,6 +44,7 @@ pub fn generate_for_program(
     records: &[PortableFrameworkRecord],
     bindings: &[PortableRouteParameterBinding],
     title: &str,
+    version: &str,
     checked: &CheckedProgram,
     sources: &SourceMap,
 ) -> Result<String, OpenApiError> {
@@ -42,13 +52,14 @@ pub fn generate_for_program(
         program: Some((checked, sources)),
         components: BTreeMap::new(),
     };
-    generate_document(records, bindings, title, schemas)
+    generate_document(records, bindings, title, version, schemas)
 }
 
 fn generate_document(
     records: &[PortableFrameworkRecord],
     bindings: &[PortableRouteParameterBinding],
     title: &str,
+    version: &str,
     mut schemas: Schemas<'_>,
 ) -> Result<String, OpenApiError> {
     let mut routes = records
@@ -194,7 +205,7 @@ fn generate_document(
     let has_query = paths.values().any(|path| path.contains_key("query"));
     let mut document = serde_json::json!({
         "openapi": if has_query { "3.2.0" } else { "3.1.0" },
-        "info": { "title": title, "version": "1.0.0" },
+        "info": { "title": title, "version": version },
         "paths": paths,
     });
     if !schemas.components.is_empty() {

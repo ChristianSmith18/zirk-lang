@@ -2,12 +2,15 @@
 //! mistakes.
 //!
 //! The rules read the syntax tree and the tokens of one file at a time, so a
-//! file is linted without its dependencies and nothing is run. Each rule
+//! file is linted without its dependencies and nothing is run. Only an import
+//! that no name uses looks further, at the files of the project it brings in. Each rule
 //! prefers missing a case to reporting a correct program: any mention of a
 //! name that is not plainly a write counts as a use.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
+use zirk_ast::{ImportDecl, ImportName, ImportSource, Stmt};
 use zirk_diagnostics::{Code, Diagnostic, DiagnosticSink, SourceFile, SourceMap, Span};
 use zirk_lexer::{Comment, Keyword, StrPart, Token, TokenKind};
 
@@ -55,9 +58,15 @@ pub fn sources_of(target: &Path, found: &mut Vec<PathBuf>) -> std::io::Result<()
     Ok(())
 }
 
-/// Lints `text`, the content of the file called `name`, into `sink`. A file
-/// that does not parse gets its syntax errors and no findings.
-pub fn lint(sources: &mut SourceMap, name: String, text: String, sink: &mut DiagnosticSink) {
+/// Lints `text`, the content of the file at `path` shown as `name`, into
+/// `sink`. A file that does not parse gets its syntax errors and no findings.
+pub fn lint(
+    sources: &mut SourceMap,
+    name: String,
+    path: &Path,
+    text: String,
+    sink: &mut DiagnosticSink,
+) {
     let id = sources.add(SourceFile::new(name, text));
     let file = sources.file(id);
     let mut own = DiagnosticSink::new();
@@ -75,7 +84,7 @@ pub fn lint(sources: &mut SourceMap, name: String, text: String, sink: &mut Diag
     };
 
     let mut findings = Vec::new();
-    unused_imports(file, &program, &tokens, &mut findings);
+    unused_imports(file, path, &program, &tokens, &mut findings);
     walk(file, &tree, None, &tokens, &comments, &mut findings);
     let findings = suppressed(file, &comments, findings);
 
@@ -117,8 +126,49 @@ fn used(file: &SourceFile, tokens: &[Token], name: &str, ignored: &dyn Fn(usize)
     })
 }
 
+/// Whether the program needs the file at `path` for more than its names: it has
+/// decorators, which can declare a route or a provider, or statements that run,
+/// or it imports such a file.
+fn acts_when_imported(path: &Path, visited: &mut BTreeSet<PathBuf>) -> bool {
+    let Ok(path) = path.canonicalize() else {
+        return false;
+    };
+    if visited.contains(&path) {
+        return false;
+    }
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return false;
+    };
+    let source = SourceFile::new(path.to_string_lossy(), text);
+    visited.insert(path.clone());
+    let mut sink = DiagnosticSink::new();
+    let tokens = zirk_lexer::tokenize(&source, &mut sink);
+    let program = zirk_parser::parse(&source, &tokens, &mut sink);
+    !program.decorator_syntax_spans.is_empty()
+        || program
+            .body
+            .iter()
+            .any(|statement| !matches!(statement, Stmt::Let(_) | Stmt::MultiLet(_)))
+        || program
+            .imports
+            .iter()
+            .filter_map(|import| imported_file(&path, import))
+            .any(|imported| acts_when_imported(&imported, visited))
+}
+
+/// The file of the same project that `import`, written in `path`, names.
+fn imported_file(path: &Path, import: &ImportDecl) -> Option<PathBuf> {
+    match &import.source {
+        ImportSource::Local { path: written, .. } => {
+            Some(path.parent()?.join(format!("{written}.zrk")))
+        }
+        ImportSource::Package { .. } => None,
+    }
+}
+
 fn unused_imports(
     file: &SourceFile,
+    path: &Path,
     program: &zirk_ast::Program,
     tokens: &[Token],
     findings: &mut Vec<Finding>,
@@ -131,17 +181,28 @@ fn unused_imports(
             .any(|import| import.span.start <= at && at < import.span.end)
     };
     for import in &program.imports {
-        for item in &import.names {
+        let unused = |item: &&ImportName| {
             let bound = item.bound_name();
-            if bound.span.file == file.id() && !used(file, tokens, &bound.name, &inside_import) {
-                findings.push(Finding {
-                    rule: UNUSED_IMPORT,
-                    span: bound.span,
-                    message: format!("`{}` is imported and never used", bound.name),
-                    cause: "nothing in this file names it",
-                    help: "remove it from the import".into(),
-                });
-            }
+            bound.span.file == file.id() && !used(file, tokens, &bound.name, &inside_import)
+        };
+        let names = import.names.iter().filter(unused).collect::<Vec<_>>();
+        // Without any of its names the import would go, and the file with it.
+        if !names.is_empty()
+            && names.len() == import.names.len()
+            && imported_file(path, import)
+                .is_some_and(|imported| acts_when_imported(&imported, &mut BTreeSet::new()))
+        {
+            continue;
+        }
+        for item in names {
+            let bound = item.bound_name();
+            findings.push(Finding {
+                rule: UNUSED_IMPORT,
+                span: bound.span,
+                message: format!("`{}` is imported and never used", bound.name),
+                cause: "nothing in this file names it",
+                help: "remove it from the import".into(),
+            });
         }
     }
 }
@@ -366,6 +427,7 @@ mod tests {
         lint(
             &mut SourceMap::new(),
             "a.zrk".into(),
+            Path::new("a.zrk"),
             text.into(),
             &mut sink,
         );

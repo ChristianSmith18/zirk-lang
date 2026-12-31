@@ -8647,6 +8647,7 @@ fn main(): Void {{
         &frontend.framework_metadata_graph,
         &frontend.route_parameter_bindings,
         "Generated scopes fixture",
+        "1.0.0",
         &frontend.checked,
         &frontend.sources,
     )
