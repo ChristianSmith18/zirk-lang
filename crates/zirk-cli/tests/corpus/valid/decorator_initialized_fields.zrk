@@ -1,0 +1,123 @@
+// A class decorator gives each field its value: the function it names runs in
+// the constructor, and what the function throws, the constructor throws.
+import { stdout } from std.io;
+
+class FieldInitializerDescriptor {
+    construct(public field: String, public function: String, public arguments: List<String>) { }
+}
+
+class MissingSetting implements Throwable {
+    private inmut name: String;
+
+    construct(name: String) { this.name = name; }
+
+    message(): String { return "missing " + this.name; }
+    code(): String { return "MISSING"; }
+    cause(): Error? { return null; }
+    stack_trace(): StackTrace { return StackTrace(); }
+}
+
+fn stored(name: String): String? {
+    if name == "HOST" { return "example.com"; }
+    if name == "SIZE" { return "25"; }
+    return null;
+}
+
+fn read_text(name: String): String? { return stored(name); }
+
+fn read_number(name: String): Int32? {
+    inmut text: String? = stored(name);
+    if text == null { return null; }
+    return text.length as Int32 + 23;
+}
+
+fn required_text(name: String): String throws MissingSetting {
+    inmut text: String? = stored(name);
+    if text == null { throw MissingSetting(name); }
+    return text;
+}
+
+fn dec Env(name: String) { attribute(target) { } }
+
+fn dec Config(prefix: String = "") {
+    class(target) { match target.transform { Augment(builder) => {
+                for member in target.members {
+                    for applied in member.decorators {
+                        if applied.name == "Env" {
+                            mut name: String = prefix;
+                            for argument in applied.arguments { name = name + argument.value; }
+                            mut function: String = "read_text";
+                            if member.type_name == "Int32" { function = "read_number"; }
+                            if member.type_name == "String" && !member.has_default {
+                                function = "required_text";
+                            }
+                            builder.initialize_field(FieldInitializerDescriptor(member.name, function, [
+                                name,
+                            ]));
+                        }
+                    }
+                }
+            } _ => { } } }
+}
+
+@Config
+class Server {
+    @Env("HOST")
+    host: String;
+    @Env("NAME")
+    name: String = "none";
+    @Env("SIZE")
+    size: Int32 = 10;
+    @Env("LIMIT")
+    limit: Int32 = 7;
+    @Env("LABEL")
+    label: String?;
+    plain: Boolean = true;
+}
+
+@Config
+class Incomplete {
+    @Env("PASSWORD")
+    password: String;
+}
+
+@Config("SI")
+class Built {
+    @Env("ZE")
+    size: Int32;
+    twice: Int32;
+
+    construct(factor: Int32) { this.twice = this.size * factor; }
+}
+
+@Config
+class Unset {
+    @Env("LIMIT")
+    limit: Int32;
+}
+
+fn main(): Void {
+    try {
+        inmut server: Server = Server();
+        stdout.println(
+            server.host + " " + server.name + " " + server.size.to_string() + " " + server.limit.to_string(),
+        );
+        stdout.println(server.label ?? "no label");
+        stdout.println(server.plain);
+        stdout.println(Built(2).twice);
+    } catch Throwable(error) {
+        stdout.println("unexpected " + error.message());
+    }
+    try {
+        stdout.println(Incomplete().password);
+    } catch MissingSetting(error) {
+        stdout.println(error.message());
+    }
+    try {
+        stdout.println(Unset().limit);
+    } catch InvalidArgumentError(error) {
+        stdout.println(error.message());
+    }
+}
+
+main();

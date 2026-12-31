@@ -69,7 +69,16 @@ pub(crate) fn collect(
     let mut visited = BTreeSet::new();
     let mut texts: BTreeMap<&str, BTreeMap<u32, String>> = BTreeMap::new();
     let mut functions = BTreeMap::new();
-    while let Some((path, name)) = pending.pop() {
+    // Texts that name a function, used only when a decorator fills fields.
+    let mut texts_that_name = Vec::new();
+    let mut fills_fields = false;
+    loop {
+        if pending.is_empty() && fills_fields {
+            pending.append(&mut texts_that_name);
+        }
+        let Some((path, name)) = pending.pop() else {
+            break;
+        };
         if !visited.insert((path, name.clone())) {
             continue;
         }
@@ -93,7 +102,7 @@ pub(crate) fn collect(
                 let text = module.source.slice(span);
                 let text = match shared && !text.starts_with("share") {
                     true => format!("share {text}"),
-                    false => text.to_owned(),
+                    false => class_keywords(&module.program, span).to_owned() + text,
                 };
                 texts.entry(path).or_default().insert(span.start, text);
                 span
@@ -105,7 +114,25 @@ pub(crate) fn collect(
             Found::Public => continue,
         };
         // A name that only looks like a declaration adds code that is not used.
-        pending.extend(identifiers(module.source, span).map(|used| (path, used)));
+        let (names, texts) = identifiers(module.source, span);
+        fills_fields |= names.contains("initialize_field");
+        pending.extend(names.into_iter().map(|used| (path, used)));
+        // `builder.initialize_field` names a function of the package in a text,
+        // and its file does not have to import it.
+        for used in texts {
+            let owner = match find(&module.program, &used).is_some()
+                || imported(&module.program, &used).is_some()
+            {
+                true => Some(path),
+                false => modules.iter().find_map(|(&path, module)| {
+                    let mut functions = module.program.functions.iter();
+                    functions
+                        .any(|function| function.name.name == used)
+                        .then_some(path)
+                }),
+            };
+            texts_that_name.extend(owner.map(|path| (path, used)));
+        }
     }
 
     Ok(Some(PortableDecorators {
@@ -183,6 +210,17 @@ fn find(program: &Program, name: &str) -> Option<Found> {
         .map(|(_, shared, span)| item(shared, span))
 }
 
+/// The words before the name of the class at `span`, which starts at the name
+/// unless the class has decorators.
+fn class_keywords(program: &Program, span: Span) -> &'static str {
+    match program.classes.iter().find(|class| class.span == span) {
+        Some(class) if class.kind == zirk_ast::ClassKind::Abstract => "abstract class ",
+        Some(class) if class.is_final => "final class ",
+        Some(_) => "class ",
+        None => "",
+    }
+}
+
 /// Widens a declaration's span to include the decorators applied to it.
 fn with_applications(span: Span, applications: &[zirk_ast::DecoratorApplication]) -> Span {
     let start = applications.iter().map(|item| item.span.start).min();
@@ -230,27 +268,34 @@ fn imported_from(path: &str, program: &Program, name: &str) -> Option<String> {
     Some(parts.join("/"))
 }
 
-fn identifiers(source: &SourceFile, span: Span) -> impl Iterator<Item = String> {
-    // Interpolated text is read again as code, so its names count too.
+/// The names a declaration writes as code, and its texts that are only a name.
+fn identifiers(source: &SourceFile, span: Span) -> (BTreeSet<String>, BTreeSet<String>) {
     let slice = SourceFile::new("<declaration>", source.slice(span));
     let tokens = zirk_lexer::tokenize(&slice, &mut DiagnosticSink::new());
     let mut names = BTreeSet::new();
+    let mut texts = BTreeSet::new();
     for token in tokens {
         match token.kind {
             TokenKind::Identifier(name) => {
                 names.insert(name);
             }
-            _ if slice.slice(token.span).contains('{') => {
-                let words = slice.slice(token.span);
-                names.extend(
-                    words
-                        .split(|letter: char| !letter.is_alphanumeric() && letter != '_')
-                        .filter(|word| !word.is_empty())
-                        .map(str::to_owned),
-                );
+            _ => {
+                let written = slice.slice(token.span);
+                let is_word = |letter: char| letter.is_alphanumeric() || letter == '_';
+                // Interpolated text is read again as code, so its names count
+                // too.
+                if written.contains('{') {
+                    let words = written.split(|letter| !is_word(letter));
+                    names.extend(words.filter(|word| !word.is_empty()).map(str::to_owned));
+                } else if let Some(text) = written
+                    .strip_prefix('"')
+                    .and_then(|text| text.strip_suffix('"'))
+                    .filter(|text| !text.is_empty() && text.chars().all(is_word))
+                {
+                    texts.insert(text.to_owned());
+                }
             }
-            _ => {}
         }
     }
-    names.into_iter()
+    (names, texts)
 }

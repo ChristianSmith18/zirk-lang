@@ -627,6 +627,7 @@ fn scan_expression<'a>(
                             | "builder.add_contract"
                             | "builder.add_descriptor"
                             | "builder.add_registry_entry"
+                            | "builder.initialize_field"
                             | "builder.emit_metadata"
                             | "builder.apply_to_target"
                             | "builder.require_nonempty"

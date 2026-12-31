@@ -503,7 +503,7 @@ main();
 "#;
     let generated = compile(&modules, main).expect("modules compile");
     let app = &generated[position(&generated, "if module == AppModule {")..];
-    let app = &app[..position(app, "return routes; }")];
+    let app = &app[..position(app, "return HTTPModule.of(\"AppModule\", routes, steps); }")];
     assert_eq!(app.matches("routes.add(").count(), 2, "{app}");
     let loose = generated
         .lines()

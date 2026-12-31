@@ -100,11 +100,11 @@ fn abstract_method_inspection_succeeds_while_unsupported_targets_fail_explicitly
     for (fixture, diagnostic) in [
         (
             "demo/fixtures/59-parametro-funcion-tipo-invalido.zrk",
-            "requires a non-variadic integer, binary-float, or Decimal parameter",
+            "requires an integer, binary-float, or Decimal attribute or non-variadic parameter",
         ),
         (
             "demo/fixtures/59-parametro-metodo-tipo-invalido.zrk",
-            "requires a non-variadic integer, binary-float, or Decimal parameter",
+            "requires an integer, binary-float, or Decimal attribute or non-variadic parameter",
         ),
         (
             "demo/fixtures/59-metodo-around-argumento-invalido.zrk",

@@ -112,6 +112,7 @@ pub(super) fn compile_time_intrinsic_operation(name: &str) -> Option<&str> {
             | "builder.add_contract"
             | "builder.add_descriptor"
             | "builder.add_registry_entry"
+            | "builder.initialize_field"
             | "builder.emit_metadata"
             | "builder.apply_to_target"
             | "builder.require_nonempty"

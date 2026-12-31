@@ -1,0 +1,60 @@
+import { stdout } from std.io;
+
+share contract Guard { allows(): Boolean; }
+
+share class Login implements Guard { construct() { } allows(): Boolean { return true; } }
+
+share class Office implements Guard { construct() { } allows(): Boolean { return false; } }
+
+share class Names { construct(public first: String, public count: Int32) { } }
+
+fn dec Guards(label: String, ...guards: Class<Guard>) {
+    class(target) {
+        match target.transform {
+            Augment(builder) => {
+                mut names: String = label;
+                mut listed: Array<String> = [];
+                for guard in guards {
+                    names = names + " " + guard.name;
+                    listed = [...listed, guard.name];
+                }
+                builder.add_descriptor("guards", Names(names, listed.length as Int32));
+                if guards.length > 1 {
+                    builder.add_descriptor("second", Names(guards[1].name, 1));
+                }
+            }
+            _ => { }
+        }
+    }
+}
+
+fn dec Words(...words: String) {
+    class(target) {
+        match target.transform {
+            Augment(builder) => {
+                mut joined: String = "";
+                for word in words { joined = joined + word; }
+                builder.add_descriptor("words", Names(joined, words.length as Int32));
+            }
+            _ => { }
+        }
+    }
+}
+
+@Guards("both", Login, Office)
+@Words("a", "b", "c")
+share class Both { construct() { } }
+
+@Guards("none")
+@Words
+share class None { construct() { } }
+
+fn main(): Void {
+    stdout.println(Both.guards.first + " " + Both.guards.count.to_string());
+    stdout.println(Both.second.first);
+    stdout.println(Both.words.first + " " + Both.words.count.to_string());
+    stdout.println(None.guards.first + " " + None.guards.count.to_string());
+    stdout.println(None.words.count.to_string());
+}
+
+main();

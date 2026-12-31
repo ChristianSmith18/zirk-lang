@@ -64,6 +64,16 @@
       "negative_code": "ZCT010"
     },
     {
+      "name": "builder.initialize_field",
+      "targets": ["class"],
+      "input": "FieldInitializerDescriptor(field: String, function: String, arguments: Array<String>)",
+      "generated": "One assignment at the start of every constructor, from a checked call to a top-level function",
+      "limits": ["Field must exist and not be static", "A field is initialized once", "Function must declare its return type and return its only type parameter", "A field with a value needs a function that can return null", "A subclass must declare its constructor"],
+      "positive_fixture": "demo/fixtures/64-field-initializer.zrk",
+      "negative_fixture": "demo/fixtures/64-field-initializer-invalid.zrk",
+      "negative_code": "E0497"
+    },
+    {
       "name": "builder.require_nonempty",
       "targets": ["non-static String attribute during Augment"],
       "input": "No arguments",
@@ -95,9 +105,9 @@
     },
     {
       "name": "builder.require_at_least",
-      "targets": ["non-variadic Int8 through UInt128, Float16 through Float128, or Decimal parameter on executable functions, methods, initializers, or lambdas during Augment"],
+      "targets": ["non-variadic Int8 through UInt128, Float16 through Float128, or Decimal parameter on executable functions, methods, initializers, or lambdas during Augment", "non-static attributes of those types during Augment"],
       "input": "One detached finite lower bound from the same numeric family; integer bounds are represented by the supported signed 128-bit literal payload",
-      "generated": "Checked entry validation raising InvalidArgumentError",
+      "generated": "Checked entry validation raising InvalidArgumentError; for an attribute, also in constructors and later assignments",
       "limits": ["Nullable, variadic, bodyless, unsupported, mismatched, or out-of-range combinations fail with E0497", "Binary-float bounds must match width", "Float128 bounds are round-tripped through exact decimal text", "Integer bounds use the signed 128-bit literal payload", "Bounds are checked in source order"],
       "positive_fixture": "demo/fixtures/54-parametro-numerico-matriz.zrk",
       "negative_fixture": "demo/fixtures/54-parametro-rango-tipo-invalido.zrk",
@@ -105,9 +115,9 @@
     },
     {
       "name": "builder.require_at_most",
-      "targets": ["non-variadic Int8 through UInt128, Float16 through Float128, or Decimal parameter on executable functions, methods, initializers, or lambdas during Augment"],
+      "targets": ["non-variadic Int8 through UInt128, Float16 through Float128, or Decimal parameter on executable functions, methods, initializers, or lambdas during Augment", "non-static attributes of those types during Augment"],
       "input": "One detached finite upper bound from the same numeric family; integer bounds are represented by the supported signed 128-bit literal payload",
-      "generated": "Checked entry validation raising InvalidArgumentError",
+      "generated": "Checked entry validation raising InvalidArgumentError; for an attribute, also in constructors and later assignments",
       "limits": ["Nullable, variadic, bodyless, unsupported, mismatched, or out-of-range combinations fail with E0497", "Binary-float bounds must match width", "Float128 bounds are round-tripped through exact decimal text", "Integer bounds use the signed 128-bit literal payload", "Bounds are checked in source order"],
       "positive_fixture": "demo/fixtures/54-parametro-numerico-matriz.zrk",
       "negative_fixture": "demo/fixtures/54-parametro-rango-tipo-invalido.zrk",
