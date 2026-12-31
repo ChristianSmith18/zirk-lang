@@ -743,6 +743,15 @@ fn next_threshold(minimum: usize, live: usize) -> usize {
     minimum.max(doubled.saturating_add(doubled.min(MAX_EXTRA_HEADROOM)))
 }
 
+/// The floor of the threshold while `mutators` other threads allocate too. Each
+/// collection stops them all, so what they may allocate between two grows with
+/// how many they are, up to [`MOST_SHARES`] times the usual.
+fn minimum_for(configured: usize, mutators: usize) -> usize {
+    configured.saturating_mul((2 * mutators).clamp(1, MOST_SHARES))
+}
+
+const MOST_SHARES: usize = 16;
+
 #[inline]
 unsafe fn header_word(object: *mut c_void, word: usize) -> *mut usize {
     unsafe { (object as *mut usize).add(word) }
@@ -1153,8 +1162,7 @@ mod stw {
         !GATE.lock().unwrap().participants.is_empty()
     }
 
-    #[cfg(test)]
-    pub(super) fn participant_count_for_tests() -> usize {
+    pub(super) fn participant_count() -> usize {
         GATE.lock().unwrap().participants.len()
     }
 
@@ -1459,10 +1467,7 @@ mod stw {
 
 #[cfg(test)]
 pub(crate) fn shutdown_snapshot_for_tests() -> (bool, usize) {
-    (
-        heap::is_published_for_tests(),
-        stw::participant_count_for_tests(),
-    )
+    (heap::is_published_for_tests(), stw::participant_count())
 }
 
 /// Scoped registration for a non-coordinator thread that can access the
@@ -1818,7 +1823,8 @@ fn collect_with(walk_mutator_chains: bool) {
         clear_dead_weak_cells(&heap.space, &weak_cells);
         heap.live_bytes = sweep(&mut heap.space);
         if !heap.fixed_threshold {
-            heap.threshold = next_threshold(heap.min_threshold, heap.live_bytes);
+            let minimum = minimum_for(heap.min_threshold, stw::participant_count());
+            heap.threshold = next_threshold(minimum, heap.live_bytes);
         }
         heap.space
             .release_empty(cached_blocks(heap.threshold, heap.live_bytes));
@@ -3751,6 +3757,15 @@ mod tests {
         assert!(is_managed_allocation(large));
         zirk_rt_pop_frame();
         reset_state_for_tests();
+    }
+
+    #[test]
+    fn threads_that_allocate_together_collect_less_often() {
+        assert_eq!(minimum_for(100, 0), 100);
+        assert_eq!(minimum_for(100, 1), 200);
+        assert_eq!(minimum_for(100, 6), 1200);
+        assert_eq!(minimum_for(100, 64), 1600);
+        assert_eq!(minimum_for(usize::MAX, 2), usize::MAX);
     }
 
     #[test]
