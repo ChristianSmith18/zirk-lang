@@ -193,6 +193,7 @@ otherwise with its public fields; `String` is text,
 that the handler throws and that implements `HTTPResponder` of `std.http`
 answers with its own `to_response()`; a `route_error` of the route wins over it,
 and any other error is a 500 that tells the client nothing about its cause.
+A request creates each of its providers the first time something asks for it.
 What the constructor of a provider throws is answered in the same way when the
 provider lives for one request; what an application provider throws reaches the
 code that asks for the routes.

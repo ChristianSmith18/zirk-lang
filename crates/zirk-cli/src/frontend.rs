@@ -2381,7 +2381,6 @@ fn append_provider_scope_containers(
 
     let steps = &plan.construction_order;
     let mut application_create_name = None;
-    let mut request_create_name = None;
     let dependencies_for = |step: &zirk_decorators::ProviderConstructionStep| {
         let mut dependencies = plan
             .dependencies
@@ -2583,12 +2582,14 @@ fn append_provider_scope_containers(
     }
 
     if has_request {
-        source.push_str(&format!("class {request_type} {{\n"));
-        if has_application {
-            source.push_str(&format!(
-                "    private inmut _application: {application_type};\n"
-            ));
-        }
+        // A request creates a provider the first time something asks for it,
+        // so a route neither pays for the providers of the others nor fails
+        // with them.
+        let application_value = if has_application {
+            "this._application"
+        } else {
+            ""
+        };
         let request_steps = steps
             .iter()
             .filter(|step| step.scope == ProviderScope::Request)
@@ -2599,38 +2600,38 @@ fn append_provider_scope_containers(
                 type_implements_resource(checked, &value_types[step.implementation.stable_id()])
             })
             .collect::<Vec<_>>();
-        if !request_resource_steps.is_empty() {
-            source.push_str("    private mut _closed: Boolean;\n");
-        }
-        for step in &request_steps {
-            let index = indices[step.implementation.stable_id()];
+        let held_type = |step: &zirk_decorators::ProviderConstructionStep| {
+            let ty = &value_types[step.implementation.stable_id()];
+            if ty.ends_with('?') {
+                ty.clone()
+            } else {
+                format!("{ty}?")
+            }
+        };
+        source.push_str(&format!("class {request_type} {{\n"));
+        if has_application {
             source.push_str(&format!(
-                "    private inmut _provider_{index}: {};\n",
-                value_types[step.implementation.stable_id()]
+                "    private inmut _application: {application_type};\n"
             ));
         }
-        let mut params = Vec::new();
-        if has_application {
-            params.push(format!("application: {application_type}"));
-        }
-        params.extend(request_steps.iter().map(|step| {
-            let index = indices[step.implementation.stable_id()];
-            format!(
-                "provider_{index}: {}",
-                value_types[step.implementation.stable_id()]
-            )
-        }));
-        source.push_str(&format!("    construct({}) {{\n", params.join(", ")));
-        if !request_resource_steps.is_empty() {
-            source.push_str("        this._closed = false;\n");
+        for step in &request_steps {
+            source.push_str(&format!(
+                "    private mut _provider_{}: {};\n",
+                indices[step.implementation.stable_id()],
+                held_type(step)
+            ));
         }
         if has_application {
-            source.push_str("        this._application = application;\n");
+            source.push_str(&format!(
+                "    construct(application: {application_type}) {{\n        this._application = application;\n"
+            ));
+        } else {
+            source.push_str("    construct() {\n");
         }
         for step in &request_steps {
-            let index = indices[step.implementation.stable_id()];
             source.push_str(&format!(
-                "        this._provider_{index} = provider_{index};\n"
+                "        this._provider_{} = null;\n",
+                indices[step.implementation.stable_id()]
             ));
         }
         source.push_str("    }\n");
@@ -2644,127 +2645,47 @@ fn append_provider_scope_containers(
             }
         }
         for step in &request_steps {
-            let index = indices[step.implementation.stable_id()];
-            source.push_str(&format!(
-                "    provider_{index}(): {} {{ return this._provider_{index}; }}\n",
-                value_types[step.implementation.stable_id()]
-            ));
-        }
-        if !request_resource_steps.is_empty() {
-            source.push_str("    close(): Void {\n        if this._closed { return; }\n        this._closed = true;\n");
-            for step in request_resource_steps.iter().rev() {
-                let index = indices[step.implementation.stable_id()];
-                source.push_str(&format!("        _ = this._provider_{index}.close();\n"));
-            }
-            source.push_str("    }\n");
-        }
-        let effects = request_steps
-            .iter()
-            .flat_map(|step| {
-                factory_effects
-                    .get(step.implementation.stable_id())
-                    .into_iter()
-                    .flatten()
-                    .cloned()
-            })
-            .collect::<std::collections::BTreeSet<_>>();
-        let throws = if effects.is_empty() {
-            String::new()
-        } else {
-            format!(
-                " throws {}",
-                effects.into_iter().collect::<Vec<_>>().join(" | ")
-            )
-        };
-        let create_params = if has_application {
-            format!("application: {application_type}")
-        } else {
-            String::new()
-        };
-        source.push_str("}\n");
-        let mut create_name = format!("{request_type}_create");
-        while program
-            .functions
-            .iter()
-            .any(|function| function.name.name == create_name)
-        {
-            create_name.push('_');
-        }
-        request_create_name = Some(create_name.clone());
-        source.push_str(&format!(
-            "fn {create_name}({create_params}): {request_type}{throws} {{\n"
-        ));
-        let mut constructed = std::collections::HashMap::<String, String>::new();
-        for (step_position, step) in request_steps.iter().enumerate() {
-            let index = indices[step.implementation.stable_id()];
+            let id = step.implementation.stable_id();
+            let index = indices[id];
             refuse_kept_resource(step)?;
             let arguments = dependencies_for(step)
                 .iter()
                 .map(|dependency| {
-                    let provider_id = dependency.provider.stable_id();
-                    let provider = steps
-                        .iter()
-                        .find(|candidate| candidate.implementation.stable_id() == provider_id)
-                        .ok_or_else(|| {
-                            "request dependency is missing from the construction plan".to_owned()
-                        })?;
-                    match provider.scope {
-                        ProviderScope::Application if has_application => {
-                            Ok(format!("application.provider_{}()", indices[provider_id]))
+                    let provider = step_of(dependency.provider.stable_id())?;
+                    let index = indices[provider.implementation.stable_id()];
+                    Ok(match provider.scope {
+                        ProviderScope::Application => {
+                            format!("this._application.provider_{index}()")
                         }
-                        ProviderScope::Request => {
-                            constructed.get(provider_id).cloned().ok_or_else(|| {
-                                format!(
-                                    "request provider `{}` depends on a later request provider",
-                                    step.implementation.declaration()
-                                )
-                            })
-                        }
+                        ProviderScope::Request => format!("this.provider_{index}()"),
                         // Each class that asks for one receives its own.
-                        ProviderScope::Transient => Ok(format!(
-                            "_zirk_resolve_provider_{}({})",
-                            indices[provider_id],
-                            if has_application { "application" } else { "" }
-                        )),
-                        _ => Err(format!(
-                            "request provider `{}` has an unsupported dependency scope",
-                            step.implementation.declaration()
-                        )),
-                    }
+                        ProviderScope::Transient => {
+                            format!("_zirk_resolve_provider_{index}({application_value})")
+                        }
+                    })
                 })
-                .collect::<Result<Vec<_>, _>>()?
+                .collect::<Result<Vec<_>, String>>()?
                 .join(", ");
-            let callable = step.factory.as_ref().unwrap_or(&step.implementation);
-            let callable_name = callable_names.get(callable.stable_id()).ok_or_else(|| {
-                format!(
-                    "provider factory `{}` is not imported",
-                    callable.declaration()
-                )
-            })?;
-            let local = format!("provider_value_{index}");
-            construct_scoped_provider(
-                source,
-                &local,
-                &value_types[step.implementation.stable_id()],
-                &format!("{callable_name}({arguments})"),
-                factory_effects.get(step.implementation.stable_id()),
-                &open_resources(&request_steps[..step_position], &constructed),
-            );
-            constructed.insert(step.implementation.stable_id().to_owned(), local);
+            source.push_str(&format!(
+                "    provider_{index}(): {ty}{throws} {{\n        inmut held: {held} = this._provider_{index};\n        if held != null {{ return held; }}\n        inmut created: {ty} = {callable}({arguments});\n        this._provider_{index} = created;\n        return created;\n    }}\n",
+                ty = value_types[id],
+                throws = effect_suffix(step),
+                held = held_type(step),
+                callable = callable_name_of(step)?,
+            ));
         }
-        let mut values = Vec::new();
-        if has_application {
-            values.push("application".to_owned());
+        if !request_resource_steps.is_empty() {
+            source.push_str("    close(): Void {\n");
+            for step in request_resource_steps.iter().rev() {
+                let index = indices[step.implementation.stable_id()];
+                source.push_str(&format!(
+                    "        inmut held_{index}: {} = this._provider_{index};\n        this._provider_{index} = null;\n        if held_{index} != null {{ _ = held_{index}.close(); }}\n",
+                    held_type(step)
+                ));
+            }
+            source.push_str("    }\n");
         }
-        values.extend(
-            request_steps
-                .iter()
-                .map(|step| constructed[step.implementation.stable_id()].clone()),
-        );
-        source.push_str(&format!(
-            "    return {request_type}({});\n}}\n",
-            values.join(", ")
-        ));
+        source.push_str("}\n");
     }
 
     // A transient resolver always constructs a fresh instance, but receives the
@@ -2855,12 +2776,10 @@ fn append_provider_scope_containers(
                     holds_resources: has_application_resources,
                 }
             }),
-            request: request_create_name.as_deref().map(|create_name| {
-                crate::framework_routes::ScopeContainer {
-                    type_name: &request_type,
-                    create_name,
-                    holds_resources: has_request_resources,
-                }
+            request: has_request.then_some(crate::framework_routes::ScopeContainer {
+                type_name: &request_type,
+                create_name: &request_type,
+                holds_resources: has_request_resources,
             }),
             local_package,
             requires_every_route: serves_routes,

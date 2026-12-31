@@ -37,6 +37,15 @@ In a program that serves a group, a class of the group or a step of its routes S
 - **WHEN** two modules import the module that exports an application provider
 - **THEN** both receive the same object
 
+### Requirement: A request creates what it uses
+
+A request provider SHALL be created the first time the route, one of its steps or another provider asks for it, and at most once for each request. The steps of `before` SHALL run before the class of the handler is created.
+
+#### Scenario: Provider of another route
+
+- **WHEN** a request provider that only `/faulty` uses throws
+- **THEN** a request to any other route is answered as usual
+
 ### Requirement: Providers can fail
 
 A provider SHALL be able to throw from its constructor or function. For an application provider, the error SHALL reach the code that asks for the routes. For any other scope, it SHALL be answered as an error of the route. The resources of the same scope that were already created SHALL be closed.

@@ -285,22 +285,34 @@ fn a_module_serves_guarded_routes_and_checks_the_body() {
 }
 
 #[test]
-fn a_provider_that_fails_answers_500_and_the_server_goes_on() {
+fn a_provider_that_fails_answers_500_only_where_it_is_used() {
     let application = APPLICATION
-        .replace("@Controller(\"/items\") share class Items implements Controlled {\n    construct() {}", "@Controller(\"/items\") share class Items implements Controlled {\n    construct(private faulty: Faulty) {}");
-    let application = application
         .replace(
-            "@Controller(\"/items\")",
-            "@Injectable(\"request\") share class Faulty { construct() throws Broken { throw Broken(); } }\n@Controller(\"/items\")",
-        )
-        .replace("[Marker]", "[Marker, Faulty]");
+            "@Module([Items], [KeysModule], [Marker], [])",
+            r#"@Injectable("request") share class Faulty { construct() throws Broken { throw Broken(); } }
+@Controller("/faulty") share class Unlucky implements Controlled {
+    construct(private faulty: Faulty) {}
+    @Get("/") show(): String { return "never"; }
+    @Guards(KeyGuard) @Get("/guarded") guarded(): String { return "never"; }
+}
+@Module([Items, Unlucky], [KeysModule], [Marker, Faulty], [])"#,
+        );
     assert_ne!(application, APPLICATION);
     let requests = [
+        ("/faulty/", "", ""),
+        // The guard refuses before the controller is created.
+        ("/faulty/guarded", "", ""),
+        ("/faulty/guarded", "X-Key: open\r\n", ""),
         ("/items/new", "", r#"{"name":"lamp"}"#),
-        ("/items/marked", "X-Key: open\r\n", ""),
     ];
     let (_, answers) = serve("faulty", &application, &requests);
-    for answer in answers {
-        assert_eq!(answer, (500, "Internal Server Error".to_owned()));
+    let expected = [
+        (500, "Internal Server Error"),
+        (403, "refused"),
+        (500, "Internal Server Error"),
+        (200, "lamp none"),
+    ];
+    for ((answer, expected), request) in answers.iter().zip(expected).zip(requests) {
+        assert_eq!((answer.0, answer.1.as_str()), expected, "{request:?}");
     }
 }

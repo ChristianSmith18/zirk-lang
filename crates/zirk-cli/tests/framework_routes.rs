@@ -553,7 +553,7 @@ fn a_provider_can_fail_when_it_is_built() {
     let generated = compile(&store("request"), SERVE).expect("a failure in a request is answered");
     assert_eq!(
         generated
-            .matches("catch Throwable(_) { return HTTPResponse.from_text(500, \"Internal Server Error\"); }")
+            .matches("catch Throwable(_) { response = HTTPResponse.from_text(500, \"Internal Server Error\"); }")
             .count(),
         2,
         "{generated}"
@@ -580,7 +580,7 @@ fn each_class_receives_its_own_transient_provider() {
     )
     .expect("a transient provider fits in every scope");
     position(&generated, "Store(Stamp())");
-    position(&generated, "Items(_zirk_resolve_provider_");
+    position(&generated, "= Items(_zirk_resolve_provider_");
 
     let diagnostics = compile(
         &program(
@@ -753,7 +753,10 @@ fn a_contract_is_answered_by_the_class_the_module_lists() {
     for (controller, class) in [("Reader", "MemoryPages"), ("Other", "FilePages")] {
         position(
             &generated,
-            &format!("{controller}(application.provider_{}())", provider(class)),
+            &format!(
+                "{controller}(this._application.provider_{}())",
+                provider(class)
+            ),
         );
     }
 }

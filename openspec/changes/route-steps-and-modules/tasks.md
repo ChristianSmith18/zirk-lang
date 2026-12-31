@@ -15,6 +15,7 @@
 - [ ] 2.5 Give each class its own transient provider; verify two consumers of different scopes.
 - [ ] 2.6 Import the contract that a function provides.
 - [ ] 2.7 Answer for a contract with the listed class that implements it; verify two modules with different classes, and two classes in one.
+- [ ] 2.8 Create the request providers that each route uses; verify a failing one and a refused request.
 
 ## 3. Close
 

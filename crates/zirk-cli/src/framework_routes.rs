@@ -408,8 +408,6 @@ struct ResolvedRoute<'a> {
     before: Vec<ResolvedStep>,
     /// The steps that run around the call, once the parameters are valid.
     around: Vec<ResolvedStep>,
-    /// What creating the providers of the request can throw.
-    scope_errors: CaughtErrors,
     /// Where the name of the class that declares the route is written.
     controller: Option<Span>,
 }
@@ -1034,7 +1032,7 @@ fn resolve_route<'a>(
         .collect::<Vec<_>>();
     let mut errors = resolve_error_mappings(context, record, &thrown, &fail)?;
     if let Some((class, _)) = find_method(context, record) {
-        thrown.extend(transient_effects(context, &class.name.name));
+        thrown.extend(creation_effects(context, &class.name.name));
     }
 
     let mut bindings = context
@@ -1068,7 +1066,7 @@ fn resolve_route<'a>(
         )
         .inspect(|_| {
             if matches!(binding.binding, RouteParameterBinding::Dependency) {
-                thrown.extend(transient_effects(context, &binding.type_name));
+                thrown.extend(creation_effects(context, &binding.type_name));
             }
         })
         .map_err(|(cause, help)| {
@@ -1092,16 +1090,6 @@ fn resolve_route<'a>(
         .map_err(|(cause, help)| fail(cause, &help))?;
     let around = resolve_steps(context, record, "around", &mut imports)
         .map_err(|(cause, help)| fail(cause, &help))?;
-    let request_effects = context
-        .steps
-        .iter()
-        .filter(|step| step.scope == ProviderScope::Request)
-        .filter_map(|step| context.factory_effects.get(step.implementation.stable_id()))
-        .flatten()
-        .cloned()
-        .collect::<Vec<_>>();
-    let scope_errors = CaughtErrors::of(context, &request_effects, &mut imports)
-        .map_err(|(cause, help)| fail(cause, &help))?;
 
     Ok(ResolvedRoute {
         method,
@@ -1117,7 +1105,6 @@ fn resolve_route<'a>(
         has_unmapped_error,
         before,
         around,
-        scope_errors,
         controller: find_method(context, record).map(|(class, _)| class.name.span),
     })
 }
@@ -1164,11 +1151,11 @@ fn complete_error_mappings(
         .any(|error| !errors.iter().any(|mapping| mapping.type_name == *error)))
 }
 
-/// What asking for a provider can throw at the place that asks: only a
-/// transient one is created there.
-fn transient_effects(context: &RouteContext<'_>, type_name: &str) -> Vec<String> {
+/// What asking for a provider can throw at the place that asks: the ones of
+/// the application already exist, and the others are created there.
+fn creation_effects(context: &RouteContext<'_>, type_name: &str) -> Vec<String> {
     find_provider(context, type_name)
-        .filter(|provider| provider.scope == ProviderScope::Transient)
+        .filter(|provider| provider.scope != ProviderScope::Application)
         .and_then(|provider| {
             context
                 .factory_effects
@@ -1302,7 +1289,7 @@ fn resolve_step(
         .iter()
         .map(|error| context.checked.describe_type(*error))
         .collect::<Vec<_>>();
-    thrown.extend(transient_effects(context, &class.name));
+    thrown.extend(creation_effects(context, &class.name));
     Ok(ResolvedStep {
         instance,
         errors: CaughtErrors::of(context, &thrown, imports)?,
@@ -2144,8 +2131,8 @@ fn catches(errors: &[ErrorMapping], has_unmapped_error: bool, target: &str) -> S
     clauses
 }
 
-/// Creates the providers of the request, or answers for the one that failed.
-fn request_scope(context: &RouteContext<'_>, route: &ResolvedRoute<'_>) -> String {
+/// Creates what holds the providers of the request.
+fn request_scope(context: &RouteContext<'_>) -> String {
     let Some(scope) = &context.request else {
         return String::new();
     };
@@ -2158,15 +2145,7 @@ fn request_scope(context: &RouteContext<'_>, route: &ResolvedRoute<'_>) -> Strin
             ""
         }
     );
-    let type_name = scope.type_name;
-    if route.scope_errors.any() {
-        format!(
-            "mut request_scope: {type_name}; try {{ request_scope = {create}; }}{} ",
-            route.scope_errors.catches("return")
-        )
-    } else {
-        format!("mut request_scope: {type_name} = {create}; ")
-    }
+    format!("mut request_scope: {} = {create}; ", scope.type_name)
 }
 
 /// Reads the parameters, calls the handler and gives its answer to the client,
@@ -2270,7 +2249,7 @@ fn route_handler(context: &RouteContext<'_>, route: &ResolvedRoute<'_>) -> Strin
         .request
         .as_ref()
         .is_some_and(|scope| scope.holds_resources);
-    let mut body = request_scope(context, route);
+    let mut body = request_scope(context);
     let mut request = "request".to_owned();
     if route.has_steps() {
         let (steps, received) = steps_body(route, closes_request);
