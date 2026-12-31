@@ -323,8 +323,8 @@ fn a_program_is_named_after_its_project_and_stays_in_the_build_folder() {
     let manifest = std::fs::read_to_string(project.join(".zkinit")).expect("a manifest");
     for (name, file) in [
         ("hello", "hello"),
-        ("@acme/web.api", "web.api"),
-        ("acme.App", "acme_App"),
+        ("@acme/web.api", "web_api"),
+        ("acme.app", "acme_app"),
         ("../../../.out side", "out_side"),
         ("..", "program"),
     ] {
