@@ -314,6 +314,8 @@ pub fn emit_object_for_triple_with_optimization(
         .boxed());
     }
 
+    expect_word_alignment(module);
+
     let (rooted_alone, rooted_per_slot);
     let mut module = module;
     if optimization.pipeline().is_some() {
@@ -439,6 +441,34 @@ fn freeze_select_conditions(module: &Module<'_>) {
                     let frozen =
                         LLVMBuildFreeze(builder.as_mut_ptr(), condition, c"frozen".as_ptr());
                     LLVMSetOperand(instruction.as_value_ref(), 0, frozen);
+                }
+            }
+        }
+    }
+}
+
+/// The alignment that every address in memory of the program is sure to have.
+const WORD_ALIGNMENT: u32 = 8;
+
+/// Makes no load or store expect more than [`WORD_ALIGNMENT`].
+///
+/// LLVM takes a 16-byte value to be aligned to its size, but the elements of an
+/// array start 24 bytes into the object. On x86-64 an aligned access to such an
+/// element ends the program.
+fn expect_word_alignment(module: &Module<'_>) {
+    for function in module.get_functions() {
+        for block in function.get_basic_block_iter() {
+            for instruction in block.get_instructions() {
+                if matches!(
+                    instruction.get_opcode(),
+                    InstructionOpcode::Load | InstructionOpcode::Store
+                ) && instruction
+                    .get_alignment()
+                    .is_ok_and(|alignment| alignment > WORD_ALIGNMENT)
+                {
+                    instruction
+                        .set_alignment(WORD_ALIGNMENT)
+                        .expect("8 is a valid alignment");
                 }
             }
         }
@@ -710,6 +740,56 @@ mod tests {
         ] {
             assert_eq!(baseline_cpu(triple), "generic", "{triple}");
         }
+    }
+
+    #[test]
+    fn wide_values_are_not_expected_to_be_aligned_to_their_size() {
+        let context = inkwell::context::Context::create();
+        let module = context.create_module("wide_values");
+        let ptr = context.ptr_type(Default::default());
+        let wide: [inkwell::types::BasicTypeEnum; 3] = [
+            context.i128_type().into(),
+            context.f128_type().into(),
+            context
+                .struct_type(
+                    &[context.i32_type().into(), context.f128_type().into()],
+                    false,
+                )
+                .into(),
+        ];
+        let builder = context.create_builder();
+        for (index, ty) in wide.into_iter().enumerate() {
+            let function = module.add_function(
+                &format!("copy_{index}"),
+                context
+                    .void_type()
+                    .fn_type(&[ptr.into(), ptr.into()], false),
+                None,
+            );
+            builder.position_at_end(context.append_basic_block(function, "entry"));
+            let at = |index| {
+                function
+                    .get_nth_param(index)
+                    .expect("declared parameter")
+                    .into_pointer_value()
+            };
+            let value = builder.build_load(ty, at(0), "value").expect("load");
+            builder.build_store(at(1), value).expect("store");
+            builder.build_return(None).expect("return");
+        }
+
+        let triple = "x86_64-unknown-linux-gnu";
+        let machine = target_machine(triple, CodegenOptimizationLevel::Default)
+            .expect("x86-64 target machine");
+        verify(&module, &machine).expect("valid module");
+        expect_word_alignment(&module);
+        optimize(&module, &machine, "default<O2>").expect("optimize");
+        let assembly = machine
+            .write_to_memory_buffer(&module, FileType::Assembly)
+            .expect("assembly");
+        let assembly = String::from_utf8_lossy(assembly.as_slice()).into_owned();
+        assert!(assembly.contains("movups"), "{assembly}");
+        assert!(!assembly.contains("movaps"), "{assembly}");
     }
 
     #[test]
