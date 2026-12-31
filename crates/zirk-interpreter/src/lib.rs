@@ -3144,7 +3144,7 @@ impl<'module> Interpreter<'module> {
             // no-ops here; native codegen maps the same IR instruction to the
             // runtime collector ABI.
             // Nothing is optimized away here.
-            InstKind::SafepointPoll | InstKind::Keep(_) => Ok(None),
+            InstKind::SafepointPoll | InstKind::Keep(_) | InstKind::ArrayPrefetch { .. } => Ok(None),
             // Job values and the completion-order scheduler are not modeled by
             // this interpreter. Browser preflight rejects this operation; keep
             // a defensive failure here so future execution paths cannot invent
@@ -12318,6 +12318,7 @@ pub fn instruction_support(instruction: &InstKind) -> BrowserSupport {
         | InstKind::ScanBlock { .. }
         | InstKind::ScanSelect { .. }
         | InstKind::ArrayStoreInBounds { .. }
+        | InstKind::ArrayPrefetch { .. }
         | InstKind::ListAdd { .. }
         | InstKind::ListInsert { .. }
         | InstKind::ListRemove { .. }

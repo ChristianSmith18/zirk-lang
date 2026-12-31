@@ -16293,6 +16293,30 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     .expect("array store");
                 None
             }
+            ir::InstKind::ArrayPrefetch { receiver, index } => {
+                let ir::IrType::Array(id) = self.value_types[&receiver.0] else {
+                    unreachable!("verified: a prefetch is of an array")
+                };
+                let ptr = self.element_in_bounds(
+                    self.operand(*receiver).into_pointer_value(),
+                    self.operand(*index).into_int_value(),
+                    self.byte_size_of(self.module.array_types[id as usize]),
+                );
+                let function = inkwell::intrinsics::Intrinsic::find("llvm.prefetch")
+                    .and_then(|found| {
+                        let pointer = self.context.ptr_type(AddressSpace::default());
+                        found.get_declaration(self.llvm, &[pointer.into()])
+                    })
+                    .expect("LLVM can prefetch from a pointer");
+                // To write it, into the nearest cache, as data.
+                let word = self.context.i32_type();
+                let [store, nearest, data] =
+                    [1, 3, 1].map(|value| word.const_int(value, false).into());
+                self.builder
+                    .build_call(function, &[ptr.into(), store, nearest, data], "")
+                    .expect("prefetch an element");
+                None
+            }
             ir::InstKind::DequePushFront { receiver, value }
             | ir::InstKind::DequePushBack { receiver, value } => {
                 let receiver = self.operand(*receiver).into_pointer_value();

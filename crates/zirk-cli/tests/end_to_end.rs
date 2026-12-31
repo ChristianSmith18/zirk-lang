@@ -24864,6 +24864,126 @@ main();
     }
 }
 
+/// A loop that asks for what it writes some turns ahead writes the same
+/// elements and fails at the same one, at every stride around those it does it
+/// for and at every number of turns around a block of them.
+#[test]
+fn writes_asked_for_ahead_land_and_fail_as_the_checked_ones() {
+    let mut functions = String::new();
+    let mut calls = String::new();
+    for (ty, one) in [
+        ("Int64", "1"),
+        ("Int32", "1"),
+        ("Int16", "1"),
+        ("UInt8", "1"),
+        ("Float32", "1.0f"),
+        ("Float64", "1.0f"),
+    ] {
+        functions.push_str(&format!(
+            r#"
+fn put_{ty}(a: Array<{ty}>, start: Int64, limit: Int64, step: Int64, one: {ty}): Int64 {{
+    mut last: Int64 = -1;
+    for mut i: Int64 = start; i < limit; i = i + step {{
+        a[i] = one;
+        last = i;
+    }}
+    return last;
+}}
+fn try_{ty}(length: Int64, limit: Int64, step: Int64): Void {{
+    inmut a: Array<{ty}> = Array(length);
+    inmut one: {ty} = {one} as {ty};
+    mut last: Int64 = -2;
+    mut code: String = "none";
+    try {{
+        last = put_{ty}(a, 1, limit, step, one);
+    }} catch IndexOutOfBoundsError(e) {{
+        code = "outside";
+    }}
+    mut digest: Int64 = 0;
+    mut count: Int64 = 0;
+    for mut i: Int64 = 0; i < length; i++ {{
+        if a[i] == one {{ digest = (digest * 31 + i) % 1000003; count++; }}
+    }}
+    stdout.println("{ty} {{length}} {{limit}} {{step}} {{last}} {{code}} {{count}} {{digest}}");
+}}
+"#
+        ));
+        calls.push_str(&format!(
+            "            try_{ty}(length, length, step);\n            try_{ty}(length, length + step * 2, step);\n"
+        ));
+    }
+    let source = format!(
+        r#"
+import {{ stdout }} from std.io;
+{functions}
+fn total(a: Array<Int64>, step: Int64, n: Int64, start: Int64): Void {{
+    mut sum: Int64 = start;
+    mut i: Int64 = 0;
+    try {{
+        while i < n {{
+            a[i] = i;
+            sum = sum + i;
+            i = i + step;
+        }}
+    }} catch ArithmeticOverflowError(e) {{
+        stdout.println("total {{e.code()}} at {{i}} {{sum}} {{a[i]}}");
+        return;
+    }}
+    stdout.println("total {{i}} {{sum}}");
+}}
+fn primes(n: Int64): Int64 {{
+    inmut composite: Array<UInt8> = Array(n + 1);
+    inmut one: UInt8 = 1;
+    mut count: Int64 = 0;
+    for mut i: Int64 = 2; i <= n; i++ {{
+        if composite[i] == 0 {{
+            count = count + 1;
+            for mut j: Int64 = i * i; j <= n; j = j + i {{ composite[j] = one; }}
+        }}
+    }}
+    return count;
+}}
+fn main(): Void {{
+    for step in [1, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 100, 127, 128, 129, 511, 512, 513] {{
+        for turns in [1, 255, 256, 257, 512, 700] {{
+            inmut length: Int64 = step * turns + 1;
+{calls}        }}
+    }}
+    inmut top: Int64 = 9223372036854775807;
+    for turn in [0, 3, 255, 256, 257, 600] {{
+        inmut a: Array<Int64> = Array(20000);
+        // The sum of the turns before, so that this one goes over.
+        total(a, 20, 20000, top - 10 * turn * (turn + 1));
+    }}
+    stdout.println(primes(1000000));
+}}
+main();
+"#
+    );
+    let dir = workspace("asked_ahead");
+    write_entry(dir.join("ahead.zrk"), &source).expect("write the program");
+    let run = |extra: &[&str]| {
+        let output = TestCommand::new(compiler())
+            .args(["run", "ahead.zrk"])
+            .args(extra)
+            .current_dir(&dir)
+            .output()
+            .expect("run the compiler");
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    };
+    let checked = run(&[]);
+    assert_eq!(checked.lines().count(), 20 * 6 * 6 * 2 + 6 + 1, "{checked}");
+    assert_eq!(
+        checked.matches(" outside ").count(),
+        20 * 6 * 6,
+        "{checked}"
+    );
+    assert_eq!(checked.matches("OVERFLOW").count(), 6, "{checked}");
+    assert!(checked.ends_with("\n78498\n"), "{checked}");
+    assert!(run(&["--release"]) == checked);
+}
+
 #[test]
 fn turns_taken_two_at_a_time_write_and_fail_as_one_after_the_other() {
     let source = r#"

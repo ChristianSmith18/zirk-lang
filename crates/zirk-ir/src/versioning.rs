@@ -46,6 +46,11 @@
 //! read, compute and check before either writes, and a check that fails
 //! leaves for the original with nothing written.
 //!
+//! A loop that writes an array at a variable stride may skip further than the
+//! processor follows by itself, so whole blocks of turns ask for each
+//! element some turns before they get there. Reads gain nothing from it: the processor starts later
+//! ones while it waits.
+//!
 //! A range loop learns its direction and its stride when it starts. It first
 //! gets a second copy for the common case, upwards one at a time, which is an
 //! ordinary counted loop and is versioned as one.
@@ -87,6 +92,18 @@ use terms::*;
 
 /// The most turns a copy goes through between two polls.
 const BLOCK: i128 = 256;
+
+/// How many turns ahead a loop that skips through an array asks for the
+/// elements it writes. Fewer would come too late.
+const AHEAD: i128 = 8;
+
+/// The bytes a loop must skip for that to pay: the processor keeps up with
+/// shorter strides by itself, and the lines of longer ones push each other out
+/// of the cache.
+const SKIPS: std::ops::Range<i128> = 64..512;
+
+/// A stride of whole ones of these the processor does follow by itself.
+const LINE: i128 = 128;
 
 /// A loop alone with fewer turns than this is left to the original, which the
 /// proof and the blocks would only slow down, unless it is known to be short.

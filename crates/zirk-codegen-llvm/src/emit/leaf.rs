@@ -110,6 +110,7 @@ fn frame_words(
             | I::ArrayLoadInBounds { .. }
             | I::ScanBlock { .. }
             | I::ScanSelect { .. }
+            | I::ArrayPrefetch { .. }
             | I::ArrayStoreInBounds { .. } => true,
             _ => false,
         };

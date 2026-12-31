@@ -47,6 +47,54 @@ pub(super) struct Loop {
 pub(super) struct Strip {
     pub(super) turns: i128,
     pub(super) deferred: Option<Deferred>,
+    pub(super) ahead: Option<Ahead>,
+}
+
+/// The writes of a loop that skip through arrays by a variable stride, which
+/// whole blocks of turns ask for ahead of time.
+pub(super) struct Ahead {
+    pub(super) writes: HashSet<Place>,
+    /// The size of each of their elements.
+    pub(super) bytes: i128,
+}
+
+/// Finds the loops in blocks that may ask for what they write.
+fn plan_ahead(shape: &Shape, loops: &mut [Loop], indexes: &HashMap<Place, (SlotId, Term)>) {
+    for of in 0..loops.len() {
+        let k = &loops[of];
+        if k.strip.is_none()
+            || k.pair.is_some()
+            || matches!(k.stride, Term::Constant(_))
+            || loops.iter().any(|inner| inner.parent == Some(of))
+        {
+            continue;
+        }
+        let mut sizes = BTreeSet::new();
+        let mut writes = HashSet::new();
+        for (&(block, at), (_, index)) in indexes {
+            if !k.blocks.contains(&block) || !index.follows(of) {
+                continue;
+            }
+            let InstKind::ArrayListStore { value, .. } = shape.block(block).instructions[at].kind
+            else {
+                continue;
+            };
+            let bits = match shape.producer(block, value).map(|value| value.ty) {
+                Some(IrType::Boolean) => 8,
+                Some(IrType::Int(width)) => width.bits(),
+                Some(IrType::Float(width)) => width.bits(),
+                _ => continue,
+            };
+            sizes.insert(i128::from(bits / 8));
+            writes.insert((block, at));
+        }
+        if sizes.len() == 1
+            && let Some(bytes) = sizes.pop_first()
+            && let Some(strip) = &mut loops[of].strip
+        {
+            strip.ahead = Some(Ahead { writes, bytes });
+        }
+    }
 }
 
 pub(super) struct Plan {
@@ -565,12 +613,14 @@ impl Forest<'_> {
             loops[0].strip = Some(Strip {
                 turns: BLOCK,
                 deferred: None,
+                ahead: None,
             });
         } else {
             self.cut(&mut loops, &members, &writes, &unchecked, &proven);
             plan_jams(shape, &mut loops, &arrays);
             plan_pairs(shape, &mut loops, &indexes, &proven);
         }
+        plan_ahead(shape, &mut loops, &indexes);
         let span = shape.block(outer.header).instructions.first()?.span;
         Some(Plan {
             loops,
@@ -635,6 +685,7 @@ impl Forest<'_> {
             loops[0].strip = Some(Strip {
                 turns: BLOCK,
                 deferred: deferred.remove(0),
+                ahead: None,
             });
             return;
         }
@@ -663,6 +714,7 @@ impl Forest<'_> {
             loops[0].strip = Some(Strip {
                 turns: BLOCK / inner.max(1),
                 deferred: None,
+                ahead: None,
             });
             return;
         }
@@ -683,6 +735,7 @@ impl Forest<'_> {
                     loops[child].strip = Some(Strip {
                         turns: BLOCK,
                         deferred: deferred[child].take(),
+                        ahead: None,
                     });
                 } else {
                     pending.push(child);

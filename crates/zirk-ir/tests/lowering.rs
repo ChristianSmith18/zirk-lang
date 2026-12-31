@@ -5411,6 +5411,66 @@ fn a_nan_check_stands_for_the_operations_it_reads() {
     assert_eq!(native_raises(&format!("{names}inmut low = a * b < c;")), 1);
 }
 
+/// How many writes `f` asks for some turns before it does them.
+fn asked_ahead(body: &str) -> usize {
+    let source = format!(
+        "fn g(): Void {{}}\n\
+         fn f(a: Array<Int64>, b: Array<Int64>, c: Array<UInt8>, n: Int64, k: Int64): Void {{ {body} }}\n\
+         fn main(): Void {{}}"
+    );
+    let lowered = compile(&source);
+    let module = version_loops(&lowered).unwrap_or(lowered);
+    verify(&module).expect("versioned IR stays well formed");
+    let f = module.function("f").expect("f lowered");
+    f.blocks
+        .iter()
+        .flat_map(|block| &block.instructions)
+        .filter(|instruction| matches!(instruction.kind, InstKind::ArrayPrefetch { .. }))
+        .count()
+}
+
+#[test]
+fn only_writes_at_a_variable_stride_are_asked_for_ahead() {
+    for (body, count) in [
+        ("for mut i: Int64 = 0; i < n; i = i + k { a[i] = 1; }", 1),
+        (
+            "for mut i: Int64 = 0; i <= n; i = i + k { c[i + 3] = 1 as UInt8; }",
+            1,
+        ),
+        ("for mut i: Int64 = 0; i < n; i = i + k { a[i] = b[i]; }", 1),
+        (
+            "for mut i: Int64 = 0; i < n; i = i + k { a[i] = 1; b[i] = 2; }",
+            2,
+        ),
+        (
+            "for mut i: Int64 = 1; i < n; i++ { for mut j: Int64 = i * i; j < n; j = j + i { c[j] = 1 as UInt8; } }",
+            1,
+        ),
+        // Elements of two sizes skip by different amounts.
+        (
+            "for mut i: Int64 = 0; i < n; i = i + k { a[i] = 1; c[i] = 2 as UInt8; }",
+            0,
+        ),
+        // Reads, strides known beforehand, and indexes that skip further.
+        (
+            "mut s: Int64 = 0; for mut i: Int64 = 0; i < n; i = i + k { s = s + a[i]; }",
+            0,
+        ),
+        ("for mut i: Int64 = 0; i < n; i++ { a[i] = 1; }", 0),
+        ("for mut i: Int64 = 0; i < n; i += 16 { a[i] = 1; }", 0),
+        (
+            "for mut i: Int64 = 0; i < n; i = i + k { a[i * 2] = 1; }",
+            0,
+        ),
+        (
+            "for mut i: Int64 = 0; i < n; i = i + k { g(); a[i] = 1; }",
+            0,
+        ),
+    ] {
+        assert_eq!(asked_ahead(body), count, "{body}");
+    }
+}
+
 /// How many accesses of `name` run unchecked once its loops are versioned.
 fn unchecked_accesses(source: &str) -> usize {
     let lowered = compile(source);
@@ -5447,12 +5507,17 @@ fn counted_loops_of_every_spelling_are_versioned() {
         "mut i: Int64 = 0; while i < n { a[i] = b[i]; i++; }",
         "mut i: Int64 = 0; while i < n { a[i] = b[i]; i = i + 1; }",
         "for mut i: Int64 = 0; i < n; i += 2 { a[i] = b[i]; }",
-        "for mut i: Int64 = 0; i <= n; i = i + n { a[i] = b[i]; }",
-        "inmut k: Int64 = b.length as Int64; mut i: Int64 = 0; while i < n { a[i] = b[i]; i = k + i; }",
         "for mut i: Int64 = 0; i < n; i++ { a[n * 2 + i] = b[n - 1 + i]; }",
         "for mut i: Int64 = 0; i < n; i++ { inmut at: Int64 = i + n; a[at] = b[at]; }",
     ] {
         assert_eq!(of_body(body), 2, "{body}");
+    }
+    // Once more in the copy that asks for what it writes ahead of time.
+    for body in [
+        "for mut i: Int64 = 0; i <= n; i = i + n { a[i] = b[i]; }",
+        "inmut k: Int64 = b.length as Int64; mut i: Int64 = 0; while i < n { a[i] = b[i]; i = k + i; }",
+    ] {
+        assert_eq!(of_body(body), 4, "{body}");
     }
 }
 
@@ -5885,7 +5950,9 @@ fn paired(body: &str) -> bool {
              fn main(): Void {{}}"
         ))
     };
-    of(body) > of(&body.replace("j++", "j += n"))
+    // A variable stride keeps to one turn, and writes the loop once more to ask
+    // for its elements ahead.
+    of(body) > of(&body.replace("j++", "j += n")) / 2
 }
 
 #[test]

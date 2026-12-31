@@ -167,6 +167,30 @@ impl Writer<'_> {
         }
     }
 
+    /// How far on a loop of that stride asks for elements of `bytes`, or zero
+    /// when it does not skip as [`SKIPS`] and [`LINE`] say.
+    fn ahead(&mut self, stride: SlotId, bytes: i128) -> SlotId {
+        let ahead = self.constant(0);
+        let least = self.constant(SKIPS.start / bytes);
+        let end = self.constant(SKIPS.end / bytes);
+        let after = self.block_id();
+        let short = self.compare(BinaryOp::Lt, stride, least);
+        self.leave_if(short, after);
+        let far = self.compare(BinaryOp::GtEq, stride, end);
+        self.leave_if(far, after);
+        let within = self.constant(LINE / bytes - 1);
+        let within = self.known(BinaryOp::BitAnd, stride, within);
+        let zero = self.constant(0);
+        let whole = self.compare(BinaryOp::Eq, within, zero);
+        self.leave_if(whole, after);
+        let turns = self.constant(AHEAD);
+        let distance = self.known(BinaryOp::Mul, turns, stride);
+        let distance = self.load(distance);
+        self.effect(InstKind::Store(ahead, distance));
+        self.finish(Terminator::Jump(after), after);
+        ahead
+    }
+
     /// Whether either condition holds.
     pub(super) fn either(&mut self, left: Operand, right: Operand) -> Operand {
         self.value(
@@ -311,6 +335,9 @@ struct Blocks {
     end: BlockId,
     bound: SlotId,
     reach: SlotId,
+    /// How far on the elements to ask for are, or zero not to ask, and the
+    /// copy of the loop that does.
+    ahead: Option<(SlotId, HashMap<BlockId, BlockId>)>,
     saved: Vec<(SlotId, SlotId)>,
     marked: Option<SlotId>,
 }
@@ -530,6 +557,11 @@ pub(super) fn apply(function: &mut Function, plan: &Plan, next: &mut Next) {
             let one = writer.constant(1);
             reach = writer.known(BinaryOp::Sub, reach, one);
         }
+        let ahead = strip.ahead.as_ref().map(|ahead| {
+            let distance = writer.ahead(stride, ahead.bytes);
+            let copies = of.blocks.iter().map(|&id| (id, writer.block_id()));
+            (distance, copies.collect())
+        });
         let ty = writer.slot_type(of.induction);
         let bound = writer.slot("<block>", ty);
         let [start, whole, rest, after] = [(); 4].map(|()| writer.block_id());
@@ -559,6 +591,7 @@ pub(super) fn apply(function: &mut Function, plan: &Plan, next: &mut Next) {
             end,
             bound,
             reach,
+            ahead,
             saved,
             marked,
         }));
@@ -608,7 +641,11 @@ pub(super) fn apply(function: &mut Function, plan: &Plan, next: &mut Next) {
         }
     }
     for block in &original {
-        copy_block(&mut writer, &targets, block);
+        copy_block(&mut writer, &targets, block, false);
+        let strip = targets.strips[targets.holding(block.id)].as_ref();
+        if strip.is_some_and(|blocks| blocks.ahead.is_some()) {
+            copy_block(&mut writer, &targets, block, true);
+        }
     }
     for (outer, group) in targets.groups.iter().enumerate() {
         if let Some(entry) = *group {
@@ -690,7 +727,14 @@ fn write_blocks(
     );
     let end = writer.known(BinaryOp::Add, turn, blocks.reach);
     writer.store_as(blocks.bound, end);
-    writer.finish(Terminator::Jump(head), blocks.rest);
+    if let Some((distance, copies)) = &blocks.ahead {
+        let zero = writer.constant(0);
+        let near = writer.compare(BinaryOp::Eq, *distance, zero);
+        writer.leave_if(near, head);
+        writer.finish(Terminator::Jump(copies[&of.header]), blocks.rest);
+    } else {
+        writer.finish(Terminator::Jump(head), blocks.rest);
+    }
     writer.store_as(blocks.bound, limit);
     writer.finish(Terminator::Jump(head), blocks.after);
 
@@ -756,12 +800,22 @@ pub(super) fn without_check(kind: InstKind) -> InstKind {
     }
 }
 
-/// Writes the copy of one block of the unit.
-fn copy_block(writer: &mut Writer, targets: &Targets, block: &Block) {
+/// Writes the copy of one block of the unit, or with `ahead` its copy in the
+/// loop that asks for what it writes some turns later.
+fn copy_block(writer: &mut Writer, targets: &Targets, block: &Block, ahead: bool) {
     let plan = targets.plan;
     let holding = targets.holding(block.id);
     let of = &plan.loops[holding];
     let strip = targets.strips[holding].as_ref().zip(of.strip.as_ref());
+
+    let ahead = strip
+        .filter(|_| ahead)
+        .and_then(|(blocks, _)| blocks.ahead.as_ref());
+    let target = |to: BlockId| {
+        ahead
+            .and_then(|(_, copies)| copies.get(&to).copied())
+            .unwrap_or_else(|| targets.of(Some(block.id), to))
+    };
 
     let mut values = HashMap::new();
     let mut instructions = Vec::new();
@@ -783,6 +837,45 @@ fn copy_block(writer: &mut Writer, targets: &Targets, block: &Block) {
             let new = writer.value_id();
             values.insert(result, new);
             copy.result = Some(new);
+        }
+        if let Some((distance, _)) = ahead
+            && let Some((_, strip)) = strip
+            && let Some(asked) = &strip.ahead
+            && asked.writes.contains(&(block.id, at))
+        {
+            let InstKind::ArrayStoreInBounds {
+                receiver, index, ..
+            } = copy.kind
+            else {
+                unreachable!("a planned write is an unchecked one");
+            };
+            let [ahead, later] = [(); 2].map(|()| writer.value_id());
+            let kinds = [
+                (Some(ahead), InstKind::Load(*distance)),
+                (
+                    Some(later),
+                    InstKind::Binary {
+                        op: BinaryOp::Add,
+                        left: index,
+                        right: Operand(ahead),
+                    },
+                ),
+                (
+                    None,
+                    InstKind::ArrayPrefetch {
+                        receiver,
+                        index: Operand(later),
+                    },
+                ),
+            ];
+            for (result, kind) in kinds {
+                instructions.push(Instruction {
+                    result,
+                    kind,
+                    ty: if result.is_some() { WIDE } else { IrType::Void },
+                    span: plan.span,
+                });
+            }
         }
         instructions.push(copy);
     }
@@ -878,17 +971,18 @@ fn copy_block(writer: &mut Writer, targets: &Targets, block: &Block) {
             else_block,
             ..
         } if header.is_some() => {
-            *then_block = targets.of(Some(block.id), *then_block);
+            *then_block = target(*then_block);
             *else_block = header.expect("a header").0.end;
         }
         other => {
-            for target in other.successors_mut() {
-                *target = targets.of(Some(block.id), *target);
+            for to in other.successors_mut() {
+                *to = target(*to);
             }
         }
     }
+    let copies = ahead.map_or(&targets.copies, |(_, copies)| copies);
     writer.function.blocks.push(Block {
-        id: targets.copies[&block.id],
+        id: copies[&block.id],
         instructions,
         terminator: Some(terminator),
     });

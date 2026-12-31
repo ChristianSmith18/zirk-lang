@@ -3604,6 +3604,13 @@ pub enum InstKind {
         index: Operand,
         value: Operand,
     },
+    /// Asks the processor for the element a loop writes some turns later. It
+    /// reads and writes nothing, so the index may be any at all.
+    /// Only [`crate::version_loops`] writes it.
+    ArrayPrefetch {
+        receiver: Operand,
+        index: Operand,
+    },
     /// `list.add(value)`: appends `value` to the list. `ty` is `Void`.
     ListAdd {
         receiver: Operand,
@@ -4138,6 +4145,7 @@ impl InstKind {
             | InstKind::ScanBlock { .. }
             | InstKind::ScanSelect { .. }
             | InstKind::ArrayStoreInBounds { .. }
+            | InstKind::ArrayPrefetch { .. }
             | InstKind::ListAdd { .. }
             | InstKind::ListInsert { .. }
             | InstKind::ListRemove { .. }
@@ -4952,6 +4960,9 @@ impl InstKind {
             | InstKind::SetNew { .. } => Vec::new(),
             InstKind::ArrayListLoad { receiver, index }
             | InstKind::ArrayLoadInBounds { receiver, index }
+            | InstKind::ArrayPrefetch {
+                receiver, index, ..
+            }
             | InstKind::IndexOutside { receiver, index } => vec![receiver, index],
             InstKind::ScanBlock {
                 receiver,

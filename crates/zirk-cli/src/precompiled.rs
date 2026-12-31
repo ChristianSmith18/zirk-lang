@@ -541,6 +541,7 @@ fn is_native_memory_operation(kind: &InstKind) -> bool {
         | InstKind::ArrayLoadInBounds { .. }
         | InstKind::ScanBlock { .. }
         | InstKind::ScanSelect { .. }
+        | InstKind::ArrayPrefetch { .. }
         | InstKind::ArrayStoreInBounds { .. } => true,
         InstKind::NetworkOperation { .. }
         | InstKind::HttpServerApplyLimits { .. }
@@ -992,6 +993,10 @@ mod tests {
                 receiver: array,
                 index: array,
                 value: array,
+            },
+            InstKind::ArrayPrefetch {
+                receiver: array,
+                index: array,
             },
         ] {
             let module = module(&[], vec![value(1, IrType::Void, kind)]);

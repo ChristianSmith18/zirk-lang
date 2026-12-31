@@ -90,6 +90,20 @@ impl Term {
         }
     }
 
+    /// Whether the term goes up by as much as the induction variable of the
+    /// loop `of` does.
+    pub(super) fn follows(&self, of: usize) -> bool {
+        match self {
+            Term::Induction(k) => *k == of,
+            Term::Add(left, right) => {
+                left.follows(of) && !right.mentions(of) || right.follows(of) && !left.mentions(of)
+            }
+            Term::Sub(left, right) => left.follows(of) && !right.mentions(of),
+            Term::Narrow(_, term) => term.follows(of),
+            _ => false,
+        }
+    }
+
     /// The least and greatest value the term can be seen to have from its
     /// constants alone, given those of the induction variables.
     pub(super) fn range(&self, inductions: &[Option<(i128, i128)>]) -> Option<(i128, i128)> {

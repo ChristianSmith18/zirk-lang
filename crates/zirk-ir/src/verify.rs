@@ -8360,6 +8360,25 @@ fn verify_instruction(
                 ));
             }
         }
+        InstKind::ArrayPrefetch { receiver, index } => {
+            expect(inst.ty, IrType::Void, position, "ArrayPrefetch", report);
+            if let Some(ty) = type_of(receiver)
+                && !matches!(ty, IrType::Array(_))
+            {
+                report(format!(
+                    "{position}: ArrayPrefetch receiver is {}, expected an array",
+                    ty.as_str()
+                ));
+            }
+            if let Some(ty) = type_of(index)
+                && ty != IrType::Int(IntWidth::I64)
+            {
+                report(format!(
+                    "{position}: ArrayPrefetch index is {}, expected Int64",
+                    ty.as_str()
+                ));
+            }
+        }
         InstKind::ArrayListStore {
             receiver,
             index,
