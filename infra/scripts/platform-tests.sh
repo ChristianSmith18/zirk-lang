@@ -3,7 +3,7 @@
 #
 #   platform-tests.sh setup                     creates what stays between runs; no machines
 #   platform-tests.sh run COMMIT [options]      tests a commit, brings the results, cleans up
-#       --only SYSTEM           linux, linux-arm, or windows
+#       --only SYSTEM           linux, linux-arm, or windows; repeat it for two of them
 #       --filter EXPRESSION     only the tests that match a nextest filter
 #       --yes                   does not ask about the cost
 #       --dry-run               shows what it would do and changes nothing
@@ -152,10 +152,15 @@ setup() {
 }
 
 run() {
-    local commit="" only="" filter="" yes=false dry=false
+    local commit="" filter="" yes=false dry=false
+    local sha systems=() run system json existing answer cents=0
     while [[ $# -gt 0 ]]; do
         case "$1" in
-        --only) only="${2:-}"; [[ "$only" =~ ^(linux|linux-arm|windows)$ ]] || usage; shift 2 ;;
+        --only)
+            [[ "${2:-}" =~ ^(linux|linux-arm|windows)$ ]] || usage
+            [[ " ${systems[*]-} " == *" $2 "* ]] || systems+=("$2")
+            shift 2
+            ;;
         --filter) filter="${2:?}"; shift 2 ;;
         --yes) yes=true; shift ;;
         --dry-run) dry=true; shift ;;
@@ -164,17 +169,17 @@ run() {
         esac
     done
     [[ -n "$commit" ]] || usage
-    local sha systems run system json existing answer cost
     sha="$(git -C "$INFRA" rev-parse --verify --quiet "$commit^{commit}")" || die "$commit is not a commit of this repository"
-    systems=(linux linux-arm windows)
-    [[ -z "$only" ]] || systems=("$only")
+    [[ ${#systems[@]} -gt 0 ]] || systems=(linux linux-arm windows)
     run="$(date -u +%Y%m%d-%H%M%S)-${sha:0:8}"
-    case "$only" in linux | linux-arm) cost=1.00 ;; windows) cost=1.90 ;; *) cost=3.90 ;; esac
+    for system in "${systems[@]}"; do
+        case "$system" in windows) cents=$((cents + 190)) ;; *) cents=$((cents + 100)) ;; esac
+    done
 
     echo "Commit   $sha $(git -C "$INFRA" log -1 --format=%s "$sha")"
     echo "Systems  ${systems[*]}"
     echo "Project  $ZIRK_GCP_PROJECT, as $ZIRK_GCP_ACCOUNT"
-    echo "Limit    $MAX_MINUTES minutes, about USD $cost at most at list price"
+    echo "Limit    $MAX_MINUTES minutes, about USD $((cents / 100)).$((cents % 100 / 10))0 at most at list price"
     if $dry; then
         echo "Dry run: nothing was changed."
         return 0

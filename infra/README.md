@@ -27,7 +27,7 @@ This creates a network, a private bucket, a service account for Linux and anothe
 infra/scripts/platform-tests.sh run HEAD
 ```
 
-It shows the commit, the project, and the maximum cost, and asks before it copies anything. Uncommitted changes are not included. `--only linux`, `--only linux-arm`, or `--only windows` tests one system, `--filter 'test(gc)'` runs the tests that match a [nextest filter](https://nexte.st/docs/filtersets/), and `--dry-run` changes nothing.
+It shows the commit, the project, and the maximum cost, and asks before it copies anything. Uncommitted changes are not included. `--only linux`, `--only linux-arm`, or `--only windows` tests one system, or two when repeated, `--filter 'test(gc)'` runs the tests that match a [nextest filter](https://nexte.st/docs/filtersets/), and `--dry-run` changes nothing.
 
 Results arrive in `infra/results/<run>/<system>/`: one log per step, `junit.xml`, `summary.tsv`, `flaky.txt`, and the optimized compiler with its runtime in `build/`. The command fails when a step failed or did not run. A machine stops early, before the long steps, when its tools or a small compiled program fail.
 
