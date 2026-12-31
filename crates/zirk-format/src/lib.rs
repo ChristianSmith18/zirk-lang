@@ -2916,6 +2916,10 @@ mod tests {
                 "@A(1)\n@B\nshare class C {\n    @D\n    mut x: Int32;\n    // why\n    @E(\"/:id\")\n    @F\n    read(@P(\"id\") id: Int32, @Q q: String): Void { }\n    construct(@P id: Int32) { }\n}\n",
             ),
             (
+                "fn dec G( ...g:Class<Guard> ) implements  Family { method(target) {} }\nclass C { @G( Login,Admin ) read(): Void {} }\n",
+                "fn dec G(...g: Class<Guard>) implements Family {\n    method(target) { }\n}\nclass C {\n    @G(Login, Admin)\n    read(): Void { }\n}\n",
+            ),
+            (
                 "@A fn f(@P x: Int32): Void {}\n",
                 "@A\nfn f(@P x: Int32): Void { }\n",
             ),
