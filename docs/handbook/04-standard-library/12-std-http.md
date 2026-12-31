@@ -129,7 +129,7 @@ behavior belong in packages built on this module.
 > HTTP/1.1 connection open for further requests; see
 > [Kept connections](#kept-connections). The finite methods answer one request
 > per connection. Without `HTTPServerOptions`, at most 128
-> connections are open, 4 handlers run at once, a peer has 10 seconds to send
+> connections are open, 4 handlers run at once on the thread of the program, a peer has 10 seconds to send
 > its request headers, and a shutdown drains for 30 seconds. Handlers may
 > interleave wherever they suspend, including when they share captured mutable
 > state; set `max_handler_tasks: 1` to run one handler at a time.
@@ -147,7 +147,8 @@ behavior belong in packages built on this module.
 > For controlled shutdown, create `HTTPServerControl` and a validated
 > `HTTPServerOptions` value, then use `HTTPServer.serve_until_shutdown` or
 > `serve_tls_until_shutdown`. They hold at most `max_connections` connections
-> open at once and run at most `max_handler_tasks` handlers at once.
+> open at once and run at most `max_handler_tasks` handlers at once, wherever
+> they run.
 > `max_requests` bounds the requests of the whole call (65536 by default; pass
 > `UInt64.MAX` to serve until shutdown). Each peer has `header_timeout_ms`
 > (default 10000) to send its request headers. Independently of these options,
@@ -1083,8 +1084,7 @@ run on the native reactor, with bounded request transfers to that task.
 A server with a few connections runs that reactor on the thread of its handlers
 while no handler is running. With more connections a native thread takes it
 over, and on a machine with four processors or more a second one shares the
-kept HTTP/1.1 connections without TLS. This needs no configuration, and handlers
-still run on one thread.
+kept HTTP/1.1 connections without TLS. This needs no configuration.
 HTTP/2 route handlers run in independently cancelable child tasks, bounded to
 eight per connection. Disconnect and drain cancellation propagate to those
 tasks at cooperative safe points. An uncaught `Throwable` from a route or
@@ -1100,6 +1100,31 @@ take a response at 16 KiB per second on average, not counting the time the
 handler needs to produce it. When half of the handshake places are in use, new
 peers must first prove their address, and one IPv4 address or IPv6 /64 network
 may hold a quarter of them.
+
+### Routes on several threads
+
+A server uses the other processors of the machine for the routes that take long
+to answer, without configuration. A request goes to another thread when all of
+this holds:
+
+- The compiler proved that the function of its route depends on nothing that
+  another request changes, and needs no console, file, connection, task, or lock.
+  `zirk info FILE --routes` tells which routes these are and what keeps each of
+  the others on the thread of the program.
+- The function usually takes 50 microseconds or more. The server measures each
+  route as it runs, so one that becomes short comes back.
+- More than one connection is open, or the function usually takes a millisecond
+  or more.
+- The machine has two processors or more.
+
+Every other request is answered on the thread of the program, where a short one
+is faster. Answers, errors, and time limits are the same in both places.
+
+A server that sets no `HTTPServerOptions` does not count the handlers on other
+threads among the 4 that run at once. `max_handler_tasks` counts them all, so set
+it to 1 to run one handler at a time, or to at least the number of processors to
+use them all. Middleware always runs on the thread of the program. In a server
+that runs in a browser, so do all handlers.
 
 ## Response construction
 
@@ -1176,9 +1201,12 @@ preemption of CPU-only work remain future work.
 
 A step that belongs to one generated route implements `HTTPRouteStep`, whose
 `run(request, next)` works like a middleware and is an object the application
-injects. `HTTPModuleRoutes.of(module)` returns the generated routes that a
-module reaches, ready for `HTTPRouter.register_route_table`. Both are for
-frameworks built with decorators; see
+injects. `HTTPModule.create(module)` creates the objects of an application once:
+its `routes()` are the generated routes that the module reaches, ready for
+`HTTPRouter.register_route_table`, and its `step(class)` is an injected
+`HTTPModuleStep` that `HTTPRouter.add_step` runs around every request.
+`HTTPModuleRoutes.of(module)` returns only the routes. They are for frameworks
+built with decorators; see
 [decorator semantics](../../DECORATOR_SEMANTICS.md).
 
 `HTTPRouteHandler.invoke(request, values)` calls one stored route callback with

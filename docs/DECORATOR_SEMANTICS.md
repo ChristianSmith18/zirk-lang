@@ -148,6 +148,7 @@ member lists the decorators applied to it in `member.decorators`:
 | Value | Fields |
 | --- | --- |
 | Decorator | `name`, `package_name`, `arguments`, `families` |
+| Member | `name`, `kind`, `type_name`, `signature`, `visibility`, `mutability`, `is_static`, `has_body`, `has_default`, `decorators`, `parameters` |
 | Family | `name`, `package_name` |
 | Parameter | `name`, `type_name`, `visibility`, `mutability`, `position`, `is_optional`, `is_variadic`, `has_default`, `decorators` |
 | Argument | `name`, `type_name`, `value`, `is_null`, `values`, `package_name`, `package_names` |
@@ -254,10 +255,25 @@ class RouteGroupDescriptor {
 }
 ```
 
-`HTTPModuleRoutes.of(AppModule)` of `std.http` returns the routes of the classes
-that `AppModule` reaches, each one once. Any package can call it, also with a
-parameter of type `Class<T>`. A class that is not a module throws
-`InvalidArgumentError`. Every call creates its own application providers.
+`HTTPModule.create(AppModule)` of `std.http` creates the application providers
+once and keeps them. Any package can call it, also with a parameter of type
+`Class<T>`. A class that is not a module throws `InvalidArgumentError`.
+
+- `routes()` returns the routes of the classes that `AppModule` reaches, each
+  one once.
+- `step(LoginGuard)` returns a step that runs the injected class, for
+  `HTTPRouter.add_step`. It runs around every request, also when no route
+  answers. `AppModule` must have the class in its `providers` or receive it from
+  a module it imports, as a class or from a function; otherwise it throws
+  `InvalidArgumentError`, which names the class and the module.
+
+`HTTPModuleRoutes.of(AppModule)` returns only the routes, and every call creates
+the providers again. A router serves the routes and the steps of one
+application.
+
+The steps of the application and the route of a request receive the same
+`request` providers, which are closed when the first step ends. The errors of a
+step get their answer as in a route.
 
 A class of a module, or a step of its routes, receives only providers that are in
 the `providers` of that module or in the `exports` of a module it imports. A
@@ -355,13 +371,24 @@ contract:
   entry in a named registry must have the same declared record type; the
   generated field goes through normal collision and semantic checks.
 
+- `builder.initialize_field(FieldInitializerDescriptor(field, function,
+  arguments))` gives a field its value: every constructor of the class calls the
+  top-level `function` with the texts of `arguments`, and throws what it throws.
+  A class without a constructor receives one without parameters. A function with
+  one type parameter, which it returns, receives the type of the field. When the
+  function returns null, the field keeps the value it declares; without one, it
+  is null if its type allows it, and otherwise the constructor throws
+  `InvalidArgumentError`. A package finds its own function by its declared name
+  and does not have to share it. An artifact includes the functions that a text
+  of the decorator names.
+
 All additions are staged and checked for public-name collisions before the AST
 is changed. Unsupported descriptor values and other builder operations fail
 closed. The implemented validation builders are `builder.require_nonempty()`,
 `builder.require_min_length(minimum)`, and `builder.require_max_length(maximum)`
 for non-static `String` attributes, plus `builder.require_at_least(minimum)`
 and `builder.require_at_most(maximum)` for integer, binary-float, and Decimal
-parameters. Numeric bounds must be detached finite constants from the matching
+parameters and non-static attributes. Numeric bounds must be detached finite constants from the matching
 numeric family; binary-float bounds must match the target width, integer bounds
 must fit the target integer range or be exactly representable by the target
 float, and integer bounds are limited to the signed 128-bit literal payload.
@@ -372,7 +399,8 @@ expressions are checked before the field is written. This includes expression
 branches and match arms nested in initializers, returns, and other expressions.
 Assignment receivers must be `this` or a local name; multi-assignment and
 effectful receiver expressions fail with `E0497` instead of bypassing
-validation.
+validation, and so does `field++` inside a larger expression; as a statement it
+is checked like an assignment.
 Parameter builders generate ordinary checked entry validation. A violation
 raises `InvalidArgumentError`. Arbitrary validation closures and custom
 validator types are not supported.
@@ -384,11 +412,12 @@ validator types are not supported.
 | `builder.add_contract` | `class` | `ContractDescriptor(name)` | One compatible contract conformance | Named existing contract only; ordinary conformance checking applies; unsupported target or missing/incompatible contract fails. |
 | `builder.add_descriptor` | `class` | Name plus detached typed record | One immutable public static field | Record values only; unsupported value shapes, invalid names, or collisions fail. |
 | `builder.add_registry_entry` | `class` | Registry name plus detached typed record | One immutable public static `List<T>` aggregated in source order | Entries for one registry must have the same record type; unsupported values or collisions fail transactionally. |
+| `builder.initialize_field` | `class` | `FieldInitializerDescriptor(field, function, arguments)` | One assignment in every constructor, before its own code | The field is not static and is initialized once; the function declares its return type; a field with a value needs a function that can return null; a subclass must declare its constructor. |
 | `builder.require_nonempty` | Non-static `String` attribute | No arguments | Checked constructor and single-assignment validation in statement and expression blocks | Other types and static fields are rejected; multi-assignment and effectful receivers fail with `E0497`. |
 | `builder.require_min_length` | Non-static `String` attribute | One non-negative `Int32` grapheme count | Checked constructor and single-assignment validation in statement and expression blocks | Other types and static fields are rejected; multi-assignment and effectful receivers fail with `E0497`. |
 | `builder.require_max_length` | Non-static `String` attribute | One non-negative `Int32` grapheme count | Checked constructor and single-assignment validation in statement and expression blocks | Other types and static fields are rejected; multi-assignment and effectful receivers fail with `E0497`. |
-| `builder.require_at_least` | Non-variadic integer (`Int8`…`UInt128`), binary-float (`Float16`…`Float128`), or `Decimal` parameter on an executable function, method, initializer, or lambda | One detached finite numeric bound from the same family | Checked entry validation | Variadic, nullable, unsupported, out-of-range, and mismatched bounds fail with `E0497`; failure raises `InvalidArgumentError`. |
-| `builder.require_at_most` | Non-variadic integer (`Int8`…`UInt128`), binary-float (`Float16`…`Float128`), or `Decimal` parameter on an executable function, method, initializer, or lambda | One detached finite numeric bound from the same family | Checked entry validation | Variadic, nullable, unsupported, out-of-range, and mismatched bounds fail with `E0497`; failure raises `InvalidArgumentError`. |
+| `builder.require_at_least` | Non-variadic integer (`Int8`…`UInt128`), binary-float (`Float16`…`Float128`), or `Decimal` parameter on an executable function, method, initializer, or lambda, or non-static attribute of those types | One detached finite numeric bound from the same family | Checked entry validation; for an attribute, checked constructor and single-assignment validation | Variadic, nullable, unsupported, out-of-range, and mismatched bounds fail with `E0497`; failure raises `InvalidArgumentError`. |
+| `builder.require_at_most` | Non-variadic integer (`Int8`…`UInt128`), binary-float (`Float16`…`Float128`), or `Decimal` parameter on an executable function, method, initializer, or lambda, or non-static attribute of those types | One detached finite numeric bound from the same family | Checked entry validation; for an attribute, checked constructor and single-assignment validation | Variadic, nullable, unsupported, out-of-range, and mismatched bounds fail with `E0497`; failure raises `InvalidArgumentError`. |
 
 This table describes the delivered builder API, not the entire future design
 surface. Operation names, target restrictions, generated forms, and diagnostics

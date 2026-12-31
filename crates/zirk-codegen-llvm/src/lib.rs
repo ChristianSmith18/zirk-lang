@@ -1044,6 +1044,7 @@ mod tests {
                 contracts: vec![],
                 methods: vec![],
                 ancestors: vec![0],
+                abstracts: Vec::new(),
             }],
             ..Module::default()
         };
@@ -1226,6 +1227,7 @@ mod tests {
                 contracts: vec![],
                 methods: vec![],
                 ancestors: vec![0],
+                abstracts: Vec::new(),
             }],
             contracts: vec![zirk_ir::ContractLayout {
                 name: "Runs".into(),

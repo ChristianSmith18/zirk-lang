@@ -1,8 +1,9 @@
 //! Which HTTP routes could run on several threads.
 //!
-//! This only informs: nothing runs differently because of the answer. A route
-//! counts as independent when everything its function may run is known, belongs
-//! to a closed list of operations that are safe on any thread, and touches no
+//! `zirk info --routes` tells the answer, and a native build lets the server
+//! run the independent ones for several requests at once. A route counts as
+//! independent when everything its function may run is known, belongs to a
+//! closed list of operations that are safe on any thread, and touches no
 //! outside value that anything in the program changes. Whatever is not proven
 //! is told as an obstacle, so an operation nobody thought of is one too.
 
@@ -15,6 +16,9 @@ pub struct HttpRoute {
     pub at: Span,
     /// What the source writes before the function: the method and the path.
     pub label: String,
+    /// The function as the call gives it. `None` for a middleware, which runs
+    /// the rest of the chain and stays on its thread.
+    pub handler: Option<Span>,
     /// Empty when several threads could run it.
     pub obstacles: Vec<RouteObstacle>,
 }
@@ -30,6 +34,7 @@ pub(super) struct RouteSite {
     id: u32,
     at: Span,
     label: String,
+    handler: Option<Span>,
     body: Body,
 }
 
@@ -222,7 +227,8 @@ impl Walk<'_, '_> {
                 _ => false,
             }
         });
-        let label = if callee.name.contains("middleware") {
+        let is_middleware = callee.name.contains("middleware");
+        let label = if is_middleware {
             "middleware".to_owned()
         } else {
             let sources = &self.checker.sources;
@@ -241,6 +247,9 @@ impl Walk<'_, '_> {
             id,
             at: call.span,
             label,
+            handler: given
+                .filter(|_| !is_middleware)
+                .map(|(_, argument)| argument.value.span()),
             body,
         });
     }
@@ -337,6 +346,7 @@ impl Walk<'_, '_> {
             answers.push(HttpRoute {
                 at: route.at,
                 label: route.label,
+                handler: route.handler,
                 obstacles,
             });
         }

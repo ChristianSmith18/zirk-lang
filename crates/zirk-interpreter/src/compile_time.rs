@@ -112,6 +112,7 @@ pub(super) fn compile_time_intrinsic_operation(name: &str) -> Option<&str> {
             | "builder.add_contract"
             | "builder.add_descriptor"
             | "builder.add_registry_entry"
+            | "builder.initialize_field"
             | "builder.emit_metadata"
             | "builder.apply_to_target"
             | "builder.require_nonempty"
@@ -323,7 +324,10 @@ fn unique_virtual_target(module: &Module, class: u32, method: u32) -> Option<Str
         .iter()
         .enumerate()
         .filter(|(index, layout)| *index as u32 == class || layout.ancestors.contains(&class))
-        .map(|(_, layout)| layout.methods.get(method as usize).cloned())
+        .map(|(_, layout)| match layout.abstract_table(class) {
+            Some(table) => table.methods.get(method as usize).cloned(),
+            None => layout.methods.get(method as usize).cloned(),
+        })
         .collect::<Option<Vec<_>>>()?;
     let mut candidates = candidates.into_iter();
     let target = candidates.next()?;
@@ -1409,6 +1413,7 @@ mod tests {
             contracts: contract_call.then(contract_table).into_iter().collect(),
             methods: vec![target.into()],
             ancestors: vec![0],
+            abstracts: Vec::new(),
         };
         let child = ObjectLayout {
             name: "Child".into(),
@@ -1425,6 +1430,7 @@ mod tests {
                 .collect(),
             methods: vec![child_target.into()],
             ancestors: vec![0, 1],
+            abstracts: Vec::new(),
         };
         Module {
             functions: std::mem::take(&mut functions),
@@ -1515,6 +1521,7 @@ mod tests {
                 contracts: Vec::new(),
                 methods: Vec::new(),
                 ancestors: vec![0],
+                abstracts: Vec::new(),
             }],
             ..Module::default()
         }

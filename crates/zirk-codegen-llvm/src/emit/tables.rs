@@ -290,18 +290,23 @@ impl<'ctx, 'a> Tables<'ctx, 'a> {
         let layout = &module.objects[id as usize];
         let ptr = context.ptr_type(AddressSpace::default());
 
-        let table_of = |symbols: &[String], name: &str| {
-            let entries: Vec<PointerValue> = symbols
+        let entries_of = |symbols: &[String]| -> Vec<PointerValue> {
+            symbols
                 .iter()
                 .map(|symbol| self.function(symbol).as_global_value().as_pointer_value())
-                .collect();
-            let array = ptr.const_array(&entries);
+                .collect()
+        };
+        let table_of_entries = |entries: &[_], name: &str| {
+            let array = ptr.const_array(entries);
             let global = llvm.add_global(array.get_type(), None, name);
             global.set_initializer(&array);
             global.set_constant(true);
             global.set_linkage(Linkage::Private);
             global.as_pointer_value()
         };
+
+        let table_of =
+            |symbols: &[String], name: &str| table_of_entries(&entries_of(symbols), name);
 
         let methods = table_of(&layout.methods, &format!("zk.vtable.{}", layout.name));
 
@@ -319,13 +324,34 @@ impl<'ctx, 'a> Tables<'ctx, 'a> {
         for &ancestor in &layout.ancestors {
             fields.push(word.const_int(u64::from(ancestor), false).into());
         }
-        fields.push(word.const_int(layout.contracts.len() as u64, false).into());
+        let tables = layout.contracts.len() + layout.abstracts.len();
+        fields.push(word.const_int(tables as u64, false).into());
         for table in &layout.contracts {
             let symbol = format!("zk.itable.{}.{}", layout.name, table.contract);
             fields.push(word.const_int(u64::from(table.contract), false).into());
             let mut dispatch = table.methods.clone();
             dispatch.extend(table.specializations.iter().cloned());
             fields.push(table_of(&dispatch, &symbol).into());
+        }
+
+        // The abstract classes it adopts follow in the same list, under
+        // ids of their own: the methods, then the offset of each field.
+        let struct_type = object_struct(
+            context,
+            layout,
+            &module.closures,
+            &module.values,
+            &module.enums,
+        );
+        for table in &layout.abstracts {
+            let mut entries = entries_of(&table.methods);
+            entries.extend(table.fields.iter().map(|&index| {
+                const_field_offset(context, struct_type, &[index + OBJECT_HEADER_FIELDS])
+                    .const_to_pointer(ptr)
+            }));
+            let symbol = format!("zk.abstract.{}.{}", layout.name, table.class);
+            fields.push(word.const_int(abstract_table_id(table.class), false).into());
+            fields.push(table_of_entries(&entries, &symbol).into());
         }
 
         // Appended after the contract tables (`fase-4e-colector-mark-sweep`,
@@ -335,13 +361,6 @@ impl<'ctx, 'a> Tables<'ctx, 'a> {
         // section, so this is purely additive — every existing reader
         // above (`zirk_rt_contract_table`, `zirk_rt_check_cast`,
         // `zirk_rt_is_instance`) still stops exactly where it always did.
-        let struct_type = object_struct(
-            context,
-            layout,
-            &module.closures,
-            &module.values,
-            &module.enums,
-        );
         let mut gc_paths: Vec<Vec<u32>> = Vec::new();
         for (index, field) in layout.fields.iter().enumerate() {
             if field.ty.is_managed_reference(module) && direct_union_type(field.ty).is_none() {

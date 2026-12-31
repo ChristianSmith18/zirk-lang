@@ -523,3 +523,69 @@ main();
         assert!(!passed && text.contains("main.zrk:4"), "{from}: {text}");
     }
 }
+
+#[test]
+fn a_package_keeps_the_functions_that_fill_a_field_to_itself() {
+    let workspace = Workspace::new(
+        r#"package acme.trace;
+share mod text from "./text";
+
+class FieldInitializerDescriptor {
+    construct(public field: String, public function: String, public arguments: List<String>) { }
+}
+
+fn reader(type_name: String): String {
+    return type_name == "Int32" ? "read_size" : "read_text";
+}
+
+fn read_text(name: String): String? { return name == "title" ? "from the package" : null; }
+
+share fn dec Filled() {
+    class(target) {
+        match target.transform { Augment(builder) => {
+            for member in target.members {
+                builder.initialize_field(
+                    FieldInitializerDescriptor(member.name, reader(member.type_name), [member.name]),
+                );
+            }
+        } _ => {} }
+    }
+}
+"#,
+    );
+    // The file of the decorator loads this one and does not import the function.
+    workspace.write(
+        "trace/src/text.zrk",
+        r#"package acme.trace;
+fn read_size(name: String): Int32 throws InvalidArgumentError {
+    if name == "" { throw InvalidArgumentError("no unused_note"); }
+    return name.length as Int32;
+}
+fn unused_note(): String { return "private"; }
+"#,
+    );
+    let source = r#"import { Filled } from acme.trace;
+import { stdout } from std.io;
+
+fn read_text(value: Int32): Int32 { return value; }
+
+@Filled class Page { title: String; note: String = "none"; size: Int32; }
+
+fn main(): Void {
+    try {
+        inmut page = Page();
+        stdout.println(page.title + ", " + page.note + ", " + page.size.to_string());
+    } catch InvalidArgumentError(error) { stdout.println(error.message()); }
+    stdout.println(read_text(1));
+}
+main();
+"#;
+    let artifact = zirk_cli::zpkg::read(&workspace.pack()).unwrap();
+    let section = String::from_utf8(artifact.entries["decorators.json"].clone()).unwrap();
+    assert!(section.contains("fn read_size"), "{section}");
+    assert!(!section.contains("unused_note()"), "{section}");
+    let expected = (true, "from the package, none, 4\n1\n".to_owned());
+    assert_eq!(workspace.run("trace", source), expected);
+    std::fs::remove_dir_all(workspace.0.join("trace")).unwrap();
+    assert_eq!(workspace.run("trace.zpkg", source), expected);
+}

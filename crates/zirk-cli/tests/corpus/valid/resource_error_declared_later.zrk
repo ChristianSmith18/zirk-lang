@@ -1,0 +1,34 @@
+import { stdout } from std.io;
+
+class Holder implements Resource<LaterFailure> {
+    private mut closed: Boolean;
+
+    construct() { this.closed = false; }
+
+    is_closed(): Boolean { return this.closed; }
+
+    close(): Result<Void, LaterFailure> {
+        this.closed = true;
+        return Error(LaterFailure());
+    }
+}
+
+class LaterFailure extends Failure { construct() { super(); } }
+
+class Failure implements Error {
+    construct() { }
+
+    message(): String { return "failed"; }
+    code(): String { return "FAILED"; }
+    cause(): Error? { return null; }
+}
+
+fn main(): Void {
+    mut holder: Holder = Holder();
+    match holder.close() {
+        Ok(_) => stdout.println("closed");
+        Error(error) => stdout.println(error.message());
+    }
+}
+
+main();

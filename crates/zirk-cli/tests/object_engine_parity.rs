@@ -4076,3 +4076,17 @@ main();
         "true\nfalse\nother\nfalse\nadmin\nlogin\nadmin\nother\nnone\n",
     );
 }
+
+#[test]
+fn members_of_abstract_classes_match_native_and_interpreter() {
+    assert_parity(
+        "abstract_class_members",
+        include_str!("corpus/valid/abstract_class_members.zrk"),
+        include_str!("corpus/valid/abstract_class_members.out"),
+    );
+    assert_parity(
+        "caught_error_as_its_base",
+        include_str!("corpus/valid/caught_error_as_its_base.zrk"),
+        include_str!("corpus/valid/caught_error_as_its_base.out"),
+    );
+}

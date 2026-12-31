@@ -69,6 +69,7 @@ pub fn verify_functions(
     let mut errors = Vec::new();
 
     verify_module_layouts(module, &mut errors);
+    verify_abstract_tables(module, &mut errors);
     verify_mutex_callback_layouts(module, &mut errors);
 
     // Function verification calls helpers such as `is_managed_reference`
@@ -678,6 +679,81 @@ fn has_inline_layout_cycle(
 
 /// Validate every layout table before any later verifier/backend pass indexes
 /// it to derive GC paths or LLVM field offsets.
+/// Checks where each class keeps the members of the abstract classes it
+/// adopts. Code that sees an object as an abstract class trusts these tables
+/// for a method's symbol and for a field's offset and type, and a precompiled
+/// package brings its own.
+fn verify_abstract_tables(module: &Module, errors: &mut Vec<IrError>) {
+    for (index, layout) in module.objects.iter().enumerate() {
+        let id = index as u32;
+        let mut seen = HashSet::new();
+        for table in &layout.abstracts {
+            let class = table.class;
+            let context = format!("object layout {index}, abstract class {class}");
+            let declared = module
+                .objects
+                .get(class as usize)
+                .filter(|declared| declared.is_abstract(class));
+            let Some(declared) = declared else {
+                module_error(errors, format!("{context}: the class is not abstract"));
+                continue;
+            };
+            if !seen.insert(class) {
+                module_error(errors, format!("{context}: it has more than one table"));
+            }
+            if !layout.ancestors.contains(&class) {
+                module_error(errors, format!("{context}: it is not an ancestor"));
+            }
+            if table.methods.len() != declared.methods.len()
+                || table.fields.len() != declared.fields.len()
+            {
+                module_error(
+                    errors,
+                    format!("{context}: the table does not have the class's members"),
+                );
+                continue;
+            }
+            for (required, &position) in declared.fields.iter().zip(&table.fields) {
+                if layout
+                    .fields
+                    .get(position as usize)
+                    .is_none_or(|field| field.ty != required.ty)
+                {
+                    module_error(
+                        errors,
+                        format!("{context}: field {position} does not hold what it requires"),
+                    );
+                }
+            }
+            if class == id
+                && !table
+                    .fields
+                    .iter()
+                    .copied()
+                    .eq(0..table.fields.len() as u32)
+            {
+                module_error(
+                    errors,
+                    format!("{context}: its own fields are out of order"),
+                );
+            }
+        }
+        for &ancestor in &layout.ancestors {
+            if !seen.contains(&ancestor)
+                && module
+                    .objects
+                    .get(ancestor as usize)
+                    .is_some_and(|declared| declared.is_abstract(ancestor))
+            {
+                module_error(
+                    errors,
+                    format!("object layout {index}, abstract class {ancestor}: it has no table"),
+                );
+            }
+        }
+    }
+}
+
 fn verify_module_layouts(module: &Module, errors: &mut Vec<IrError>) {
     fn check_type(module: &Module, errors: &mut Vec<IrError>, ty: IrType, context: std::fmt::Arguments<'_>) {
         let valid = match ty {

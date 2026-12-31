@@ -176,8 +176,10 @@ impl Session {
             .take()
             .and_then(|kept| kept.changed_as_the_files(&self.path));
         let mut sink = DiagnosticSink::new();
-        if let Some(kept) = kept.take_if(|kept| crate::patch::check(&mut kept.program, &mut sink)) {
-            let compilation = self.finish(&kept.program, sink);
+        if let Some(mut kept) =
+            kept.take_if(|kept| crate::patch::check(&mut kept.program, &mut sink))
+        {
+            let compilation = self.finish(&mut kept.program, sink);
             self.kept = Some(kept);
             return compilation;
         }
@@ -199,7 +201,7 @@ impl Session {
                 && sink.suppressed() + again.suppressed() == 0
                 && sink.diagnostics() == again.diagnostics()
         };
-        let compilation = self.finish(&program, sink);
+        let compilation = self.finish(&mut program, sink);
         self.kept = surroundings
             .filter(|_| repeated && !compilation.sink.has_errors())
             .map(|surroundings| Kept {
@@ -211,7 +213,7 @@ impl Session {
 
     fn finish(
         &mut self,
-        program: &crate::frontend::FrontendResult,
+        program: &mut crate::frontend::FrontendResult,
         sink: DiagnosticSink,
     ) -> Compilation {
         finish(
@@ -274,12 +276,12 @@ fn compile_internal(
 ) -> Compilation {
     let mut sink = DiagnosticSink::new();
     match crate::frontend::run_frontend_to_build(path, edit, &mut sink) {
-        Some(program) => finish(
+        Some(mut program) => finish(
             path,
             output_dir,
             optimization,
             product,
-            &program,
+            &mut program,
             &mut KeptCode::default(),
             sink,
         ),
@@ -293,7 +295,7 @@ fn finish(
     output_dir: &Path,
     optimization: CodegenOptimizationLevel,
     product: Product,
-    program: &crate::frontend::FrontendResult,
+    program: &mut crate::frontend::FrontendResult,
     code: &mut KeptCode,
     mut sink: DiagnosticSink,
 ) -> Compilation {
@@ -307,6 +309,7 @@ fn finish(
         inputs,
         ..
     } = program;
+    checked.share_independent_routes();
 
     let mut ir = zirk_ir::lower(program, checked);
     let mut portable_packages = match load_portable_package_links(module_roots) {

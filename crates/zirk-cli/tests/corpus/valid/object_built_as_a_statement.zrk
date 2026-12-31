@@ -1,0 +1,34 @@
+import { stdout } from std.io;
+
+class Plain { value: Int32 = 1; }
+
+class Checked {
+    construct(value: Int32) throws InvalidArgumentError {
+        if value < 0 { throw InvalidArgumentError("negative"); }
+        stdout.println("built " + value.to_string());
+    }
+}
+
+class Later extends Base { construct() { super(); } }
+
+class Base implements Error {
+    construct() { }
+
+    message(): String { return "declared after"; }
+    code(): String { return "BASE"; }
+    cause(): Error? { return null; }
+}
+
+fn main(): Void {
+    Plain();
+    try {
+        Checked(1);
+        Checked(-1);
+        stdout.println("not here");
+    } catch InvalidArgumentError(error) {
+        stdout.println(error.message());
+    }
+    stdout.println(Later().message());
+}
+
+main();

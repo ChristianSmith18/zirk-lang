@@ -2720,7 +2720,13 @@ fn append_provider_scope_containers(
                 format!("{ty}?")
             }
         };
-        source.push_str(&format!("class {request_type} {{\n"));
+        // The steps of the application and the route share it through the request.
+        let shared = if serves_modules {
+            " implements HTTPRequestScope"
+        } else {
+            ""
+        };
+        source.push_str(&format!("class {request_type}{shared} {{\n"));
         if has_application {
             source.push_str(&format!(
                 "    private inmut _application: {application_type};\n"
@@ -2786,7 +2792,7 @@ fn append_provider_scope_containers(
                 callable = callable_name_of(step)?,
             ));
         }
-        if !request_resource_steps.is_empty() {
+        if serves_modules || !request_resource_steps.is_empty() {
             source.push_str("    close(): Void {\n");
             for step in request_resource_steps.iter().rev() {
                 let index = indices[step.implementation.stable_id()];
@@ -3083,25 +3089,26 @@ fn program_serves_modules(
         .any(|record| record.schema == "route_group")
         && module_routes_placeholder(program, sources).is_some_and(|placeholder| {
             sources.files().any(|(id, file)| {
-                id != placeholder.name.span.file && file.text().contains(MODULE_ROUTES)
+                id != placeholder.name.span.file && file.text().contains(MODULE_CLASSES)
             })
         })
 }
 
-/// The class of `std.http` that gives the routes of a module, and the function
-/// it calls, which is replaced by a generated one.
-const MODULE_ROUTES: &str = "HTTPModuleRoutes";
+/// How the classes of `std.http` that give the application of a module begin,
+/// `HTTPModule` and `HTTPModuleRoutes`, and the function they call, which is
+/// replaced by a generated one.
+const MODULE_CLASSES: &str = "HTTPModule";
+const MODULE_FACTORY: &str = "_zirk_http_module";
 /// The names whose presence anywhere in a file, even in a comment, changes the
 /// program.
-pub(crate) const NAMES_LOOKED_UP_IN_TEXT: [&str; 2] = [MODULE_ROUTES, FRAMEWORK_ROUTE_FACTORY];
-const MODULE_ROUTES_FACTORY: &str = "_zirk_http_module_routes";
+pub(crate) const NAMES_LOOKED_UP_IN_TEXT: [&str; 2] = [MODULE_CLASSES, FRAMEWORK_ROUTE_FACTORY];
 
 pub(crate) fn module_routes_placeholder<'a>(
     program: &'a zirk_ast::Program,
     sources: &SourceMap,
 ) -> Option<&'a zirk_ast::FnDecl> {
     program.functions.iter().find(|function| {
-        zirk_ast::declared_name(&function.name.name) == MODULE_ROUTES_FACTORY
+        zirk_ast::declared_name(&function.name.name) == MODULE_FACTORY
             && sources
                 .file(function.name.span.file)
                 .identity()

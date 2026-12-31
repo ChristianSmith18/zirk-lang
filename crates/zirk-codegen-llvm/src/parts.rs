@@ -294,6 +294,7 @@ impl Build<'_> {
             .flat_map(|table| table.methods.iter().chain(&table.specializations));
         (layout.methods.iter())
             .chain(contracts)
+            .chain(layout.abstracts.iter().flat_map(|table| &table.methods))
             .filter_map(|name| self.places.get(name.as_str()).copied())
     }
 

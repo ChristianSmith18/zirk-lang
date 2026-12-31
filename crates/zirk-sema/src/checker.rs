@@ -1560,8 +1560,12 @@ pub struct CheckedProgram {
     /// `may_suspend == true`; consumers must never treat it as non-suspending.
     pub suspend_summaries: HashMap<Span, EffectSummary>,
     /// The functions that answer HTTP requests, and what keeps each one from
-    /// running for several requests at once. It informs and changes nothing.
+    /// running for several requests at once.
     pub http_routes: Vec<HttpRoute>,
+    /// The functions that a server may run on other threads, by where the
+    /// program gives them, with the number of the route. Empty unless whoever
+    /// lowers the program calls [`CheckedProgram::share_independent_routes`].
+    pub shared_routes: HashMap<Span, u64>,
     /// Compiler-bundled standard-stream implementation modules, keyed by
     /// their source file. Lowering uses this only to give their generated
     /// functions collision-free internal symbols and to select their private
@@ -1728,6 +1732,9 @@ pub struct CheckedProgram {
     /// lowering substitutes this parameter with its concrete type before
     /// selecting the class method or scalar parser implementation.
     pub static_type_param_accesses: HashMap<Span, u32>,
+    /// The `Timer.sleep`, `Timer.after` and `Timer.every` that name the
+    /// built-in waits and not a class called `Timer`.
+    pub timer_calls: HashSet<Span>,
     /// Member accesses and calls on an enum *type name* that resolved to a
     /// built-in static member rather than a variant (`enum-static-members`):
     /// `Direction.count`, `Direction.keys()`, `Direction.values()`,
@@ -1994,6 +2001,16 @@ struct Shapes {
 }
 
 impl CheckedProgram {
+    /// Lets the server run the independent routes on several threads. Only for
+    /// a target with threads: elsewhere every route runs as it is written.
+    pub fn share_independent_routes(&mut self) {
+        self.shared_routes = (self.http_routes.iter())
+            .filter(|route| route.obstacles.is_empty())
+            .filter_map(|route| route.handler)
+            .zip(0..)
+            .collect();
+    }
+
     /// Whether two types are the same but for the lengths of `T[n]` anywhere
     /// in them, which makes no difference to how a value is laid out.
     pub fn same_shape(&self, left: Type, right: Type) -> bool {
@@ -3468,6 +3485,7 @@ struct Checker<'a> {
     static_class_accesses: HashMap<Span, u32>,
     decorator_provisional_member_accesses: std::collections::HashSet<Span>,
     static_type_param_accesses: HashMap<Span, u32>,
+    timer_calls: HashSet<Span>,
     /// See [`CheckedProgram::enum_static_accesses`].
     enum_static_accesses: std::collections::HashSet<Span>,
     /// See [`CheckedProgram::temporal_constructions`].
@@ -4801,6 +4819,7 @@ impl<'a> Checker<'a> {
             static_class_accesses: HashMap::new(),
             decorator_provisional_member_accesses: std::collections::HashSet::new(),
             static_type_param_accesses: HashMap::new(),
+            timer_calls: HashSet::new(),
             enum_static_accesses: std::collections::HashSet::new(),
             temporal_constructions: std::collections::HashSet::new(),
             clock_reads: HashMap::new(),
@@ -6089,6 +6108,7 @@ impl<'a> Checker<'a> {
             pattern_singletons: self.pattern_singletons,
             suspend_summaries,
             http_routes,
+            shared_routes: HashMap::new(),
             standard_stream_source_modules: self.standard_stream_source_modules,
             native_stringifiable: self.native_stringifiable,
             enums: self.enums,
@@ -6131,6 +6151,7 @@ impl<'a> Checker<'a> {
             static_class_accesses: self.static_class_accesses,
             decorator_provisional_member_accesses: self.decorator_provisional_member_accesses,
             static_type_param_accesses: self.static_type_param_accesses,
+            timer_calls: self.timer_calls,
             enum_static_accesses: self.enum_static_accesses,
             temporal_constructions: self.temporal_constructions,
             clock_reads: self.clock_reads,
@@ -10989,8 +11010,60 @@ impl<'a> Checker<'a> {
 
     /// Verifies that every class satisfies what it says it does.
     fn check_conformance(&mut self, program: &Program) {
+        self.note_promised_conformance(program);
         for decl in Self::class_decls_flat(program) {
             self.check_conformance_decl(decl);
+        }
+    }
+
+    /// Records what each class says it satisfies before any of it is checked,
+    /// so that `implements Resource<Failure>` can come before `Failure`.
+    /// [`Self::check_conformance_decl`] replaces these entries, and reports
+    /// the promises that a class does not keep.
+    fn note_promised_conformance(&mut self, program: &Program) {
+        let mut promised = HashMap::new();
+        for decl in Self::class_decls_flat(program) {
+            let Some(id) = self.class_decl_id(decl) else {
+                continue;
+            };
+            let mut contracts = Vec::new();
+            let mut abstract_bases = Vec::new();
+            for named in &decl.implements {
+                let resolved = self.resolved_name(&named.name, named.span);
+                if let Some(contract) = self.contract_id(&resolved) {
+                    self.collect_contracts(contract, &mut contracts, &mut HashSet::new());
+                    if !contracts.contains(&contract) {
+                        contracts.push(contract);
+                    }
+                } else if let Some(base) = self
+                    .classes
+                    .iter()
+                    .position(|c| c.name == resolved && c.kind == ClassKind::Abstract)
+                {
+                    abstract_bases.push(base as u32);
+                }
+            }
+            promised.insert(id, (contracts, abstract_bases));
+        }
+        for &id in promised.keys() {
+            let mut contracts = Vec::new();
+            let mut abstract_bases = Vec::new();
+            let mut seen = HashSet::new();
+            let mut current = Some(id);
+            while let Some(class) = current.filter(|&class| seen.insert(class)) {
+                if let Some((own_contracts, own_bases)) = promised.get(&class) {
+                    contracts.extend(own_contracts);
+                    abstract_bases.extend(own_bases);
+                }
+                current = self.classes[class as usize].base;
+            }
+            contracts.sort_unstable();
+            contracts.dedup();
+            abstract_bases.sort_unstable();
+            abstract_bases.dedup();
+            let class = &mut self.classes[id as usize];
+            class.contracts = contracts;
+            class.abstract_bases = abstract_bases;
         }
     }
 
@@ -13369,15 +13442,19 @@ impl<'a> Checker<'a> {
         // The chain is acyclic by now, so every round places at least one
         // class and the loop terminates.
         while !pending.is_empty() {
+            // Only a class that is still to be placed holds another one back:
+            // a native one, such as `Error`, is declared already.
+            let waiting: HashSet<u32> = pending
+                .iter()
+                .filter_map(|decl| self.class_id(&decl.name.name))
+                .collect();
             let mut placed = Vec::new();
             pending.retain(|decl| {
                 let base_ready = match self
                     .class_id(&decl.name.name)
                     .map(|id| self.classes[id as usize].base)
                 {
-                    Some(Some(base)) => ordered
-                        .iter()
-                        .any(|d| self.class_id(&d.name.name) == Some(base)),
+                    Some(Some(base)) => !waiting.contains(&base),
                     _ => true,
                 };
                 let implements_ready = decl.implements.iter().all(|named| {
@@ -13388,9 +13465,7 @@ impl<'a> Checker<'a> {
                         .position(|c| c.name == resolved && c.kind == ClassKind::Abstract)
                         .map(|i| i as u32)
                     {
-                        Some(abstract_id) => ordered
-                            .iter()
-                            .any(|d| self.class_id(&d.name.name) == Some(abstract_id)),
+                        Some(abstract_id) => !waiting.contains(&abstract_id),
                         None => true,
                     }
                 });
@@ -14217,9 +14292,7 @@ impl<'a> Checker<'a> {
             // `extends` chain never does, since an abstract class has no
             // state or layout to extend.
             Base::Class(target) if self.classes[target as usize].kind == ClassKind::Abstract => {
-                self.classes[current as usize]
-                    .abstract_bases
-                    .contains(&target)
+                self.implements_abstract_class(current, target)
             }
             Base::Class(target) => {
                 let mut current = current;
@@ -14320,16 +14393,9 @@ impl<'a> Checker<'a> {
     /// Whether `class` is `target` itself, or (transitively) adopts it
     /// through `implements`/its own `extends` chain (roadmap Phase 4b).
     ///
-    /// Unlike [`Self::is_subclass_of`]'s abstract-class arm — which checks
-    /// only the *direct* `abstract_bases` entry, sound for an ordinary
-    /// `expect_assignable` call because [`Self::check_conformance`] already
-    /// flattens a class's own base's `abstract_bases` into it — this walks
-    /// every entry recursively. It has to: `class Foo implements
-    /// RuntimeError` gives `Foo` only `[runtime_error]` in `abstract_bases`
-    /// (`check_conformance` pushes the named id directly, not that id's own
-    /// `abstract_bases`), so a direct-only check would miss that `Foo` is
-    /// also a `Throwable` — exactly the case `catch Throwable(e)` "catches
-    /// every recoverable throwable" depends on.
+    /// It walks every entry: `class Foo implements RuntimeError` gives `Foo`
+    /// only `[runtime_error]` in `abstract_bases`, and `Foo` is a `Throwable`
+    /// too.
     fn implements_abstract_class(&self, class: u32, target: u32) -> bool {
         if class == target {
             return true;
@@ -23593,19 +23659,9 @@ impl<'a> Checker<'a> {
     }
 
     fn derives_from(&self, id: u32, roots: &[Base]) -> bool {
-        let class = &self.classes[id as usize];
         roots.iter().any(|root| match root {
-            Base::Contract(contract) => class.contracts.contains(contract),
-            Base::Class(wanted) => {
-                let mut next = Some(id);
-                while let Some(current) = next {
-                    if current == *wanted {
-                        return true;
-                    }
-                    next = self.classes[current as usize].base;
-                }
-                class.abstract_bases.contains(wanted)
-            }
+            Base::Contract(contract) => self.classes[id as usize].contracts.contains(contract),
+            Base::Class(wanted) => self.implements_abstract_class(id, *wanted),
             _ => false,
         })
     }
@@ -33377,9 +33433,14 @@ impl<'a> Checker<'a> {
             }
             Base::TimeZone if member.name == "canonical_identifier" => return Type::STRING,
             // A decorator writes code that names the class. A running program
-            // only has its identity.
+            // only has its identity, except for the errors of the library.
             Base::ClassRef(_)
-                if self.decorator_expansion_mode
+                if (self.decorator_expansion_mode
+                    || self
+                        .sources
+                        .file(member.span.file)
+                        .identity()
+                        .is_some_and(|identity| identity.package.starts_with("std.")))
                     && matches!(member.name.as_str(), "name" | "package_name") =>
             {
                 return Type::STRING;
@@ -37646,6 +37707,7 @@ impl<'a> Checker<'a> {
     }
 
     fn check_timer_call(&mut self, expr: &CallExpr, field: &FieldExpr) -> Type {
+        self.timer_calls.insert(field.span);
         if field.name.name == "sleep" {
             self.mark_may_suspend();
         } else {
@@ -38389,16 +38451,26 @@ impl<'a> Checker<'a> {
         self.scopes.lookup(name).is_none() && self.class_id(name).is_none()
     }
 
-    /// `Timer` names the built-in waits unless a local or a class of the
-    /// program hides it. `std.time` declares a `Timer` class for its timer
+    /// `Timer` names the built-in waits unless a local or a class that `used`
+    /// can name hides it: one of its own file, or one it imports. `std.time` declares a `Timer` class for its timer
     /// resources, which adds `once` and `ticker` and hides none of them.
-    fn is_builtin_timer_namespace(&self) -> bool {
+    fn is_builtin_timer_namespace(&self, used: &Ident) -> bool {
         if self.scopes.lookup("Timer").is_some() {
             return false;
         }
         let Some(id) = self.class_id("Timer") else {
             return true;
         };
+        let file = self.sources.file(used.span.file).generated_for();
+        let file = file.unwrap_or(used.span.file);
+        if self.classes[id as usize].span.file != file
+            && !self
+                .imported
+                .get(&file)
+                .is_some_and(|names| names.contains_key("Timer"))
+        {
+            return true;
+        }
         let methods = &self.classes[id as usize].methods;
         let has_static = |name: &str| {
             methods
@@ -40913,7 +40985,7 @@ impl<'a> Checker<'a> {
         if let Expr::Field(field) = &*expr.callee
             && let Expr::Path(base) = &*field.object
             && base.name == "Timer"
-            && self.is_builtin_timer_namespace()
+            && self.is_builtin_timer_namespace(base)
             && matches!(field.name.name.as_str(), "sleep" | "after" | "every")
         {
             return self.check_timer_call(expr, field);

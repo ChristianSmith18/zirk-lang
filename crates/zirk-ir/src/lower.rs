@@ -17,6 +17,7 @@ mod compound;
 #[path = "lower_equality.rs"]
 mod equality;
 mod instantiate;
+mod routes;
 mod temporal_library;
 mod unions;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque, hash_map::DefaultHasher};
@@ -36,6 +37,42 @@ use zirk_sema::{
 
 /// The runtime consent check emitted before a package's native call.
 const NATIVE_CALL_CHECK: &str = "zirk_rt_native_call_check";
+
+/// Where a class keeps the members of an abstract class it adopts, or of
+/// itself when it is the abstract one.
+fn abstract_table(checked: &CheckedProgram, class_id: u32, abstract_id: u32) -> AbstractTable {
+    let class = &checked.classes[class_id as usize];
+    let declared = &checked.classes[abstract_id as usize];
+    let mut methods = vec![UNREACHABLE_ABSTRACT_METHOD.to_string(); declared.methods.len()];
+    if class.kind != ast::ClassKind::Abstract {
+        for required in &declared.methods {
+            let supplied = class
+                .method(&required.name)
+                .expect("the checker verified the abstract class's methods");
+            if !supplied.is_static && supplied.type_params.is_empty() {
+                methods[required.index] = class_body_symbol(checked, class_id, supplied);
+            }
+        }
+    }
+    let fields = declared
+        .fields
+        .iter()
+        .filter(|field| !field.is_static)
+        .map(|required| {
+            class
+                .fields
+                .iter()
+                .filter(|field| !field.is_static)
+                .position(|field| field.name == required.name)
+                .expect("the checker verified the abstract class's fields") as u32
+        })
+        .collect();
+    AbstractTable {
+        class: abstract_id,
+        methods,
+        fields,
+    }
+}
 
 /// The symbol every `abstract class`'s own method-table slot names (roadmap
 /// Phase 4b) — see `lower`'s own doc comment on the dummy function it
@@ -316,6 +353,7 @@ fn lower_reporting(program: &ast::Program, checked: &CheckedProgram, report: boo
                     methods: Vec::new(),
                     contracts: Vec::new(),
                     ancestors: Vec::new(),
+                    abstracts: Vec::new(),
                 };
             }
 
@@ -351,9 +389,16 @@ fn lower_reporting(program: &ast::Program, checked: &CheckedProgram, report: boo
                 frontier.extend(checked.classes[abstract_id as usize].abstract_bases.clone());
             }
 
+            let abstracts = ancestors
+                .iter()
+                .filter(|&&id| checked.classes[id as usize].kind == ast::ClassKind::Abstract)
+                .map(|&id| abstract_table(checked, implementing_class_id, id))
+                .collect();
+
             ObjectLayout {
                 name: class.name.clone(),
                 ancestors,
+                abstracts,
                 fields: class
                     .fields
                     .iter()
@@ -466,6 +511,7 @@ fn lower_reporting(program: &ast::Program, checked: &CheckedProgram, report: boo
                 specializations: Vec::new(),
             }],
             ancestors: vec![id],
+            abstracts: Vec::new(),
         });
         debug_assert_eq!(method.name, "to_string");
         id
@@ -2813,21 +2859,9 @@ fn lower_reporting(program: &ast::Program, checked: &CheckedProgram, report: boo
                 .enumerate()
                 .map(|(index, ty)| {
                     if shape.variadic == Some(index) {
-                        let element = ir_type(*ty, instance_base, enum_instance_base, checked);
-                        let list_id = checked
-                            .list_types
-                            .iter()
-                            .position(|candidate| {
-                                !type_contains_param(checked, *candidate, &mut HashSet::new())
-                                    && ir_type(
-                                        *candidate,
-                                        instance_base,
-                                        enum_instance_base,
-                                        checked,
-                                    ) == element
-                            })
-                            .expect("the checker interns each variadic callable's List<T>");
-                        IrType::List(list_id as u32)
+                        IrType::List(variadic_list_id(checked, *ty, |ty| {
+                            ir_type(ty, instance_base, enum_instance_base, checked)
+                        }))
                     } else {
                         ir_type(*ty, instance_base, enum_instance_base, checked)
                     }
@@ -4616,6 +4650,31 @@ fn generic_function_symbol(name: &str, arguments: &[Type]) -> String {
     let mut hasher = DefaultHasher::new();
     arguments.hash(&mut hasher);
     format!("{name}$generic${:016x}", hasher.finish())
+}
+
+/// The `List<T>` that receives the values of a variadic parameter of type
+/// `element`. Different types can share a representation, such as `String` and
+/// `Class<T>`, so the list of that very type comes first. A declaration and its
+/// calls must agree, so both ask here.
+fn variadic_list_id(
+    checked: &CheckedProgram,
+    element: Type,
+    ir_type: impl Fn(Type) -> IrType,
+) -> u32 {
+    let list = checked
+        .list_types
+        .iter()
+        .position(|candidate| *candidate == element)
+        .filter(|_| !type_contains_param(checked, element, &mut HashSet::new()))
+        .or_else(|| {
+            let element = ir_type(element);
+            checked.list_types.iter().position(|candidate| {
+                !type_contains_param(checked, *candidate, &mut HashSet::new())
+                    && ir_type(*candidate) == element
+            })
+        })
+        .expect("the checker interns the variadic parameter's List<T>");
+    list as u32
 }
 
 /// Recursively ensures the concrete compound-type identities a specialized
@@ -7180,20 +7239,14 @@ impl<'a> FunctionLowering<'a> {
     }
 
     fn ir_parameter_type(&self, ty: Type, variadic: bool) -> IrType {
-        let element = self.ir_type(ty);
         if !variadic {
-            return element;
+            return self.ir_type(ty);
         }
-        let list_id =
-            self.checked
-                .list_types
-                .iter()
-                .position(|candidate| {
-                    !type_contains_param(self.checked, *candidate, &mut HashSet::new())
-                        && self.ir_type(*candidate) == element
-                })
-                .expect("the checker interns the variadic parameter's List<T>") as u32;
-        IrType::List(list_id)
+        IrType::List(self.variadic_list_id(ty))
+    }
+
+    fn variadic_list_id(&self, element: Type) -> u32 {
+        variadic_list_id(self.checked, element, |ty| self.ir_type(ty))
     }
 
     /// The `std.reflect` value for `value.type()`, `T.type()` or a type named
@@ -9488,24 +9541,7 @@ impl<'a> FunctionLowering<'a> {
             .collect();
         let resolved: Vec<IrType> = param_info
             .iter()
-            .map(|&(ty, variadic)| {
-                if variadic {
-                    let element = self.ir_type(ty);
-                    let list_id = self
-                        .checked
-                        .list_types
-                        .iter()
-                        .position(|&t| {
-                            !type_contains_param(self.checked, t, &mut HashSet::new())
-                                && self.ir_type(t) == element
-                        })
-                        .expect("the checker interned the variadic list type")
-                        as u32;
-                    IrType::List(list_id)
-                } else {
-                    self.ir_type(ty)
-                }
-            })
+            .map(|&(ty, variadic)| self.ir_parameter_type(ty, variadic))
             .collect();
 
         let params: Vec<SlotId> = function
@@ -13070,6 +13106,7 @@ impl<'a> FunctionLowering<'a> {
     fn lower_expr(&mut self, expr: &ast::Expr) -> Operand {
         let value = self.lower_expr_as_written(expr);
         let value = self.read_as_member_view(value, expr.span());
+        let value = self.share_route(value, expr.span());
         if let Some(&fit) = self.checked.array_fits.get(&expr.span()) {
             return self.lower_array_fit(value, fit, expr.span());
         }
@@ -22569,9 +22606,7 @@ impl<'a> FunctionLowering<'a> {
 
     fn is_timer_call(&self, call: &ast::CallExpr) -> bool {
         matches!(&*call.callee, ast::Expr::Field(field)
-            if matches!(&*field.object, ast::Expr::Path(base)
-                if base.name == "Timer" && self.try_lookup_slot("Timer").is_none())
-                && matches!(field.name.name.as_str(), "sleep" | "after" | "every"))
+            if self.checked.timer_calls.contains(&field.span))
     }
 
     fn is_app_shutdown_grace_call(&self, call: &ast::CallExpr) -> bool {
@@ -22777,23 +22812,7 @@ impl<'a> FunctionLowering<'a> {
             .params
             .iter()
             .enumerate()
-            .map(|(index, ty)| {
-                let element = self.ir_type(*ty);
-                if variadic == Some(index) {
-                    let list_id = self
-                        .checked
-                        .list_types
-                        .iter()
-                        .position(|candidate| {
-                            !type_contains_param(self.checked, *candidate, &mut HashSet::new())
-                                && self.ir_type(*candidate) == element
-                        })
-                        .expect("the checker interns each variadic callable's List<T>");
-                    IrType::List(list_id as u32)
-                } else {
-                    element
-                }
-            })
+            .map(|(index, ty)| self.ir_parameter_type(*ty, variadic == Some(index)))
             .collect();
         let mutex_view = self.checked.mutex_view_lambdas.get(&expr.span).copied();
         if let Some(mutex_type) = mutex_view {
@@ -42479,13 +42498,14 @@ impl<'a> FunctionLowering<'a> {
                 self.lower_throws_check(result, ty, expr.span());
             }
             // A closure call goes through the value and has its own arm in
-            // `lower_expr`; only a direct call is special-cased here.
+            // `lower_expr`; only a direct call is special-cased here. The name
+            // of a class has no signature: `Settings();` builds an object.
             ast::Expr::Call(e)
                 if matches!(&*e.callee, ast::Expr::Path(_)) && !self.is_callable_call(e) && {
                     let name = self.callee_name(e);
-                    self.signature_return(&name)
+                    self.declared_return(&name)
                 }
-                    == IrType::Void =>
+                    == Some(IrType::Void) =>
             {
                 let span = expr.span();
                 let name = self.callee_name(e).to_string();
@@ -44326,15 +44346,7 @@ impl<'a> FunctionLowering<'a> {
         let fixed_count = variadic_index.unwrap_or(signature.params.len());
         let variadic_info = variadic_index.map(|i| {
             let element_ty = self.ir_type(signature.params[i].ty);
-            let list_id =
-                self.checked
-                    .list_types
-                    .iter()
-                    .position(|&t| {
-                        !type_contains_param(self.checked, t, &mut HashSet::new())
-                            && self.ir_type(t) == element_ty
-                    })
-                    .expect("the checker interned the variadic list type") as u32;
+            let list_id = self.variadic_list_id(signature.params[i].ty);
             let list_ty = IrType::List(list_id);
             let list = self.emit(
                 InstKind::ListNew {
@@ -44452,15 +44464,7 @@ impl<'a> FunctionLowering<'a> {
         let fixed_count = variadic_index.unwrap_or(params.len());
         let variadic_info = variadic_index.map(|i| {
             let element_ty = self.ir_type(params[i].ty);
-            let list_id =
-                self.checked
-                    .list_types
-                    .iter()
-                    .position(|&t| {
-                        !type_contains_param(self.checked, t, &mut HashSet::new())
-                            && self.ir_type(t) == element_ty
-                    })
-                    .expect("the checker interned the variadic list type") as u32;
+            let list_id = self.variadic_list_id(params[i].ty);
             let list_ty = IrType::List(list_id);
             let list = self.emit(
                 InstKind::ListNew {
@@ -44943,6 +44947,11 @@ impl<'a> FunctionLowering<'a> {
     fn lower_thread_run_call(&mut self, call: &ast::CallExpr, span: Span) -> Operand {
         let arg = call.args.first().expect("sema validates Thread.run arity");
         let callable = self.lower_expr(&arg.value);
+        self.lower_thread_run(callable, span)
+    }
+
+    /// Runs `callable`, which takes nothing, on another thread and waits for it.
+    fn lower_thread_run(&mut self, callable: Operand, span: Span) -> Operand {
         let callable_ty = self.type_of_operand(callable);
         let IrType::Callable(layout_id) = callable_ty else {
             return self.emit(InstKind::Undefined, IrType::Void, span);
@@ -45210,13 +45219,19 @@ impl<'a> FunctionLowering<'a> {
     }
 
     fn signature_return(&self, name: &str) -> IrType {
+        self.declared_return(name)
+            .expect("a verified program only calls declared functions")
+    }
+
+    /// What the function `name` returns, or nothing when `name` is not one.
+    fn declared_return(&self, name: &str) -> Option<IrType> {
         if let Some(signature) = self.checked.functions.get(name) {
-            return self.ir_type(signature.returns);
+            return Some(self.ir_type(signature.returns));
         }
         if let Some((_, member)) = name.rsplit_once('.')
             && let Some(signature) = self.checked.functions.get(member)
         {
-            return self.ir_type(signature.returns);
+            return Some(self.ir_type(signature.returns));
         }
         // `extern "C" fn` (roadmap Phase 4e, design D7) — a call to one
         // reaches the same `Call`-lowering path as an ordinary function,
@@ -45225,7 +45240,6 @@ impl<'a> FunctionLowering<'a> {
             .externs
             .get(name)
             .map(|s| self.ir_type(s.returns))
-            .expect("a verified program only calls declared functions")
     }
 
     /// The checked type that says which alternative of a union the value read

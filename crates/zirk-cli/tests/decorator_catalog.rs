@@ -33,7 +33,7 @@ fn every_versioned_builder_and_validator_operation_has_positive_and_negative_fix
         .expect("catalog has an operation array");
     assert_eq!(
         operations.len(),
-        11,
+        12,
         "catalog changes require explicit review"
     );
     for operation in operations {
