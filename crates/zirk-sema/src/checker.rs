@@ -1351,6 +1351,13 @@ fn capabilities_for_standard_binding(binding: &str) -> &'static [&'static str] {
     }
 }
 
+/// The file the compiler writes to create the objects of an application.
+pub const GENERATED_APPLICATION_FILE: &str = ".zirk-framework-di.generated.zrk";
+
+fn file_is_generated_application(name: &str) -> bool {
+    name.ends_with(GENERATED_APPLICATION_FILE)
+}
+
 /// Decided by the identity the loader assigned, never by the file's name.
 fn is_standard_io_source(file: &zirk_diagnostics::SourceFile) -> bool {
     file.identity()
@@ -1729,6 +1736,9 @@ pub struct CheckedProgram {
     /// The `Timer.sleep`, `Timer.after` and `Timer.every` that name the
     /// built-in waits and not a class called `Timer`.
     pub timer_calls: HashSet<Span>,
+    /// The `Class<T>` that name the built-in type and not a class called
+    /// `Class`.
+    pub class_ref_uses: HashSet<Span>,
     /// Member accesses and calls on an enum *type name* that resolved to a
     /// built-in static member rather than a variant (`enum-static-members`):
     /// `Direction.count`, `Direction.keys()`, `Direction.values()`,
@@ -3431,6 +3441,10 @@ struct Checker<'a> {
     decorator_provisional_member_accesses: std::collections::HashSet<Span>,
     static_type_param_accesses: HashMap<Span, u32>,
     timer_calls: HashSet<Span>,
+    /// See [`CheckedProgram::class_ref_uses`].
+    class_ref_uses: HashSet<Span>,
+    /// Private declarations already reported for the generated application.
+    unshared_reported: HashSet<Span>,
     /// See [`CheckedProgram::enum_static_accesses`].
     enum_static_accesses: std::collections::HashSet<Span>,
     /// See [`CheckedProgram::temporal_constructions`].
@@ -4762,6 +4776,8 @@ impl<'a> Checker<'a> {
             decorator_provisional_member_accesses: std::collections::HashSet::new(),
             static_type_param_accesses: HashMap::new(),
             timer_calls: HashSet::new(),
+            class_ref_uses: HashSet::new(),
+            unshared_reported: HashSet::new(),
             enum_static_accesses: std::collections::HashSet::new(),
             temporal_constructions: std::collections::HashSet::new(),
             clock_reads: HashMap::new(),
@@ -6072,6 +6088,7 @@ impl<'a> Checker<'a> {
             decorator_provisional_member_accesses: self.decorator_provisional_member_accesses,
             static_type_param_accesses: self.static_type_param_accesses,
             timer_calls: self.timer_calls,
+            class_ref_uses: self.class_ref_uses,
             enum_static_accesses: self.enum_static_accesses,
             temporal_constructions: self.temporal_constructions,
             clock_reads: self.clock_reads,
@@ -9302,9 +9319,23 @@ impl<'a> Checker<'a> {
             return;
         }
 
-        let keyword = if what == "enum" { "enum" } else { "fn" };
+        let keyword = if what == "function" { "fn" } else { what };
         let file = self.sources.file(owner.file).name().to_string();
         let line = self.sources.location(owner).line;
+
+        // Nobody wrote the file that creates the objects of an application.
+        if !shared && file_is_generated_application(self.sources.file(used_file).name()) {
+            if self.unshared_reported.insert(owner) {
+                self.error(
+                    codes::UNDECLARED_NAME,
+                    owner,
+                    format!("{what} `{}` must be `share`", used.name),
+                    "the application creates it from outside this file",
+                    Some(format!("mark it `share {keyword} {}`", used.name)),
+                );
+            }
+            return;
+        }
 
         if !shared {
             self.error(
@@ -11891,7 +11922,9 @@ impl<'a> Checker<'a> {
 
     /// Registers a class by name, before anything about it is resolved.
     fn register_class(&mut self, decl: &ClassDecl) {
-        if Self::is_native_type_name(&decl.name.name) {
+        if Self::is_native_type_name(&decl.name.name)
+            || matches!(decl.name.name.as_str(), "Iterable" | "Iterator")
+        {
             self.error(
                 codes::DUPLICATE_DECLARATION,
                 decl.name.span,
@@ -19374,7 +19407,8 @@ impl<'a> Checker<'a> {
             && self.may_write_sync_name(&reference.name, reference.span)
         {
             Some(self.resolve_sync_type_ref(reference, kind))
-        } else if reference.name == "Class" && self.class_id("Class").is_none() {
+        } else if reference.name == "Class" && !self.names_a_class("Class", reference.span) {
+            self.class_ref_uses.insert(reference.span);
             Some(self.resolve_class_ref_type_ref(reference))
         } else if reference.name == "Weak" {
             Some(self.resolve_weak_type_ref(reference))
@@ -38365,26 +38399,34 @@ impl<'a> Checker<'a> {
         self.scopes.lookup(name).is_none() && self.class_id(name).is_none()
     }
 
+    /// Whether the file at `used` can name a class called `name`: one of its
+    /// own, or one it imports.
+    fn names_a_class(&self, name: &str, used: Span) -> bool {
+        let file = self.sources.file(used.file).generated_for();
+        let file = file.unwrap_or(used.file);
+        self.class_id(name).is_some_and(|id| {
+            self.classes[id as usize].span.file == file
+                || self
+                    .imported
+                    .get(&file)
+                    .is_some_and(|names| names.contains_key(name))
+        })
+    }
+
     /// `Timer` names the built-in waits unless a local or a class that `used`
-    /// can name hides it: one of its own file, or one it imports. `std.time` declares a `Timer` class for its timer
-    /// resources, which adds `once` and `ticker` and hides none of them.
+    /// can name hides it. `std.time` declares a `Timer` class for its timer
+    /// resources, which adds `once` and `ticker` and hides none of them. The
+    /// loader qualifies that class when the program has its own `Timer`.
     fn is_builtin_timer_namespace(&self, used: &Ident) -> bool {
-        if self.scopes.lookup("Timer").is_some() {
+        if self.scopes.lookup(&used.name).is_some() {
             return false;
         }
-        let Some(id) = self.class_id("Timer") else {
+        let Some(id) = self
+            .class_id(&used.name)
+            .filter(|_| self.names_a_class(&used.name, used.span))
+        else {
             return true;
         };
-        let file = self.sources.file(used.span.file).generated_for();
-        let file = file.unwrap_or(used.span.file);
-        if self.classes[id as usize].span.file != file
-            && !self
-                .imported
-                .get(&file)
-                .is_some_and(|names| names.contains_key("Timer"))
-        {
-            return true;
-        }
         let methods = &self.classes[id as usize].methods;
         let has_static = |name: &str| {
             methods
@@ -40898,7 +40940,7 @@ impl<'a> Checker<'a> {
         // calls so a local named `Timer` can still shadow it normally.
         if let Expr::Field(field) = &*expr.callee
             && let Expr::Path(base) = &*field.object
-            && base.name == "Timer"
+            && zirk_ast::declared_name(&base.name) == "Timer"
             && self.is_builtin_timer_namespace(base)
             && matches!(field.name.name.as_str(), "sleep" | "after" | "every")
         {
@@ -41911,9 +41953,11 @@ impl<'a> Checker<'a> {
                         _ => None,
                     };
                     if let Some(callee) = host_clock_read
-                        && standard_identity
-                            .as_ref()
-                            .is_some_and(|identity| identity.package == "std.time")
+                        && standard_identity.as_ref().is_some_and(|identity| {
+                            identity.package == "std.time"
+                                || (identity.package == "std.http"
+                                    && callee == "zirk_rt_monotonic_nanos")
+                        })
                     {
                         if callee == "zirk_rt_timer_park" {
                             self.mark_may_suspend();
@@ -42042,8 +42086,10 @@ impl<'a> Checker<'a> {
                 | Base::Deque(_)
                 | Base::Queue(_)
                 | Base::Stack(_)
-                | Base::PriorityQueue(_)
-                | Base::Atomic(_)) => strict_flow::builtin_method_writes(base, &field.name.name),
+                | Base::PriorityQueue(_)) => {
+                    strict_flow::builtin_method_writes(base, &field.name.name)
+                }
+                Base::Atomic(_) => field.name.name != "load",
                 // A class answers for its own methods, further down, and no
                 // other built-in type changes through one.
                 _ => false,

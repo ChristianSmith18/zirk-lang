@@ -1,0 +1,15 @@
+import { stdout } from std.io;
+
+fn main(): Void {
+    // One reading may fall on an exact second; twenty in a row may not.
+    mut times: Int32 = 0;
+    mut moments: Int32 = 0;
+    for _ in 0 .. 20 {
+        if Time.now_local().to_string().contains(".") { times++; }
+        if DateTime.now_local().to_string().contains(".") { moments++; }
+    }
+    stdout.println(times > 0);
+    stdout.println(moments > 0);
+}
+
+main();

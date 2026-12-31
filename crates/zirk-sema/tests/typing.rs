@@ -14772,6 +14772,7 @@ fn a_write_to_or_through_a_static_field_is_rejected() {
              public static queue: Queue<Int32> = Queue<Int32>();
              public static stack: Stack<Int32> = Stack<Int32>();
              public static urgent: PriorityQueue<Int32> = PriorityQueue<Int32>();
+             public static inmut count: Atomic<Int32> = Atomic<Int32>(0);
          }";
     for body in [
         "Store.total = 3;",
@@ -14789,6 +14790,8 @@ fn a_write_to_or_through_a_static_field_is_rejected() {
         "Store.queue.enqueue(1);",
         "Store.stack.push(1);",
         "Store.urgent.enqueue(1);",
+        "Store.count.store(1);",
+        "_ = Store.count.fetch_add(1);",
     ] {
         let report = rejected(&format!("{classes}\nfn main(): Void {{ {body} }}"));
         assert!(
@@ -14798,7 +14801,7 @@ fn a_write_to_or_through_a_static_field_is_rejected() {
         assert!(!report.contains("not declared"), "{body}: {report}");
     }
     accepted(&format!(
-        "{classes}\nfn main(): Void {{ _ = Store.total + Store.box.n; _ = Store.items.contains(1); }}"
+        "{classes}\nfn main(): Void {{ _ = Store.total + Store.box.n; _ = Store.items.contains(1); _ = Store.count.load(); }}"
     ));
 }
 
@@ -15532,6 +15535,14 @@ fn a_class_value_does_not_create_objects() {
         in_main("create(LoginGuard);")
     ));
     assert!(output.contains("write the name of the class"), "{output}");
+}
+
+#[test]
+fn a_class_cannot_take_the_name_of_an_iteration_contract() {
+    for name in ["Iterator", "Iterable"] {
+        let output = rejected(&format!("class {name} {{ }}\nfn main(): Void {{ }}"));
+        assert!(output.contains("is a type of the language"), "{output}");
+    }
 }
 
 #[test]

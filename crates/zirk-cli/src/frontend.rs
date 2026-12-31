@@ -2086,7 +2086,7 @@ fn check_generated_provider_factories(
     }
 
     let generated_file_name = Path::new(sources.entry().name())
-        .with_file_name(".zirk-framework-di.generated.zrk")
+        .with_file_name(zirk_sema::GENERATED_APPLICATION_FILE)
         .to_string_lossy()
         .into_owned();
     match append_provider_scope_containers(

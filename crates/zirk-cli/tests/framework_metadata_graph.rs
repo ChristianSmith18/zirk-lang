@@ -873,12 +873,9 @@ share class UserService { construct(clock: Clock) {} }
     assert!(zirk_cli::frontend::run_frontend(&project.path("main.zrk"), &mut sink).is_none());
     assert!(
         sink.diagnostics().iter().any(|diagnostic| {
-            diagnostic.message.contains("not accessible")
-                || diagnostic.message.contains("not visible")
-                || diagnostic.message.contains("private")
-                || diagnostic.cause.as_deref().is_some_and(|cause| {
-                    cause.contains("clock") || cause.contains("without `share`")
-                })
+            diagnostic
+                .message
+                .contains("function `clock` must be `share`")
         }),
         "{}",
         sink.render(zirk_diagnostics::RenderStyle::Human)

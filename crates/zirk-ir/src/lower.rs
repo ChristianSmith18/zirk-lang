@@ -8292,11 +8292,12 @@ impl<'a> FunctionLowering<'a> {
             // treatment as `Pointer<T>` above.
             if reference.name == "Class"
                 && reference.arguments.len() == 1
-                && !self
-                    .checked
-                    .classes
-                    .iter()
-                    .any(|class| class.name == "Class")
+                && (self.checked.class_ref_uses.contains(&reference.span)
+                    || !self
+                        .checked
+                        .classes
+                        .iter()
+                        .any(|class| class.name == "Class"))
             {
                 let class = self.resolve_written_type_with_nullability(&reference.arguments[0]);
                 let id = self

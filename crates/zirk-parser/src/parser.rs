@@ -2252,7 +2252,10 @@ impl<'a> Parser<'a> {
     /// of those at once.
     fn parse_enum_variant(&mut self) -> Option<EnumVariant> {
         let start = self.peek_span();
-        let name = self.expect_identifier("as an enum variant")?;
+        let mut name = self.expect_identifier("as an enum variant")?;
+        // A variant is a member of its enum, not the declaration that a clash
+        // between packages renames.
+        name.name = zirk_ast::declared_name(&name.name).to_owned();
 
         if self.eat(&TokenKind::LParen) {
             let mut associated = Vec::new();
