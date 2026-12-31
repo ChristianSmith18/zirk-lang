@@ -42,6 +42,14 @@ impl Drop for Case {
 
 /// Runs the frontend and returns the generated source or the diagnostics.
 fn compile(routes: &str, main: &str) -> Result<String, Vec<zirk_diagnostics::Diagnostic>> {
+    compile_with_routes(routes, main).map(|(generated, _)| generated)
+}
+
+/// The same, with what the compiler knows about each route.
+fn compile_with_routes(
+    routes: &str,
+    main: &str,
+) -> Result<(String, Vec<zirk_sema::HttpRoute>), Vec<zirk_diagnostics::Diagnostic>> {
     let case = Case {
         root: std::env::temp_dir().join(format!(
             "zirk-framework-routes-{}-{}",
@@ -57,12 +65,13 @@ fn compile(routes: &str, main: &str) -> Result<String, Vec<zirk_diagnostics::Dia
         Some(frontend) => {
             let module = zirk_ir::lower(&frontend.program, &frontend.checked);
             zirk_ir::verify(&module).expect("generated routes lower to valid IR");
-            Ok(frontend
+            let generated = frontend
                 .sources
                 .files()
                 .find(|(_, file)| file.name().ends_with(".zirk-framework-di.generated.zrk"))
                 .map(|(_, file)| file.text().to_owned())
-                .unwrap_or_default())
+                .unwrap_or_default();
+            Ok((generated, frontend.checked.http_routes))
         }
         None => Err(sink.diagnostics().to_vec()),
     }
@@ -97,6 +106,26 @@ fn routes_without_providers_are_served() {
         generated.contains("HTTPRouteHandler.create(\"GET\", \"/health\""),
         "{generated}"
     );
+}
+
+#[test]
+fn a_decorated_route_tells_whether_it_is_independent() {
+    let (_, routes) = compile_with_routes(
+        r#"import { stdout } from std.io;
+        @Get("/quiet") share fn quiet(): HTTPResponse { return HTTPResponse.from_text(200, "ok"); }
+        @Get("/loud") share fn loud(): HTTPResponse { stdout.println("asked"); return HTTPResponse.from_text(200, "ok"); }"#,
+        SERVE,
+    )
+    .expect("both routes compile");
+    let independent = |path: &str| {
+        let route = (routes.iter())
+            .find(|route| route.label.contains(path))
+            .unwrap_or_else(|| panic!("no `{path}` in {routes:?}"));
+        route.obstacles.is_empty()
+    };
+    assert_eq!(routes.len(), 2);
+    assert!(!independent("/loud"));
+    assert!(independent("/quiet"), "{routes:?}");
 }
 
 #[test]

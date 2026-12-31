@@ -38,10 +38,10 @@ mod types;
 
 pub use checker::{
     Capture, CheckedProgram, ConcurrentPlan, DURATION_COMPONENTS, EffectSummary, GenericCallInfo,
-    LambdaInfo, NativeExceptions, OwnershipMarkers, OwnershipProperties, ProjectGlobalCallInfo,
-    ProjectGlobalInfo, ProjectGlobalOperation, ProjectGlobalSpec,
-    ProjectGlobalSubscriptionCallInfo, ProjectGlobalSubscriptionOperation, ServiceSpawnInfo,
-    SettledPlan, TypeMapEntry, TypeMapKind, check, check_for_decorator_expansion,
+    HttpRoute, LambdaInfo, NativeExceptions, OwnershipMarkers, OwnershipProperties,
+    ProjectGlobalCallInfo, ProjectGlobalInfo, ProjectGlobalOperation, ProjectGlobalSpec,
+    ProjectGlobalSubscriptionCallInfo, ProjectGlobalSubscriptionOperation, RouteObstacle,
+    ServiceSpawnInfo, SettledPlan, TypeMapEntry, TypeMapKind, check, check_for_decorator_expansion,
     check_for_decorator_expansion_with_globals,
     check_for_decorator_expansion_with_globals_cancellable, check_with_globals,
     check_with_globals_cancellable, flatten_intersection, present_call, substitute_alias_type_ref,

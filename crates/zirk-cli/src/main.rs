@@ -1602,6 +1602,9 @@ fn help() {
     println!("Subcommands:");
     println!("  check [file]       validate the frontend only (the project without a file)");
     println!("  info FILE:LINE:COLUMN [--references]  describe the symbol at a source position");
+    println!(
+        "  info FILE --routes  tell which HTTP routes could run on several threads, and why the others could not"
+    );
     println!("  api <target> [name]  list the public API of a file, project, or std package");
     println!("  lint [path]...     report likely mistakes (--json, --fail-on=error)");
     println!("  doc [project]      write the API page to build/doc (--all, --out)");

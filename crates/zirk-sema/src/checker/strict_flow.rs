@@ -20,6 +20,9 @@ use super::*;
 use crate::task_sources;
 use std::rc::Rc;
 
+mod routes;
+pub use routes::{HttpRoute, RouteObstacle};
+
 /// Methods of built-in types that change their receiver.
 const WRITING: &[&str] = &[
     "add",
@@ -187,6 +190,9 @@ struct Flow {
     /// What each root runs, what it is given, and where it starts.
     roots: Vec<(Root, Body, Captured, Span)>,
     transferred: Vec<usize>,
+    routes: Vec<routes::RouteSite>,
+    /// What each body does that keeps it on its thread, for the routes.
+    obstacles: HashMap<Body, Vec<(Span, String)>>,
 }
 
 #[derive(Clone)]
@@ -208,6 +214,8 @@ struct Node {
     in_task: bool,
     /// A task writes it.
     task_written: Option<Written>,
+    /// The HTTP routes that share it.
+    routes: Vec<u32>,
 }
 
 #[derive(Default)]
@@ -267,6 +275,7 @@ impl Graph {
         self.nodes[inner].frozen = self.nodes[id].frozen.clone();
         self.nodes[inner].read_on_thread = self.nodes[id].read_on_thread.clone();
         self.nodes[inner].in_task = self.nodes[id].in_task;
+        self.nodes[inner].routes = self.nodes[id].routes.clone();
         self.nodes[id].inner = Some(inner);
         inner
     }
@@ -285,6 +294,11 @@ impl Graph {
             let reader = self.nodes[right].read_on_thread.take();
             let task_written = self.nodes[right].task_written.take();
             self.nodes[left].in_task |= self.nodes[right].in_task;
+            for route in std::mem::take(&mut self.nodes[right].routes) {
+                if !self.nodes[left].routes.contains(&route) {
+                    self.nodes[left].routes.push(route);
+                }
+            }
             self.nodes[right].parent = left;
             if self.nodes[left].read_on_thread.is_none() {
                 self.nodes[left].read_on_thread = reader;
@@ -376,6 +390,9 @@ impl Graph {
         if let Some(written) = self.nodes[from].task_written.clone() {
             self.write_from_task(to, &written);
         }
+        for route in self.nodes[from].routes.clone() {
+            self.share_with_route(to, route);
+        }
     }
 
     fn written(&mut self, id: usize) -> Option<Written> {
@@ -463,6 +480,8 @@ struct Walk<'a, 'p> {
     held_at: HashMap<String, Span>,
     /// The first call of the program whose body is not known.
     unknown_call: Option<(Span, String)>,
+    /// The number each registered route is marked with.
+    route_ids: HashMap<Span, u32>,
 }
 
 /// One value a call gives to a body.
@@ -938,6 +957,7 @@ impl<'a, 'p> Walk<'a, 'p> {
             }
             Stmt::Parallel(s) => self.region(s.span, |walk| walk.block(&s.body)),
             Stmt::Unsafe(s) => {
+                self.hinder(s.span, "it uses `unsafe`");
                 self.unsafe_depth += 1;
                 self.block(&s.body);
                 self.unsafe_depth -= 1;
@@ -981,6 +1001,7 @@ impl<'a, 'p> Walk<'a, 'p> {
     }
 
     fn region(&mut self, at: Span, inside: impl FnOnce(&mut Self)) {
+        self.hinder(at, "it already uses several threads");
         if self.unsafe_depth == 0 {
             self.strict = true;
             let root = Root::Region("`parallel`");
@@ -1012,6 +1033,7 @@ impl<'a, 'p> Walk<'a, 'p> {
     }
 
     fn task(&mut self, at: Span, inside: impl FnOnce(&mut Self)) {
+        self.hinder(at, "it starts a task");
         self.task_source(Some(at), at, false);
         self.runs(Some(at));
         self.enter(at, inside);
@@ -1271,6 +1293,7 @@ impl<'a, 'p> Walk<'a, 'p> {
                 Some(self.temp(i.span))
             }
             Expr::Println(p) => {
+                self.hinder(p.span, "it writes to the console");
                 for argument in &p.args {
                     self.shown(argument);
                 }
@@ -1285,6 +1308,7 @@ impl<'a, 'p> Walk<'a, 'p> {
                 None
             }
             Expr::Unsafe(u) => {
+                self.hinder(u.span, "it uses `unsafe`");
                 let node = self.temp(u.span);
                 self.unsafe_depth += 1;
                 self.block_value(&u.body, node);
@@ -1782,6 +1806,7 @@ impl<'a, 'p> Walk<'a, 'p> {
         name: &str,
     ) {
         self.runs(None);
+        self.hinder(at, format!("it calls {name}, whose code is not known here"));
         if self.unknown_call.is_none() && !self.graph.library.contains(&at.file) {
             self.unknown_call = Some((at, name.to_owned()));
         }
@@ -1821,6 +1846,10 @@ impl<'a, 'p> Walk<'a, 'p> {
 
     /// Records the callbacks of this call that run beside other code.
     fn roots_of(&mut self, call: &CallExpr, receiver: Option<usize>, first: Option<usize>) {
+        let hinders = self.runs_code(call.span);
+        if hinders {
+            self.hinder(call.span, "it starts a task or a thread");
+        }
         let (root, inputs) = if self.checker.thread_run_calls.contains(&call.span) {
             (Root::Region("`Thread.run`"), Vec::new())
         } else if self.checker.parallel_each_calls.contains(&call.span) {
@@ -1835,6 +1864,7 @@ impl<'a, 'p> Walk<'a, 'p> {
             (Root::Task { outlives }, Vec::new())
         } else if let Expr::Field(field) = &*call.callee {
             if self.checker.sequence_receiver_is_parallel(&field.object) {
+                self.hinder(call.span, "it already uses several threads");
                 let name: Arc<str> = Arc::from(source_name(&field.object));
                 let inputs = receiver.map(|r| (r, name)).into_iter().collect();
                 (Root::Region("`.parallel`"), inputs)
@@ -2124,6 +2154,14 @@ impl<'a, 'p> Walk<'a, 'p> {
                 function_value = Some("a function value".to_owned());
             }
         }
+
+        self.note_route(call, &callees);
+        self.note_call(
+            call,
+            constructs || function_value.is_some() || !callees.is_empty(),
+            builtin_namespace,
+            builtin_method.map(|(ty, _)| ty),
+        );
 
         // A literal lambda a built-in only runs does not escape.
         let runs_callbacks =
@@ -2463,11 +2501,11 @@ fn index_class<'p>(index: &mut Index<'p>, decl: &'p ClassDecl) {
 impl Checker<'_> {
     /// Rejects a program in which a value held by an `inmut::strict` binding
     /// can be modified.
-    pub(super) fn validate_strict_flow(&mut self, program: &Program) {
+    pub(super) fn validate_strict_flow(&mut self, program: &Program) -> Vec<HttpRoute> {
         // Every other diagnostic comes first: a direct write is already
         // reported where it happens.
         if self.sink.has_errors() {
-            return;
+            return Vec::new();
         }
         let mut index = Index::default();
         for function in &program.functions {
@@ -2521,6 +2559,7 @@ impl Checker<'_> {
             thread_in_function_value: None,
             held_at: HashMap::new(),
             unknown_call: None,
+            route_ids: HashMap::new(),
         };
         loop {
             walk.graph.changed = false;
@@ -2552,12 +2591,14 @@ impl Checker<'_> {
                 walk.class_bodies(class);
             }
             walk.mark_sharing();
+            walk.mark_routes();
             // Without a strict holder or a thread there is nothing to protect.
             if !walk.graph.changed || !walk.strict {
                 break;
             }
         }
 
+        let routes = walk.route_answers();
         let inside = walk.writes_in_regions();
         let mut graph = std::mem::take(&mut walk.graph);
         let mut beside = Vec::new();
@@ -2656,5 +2697,6 @@ impl Checker<'_> {
                 ),
             );
         }
+        routes
     }
 }

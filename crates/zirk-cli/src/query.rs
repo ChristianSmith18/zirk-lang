@@ -87,6 +87,29 @@ pub struct InfoAnswer {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct RoutesAnswer {
+    pub version: u32,
+    pub routes: Vec<RouteAnswer>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RouteAnswer {
+    pub route: String,
+    pub position: SourcePosition,
+    /// Whether several threads could run it. Zirk does not do it yet.
+    pub independent: bool,
+    pub obstacles: Vec<ObstacleAnswer>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ObstacleAnswer {
+    pub reason: String,
+    /// Absent when it happens inside the standard library.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub position: Option<SourcePosition>,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct Declaration {
     pub name: String,
     pub kind: &'static str,
@@ -255,6 +278,45 @@ pub fn info_answer(
         references,
         diagnostics: summaries(&sink),
     })
+}
+
+/// Which HTTP routes of a program could run on several threads, and what keeps
+/// each of the others on one.
+pub fn routes_answer(path: &Path) -> Result<RoutesAnswer, QueryFailure> {
+    let path = existing_source(path)?;
+    let mut sink = DiagnosticSink::new();
+    let checked = frontend::run_frontend_ide_with_overlay(&path, &HashMap::new(), &mut sink);
+    // With an error the routes are not examined, and none is not an answer.
+    let result = match checked {
+        Some(result) if !sink.has_errors() => result,
+        _ => {
+            let silent = QueryFailure::new(
+                codes::UNREADABLE_FILE,
+                format!("`{}` could not be analyzed", path.display()),
+                "the compiler stopped before it could examine the routes",
+            );
+            return Err(QueryFailure::reported(sink, silent));
+        }
+    };
+    let routes = result
+        .checked
+        .http_routes
+        .iter()
+        .map(|route| RouteAnswer {
+            route: route.label.clone(),
+            position: source_position(&result.sources, route.at),
+            independent: route.obstacles.is_empty(),
+            obstacles: route
+                .obstacles
+                .iter()
+                .map(|obstacle| ObstacleAnswer {
+                    reason: obstacle.reason.clone(),
+                    position: obstacle.at.map(|at| source_position(&result.sources, at)),
+                })
+                .collect(),
+        })
+        .collect();
+    Ok(RoutesAnswer { version: 1, routes })
 }
 
 fn symbol_answer(
@@ -977,24 +1039,43 @@ fn role_name(role: zirk_sema::ReferenceRole) -> &'static str {
     }
 }
 
-/// `zirk info FILE:LINE:COLUMN [--json] [--references]`.
+/// `zirk info FILE:LINE:COLUMN [--json] [--references]` and
+/// `zirk info FILE --routes [--json]`.
 pub fn info(args: &[String]) -> i32 {
-    const USAGE: &str = "write `zirk info FILE:LINE:COLUMN [--json] [--references]`";
-    run(args, &["--references"], |operands, flags, json| {
-        let [operand] = operands else {
-            return Err(QueryFailure::usage("`zirk info` needs one position", USAGE));
-        };
-        let (path, line, column) = parse_position(operand).ok_or_else(|| {
-            QueryFailure::usage(format!("malformed position: `{operand}`"), USAGE)
-        })?;
-        let references = flags.contains(&"--references");
-        let answer = info_answer(Path::new(path), line, column, references)?;
-        Ok(if json {
-            to_json(&answer)
-        } else {
-            readable_info(&answer)
-        })
-    })
+    const USAGE: &str = "write `zirk info FILE:LINE:COLUMN [--json] [--references]` or `zirk info FILE --routes [--json]`";
+    run(
+        args,
+        &["--references", "--routes"],
+        |operands, flags, json| {
+            if flags.contains(&"--routes") {
+                let [path] = operands else {
+                    return Err(QueryFailure::usage(
+                        "`zirk info --routes` needs one file",
+                        USAGE,
+                    ));
+                };
+                let answer = routes_answer(Path::new(path))?;
+                return Ok(if json {
+                    to_json(&answer)
+                } else {
+                    readable_routes(&answer)
+                });
+            }
+            let [operand] = operands else {
+                return Err(QueryFailure::usage("`zirk info` needs one position", USAGE));
+            };
+            let (path, line, column) = parse_position(operand).ok_or_else(|| {
+                QueryFailure::usage(format!("malformed position: `{operand}`"), USAGE)
+            })?;
+            let references = flags.contains(&"--references");
+            let answer = info_answer(Path::new(path), line, column, references)?;
+            Ok(if json {
+                to_json(&answer)
+            } else {
+                readable_info(&answer)
+            })
+        },
+    )
 }
 
 /// `zirk api TARGET [NAME] [--json]`.
@@ -1234,6 +1315,35 @@ fn readable_info(answer: &InfoAnswer) -> String {
         }
     }
     push_diagnostics(&mut output, &answer.diagnostics);
+    output
+}
+
+fn readable_routes(answer: &RoutesAnswer) -> String {
+    if answer.routes.is_empty() {
+        return "this program registers no HTTP route\n".to_owned();
+    }
+    let mut output = String::new();
+    for route in &answer.routes {
+        let verdict = if route.independent {
+            "could run on several threads"
+        } else {
+            "needs one thread"
+        };
+        output.push_str(&format!(
+            "{} ({}): {verdict}\n",
+            shown(&route.route),
+            readable_position(&route.position)
+        ));
+        for obstacle in &route.obstacles {
+            let at = obstacle
+                .position
+                .as_ref()
+                .map(|position| format!("{}: ", readable_position(position)))
+                .unwrap_or_default();
+            output.push_str(&format!("  {at}{}\n", shown(&obstacle.reason)));
+        }
+    }
+    output.push_str("Zirk still runs every route on one thread; this only informs.\n");
     output
 }
 

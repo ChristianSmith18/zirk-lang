@@ -35,6 +35,7 @@ mod lambda_context;
 mod loop_flow;
 mod native_memory;
 mod strict_flow;
+pub use strict_flow::{HttpRoute, RouteObstacle};
 mod testing;
 mod testing_declarations;
 mod throws;
@@ -1530,6 +1531,9 @@ pub struct CheckedProgram {
     /// keyed by the function-name span. An incomplete summary always has
     /// `may_suspend == true`; consumers must never treat it as non-suspending.
     pub suspend_summaries: HashMap<Span, EffectSummary>,
+    /// The functions that answer HTTP requests, and what keeps each one from
+    /// running for several requests at once. It informs and changes nothing.
+    pub http_routes: Vec<HttpRoute>,
     /// Compiler-bundled standard-stream implementation modules, keyed by
     /// their source file. Lowering uses this only to give their generated
     /// functions collision-free internal symbols and to select their private
@@ -3305,6 +3309,8 @@ struct Checker<'a> {
     /// What each callable does that a worker thread cannot: the first such
     /// operation written in its body.
     worker_operations: HashMap<Span, String>,
+    /// Where each of those operations is written.
+    worker_operation_sites: HashMap<Span, String>,
     /// What each callable calls, beyond the calls resolved by name alone.
     worker_edges: HashMap<Span, Vec<WorkerCallee>>,
     /// Calls written in code that runs on a worker thread.
@@ -4645,6 +4651,7 @@ impl<'a> Checker<'a> {
             callable_spans: HashSet::new(),
             parallel_calls: Vec::new(),
             worker_operations: HashMap::new(),
+            worker_operation_sites: HashMap::new(),
             worker_edges: HashMap::new(),
             worker_calls: Vec::new(),
             constructor_spans: HashMap::new(),
@@ -5843,7 +5850,7 @@ impl<'a> Checker<'a> {
         self.validate_protected_cleanup_effects(&suspend_summaries);
         self.validate_thread_run_effects(&suspend_summaries, &worker_reach);
         self.validate_mutex_callback_effects(&suspend_summaries);
-        self.validate_strict_flow(program);
+        let http_routes = self.validate_strict_flow(program);
         self.warn_uncalled_main(program);
         let pure_builtin_error_constructors =
             self.native_exceptions.map_or_else(HashSet::new, |native| {
@@ -5946,6 +5953,7 @@ impl<'a> Checker<'a> {
             project_global_subscription_calls: self.project_global_subscription_calls,
             pattern_singletons: self.pattern_singletons,
             suspend_summaries,
+            http_routes,
             standard_stream_source_modules: self.standard_stream_source_modules,
             native_stringifiable: self.native_stringifiable,
             enums: self.enums,
@@ -22994,6 +23002,9 @@ impl<'a> Checker<'a> {
     /// Rejects an operation that needs a task, written where a worker thread
     /// runs it, and records that the enclosing callable performs it.
     fn reject_worker_operation(&mut self, span: Span, operation: &str) {
+        self.worker_operation_sites
+            .entry(span)
+            .or_insert_with(|| operation.to_string());
         if let Some(function) = self.current_function {
             self.worker_operations
                 .entry(function)
