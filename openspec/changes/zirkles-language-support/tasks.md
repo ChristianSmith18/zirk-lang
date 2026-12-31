@@ -34,4 +34,4 @@
 
 ## 6. Close
 
-- [ ] 6.1 Run the full suite and `openspec validate --strict`.
+- [x] 6.1 Run the full suite and `openspec validate --strict`.
