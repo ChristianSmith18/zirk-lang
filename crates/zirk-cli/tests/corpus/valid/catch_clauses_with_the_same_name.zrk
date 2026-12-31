@@ -1,0 +1,34 @@
+import { stdout } from std.io;
+
+class First implements Throwable {
+    construct() { }
+    message(): String { return "first"; }
+    code(): String { return "FIRST"; }
+    cause(): Error? { return null; }
+    stack_trace(): StackTrace { return StackTrace(); }
+}
+
+fn fail(kind: Int32): Void throws First | InvalidArgumentError {
+    if kind == 1 { throw First(); }
+    if kind == 2 { throw InvalidArgumentError("second"); }
+}
+
+fn named(kind: Int32): String {
+    try { fail(kind); }
+    catch First(error) { return "First " + error.message(); }
+    catch InvalidArgumentError(error) { return "InvalidArgumentError " + error.message(); }
+    return "nothing";
+}
+
+fn ignored(kind: Int32): String {
+    try { fail(kind); }
+    catch First(_) { return "first"; }
+    catch Throwable(_) { return "any"; }
+    return "nothing";
+}
+
+fn main(): Void {
+    for kind in 0 ..= 2 { stdout.println(named(kind) + ", " + ignored(kind)); }
+}
+
+main();

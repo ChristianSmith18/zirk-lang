@@ -1,0 +1,50 @@
+import { JSON, JSONCodec, JsonConversionError } from std.json;
+import { stdout } from std.io;
+
+fn dec Min(size: Int32) {
+    attribute(target) {
+        match target.transform {
+            Augment(builder) => { builder.require_min_length(size); }
+            _ => { }
+        }
+    }
+}
+
+class Changing implements JSONCodec<Changing> {
+    @Min(3)
+    public mut name: String;
+    construct(name: String) { this.name = name; }
+}
+
+class Fixed implements JSONCodec<Fixed> {
+    @Min(3)
+    public inmut name: String;
+    construct(name: String) { this.name = name; }
+}
+
+class ChangingDefault implements JSONCodec<ChangingDefault> {
+    @Min(3)
+    public mut name: String = "none";
+    construct() { }
+}
+
+class FixedDefault implements JSONCodec<FixedDefault> {
+    @Min(3)
+    public inmut name: String = "none";
+    construct() { }
+}
+
+fn main(): Void {
+    for text in ["\{\"name\":\"lamp\"\}", "\{\"name\":\"a\"\}"] {
+        try { stdout.println(Changing.decode_json(JSON.parse(text)).name); }
+        catch JsonConversionError(error) { stdout.println(error.message()); }
+        try { stdout.println(Fixed.decode_json(JSON.parse(text)).name); }
+        catch JsonConversionError(error) { stdout.println(error.message()); }
+        try { stdout.println(ChangingDefault.decode_json(JSON.parse(text)).name); }
+        catch JsonConversionError(error) { stdout.println(error.message()); }
+        try { stdout.println(FixedDefault.decode_json(JSON.parse(text)).name); }
+        catch JsonConversionError(error) { stdout.println(error.message()); }
+    }
+}
+
+main();
