@@ -520,10 +520,18 @@ mod heap {
 
     /// A published executor heap. `Mutex` because several `parallel` worker
     /// threads register allocations onto it concurrently.
-    pub(crate) struct PublishedHeap(pub(super) Mutex<HeapState>);
+    pub(crate) struct PublishedHeap {
+        pub(super) state: Mutex<HeapState>,
+        /// What the page map calls this heap, to read without the lock.
+        id: u64,
+    }
     impl PublishedHeap {
         pub(crate) fn new() -> Box<Self> {
-            Box::new(PublishedHeap(Mutex::new(HeapState::new())))
+            let state = HeapState::new();
+            Box::new(PublishedHeap {
+                id: state.space.id(),
+                state: Mutex::new(state),
+            })
         }
     }
 
@@ -581,6 +589,13 @@ mod heap {
         IN_EXECUTOR_WORLD.with(std::cell::Cell::get)
     }
 
+    /// The id of the published heap, if that is this thread's current one.
+    #[inline]
+    pub(super) fn published_id() -> Option<u64> {
+        // SAFETY: as in `with_heap`.
+        in_executor_world().then(|| unsafe { (*PUBLISHED_HEAP.load(Ordering::Acquire)).id })
+    }
+
     /// Runs `f` against whichever heap is current: the published executor heap
     /// if this thread is in the executor's world, else this thread's bootstrap
     /// heap.
@@ -596,7 +611,7 @@ mod heap {
             // `IN_EXECUTOR_WORLD` set while that run is in progress. Concurrent
             // access is serialized by the inner `Mutex`.
             let heap: &PublishedHeap = unsafe { &*published };
-            f(&mut heap.0.lock().unwrap())
+            f(&mut heap.state.lock().unwrap())
         } else {
             BOOTSTRAP_HEAP.with(|h| f(&mut h.borrow_mut()))
         }
@@ -639,7 +654,7 @@ pub(crate) use heap::PublishedHeap;
 /// its whole live set until process exit (`ADR-003`'s bound is now met
 /// eagerly). No marking: at end of run nothing is a root any more.
 pub(crate) fn free_all(heap: &mut heap::PublishedHeap) {
-    empty(heap.0.get_mut().unwrap());
+    empty(heap.state.get_mut().unwrap());
 }
 
 /// Tears down and frees everything. Nothing is marked outside a collection, so
@@ -780,6 +795,24 @@ pub(crate) unsafe fn object_descriptor(object: *mut c_void) -> *mut c_void {
 /// generated code.
 pub(crate) fn is_managed_allocation(object: *mut c_void) -> bool {
     !object.is_null() && with_heap(|heap| heap.space.contains(&(object as usize)))
+}
+
+/// [`is_managed_allocation`] for running code, which is what generated code
+/// calls: the usual answer takes no lock, so threads do not wait for each other.
+///
+/// # Safety
+///
+/// The caller is neither parked at a safepoint nor in a blocked section.
+#[inline]
+pub(crate) unsafe fn is_managed_while_running(object: *mut c_void) -> bool {
+    debug_assert!(
+        MUTATOR_ID.get().is_none_or(|id| !stw::is_quiescent(id)),
+        "a blocked mutator looked an object up without the lock"
+    );
+    // SAFETY: a collection waits for this thread, by the caller's promise, or
+    // runs on it.
+    heap::published_id().is_some_and(|heap| unsafe { blocks::holds_small(heap, object as usize) })
+        || is_managed_allocation(object)
 }
 
 /// Reads a class descriptor's own GC-field-offset table
@@ -3648,6 +3681,48 @@ mod tests {
         let literal = [0usize; 4];
         assert!(!is_managed_allocation(literal.as_ptr().cast_mut().cast()));
         reset_state_for_tests();
+    }
+
+    /// The lookup without the lock agrees with the one under it, also after
+    /// empty blocks change class.
+    #[test]
+    fn an_object_is_found_without_the_lock() {
+        let mut space = AllocationSet::default();
+        let mut kept = Vec::new();
+        let agree = |space: &AllocationSet, address: usize, expected: bool| {
+            assert_eq!(space.contains(&address), expected);
+            // SAFETY: nothing sweeps `space` during the call.
+            assert_eq!(
+                unsafe { blocks::holds_small(space.id(), address) },
+                expected
+            );
+            // SAFETY: as above.
+            assert!(!unsafe { blocks::holds_small(space.id() + 1_000_000, address) });
+        };
+        for round in 0..3 {
+            for turn in 0..blocks::CLASS_COUNT {
+                let class = (turn + round) % blocks::CLASS_COUNT;
+                let size = blocks::CLASS_SIZES[class];
+                let (start, count) = space.take_run(class, 5);
+                for slot in 0..count {
+                    agree(&space, start + slot * size, true);
+                    agree(&space, start + slot * size + 8, false);
+                }
+                kept.push(start);
+            }
+            agree(&space, 0, false);
+            agree(&space, blocks::BLOCK_BYTES * 3, false);
+            space.sweep(false, |_| {}, |_| {});
+            for start in kept.drain(..) {
+                agree(&space, start, false);
+            }
+        }
+        let large = space.allocate_large(100_000) as usize;
+        assert!(space.contains(&large));
+        // SAFETY: as above.
+        assert!(!unsafe { blocks::holds_small(space.id(), large) });
+        space.sweep(false, |_| {}, |_| {});
+        space.release_blocks();
     }
 
     /// What a class field refers to is marked without searching for it, so

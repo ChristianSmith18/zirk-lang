@@ -116,7 +116,9 @@ fn lock_class_properties() -> std::sync::MutexGuard<'static, HashMap<usize, Obje
 }
 
 fn managed_descriptor(object: *mut c_void) -> Option<*mut c_void> {
-    if !crate::collector::is_managed_allocation(object) {
+    // SAFETY: generated code asks, or the runtime on its behalf, and what it
+    // gets is read without the lock: this thread is running.
+    if !unsafe { crate::collector::is_managed_while_running(object) } {
         return None;
     }
     Some(unsafe { crate::collector::object_descriptor(object) })

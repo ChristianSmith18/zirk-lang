@@ -366,7 +366,8 @@ impl<S: Sink> Walk<S> {
     }
 
     unsafe fn dynamic(&mut self, value: *mut c_void, depth: usize) -> Result<(), ()> {
-        if !crate::collector::is_managed_allocation(value) {
+        // SAFETY: generated code asked for the text, so this thread is running.
+        if !unsafe { crate::collector::is_managed_while_running(value) } {
             return Err(());
         }
         let body = unsafe { &*dynamic_body(value) };

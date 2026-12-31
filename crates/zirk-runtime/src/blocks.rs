@@ -16,14 +16,14 @@
 //! threads can hold runs of one block.
 //!
 //! Every function that reads or writes a header needs the heap's lock or a
-//! stopped world.
+//! stopped world, except [`holds_small`], which reads what is atomic in it.
 
 use crate::collector::AddressHasher;
 use std::alloc::{Layout, alloc_zeroed, dealloc};
 use std::cell::{Cell, UnsafeCell};
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 pub(crate) use zirk_runtime_core::heap_abi::CLASS_GRANULE;
 pub(crate) use zirk_runtime_core::heap_abi::{
@@ -52,17 +52,43 @@ pub(crate) const FIRST_RUN_BYTES: usize = 512;
 
 #[repr(C)]
 struct BlockHeader {
-    slot_size: usize,
-    slots: usize,
-    class: usize,
+    slot_size: AtomicUsize,
+    slots: AtomicUsize,
+    class: Cell<usize>,
     /// `ceil(2^32 / slot_size)`, to divide an offset by the slot size.
-    reciprocal: u64,
+    reciprocal: AtomicU64,
     /// The first bitmap word that may still hold a free slot.
-    search: usize,
-    allocated: [u64; WORDS],
+    search: Cell<usize>,
+    /// Only written with the heap's lock held or the world stopped. Bits are
+    /// set with release ordering, for [`holds_small`].
+    allocated: [AtomicU64; WORDS],
     marked: [Cell<u64>; WORDS],
     /// Slots whose object must be torn down when it dies.
     teardown: [Cell<u64>; WORDS],
+}
+
+impl BlockHeader {
+    #[inline(always)]
+    fn slot_size(&self) -> usize {
+        self.slot_size.load(Ordering::Relaxed)
+    }
+
+    #[inline(always)]
+    fn slots(&self) -> usize {
+        self.slots.load(Ordering::Relaxed)
+    }
+
+    /// The slot that starts at `offset`, if one does. For any other offset the
+    /// answer is some slot, below [`MAX_SLOTS`].
+    #[inline(always)]
+    fn index_at(&self, offset: usize) -> usize {
+        ((offset as u64 * self.reciprocal.load(Ordering::Relaxed)) >> 32) as usize
+    }
+
+    #[inline(always)]
+    fn allocated(&self, word: usize) -> u64 {
+        self.allocated[word].load(Ordering::Relaxed)
+    }
 }
 
 const _: () = assert!(size_of::<BlockHeader>() <= FIRST_SLOT && FIRST_SLOT.is_multiple_of(16));
@@ -119,6 +145,37 @@ fn unpublish_block(block: *mut BlockHeader) {
     if let Some(entry) = map_entry(block as usize) {
         entry.store(0, Ordering::Release);
     }
+}
+
+/// Whether `address` is the base of a small object of the heap `heap`, asked
+/// without its lock. Where [`Space::contains`] says yes, this can only say no
+/// for a large object.
+///
+/// # Safety
+///
+/// No sweep of that heap may run during the call: the caller is a mutator of it
+/// that is neither parked nor in a blocked section.
+#[inline]
+pub(crate) unsafe fn holds_small(heap: u64, address: usize) -> bool {
+    if map_entry(address).is_none_or(|entry| entry.load(Ordering::Acquire) != heap) {
+        return false;
+    }
+    // SAFETY: the heap has a block there, which it releases only in a sweep. No
+    // exclusive reference to a header exists outside one either.
+    let block = unsafe { &*((address / BLOCK_BYTES * BLOCK_BYTES) as *const BlockHeader) };
+    let Some(offset) = (address % BLOCK_BYTES).checked_sub(FIRST_SLOT) else {
+        return false;
+    };
+    let index = block.index_at(offset);
+    let Some(word) = block.allocated.get(index / 64) else {
+        return false;
+    };
+    // An empty block may be given to another class meanwhile. A bit set after
+    // that was stored later than the new sizes, so once it is seen, the sizes
+    // read next are the ones it goes with.
+    word.load(Ordering::Acquire) >> (index % 64) & 1 != 0
+        && index * block.slot_size() == offset
+        && index < block.slots()
 }
 
 /// A new block's memory, [`BLOCK_BYTES`] long and aligned to its length.
@@ -245,6 +302,11 @@ impl Default for Space {
 }
 
 impl Space {
+    /// What the page map calls this heap.
+    pub(crate) fn id(&self) -> u64 {
+        self.id
+    }
+
     /// The block `address` is an allocated slot of, and which one. Only the
     /// first byte of a slot counts: a pointer into an object is not the object.
     #[inline]
@@ -258,9 +320,9 @@ impl Space {
         // removing it from the map.
         let block = unsafe { &*((address / BLOCK_BYTES * BLOCK_BYTES) as *const BlockHeader) };
         let offset = (address % BLOCK_BYTES).checked_sub(FIRST_SLOT)?;
-        let index = ((offset as u64 * block.reciprocal) >> 32) as usize;
-        let exact = index * block.slot_size == offset && index < block.slots;
-        (exact && block.allocated[index / 64] >> (index % 64) & 1 != 0).then_some((block, index))
+        let index = block.index_at(offset);
+        let exact = index * block.slot_size() == offset && index < block.slots();
+        (exact && block.allocated(index / 64) >> (index % 64) & 1 != 0).then_some((block, index))
     }
 
     #[inline]
@@ -303,7 +365,7 @@ impl Space {
         // SAFETY: this heap has a block there, as in `small`.
         let block = unsafe { &*((address / BLOCK_BYTES * BLOCK_BYTES) as *const BlockHeader) };
         let offset = (address % BLOCK_BYTES).wrapping_sub(FIRST_SLOT);
-        let index = ((offset as u64 * block.reciprocal) >> 32) as usize;
+        let index = block.index_at(offset);
         debug_assert!(
             self.small(address).is_some_and(|(_, found)| found == index),
             "a reference field holds what is not an object"
@@ -386,13 +448,15 @@ impl Space {
                 self.partial[class].push(block);
                 continue;
             };
-            // SAFETY: the heap's lock is held, and no reference to this header
-            // outlives this call.
-            let header = unsafe { &mut *block };
+            // SAFETY: the heap's lock is held, so nothing else writes this header.
+            let header = unsafe { &*block };
             match free_run(header, want) {
                 Some((first, count)) => {
-                    for_each_word(first, count, |word, bits| header.allocated[word] |= bits);
-                    let start = block as usize + FIRST_SLOT + first * header.slot_size;
+                    for_each_word(first, count, |word, bits| {
+                        let set = header.allocated(word) | bits;
+                        header.allocated[word].store(set, Ordering::Release);
+                    });
+                    let start = block as usize + FIRST_SLOT + first * header.slot_size();
                     return (start, count);
                 }
                 None => {
@@ -414,15 +478,20 @@ impl Space {
     /// `block` must belong to this heap and hold no allocated slot.
     unsafe fn format(&mut self, block: *mut BlockHeader, class: usize) {
         let slot_size = CLASS_SIZES[class];
-        // SAFETY: the header fits before the first slot, and all zero is valid
-        // for each of its fields.
-        unsafe {
-            block.cast::<u8>().write_bytes(0, size_of::<BlockHeader>());
-            (*block).slot_size = slot_size;
-            (*block).slots = (BLOCK_BYTES - FIRST_SLOT) / slot_size;
-            (*block).class = class;
-            (*block).reciprocal = (1u64 << 32).div_ceil(slot_size as u64);
-        }
+        // SAFETY: the header fits before the first slot. It is all zero in a new
+        // block, which is valid for each of its fields.
+        let header = unsafe { &*block };
+        // A new block's bits are zero, and so are those a sweep left empty.
+        debug_assert!((0..WORDS).all(|word| {
+            header.allocated(word) | header.marked[word].get() | header.teardown[word].get() == 0
+        }));
+        let slots = (BLOCK_BYTES - FIRST_SLOT) / slot_size;
+        let reciprocal = (1u64 << 32).div_ceil(slot_size as u64);
+        header.slot_size.store(slot_size, Ordering::Relaxed);
+        header.slots.store(slots, Ordering::Relaxed);
+        header.reciprocal.store(reciprocal, Ordering::Relaxed);
+        header.class.set(class);
+        header.search.set(0);
         publish_block(block, self.id);
     }
 
@@ -435,9 +504,11 @@ impl Space {
         // SAFETY: a run lies inside one block of this heap, and the world is
         // stopped.
         let header = unsafe { &mut *block };
-        let first = (from - block as usize - FIRST_SLOT) / header.slot_size;
-        let count = (limit - from) / header.slot_size;
-        for_each_word(first, count, |word, bits| header.allocated[word] &= !bits);
+        let first = (from - block as usize - FIRST_SLOT) / header.slot_size();
+        let count = (limit - from) / header.slot_size();
+        for_each_word(first, count, |word, bits| {
+            *header.allocated[word].get_mut() &= !bits;
+        });
     }
 
     /// Frees every object that is not marked, calling `teardown` first for
@@ -461,15 +532,16 @@ impl Space {
             // SAFETY: the world is stopped, and teardowns only reach the object
             // they are given.
             let header = unsafe { &mut *block };
+            let slot_size = header.slot_size();
             let mut live = 0;
             for word in 0..WORDS {
-                let allocated = header.allocated[word];
+                let allocated = header.allocated(word);
                 let marked = header.marked[word].replace(0);
                 let owed = header.teardown[word].get();
-                let base = block as usize + FIRST_SLOT + word * 64 * header.slot_size;
+                let base = block as usize + FIRST_SLOT + word * 64 * slot_size;
                 if cfg!(debug_assertions) {
                     for bit in bits(allocated & !marked & !owed) {
-                        let object = (base + bit * header.slot_size) as *mut c_void;
+                        let object = (base + bit * slot_size) as *mut c_void;
                         inspect(object);
                         // A later run may leave this slot unused, and nothing
                         // else tells that slot from an object: see
@@ -479,7 +551,7 @@ impl Space {
                     }
                 }
                 for bit in bits(owed & !marked) {
-                    let object = (base + bit * header.slot_size) as *mut c_void;
+                    let object = (base + bit * slot_size) as *mut c_void;
                     teardown(object);
                     if cfg!(debug_assertions) {
                         // SAFETY: as above.
@@ -488,21 +560,21 @@ impl Space {
                 }
                 if poison {
                     for bit in bits(allocated & !marked) {
-                        let slot = (base + bit * header.slot_size) as *mut u8;
+                        let slot = (base + bit * slot_size) as *mut u8;
                         // SAFETY: a dead slot, not reused before it is zeroed.
-                        unsafe { slot.write_bytes(POISON, header.slot_size) };
+                        unsafe { slot.write_bytes(POISON, slot_size) };
                     }
                 }
-                header.allocated[word] = allocated & marked;
+                *header.allocated[word].get_mut() = allocated & marked;
                 header.teardown[word].set(owed & marked);
                 live += (allocated & marked).count_ones() as usize;
             }
-            header.search = 0;
-            live_bytes += live * header.slot_size;
+            header.search.set(0);
+            live_bytes += live * slot_size;
             if live == 0 {
                 self.empty.push(block);
-            } else if live < header.slots {
-                self.partial[header.class].push(block);
+            } else if live < header.slots() {
+                self.partial[header.class.get()].push(block);
             }
         }
         self.large.retain(|&address, large| {
@@ -609,27 +681,28 @@ fn bits(mut word: u64) -> impl Iterator<Item = usize> {
 
 /// The first run of at most `want` free slots at or after the block's search
 /// position, which moves up to it.
-fn free_run(header: &mut BlockHeader, want: usize) -> Option<(usize, usize)> {
-    let mut word = header.search;
+fn free_run(header: &BlockHeader, want: usize) -> Option<(usize, usize)> {
+    let slots = header.slots();
+    let mut word = header.search.get();
     let first = loop {
-        if word * 64 >= header.slots {
-            header.search = word;
+        if word * 64 >= slots {
+            header.search.set(word);
             return None;
         }
-        let free = !header.allocated[word];
+        let free = !header.allocated(word);
         if free != 0 {
             break word * 64 + free.trailing_zeros() as usize;
         }
         word += 1;
     };
-    header.search = word;
-    if first >= header.slots {
+    header.search.set(word);
+    if first >= slots {
         return None;
     }
-    let end = header.slots.min(first + want);
+    let end = slots.min(first + want);
     let mut index = first;
     while index < end {
-        let used = header.allocated[index / 64] >> (index % 64);
+        let used = header.allocated(index / 64) >> (index % 64);
         let room = (used.trailing_zeros() as usize).min(64 - index % 64);
         index += room;
         if room == 0 || !index.is_multiple_of(64) {
