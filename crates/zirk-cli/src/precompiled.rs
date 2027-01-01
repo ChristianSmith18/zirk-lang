@@ -69,6 +69,8 @@ pub(crate) fn leave_out_unused_library(
         let own = name.strip_prefix(&prefix).unwrap_or(name);
         exported.contains(name)
             || zirk_ir::is_unreachable_method(name)
+            // Generated code looks for some of them by the end of their name.
+            || zirk_ir::is_native_raiser(name)
             || !(own.starts_with("std.") || library.contains(own))
     };
 
@@ -134,7 +136,8 @@ pub(crate) fn leave_out_unused_library(
         return Ok(());
     };
     module.functions.retain(|it| kept.contains(&it.name));
-    module.externs.retain(|it| named.words.contains(&it.name));
+    let declared = compiler_declarations();
+    (module.externs).retain(|it| named.words.contains(&it.name) || !declared.contains(it));
     for layout in &mut module.objects {
         let in_contracts = (layout.contracts.iter_mut())
             .flat_map(|table| table.methods.iter_mut().chain(&mut table.specializations));
@@ -149,6 +152,33 @@ pub(crate) fn leave_out_unused_library(
         }
     }
     Ok(())
+}
+
+/// The runtime functions that mean the same in every module, because no type of
+/// theirs is a position in a list. Lowering declares them for every program,
+/// and generated code uses some that the IR does not name.
+fn compiler_declarations() -> Vec<zirk_ir::ExternFn> {
+    fn names_a_list(ty: &serde_json::Value) -> bool {
+        match ty {
+            serde_json::Value::Number(_) => true,
+            serde_json::Value::Array(items) => items.iter().any(names_a_list),
+            serde_json::Value::Object(members) => members.values().any(names_a_list),
+            _ => false,
+        }
+    }
+    (compiler_module().externs.iter())
+        .filter(|it| serde_json::to_value(it).is_ok_and(|it| !names_a_list(&it)))
+        .cloned()
+        .collect()
+}
+
+/// Declares again what [`leave_out_unused_library`] left out of a package.
+pub(crate) fn declare_runtime(module: &mut Module) {
+    let known: HashSet<String> = (module.externs.iter())
+        .map(|external| external.name.clone())
+        .collect();
+    let missing = compiler_declarations().into_iter();
+    (module.externs).extend(missing.filter(|it| !known.contains(&it.name)));
 }
 
 /// What a part of a module names: words, which include every symbol, and the

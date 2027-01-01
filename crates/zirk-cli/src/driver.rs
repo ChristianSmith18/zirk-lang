@@ -1296,6 +1296,7 @@ pub(crate) fn load_portable_package_links(
             .functions
             .retain(|function| function.name != "$zirk.entry");
         attribute_to_package(&mut module, package_name)?;
+        crate::precompiled::declare_runtime(&mut module);
         crate::precompiled::check_conversions(&mut module);
         zirk_ir::verify(&module).map_err(|errors| {
             format!(

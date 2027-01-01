@@ -11,6 +11,8 @@ share fn greet(name: String): String { return wrap(name); }
 
 share fn show(name: String): Void { stdout.println(wrap(name)); }
 
+share fn price(units: Int32): Decimal { return units as Decimal; }
+
 share fn report(name: String): String { return "marker-function " + name; }
 
 share class Counter {
@@ -200,7 +202,8 @@ fn a_program_without_network_does_not_carry_it() {
 fn a_package_carries_only_what_its_functions_reach() {
     let workspace = Workspace::with_library(
         "package",
-        "import { show } from acme.tools;\nshow(\"Ada\");\n",
+        // The IR of `price` does not name the function that converts.
+        "import { stdout } from std.io;\nimport { price, show } from acme.tools;\nshow(\"Ada\");\nstdout.println(price(3));\n",
     );
     let bytes = std::fs::read(workspace.0.join("tools.zpkg")).unwrap();
     for (text, expected) in [
@@ -213,5 +216,5 @@ fn a_package_carries_only_what_its_functions_reach() {
     }
     workspace.zirk("app", &["build", "--release"]);
     let program = program(&workspace.0.join("app"), "app");
-    assert_eq!(output_of(&program), "inner Ada\n");
+    assert_eq!(output_of(&program), "inner Ada\n3\n");
 }
