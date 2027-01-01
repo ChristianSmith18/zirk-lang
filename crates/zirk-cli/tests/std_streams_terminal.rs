@@ -5,7 +5,7 @@
 
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -902,78 +902,116 @@ main();
 
 /// The resources that the manifests name are asked for together, before the
 /// program prints anything.
-#[test]
-fn the_named_resources_are_asked_for_once_at_the_start() {
-    let directory = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("streams_named");
-    let _ = std::fs::remove_dir_all(&directory);
-    let (root, plain, home) = (
-        directory.join("app"),
-        directory.join("plain"),
-        directory.join("home"),
-    );
-    for folder in [&root.join("src"), &plain.join("src"), &home] {
-        std::fs::create_dir_all(folder).unwrap();
-    }
-    let manifest = "project { name: \"shop\"; version: \"0.1.0\"; type: application; }\n\
-         dependencies { plain: { from: \"path:../plain\"; } }\n\
-         requires {\n    environment.read: \"ZIRK_NAMED_A\";\n    \
-         environment.read: \"ZIRK_NAMED_B\";\n    filesystem.read: \"config.txt\";\n}\n";
-    for (path, text) in [
-        (root.join(".zkinit"), manifest),
-        (root.join("src/main.zrk"), NAMED),
-        (root.join("config.txt"), "blue"),
-        (
-            plain.join(".zkinit"),
-            "project { name: \"plain\"; version: \"0.1.0\"; type: package; }\n\
+const SHOP: &str = "project { name: \"shop\"; version: \"0.1.0\"; type: application; }\n\
+     dependencies { plain: { from: \"path:../plain\"; } }\n\
+     requires {\n    environment.read: \"ZIRK_NAMED_A\";\n    \
+     environment.read: \"ZIRK_NAMED_B\";\n    filesystem.read: \"config.txt\";\n}\n";
+
+/// An application that names resources, with a package that names one too.
+struct Shop {
+    root: PathBuf,
+    plain: PathBuf,
+    home: PathBuf,
+}
+
+impl Shop {
+    fn new(name: &str) -> Self {
+        let directory = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
+        let _ = std::fs::remove_dir_all(&directory);
+        let shop = Self {
+            root: directory.join("app"),
+            plain: directory.join("plain"),
+            home: directory.join("home"),
+        };
+        let (root, plain) = (&shop.root, &shop.plain);
+        for folder in [&root.join("src"), &plain.join("src"), &shop.home] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        for (path, text) in [
+            (root.join(".zkinit"), SHOP),
+            (root.join("src/main.zrk"), NAMED),
+            (root.join("config.txt"), "blue"),
+            (
+                plain.join(".zkinit"),
+                "project { name: \"plain\"; version: \"0.1.0\"; type: package; }\n\
              requires { environment.read: \"ZIRK_NAMED_B\"; }\n",
-        ),
-        (
-            plain.join("src/package.zrk"),
-            "import { Env } from std.environment;\n\
+            ),
+            (
+                plain.join("src/package.zrk"),
+                "import { Env } from std.environment;\n\
              share fn describe(name: String): String {\n    return match Env.get(name) {\n        \
              Ok(value) => \"plain read \" + value;\n        \
              Error(_) => \"plain denied\";\n    };\n}\n",
-        ),
-    ] {
-        std::fs::write(path, text).unwrap();
+            ),
+        ] {
+            std::fs::write(path, text).unwrap();
+        }
+        let installed = shop.zirk(&["install"]).output().unwrap();
+        assert!(
+            installed.status.success(),
+            "{}",
+            String::from_utf8_lossy(&installed.stderr)
+        );
+        shop
     }
-    let zirk = |arguments: &[&str]| {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_zirk"));
+
+    fn zirk(&self, arguments: &[&str]) -> Command {
+        let mut command = self.command(Path::new(env!("CARGO_BIN_EXE_zirk")));
+        command.args(arguments);
         command
-            .args(arguments)
-            .current_dir(&root)
-            .env("HOME", &home)
+    }
+
+    /// The compiled program.
+    fn built(&self) -> Command {
+        self.command(&self.root.join("build/shop"))
+    }
+
+    fn command(&self, program: &Path) -> Command {
+        let mut command = Command::new(program);
+        command
+            .current_dir(&self.root)
+            .env("HOME", &self.home)
+            .env_remove("ZIRK_ALLOW_ALL")
             .env("ZIRK_NAMED_A", "one")
             .env("ZIRK_NAMED_B", "two")
             .env("ZIRK_NAMED_C", "three");
         command
-    };
-    let installed = zirk(&["install"]).output().unwrap();
-    assert!(
-        installed.status.success(),
-        "{}",
-        String::from_utf8_lossy(&installed.stderr)
-    );
-    let run = |mut command: Command, pty: &mut Pty, answers: &[&[u8]]| {
-        let stream = || Stdio::from(pty.terminal.try_clone().unwrap());
-        let mut child = command
-            .stdin(stream())
-            .stdout(stream())
-            .stderr(stream())
-            .spawn()
-            .unwrap();
-        let output = Transcript::default();
-        output.follow(pty.master.try_clone().unwrap());
-        for (index, answer) in answers.iter().enumerate() {
-            let deadline = Instant::now() + LIMIT;
-            while output.text().matches("[y/N]").count() <= index {
-                assert!(Instant::now() < deadline, "{}", output.text());
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            pty.send(answer);
+    }
+}
+
+/// Runs `command` in a terminal until it prints `end`, with one answer for
+/// each question, and says whether it succeeded.
+fn answered(mut command: Command, answers: &[&[u8]], end: &str) -> (String, bool) {
+    let mut pty = Pty::open();
+    let stream = || Stdio::from(pty.terminal.try_clone().unwrap());
+    let mut child = command
+        .stdin(stream())
+        .stdout(stream())
+        .stderr(stream())
+        .spawn()
+        .unwrap();
+    let output = Transcript::default();
+    output.follow(pty.master.try_clone().unwrap());
+    for (index, answer) in answers.iter().enumerate() {
+        let deadline = Instant::now() + LIMIT;
+        while output.text().matches("[y/N]").count() <= index {
+            assert!(Instant::now() < deadline, "{}", output.text());
+            std::thread::sleep(Duration::from_millis(5));
         }
-        let text = output.wait_for("done");
-        assert!(wait(&mut child).success());
+        pty.send(answer);
+    }
+    let text = output.wait_for(end);
+    let succeeded = wait(&mut child).success();
+    (text, succeeded)
+}
+
+#[test]
+fn the_named_resources_are_asked_for_once_at_the_start() {
+    let shop = Shop::new("streams_named");
+    let root = shop.root.clone();
+    let run = |command: Command, answers: &[&[u8]]| {
+        let (text, succeeded) = answered(command, answers, "done");
+        assert!(succeeded, "{text}");
         text
     };
     let file = root.canonicalize().unwrap().join("config.txt");
@@ -993,8 +1031,7 @@ fn the_named_resources_are_asked_for_once_at_the_start() {
 
     // No: nothing is saved and nothing is asked again, but for what was not
     // named.
-    let mut pty = Pty::open();
-    let text = run(zirk(&["run", "."]), &mut pty, &[b"n\n", b"n\n"]);
+    let text = run(shop.zirk(&["run", "."]), &[b"n\n", b"n\n"]);
     assert!(text.contains(&question(&text)), "{text}");
     assert!(
         text.contains("Allow these 4 exact operations? [y/N] "),
@@ -1013,8 +1050,7 @@ fn the_named_resources_are_asked_for_once_at_the_start() {
 
     // Yes: each requester gets what it named, and the package also what the
     // application did. Nobody named the third variable, so it is asked for.
-    let mut pty = Pty::open();
-    let text = run(zirk(&["run", "."]), &mut pty, &[b"y\n", b"n\n"]);
+    let text = run(shop.zirk(&["run", "."]), &[b"y\n", b"n\n"]);
     assert!(
         text.contains("Allow these 4 exact operations? [y/N] "),
         "{text}"
@@ -1029,29 +1065,26 @@ fn the_named_resources_are_asked_for_once_at_the_start() {
     ] {
         assert!(text.contains(read), "{text}");
     }
-    assert_eq!(
-        std::fs::read_to_string(root.join(".zkinit")).unwrap(),
-        manifest
-    );
+    assert_eq!(std::fs::read_to_string(root.join(".zkinit")).unwrap(), SHOP);
 
     // Approved: no question at the start.
-    let mut pty = Pty::open();
-    let text = run(zirk(&["run", "."]), &mut pty, &[b"n\n"]);
+    let text = run(shop.zirk(&["run", "."]), &[b"n\n"]);
     assert!(text.find("started") < text.find("[y/N]"), "{text}");
     assert_eq!(text.matches("[y/N]").count(), 1, "{text}");
 
     // The approval of a package can be taken back alone, and then only that
     // package is asked for.
-    let revoked = zirk(&["permissions", "revoke", ".", "--only", "plain"])
+    let revoked = shop
+        .zirk(&["permissions", "revoke", ".", "--only", "plain"])
         .output()
         .unwrap();
     assert!(revoked.status.success());
-    let unknown = zirk(&["permissions", "revoke", ".", "--only", "other"])
+    let unknown = shop
+        .zirk(&["permissions", "revoke", ".", "--only", "other"])
         .output()
         .unwrap();
     assert!(!unknown.status.success());
-    let mut pty = Pty::open();
-    let text = run(zirk(&["run", "."]), &mut pty, &[b"n\n", b"n\n"]);
+    let text = run(shop.zirk(&["run", "."]), &[b"n\n", b"n\n"]);
     assert!(
         text.contains(
             "  Requested by: shop (application)\n    environment.read: ZIRK_NAMED_A\n      \
@@ -1067,17 +1100,9 @@ fn the_named_resources_are_asked_for_once_at_the_start() {
 
     // A compiled program asks for the same until it ends. Its relative paths
     // start at the current directory.
-    let built = zirk(&["build", "."]).output().unwrap();
+    let built = shop.zirk(&["build", "."]).output().unwrap();
     assert!(built.status.success());
-    let mut command = Command::new(root.join("build/shop"));
-    command
-        .current_dir(&root)
-        .env("HOME", &home)
-        .env("ZIRK_NAMED_A", "one")
-        .env("ZIRK_NAMED_B", "two")
-        .env("ZIRK_NAMED_C", "three");
-    let mut pty = Pty::open();
-    let text = run(command, &mut pty, &[b"y\n", b"n\n"]);
+    let text = run(shop.built(), &[b"y\n", b"n\n"]);
     assert!(
         text.contains("Allow these 4 exact operations until the program ends? [y/N] "),
         "{text}"
@@ -1086,12 +1111,281 @@ fn the_named_resources_are_asked_for_once_at_the_start() {
     assert!(text.contains("file is blue"), "{text}");
 
     // Nobody to ask.
-    let output = Command::new(root.join("build/shop"))
-        .current_dir(&root)
-        .env("HOME", &home)
-        .stdin(Stdio::null())
-        .output()
-        .unwrap();
+    let output = shop.built().stdin(Stdio::null()).output().unwrap();
     let text = String::from_utf8_lossy(&output.stdout);
     assert!(text.contains("ZIRK_NAMED_A denied"), "{text}");
+}
+
+/// Christian's rule: what was approved stays approved until something that it
+/// depends on changes, and then only that is asked again.
+#[test]
+fn a_compiled_program_is_approved_once_until_its_code_changes() {
+    let shop = Shop::new("streams_approved");
+    let program = shop.root.join("build/shop");
+    let build = || {
+        let output = shop.zirk(&["build", "."]).output().unwrap();
+        let errors = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert!(output.status.success(), "{errors}");
+        errors
+    };
+    let permissions = |command: &str| {
+        let output = shop
+            .zirk(&["permissions", command, "build/shop"])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let text = [output.stdout, output.stderr].concat();
+        (
+            String::from_utf8_lossy(&text).into_owned(),
+            output.status.success(),
+        )
+    };
+    let approve = |answer: &[u8], end: &str| {
+        let command = shop.zirk(&["permissions", "approve", "build/shop"]);
+        answered(command, &[answer], end)
+    };
+    // Nobody to ask: only what is approved works.
+    let started = |mut command: Command| {
+        let output = command.stdin(Stdio::null()).output().unwrap();
+        let text = [output.stdout, output.stderr].concat();
+        String::from_utf8_lossy(&text).into_owned()
+    };
+
+    build();
+    // Only a person in a terminal approves, and a program never approves
+    // itself by running.
+    let (text, succeeded) = permissions("approve");
+    assert!(!succeeded && text.contains("in a terminal"), "{text}");
+    let (text, succeeded) = approve(b"n\n", "nothing was approved");
+    assert!(!succeeded, "{text}");
+    assert!(started(shop.built()).contains("ZIRK_NAMED_A denied"));
+    assert!(!permissions("export").1);
+
+    let (text, succeeded) = approve(b"y\n", "Approved:");
+    assert!(succeeded, "{text}");
+    assert!(
+        text.contains("Allow these 4 exact operations whenever this program starts? [y/N] "),
+        "{text}"
+    );
+    assert!(text.contains("also for the package plain"), "{text}");
+    let all = ["ZIRK_NAMED_A is one", "ZIRK_NAMED_B is two", "file is blue"];
+    let text = started(shop.built());
+    for line in all.iter().chain(&["plain read two", "plain read one"]) {
+        assert!(text.contains(line), "{line}: {text}");
+    }
+    // From elsewhere, the relative path of the program is another file.
+    let mut elsewhere = shop.built();
+    elsewhere.current_dir(&shop.home);
+    let text = started(elsewhere);
+    assert!(text.contains("ZIRK_NAMED_A is one"), "{text}");
+    assert!(!text.contains("file is blue"), "{text}");
+
+    // Built again, also after a change that is undone: nothing is asked.
+    let main = shop.root.join("src/main.zrk");
+    let code = std::fs::read_to_string(&main).unwrap();
+    std::fs::remove_dir_all(shop.root.join("build")).unwrap();
+    assert!(!build().contains("changed since"));
+    assert!(started(shop.built()).contains("file is blue"));
+
+    // A copy, a changed file and a changed record are not approved.
+    let copy = shop.root.join("build/copy");
+    std::fs::copy(&program, &copy).unwrap();
+    assert!(started(shop.command(&copy)).contains("ZIRK_NAMED_A denied"));
+    let (records, mut record) = (shop.home.join(".local/share/zirk/security/programs"), None);
+    for entry in std::fs::read_dir(&records).unwrap() {
+        record = Some(entry.unwrap().path());
+    }
+    let record = record.unwrap();
+    let signed = std::fs::read_to_string(&record).unwrap();
+    std::fs::write(&record, signed.replace("ZIRK_NAMED_A", "ZIRK_NAMED_C")).unwrap();
+    let text = started(shop.built());
+    assert!(text.contains("was changed, so it is ignored"), "{text}");
+    assert!(text.contains("file denied"), "{text}");
+    std::fs::write(&record, signed).unwrap();
+
+    // The code of the package: what is for it is asked again, and no more.
+    let package = shop.plain.join("src/package.zrk");
+    let old = std::fs::read_to_string(&package).unwrap();
+    std::fs::write(&package, old.replace("plain read ", "plain also read ")).unwrap();
+    assert!(shop.zirk(&["install"]).output().unwrap().status.success());
+    let errors = build();
+    assert!(errors.contains("changed since it was approved"), "{errors}");
+    let text = started(shop.built());
+    assert!(text.contains("is not the one that was approved"), "{text}");
+    assert!(text.contains("ZIRK_NAMED_A denied"), "{text}");
+    let (text, succeeded) = approve(b"y\n", "Approved:");
+    assert!(succeeded, "{text}");
+    assert!(
+        text.contains("the code of the package plain changed"),
+        "{text}"
+    );
+    assert!(text.contains("Allow these 2 exact operations"), "{text}");
+    assert!(!text.contains("filesystem.read"), "{text}");
+    assert!(started(shop.built()).contains("plain also read one"));
+
+    // The code of the application.
+    std::fs::write(&main, format!("{code}\n// More.\n")).unwrap();
+    assert!(build().contains("changed since it was approved"));
+    let (text, succeeded) = approve(b"y\n", "Approved:");
+    assert!(
+        succeeded && text.contains("the code of the application changed"),
+        "{text}"
+    );
+    assert!(started(shop.built()).contains("file is blue"));
+
+    // What a server reads names the paths as the manifest does.
+    let (text, succeeded) = permissions("export");
+    assert!(succeeded, "{text}");
+    assert!(text.contains("\"resource\": \"config.txt\""), "{text}");
+    assert!(!text.contains(shop.root.to_str().unwrap()), "{text}");
+
+    let (text, succeeded) = permissions("inspect");
+    assert!(succeeded && text.contains("Approved, with"), "{text}");
+    assert!(permissions("revoke").1);
+    assert!(started(shop.built()).contains("ZIRK_NAMED_A denied"));
+    let (text, _) = permissions("history");
+    assert!(text.contains(" approved filesystem.read"), "{text}");
+    assert!(text.contains(" revoked filesystem.read"), "{text}");
+}
+
+#[test]
+fn everything_is_allowed_only_in_the_run_that_says_so() {
+    let shop = Shop::new("streams_allow_all");
+    let output = |mut command: Command| {
+        let output = command.stdin(Stdio::null()).output().unwrap();
+        let text = [output.stdout, output.stderr].concat();
+        String::from_utf8_lossy(&text).into_owned()
+    };
+    let all = |text: &str| {
+        for line in ["ZIRK_NAMED_A is one", "file is blue", "plain read three"] {
+            assert!(text.contains(line), "{line}: {text}");
+        }
+        assert!(text.contains("may do everything it asks for"), "{text}");
+        assert!(!text.contains("[y/N]"), "{text}");
+    };
+    all(&output(shop.zirk(&["run", ".", "--allow-all"])));
+    let text = output(shop.zirk(&["run", "."]));
+    assert!(text.contains("ZIRK_NAMED_A denied"), "{text}");
+
+    assert!(
+        shop.zirk(&["build", "."])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let with = |value: &str| {
+        let mut command = shop.built();
+        command.env("ZIRK_ALLOW_ALL", value);
+        output(command)
+    };
+    all(&with("1"));
+    for value in ["0", "true", ""] {
+        let text = with(value);
+        assert!(text.contains("ZIRK_NAMED_A denied"), "{value}: {text}");
+    }
+    assert!(
+        !shop
+            .home
+            .join(".local/share/zirk/security/programs")
+            .exists()
+    );
+    let text = output(shop.zirk(&["build", ".", "--allow-all"]));
+    assert!(text.contains("only for `zirk run`"), "{text}");
+}
+
+/// A file that runs as the application is in its hash, also when it is between
+/// the files of a package.
+#[test]
+fn what_runs_as_the_application_is_in_its_hash() {
+    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("streams_parts");
+    let _ = std::fs::remove_dir_all(&root);
+    let tool = root.join("vendor/tool");
+    for folder in [&root.join("src"), &tool.join("src/inner")] {
+        std::fs::create_dir_all(folder).unwrap();
+    }
+    let beside = tool.join("src/beside.zrk");
+    for (path, text) in [
+        (
+            root.join(".zkinit"),
+            "project { name: \"parts\"; version: \"0.1.0\"; type: application; }\n\
+             dependencies { tool: { from: \"path:vendor/tool\"; } }\n\
+             requires { environment.read: \"ZIRK_NAMED_A\"; }\n",
+        ),
+        (
+            root.join("src/main.zrk"),
+            "import { two } from tool;\nimport { one } from \"../vendor/tool/src/beside\";\n\
+             import { stdout } from std.io;\n\
+             fn main(): Void { stdout.println(one() + two()); }\n",
+        ),
+        (
+            tool.join(".zkinit"),
+            "project { name: \"tool\"; version: \"0.1.0\"; type: package; \
+             root: \"src/inner/package.zrk\"; }\n",
+        ),
+        (
+            tool.join("src/inner/package.zrk"),
+            "share fn two(): Int32 { return 2; }\n",
+        ),
+        (beside.clone(), "share fn one(): Int32 { return 1; }\n"),
+    ] {
+        std::fs::write(path, text).unwrap();
+    }
+    let zirk = |command: &str| {
+        let output = Command::new(env!("CARGO_BIN_EXE_zirk"))
+            .arg(command)
+            .current_dir(&root)
+            .env("HOME", root.join("home"))
+            .output()
+            .unwrap();
+        let errors = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert!(output.status.success(), "{errors}");
+    };
+    let parts = || {
+        zirk("install");
+        zirk("build");
+        let program = std::fs::read(root.join("build/parts")).unwrap();
+        let text = String::from_utf8_lossy(&program).into_owned();
+        let list = text.split("zirk-permission-list-v1:").nth(1).unwrap();
+        let (_, parts) = list.split_once("\"parts\"").unwrap();
+        let (local, tool) = parts.split_once("\"tool\"").unwrap();
+        let hash = |part: &str| {
+            let (_, hash) = part.split_once("\"hash\":\"").unwrap();
+            hash.split_once('"').unwrap().0.to_owned()
+        };
+        (hash(local), hash(tool))
+    };
+    let before = parts();
+    std::fs::write(&beside, "share fn one(): Int32 { return 3; }\n").unwrap();
+    let after = parts();
+    assert_ne!(before.0, after.0, "the application");
+    assert_ne!(before.1, after.1, "the package");
+}
+
+/// `zirk permissions diff . | head -1` ends without a word when `head` does.
+#[test]
+fn a_closed_reader_ends_the_commands_that_write_permissions() {
+    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("streams_closed_reader");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(
+        root.join(".zkinit"),
+        "project { name: \"closed\"; version: \"0.1.0\"; type: application; }\n\
+         requires { environment.read: \"ZIRK_NAMED_A\"; }\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("src/main.zrk"), "fn main(): Void {}\n").unwrap();
+    for command in ["inspect", "diff", "history"] {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let output = Command::new(env!("CARGO_BIN_EXE_zirk"))
+            .args(["permissions", command, "."])
+            .current_dir(&root)
+            .env("HOME", root.join("home"))
+            .stdout(writer)
+            .output()
+            .unwrap();
+        let errors = String::from_utf8_lossy(&output.stderr);
+        assert!(errors.is_empty(), "{command}: {errors}");
+    }
 }

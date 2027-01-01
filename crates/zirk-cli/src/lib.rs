@@ -21,6 +21,8 @@ pub mod build_record;
 pub mod bundled;
 pub mod codes;
 mod contract_providers;
+#[cfg(feature = "backend")]
+mod cross;
 pub mod dependencies;
 pub mod doc;
 pub mod format;
@@ -36,6 +38,8 @@ pub mod packages;
 mod portable_decorators;
 #[path = "../../zirk-runtime/src/private_storage.rs"]
 mod private_storage;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod program_approvals;
 pub mod project;
 pub mod query;
 pub mod registry;

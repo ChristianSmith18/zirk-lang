@@ -225,6 +225,11 @@ pub use string::{
     zirk_str_is_ascii, zirk_str_repeat, zirk_str_set, zirk_str_slice, zirk_str_slice_outside,
 };
 
+/// See `Cargo.toml` for why musl needs it.
+#[cfg(target_env = "musl")]
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 /// Initializes the runtime before running `main`.
 ///
 /// Corresponds to the "load minimal runtime" and "init globals" steps of
@@ -237,6 +242,7 @@ pub use string::{
 /// supported.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zirk_rt_init() {
+    permissions::take_allow_all();
     io::flush_stdout_when_process_ends();
     collector::reset_registered_object_count();
     // Reset the portable host notification slot before starting the run.

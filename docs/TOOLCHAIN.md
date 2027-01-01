@@ -70,6 +70,16 @@ export LLVM_SYS_201_PREFIX=/usr/lib/llvm-20
 
 That is to build the compiler. To build Zirk programs, an installed `zirk` only needs `clang` or `gcc`, and uses the first of them that it finds.
 
+## Programs for Linux from another system
+
+`zirk build --target x86_64-linux` and `--target aarch64-linux` make one file with everything inside, the C library (musl) included. It runs on Alpine, Debian, Ubuntu and in an image with nothing else. The build needs `ld.lld` in the path, or in the `targets` directory beside the compiler, and the pieces of the target in `targets/<target>`:
+
+```sh
+./scripts/artifacts.py run -- ./scripts/build-linux-pieces.sh x86_64-linux <directory of zirk>/targets
+```
+
+The script needs Docker. The pieces are for the compiler of the same commit, and another one refuses them. Native functions from a library of the system cannot be linked this way; the ones of the C library can.
+
 On other distros, the package you need is the one that contains `llvm-config` **and** the `.a` files (usually `llvm-devel` or `llvm-static`), not just the clang binaries.
 
 ## Windows

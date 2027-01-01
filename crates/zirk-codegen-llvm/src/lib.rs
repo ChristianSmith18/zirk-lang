@@ -592,6 +592,17 @@ pub fn compile_to_object_with_optimization(
     output: &Path,
     optimization: CodegenOptimizationLevel,
 ) -> DiagnosticResult<()> {
+    compile_to_object_for_target(module, name, &host_triple(), output, optimization)
+}
+
+/// [`compile_to_object_with_optimization`] for the target of `triple`.
+pub fn compile_to_object_for_target(
+    module: &zirk_ir::Module,
+    name: &str,
+    triple: &str,
+    output: &Path,
+    optimization: CodegenOptimizationLevel,
+) -> DiagnosticResult<()> {
     if module
         .functions
         .iter()
@@ -619,9 +630,9 @@ pub fn compile_to_object_with_optimization(
     let optimized = optimization.pipeline().is_some();
     let llvm = emit::emit_for_optimization(&context, module, name, optimized);
     if let Some(called) = &module.called_from_outside {
-        leave_out_unreachable(&llvm, called)?;
+        leave_out_unreachable(&llvm, called, triple)?;
     }
-    emit_object_for_host_with_optimization(&llvm, output, optimization)
+    emit_object_for_triple_with_optimization(&llvm, triple, output, optimization)
 }
 
 /// Removes the functions that neither the entry of the program nor another
@@ -633,6 +644,7 @@ pub fn compile_to_object_with_optimization(
 fn leave_out_unreachable(
     module: &Module<'_>,
     called_from_outside: &std::collections::BTreeSet<String>,
+    triple: &str,
 ) -> DiagnosticResult<()> {
     let hidden: Vec<_> = module
         .get_functions()
@@ -648,7 +660,7 @@ fn leave_out_unreachable(
             function.get_name().to_owned()
         })
         .collect();
-    let machine = target_machine(&host_triple(), CodegenOptimizationLevel::None)?;
+    let machine = target_machine(triple, CodegenOptimizationLevel::None)?;
     module
         .run_passes("globaldce", &machine, PassBuilderOptions::create())
         .map_err(|error| compiler_bug("could not drop unused code", error.to_string()))?;
