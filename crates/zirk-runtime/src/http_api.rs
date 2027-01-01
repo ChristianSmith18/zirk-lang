@@ -351,7 +351,7 @@ pub unsafe extern "C" fn zirk_http_form_parse(
             return text_failure(0);
         }
         let body_len = unsafe { crate::array::zirk_rt_array_length(rooted_body) };
-        if body_len > zirk_runtime_core::http_form::MAX_FORM_BODY_BYTES {
+        if body_len > zirk_runtime_core::http_values::MAX_HTTP_BUFFERED_BODY_BYTES {
             return text_failure(4);
         }
         let mut bytes = Vec::with_capacity(body_len);
@@ -485,7 +485,7 @@ pub unsafe extern "C" fn zirk_http_multipart_parse(
             return HttpMultipartOut::failure(0);
         }
         let body_len = unsafe { crate::array::zirk_rt_array_length(rooted_body) };
-        if body_len > zirk_runtime_core::http_form::MAX_FORM_BODY_BYTES {
+        if body_len > zirk_runtime_core::http_values::MAX_HTTP_BUFFERED_BODY_BYTES {
             return HttpMultipartOut::failure(4);
         }
         let mut body_bytes = Vec::with_capacity(body_len);
@@ -715,6 +715,8 @@ pub struct HttpServerRequest {
     pub body: *mut c_void,
     /// The client's address, or an empty text.
     pub client: *mut c_void,
+    /// Why the body was not kept, or null when it was.
+    pub refusal: *mut c_void,
 }
 
 /// Response fields written by the generated handler thunk. The returned
@@ -1283,8 +1285,7 @@ pub unsafe extern "C-unwind" fn zirk_http_server_serve_http3(
             )
             .and_then(|config| {
                 config.into_http3_quic_config_with_stream_limit(max_streams_per_connection)
-            })
-            .map_err(|_| crate::http_runtime::HttpRuntimeError::Protocol)?;
+            })?;
             let (endpoint, _) =
                 crate::http3_transport::bind_server_endpoint(address, &grant, server_config)?;
             let stop = server_stop(control_handle)
@@ -1366,6 +1367,9 @@ fn http3_request_values(
     let mut values = HttpRequestValues::new(method, url);
     values.method_token = method_token;
     values.client = request.extensions().get::<std::net::IpAddr>().copied();
+    values.refusal = (request.extensions())
+        .get::<crate::http3_transport::BodyRefusal>()
+        .map(|refusal| refusal.0);
     for (name, _) in request.headers().iter() {
         for value in request.headers().get_all(name).iter() {
             values
@@ -1453,6 +1457,9 @@ fn http_server_error_code(error: crate::http_runtime::HttpRuntimeError) -> i32 {
         crate::http_runtime::HttpRuntimeError::Cancelled => 7,
         crate::http_runtime::HttpRuntimeError::BodyConsumed => 8,
         crate::http_runtime::HttpRuntimeError::InvalidJson => 9,
+        crate::http_runtime::HttpRuntimeError::InvalidServerIdentity => 17,
+        crate::http_runtime::HttpRuntimeError::KeyMismatch => 18,
+        crate::http_runtime::HttpRuntimeError::AddressInUse => 19,
     }
 }
 
@@ -2172,7 +2179,9 @@ pub(crate) fn invoke_http_server_callback(
         mut rooted_headers,
         mut rooted_body,
         mut rooted_client,
+        mut rooted_refusal,
     ) = (
+        std::ptr::null_mut(),
         std::ptr::null_mut(),
         std::ptr::null_mut(),
         std::ptr::null_mut(),
@@ -2185,6 +2194,7 @@ pub(crate) fn invoke_http_server_callback(
         (&mut rooted_headers as *mut *mut c_void).cast(),
         (&mut rooted_body as *mut *mut c_void).cast(),
         (&mut rooted_client as *mut *mut c_void).cast(),
+        (&mut rooted_refusal as *mut *mut c_void).cast(),
     ];
     unsafe { crate::zirk_rt_push_frame(roots.as_mut_ptr(), roots.len() as i64) };
     rooted_method = crate::string::alloc_owned(request.method.as_str());
@@ -2192,12 +2202,16 @@ pub(crate) fn invoke_http_server_callback(
     rooted_headers = crate::array::alloc_byte_array(&encoded_headers);
     rooted_body = crate::array::alloc_byte_array(&request.body);
     rooted_client = crate::string::alloc_owned(&client);
+    if let Some(refusal) = request.refusal {
+        rooted_refusal = crate::string::alloc_owned(refusal);
+    }
     let borrowed = HttpServerRequest {
         method: rooted_method,
         target: rooted_target,
         headers: rooted_headers,
         body: rooted_body,
         client: rooted_client,
+        refusal: rooted_refusal,
     };
     let mut response = HttpServerResponse {
         status: 500,
@@ -2465,6 +2479,9 @@ fn error_code(error: crate::http_runtime::HttpRuntimeError) -> i32 {
         E::BodyConsumed => 8,
         E::InvalidJson => 9,
         E::UnsupportedMethod => 14,
+        E::InvalidServerIdentity => 17,
+        E::KeyMismatch => 18,
+        E::AddressInUse => 19,
     }
 }
 

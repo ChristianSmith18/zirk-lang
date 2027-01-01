@@ -110,7 +110,7 @@ fn refused(name: &str, application: &str) -> String {
 
 /// Runs the application for these requests, one after the other. Returns what
 /// it printed and the status and the body of each answer.
-fn serve(
+pub(super) fn serve(
     name: &str,
     application: &str,
     requests: &[(&str, &str, &str)],
@@ -740,7 +740,7 @@ main();
 
 #[test]
 fn a_framework_writes_the_answer_to_what_a_route_rejects() {
-    let long = format!("{{\"name\":\"{}\"}}", "a".repeat(1_100_000));
+    let long = format!("{{\"name\":\"{}\"}}", "a".repeat(16 * 1024 * 1024));
     let requests = [
         (
             "/items/new",
@@ -803,7 +803,7 @@ fn a_framework_writes_the_answer_to_what_a_route_rejects() {
             "/items/session|cookie|session|Invalid cookie parameter: session\
              |session NotEmpty must not be empty",
         ),
-        (413, "/items/new|body|data|Request body too large"),
+        (413, "/items/new|body||Request body too large"),
     ];
     for ((answer, expected), request) in answers.iter().zip(expected).zip(requests) {
         assert_eq!((answer.0, answer.1.as_str()), expected, "{}", request.0);
@@ -827,7 +827,7 @@ fn a_framework_writes_the_answer_to_what_a_route_rejects() {
         (400, "Missing header parameter: x-key"),
         (400, "Invalid header parameter: x-key"),
         (400, "Invalid cookie parameter: session"),
-        (413, "Request body too large"),
+        (413, "request body too large"),
     ];
     for ((answer, expected), request) in answers.iter().zip(plain).zip(requests) {
         assert_eq!((answer.0, answer.1.as_str()), expected, "{}", request.0);
@@ -1268,6 +1268,69 @@ fn a_route_declares_its_status_its_headers_and_other_parameters() {
             "422 (text/plain; charset=utf-8) /a/raw|body|text|Request body validation failed| Length must have a length between 1 and 9\n",
             "200 (text/plain; charset=utf-8) 7\n",
         ),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// Bodies over 1 MiB: only the server limits their size.
+const LARGE_BODIES: &str = r#"
+import { App, Body, Controlled, Controller, From, Get, Module } from "./framework";
+import { HTTPFormData, HTTPHeaders, HTTPMethod, HTTPMultipartData, HTTPRequest } from std.http;
+import { stdout } from std.io;
+
+share class Note { text: String; }
+@Controller("/a") share class Large implements Controlled {
+    construct() {}
+    @Get("/bytes") all(@From("body", "", "required") sent: Array<Byte>): String { return sent.length.to_string(); }
+    @Get("/text") text(@From("body", "", "required") sent: String): String { return sent.bytes().length.to_string(); }
+    @Get("/json") json(@Body() note: Note): String { return note.text.bytes().length.to_string(); }
+    @Get("/form") form(@From("form_body", "", "required") note: Note): String { return note.text.bytes().length.to_string(); }
+    @Get("/parts") parts(@From("request", "", "required") request: HTTPRequest): String {
+        return match HTTPMultipartData.parse(request) {
+            Ok(data) => match data.part(0) { null => "no part"; part => part.bytes().length.to_string(); };
+            Error(error) => error.to_string();
+        };
+    }
+}
+@Module([Large], [], [], []) share class AppModule implements Controlled { construct() {} }
+
+fn show(app: App, target: String, media: String, body: String): Void {
+    mut headers = HTTPHeaders.create();
+    _ = headers.add("Content-Type", media);
+    match HTTPRequest.create(HTTPMethod.Post, target, headers, [...body.bytes()]) {
+        Error(_) => stdout.println("refused");
+        Ok(request) => {
+            inmut answer = app.answer(request);
+            stdout.println(target + " " + answer.status_code().to_string() + " " + (match answer.text() { Ok(text) => text; Error(_) => "-"; }));
+        }
+    }
+}
+fn main(): Void {
+    try {
+        inmut app: App = App.create(AppModule);
+        inmut long: String = "a" * 2000000;
+        show(app, "/a/bytes", "image/png", long);
+        show(app, "/a/text", "text/plain", long);
+        show(app, "/a/json", "application/json", "\{\"text\":\"" + long + "\"}");
+        show(app, "/a/form", "application/x-www-form-urlencoded", "text=" + long);
+        show(app, "/a/parts", "multipart/form-data; boundary=b", "--b\r\nContent-Disposition: form-data; name=x\r\n\r\n" + long + "\r\n--b--\r\n");
+    } catch Throwable(error) { stdout.println("failed " + error.message()); }
+}
+main();
+"#;
+
+#[test]
+fn a_route_reads_any_body_that_the_server_accepts() {
+    let project = write_quiet_project("large_bodies", LARGE_BODIES);
+    let output = TestCommand::new(compiler())
+        .args(["run", "."])
+        .current_dir(&project)
+        .output()
+        .unwrap();
+    assert_eq!(
+        normalize(&String::from_utf8_lossy(&output.stdout)),
+        "/a/bytes 200 2000000\n/a/text 200 2000000\n/a/json 200 2000000\n/a/form 200 2000000\n/a/parts 200 2000000\n",
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );

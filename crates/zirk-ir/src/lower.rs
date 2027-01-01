@@ -17250,13 +17250,14 @@ impl<'a> FunctionLowering<'a> {
                                 })
                                 .collect::<Vec<_>>()
                                 .into_iter();
-                            let mut next = || values.next().expect("five server limits");
+                            let mut next = || values.next().expect("six server limits");
                             let inst = InstKind::HttpServerApplyLimits {
                                 header_bytes: next(),
                                 header_count: next(),
                                 body_bytes: next(),
                                 multipart_parts: next(),
                                 handler_timeout_ms: next(),
+                                forward_refusals: next(),
                             };
                             self.emit(inst, returns, span)
                         }

@@ -5214,7 +5214,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
         builder
             .build_store(request_object, self.tables.descriptor(request_class_id))
             .expect("write HTTPRequest type descriptor");
-        let raw_request_type = self.context.struct_type(&[ptr.into(); 5], false);
+        let raw_request_type = self.context.struct_type(&[ptr.into(); 6], false);
         let raw_request = thunk
             .get_nth_param(0)
             .expect("HTTP request")
@@ -14480,6 +14480,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 body_bytes,
                 multipart_parts,
                 handler_timeout_ms,
+                forward_refusals,
             } => {
                 let limits = [
                     header_bytes,
@@ -14487,6 +14488,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     body_bytes,
                     multipart_parts,
                     handler_timeout_ms,
+                    forward_refusals,
                 ]
                 .map(|value| self.operand(*value).into());
                 let result = self

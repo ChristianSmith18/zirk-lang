@@ -1,5 +1,8 @@
 //! Strict, bounded `application/x-www-form-urlencoded` parsing.
 
+use crate::http_values::MAX_HTTP_BUFFERED_BODY_BYTES;
+
+/// The largest form a program writes. What it reads is limited by the server.
 pub const MAX_FORM_BODY_BYTES: usize = 1024 * 1024;
 pub const MAX_FORM_FIELDS: usize = 256;
 
@@ -13,7 +16,7 @@ pub enum FormError {
 /// Parses form fields while preserving duplicates and wire order.
 /// Empty separators are ignored; a field without `=` has an empty value.
 pub fn parse_form(bytes: &[u8]) -> Result<Vec<(String, String)>, FormError> {
-    if bytes.len() > MAX_FORM_BODY_BYTES {
+    if bytes.len() > MAX_HTTP_BUFFERED_BODY_BYTES {
         return Err(FormError::BodyTooLarge);
     }
     let mut fields = Vec::new();
@@ -213,7 +216,7 @@ mod tests {
     #[test]
     fn enforces_body_and_field_limits() {
         assert_eq!(
-            parse_form(&vec![b'x'; MAX_FORM_BODY_BYTES + 1]),
+            parse_form(&vec![b'x'; MAX_HTTP_BUFFERED_BODY_BYTES + 1]),
             Err(FormError::BodyTooLarge)
         );
         let joined = (0..=MAX_FORM_FIELDS)

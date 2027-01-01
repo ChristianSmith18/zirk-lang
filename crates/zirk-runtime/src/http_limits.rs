@@ -29,6 +29,9 @@ pub(crate) struct ServerLimits {
     pub body_bytes: usize,
     pub multipart_parts: usize,
     pub handler_timeout: Duration,
+    /// Whether the handler answers the requests whose body is refused, which
+    /// it receives without the body.
+    pub forward_refusals: bool,
 }
 
 impl Default for ServerLimits {
@@ -39,6 +42,7 @@ impl Default for ServerLimits {
             body_bytes: MAX_HTTP_BUFFERED_BODY_BYTES,
             multipart_parts: MAX_MULTIPART_PARTS,
             handler_timeout: DEFAULT_HTTP_SERVER_HANDLER_TIMEOUT,
+            forward_refusals: false,
         }
     }
 }
@@ -63,7 +67,19 @@ impl ServerLimits {
             body_bytes: bounded(body_bytes, 0, MAX_HTTP_BUFFERED_BODY_BYTES)?,
             multipart_parts: bounded(multipart_parts, 1, MAX_MULTIPART_PARTS)?,
             handler_timeout: Duration::from_millis(handler_timeout_ms),
+            forward_refusals: false,
         })
+    }
+
+    /// What the handler is told of a body that it can answer for, when this
+    /// serving call forwards them.
+    pub(crate) fn forwarded(&self, error: HttpRuntimeError) -> Option<&'static str> {
+        match error {
+            _ if !self.forward_refusals => None,
+            HttpRuntimeError::BodyTooLarge => Some("Request body too large"),
+            HttpRuntimeError::TooManyParts => Some("Too many multipart parts"),
+            _ => None,
+        }
     }
 
     pub(crate) fn headers_exceed(&self, headers: &http::HeaderMap) -> bool {
@@ -135,6 +151,7 @@ pub extern "C-unwind" fn zirk_http_server_apply_limits(
     body_bytes: u64,
     multipart_parts: u64,
     handler_timeout_ms: u64,
+    forward_refusals: u64,
 ) -> i32 {
     let limits = ServerLimits::new(
         header_bytes,
@@ -142,7 +159,11 @@ pub extern "C-unwind" fn zirk_http_server_apply_limits(
         body_bytes,
         multipart_parts,
         handler_timeout_ms,
-    );
+    )
+    .map(|limits| ServerLimits {
+        forward_refusals: forward_refusals != 0,
+        ..limits
+    });
     PENDING.set(limits);
     i32::from(limits.is_some())
 }

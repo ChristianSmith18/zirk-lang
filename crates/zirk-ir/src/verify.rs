@@ -6849,6 +6849,7 @@ fn verify_instruction(
             body_bytes,
             multipart_parts,
             handler_timeout_ms,
+            forward_refusals,
         } => {
             expect(
                 inst.ty,
@@ -6863,6 +6864,7 @@ fn verify_instruction(
                 body_bytes,
                 multipart_parts,
                 handler_timeout_ms,
+                forward_refusals,
             ] {
                 if type_of(value) != Some(IrType::Int(IntWidth::U64)) {
                     report(format!(

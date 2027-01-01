@@ -87,3 +87,9 @@
 - [x] 13.3 Protect from threads only what a function value receives; verify a route with `.parallel` beside a service that keeps state.
 - [x] 13.4 Run the full suite and `openspec validate --strict`.
 - [x] 13.5 End in order when the terminal is closed (SIGHUP), as with SIGTERM.
+- [x] 13.6 Answer a body over the limit of the server with `HTTPRouter.on_rejection`; verify HTTP/1.1, a compressed body, HTTP/3, a middleware that passes on another request, and that nothing changes without the function.
+- [x] 13.7 Accept PEM files as the identity of a server, and name a key of another certificate; verify a chain in one file, swapped files and a protected key.
+- [x] 13.8 Let the limit of the server be the only one of a received body; verify 2 MB as bytes, text, JSON, form and multipart.
+- [x] 13.9 Refuse a body by its announced length without waiting for it, and name a port that is taken.
+- [x] 13.10 Read the dates of a certificate with `TLSCertificate`.
+- [x] 13.11 Run the full suite and `openspec validate --strict`.

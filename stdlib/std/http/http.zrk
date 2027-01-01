@@ -433,6 +433,12 @@ share enum HTTPError {
     UnsupportedMethod,
     InvalidArgument,
     BrowserPolicy,
+    // The certificate or the private key of a server cannot be used.
+    InvalidServerIdentity,
+    // The private key is not the one of the certificate.
+    KeyMismatch,
+    // Another program, or another listener, has the port.
+    AddressInUse,
 }
 
 share enum HTTPStreamChunk {
@@ -2801,7 +2807,8 @@ share class HTTPRejection {
         public inmut status: Int32,
         public inmut source: HTTPRejectionSource,
         // The name in the path, the query, the header or the cookie. For a
-        // body, the parameter that receives it.
+        // body, the parameter that receives it, or empty when the server
+        // refused it before the route.
         public inmut name: String,
         // What the route answers when nothing else is set.
         public inmut message: String,
@@ -2817,7 +2824,7 @@ share class HTTPRejection {
     }
 }
 
-// The server writes the first five fields itself, in this order, and leaves
+// The server writes the first six fields itself, in this order, and leaves
 // the rest null.
 share class HTTPRequest {
     private inmut method_value: String;
@@ -2825,6 +2832,8 @@ share class HTTPRequest {
     private inmut header_data: Array<Byte>;
     private inmut body_value: Array<Byte>;
     private inmut client_value: String;
+    // Why the server did not keep the body.
+    private mut refusal_value: String?;
     private mut scope_value: HTTPRequestScope?;
     // Without this, the next one is not set.
     private mut has_writer: Boolean;
@@ -2848,6 +2857,7 @@ share class HTTPRequest {
         this.header_data = headers;
         this.body_value = body;
         this.client_value = client;
+        this.refusal_value = null;
         this.scope_value = null;
         this.has_writer = false;
         this.rejection_writer = HTTPRejection._plain_answer();
@@ -2913,6 +2923,17 @@ share class HTTPRequest {
     _answer_rejections(writer: Fn(HTTPRequest, HTTPRejection) => HTTPResponse): Void {
         this.rejection_writer = writer;
         this.has_writer = true;
+    }
+
+    // Whether the server refused the body for its size, so that `body()` is
+    // empty. Only a router with `on_rejection` receives such a request: its
+    // middleware runs, and then the answer is the one of `on_rejection`.
+    body_refused(): Boolean { return this.refusal_value != null; }
+
+    // For the router, when a middleware can pass on another request.
+    _refusal(): String? { return this.refusal_value; }
+    _keep_refusal(earlier: HTTPRequest): Void {
+        if earlier.refusal_value != null { this.refusal_value = earlier.refusal_value; }
     }
 
     // The route that answers this request, or null before the router chooses
@@ -3034,9 +3055,6 @@ share class HTTPRequest {
     // Strictly decodes a bounded request body as UTF-8 for typed JSON and
     // text bindings. Invalid byte sequences remain a typed client error.
     text_body(): Result<String, HTTPError> {
-        if this.body_value.length > 1048576 {
-            return Error(HTTPError.BodyTooLarge);
-        }
         return HTTPRequest.decode_body_text_native(this.body_value);
     }
 
@@ -3508,8 +3526,8 @@ share class HTTPMultipartPart {
     private static close_upload_native(handle: UInt64): Boolean { return true; }
 }
 
-// Strict, bounded multipart/form-data parts. The native parser caps the
-// request body at 1 MiB and the list at 256 parts; compatibility byte arrays
+// Strict, bounded multipart/form-data parts. The limits of the server cap the
+// request body, and the native parser the list at 256 parts; compatibility byte arrays
 // remain available while filename-bearing parts also own temporary resources.
 share class HTTPMultipartData {
     private inmut names: List<String>;
@@ -3961,6 +3979,7 @@ share class HTTPMultipartBuilder {
     private static unit(): Void { return; }
 }
 
+import { NetworkCause } from std.net::cause;
 import { DNSResolver } from std.net::dns;
 import { TCPError, TCPListener, TCPResourceError, TCPStream } from std.net::tcp;
 import { TLSError, TLSListener, TLSResourceError, TLSStream } from std.net::tls;
@@ -4138,6 +4157,7 @@ share class HTTPServerLimits {
     private inmut body_byte_limit: UInt64;
     private inmut part_limit: UInt64;
     private inmut handler_time: UInt64;
+    private inmut forwards_refusals: Boolean;
 
     private construct(
         header_bytes: UInt64,
@@ -4145,12 +4165,14 @@ share class HTTPServerLimits {
         body_bytes: UInt64,
         multipart_parts: UInt64,
         handler_timeout_ms: UInt64,
+        forwards_refusals: Boolean = false,
     ) {
         this.header_byte_limit = header_bytes;
         this.header_count_limit = header_count;
         this.body_byte_limit = body_bytes;
         this.part_limit = multipart_parts;
         this.handler_time = handler_timeout_ms;
+        this.forwards_refusals = forwards_refusals;
     }
 
     static create(
@@ -4186,6 +4208,18 @@ share class HTTPServerLimits {
     max_multipart_parts(): UInt64 { return this.part_limit; }
     handler_timeout_ms(): UInt64 { return this.handler_time; }
 
+    // For a router that answers by itself when a body is too large.
+    _forwarding_refusals(): HTTPServerLimits {
+        return HTTPServerLimits(
+            this.header_byte_limit,
+            this.header_count_limit,
+            this.body_byte_limit,
+            this.part_limit,
+            this.handler_time,
+            true,
+        );
+    }
+
     // Hands these limits to the serving call that follows. Every serving method
     // does this itself; calling it elsewhere has no effect.
     activate(): Boolean {
@@ -4195,6 +4229,7 @@ share class HTTPServerLimits {
             this.body_byte_limit,
             this.part_limit,
             this.handler_time,
+            this.forwards_refusals ? 1 as UInt64 : 0 as UInt64,
         );
     }
 
@@ -4204,6 +4239,7 @@ share class HTTPServerLimits {
         body_bytes: UInt64,
         multipart_parts: UInt64,
         handler_timeout_ms: UInt64,
+        forward_refusals: UInt64,
     ): Boolean {
         return false;
     }
@@ -4215,13 +4251,18 @@ share class HTTPServer {
     static bind(endpoint: String): Result<TCPListener, HTTPError> {
         return match TCPListener.bind(endpoint) {
             Ok(listener) => HTTPServer.bind_ok(listener);
-            Error(error) => HTTPServer.bind_error(HTTPServer.map_accept_error_value(error));
+            Error(error) => HTTPServer.bind_error(
+                error == TCPError.Io
+                    ? HTTPServer.bind_io_error()
+                    : HTTPServer.map_accept_error_value(error),
+            );
         };
     }
 
     // Binds a TLS listener configured to advertise HTTP/2 and HTTP/1.1 via
-    // ALPN. The explicit DER identity and exact listen grant are validated by
-    // std.net::tls before the listener is returned.
+    // ALPN. The chain and the key are DER values or the bytes of PEM files: one
+    // element can hold the whole chain. The identity and the exact listen grant
+    // are validated by std.net::tls before the listener is returned.
     static bind_tls(
         endpoint: String,
         certificate_chain_der: Array<Array<Byte >>,
@@ -4253,7 +4294,20 @@ share class HTTPServer {
             TLSError.AddressNotAllowed => HTTPError.PermissionDenied;
             TLSError.Timeout => HTTPError.Timeout;
             TLSError.Cancelled => HTTPError.Cancelled;
+            TLSError.InvalidServerIdentity => HTTPError.InvalidServerIdentity;
+            TLSError.KeyMismatch => HTTPError.KeyMismatch;
+            TLSError.Io => HTTPServer.bind_io_error();
             _ => HTTPError.Transport;
+        };
+    }
+
+    // What the operating system said when it refused to listen.
+    private static bind_io_error(): HTTPError {
+        return match NetworkCause.last() {
+            null => HTTPError.Transport;
+            found => found.category() == "address_in_use"
+                ? HTTPError.AddressInUse
+                : HTTPError.Transport;
         };
     }
 
@@ -5389,8 +5443,9 @@ share class HTTPRouter {
     }
 
     // Writes the answer of every route declared with decorators when it cannot
-    // use the request. Without it, they answer `rejection.response()`. Call it
-    // before passing the router to HTTPServer.
+    // use the request, and the one of any route when the server refuses the body
+    // for its size. Without it, they answer `rejection.response()`. Call it
+    // before the router starts to serve.
     on_rejection(callback: Fn(HTTPRequest, HTTPRejection) => HTTPResponse): Void {
         this.rejection_writer = callback;
         this.has_rejection_writer = true;
@@ -5551,8 +5606,10 @@ share class HTTPRouter {
         return current.invoke(
             request,
             HTTPNext.create(
-            (current_request: HTTPRequest): HTTPResponse =>
-            router.dispatch_with_middleware(index + 1, current_request),
+            (current_request: HTTPRequest): HTTPResponse => {
+            current_request._keep_refusal(request);
+            return router.dispatch_with_middleware(index + 1, current_request);
+        },
         ),
         );
     }
@@ -5593,6 +5650,17 @@ share class HTTPRouter {
         mut selected: HTTPRouteHandler = this.routes[selected_index as UInt64];
         if this.has_rejection_writer { request._answer_rejections(this.rejection_writer); }
         request._enter_route(selected._info_source());
+        inmut refusal = request._refusal();
+        if refusal != null {
+            // The route has nothing to read, so its handler is not called.
+            inmut message: String = refusal;
+            return HTTPRequest._run_steps(
+                this.steps_before,
+                0,
+                request,
+                (passed: HTTPRequest): HTTPResponse => request._reject(413, "body", "", message),
+            );
+        }
         if this.steps_before.length == 0 && this.steps_around.length == 0 {
             return selected.invoke(request, selected_values);
         }
@@ -5665,7 +5733,7 @@ share class HTTPRouter {
                 listener,
                 max_requests,
                 (request: HTTPRequest): HTTPResponse => router.dispatch(request),
-                limits,
+                this.serving_limits(limits),
             );
         } finally {
             router.close_route_table();
@@ -5687,7 +5755,7 @@ share class HTTPRouter {
                 listener,
                 max_requests,
                 (request: HTTPRequest): HTTPResponse => router.dispatch(request),
-                limits,
+                this.serving_limits(limits),
             );
         } finally {
             router.close_route_table();
@@ -5708,7 +5776,7 @@ share class HTTPRouter {
             outcome = HTTPServer.serve_forever(
                 listener,
                 (request: HTTPRequest): HTTPResponse => router.dispatch(request),
-                limits,
+                this.serving_limits(limits),
                 options,
             );
         } finally {
@@ -5733,7 +5801,7 @@ share class HTTPRouter {
                 control,
                 options,
                 (request: HTTPRequest): HTTPResponse => router.dispatch(request),
-                limits,
+                this.serving_limits(limits),
             );
         } finally {
             router.close_route_table();
@@ -5757,7 +5825,7 @@ share class HTTPRouter {
                 listener,
                 max_requests,
                 (request: HTTPRequest): HTTPResponse => router.dispatch(request),
-                limits,
+                this.serving_limits(limits),
             );
         } finally {
             router.close_route_table();
@@ -5798,7 +5866,7 @@ share class HTTPRouter {
             outcome = HTTPServer.serve_tls_forever(
                 listener,
                 (request: HTTPRequest): HTTPResponse => router.dispatch(request),
-                limits,
+                this.serving_limits(limits),
                 options,
             );
         } finally {
@@ -5823,7 +5891,7 @@ share class HTTPRouter {
                 control,
                 options,
                 (request: HTTPRequest): HTTPResponse => router.dispatch(request),
-                limits,
+                this.serving_limits(limits),
             );
         } finally {
             router.close_route_table();
@@ -5852,7 +5920,7 @@ share class HTTPRouter {
                 private_key_der,
                 options,
                 (request: HTTPRequest): HTTPResponse => router.dispatch(request),
-                limits,
+                this.serving_limits(limits),
             );
         } finally {
             router.close_route_table();
@@ -5874,12 +5942,16 @@ share class HTTPRouter {
                 stream,
                 max_requests,
                 (request: HTTPRequest): HTTPResponse => router.dispatch(request),
-                limits,
+                this.serving_limits(limits),
             );
         } finally {
             router.close_route_table();
         }
         return outcome;
+    }
+
+    private serving_limits(limits: HTTPServerLimits): HTTPServerLimits {
+        return this.has_rejection_writer ? limits._forwarding_refusals() : limits;
     }
 
     private static serve_tls_error(error: HTTPError): Result<UInt64, HTTPError> {

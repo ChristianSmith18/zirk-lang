@@ -401,6 +401,7 @@ fn local_error_code(error: TcpApiError) -> i32 {
             | NetworkTransportError::CertificateStore
             | NetworkTransportError::InvalidServerName
             | NetworkTransportError::InvalidServerIdentity
+            | NetworkTransportError::KeyMismatch
             | NetworkTransportError::InvalidTlsConfiguration
             | NetworkTransportError::TlsHandshake
             | NetworkTransportError::Io => 5,
@@ -568,6 +569,7 @@ fn error_code(error: TcpApiError) -> i32 {
             NetworkTransportError::CertificateStore
             | NetworkTransportError::InvalidServerName
             | NetworkTransportError::InvalidServerIdentity
+            | NetworkTransportError::KeyMismatch
             | NetworkTransportError::InvalidTlsConfiguration
             | NetworkTransportError::TlsHandshake => 7,
         },
@@ -595,6 +597,7 @@ fn tls_error_code(error: TcpApiError) -> i32 {
             NetworkTransportError::CapacityExceeded => 13,
             NetworkTransportError::Timeout => 14,
             NetworkTransportError::InvalidTlsConfiguration => 17,
+            NetworkTransportError::KeyMismatch => 18,
         },
     }
 }
@@ -3347,6 +3350,7 @@ mod tests {
             (NetworkTransportError::CapacityExceeded, 13),
             (NetworkTransportError::Timeout, 14),
             (NetworkTransportError::InvalidTlsConfiguration, 17),
+            (NetworkTransportError::KeyMismatch, 18),
         ];
         for (error, expected_code) in expected {
             assert_eq!(tls_error_code(TcpApiError::Transport(error)), expected_code);
