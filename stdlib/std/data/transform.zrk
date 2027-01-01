@@ -1,0 +1,184 @@
+import { ValidationError } from "./validate";
+
+// What can be written as JSON: the compiler gives it to the classes with
+// public fields, when a program uses the functions below.
+share contract JsonData {
+    __to_json(): String throws ValidationError;
+    __to_object(): Dynamic;
+}
+
+// Reads a class from JSON: `from_json<User>(text)`. It changes the values as
+// the decorators of the class say, and then checks its rules. The compiler
+// replaces the call with the reader of that class, and does the same with the
+// next two.
+share fn from_json<T>(text: String): T throws ValidationError { return from_json<T>(text); }
+
+// The same with a list: `list_from_json<User>(text)`.
+share fn list_from_json<T>(text: String): List<T> throws ValidationError { return list_from_json<T>(text); }
+
+// The same from a value that is already read: `from_object<User>(data)`.
+share fn from_object<T>(data: Dynamic): T throws ValidationError { return from_object<T>(data); }
+
+// Writes an object as JSON.
+share fn to_json(value: JsonData): String throws ValidationError { return value.__to_json(); }
+
+// Turns an object into an ordinary one.
+share fn to_object(value: JsonData): Dynamic { return value.__to_object(); }
+
+// What `@Transform` accepts. A transformation implements `Transformer`.
+share contract ValueTransformer { }
+
+// A change that a program writes for the values that it reads.
+share contract Transformer<T> implements ValueTransformer {
+    transform(value: T): T;
+}
+
+// The field has another name in the JSON.
+share fn dec Name(name: String) {
+    attribute(target) {
+        match target.transform {
+            Augment(builder) => { builder.data_option("name", name, ""); }
+            _ => { }
+        }
+    }
+    parameter(target) {
+        match target.transform {
+            Augment(builder) => { builder.data_option("name", name, ""); }
+            _ => { }
+        }
+    }
+    method(target) {
+        match target.transform {
+            Augment(builder) => { builder.data_option("name", name, ""); }
+            _ => { }
+        }
+    }
+}
+
+// The field is read, and is never written or shown: a password.
+share fn dec InputOnly() {
+    attribute(target) {
+        match target.transform {
+            Augment(builder) => { builder.data_option("input_only", "", ""); }
+            _ => { }
+        }
+    }
+    parameter(target) {
+        match target.transform {
+            Augment(builder) => { builder.data_option("input_only", "", ""); }
+            _ => { }
+        }
+    }
+}
+
+// The field is written and never read. On a method, its result is written.
+share fn dec OutputOnly() {
+    attribute(target) {
+        match target.transform {
+            Augment(builder) => { builder.data_option("output_only", "", ""); }
+            _ => { }
+        }
+    }
+    parameter(target) {
+        match target.transform {
+            Augment(builder) => { builder.data_option("output_only", "", ""); }
+            _ => { }
+        }
+    }
+    method(target) {
+        match target.transform {
+            Augment(builder) => { builder.data_option("output_only", "", ""); }
+            _ => { }
+        }
+    }
+}
+
+// The field is not read and not written.
+share fn dec Ignore() {
+    attribute(target) {
+        match target.transform {
+            Augment(builder) => { builder.data_option("ignore", "", ""); }
+            _ => { }
+        }
+    }
+    parameter(target) {
+        match target.transform {
+            Augment(builder) => { builder.data_option("ignore", "", ""); }
+            _ => { }
+        }
+    }
+}
+
+// A field that the class does not define is a failure.
+share fn dec Strict() {
+    class(target) {
+        match target.transform {
+            Augment(builder) => { builder.data_option("strict", "", ""); }
+            _ => { }
+        }
+    }
+}
+
+// Removes the spaces around the text that is read.
+share fn dec Trim() {
+    attribute(target) {
+        match target.transform {
+            Augment(builder) => { builder.data_option("text", "trim", ""); }
+            _ => { }
+        }
+    }
+    parameter(target) {
+        match target.transform {
+            Augment(builder) => { builder.data_option("text", "trim", ""); }
+            _ => { }
+        }
+    }
+}
+
+// Writes the text that is read in lower case.
+share fn dec Lowercase() {
+    attribute(target) {
+        match target.transform {
+            Augment(builder) => { builder.data_option("text", "to_lowercase", ""); }
+            _ => { }
+        }
+    }
+    parameter(target) {
+        match target.transform {
+            Augment(builder) => { builder.data_option("text", "to_lowercase", ""); }
+            _ => { }
+        }
+    }
+}
+
+// Writes the text that is read in upper case.
+share fn dec Uppercase() {
+    attribute(target) {
+        match target.transform {
+            Augment(builder) => { builder.data_option("text", "to_uppercase", ""); }
+            _ => { }
+        }
+    }
+    parameter(target) {
+        match target.transform {
+            Augment(builder) => { builder.data_option("text", "to_uppercase", ""); }
+            _ => { }
+        }
+    }
+}
+
+// A class that implements `Transformer` changes the value that is read.
+share fn dec Transform(transformer: Class<ValueTransformer>) {
+    attribute(target) {
+        match target.transform {
+            Augment(builder) => { builder.data_option("class", transformer.name, transformer.package_name); }
+            _ => { }
+        }
+    }
+    parameter(target) {
+        match target.transform {
+            Augment(builder) => { builder.data_option("class", transformer.name, transformer.package_name); }
+            _ => { }
+        }
+    }
+}

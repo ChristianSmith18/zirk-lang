@@ -189,6 +189,10 @@ pub fn standard_module(path: &str) -> Option<StandardModule> {
             package: "std.data",
             module: "validate",
         }),
+        "std.data::transform" => Some(StandardModule {
+            package: "std.data",
+            module: "transform",
+        }),
         "std.collections" => Some(StandardModule {
             package: "std.collections",
             module: "collections",
@@ -711,6 +715,7 @@ pub fn compiler_binding_for_json_member(name: &str) -> Option<&'static str> {
         "__codec_length" => Some("std.json.tape.length"),
         "__codec_kind" => Some("std.json.tape.kind"),
         "__codec_text" => Some("std.json.tape.text"),
+        "__codec_key" => Some("std.json.tape.key"),
         "__codec_fits_int8" => Some("std.json.tape.fits_int8"),
         "__codec_fits_int16" => Some("std.json.tape.fits_int16"),
         "__codec_fits_int32" => Some("std.json.tape.fits_int32"),

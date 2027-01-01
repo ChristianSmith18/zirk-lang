@@ -311,6 +311,22 @@ pub unsafe extern "C" fn zirk_rt_json_tape_text(document: *mut c_void, node: u64
     })
 }
 
+/// The key of a member of an object.
+///
+/// # Safety
+/// `document` must be null or a live Zirk Dynamic.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zirk_rt_json_tape_key(document: *mut c_void, node: u64) -> *mut c_void {
+    let key = unsafe { tape(document) }
+        .and_then(|tape| tape.key(node))
+        .unwrap_or_default();
+    crate::string::alloc_owned_in_run(key).unwrap_or_else(|| {
+        // As in `zirk_rt_json_tape_text`.
+        let _document = TemporaryRoots::keeping(document);
+        crate::string::alloc_owned(key)
+    })
+}
+
 /// Whether the node is an integer between `low` and `high`.
 ///
 /// # Safety

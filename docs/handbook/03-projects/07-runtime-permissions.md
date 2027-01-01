@@ -13,6 +13,32 @@ requires {
 }
 ```
 
+A requirement can name the exact resource. The program then asks for all the
+named ones in one question when it starts, before its own code runs:
+
+```text
+requires {
+    environment.read: "PORT";
+    environment.read: "HOST";
+    network.listen: "127.0.0.1:8080";
+    filesystem.read: "config/app.json";
+    network.connect;
+}
+```
+
+`y` approves exactly that list, and resources that were already approved are not
+in it. `n` denies the list until the program ends, without asking again. A
+requirement without a resource, such as `network.connect` here, is asked for
+when the program uses it, and so is any resource that is not named.
+
+Each resource has the same form as in the question: a variable name, an address
+with its port, an origin such as `https://example.com:443`. There are no
+patterns. A file path can be relative to the project; in a compiled program that
+you start directly, it is relative to the current directory. A capability is
+written either with resources or without one. `process.execute` and
+`process.shell` cannot name theirs. A package can name its own resources: the
+question shows which package asks, and the approval is only for it.
+
 Requirements propagate through the locked dependency graph. Zirk retains each
 requester's package identity, version/integrity, and full dependency path, even
 when multiple requesters use the same effective scope. A package requests a

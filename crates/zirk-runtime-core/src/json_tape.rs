@@ -332,6 +332,11 @@ impl<'a> Tape<'a> {
         0
     }
 
+    /// The key of a member of an object.
+    pub fn key(&self, node: u64) -> Option<&'a str> {
+        self.str(self.key_and_next(node)?.0)
+    }
+
     /// The text of a string, or a number exactly as it was written.
     pub fn text(&self, node: u64) -> Option<&'a str> {
         let record = self.record(node)?;
