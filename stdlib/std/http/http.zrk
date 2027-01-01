@@ -5536,6 +5536,35 @@ class HTTPRouteIndex {
         return found;
     }
 
+    // The routes that share some path with a pattern, in the order of their
+    // declaration.
+    overlapping(pattern: String): List<UInt64> {
+        mut found: List<UInt64> = List();
+        this.collect_overlapping(HTTPRouteIndex.segments(pattern), 0, found);
+        return found.sort();
+    }
+
+    private collect_overlapping(
+        segments: List<String>,
+        index: UInt64,
+        found: List<UInt64>,
+    ): Void {
+        if index >= segments.length {
+            for route in this.ends { found.add(route); }
+            return;
+        }
+        if segments[index].starts_with(":") {
+            for child in this.texts.values() {
+                child.collect_overlapping(segments, index + 1, found);
+            }
+        } else {
+            inmut same = this.texts.get(segments[index]);
+            if same != null { same.collect_overlapping(segments, index + 1, found); }
+        }
+        inmut any = this.any;
+        if any != null { any.collect_overlapping(segments, index + 1, found); }
+    }
+
     // A segment with `%` can be another spelling of the text of a route.
     static has_encoding(text: String): Boolean { return text.contains("%"); }
 
@@ -5578,15 +5607,75 @@ class HTTPRouteIndex {
     }
 }
 
+// The patterns of a router with their methods, in the order of declaration.
+class HTTPRoutePatterns {
+    inmut patterns: List<String>;
+    inmut methods: List<String>;
+    private inmut plain: HTTPRouteIndex;
+    // The ones that a path can reach with another spelling.
+    private inmut encoded: List<UInt64>;
+
+    construct() {
+        this.patterns = List();
+        this.methods = List();
+        this.plain = HTTPRouteIndex();
+        this.encoded = List();
+    }
+
+    add(method: String, pattern: String): Void {
+        inmut route = this.patterns.length;
+        if HTTPRouteIndex.has_encoding(pattern) {
+            this.encoded.add(route);
+        } else {
+            this.plain.add(pattern, route);
+        }
+        this.patterns.add(pattern);
+        this.methods.add(method);
+    }
+
+    // The routes that can answer a path. Only `route.matches` tells if they do.
+    possible(path: String): List<UInt64> {
+        if HTTPRouteIndex.has_encoding(path) { return this.every(); }
+        inmut found = this.plain.find(path);
+        for route in this.encoded { found.add(route); }
+        return found;
+    }
+
+    // What `HTTPRouteMatcher.conflict` says of a new pattern and the first one
+    // that has a problem with it, or 0.
+    conflict(method: String, pattern: String): Int32 {
+        mut others = this.encoded;
+        if HTTPRouteIndex.has_encoding(pattern) {
+            others = this.every();
+        } else {
+            inmut found = this.plain.overlapping(pattern);
+            for route in this.encoded { found.add(route); }
+            others = found;
+        }
+        for route in others {
+            if this.methods[route] != method { continue; }
+            inmut problem = HTTPRouteMatcher.conflict(method, this.patterns[route], pattern);
+            if problem != 0 { return problem; }
+        }
+        return 0;
+    }
+
+    private every(): List<UInt64> {
+        inmut every: List<UInt64> = List();
+        mut route: UInt64 = 0;
+        while route < this.patterns.length {
+            every.add(route);
+            route += 1;
+        }
+        return every;
+    }
+}
+
 // Route declarations and their captured handlers remain managed Zirk values;
 // the native matcher supplies only validated conflicts and decoded segments.
 share class HTTPRouter {
     private inmut routes: List<HTTPRouteHandler>;
-    private inmut route_patterns: List<String>;
-    private inmut route_methods: List<String>;
-    private inmut index: HTTPRouteIndex;
-    // The routes that a plain path can reach with another spelling.
-    private inmut encoded_routes: List<UInt64>;
+    private inmut patterns: HTTPRoutePatterns;
     private inmut middleware: List<HTTPMiddleware>;
     private inmut steps_before: List<HTTPModuleStep>;
     private inmut steps_around: List<HTTPModuleStep>;
@@ -5596,14 +5685,9 @@ share class HTTPRouter {
 
     construct() {
         mut empty: List<HTTPRouteHandler> = List();
-        mut patterns: List<String> = List();
-        mut methods: List<String> = List();
         mut middleware: List<HTTPMiddleware> = List();
         this.routes = empty;
-        this.route_patterns = patterns;
-        this.route_methods = methods;
-        this.index = HTTPRouteIndex();
-        this.encoded_routes = List();
+        this.patterns = HTTPRoutePatterns();
         this.middleware = middleware;
         this.steps_before = List();
         inmut around: List<HTTPModuleStep> = List();
@@ -5632,21 +5716,8 @@ share class HTTPRouter {
         mut pattern_status: Int32 = HTTPRouteMatcher.validate_pattern(pattern);
         if pattern_status != 0 { return HTTPRouter.route_pattern_error(); }
 
-        mut index: UInt64 = 0;
-        while index < this.routes.length {
-            mut existing: HTTPRouteHandler = this.routes[index];
-            if existing.method_name() == method_name {
-                mut conflict: Int32 = HTTPRouteMatcher.conflict(
-                    method_name,
-                    existing.pattern(),
-                    pattern,
-                );
-                if conflict == 1 { return HTTPRouter.route_duplicate_error(); }
-                if conflict == 2 { return HTTPRouter.route_ambiguous_error(); }
-                if conflict != 0 { return HTTPRouter.route_pattern_error(); }
-            }
-            index += 1;
-        }
+        inmut conflict = this.patterns.conflict(method_name, pattern);
+        if conflict != 0 { return HTTPRouter.conflict_error(conflict); }
 
         this.routes.add(
             HTTPRouteHandler.create(
@@ -5656,7 +5727,7 @@ share class HTTPRouter {
             handler,
         ),
         );
-        this.keep_pattern(pattern, method_name);
+        this.patterns.add(method_name, pattern);
         return HTTPRouter.route_ok();
     }
 
@@ -5668,8 +5739,7 @@ share class HTTPRouter {
         if this.routes.length + handlers.length > 1024 {
             return HTTPRouter.route_limit_error();
         }
-        mut staged_patterns: List<String> = List();
-        mut staged_methods: List<String> = List();
+        inmut staged = HTTPRoutePatterns();
         mut index: UInt64 = 0;
         while index < handlers.length {
             mut candidate: HTTPRouteHandler = handlers[index];
@@ -5681,37 +5751,10 @@ share class HTTPRouter {
             if HTTPRouteMatcher.validate_pattern(pattern) != 0 {
                 return HTTPRouter.route_pattern_error();
             }
-            mut existing_index: UInt64 = 0;
-            while existing_index < this.routes.length {
-                mut existing: HTTPRouteHandler = this.routes[existing_index];
-                if existing.method_name() == method_name {
-                    mut conflict: Int32 = HTTPRouteMatcher.conflict(
-                        method_name,
-                        existing.pattern(),
-                        pattern,
-                    );
-                    if conflict == 1 { return HTTPRouter.route_duplicate_error(); }
-                    if conflict == 2 { return HTTPRouter.route_ambiguous_error(); }
-                    if conflict != 0 { return HTTPRouter.route_pattern_error(); }
-                }
-                existing_index += 1;
-            }
-            mut staged_index: UInt64 = 0;
-            while staged_index < staged_patterns.length {
-                if staged_methods[staged_index] == method_name {
-                    mut conflict: Int32 = HTTPRouteMatcher.conflict(
-                        method_name,
-                        staged_patterns[staged_index],
-                        pattern,
-                    );
-                    if conflict == 1 { return HTTPRouter.route_duplicate_error(); }
-                    if conflict == 2 { return HTTPRouter.route_ambiguous_error(); }
-                    if conflict != 0 { return HTTPRouter.route_pattern_error(); }
-                }
-                staged_index += 1;
-            }
-            staged_patterns.add(pattern);
-            staged_methods.add(method_name);
+            mut conflict = this.patterns.conflict(method_name, pattern);
+            if conflict == 0 { conflict = staged.conflict(method_name, pattern); }
+            if conflict != 0 { return HTTPRouter.conflict_error(conflict); }
+            staged.add(method_name, pattern);
             index += 1;
         }
 
@@ -5721,7 +5764,7 @@ share class HTTPRouter {
             mut pattern: String = handler.pattern();
             mut method_name: String = handler.method_name();
             this.routes.add(handler.with_specificity(HTTPRouter.static_specificity(pattern)));
-            this.keep_pattern(pattern, method_name);
+            this.patterns.add(method_name, pattern);
             index += 1;
         }
         return HTTPRouter.route_ok();
@@ -5783,31 +5826,10 @@ share class HTTPRouter {
         );
     }
 
-    private keep_pattern(pattern: String, method_name: String): Void {
-        inmut route = this.route_patterns.length;
-        if HTTPRouteIndex.has_encoding(pattern) {
-            this.encoded_routes.add(route);
-        } else {
-            this.index.add(pattern, route);
-        }
-        this.route_patterns.add(pattern);
-        this.route_methods.add(method_name);
-    }
-
-    // The routes that can answer a path. Only `route.matches` tells if they do.
-    private possible_routes(path: String): List<UInt64> {
-        if !HTTPRouteIndex.has_encoding(path) {
-            inmut found = this.index.find(path);
-            for route in this.encoded_routes { found.add(route); }
-            return found;
-        }
-        inmut every: List<UInt64> = List();
-        mut route: UInt64 = 0;
-        while route < this.routes.length {
-            every.add(route);
-            route += 1;
-        }
-        return every;
+    private static conflict_error(conflict: Int32): Result<Void, HTTPRouteError> {
+        if conflict == 1 { return HTTPRouter.route_duplicate_error(); }
+        if conflict == 2 { return HTTPRouter.route_ambiguous_error(); }
+        return HTTPRouter.route_pattern_error();
     }
 
     private dispatch_route(request: HTTPRequest): HTTPResponse {
@@ -5817,7 +5839,7 @@ share class HTTPRouter {
         mut path_matched: Boolean = false;
         mut request_path: String = request.path();
         mut request_method: String = request.method();
-        for index in this.possible_routes(request_path) {
+        for index in this.patterns.possible(request_path) {
             mut route: HTTPRouteHandler = this.routes[index];
             mut values: List<String> = route.matches(request_path);
             if values.length > 0 {
@@ -5834,8 +5856,8 @@ share class HTTPRouter {
         if selected_index < 0 {
             if path_matched {
                 return HTTPResponse.method_not_allowed(
-                    this.route_patterns,
-                    this.route_methods,
+                    this.patterns.patterns,
+                    this.patterns.methods,
                     request_path,
                 );
             }
