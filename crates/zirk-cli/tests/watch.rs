@@ -647,6 +647,41 @@ class Visits"
         server.session.interrupt();
     }
 
+    #[test]
+    fn a_connection_stays_open_through_a_change() {
+        use std::io::{BufRead, Read, Write};
+        let mut server = Server::start("connection");
+        let connection = std::net::TcpStream::connect(server.address).expect("connect");
+        connection
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .expect("a limit");
+        let mut connection = std::io::BufReader::new(connection);
+        let mut ask = || {
+            (connection.get_mut())
+                .write_all(b"GET / HTTP/1.1\r\nhost: localhost\r\n\r\n")
+                .expect("ask");
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                assert_ne!(connection.read_line(&mut line).expect("a header"), 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some(size) = line.to_lowercase().strip_prefix("content-length:") {
+                    length = size.trim().parse().expect("a length");
+                }
+            }
+            let mut body = vec![0; length];
+            connection.read_exact(&mut body).expect("the answer");
+            String::from_utf8(body).expect("a text")
+        };
+        assert_eq!(ask(), "hello 1.label");
+        server.write("return \"bye \" + count.to_string() + \".\";", LABEL);
+        server.session.wait_for(APPLIED);
+        assert_eq!(ask(), "bye 2.label");
+        server.session.interrupt();
+    }
+
     /// What is approved while the server runs is not a reason to start it
     /// again, and what is taken from it is.
     #[test]
