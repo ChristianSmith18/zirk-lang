@@ -1216,7 +1216,7 @@ fn a_compiled_program_is_approved_once_until_its_code_changes() {
     let (text, succeeded) = approve(b"y\n", "Approved:");
     assert!(succeeded, "{text}");
     assert!(
-        text.contains("the code of the package plain changed"),
+        text.contains("the code or the manifest of the package plain changed"),
         "{text}"
     );
     assert!(
@@ -1233,7 +1233,7 @@ fn a_compiled_program_is_approved_once_until_its_code_changes() {
     assert!(build().contains("changed since it was approved"));
     let (text, succeeded) = approve(b"y\n", "Approved:");
     assert!(
-        succeeded && text.contains("the code of the application changed"),
+        succeeded && text.contains("the code or the manifest of the application changed"),
         "{text}"
     );
     assert!(started(shop.built()).contains("file is blue"));
@@ -1405,6 +1405,187 @@ fn an_approval_answers_the_question_that_is_on_the_screen() {
     let text = output.wait_for("nothing was approved");
     assert!(!wait(&mut child).success(), "{text}");
     assert!(revoke().0.contains("No saved permission approval"));
+}
+
+const COVERS: &str = r#"
+import { Env } from std.environment;
+import { stdout } from std.io;
+import { Directory, File } from std.fs;
+import { Path } from std.path;
+
+fn save(path: String): Void {
+    match File.write_text(Path(path), "cover") {
+        Ok(_) => stdout.println("saved " + path);
+        Error(_) => stdout.println("refused " + path);
+    }
+}
+
+fn main(): Void {
+    match Env.get("ZIRK_NAMED_A") {
+        Ok(folder) => {
+            match Directory.create_all(Path(folder)) {
+                Ok(_) => stdout.println("created " + folder);
+                Error(_) => stdout.println("not created " + folder);
+            }
+            save(folder + "/1.png");
+            save(folder + "/../outside.png");
+            save(folder + "-other/1.png");
+            save(folder + "/link/1.png");
+            match File.read_text(Path(folder + "/1.png"), 64) {
+                Ok(_) => stdout.println("read");
+                Error(_) => stdout.println("not read");
+            }
+        }
+        Error(_) => stdout.println("no folder");
+    }
+    stdout.println("done");
+}
+
+main();
+"#;
+
+/// A manifest can name a folder with everything in it. It is asked for once,
+/// until it names another one.
+#[test]
+fn a_named_folder_is_asked_for_once_with_everything_in_it() {
+    let base = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("streams_folder");
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let base = base.canonicalize().unwrap();
+    let (root, home) = (base.join("app"), base.join("home"));
+    for folder in [&root.join("src"), &home, &root.join("media/covers-other")] {
+        std::fs::create_dir_all(folder).unwrap();
+    }
+    std::fs::write(root.join("src/main.zrk"), COVERS).unwrap();
+    let names = |folder: &str| {
+        let text = format!(
+            "project {{ name: \"covers\"; version: \"0.1.0\"; type: application; }}\n\
+             requires {{\n    environment.read: \"ZIRK_NAMED_A\";\n    \
+             filesystem.write: \"{folder}/**\";\n}}\n"
+        );
+        std::fs::write(root.join(".zkinit"), text).unwrap();
+    };
+    let command = |program: &Path, arguments: &[&str], folder: &str| {
+        let mut command = Command::new(program);
+        command
+            .args(arguments)
+            .current_dir(&root)
+            .env("HOME", &home)
+            .env_remove("ZIRK_ALLOW_ALL")
+            .env("ZIRK_NAMED_A", folder);
+        command
+    };
+    let zirk = Path::new(env!("CARGO_BIN_EXE_zirk"));
+    let run = |folder: &str| command(zirk, &["run", "."], folder);
+
+    names("media/covers");
+    // A yes for the folder, and a no for each of the three that are not in it.
+    let once: [&[u8]; 4] = [b"y\n", b"n\n", b"n\n", b"n\n"];
+    let asked = |folder: &Path| {
+        format!(
+            "filesystem.write: the folder {} and everything in it",
+            folder.display()
+        )
+    };
+    let (text, _) = answered(run("media/covers"), &once, "done");
+    assert!(text.contains("saved media/covers/1.png"), "{text}");
+    assert!(text.contains(&asked(&root.join("media/covers"))), "{text}");
+    assert!(
+        text.contains("Allow these 2 exact operations? [y/N]"),
+        "{text}"
+    );
+
+    // The same folder: nothing is asked, also for another file in it.
+    std::os::unix::fs::symlink(&home, root.join("media/covers/link")).unwrap();
+    std::fs::remove_file(root.join("media/covers/1.png")).unwrap();
+    let expected = |text: &str, folder: &str| {
+        for line in [
+            format!("created {folder}"),
+            format!("saved {folder}/1.png"),
+            format!("refused {folder}/../outside.png"),
+            format!("refused {folder}-other/1.png"),
+            format!("refused {folder}/link/1.png"),
+            "not read".to_owned(),
+        ] {
+            assert!(text.contains(&line), "{line}: {text}");
+        }
+    };
+    let (text, _) = unattended(run("media/covers"));
+    expected(&text, "media/covers");
+    assert!(!home.join("1.png").exists());
+    let (text, _) = unattended(command(zirk, &["permissions", "inspect", "."], ""));
+    assert!(text.contains("and everything in it"), "{text}");
+
+    // Another folder is another approval, and the path of the run adds none.
+    let (text, _) = unattended(run("media/new"));
+    assert!(text.contains("not created media/new"), "{text}");
+    names("../shared/new/covers");
+    let (text, _) = unattended(run("../shared/new/covers"));
+    assert!(
+        text.contains("refused ../shared/new/covers/1.png"),
+        "{text}"
+    );
+    let (text, _) = answered(run("../shared/new/covers"), &once, "done");
+    assert!(text.contains("saved ../shared/new/covers/1.png"), "{text}");
+    assert!(
+        text.contains(&asked(&base.join("shared/new/covers"))),
+        "{text}"
+    );
+
+    // The compiled program, and the file for a server.
+    let built = root.join("build/covers");
+    unattended(command(zirk, &["build", "."], ""));
+    let approve = command(zirk, &["permissions", "approve", "build/covers"], "");
+    let (text, _) = answered(approve, &[b"y\n"], "Approved:");
+    assert!(
+        text.contains(&asked(&base.join("shared/new/covers"))),
+        "{text}"
+    );
+    std::fs::remove_dir_all(base.join("shared")).unwrap();
+    std::fs::create_dir_all(base.join("shared/new/covers-other")).unwrap();
+    std::fs::create_dir_all(base.join("shared/new/covers")).unwrap();
+    std::os::unix::fs::symlink(&home, base.join("shared/new/covers/link")).unwrap();
+    let (text, _) = unattended(command(&built, &[], "../shared/new/covers"));
+    expected(&text, "../shared/new/covers");
+    let export = command(zirk, &["permissions", "export", "build/covers"], "");
+    let (text, succeeded) = unattended(export);
+    assert!(
+        succeeded && text.contains("\"../shared/new/covers/**\""),
+        "{text}"
+    );
+
+    // A link where the folder was leads to another folder.
+    std::fs::remove_dir_all(base.join("shared/new/covers")).unwrap();
+    std::os::unix::fs::symlink(&home, base.join("shared/new/covers")).unwrap();
+    let (text, _) = unattended(command(&built, &[], "../shared/new/covers"));
+    assert!(
+        text.contains("refused ../shared/new/covers/1.png"),
+        "{text}"
+    );
+    assert!(!home.join("1.png").exists());
+}
+
+/// A package without its source leaves the list of permissions in the program.
+#[test]
+fn a_program_with_a_compiled_package_can_be_approved() {
+    let shop = Shop::new("streams_compiled_package");
+    let package = ["package", "create", "../plain", "--output", "../plain.zpkg"];
+    let (text, succeeded) = unattended(shop.zirk(&package));
+    assert!(succeeded, "{text}");
+    let manifest = SHOP.replace("path:../plain", "path:../plain.zpkg");
+    std::fs::write(shop.root.join(".zkinit"), manifest).unwrap();
+    for arguments in [&["install"][..], &["build", "."]] {
+        let (text, succeeded) = unattended(shop.zirk(arguments));
+        assert!(succeeded, "{text}");
+    }
+    let approve = shop.zirk(&["permissions", "approve", "build/shop"]);
+    let (text, succeeded) = answered(approve, &[b"y\n"], "Approved:");
+    assert!(succeeded, "{text}");
+    assert!(text.contains("also for the package plain"), "{text}");
+    let (text, _) = unattended(shop.built());
+    for line in ["ZIRK_NAMED_A is one", "file is blue", "plain read two"] {
+        assert!(text.contains(line), "{line}: {text}");
+    }
 }
 
 /// The approval of a program that was deleted can be forgotten.

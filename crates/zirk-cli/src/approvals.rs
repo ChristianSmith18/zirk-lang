@@ -847,10 +847,14 @@ fn scope_entries(scopes: &PermissionScopes) -> Vec<ScopeEntry> {
         ScopeEntry {
             requester: scope.requester.clone(),
             capability: scope.capability.clone(),
-            resource: format!(
-                "{} [operation={}, extent={extent}]",
-                scope.resource, scope.operation
-            ),
+            resource: if scope.operation == zirk_runtime_core::permission_grant::FOLDER_OPERATION {
+                format!("the folder {} and everything in it", scope.resource)
+            } else {
+                format!(
+                    "{} [operation={}, extent={extent}]",
+                    scope.resource, scope.operation
+                )
+            },
         }
     }));
     entries.sort_by(|a, b| {
