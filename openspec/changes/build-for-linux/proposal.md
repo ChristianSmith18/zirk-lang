@@ -4,7 +4,7 @@ Services run in Linux containers, most of them on x86_64, and many people write 
 
 ## What Changes
 
-- `zirk build --target x86_64-linux` and `aarch64-linux` make a program for Linux from a Mac, without Docker.
+- `zirk build --target x86_64-linux` and `aarch64-linux` make a program for Linux from a Mac, without Docker. It is one file that runs on any distribution, Alpine and an empty image included.
 - What a target needs is a separate download, which a person asks for once.
 - On Linux, a build uses `clang` or `gcc`, the first one that is installed.
 - The Linux compiler is built against an older glibc, so it starts on Debian 12 and Ubuntu 22.04.

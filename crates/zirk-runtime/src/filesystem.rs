@@ -3868,11 +3868,20 @@ fn resolve_authorized(
 /// for. A relative path starts at the project or, without one, at the current
 /// directory.
 pub(crate) fn declared_path(path: &str) -> Option<String> {
+    let root = std::env::var_os("ZIRK_RUNTIME_PROJECT_ROOT").map(PathBuf::from);
+    declared_path_from(root.as_deref(), path)
+}
+
+/// Like [`declared_path`], with the directory where a relative path starts.
+pub(crate) fn declared_path_from(
+    directory: Option<&std::path::Path>,
+    path: &str,
+) -> Option<String> {
     let mut path = host_path(path).ok()?;
     if path.is_relative()
-        && let Some(root) = std::env::var_os("ZIRK_RUNTIME_PROJECT_ROOT")
+        && let Some(directory) = directory
     {
-        path = PathBuf::from(root).join(path);
+        path = directory.join(path);
     }
     let absolute = lexical_absolute(&path).ok()?;
     // Looking up a network path already contacts its server.

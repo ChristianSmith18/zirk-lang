@@ -1395,37 +1395,32 @@ impl<'module> Interpreter<'module> {
         Interpreter::new_with_module(Cow::Owned(module), limits)
     }
 
-    pub(crate) fn new_with_verified_functions(
+    /// For a module whose functions the caller verified.
+    pub(crate) fn new_already_verified(
         module: &'module Module,
         limits: InterpreterLimits,
-        function_names: &HashSet<String>,
     ) -> Result<Self, InternalFailure> {
-        Self::new_with_verified_module(Cow::Borrowed(module), limits, Some(function_names))
+        Self::new_within_limits(Cow::Borrowed(module), limits)
     }
 
     fn new_with_module(
         module: Cow<'module, Module>,
         limits: InterpreterLimits,
     ) -> Result<Self, InternalFailure> {
-        Self::new_with_verified_module(module, limits, None)
+        let interpreter = Self::new_within_limits(module, limits)?;
+        verify(&interpreter.module).map_err(|errors| InternalFailure {
+            message: format!("IR verification failed: {}", errors[0]),
+            span: None,
+        })?;
+        Ok(interpreter)
     }
 
-    fn new_with_verified_module(
+    fn new_within_limits(
         module: Cow<'module, Module>,
         limits: InterpreterLimits,
-        function_names: Option<&HashSet<String>>,
     ) -> Result<Self, InternalFailure> {
         limits.validate().map_err(|error| InternalFailure {
             message: format!("invalid interpreter limits: {error:?}"),
-            span: None,
-        })?;
-        let verification = if let Some(function_names) = function_names {
-            zirk_ir::verify_functions(&module, function_names)
-        } else {
-            verify(&module)
-        };
-        verification.map_err(|errors| InternalFailure {
-            message: format!("IR verification failed: {}", errors[0]),
             span: None,
         })?;
         Ok(Self {

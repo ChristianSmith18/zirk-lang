@@ -188,6 +188,25 @@ pub struct PortableFrameworkMetadata {
     pub schema_version: u16,
     pub package: String,
     pub records: Vec<PortableFrameworkRecord>,
+    /// What an earlier Zirk wrote in every package for its mapping of tables.
+    #[serde(
+        default,
+        rename = "persistence_mappings",
+        skip_serializing,
+        deserialize_with = "no_table_mappings"
+    )]
+    pub retired_table_mappings: (),
+}
+
+/// Zirk no longer maps tables, and almost every package has an empty list.
+fn no_table_mappings<'de, D: serde::Deserializer<'de>>(mappings: D) -> Result<(), D::Error> {
+    let mappings = Vec::<serde::de::IgnoredAny>::deserialize(mappings)?;
+    if mappings.is_empty() {
+        return Ok(());
+    }
+    Err(serde::de::Error::custom(
+        "the package maps classes to tables with the metadata schema `persistence`, which Zirk no longer has; take that out of its decorators and create it again with this version of Zirk, or ask its author for a newer one",
+    ))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1170,6 +1189,7 @@ fn build_portable_framework_metadata(
             project_root,
             package,
         )?,
+        retired_table_mappings: (),
     };
     validate_portable_framework_metadata(&metadata, package, None)?;
     Ok(metadata)
@@ -3794,9 +3814,13 @@ pub fn find_portable_source(
     package: &str,
     file: &str,
 ) -> Option<zirk_diagnostics::FileId> {
+    // Comparing the end of the name is much cheaper than comparing whole paths.
+    let last = file.rsplit('/').next().unwrap_or(file);
     sources.files().find_map(|(file_id, source)| {
         let identity = source.identity()?;
-        if identity.package != package && identity.package != "local" {
+        if (identity.package != package && identity.package != "local")
+            || !source.name().ends_with(last)
+        {
             return None;
         }
         let relative = path_below(source.name(), &identity.package_root)?;

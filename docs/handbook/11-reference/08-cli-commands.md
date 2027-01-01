@@ -11,7 +11,8 @@
 | `add`, `remove`, `install`, `update` | Manage and lock dependencies |
 | `package create`, `package verify` | Build and validate local deterministic `.zpkg` v1 artifacts |
 | `publish`, `yank`, `unyank`, `doc` | Publish signed immutable packages; yank or restore a version with `PACKAGE@VERSION`. Local/Git and loopback HTTPS fixtures cover client behavior; independently hosted HTTPS interoperability and `doc` generation remain unverified/unavailable |
-| `permissions show`, `diff`, `approve`, `revoke`, `history` | Inspect and manage signed external consent |
+| `permissions inspect`, `diff`, `revoke`, `history` | Inspect and manage signed external consent of a project |
+| `permissions approve`, `inspect`, `export`, `revoke`, `history` | The same for a [compiled program](../03-projects/14-permission-approval-and-audit.md#a-compiled-program) |
 | `cache show`, `clean` | Inspect or remove reusable artifacts without affecting correctness |
 
 Commands provide deterministic output and `--json` where automation requires

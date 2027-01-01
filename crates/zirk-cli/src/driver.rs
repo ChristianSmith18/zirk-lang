@@ -13,7 +13,7 @@ use std::process::Command;
 use std::process::ExitStatus;
 pub use zirk_codegen_llvm::CodegenOptimizationLevel;
 use zirk_codegen_llvm::{
-    compile_to_object, compile_to_object_with_debug_info, compile_to_object_with_optimization,
+    ZirkTarget, compile_to_object_for_target, compile_to_object_with_debug_info, host_triple,
 };
 use zirk_diagnostics::{Diagnostic, DiagnosticSink};
 
@@ -108,6 +108,8 @@ enum Product {
     Debuggable,
     /// Objects for a running process to load.
     Objects,
+    /// An executable for another system.
+    For(&'static ZirkTarget),
 }
 
 impl Compilation {
@@ -152,6 +154,17 @@ pub fn compile_with_optimization(
         Product::Executable,
         &|_, _| {},
     )
+}
+
+/// Compiles a source file into an executable for a system that is not this one.
+pub fn compile_for_target(
+    path: &Path,
+    output_dir: &Path,
+    optimization: CodegenOptimizationLevel,
+    target: &'static ZirkTarget,
+) -> Compilation {
+    let product = Product::For(target);
+    compile_internal(path, output_dir, optimization, product, &|_, _| {})
 }
 
 /// Builds one program many times, as it changes.
@@ -318,6 +331,16 @@ fn finish(
     mut sink: DiagnosticSink,
 ) -> Compilation {
     let debug_info = product == Product::Debuggable;
+    let (triple, pieces) = match product {
+        Product::For(target) => match crate::cross::pieces(target) {
+            Ok(pieces) => (target.triple.to_owned(), Some(pieces)),
+            Err(diagnostic) => {
+                sink.emit(*diagnostic);
+                return Compilation::failed(sink);
+            }
+        },
+        _ => (host_triple(), None),
+    };
     let crate::frontend::FrontendResult {
         program,
         checked,
@@ -359,8 +382,19 @@ fn finish(
         );
         return Compilation::failed(sink);
     }
-    match declared_permissions(module_roots, project.as_ref()) {
-        Ok(declared) => ir.declared_permissions = declared,
+    // A program that changes while it runs is never approved as a file, and its
+    // start must not change with its code.
+    let hashed = (product != Product::Objects).then_some((inputs.as_slice(), &*sources));
+    let list = declared_permissions(module_roots, project.as_ref(), hashed);
+    let encoded = list.and_then(|list| {
+        let encoded = list.as_ref().map(crate::program_approvals::embedded);
+        Ok((list, encoded.transpose()?))
+    });
+    let permissions = match encoded {
+        Ok((list, encoded)) => {
+            ir.declared_permissions = encoded;
+            list
+        }
         Err(error) => {
             sink.emit(
                 Diagnostic::error(
@@ -371,7 +405,7 @@ fn finish(
             );
             return Compilation::failed(sink);
         }
-    }
+    };
     // A package's code is compiled apart, but its `Weak<T>` can observe what
     // the program holds, and the other way around.
     let observes_liveness = ir.observes_reference_lifetime()
@@ -517,7 +551,10 @@ fn finish(
     }
 
     let object = output_dir.join(format!("{stem}{}", object_extension()));
-    let executable = output_dir.join(exe_name(&stem));
+    let executable = match product {
+        Product::For(_) => output_dir.join(&stem),
+        _ => output_dir.join(exe_name(&stem)),
+    };
 
     let mut link_objects = vec![object.clone()];
     let mut loaded_objects = Vec::new();
@@ -552,10 +589,8 @@ fn finish(
                 .map(|function| (stem.clone(), function.name.clone()))
                 .collect();
         })
-    } else if optimization == CodegenOptimizationLevel::None {
-        compile_to_object(&ir, &stem, &object)
     } else {
-        compile_to_object_with_optimization(&ir, &stem, &object, optimization)
+        compile_to_object_for_target(&ir, &stem, &triple, &object, optimization)
     };
     if let Err(diagnostic) = emission {
         sink.emit(*diagnostic);
@@ -576,12 +611,11 @@ fn finish(
                     let summary = code.modules[name].summary().clone();
                     loaded_code.modules.insert(name.clone(), summary);
                 })
-        } else if optimization == CodegenOptimizationLevel::None {
-            compile_to_object(&package.module, &package.object_stem, &package_object)
         } else {
-            compile_to_object_with_optimization(
+            compile_to_object_for_target(
                 &package.module,
                 &package.object_stem,
+                &triple,
                 &package_object,
                 optimization,
             )
@@ -602,17 +636,25 @@ fn finish(
             code: loaded_code,
         };
     }
-    if let Err(diagnostic) = link(
-        &link_objects,
-        &executable,
-        Names::kept_by(product, optimization),
-    ) {
+    let linked = match &pieces {
+        Some(pieces) => pieces.link(&link_objects, &executable),
+        None => link(
+            &link_objects,
+            &executable,
+            Names::kept_by(product, optimization),
+        ),
+    };
+    if let Err(diagnostic) = linked {
         sink.emit(*diagnostic);
         return Compilation::failed(sink);
     }
     if debug_info && let Err(diagnostic) = write_native_debug_symbols(&executable) {
         sink.emit(*diagnostic);
         return Compilation::failed(sink);
+    }
+
+    if let Some(list) = &permissions {
+        crate::program_approvals::note_new_file(&executable, list);
     }
 
     if let Some(project) = project.as_ref()
@@ -639,15 +681,19 @@ fn finish(
     }
 }
 
-/// The resources that the application and then its packages name in
-/// `requires`, for the question of the start. What the application names is
-/// also for its direct dependencies that declare the capability.
+/// What the application and then its packages write in `requires`, for the
+/// question of the start and for the approval of the program, or `None` when
+/// they write nothing. What the application names is also for its direct
+/// dependencies that declare the capability. `inputs` are the files of the
+/// build, when the program can be approved.
 fn declared_permissions(
     roots: &crate::modules::ModuleRoots,
     project: Option<&crate::modules::ProjectContext>,
-) -> Result<Option<String>, String> {
+    inputs: Option<(&[crate::reuse::Input], &zirk_diagnostics::SourceMap)>,
+) -> Result<Option<zirk_runtime_core::program_permissions::ProgramList>, String> {
     use crate::project::{discover, read_manifest};
     use zirk_runtime_core::permission_grant::{APPLICATION_REQUESTER, DeclaredPermission};
+    use zirk_runtime_core::program_permissions::{Part, Parts, ProgramList, Unnamed};
 
     let mut manifests = Vec::new();
     if let Some(project) = project {
@@ -682,12 +728,118 @@ fn declared_permissions(
         let shared = shared_permissions(&project.manifest, &manifests[1..]);
         declared.extend(shared);
     }
-    if declared.is_empty() {
+    let unnamed: Vec<_> = manifests
+        .iter()
+        .flat_map(|(requester, manifest)| {
+            (manifest.requires.iter())
+                .filter(|capability| !manifest.resources.contains_key(capability))
+                .map(|capability| Unnamed {
+                    requester: requester.clone(),
+                    capability: capability.as_str().to_owned(),
+                })
+        })
+        .collect();
+    if declared.is_empty() && unnamed.is_empty() {
         return Ok(None);
     }
-    serde_json::to_string(&declared)
-        .map(Some)
-        .map_err(|error| error.to_string())
+    let mut parts = Parts::new();
+    for (name, manifest) in &manifests {
+        let content = roots.contents.get(name);
+        let hash = match (inputs, project) {
+            (None, _) => String::new(),
+            (Some(inputs), Some(project)) if name == APPLICATION_REQUESTER => {
+                application_hash(project, roots, &manifests[1..], inputs)
+            }
+            _ => {
+                let hash = content.map_or_else(String::new, |content| content.content.clone());
+                // An artifact says itself which sources it has. What was
+                // verified is the artifact, and its directory has that hash.
+                let verified = (roots.precompiled.get(name)).and_then(|root| root.file_name());
+                match verified {
+                    Some(verified) => format!("{hash}+{}", verified.to_string_lossy()),
+                    None => hash,
+                }
+            }
+        };
+        parts.insert(
+            name.clone(),
+            Part {
+                version: manifest.version.clone(),
+                hash,
+            },
+        );
+    }
+    let program = project.map_or_else(String::new, |project| project.manifest.name.clone());
+    let mut list = ProgramList::new(program, parts);
+    list.resources = declared;
+    list.unnamed = unnamed;
+    Ok(Some(list))
+}
+
+/// The hash of the code of the application: its manifest and each file that the
+/// build read and that the hash of no package covers.
+fn application_hash(
+    project: &crate::modules::ProjectContext,
+    roots: &crate::modules::ModuleRoots,
+    manifests: &[(String, crate::project::ProjectManifest)],
+    (inputs, sources): (&[crate::reuse::Input], &zirk_diagnostics::SourceMap),
+) -> String {
+    use crate::project::ProjectManifest;
+
+    let real = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let root = real(&project.root);
+    // What runs as the application, wherever it is.
+    let own: std::collections::BTreeSet<PathBuf> = (sources.files())
+        .filter_map(|(_, file)| file.identity())
+        .filter(|identity| identity.package == "local")
+        .map(|identity| real(Path::new(&identity.written_path)))
+        .collect();
+    // What `package_integrity_hash` reads.
+    let covers = |root: &Path, manifest: &ProjectManifest, path: &Path| {
+        path == root.join(".zkinit")
+            || path == real(&root.join(&manifest.entry))
+            || (manifest.source_roots.iter())
+                .any(|sources| path.starts_with(real(&root.join(sources))))
+    };
+    let packages: Vec<(PathBuf, &ProjectManifest, bool)> = (manifests.iter())
+        .filter_map(|(name, manifest)| {
+            let found = crate::project::discover(roots.packages.get(name)?)?;
+            let verified = roots.precompiled.contains_key(name);
+            // Without a hash of its own, its files belong to the application.
+            let unhashed = roots.contents.get(name)?.content.is_empty();
+            (!unhashed).then(|| (real(found.parent().unwrap_or(&found)), manifest, verified))
+        })
+        .collect();
+    let of_a_package = |path: &Path| {
+        // What both could call theirs counts for both.
+        !own.contains(path)
+            && !covers(&root, &project.manifest, path)
+            && packages.iter().any(|(root, manifest, verified)| {
+                *verified && path.starts_with(root) || covers(root, manifest, path)
+            })
+    };
+    let files: std::collections::BTreeMap<String, &str> = inputs
+        .iter()
+        .filter(|input| {
+            let path = input.path();
+            path.extension().is_some_and(|extension| extension == "zrk")
+                || path.file_name().is_some_and(|name| name == ".zkinit")
+        })
+        .filter_map(|input| {
+            let path = real(input.path());
+            if of_a_package(&path) {
+                return None;
+            }
+            // A file of elsewhere that the program uses is its code too.
+            let name = path.strip_prefix(&root).unwrap_or(&path).to_string_lossy();
+            Some((name.replace('\\', "/"), input.digest()?))
+        })
+        .collect();
+    let mut text = String::from("zirk-application-v1\0");
+    for (name, digest) in files {
+        text.push_str(&format!("{}:{name}{digest}\0", name.len()));
+    }
+    format!("sha256:{}", crate::reuse::digest(text.as_bytes()))
 }
 
 /// The resources that `application` names, for each of its direct dependencies
@@ -1824,19 +1976,24 @@ pub fn run_with_runtime_grant(
     token: Option<&str>,
     json_diagnostics: bool,
 ) -> Result<i32, Box<Diagnostic>> {
-    run_with_runtime_permissions(executable, token, json_diagnostics, None)
+    run_with_runtime_permissions(executable, token, false, json_diagnostics, None)
 }
 
 /// Runs with the authenticated grant and project identity issued by the
 /// launcher. All inherited Zirk runtime metadata is removed before the
-/// trusted values are installed.
+/// trusted values are installed. `allow_all` answers yes to everything that
+/// this run asks for, and saves nothing.
 pub fn run_with_runtime_permissions(
     executable: &Path,
     token: Option<&str>,
+    allow_all: bool,
     json_diagnostics: bool,
     runtime_environment: Option<&std::collections::BTreeMap<String, String>>,
 ) -> Result<i32, Box<Diagnostic>> {
     let mut command = runtime_command(executable, token, runtime_environment);
+    if allow_all {
+        command.env("ZIRK_ALLOW_ALL", "1");
+    }
     if json_diagnostics {
         command.env("ZIRK_RUNTIME_DIAGNOSTIC_JSON", "1");
     }

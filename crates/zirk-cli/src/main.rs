@@ -38,6 +38,28 @@ fn main() {
     std::process::exit(zirk_cli::on_compiler_stack(|| dispatch(&args)));
 }
 
+/// A command that only writes text ends without a word when whoever reads it
+/// stops reading, as `head` does.
+fn end_with_the_reader() {
+    let report = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |panic| {
+        // What `print!` says: `EPIPE`, and the two names it has in Windows.
+        let text = panic.payload().downcast_ref::<String>();
+        let closed = if cfg!(windows) {
+            ["(os error 109)", "(os error 232)"].as_slice()
+        } else {
+            &["(os error 32)"]
+        };
+        if text.is_some_and(|text| {
+            text.starts_with("failed printing to stdout")
+                && closed.iter().any(|error| text.ends_with(error))
+        }) {
+            std::process::exit(1);
+        }
+        report(panic);
+    }));
+}
+
 fn dispatch(args: &[String]) -> i32 {
     if let Some((command, rest)) = args.split_first()
         // `zirk watch` says more about itself.
@@ -47,6 +69,9 @@ fn dispatch(args: &[String]) -> i32 {
     {
         print!("{help}");
         return 0;
+    }
+    if let Some("permissions" | "info" | "api") = args.first().map(String::as_str) {
+        end_with_the_reader();
     }
     match args.first().map(String::as_str) {
         Some("check") => check(&args[1..]),
@@ -825,7 +850,7 @@ fn check(args: &[String]) -> i32 {
         // reports what the checker managed to resolve.
         frontend::run_frontend_lenient(&path, &mut sink)
     } else {
-        frontend::run_frontend(&path, &mut sink)
+        frontend::run_frontend_to_build(&path, &|_, _| {}, &mut sink)
     };
 
     if !sink.is_empty() {
@@ -973,6 +998,15 @@ fn openapi(args: &[String]) -> i32 {
 fn compile(args: &[String], action: Action) -> i32 {
     let json = args.iter().any(|a| a == "--json");
     let debug_info = args.iter().any(|a| a == "--debug-info");
+    let allow_all = args.iter().any(|a| a == "--allow-all");
+    if allow_all && action != Action::Run {
+        return fail(
+            codes::INVALID_USAGE,
+            "`--allow-all` is only for `zirk run`",
+            "a program is not built with permissions; they are given when it starts",
+            Some("to start a compiled program this way, set `ZIRK_ALLOW_ALL=1`"),
+        );
+    }
     let optimization = if args.iter().any(|a| a == "--release") {
         driver::CodegenOptimizationLevel::Default
     } else {
@@ -1070,18 +1104,43 @@ fn compile(args: &[String], action: Action) -> i32 {
                 );
             }
         };
-        if let Some(target) = selected
+        let others = selected
             .iter()
-            .find(|target| target.as_str() != host_target)
+            .filter(|target| target.as_str() != host_target)
+            .collect::<Vec<_>>();
+        if let Some(target) = others
+            .iter()
+            .find(|target| !["x86_64-linux", "aarch64-linux"].contains(&target.as_str()))
         {
             return fail(
                 codes::NOT_IMPLEMENTED,
                 &format!("native linking for `{target}` is not available in this installation"),
-                "the compiler can emit objects for this target, but a matching Zirk runtime archive and linker sysroot are not configured",
-                Some(
-                    "build for the host target or install the matching cross-compilation toolchain and runtime",
-                ),
+                "from another system, programs can be built for `x86_64-linux` and `aarch64-linux`",
+                Some("build on that system, with `zirk build`"),
             );
+        }
+        if debug_info && !others.is_empty() {
+            return fail(
+                codes::NOT_IMPLEMENTED,
+                "`--debug-info` is only for the system of the compiler",
+                "a program for another system cannot be debugged here",
+                Some("remove `--debug-info` or `--target`"),
+            );
+        }
+        for target in &others {
+            let target = zirk_codegen_llvm::target_by_name(target).expect("a selected target");
+            let output_dir = PathBuf::from(OUTPUT_DIR).join(target.name);
+            let compilation = driver::compile_for_target(&path, &output_dir, optimization, target);
+            if !compilation.sink.is_empty() {
+                eprint!("{}", frontend::render(&compilation.sink, json, color));
+            }
+            let Some(executable) = compilation.executable else {
+                return 1;
+            };
+            println!("{}", executable.display());
+        }
+        if others.len() == selected.len() {
+            return 0;
         }
     }
 
@@ -1096,7 +1155,7 @@ fn compile(args: &[String], action: Action) -> i32 {
         .flatten();
     if let Some(reused) = launch.as_ref().and_then(zirk_cli::reuse::Launch::reuse) {
         eprint!("{}", reused.diagnostics);
-        return start(&path, &reused.executable, json, color);
+        return start(&path, &reused.executable, allow_all, json, color);
     }
     let compilation = if debug_info {
         driver::compile_with_debug_info(&path, &output_dir, optimization)
@@ -1123,7 +1182,7 @@ fn compile(args: &[String], action: Action) -> i32 {
             println!("{}", executable.display());
             0
         }
-        Action::Run => start(&path, &executable, json, color),
+        Action::Run => start(&path, &executable, allow_all, json, color),
     }
 }
 
@@ -1260,6 +1319,7 @@ fn watch(_args: &[String]) -> i32 {
 fn start(
     path: &std::path::Path,
     executable: &std::path::Path,
+    allow_all: bool,
     json: bool,
     color: zirk_diagnostics::Color,
 ) -> i32 {
@@ -1280,6 +1340,7 @@ fn start(
     match driver::run_with_runtime_permissions(
         executable,
         grant.as_deref(),
+        allow_all,
         json,
         runtime_environment.as_ref(),
     ) {
@@ -1391,6 +1452,30 @@ fn fail(code: zirk_diagnostics::Code, message: &str, cause: &str, help: Option<&
 
 #[cfg(not(target_arch = "wasm32"))]
 fn permissions(args: &[String]) -> i32 {
+    use zirk_cli::program_approvals as programs;
+
+    if let [command, program] = args
+        && programs::is_program(std::path::Path::new(program))
+    {
+        let program = std::path::Path::new(program);
+        let result = match command.as_str() {
+            "approve" => Some(programs::approve(program)),
+            "inspect" => Some(programs::inspect(program)),
+            "history" => Some(programs::history(program)),
+            "revoke" => Some(programs::revoke(program)),
+            "export" => Some(programs::export(program)),
+            _ => None,
+        };
+        if let Some(result) = result {
+            return match result {
+                Ok(()) => 0,
+                Err(error) => {
+                    eprintln!("ERROR: {error}");
+                    1
+                }
+            };
+        }
+    }
     match args {
         [command, project] if command == "inspect" => {
             match zirk_cli::approvals::inspect(std::path::Path::new(project)) {
@@ -1448,7 +1533,7 @@ fn permissions(args: &[String]) -> i32 {
             "invalid permissions command",
             "requirements and exact consent can be inspected or diffed; approval is requested at protected operations and recorded in history",
             Some(
-                "write `zirk permissions inspect|diff|history|revoke <project-directory, .zkinit, or script.zrk>`; `revoke <project> --only <name>` is for the project alone or one of its packages",
+                "write `zirk permissions inspect|diff|history|revoke <project-directory, .zkinit, or script.zrk>`; `revoke <project> --only <name>` is for the project alone or one of its packages; `approve`, `inspect`, `history`, `revoke` and `export` take a compiled program",
             ),
         ),
     }
@@ -1654,6 +1739,10 @@ fn help_text() -> String {
     line!(
         "  permissions inspect|diff|history|revoke <project>  review requirements and saved consent"
     );
+    #[cfg(not(target_arch = "wasm32"))]
+    line!(
+        "  permissions approve|inspect|history|revoke|export <program>  the same for a compiled program"
+    );
     line!("  uninstall          remove the managed per-user Zirk installation");
     #[cfg(feature = "backend")]
     {
@@ -1663,6 +1752,7 @@ fn help_text() -> String {
         line!("      --release      optimize the generated code");
         line!("  run [file]         compile and run");
         line!("      --release      optimize the generated code");
+        line!("      --allow-all    allow everything in this run, without questions");
         line!("  watch [file]       run, and apply every change");
     }
     line!("  new <name>         create an application with a test");

@@ -424,6 +424,21 @@ fn compute_mac(key: &[u8], message: &[u8]) -> Result<Vec<u8>, GrantVerificationE
     Ok(mac.finalize().into_bytes().to_vec())
 }
 
+/// Authenticates `message`, in hexadecimal.
+pub(crate) fn sign(key: &[u8], message: &[u8]) -> Option<String> {
+    compute_mac(key, message).ok().map(|mac| hex(&mac))
+}
+
+/// Whether `mac` is what [`sign`] gives, compared in constant time.
+pub(crate) fn signed_by(key: &[u8], message: &[u8], mac: &str) -> bool {
+    let Some((mac, mut verifier)) = decode_hex(mac).zip(HmacSha256::new_from_slice(key).ok())
+    else {
+        return false;
+    };
+    verifier.update(message);
+    verifier.verify_slice(&mac).is_ok()
+}
+
 fn validate_identity(
     project_id: &str,
     manifest_digest: &str,
@@ -446,7 +461,7 @@ pub fn keyed_digest(key: &[u8], data: &[u8]) -> Option<String> {
     compute_mac(key, &message).ok().map(|mac| hex(&mac))
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
     let mut output = String::with_capacity(bytes.len() * 2);
     for byte in bytes {

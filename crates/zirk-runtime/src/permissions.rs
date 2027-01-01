@@ -16,7 +16,11 @@ use zirk_runtime_core::permission_grant::{
     SignedPermissionGrant, SignedPermissionHistoryEvent, VerifiedPermissionGrant, resource_problem,
 };
 
+use zirk_runtime_core::program_permissions::{ProgramList, requests_text};
+
 use crate::filesystem::paths;
+
+mod program;
 
 const RUNTIME_GRANT_ENV: &str = "ZIRK_RUNTIME_PERMISSION_GRANT";
 static VERIFIED_GRANT: OnceLock<Option<VerifiedPermissionGrant>> = OnceLock::new();
@@ -25,6 +29,11 @@ static PROMPT_LOCK: Mutex<()> = Mutex::new(());
 static WARNED_DENIALS: OnceLock<Mutex<BTreeSet<String>>> = OnceLock::new();
 /// What the user refused when the program started, for as long as it runs.
 static REFUSED: OnceLock<Vec<DeclaredPermission>> = OnceLock::new();
+/// Whether everything is allowed, as the person asked when it started.
+static ALLOW_ALL: OnceLock<bool> = OnceLock::new();
+const ALLOW_ALL_ENV: &str = "ZIRK_ALLOW_ALL";
+/// The name of a program that started without the launcher.
+static PROGRAM_NAME: OnceLock<String> = OnceLock::new();
 static NEXT_TEMP_FILE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 pub(crate) use crate::context::requester::{
@@ -214,12 +223,69 @@ pub unsafe extern "C" fn zirk_rt_native_call_check(package: *const std::ffi::c_v
     i32::from(approved || request_resource_for(package, "native.call", NATIVE_RESOURCE))
 }
 
-/// Whether an operation could read or change the signed approvals. No approval
-/// allows that: with the key, a program could approve anything for itself.
+/// Reads whether the person allowed everything, and takes the variable away,
+/// so that neither the program nor a process it starts sees it. Called before
+/// any code of the program runs.
+pub(crate) fn take_allow_all() {
+    ALLOW_ALL.get_or_init(|| {
+        let Some(value) = std::env::var_os(ALLOW_ALL_ENV) else {
+            return false;
+        };
+        // SAFETY: the program has one thread until its `main` runs.
+        unsafe { std::env::remove_var(ALLOW_ALL_ENV) };
+        let allowed = value == "1";
+        if allowed {
+            eprintln!("zirk: this program may do everything it asks for, without a question");
+        } else {
+            eprintln!("zirk: {ALLOW_ALL_ENV} is ignored: only the value 1 counts");
+        }
+        allowed
+    });
+}
+
+fn allows_all() -> bool {
+    ALLOW_ALL.get().copied().unwrap_or(false)
+}
+
+/// Lets one operation through when everything is allowed. What builds its
+/// authority from the approvals, such as the network, finds this one there.
+fn allow_without_asking(identity: &str, capability: &str, resource: &str) -> bool {
+    if !allows_all() {
+        return false;
+    }
+    let looked_up = cfg!(windows)
+        || !(capability.starts_with("filesystem.") || capability.starts_with("process."));
+    if looked_up && !scope_contains(&current_scopes().of(identity), capability, resource) {
+        change_live_scopes(|scopes| add_scope(scopes.of_mut(identity), capability, resource));
+    }
+    true
+}
+
+fn change_live_scopes(change: impl FnOnce(&mut PermissionScopes)) {
+    if LIVE_SCOPES.get().is_none() {
+        current_scopes();
+    }
+    if let Some(live) = LIVE_SCOPES.get() {
+        change(
+            &mut live
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+    }
+}
+
+/// Whether an operation could read or change the approvals. No approval allows
+/// that: with the key, or as the owner of the file of a server, a program could
+/// approve anything for itself.
 fn reaches_approval_store(capability: &str, resource: &str, operation: Option<&str>) -> bool {
     static STORE: OnceLock<PathBuf> = OnceLock::new();
     if !capability.starts_with("filesystem.") {
         return false;
+    }
+    if cfg!(target_os = "linux")
+        && reaches_directory(Path::new(program::SERVER_DIRECTORY), resource, operation)
+    {
+        return true;
     }
     if let Some(store) = STORE.get() {
         return reaches_directory(store, resource, operation);
@@ -274,6 +340,9 @@ fn request_resource_for(identity: &str, capability: &str, resource: &str) -> boo
         let requester = requester_text(identity);
         warn_denied(capability, resource, &requester);
         return false;
+    }
+    if allow_without_asking(identity, capability, resource) {
+        return true;
     }
     let current = current_scopes();
     if scope_contains(&current.of(identity), capability, resource) {
@@ -352,6 +421,7 @@ fn was_refused(identity: &str, capability: &str, resource: &str) -> bool {
 
 /// Asks once for every resource that the manifests name and that is not
 /// approved yet, before the program runs. Naming a resource grants nothing.
+/// Without the launcher, what was approved for this program is read first.
 ///
 /// # Safety
 /// `declared` is a NUL-terminated string that lives for the rest of the
@@ -360,10 +430,23 @@ fn was_refused(identity: &str, capability: &str, resource: &str) -> bool {
 pub unsafe extern "C" fn zirk_rt_ask_declared_permissions(declared: *const c_char) {
     // SAFETY: generated code passes a constant string.
     let declared = unsafe { CStr::from_ptr(declared) };
-    let Ok(declared) = serde_json::from_slice::<Vec<DeclaredPermission>>(declared.to_bytes())
-    else {
+    // The mark that the launcher looks for in the file comes first. It is not
+    // written here, because it must be in a program only once.
+    let declared = declared.to_bytes();
+    let start = declared.iter().position(|byte| *byte == b'{');
+    let Some(list) = start.and_then(|start| ProgramList::decode(&declared[start..])) else {
         return;
     };
+    let _ = PROGRAM_NAME.set(list.program.clone());
+    if allows_all() {
+        return;
+    }
+    let directly = started_directly();
+    if directly {
+        let approved = program::approved(&list);
+        change_live_scopes(|scopes| *scopes = approved);
+    }
+    let declared = list.resources;
     if !can_ask(io::stdin().is_terminal(), io::stderr().is_terminal()) {
         return;
     }
@@ -375,12 +458,7 @@ pub unsafe extern "C" fn zirk_rt_ask_declared_permissions(declared: *const c_cha
     let terminal = crate::terminal::prompt_guard();
     eprint!(
         "{}",
-        startup_prompt_text(
-            &project_display_name(),
-            &missing,
-            requester_text,
-            started_directly(),
-        )
+        startup_prompt_text(&project_display_name(), &missing, requester_text, directly,)
     );
     let mut answer = String::new();
     let approved = io::stderr().flush().is_ok()
@@ -390,6 +468,12 @@ pub unsafe extern "C" fn zirk_rt_ask_declared_permissions(declared: *const c_cha
     if !approved {
         let _ = REFUSED.set(missing);
         return;
+    }
+    if directly && let Some(path) = program::path() {
+        eprintln!(
+            "zirk: to keep this answer, run `zirk permissions approve {}`",
+            escape_display(&path)
+        );
     }
     let mut updated = scopes;
     for permission in missing {
@@ -479,6 +563,14 @@ pub fn request_filesystem_operation(
         resource: resource.to_owned(),
         extent,
     };
+    if allows_all() {
+        if cfg!(windows) {
+            change_live_scopes(|scopes| {
+                scopes.filesystem_operations.insert(requested);
+            });
+        }
+        return true;
+    }
     let current = current_scopes();
     if filesystem_operation_scope_contains(&current, &requested) {
         return true;
@@ -772,11 +864,7 @@ fn add_scope(scopes: &mut ResourceScopes, capability: &str, resource: &str) {
 
 fn requester_text(identity: &str) -> String {
     if identity == APPLICATION_REQUESTER {
-        return format!(
-            "{} (application)",
-            std::env::var("ZIRK_RUNTIME_PROJECT_NAME")
-                .unwrap_or_else(|_| "standalone program".into())
-        );
+        return format!("{} (application)", project_display_name());
     }
     let package_paths = std::env::var("ZIRK_RUNTIME_PACKAGE_PATHS")
         .ok()
@@ -793,7 +881,9 @@ fn requester_text(identity: &str) -> String {
 }
 
 fn project_display_name() -> String {
-    std::env::var("ZIRK_RUNTIME_PROJECT_NAME").unwrap_or_else(|_| "standalone program".into())
+    std::env::var("ZIRK_RUNTIME_PROJECT_NAME").unwrap_or_else(|_| {
+        (PROGRAM_NAME.get()).map_or_else(|| "standalone program".into(), String::clone)
+    })
 }
 
 /// The consent question, one field per line whatever the values contain.
@@ -831,86 +921,20 @@ fn startup_prompt_text(
     requester_text: impl Fn(&str) -> String,
     until_exit: bool,
 ) -> String {
-    let mut text = format!(
-        "Zirk permission request\n  Project: {}\n",
-        escape_display(project)
-    );
-    // What the application shares with a package goes under the resource that
-    // it named, which can be approved already.
-    let (shared, own): (Vec<_>, Vec<_>) = missing.iter().partition(|item| item.shared);
-    let mut named: Vec<(&str, &str)> = Vec::new();
-    for permission in own
-        .iter()
-        .filter(|item| item.requester == APPLICATION_REQUESTER)
-        .chain(&shared)
-    {
-        let resource = (&*permission.capability, &*permission.resource);
-        if !named.contains(&resource) {
-            named.push(resource);
-        }
-    }
-    if !named.is_empty() {
-        text.push_str(&format!(
-            "  Requested by: {}\n",
-            escape_display(&requester_text(APPLICATION_REQUESTER))
-        ));
-    }
-    for (capability, resource) in &named {
-        text.push_str(&format!(
-            "    {}: {}\n",
-            escape_display(capability),
-            escape_display(resource)
-        ));
-        let is_named = |item: &&&DeclaredPermission| {
-            (&*item.capability, &*item.resource) == (*capability, *resource)
-        };
-        let also = if own
-            .iter()
-            .any(|item| item.requester == APPLICATION_REQUESTER && is_named(&item))
-        {
-            "also for"
-        } else {
-            "for"
-        };
-        for permission in shared.iter().filter(is_named) {
-            text.push_str(&format!(
-                "      {also} the package {}\n",
-                escape_display(&permission.requester)
-            ));
-        }
-    }
-    let own = (own.into_iter())
-        .filter(|item| item.requester != APPLICATION_REQUESTER)
-        .collect::<Vec<_>>();
-    let mut requesters: Vec<&str> = Vec::new();
-    for permission in &own {
-        if !requesters.contains(&permission.requester.as_str()) {
-            requesters.push(&permission.requester);
-        }
-    }
-    for requester in requesters {
-        text.push_str(&format!(
-            "  Requested by: {}\n",
-            escape_display(&requester_text(requester))
-        ));
-        for permission in own.iter().filter(|item| item.requester == requester) {
-            text.push_str(&format!(
-                "    {}: {}\n",
-                escape_display(&permission.capability),
-                escape_display(&permission.resource)
-            ));
-        }
-    }
+    let (requests, count) = requests_text(missing, requester_text);
     let duration = if until_exit {
         " until the program ends"
     } else {
         ""
     };
-    text.push_str(&match named.len() + own.len() {
+    let question = match count {
         1 => format!("Allow this exact operation{duration}? [y/N] "),
         count => format!("Allow these {count} exact operations{duration}? [y/N] "),
-    });
-    text
+    };
+    format!(
+        "Zirk permission request\n  Project: {}\n{requests}{question}",
+        escape_display(project)
+    )
 }
 
 /// The one-line warning for a denied `attempted` operation.
