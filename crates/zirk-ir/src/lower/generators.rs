@@ -444,7 +444,7 @@ impl FunctionLowering<'_> {
     fn variant(&self, iteration: u32, name: &str) -> u32 {
         self.checked.enums[iteration as usize]
             .discriminant(name)
-            .expect("the native `Iteration<T>` declares it") as u32
+            .expect("the native `Iteration<T>` declares it")
     }
 
     fn finish_iteration(&mut self, iteration: u32, span: Span) {
