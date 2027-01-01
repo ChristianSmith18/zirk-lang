@@ -70,6 +70,11 @@ mod http_limits;
 mod http_reuse;
 pub mod http_runtime;
 mod http_serve;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the server does not use it yet")
+)]
+mod http_upload;
 mod http_value_api;
 mod http_waits;
 mod json_codec;
