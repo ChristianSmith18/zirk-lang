@@ -11,7 +11,7 @@ fn amount(known: Boolean): Int32? {
 }
 
 fn main(): Void {
-    for kind in 0..3 { stdout.println(named(kind)?.name ?? "none"); }
+    for kind in 0 .. 3 { stdout.println(named(kind)?.name ?? "none"); }
     mut text: String? = if (amount(true) ?? 0) == 5 { null } else { "text" };
     stdout.println(text == null, amount(true) ?? 0, amount(false) ?? 0);
     inmut maybe: String? = "here";
