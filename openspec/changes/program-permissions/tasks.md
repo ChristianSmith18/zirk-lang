@@ -1,0 +1,9 @@
+- [x] 1. Put in the program the parts, their hashes, what the manifests name and what they do not; verify a list that is twice, cut, or of another version.
+- [x] 2. Approve, inspect and revoke a program; verify that only a terminal approves, and each row of the table of changes.
+- [x] 3. Read the approval when the program starts; verify a copy, a changed file and a changed record.
+- [x] 4. Read the file of a server; verify the owner, the mode, the links, the program and a part that changed.
+- [x] 5. Allow everything in one run; verify that nothing is saved and that the variable is gone.
+- [ ] 6. Run a server in a container with the file, as a user that is not root.
+- [ ] 7. Review the security of the change.
+- [x] 8. Document it in the handbook.
+- [ ] 9. Run the full suite and `openspec validate --strict`.
