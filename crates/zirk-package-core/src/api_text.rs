@@ -161,16 +161,21 @@ fn parse(text: &str) -> Option<Program> {
 /// The only parameter of a function declared with `text` between its
 /// parentheses, when the file contains nothing else.
 fn only_parameter(text: &str) -> Option<Param> {
-    // On the same line, as in the generated source: a comment that `text` leaves
-    // open hides the end of the function, and the file is refused.
-    let mut program = parse(&format!("fn only({text}): Void {{ }}"))?;
+    const END: &str = "{ }";
+    let source = format!("fn only({text}): Void {END}");
+    let mut program = parse(&source)?;
     let function = program.functions.pop()?;
+    // The body has to be the one written here. Otherwise `text` closed the
+    // function itself and hid the rest behind a comment.
+    let body = function.body.span;
+    let own_body = body.start as usize == source.len() - END.len()
+        && body.end as usize == source.len()
+        && function.throws.is_none();
     let mut nothing = parse("")?;
     nothing.span = program.span;
     let mut parameters = function.params;
     let parameter = parameters.pop()?;
-    (program == nothing && function.name.name == "only" && parameters.is_empty())
-        .then_some(parameter)
+    (own_body && program == nothing && parameters.is_empty()).then_some(parameter)
 }
 
 fn is_literal(expression: &Expr) -> bool {
@@ -223,6 +228,10 @@ mod tests {
             "Int32): Void { } work(); fn another(value: Int32",
             "Int32 //",
             "Int32 /*",
+            "Int32): Void { } //",
+            "Int32): Void { work(); } //",
+            "Int32): Void { work(); } /*",
+            "Int32): Void //",
             "Int32;",
         ] {
             assert!(!type_is_valid(ty), "{ty}");
@@ -250,6 +259,7 @@ mod tests {
             "1, other: Int32 = 2",
             "1; work()",
             "1 //",
+            "1): Void { work(); } //",
             "\"{work()}\"",
             "1): Void { } fn another(value: Int32 = 2",
         ] {
