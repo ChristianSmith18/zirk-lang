@@ -213,7 +213,7 @@ fn resolve_answer(
     let name = checked.describe_type(element);
     let codecs = json_codecs(checked, context.sources, &name);
     let codec = if codecs.is_empty() {
-        match transformed_class(context, element) {
+        match transformed_class(context, element).or_else(|| plain_class(context, element, 0)) {
             Some(class) => {
                 let import = class_import(context, class).ok_or_else(refuse)?;
                 imports.insert(import);
@@ -273,6 +273,52 @@ fn resolve_answer(
         })?;
     }
     Ok(Answer::Json { list, codec })
+}
+
+/// The class of a route's answer, when its fields hold only text, numbers and
+/// other such classes. Its codec writes the same text as `JSON.stringify`, and
+/// faster: that one asks each object for its fields while it runs.
+fn plain_class<'a>(
+    context: &RouteContext<'a>,
+    answer: zirk_sema::Type,
+    depth: u32,
+) -> Option<&'a zirk_sema::ClassType> {
+    let checked = context.checked;
+    let zirk_sema::Base::Class(id) = answer.base else {
+        return None;
+    };
+    let class = &checked.classes[id as usize];
+    // A class that can hold itself can hold a cycle, which only
+    // `JSON.stringify` refuses.
+    if depth > 8
+        || !class.shared
+        || class.base.is_some()
+        || !checked.data_classes.contains(&class.name)
+        || class_import(context, class).is_none()
+    {
+        return None;
+    }
+    let plain = (class.fields.iter())
+        .filter(|field| !field.is_static)
+        .all(|field| {
+            let mut ty = field.ty;
+            while let zirk_sema::Base::List(id) = ty.base {
+                ty = checked.list_types[id as usize];
+            }
+            field.visibility == zirk_ast::Visibility::Public
+                && match ty.base {
+                    zirk_sema::Base::String
+                    | zirk_sema::Base::Boolean
+                    | zirk_sema::Base::Int(
+                        zirk_sema::IntWidth::I32
+                        | zirk_sema::IntWidth::I64
+                        | zirk_sema::IntWidth::U64,
+                    )
+                    | zirk_sema::Base::Float(zirk_sema::FloatWidth::F64) => true,
+                    _ => plain_class(context, ty, depth + 1).is_some(),
+                }
+        });
+    plain.then_some(class)
 }
 
 /// The class of a route's answer, when it or what it holds has a decorator of
@@ -544,18 +590,18 @@ impl Answer {
                 list: false,
                 codec: AnswerCodec::Generated(class),
             } => format!(
-                "inmut {value} = {call}; {}",
+                "inmut {value} = {call}; mut {value}_writer: Dynamic = JSON.__codec_write_new(); {class}.__encode_into({value}_writer, {value}); {}",
                 target(&format!(
-                    "HTTPResponse.from_json_text({status}, JSON.stringify({class}.encode_json({value})))"
+                    "HTTPResponse.from_json_text({status}, JSON.__codec_write_finish({value}_writer))"
                 ))
             ),
             Self::Json {
                 list: true,
                 codec: AnswerCodec::Generated(class),
             } => format!(
-                "mut {value}: List<Dynamic> = List(); for item in {call} {{ {value}.add({class}.encode_json(item)); }} {}",
+                "inmut {value} = {call}; mut {value}_writer: Dynamic = JSON.__codec_write_new(); _ = JSON.__codec_write_open({value}_writer, false); for item in {value} {{ {class}.__encode_into({value}_writer, item); }} _ = JSON.__codec_write_close({value}_writer, false); {}",
                 target(&format!(
-                    "HTTPResponse.from_json_text({status}, JSON.stringify({value}))"
+                    "HTTPResponse.from_json_text({status}, JSON.__codec_write_finish({value}_writer))"
                 ))
             ),
             Self::Json { list, codec } => match (codec_of(codec, value), list) {
@@ -1165,6 +1211,7 @@ fn module_document(
         context.route_parameter_bindings,
         &title,
         &version,
+        context.program,
         context.checked,
         context.sources,
     );

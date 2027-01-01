@@ -29,6 +29,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 mod contract_defaults;
 mod data_fields;
+pub use data_fields::{DocumentField, DocumentFields, document_fields};
 mod equality;
 mod erasure;
 mod explicit_type_args;

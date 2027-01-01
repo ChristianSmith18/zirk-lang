@@ -36,6 +36,50 @@ fn about(options: &[DataOption], span: Span) -> impl Iterator<Item = &DataOption
     options.iter().filter(move |option| option.target == span)
 }
 
+/// What a document has of a class, which a description of it has to follow.
+#[derive(Debug, Clone, Default)]
+pub struct DocumentFields {
+    /// Whether a document with any other field is refused.
+    pub is_strict: bool,
+    /// The fields of the class: also the ones that no document has.
+    pub fields: Vec<DocumentField>,
+    /// The methods whose result is written, each with its name in the document.
+    pub methods: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone)]
+pub struct DocumentField {
+    /// Its name in the class.
+    pub field: String,
+    /// Its name in the document.
+    pub name: String,
+    pub read: bool,
+    pub written: bool,
+}
+
+/// What the decorators of `std.data::transform` leave of a class in a document.
+pub fn document_fields(program: &Program, class: &ClassDecl) -> DocumentFields {
+    let options = &program.data_options;
+    DocumentFields {
+        is_strict: is_strict(options, class),
+        fields: (json_codec_declared_fields(class).0.iter())
+            .map(|field| {
+                let data = field_data(options, field);
+                DocumentField {
+                    field: field.name.name.clone(),
+                    name: data.name,
+                    read: data.read,
+                    written: data.written,
+                }
+            })
+            .collect(),
+        methods: written_methods(options, class)
+            .into_iter()
+            .map(|method| (method.name, method.method))
+            .collect(),
+    }
+}
+
 pub(super) fn is_strict(options: &[DataOption], class: &ClassDecl) -> bool {
     about(options, class.span).any(|option| option.kind == DataOptionKind::Strict)
 }

@@ -670,11 +670,21 @@ fn a_step_of_the_application_reads_the_route_and_runs_around_every_handler() {
 
 const DOCUMENTED: &str = r#"
 import { App, Controlled, Controller, Documented, From, Get, Module } from "./framework";
+import { Ignore, InputOnly, Name, OutputOnly, Strict } from std.data::transform;
 import { stdout } from std.io;
 
 share class Item { id: Int32; name: String; }
+@Strict share class Account {
+    @Name("user_name") user: String;
+    @InputOnly password: String = "";
+    @OutputOnly id: Int32 = 0;
+    @Ignore visits: Int32 = 0;
+    item: Item?;
+    @OutputOnly @Name("shown_as") label(): String { return this.user; }
+}
 @Controller("/items") share class Items implements Controlled {
     construct() {}
+    @Get("/save") save(@From("json_body", "", "required") sent: Account): List<Account> { return [sent]; }
     @Get("/:id") show(@From("path", "id", "required") id: Int32): Item { return Item(id: id, name: "one"); }
 }
 @Controller("/other") share class Others implements Controlled { construct() {} @Get("/one") one(): String { return "one"; } }
@@ -701,7 +711,29 @@ fn a_module_that_asks_for_it_has_the_document_of_its_routes() {
     assert_eq!(document["info"]["title"], "Items \"and\" more");
     assert_eq!(document["info"]["version"], "0.1.0");
     let paths = document["paths"].as_object().unwrap();
-    assert_eq!(paths.keys().collect::<Vec<_>>(), ["/items/{id}"]);
+    assert_eq!(
+        paths.keys().collect::<Vec<_>>(),
+        ["/items/save", "/items/{id}"]
+    );
+    // The names, and only the fields, that each direction has.
+    let schemas = &document["components"]["schemas"];
+    let fields = |class: &str| {
+        let mut names = (schemas[class]["properties"].as_object().unwrap().keys())
+            .cloned()
+            .collect::<Vec<_>>();
+        names.sort();
+        names
+    };
+    assert_eq!(fields("AccountInput"), ["item", "password", "user_name"]);
+    assert_eq!(fields("Account"), ["id", "item", "shown_as", "user_name"]);
+    assert_eq!(fields("Item"), ["id", "name"]);
+    assert_eq!(schemas["AccountInput"]["additionalProperties"], false);
+    assert!(!lines[0].contains("visits"), "{printed}");
+    let save = &paths["/items/save"]["post"];
+    assert_eq!(
+        save["requestBody"]["content"]["application/json"]["schema"]["$ref"],
+        "#/components/schemas/AccountInput"
+    );
 
     let error = refused(
         "document_path",

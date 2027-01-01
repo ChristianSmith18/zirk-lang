@@ -7,6 +7,7 @@ use crate::zpkg::{
     PortableFrameworkRecord, PortableFrameworkValue, PortableRouteParameterBinding,
     PortableSourceRange,
 };
+use zirk_ast::Program;
 use zirk_decorators::RouteParameterBinding;
 use zirk_diagnostics::SourceMap;
 use zirk_sema::CheckedProgram;
@@ -40,16 +41,18 @@ pub fn generate(
 
 /// Like [`generate`], and also describes the classes whose JSON form the
 /// compiler generates, since it knows that form exactly.
+#[allow(clippy::too_many_arguments)]
 pub fn generate_for_program(
     records: &[PortableFrameworkRecord],
     bindings: &[PortableRouteParameterBinding],
     title: &str,
     version: &str,
+    program: &Program,
     checked: &CheckedProgram,
     sources: &SourceMap,
 ) -> Result<String, OpenApiError> {
     let schemas = Schemas {
-        program: Some((checked, sources)),
+        program: Some((program, checked, sources)),
         components: BTreeMap::new(),
     };
     generate_document(records, bindings, title, version, schemas)
@@ -105,7 +108,7 @@ fn generate_document(
                 continue;
             }
             let schema = schemas
-                .schema_for(&binding.type_name)
+                .schema_for(&binding.type_name, Direction::Read)
                 .ok_or_else(|| OpenApiError {
                     route: route.target.declaration.clone(),
                     type_name: binding.type_name.clone(),
@@ -159,7 +162,7 @@ fn generate_document(
         } else {
             Some(
                 schemas
-                    .schema_for(response_type)
+                    .schema_for(response_type, Direction::Write)
                     .ok_or_else(|| OpenApiError {
                         route: route.target.declaration.clone(),
                         type_name: response_type.to_owned(),
@@ -294,16 +297,26 @@ fn openapi_path(path: &str) -> String {
     segments.join("/")
 }
 
+/// A class can have fields that are only read or only written, so the two forms
+/// have their own schemas.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Direction {
+    /// What the client sends.
+    Read,
+    /// What the program answers.
+    Write,
+}
+
 /// The JSON schemas of the document, with those of classes kept apart so
 /// that several routes can share them.
 #[derive(Default)]
 struct Schemas<'a> {
-    program: Option<(&'a CheckedProgram, &'a SourceMap)>,
+    program: Option<(&'a Program, &'a CheckedProgram, &'a SourceMap)>,
     components: BTreeMap<String, serde_json::Value>,
 }
 
 impl Schemas<'_> {
-    fn schema_for(&mut self, type_name: &str) -> Option<serde_json::Value> {
+    fn schema_for(&mut self, type_name: &str, direction: Direction) -> Option<serde_json::Value> {
         let (base, nullable) = type_name
             .strip_suffix('?')
             .map_or((type_name, false), |base| (base, true));
@@ -333,11 +346,11 @@ impl Schemas<'_> {
                         .and_then(|value| value.strip_suffix('>'))
                     {
                         return Some(
-                            serde_json::json!({ "type": "array", "items": self.schema_for(inner)? }),
+                            serde_json::json!({ "type": "array", "items": self.schema_for(inner, direction)? }),
                         );
                     }
                 }
-                self.class_schema(base)?
+                self.class_schema(base, direction)?
             }
         };
         if nullable {
@@ -349,21 +362,33 @@ impl Schemas<'_> {
     /// A reference to the schema of a class with a generated codec, or of one
     /// without a codec, whose public fields are its JSON form. A codec written
     /// by hand can use any form, so its class has no schema.
-    fn class_schema(&mut self, name: &str) -> Option<serde_json::Value> {
-        let (checked, sources) = self.program?;
+    fn class_schema(&mut self, name: &str, direction: Direction) -> Option<serde_json::Value> {
+        let (program, checked, sources) = self.program?;
         let class = checked.classes.iter().find(|class| class.name == name)?;
         if !json_codecs(checked, sources, name).is_empty()
             && !matches!(body_codec(checked, sources, name), Ok(BodyCodec::Generated))
         {
             return None;
         }
-        let reference = serde_json::json!({ "$ref": format!("#/components/schemas/{name}") });
-        if self.components.contains_key(name) {
+        let in_document = (program.classes.iter())
+            .find(|class| class.name.name == name)
+            .map(|class| zirk_sema::document_fields(program, class))
+            .unwrap_or_default();
+        // The dollar of a name of a package is not for a document.
+        let mut component = name.replace('$', ".");
+        if direction == Direction::Read && reads_another_form(program, checked, name) {
+            component.push_str("Input");
+            while checked.classes.iter().any(|class| class.name == component) {
+                component.push('_');
+            }
+        }
+        let reference = serde_json::json!({ "$ref": format!("#/components/schemas/{component}") });
+        if self.components.contains_key(&component) {
             return Some(reference);
         }
         // Registered first, so a class that contains itself ends here.
         self.components
-            .insert(name.to_owned(), serde_json::Value::Null);
+            .insert(component.clone(), serde_json::Value::Null);
         let mut properties = serde_json::Map::new();
         let mut required = Vec::new();
         for field in class
@@ -371,22 +396,78 @@ impl Schemas<'_> {
             .iter()
             .filter(|field| !field.is_static && field.visibility == zirk_ast::Visibility::Public)
         {
-            let schema = self.schema_for(&checked.describe_type(field.ty))?;
-            properties.insert(field.name.clone(), schema);
+            let known = (in_document.fields.iter()).find(|known| known.field == field.name);
+            let takes_part = known.is_none_or(|known| match direction {
+                Direction::Read => known.read,
+                Direction::Write => known.written,
+            });
+            if !takes_part {
+                continue;
+            }
+            let in_document = known.map_or(&field.name, |known| &known.name);
+            let schema = self.schema_for(&checked.describe_type(field.ty), direction)?;
+            properties.insert(in_document.clone(), schema);
             if field.default.is_none() {
-                required.push(field.name.clone());
+                required.push(in_document.clone());
             }
         }
-        self.components.insert(
-            name.to_owned(),
-            serde_json::json!({
-                "type": "object",
-                "properties": properties,
-                "required": required,
-            }),
-        );
+        if direction == Direction::Write {
+            for (in_document, method) in &in_document.methods {
+                let returns = class.method(method)?.returns;
+                let schema = self.schema_for(&checked.describe_type(returns), direction)?;
+                properties.insert(in_document.clone(), schema);
+                required.push(in_document.clone());
+            }
+        }
+        let mut schema = serde_json::json!({
+            "type": "object",
+            "properties": properties,
+            "required": required,
+        });
+        if direction == Direction::Read && in_document.is_strict {
+            schema["additionalProperties"] = serde_json::json!(false);
+        }
+        self.components.insert(component, schema);
         Some(reference)
     }
+}
+
+/// Whether a class, or one that it holds, is not read as it is written.
+fn reads_another_form(program: &Program, checked: &CheckedProgram, name: &str) -> bool {
+    let mut pending = vec![name];
+    let mut seen = Vec::new();
+    while let Some(name) = pending.pop() {
+        if seen.contains(&name) {
+            continue;
+        }
+        seen.push(name);
+        if let Some(class) = program.classes.iter().find(|class| class.name.name == name) {
+            let known = zirk_sema::document_fields(program, class);
+            if known.is_strict
+                || !known.methods.is_empty()
+                || known.fields.iter().any(|field| field.read != field.written)
+            {
+                return true;
+            }
+        }
+        let fields = (checked.classes.iter())
+            .filter(|class| class.name == name)
+            .flat_map(|class| &class.fields);
+        for field in fields {
+            let mut ty = field.ty;
+            loop {
+                ty = match ty.base {
+                    zirk_sema::Base::List(id) => checked.list_types[id as usize],
+                    zirk_sema::Base::Array(id) => checked.array_types[id as usize],
+                    _ => break,
+                };
+            }
+            if let zirk_sema::Base::Class(id) = ty.base {
+                pending.push(&checked.classes[id as usize].name);
+            }
+        }
+    }
+    false
 }
 
 fn apply_validators(

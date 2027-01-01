@@ -363,6 +363,11 @@ An empty `title` or `version` is the one of the project. `document()` of an
 record. No route serves it by itself: the framework adds one, and decides who can
 read it, because the document lists every route.
 
+The document follows `std.data::transform`: a field has the name that `@Name`
+gives it, one with `@Ignore` is in no schema, and a class that is not read as it
+is written has two schemas, `Account` for the answers and `AccountInput` for what
+the client sends.
+
 #### Steps of a route
 
 A `route_step` record adds an `HTTPRouteStep` of `std.http` to a route. Its
