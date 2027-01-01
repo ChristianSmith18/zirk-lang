@@ -35,13 +35,53 @@ struct OwnedHttpClient {
     gate: crate::sync_primitives::CooperativeSemaphore,
     request_slots: crate::sync_primitives::CooperativeSemaphore,
     close_gate: crate::sync_primitives::CooperativeSemaphore,
+    /// One turn for each origin in use: HTTP/1.1 requests to the same origin
+    /// share its connection in order, without holding up other origins.
+    turns: Mutex<HashMap<String, Arc<crate::sync_primitives::CooperativeSemaphore>>>,
     pool: Mutex<crate::http_runtime::HttpClientPool>,
     /// Chosen with `use_resolver`; the system's resolver otherwise.
     resolver: Mutex<Option<Arc<crate::network_transport::ChosenResolver>>>,
     closed: AtomicBool,
 }
 
+/// Whose request an origin is serving or, over HTTP/2 and HTTP/3, preparing.
+struct OriginTurn {
+    _permit: crate::sync_primitives::SemaphorePermit,
+    _origin: Arc<crate::sync_primitives::CooperativeSemaphore>,
+}
+
 impl OwnedHttpClient {
+    /// Waits, in order, until no other HTTP/1.1 request to `origin` is under
+    /// way. Taken before a request slot, so that those who wait for a slow
+    /// origin leave the slots to the others.
+    fn turn_for(&self, origin: &str) -> Result<OriginTurn, i32> {
+        let semaphore = {
+            let mut turns = self
+                .turns
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            turns.retain(|_, turn| Arc::strong_count(turn) > 1);
+            match turns.get(origin) {
+                Some(turn) => Arc::clone(turn),
+                None => {
+                    let turn = crate::sync_primitives::CooperativeSemaphore::new(1, 1)
+                        .map(Arc::new)
+                        .map_err(|_| 0)?;
+                    turns.insert(origin.to_owned(), Arc::clone(&turn));
+                    turn
+                }
+            }
+        };
+        let permit = semaphore.acquire().map_err(|error| match error {
+            crate::sync_primitives::SemaphoreError::Cancelled => 7,
+            _ => 0,
+        })?;
+        Ok(OriginTurn {
+            _permit: permit,
+            _origin: semaphore,
+        })
+    }
+
     /// Resolves the client's host names through `resolver` from now on. Idle
     /// connections are dropped so none predates the choice; a request reads it
     /// under the same gate, so none started afterwards does either.
@@ -2795,6 +2835,7 @@ fn create_http_client_config_with_timeouts_and_protocol(
                 gate,
                 request_slots,
                 close_gate,
+                turns: Mutex::default(),
                 resolver: Mutex::new(None),
                 pool: Mutex::new(pool),
                 closed: AtomicBool::new(false),
@@ -3050,6 +3091,7 @@ fn send_through_client(
     if client.closed.load(Ordering::Acquire) {
         return Err(0);
     }
+    let turn = client.turn_for(&origin)?;
     let _request_slot = client
         .request_slots
         .acquire()
@@ -3103,6 +3145,8 @@ fn send_through_client(
         drop(pool);
         (grant, prepared)
     };
+    // Streams of one connection run side by side; an HTTP/1.1 exchange does not.
+    let _turn = matches!(prepared, PreparedHttpClientRequest::Http1(_)).then_some(turn);
     let response = match prepared {
         PreparedHttpClientRequest::Http1(mut exchange) => {
             let response = exchange.send(request, &grant).map_err(error_code)?;
@@ -3245,6 +3289,7 @@ pub unsafe extern "C" fn zirk_http_client_request_stream(
         if client.closed.load(Ordering::Acquire) {
             return Err(0);
         }
+        let turn = client.turn_for(&origin)?;
         let _request_slot = client
             .request_slots
             .acquire()
@@ -3280,6 +3325,7 @@ pub unsafe extern "C" fn zirk_http_client_request_stream(
             }
         };
         drop(_pool_permit);
+        let _turn = prepared.is_err().then_some(turn);
         let (sender, timeouts) = match prepared {
             Ok(prepared) => prepared,
             Err(mut exchange) => {
@@ -5255,6 +5301,7 @@ mod tests {
             gate: crate::sync_primitives::CooperativeSemaphore::new(1, 1).unwrap(),
             request_slots: crate::sync_primitives::CooperativeSemaphore::new(8, 8).unwrap(),
             close_gate: crate::sync_primitives::CooperativeSemaphore::new(1, 1).unwrap(),
+            turns: Mutex::default(),
             resolver: Mutex::new(None),
             pool: Mutex::new(
                 crate::http_runtime::HttpClientPool::new_shared(
@@ -5420,6 +5467,7 @@ mod tests {
                 gate: semaphore(1),
                 request_slots: semaphore(8),
                 close_gate: semaphore(1),
+                turns: Mutex::default(),
                 pool: Mutex::new(
                     crate::http_runtime::HttpClientPool::new_shared(
                         1,
@@ -5517,6 +5565,7 @@ mod tests {
                 gate: semaphore(1),
                 request_slots: semaphore(8),
                 close_gate: semaphore(1),
+                turns: Mutex::default(),
                 pool: Mutex::new(
                     crate::http_runtime::HttpClientPool::new_shared(
                         2,

@@ -9845,6 +9845,10 @@ mod tests {
                 match reader.read(&mut byte) {
                     Ok(0) => return true,
                     Ok(_) => {}
+                    // Closed before the client had read all of the frame.
+                    Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {
+                        return true;
+                    }
                     Err(error)
                         if error.kind() == std::io::ErrorKind::WouldBlock
                             || error.kind() == std::io::ErrorKind::TimedOut =>

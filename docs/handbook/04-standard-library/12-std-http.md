@@ -74,8 +74,8 @@ behavior belong in packages built on this module.
 > `HTTPResponse.protocol()` reports `HTTP1`, `HTTP2`, `HTTP3`, or `Unknown`.
 > Integration tests verify HTTP/1.1 and HTTP/2 reporting against independent
 > peers. A client may be shared by tasks in the same
-> approved executor and project/manifest identity. HTTP/1.1 requests use a
-> cooperative FIFO queue; HTTP/2 allows up to eight simultaneous streams on
+> approved executor and project/manifest identity. HTTP/1.1 requests to one
+> origin use a cooperative FIFO queue, and other origins do not wait for it; HTTP/2 allows up to eight simultaneous streams on
 > one connection. Every request checks its exact network consent. `close()` waits
 > for admitted operations. If cancellation interrupts `close()` before the
 > drain completes, the client remains open and may be closed again. Executor
