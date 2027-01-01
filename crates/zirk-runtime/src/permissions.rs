@@ -9,10 +9,7 @@ use std::sync::Arc;
 use std::sync::{Mutex, OnceLock, RwLock};
 
 use zirk_runtime_core::display::escape_display;
-use zirk_runtime_core::environment::validate_name;
-use zirk_runtime_core::network_policy::{
-    EffectiveNetworkGrant, NetworkOrigin, NetworkPolicyError, validate_local_endpoint,
-};
+use zirk_runtime_core::network_policy::{EffectiveNetworkGrant, NetworkPolicyError};
 use zirk_runtime_core::permission_grant::{
     APPLICATION_REQUESTER, DeclaredPermission, FilesystemOperationScope, FilesystemScopeExtent,
     NATIVE_RESOURCE, PermissionHistoryAction, PermissionScopes, ResourceScopes,

@@ -6,6 +6,8 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+zirk-lexer.workspace = true
+zirk-parser.workspace = true
 zirk-ast.workspace = true
 zirk-diagnostics.workspace = true
 zirk-sema = { path = "../zirk-sema", default-features = false }
@@ -17,8 +19,6 @@ serde_json.workspace = true
 sha2.workspace = true
 
 [dev-dependencies]
-zirk-lexer.workspace = true
-zirk-parser.workspace = true
 
 [[bench]]
 name = "decorator_cache"
