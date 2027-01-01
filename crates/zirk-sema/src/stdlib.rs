@@ -76,7 +76,8 @@ pub fn uses_collection_pipeline(source: &str) -> bool {
     let is_word = |character: char| character.is_alphanumeric() || character == '_';
     if source
         .split(|character| !is_word(character))
-        .any(|word| PIPELINE_TYPES.contains(&word))
+        // The rule `@Unique` of `std.data` makes a set of its list.
+        .any(|word| PIPELINE_TYPES.contains(&word) || word == "Unique")
     {
         return true;
     }
@@ -112,6 +113,9 @@ mod collection_pipeline_tests {
         ));
         assert!(!uses_collection_pipeline(
             "inmut take = 1; fn all(): Void {}"
+        ));
+        assert!(uses_collection_pipeline(
+            "import { Unique } from std.data::validate;"
         ));
         // A comment between the dot and the name still names the member.
         assert!(uses_collection_pipeline("list./* a */sort();"));
@@ -188,6 +192,10 @@ pub fn standard_module(path: &str) -> Option<StandardModule> {
         "std.data" | "std.data::validate" => Some(StandardModule {
             package: "std.data",
             module: "validate",
+        }),
+        "std.data::transform" => Some(StandardModule {
+            package: "std.data",
+            module: "transform",
         }),
         "std.collections" => Some(StandardModule {
             package: "std.collections",
@@ -711,6 +719,7 @@ pub fn compiler_binding_for_json_member(name: &str) -> Option<&'static str> {
         "__codec_length" => Some("std.json.tape.length"),
         "__codec_kind" => Some("std.json.tape.kind"),
         "__codec_text" => Some("std.json.tape.text"),
+        "__codec_key" => Some("std.json.tape.key"),
         "__codec_fits_int8" => Some("std.json.tape.fits_int8"),
         "__codec_fits_int16" => Some("std.json.tape.fits_int16"),
         "__codec_fits_int32" => Some("std.json.tape.fits_int32"),

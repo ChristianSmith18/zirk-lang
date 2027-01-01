@@ -13,7 +13,7 @@ requires {
 }
 ```
 
-A path is relative to the directory of the manifest. The resource has the same form as in the question of today and is validated when the manifest is read. There are no patterns: an approval is always for an exact resource. A capability written with and without a resource is an error, because the second one already covers the first.
+A path is relative to the project or, in a compiled program started directly, to the current directory. The resource has the same form as in the question of today and is validated when the manifest is read. There are no patterns: an approval is always for an exact resource. A capability written with and without a resource is an error, because the second one already covers the first.
 
 **It does not grant anything.** The declaration only moves the question to the start. The approvals are the records of today, one for each resource and requester, so `inspect`, `diff`, `history` and `revoke` do not change.
 
@@ -25,7 +25,7 @@ A path is relative to the directory of the manifest. The resource has the same f
 
 **Compiled programs.** The list travels in the program. The question appears when it starts and the answer lasts until it ends.
 
-**Not accepted:** `process.shell`, which has no exact resource and is never saved.
+**Not accepted:** `process.shell`, which has no exact resource and is never saved, and `process.execute`, whose resource has the arguments, the directory and the content of the program, which nobody writes by hand.
 
 ## Security
 

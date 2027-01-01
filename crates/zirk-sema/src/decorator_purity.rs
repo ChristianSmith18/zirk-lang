@@ -540,7 +540,12 @@ fn pure_descriptor_constructor(constructor: &ConstructDecl, class: &ClassDecl) -
 fn pure_descriptor_class(class: &ClassDecl) -> bool {
     !class.is_inner
         && class.extends.is_none()
-        && class.methods.is_empty()
+        // The reader and the writer of JSON that the compiler gives to a class
+        // do not take part in its creation.
+        && class.methods.iter().all(|method| {
+            let name = method.name.name.as_str();
+            name.starts_with("__") || crate::checker::JSON_CODEC_METHODS.contains(&name)
+        })
         && class.nested.is_empty()
         && class
             .fields
@@ -549,6 +554,11 @@ fn pure_descriptor_class(class: &ClassDecl) -> bool {
         && class
             .constructors
             .iter()
+            .filter(|constructor| {
+                constructor.params.first().is_none_or(|parameter| {
+                    parameter.name.name != crate::checker::JSON_CODEC_PARAMETER
+                })
+            })
             .all(|constructor| pure_descriptor_constructor(constructor, class))
 }
 
@@ -635,6 +645,9 @@ fn scan_expression<'a>(
                             | "builder.require_max_length"
                             | "builder.require_at_least"
                             | "builder.require_at_most"
+                            | "builder.require_that"
+                            | "builder.validate_with"
+                            | "builder.data_option"
                             | "wrapper.before"
                             | "wrapper.after"
                             | "wrapper.catch"

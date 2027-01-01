@@ -110,6 +110,10 @@ pub struct Program {
     /// that way only when something does.
     #[serde(default)]
     pub named_calls: Vec<Ident>,
+    /// What decorators such as `@Name` of `std.data` said about how a class or
+    /// a field is read and written. The decorators are gone by then.
+    #[serde(default)]
+    pub data_options: Vec<DataOption>,
     pub type_aliases: Vec<TypeAliasDecl>,
     /// `extern "C" fn name(...): T;` (roadmap Phase 4e, `ADR-015`).
     pub externs: Vec<ExternFnDecl>,
@@ -214,6 +218,31 @@ pub struct TypeAliasDecl {
     /// Marked `share`, so other files of the crate may import it.
     pub shared: bool,
     pub span: Span,
+}
+
+/// How a class, a field or a method takes part in the JSON of its class.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct DataOption {
+    /// The declaration it is about.
+    pub target: Span,
+    /// The decorator that said it.
+    pub application: Span,
+    pub kind: DataOptionKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum DataOptionKind {
+    /// The name in the document.
+    Name(String),
+    InputOnly,
+    OutputOnly,
+    Ignore,
+    /// Of a class: a field that it does not define is a failure.
+    Strict,
+    /// A method of `String` that changes the value that is read.
+    Text(String),
+    /// A class whose `transform` changes the value that is read.
+    Class(String),
 }
 
 /// `import { A, B -> C } from "./path";`
@@ -779,6 +808,7 @@ mod decorator_ast_tests {
             decorator_syntax_spans: vec![first.span, declaration.span],
             json_requests: Vec::new(),
             named_calls: Vec::new(),
+            data_options: Vec::new(),
             type_aliases: Vec::new(),
             externs: Vec::new(),
             body: Vec::new(),

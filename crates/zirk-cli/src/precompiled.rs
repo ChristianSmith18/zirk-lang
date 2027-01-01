@@ -1035,6 +1035,7 @@ mod tests {
                     name: "held".into(),
                     ty,
                     unlisted: false,
+                    json_name: None,
                 }],
                 contracts: Vec::new(),
                 methods: Vec::new(),

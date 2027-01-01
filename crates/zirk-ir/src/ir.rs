@@ -64,6 +64,8 @@ pub enum JsonTapeOp {
     Kind,
     /// `(document, node)`: the text of a string or number.
     Text,
+    /// `(document, node)`: the key of a member of an object.
+    Key,
     /// `(document, node)`: the ordinary value of the node. It holds the id of
     /// `List<Dynamic>`.
     Value(u32),
@@ -102,7 +104,7 @@ impl JsonTapeOp {
             Self::Matches | Self::Fits(_) => IrType::Boolean,
             Self::Field | Self::Child | Self::Next | Self::Length => IrType::Int(IntWidth::U64),
             Self::Kind => IrType::Int(IntWidth::I32),
-            Self::Text => IrType::String,
+            Self::Text | Self::Key => IrType::String,
             Self::Integer(width) => IrType::Int(width),
             Self::WriteOpen
             | Self::WriteClose
@@ -817,6 +819,11 @@ pub struct Module {
     /// package cannot choose it.
     #[serde(skip)]
     pub requester: Option<String>,
+    /// The resources that the manifests of the program name, as the JSON that
+    /// the runtime reads when it starts. Set by whoever compiles the program;
+    /// never read from the serialized form.
+    #[serde(skip)]
+    pub declared_permissions: Option<String>,
     /// Whether some module of the program creates a `Weak<T>`, which lets it
     /// see how long a reference is held. Set by whoever compiles the program;
     /// never read from the serialized form.
@@ -1046,9 +1053,13 @@ pub struct ContractLayout {
 pub struct ObjectField {
     pub name: String,
     pub ty: IrType,
-    /// Not `public` in the source: left out of the JSON of the object.
+    /// Not `public` in the source, `@InputOnly` or `@Ignore`: left out of the
+    /// JSON of the object.
     #[serde(default)]
     pub unlisted: bool,
+    /// The name that `@Name` gives the field in that JSON.
+    #[serde(default)]
+    pub json_name: Option<String>,
 }
 
 impl ObjectField {

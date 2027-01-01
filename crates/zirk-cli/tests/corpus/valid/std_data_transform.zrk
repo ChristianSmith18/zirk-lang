@@ -1,0 +1,120 @@
+import { stdout } from std.io;
+import { JSON, JsonConversionError } from std.json;
+import { transform, validate } from std.data;
+import { Email, Length, Min, ValidationError } from std.data::validate;
+import {
+    Ignore, InputOnly, Lowercase, Name, OutputOnly, Strict, Transform, Transformer, Trim, Uppercase
+} from std.data::transform;
+
+class Slug implements Transformer<String> {
+    construct() { }
+
+    transform(value: String): String { return value.replace(" ", "-"); }
+}
+
+class Address {
+    @Name("city_name")
+    @Trim
+    @Length(3)
+    city: String;
+}
+
+class User {
+    @OutputOnly
+    id: Int64 = 7;
+
+    @Trim
+    @Length(2, 40)
+    name: String;
+
+    @Lowercase
+    @Email(message: "write a valid email")
+    email: String;
+
+    @InputOnly
+    @Length(5)
+    password: String;
+
+    @Name("birth_year")
+    @Min(1900)
+    year: Int32?;
+
+    @Ignore
+    cache: String = "internal";
+
+    @Trim
+    @Transform(Slug)
+    slug: String?;
+
+    @Uppercase
+    code: String = "none";
+
+    addresses: List<Address> = [];
+
+    @OutputOnly
+    @Name("shown_as")
+    label(): String { return this.name + " <" + this.email + ">"; }
+}
+
+@Strict
+class Point {
+    x: Int32;
+    y: Int32 = 0;
+}
+
+class Promoted {
+    construct(
+        @Name("first") @Trim public inmut name: String,
+        @InputOnly public inmut token: String,
+        @OutputOnly public inmut kind: String = "promoted",
+    ) { }
+}
+
+// A password stays out of every text of its object.
+class Login {
+    user: String;
+    @InputOnly
+    password: String;
+    private attempts: Int32 = 3;
+
+    tries(): Int32 { return this.attempts; }
+}
+
+fn show(error: ValidationError): Void {
+    for issue in error.issues() { stdout.println("{issue.path} [{issue.rule}] {issue.message}"); }
+}
+
+fn read(text: String): Void {
+    try {
+        inmut user = transform.from_json<User>(text);
+        stdout.println(transform.to_json(user));
+        stdout.println(user.to_string());
+        inmut opened: Object = user;
+        try { stdout.println(JSON.stringify(opened)); } catch JsonConversionError(error) { stdout.println(error.message()); }
+    } catch ValidationError(error) { show(error); }
+}
+
+read("\{\"id\": 1, \"cache\": \"no\", \"name\": \" Ana \", \"email\": \"ANA@example.com\", \"password\": \"secret\", \"birth_year\": 1990, \"slug\": \" a b \", \"code\": \"x\", \"addresses\": [\{\"city_name\": \" Lima \"\}], \"extra\": 1\}");
+read("\{\"name\": \"Ana\", \"email\": \"ana@example.com\", \"password\": \"secret\"\}");
+read("\{\"name\": \" A \", \"email\": \"ana\", \"password\": \"abc\", \"birth_year\": 1800, \"addresses\": [\{\"city_name\": \"Lima\"\}, \{\"city_name\": \" x \"\}]\}");
+read("\{\"name\": \"Ana\", \"email\": \"ana@example.com\", \"password\": 5\}");
+read("nothing");
+
+try {
+    inmut points = transform.list_from_json<Point>("[\{\"x\": 1\}, \{\"x\": 2, \"y\": 3\}]");
+    stdout.println(points.length, points[1].y);
+    stdout.println(transform.to_object(points[0]));
+    _ = transform.list_from_json<Point>("[\{\"x\": 1\}, \{\"x\": 2, \"z\": 3, \"w\": 1\}]");
+} catch ValidationError(error) { show(error); }
+
+try {
+    inmut data: Object = { first: " Ana ", token: "t", kind: "other" };
+    inmut promoted = transform.from_object<Promoted>(data);
+    stdout.println(transform.to_json(promoted), promoted);
+} catch ValidationError(error) { show(error); }
+
+inmut login = Login(user: "ana", password: "secret");
+inmut opened: Object = login;
+stdout.println(login, login.to_string(), opened, login.tries());
+try { stdout.println(JSON.stringify(opened)); } catch JsonConversionError(error) { stdout.println(error.message()); }
+stdout.println([login], login.password.length);

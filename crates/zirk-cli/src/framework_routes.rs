@@ -170,6 +170,9 @@ enum AnswerCodec {
     Fields,
     /// It is its own `JSONCodec`.
     Itself,
+    /// The codec that the compiler gives to the class with this name, because
+    /// the decorators of `std.data::transform` say how it is written.
+    Generated(String),
     /// The expression that creates its codec.
     Declared(String),
 }
@@ -209,7 +212,14 @@ fn resolve_answer(
     let name = checked.describe_type(element);
     let codecs = json_codecs(checked, context.sources, &name);
     let codec = if codecs.is_empty() {
-        AnswerCodec::Fields
+        match transformed_class(context, element) {
+            Some(class) => {
+                let import = class_import(context, class).ok_or_else(refuse)?;
+                imports.insert(import);
+                AnswerCodec::Generated(name.clone())
+            }
+            None => AnswerCodec::Fields,
+        }
     } else if codecs.iter().any(|codec| codec.name == name) {
         AnswerCodec::Itself
     } else {
@@ -251,7 +261,7 @@ fn resolve_answer(
             "return the subclass, or `HTTPResponse`".to_owned(),
         ));
     }
-    if codec == AnswerCodec::Fields {
+    if matches!(codec, AnswerCodec::Fields | AnswerCodec::Generated(_)) {
         only_declared_fields(checked, context.sources, element).map_err(|cause| {
             (
                 format!("the handler returns `{name}`, {cause}"),
@@ -262,6 +272,58 @@ fn resolve_answer(
         })?;
     }
     Ok(Answer::Json { list, codec })
+}
+
+/// The class of a route's answer, when it or what it holds has a decorator of
+/// `std.data::transform` and the compiler can write its codec.
+fn transformed_class<'a>(
+    context: &RouteContext<'a>,
+    answer: zirk_sema::Type,
+) -> Option<&'a zirk_sema::ClassType> {
+    let options = &context.program.data_options;
+    let zirk_sema::Base::Class(answer) = answer.base else {
+        return None;
+    };
+    if options.is_empty() {
+        return None;
+    }
+    let checked = context.checked;
+    let mut pending = vec![zirk_sema::Base::Class(answer)];
+    let mut seen = Vec::new();
+    while let Some(base) = pending.pop() {
+        if seen.contains(&base) {
+            continue;
+        }
+        seen.push(base);
+        let id = match base {
+            zirk_sema::Base::List(id) => {
+                pending.push(checked.list_types[id as usize].base);
+                continue;
+            }
+            zirk_sema::Base::Array(id) => {
+                pending.push(checked.array_types[id as usize].base);
+                continue;
+            }
+            zirk_sema::Base::Class(id) => id,
+            _ => continue,
+        };
+        let class = &checked.classes[id as usize];
+        let has_option = (context.program.classes.iter())
+            .find(|declared| declared.name.name == class.name)
+            .is_some_and(|declared| {
+                let fields = declared.fields.iter().map(|field| field.span);
+                let methods = declared.methods.iter().map(|method| method.span);
+                let params = (declared.constructors.iter())
+                    .flat_map(|constructor| constructor.params.iter().map(|param| param.span));
+                (fields.chain(methods).chain(params))
+                    .any(|span| options.iter().any(|option| option.target == span))
+            });
+        if has_option {
+            return checked.classes.get(answer as usize);
+        }
+        pending.extend(class.fields.iter().map(|field| field.ty.base));
+    }
+    None
 }
 
 /// The classes that extend a class, directly or not.
@@ -365,13 +427,25 @@ impl Answer {
         let value = "_zirk_route_value";
         // The codec that writes `item`, when the class has one.
         let codec_of = |codec: &AnswerCodec, item: &str| match codec {
-            AnswerCodec::Fields => None,
+            AnswerCodec::Fields | AnswerCodec::Generated(_) => None,
             AnswerCodec::Itself => Some(item.to_owned()),
             AnswerCodec::Declared(codec) => Some(codec.clone()),
         };
         match self {
             Self::Response => format!("{target} {call};"),
             Self::Text => format!("{target} HTTPResponse.from_text(200, {call});"),
+            Self::Json {
+                list: false,
+                codec: AnswerCodec::Generated(class),
+            } => format!(
+                "inmut {value} = {call}; {target} HTTPResponse.from_json_text(200, JSON.stringify({class}.encode_json({value})));"
+            ),
+            Self::Json {
+                list: true,
+                codec: AnswerCodec::Generated(class),
+            } => format!(
+                "mut {value}: List<Dynamic> = List(); for item in {call} {{ {value}.add({class}.encode_json(item)); }} {target} HTTPResponse.from_json_text(200, JSON.stringify({value}));"
+            ),
             Self::Json { list, codec } => match (codec_of(codec, value), list) {
                 (None, _) => format!(
                     "inmut {value} = {call}; {target} HTTPResponse.from_json_text(200, JSON.stringify({value}));"
@@ -398,6 +472,8 @@ struct ResolvedRoute<'a> {
     imports: BTreeSet<String>,
     /// The expression that is called with the bound arguments.
     callee: String,
+    /// What turns the failed rule of a parameter into a rejection.
+    rejects: Option<String>,
     prelude: Vec<String>,
     arguments: Vec<String>,
     answer: Answer,
@@ -1334,6 +1410,7 @@ fn resolve_route<'a>(
         arguments.push(value);
     }
 
+    let rejects = reject_parameters(context, &thrown, &bindings, &mut imports);
     let unmapped = complete_error_mappings(context, &thrown, &mut errors, &mut imports)
         .map_err(|(cause, help)| fail(cause, &help))?;
     let has_unmapped_error = writes_json || unmapped;
@@ -1347,6 +1424,7 @@ fn resolve_route<'a>(
         path,
         imports,
         callee: handler.callee,
+        rejects,
         prelude,
         arguments,
         answer,
@@ -1358,6 +1436,50 @@ fn resolve_route<'a>(
         around,
         controller: find_method(context, record).map(|(class, _)| class.name.span),
     })
+}
+
+/// The clause that catches the failed rule of a parameter of the handler and
+/// rejects the request, as when its text cannot be read.
+fn reject_parameters(
+    context: &RouteContext<'_>,
+    thrown: &[String],
+    bindings: &[&PortableRouteParameterBinding],
+    imports: &mut BTreeSet<String>,
+) -> Option<String> {
+    let error = context.checked.classes.iter().find(|class| {
+        thrown.contains(&class.name)
+            && zirk_ast::declared_name(&class.name) == "ParameterError"
+            && (context.sources.file(class.span.file).identity())
+                .is_some_and(|identity| identity.package == "std.data")
+    })?;
+    let places = bindings
+        .iter()
+        .filter(|binding| binding.binding != RouteParameterBinding::Dependency)
+        .filter_map(|binding| {
+            let start = parameter_source(context, binding)?.start;
+            let place = zirk_decorators::parameter_place(&binding.label, start);
+            let text = match binding.binding {
+                RouteParameterBinding::JsonBody => "JSON body validation failed",
+                _ => "Invalid route parameter",
+            };
+            Some(format!(
+                "if failed.__place() == {} {{ rejected = {}; }} ",
+                zirk_string_literal(&place),
+                Rejection::new(binding, 400, text).with(&format!(
+                    "failed.__texts({})",
+                    zirk_string_literal(&binding.label)
+                ))
+            ))
+        })
+        .collect::<String>();
+    if places.is_empty() {
+        return None;
+    }
+    imports.insert(class_import(context, error)?);
+    Some(format!(
+        "catch {}(failed) {{ mut rejected: HTTPResponse? = null; {places}if rejected == null {{ throw failed; }} response = rejected; }}",
+        error.name
+    ))
 }
 
 /// Adds the errors that choose their own answer to `errors`, orders them so
@@ -2514,7 +2636,7 @@ fn handler_body(
         }
         body.push_str(&format!(
             "try {{ {} }}{}",
-            route.answer.statement("response =", &call),
+            answer_of_call(route, &call),
             catches(&route.errors, route.has_unmapped_error, "response =")
         ));
     } else if closes_request {
@@ -2533,6 +2655,15 @@ fn handler_body(
     body
 }
 
+/// Calls a handler that can throw and keeps its answer in `response`.
+fn answer_of_call(route: &ResolvedRoute<'_>, call: &str) -> String {
+    let statement = route.answer.statement("response =", call);
+    match &route.rejects {
+        Some(rejects) => format!("try {{ {statement} }} {rejects}"),
+        None => statement,
+    }
+}
+
 /// Calls the handler, whose parameters were already read, and returns its
 /// answer.
 fn call_body(route: &ResolvedRoute<'_>) -> String {
@@ -2542,7 +2673,7 @@ fn call_body(route: &ResolvedRoute<'_>) -> String {
     }
     format!(
         "mut response: HTTPResponse = {INTERNAL_ERROR}; try {{ {} }}{} return response;",
-        route.answer.statement("response =", &call),
+        answer_of_call(route, &call),
         catches(&route.errors, route.has_unmapped_error, "response =")
     )
 }

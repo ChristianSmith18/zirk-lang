@@ -70,6 +70,7 @@ impl<'a> Scan<'a> {
             too_many_instances: _,
             source_packages,
             requester,
+            declared_permissions,
             observes_liveness,
             project_globals,
             closures,
@@ -93,6 +94,7 @@ impl<'a> Scan<'a> {
             externs,
         } = self.module;
         self.read(&(source_packages, requester, observes_liveness));
+        self.read(declared_permissions);
         self.read(&(project_globals, closures, objects, contracts, values));
         self.read(&(enums, union_types, pointer_types, channel_types));
         self.read(&(mutex_types, weak_types, native_slice_types));

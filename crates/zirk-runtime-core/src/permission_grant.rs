@@ -476,6 +476,69 @@ fn hex_digit(value: u8) -> Option<u8> {
     }
 }
 
+/// The resource a `native.call` consent names: the package's native code as a
+/// whole, since a call cannot be confined to less.
+pub const NATIVE_RESOURCE: &str = "native functions";
+
+/// What the resource of `capability` has to be, for the capabilities whose
+/// resources can be written by hand without reaching the host. `None` when
+/// `resource` is written that way.
+#[cfg(feature = "native-http")]
+pub fn resource_problem(capability: &str, resource: &str) -> Option<&'static str> {
+    use crate::network_policy::{NetworkOrigin, parse_multicast_resource, validate_local_endpoint};
+    let socket = |text: &str| {
+        text.parse::<std::net::SocketAddr>()
+            .ok()
+            .filter(|address| address.to_string() == text)
+    };
+    let (right, form) = match capability {
+        "network.connect" => (
+            NetworkOrigin::parse(resource).is_ok(),
+            "an origin such as `https://example.com:443`",
+        ),
+        "network.listen" | "network.udp.listen" => (
+            socket(resource).is_some(),
+            "an address and a port such as `127.0.0.1:8080`",
+        ),
+        "network.udp.send" => (
+            if let Some(group) = resource.strip_prefix("udp-multicast://") {
+                parse_multicast_resource(group).is_some()
+            } else {
+                resource
+                    .strip_prefix("udp://")
+                    .and_then(socket)
+                    .is_some_and(|address| address.port() != 0)
+            },
+            "a destination such as `udp://127.0.0.1:9000`",
+        ),
+        "network.local.connect" | "network.local.listen" => (
+            validate_local_endpoint(resource).is_ok(),
+            "the endpoint of a local socket",
+        ),
+        "network.inspect_interfaces" => (resource == "network interfaces", "`network interfaces`"),
+        "environment.read" | "secrets.read" => (
+            crate::environment::validate_name(resource).is_ok(),
+            "the name of a variable such as `PORT`",
+        ),
+        "environment.list_names" => (
+            resource == "all environment names",
+            "`all environment names`",
+        ),
+        "native.call" => (resource == NATIVE_RESOURCE, "`native functions`"),
+        _ => (false, "nothing: it cannot be named before it is used"),
+    };
+    (!right).then_some(form)
+}
+
+/// One resource that a manifest names, so that the program asks for it when it
+/// starts. It grants nothing.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DeclaredPermission {
+    pub requester: String,
+    pub capability: String,
+    pub resource: String,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

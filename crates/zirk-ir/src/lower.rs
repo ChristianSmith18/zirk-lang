@@ -406,7 +406,10 @@ fn lower_reporting(program: &ast::Program, checked: &CheckedProgram, report: boo
                     .map(|field| ObjectField {
                         name: field.name.clone(),
                         ty: ir_type(field.ty, instance_base, enum_instance_base, checked),
-                        unlisted: field.visibility != ast::Visibility::Public,
+                        unlisted: field.visibility != ast::Visibility::Public
+                            || field.input_only
+                            || field.unwritten,
+                        json_name: field.json_name.clone(),
                     })
                     .collect(),
                 // Ordered by index, which is what makes the table of a
@@ -503,6 +506,7 @@ fn lower_reporting(program: &ast::Program, checked: &CheckedProgram, report: boo
                 name: "text".into(),
                 ty: IrType::String,
                 unlisted: false,
+                json_name: None,
             }],
             methods: Vec::new(),
             contracts: vec![ContractTable {
@@ -532,6 +536,7 @@ fn lower_reporting(program: &ast::Program, checked: &CheckedProgram, report: boo
                     name: format!("_{index}"),
                     ty: ir_type(ty, instance_base, enum_instance_base, checked),
                     unlisted: false,
+                    json_name: None,
                 })
                 .collect(),
         });
@@ -583,6 +588,7 @@ fn lower_reporting(program: &ast::Program, checked: &CheckedProgram, report: boo
                         name: field.name.clone(),
                         ty: ir_type(field.ty, instance_base, enum_instance_base, checked),
                         unlisted: false,
+                        json_name: None,
                     });
                 }
                 variants.push(indices);
@@ -6016,7 +6022,7 @@ fn surface_name(interned: &str) -> &str {
 }
 
 /// The fields the default text of a class lists: its `public` ones, inherited
-/// ones included. The hidden reference of an inner class to its `outer` object
+/// ones included, without those that are only read. The hidden reference of an inner class to its `outer` object
 /// is not one.
 fn listed_fields(class: &zirk_sema::ClassType) -> Vec<(u32, String, zirk_sema::Type)> {
     class
@@ -6025,6 +6031,7 @@ fn listed_fields(class: &zirk_sema::ClassType) -> Vec<(u32, String, zirk_sema::T
         .enumerate()
         .filter(|(_, f)| {
             f.visibility == ast::Visibility::Public
+                && !f.input_only
                 && !(f.is_static || f.name == "outer" && class.enclosing.is_some())
         })
         .map(|(i, f)| (i as u32, f.name.clone(), f.ty))
@@ -47075,6 +47082,7 @@ fn json_tape_op(binding: &str) -> JsonTapeOp {
         "length" => JsonTapeOp::Length,
         "kind" => JsonTapeOp::Kind,
         "text" => JsonTapeOp::Text,
+        "key" => JsonTapeOp::Key,
         "write_new" => JsonTapeOp::WriteNew,
         "write_open" => JsonTapeOp::WriteOpen,
         "write_close" => JsonTapeOp::WriteClose,

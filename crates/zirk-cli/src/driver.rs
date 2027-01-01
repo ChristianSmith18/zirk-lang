@@ -355,6 +355,19 @@ fn finish(
         );
         return Compilation::failed(sink);
     }
+    match declared_permissions(module_roots, project.as_ref()) {
+        Ok(declared) => ir.declared_permissions = declared,
+        Err(error) => {
+            sink.emit(
+                Diagnostic::error(
+                    codes::PACKAGE_RESOLUTION,
+                    "could not read the permissions of a dependency",
+                )
+                .with_cause(error),
+            );
+            return Compilation::failed(sink);
+        }
+    }
     // A package's code is compiled apart, but its `Weak<T>` can observe what
     // the program holds, and the other way around.
     let observes_liveness = ir.observes_reference_lifetime()
@@ -610,6 +623,51 @@ fn finish(
         objects: Vec::new(),
         code: Code::default(),
     }
+}
+
+/// The resources that the application and then its packages name in
+/// `requires`, for the question of the start.
+fn declared_permissions(
+    roots: &crate::modules::ModuleRoots,
+    project: Option<&crate::modules::ProjectContext>,
+) -> Result<Option<String>, String> {
+    use crate::project::{discover, read_manifest};
+    use zirk_runtime_core::permission_grant::{APPLICATION_REQUESTER, DeclaredPermission};
+
+    let mut manifests = Vec::new();
+    if let Some(project) = project {
+        manifests.push((APPLICATION_REQUESTER.to_owned(), project.manifest.clone()));
+    }
+    let packages: std::collections::BTreeMap<_, _> = roots.packages.iter().collect();
+    for (name, directory) in packages {
+        if let Some(path) = discover(directory) {
+            let manifest = read_manifest(&path).map_err(|error| error.to_string())?;
+            if manifest.name == *name {
+                manifests.push((name.clone(), manifest));
+            }
+        }
+    }
+    let declared: Vec<_> = manifests
+        .iter()
+        .flat_map(|(requester, manifest)| {
+            manifest
+                .resources
+                .iter()
+                .flat_map(move |(capability, resources)| {
+                    resources.iter().map(move |resource| DeclaredPermission {
+                        requester: requester.clone(),
+                        capability: capability.as_str().to_owned(),
+                        resource: resource.clone(),
+                    })
+                })
+        })
+        .collect();
+    if declared.is_empty() {
+        return Ok(None);
+    }
+    serde_json::to_string(&declared)
+        .map(Some)
+        .map_err(|error| error.to_string())
 }
 
 /// The file name of the program of the project called `name`. A project can

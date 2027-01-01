@@ -591,6 +591,7 @@ fn check_isolated_source(
             .extend(package_program.decorator_syntax_spans);
         program.json_requests.extend(package_program.json_requests);
         program.named_calls.extend(package_program.named_calls);
+        program.data_options.extend(package_program.data_options);
         program.type_aliases.extend(package_program.type_aliases);
         program.externs.extend(package_program.externs);
     }
@@ -631,6 +632,15 @@ fn check_isolated_source(
         program.classes.extend(standard_package.classes);
         program.contracts.extend(standard_package.contracts);
         program.type_aliases.extend(standard_package.type_aliases);
+        program
+            .decorator_declarations
+            .extend(standard_package.decorator_declarations);
+        program
+            .decorator_syntax_spans
+            .extend(standard_package.decorator_syntax_spans);
+        program.json_requests.extend(standard_package.json_requests);
+        program.named_calls.extend(standard_package.named_calls);
+        program.data_options.extend(standard_package.data_options);
     }
     for module in &standard_modules {
         program.imports.extend(module.body.imports.iter().cloned());
@@ -645,6 +655,21 @@ fn check_isolated_source(
         program
             .type_aliases
             .extend(module.body.type_aliases.iter().cloned());
+        program
+            .decorator_declarations
+            .extend(module.body.decorator_declarations.iter().cloned());
+        program
+            .decorator_syntax_spans
+            .extend(module.body.decorator_syntax_spans.iter().cloned());
+        program
+            .json_requests
+            .extend(module.body.json_requests.iter().cloned());
+        program
+            .named_calls
+            .extend(module.body.named_calls.iter().cloned());
+        program
+            .data_options
+            .extend(module.body.data_options.iter().cloned());
     }
     program.modules.extend(standard_modules);
     if sink.has_errors() {
@@ -1041,7 +1066,10 @@ fn bundled_standard_sources(
         (
             "data",
             bundled_text("data/package.zrk"),
-            vec![("validate", bundled_text("data/validate.zrk"))],
+            vec![
+                ("validate", bundled_text("data/validate.zrk")),
+                ("transform", bundled_text("data/transform.zrk")),
+            ],
         ),
         (
             "environment",

@@ -1447,6 +1447,7 @@ mod tests {
                     name: format!("field_{index}"),
                     ty: IrType::Int(IntWidth::I32),
                     unlisted: false,
+                    json_name: None,
                 })
                 .collect(),
         };
@@ -1500,6 +1501,7 @@ mod tests {
                     name: format!("field_{index}"),
                     ty: IrType::Int(IntWidth::I32),
                     unlisted: false,
+                    json_name: None,
                 })
                 .collect(),
         };

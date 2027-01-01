@@ -12,8 +12,8 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use zirk_runtime_core::display::{
-    CONCEALED_FIELD_TAG, DYNAMIC_FIELD_TAG, LIST_ELEMENT_BOXED, LIST_ELEMENT_UNKNOWN,
-    NULLABLE_POINTER_FIELD_BIT, REDACTED, UNLISTED_FIELD_BIT,
+    CONCEALED_FIELD_TAG, DYNAMIC_FIELD_TAG, JSON_NAME_SHIFT, LIST_ELEMENT_BOXED,
+    LIST_ELEMENT_UNKNOWN, NULLABLE_POINTER_FIELD_BIT, REDACTED, UNLISTED_FIELD_BIT,
 };
 
 use zirk_runtime_core::json_text::MAX_VALUES as JSON_VALUES;
@@ -363,8 +363,9 @@ struct DescriptorField {
     tag: u32,
     reference_offsets: *const usize,
     reference_count: usize,
-    /// Whether the JSON of the object writes it.
+    /// Whether the JSON of the object writes it, and its name there.
     listed: bool,
+    json_name: &'static str,
     /// Whether the object keeps it as [`NULLABLE_POINTER_FIELD_BIT`] says.
     nullable_pointer: bool,
 }
@@ -425,16 +426,27 @@ impl Iterator for DeclaredFields {
         // SAFETY: `declared_fields` counted `left` entries from here, and a
         // descriptor lives as long as the program.
         unsafe {
-            let name = match *entry.add(1) {
-                0 => &[],
-                length => std::slice::from_raw_parts(*entry as *const u8, length),
+            let lengths = *entry.add(1) as u64;
+            let length = lengths as u32 as usize;
+            let text = |from: usize, length: usize| match length {
+                0 => "",
+                _ => std::str::from_utf8(std::slice::from_raw_parts(
+                    (*entry as *const u8).add(from),
+                    length,
+                ))
+                .unwrap_or_default(),
             };
+            let name = text(0, length);
             let word = *entry.add(4) as u64;
             let reference_count = *entry.add(5);
             self.entry = entry.add(6 + reference_count);
             Some((
-                std::str::from_utf8(name).unwrap_or_default(),
+                name,
                 DescriptorField {
+                    json_name: match (lengths >> JSON_NAME_SHIFT) as usize {
+                        0 => name,
+                        renamed => text(length, renamed),
+                    },
                     offset: *entry.add(2),
                     size: *entry.add(3),
                     tag: word as u32,

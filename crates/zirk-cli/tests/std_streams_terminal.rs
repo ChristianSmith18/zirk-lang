@@ -868,3 +868,193 @@ fn an_answer_to_a_program_started_directly_counts_until_it_ends() {
     let text = String::from_utf8_lossy(&output.stdout);
     assert!(text.contains("ZIRK_DIRECT_A denied"), "{text}");
 }
+
+const NAMED: &str = r#"
+import { describe } from plain;
+import { Env } from std.environment;
+import { stdout } from std.io;
+import { File } from std.fs;
+import { Path } from std.path;
+
+fn show(name: String): Void {
+    match Env.get(name) {
+        Ok(value) => stdout.println(name + " is " + value);
+        Error(_) => stdout.println(name + " denied");
+    }
+}
+
+fn main(): Void {
+    stdout.println("started");
+    show("ZIRK_NAMED_A");
+    show("ZIRK_NAMED_B");
+    match File.read_text(Path("config.txt"), 64) {
+        Ok(text) => stdout.println("file is " + text);
+        Error(_) => stdout.println("file denied");
+    }
+    stdout.println(describe("ZIRK_NAMED_B"));
+    stdout.println(describe("ZIRK_NAMED_A"));
+    stdout.println("done");
+}
+
+main();
+"#;
+
+/// The resources that the manifests name are asked for together, before the
+/// program prints anything.
+#[test]
+fn the_named_resources_are_asked_for_once_at_the_start() {
+    let directory = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("streams_named");
+    let _ = std::fs::remove_dir_all(&directory);
+    let (root, plain, home) = (
+        directory.join("app"),
+        directory.join("plain"),
+        directory.join("home"),
+    );
+    for folder in [&root.join("src"), &plain.join("src"), &home] {
+        std::fs::create_dir_all(folder).unwrap();
+    }
+    let manifest = "project { name: \"shop\"; version: \"0.1.0\"; type: application; }\n\
+         dependencies { plain: { from: \"path:../plain\"; } }\n\
+         requires {\n    environment.read: \"ZIRK_NAMED_A\";\n    \
+         environment.read: \"ZIRK_NAMED_B\";\n    filesystem.read: \"config.txt\";\n}\n";
+    for (path, text) in [
+        (root.join(".zkinit"), manifest),
+        (root.join("src/main.zrk"), NAMED),
+        (root.join("config.txt"), "blue"),
+        (
+            plain.join(".zkinit"),
+            "project { name: \"plain\"; version: \"0.1.0\"; type: package; }\n\
+             requires { environment.read: \"ZIRK_NAMED_B\"; }\n",
+        ),
+        (
+            plain.join("src/package.zrk"),
+            "import { Env } from std.environment;\n\
+             share fn describe(name: String): String {\n    return match Env.get(name) {\n        \
+             Ok(value) => \"plain read \" + value;\n        \
+             Error(_) => \"plain denied\";\n    };\n}\n",
+        ),
+    ] {
+        std::fs::write(path, text).unwrap();
+    }
+    let zirk = |arguments: &[&str]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_zirk"));
+        command
+            .args(arguments)
+            .current_dir(&root)
+            .env("HOME", &home)
+            .env("ZIRK_NAMED_A", "one")
+            .env("ZIRK_NAMED_B", "two");
+        command
+    };
+    let installed = zirk(&["install"]).output().unwrap();
+    assert!(
+        installed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&installed.stderr)
+    );
+    let run = |mut command: Command, pty: &mut Pty, answers: &[&[u8]]| {
+        let stream = || Stdio::from(pty.terminal.try_clone().unwrap());
+        let mut child = command
+            .stdin(stream())
+            .stdout(stream())
+            .stderr(stream())
+            .spawn()
+            .unwrap();
+        let output = Transcript::default();
+        output.follow(pty.master.try_clone().unwrap());
+        for (index, answer) in answers.iter().enumerate() {
+            let deadline = Instant::now() + LIMIT;
+            while output.text().matches("[y/N]").count() <= index {
+                assert!(Instant::now() < deadline, "{}", output.text());
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            pty.send(answer);
+        }
+        let text = output.wait_for("done");
+        assert!(wait(&mut child).success());
+        text
+    };
+    let file = root.canonicalize().unwrap().join("config.txt");
+    let question = format!(
+        "    filesystem.read: {}\n    environment.read: ZIRK_NAMED_A\n    \
+         environment.read: ZIRK_NAMED_B\n",
+        file.display()
+    );
+
+    // No: nothing is saved and nothing is asked again, but for what was not
+    // named.
+    let mut pty = Pty::open();
+    let text = run(zirk(&["run", "."]), &mut pty, &[b"n\n", b"n\n"]);
+    assert!(text.contains(&question), "{text}");
+    assert!(
+        text.contains("Allow these 4 exact operations? [y/N] "),
+        "{text}"
+    );
+    assert!(text.find("[y/N]") < text.find("started"), "{text}");
+    for denied in [
+        "ZIRK_NAMED_A denied",
+        "ZIRK_NAMED_B denied",
+        "file denied",
+        "plain denied",
+    ] {
+        assert!(text.contains(denied), "{text}");
+    }
+    assert_eq!(text.matches("[y/N]").count(), 2, "{text}");
+
+    // Yes: each requester gets what it named. The package did not name the
+    // variable of the application, so it has its own question.
+    let mut pty = Pty::open();
+    let text = run(zirk(&["run", "."]), &mut pty, &[b"y\n", b"n\n"]);
+    assert!(
+        text.contains("Allow these 4 exact operations? [y/N] "),
+        "{text}"
+    );
+    for read in [
+        "ZIRK_NAMED_A is one",
+        "ZIRK_NAMED_B is two",
+        "file is blue",
+        "plain read two",
+        "plain denied",
+    ] {
+        assert!(text.contains(read), "{text}");
+    }
+    assert_eq!(
+        std::fs::read_to_string(root.join(".zkinit")).unwrap(),
+        manifest
+    );
+
+    // Approved: no question at the start.
+    let mut pty = Pty::open();
+    let text = run(zirk(&["run", "."]), &mut pty, &[b"n\n"]);
+    assert!(text.find("started") < text.find("[y/N]"), "{text}");
+    assert_eq!(text.matches("[y/N]").count(), 1, "{text}");
+
+    // A compiled program asks for the same until it ends. Its relative paths
+    // start at the current directory.
+    let built = zirk(&["build", "."]).output().unwrap();
+    assert!(built.status.success());
+    let mut command = Command::new(root.join("build/shop"));
+    command
+        .current_dir(&root)
+        .env("HOME", &home)
+        .env("ZIRK_NAMED_A", "one")
+        .env("ZIRK_NAMED_B", "two");
+    let mut pty = Pty::open();
+    let text = run(command, &mut pty, &[b"y\n", b"n\n"]);
+    assert!(
+        text.contains("Allow these 4 exact operations until the program ends? [y/N] "),
+        "{text}"
+    );
+    assert!(text.contains(&question), "{text}");
+    assert!(text.contains("file is blue"), "{text}");
+
+    // Nobody to ask.
+    let output = Command::new(root.join("build/shop"))
+        .current_dir(&root)
+        .env("HOME", &home)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(text.contains("ZIRK_NAMED_A denied"), "{text}");
+}

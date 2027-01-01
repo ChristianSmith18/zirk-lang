@@ -18,7 +18,7 @@ share class ValidationIssue {
         mut at: UInt64 = first;
         while at < issues.length {
             inmut issue = issues[at];
-            inmut separator: String = issue.path.starts_with("[") ? "" : ".";
+            inmut separator: String = issue.path.length == 0 || issue.path.starts_with("[") ? "" : ".";
             issues[at] = ValidationIssue(path + separator + issue.path, issue.rule, issue.message);
             at += 1;
         }
@@ -55,13 +55,33 @@ share class ValidationIssue {
             }
         }
     }
+
+    // Gives the fields the names that they have in a document, in the issues
+    // from the position `first`.
+    static __renamed(issues: List<ValidationIssue>, first: UInt64, fields: List<String>, names: List<String>): Void {
+        mut at: UInt64 = first;
+        while at < issues.length {
+            inmut issue = issues[at];
+            inmut field: String = issue.path.split(".")[0].split("[")[0];
+            mut index: UInt64 = 0;
+            while index < fields.length {
+                if fields[index] == field {
+                    inmut rest: String = issue.path.substring(field.length, issue.path.length);
+                    issues[at] = ValidationIssue(names[index] + rest, issue.rule, issue.message);
+                }
+                index += 1;
+            }
+            at += 1;
+        }
+    }
 }
 
 fn describe_issues(issues: List<ValidationIssue>): String {
     mut text: String = "";
     for issue in issues {
         if text.length > 0 { text = text + "; "; }
-        text = text + issue.path + " " + issue.message;
+        if issue.path.length > 0 { text = text + issue.path + " "; }
+        text = text + issue.message;
     }
     return text;
 }
@@ -80,6 +100,33 @@ share class ValidationError extends InvalidArgumentError {
 
     #override
     code(): String { return "E_VALIDATION"; }
+}
+
+// A parameter does not follow its rules. The route of a server whose handler
+// has that parameter rejects the request with it.
+share class ParameterError extends ValidationError {
+    private inmut place: String;
+
+    construct(found: List<ValidationIssue>, place: String) {
+        super(found);
+        this.place = place;
+    }
+
+    // Which parameter it is, for the generated routes.
+    __place(): String { return this.place; }
+
+    // Each issue as `_reject` of a request takes them: its path in the value,
+    // its rule and its message.
+    __texts(name: String): List<String> {
+        mut texts: List<String> = List();
+        for issue in this.issues() {
+            inmut path = issue.path;
+            texts.add(path.starts_with(name) ? path.substring(name.length, path.length) : path);
+            texts.add(issue.rule);
+            texts.add(issue.message);
+        }
+        return texts;
+    }
 }
 
 // A JSON document has the fields of a class, and their values do not follow
@@ -108,3 +155,462 @@ share class JsonValidationError extends JsonIssuesError {
     #override
     code(): String { return "E_VALIDATION"; }
 }
+
+// The value has at least `min` and at most `max` characters, or elements.
+share fn dec Length(min: Int32, max: Int32 = -1, message: String = "", each: Boolean = false) {
+    attribute(target) {
+        match target.transform {
+            Augment(builder) => { if max < 0 { builder.require_that("text|list|set|map", "$value.length >= $0", "must have a length of at least $0", message, each, min); } else { builder.require_that("text|list|set|map", "$value.length >= $0 && $value.length <= $1", "must have a length between $0 and $1", message, each, min, max); } }
+            _ => { }
+        }
+    }
+    parameter(target) {
+        match target.transform {
+            Augment(builder) => { if max < 0 { builder.require_that("text|list|set|map", "$value.length >= $0", "must have a length of at least $0", message, each, min); } else { builder.require_that("text|list|set|map", "$value.length >= $0 && $value.length <= $1", "must have a length between $0 and $1", message, each, min, max); } }
+            _ => { }
+        }
+    }
+}
+
+// The value has at least one character, or one element.
+share fn dec NotEmpty(message: String = "", each: Boolean = false) {
+    attribute(target) {
+        match target.transform {
+            Augment(builder) => { builder.require_that("text|list|set|map", "$value.length > 0", "must not be empty", message, each); }
+            _ => { }
+        }
+    }
+    parameter(target) {
+        match target.transform {
+            Augment(builder) => { builder.require_that("text|list|set|map", "$value.length > 0", "must not be empty", message, each); }
+            _ => { }
+        }
+    }
+}
+
+// The number is `minimum` or more.
+share fn dec Min(minimum: Dynamic, message: String = "", each: Boolean = false) {
+    attribute(target) {
+        match target.transform {
+            Augment(builder) => { builder.require_that("=integer|float|decimal", "$value >= $0", "must be at least $0", message, each, minimum); }
+            _ => { }
+        }
+    }
+    parameter(target) {
+        match target.transform {
+            Augment(builder) => { builder.require_that("=integer|float|decimal", "$value >= $0", "must be at least $0", message, each, minimum); }
+            _ => { }
+        }
+    }
+}
+
+// The number is `maximum` or less.
+share fn dec Max(maximum: Dynamic, message: String = "", each: Boolean = false) {
+    attribute(target) {
+        match target.transform {
+            Augment(builder) => { builder.require_that("=integer|float|decimal", "$value <= $0", "must be at most $0", message, each, maximum); }
+            _ => { }
+        }
+    }
+    parameter(target) {
+        match target.transform {
+            Augment(builder) => { builder.require_that("=integer|float|decimal", "$value <= $0", "must be at most $0", message, each, maximum); }
+            _ => { }
+        }
+    }
+}
+
+// The number is more than zero.
+share fn dec Positive(message: String = "", each: Boolean = false) {
+    attribute(target) {
+        match target.transform {
+            Augment(builder) => { builder.require_that("integer|float|decimal", "$value > 0", "must be positive", message, each); }
+            _ => { }
+        }
+    }
+    parameter(target) {
+        match target.transform {
+            Augment(builder) => { builder.require_that("integer|float|decimal", "$value > 0", "must be positive", message, each); }
+            _ => { }
+        }
+    }
+}
+
+// The number is less than zero.
+share fn dec Negative(message: String = "", each: Boolean = false) {
+    attribute(target) {
+        match target.transform {
+            Augment(builder) => { builder.require_that("integer|float|decimal", "$value < 0", "must be negative", message, each); }
+            _ => { }
+        }
+    }
+    parameter(target) {
+        match target.transform {
+            Augment(builder) => { builder.require_that("integer|float|decimal", "$value < 0", "must be negative", message, each); }
+            _ => { }
+        }
+    }
+}
+
+// The number is a multiple of `factor`, which cannot be zero. It is not for
+// binary floats, whose remainder is not exact.
+share fn dec MultipleOf(factor: Dynamic, message: String = "", each: Boolean = false) {
+    attribute(target) {
+        match target.transform {
+            Augment(builder) => { builder.require_that("=integer|decimal", "$value % $0 == 0", "must be a multiple of $0", message, each, factor); }
+            _ => { }
+        }
+    }
+    parameter(target) {
+        match target.transform {
+            Augment(builder) => { builder.require_that("=integer|decimal", "$value % $0 == 0", "must be a multiple of $0", message, each, factor); }
+            _ => { }
+        }
+    }
+}
+
+// The date is before now.
+share fn dec Past(message: String = "", each: Boolean = false) {
+    attribute(target) {
+        match target.transform {
+            Augment(builder) => { builder.require_that("date|datetime|instant", "$value < $now", "must be in the past", message, each); }
+            _ => { }
+        }
+    }
+    parameter(target) {
+        match target.transform {
+            Augment(builder) => { builder.require_that("date|datetime|instant", "$value < $now", "must be in the past", message, each); }
+            _ => { }
+        }
+    }
+}
+
+// The date is after now.
+share fn dec Future(message: String = "", each: Boolean = false) {
+    attribute(target) {
+        match target.transform {
+            Augment(builder) => { builder.require_that("date|datetime|instant", "$value > $now", "must be in the future", message, each); }
+            _ => { }
+        }
+    }
+    parameter(target) {
+        match target.transform {
+            Augment(builder) => { builder.require_that("date|datetime|instant", "$value > $now", "must be in the future", message, each); }
+            _ => { }
+        }
+    }
+}
+
+// The value is one of these.
+share fn dec OneOf(...values: Dynamic, message: String = "", each: Boolean = false) {
+    attribute(target) {
+        match target.transform {
+            Augment(builder) => { builder.require_that("=text|integer|float|decimal", "$in0", "must be one of: $0", message, each, values); }
+            _ => { }
+        }
+    }
+    parameter(target) {
+        match target.transform {
+            Augment(builder) => { builder.require_that("=text|integer|float|decimal", "$in0", "must be one of: $0", message, each, values); }
+            _ => { }
+        }
+    }
+}
+
+// The value is none of these.
+share fn dec NoneOf(...values: Dynamic, message: String = "", each: Boolean = false) {
+    attribute(target) {
+        match target.transform {
+            Augment(builder) => { builder.require_that("=text|integer|float|decimal", "!($in0)", "must not be one of: $0", message, each, values); }
+            _ => { }
+        }
+    }
+    parameter(target) {
+        match target.transform {
+            Augment(builder) => { builder.require_that("=text|integer|float|decimal", "!($in0)", "must not be one of: $0", message, each, values); }
+            _ => { }
+        }
+    }
+}
+
+// The text has this part, or the list this element.
+share fn dec Contains(part: Dynamic, message: String = "", each: Boolean = false) {
+    attribute(target) {
+        match target.transform {
+            Augment(builder) => { builder.require_that("=text|list|set", "$value.contains($0)", "must contain $0", message, each, part); }
+            _ => { }
+        }
+    }
+    parameter(target) {
+        match target.transform {
+            Augment(builder) => { builder.require_that("=text|list|set", "$value.contains($0)", "must contain $0", message, each, part); }
+            _ => { }
+        }
+    }
+}
+
+// The text does not have this part, or the list this element.
+share fn dec NotContains(part: Dynamic, message: String = "", each: Boolean = false) {
+    attribute(target) {
+        match target.transform {
+            Augment(builder) => { builder.require_that("=text|list|set", "!$value.contains($0)", "must not contain $0", message, each, part); }
+            _ => { }
+        }
+    }
+    parameter(target) {
+        match target.transform {
+            Augment(builder) => { builder.require_that("=text|list|set", "!$value.contains($0)", "must not contain $0", message, each, part); }
+            _ => { }
+        }
+    }
+}
+
+// No element of the list is repeated.
+share fn dec Unique(message: String = "", each: Boolean = false) {
+    attribute(target) {
+        match target.transform {
+            Augment(builder) => { builder.require_that("list", "$unique", "must not have repeated elements", message, each); }
+            _ => { }
+        }
+    }
+    parameter(target) {
+        match target.transform {
+            Augment(builder) => { builder.require_that("list", "$unique", "must not have repeated elements", message, each); }
+            _ => { }
+        }
+    }
+}
+
+// The whole text follows this regular expression.
+share fn dec Matches(pattern: String, message: String = "", each: Boolean = false) {
+    attribute(target) {
+        match target.transform {
+            Augment(builder) => { builder.require_that("text", "$re0.matches($value)", "must match $0", message, each, pattern); }
+            _ => { }
+        }
+    }
+    parameter(target) {
+        match target.transform {
+            Augment(builder) => { builder.require_that("text", "$re0.matches($value)", "must match $0", message, each, pattern); }
+            _ => { }
+        }
+    }
+}
+
+// The text has only letters, of any language.
+share fn dec Alpha(message: String = "", each: Boolean = false) {
+    attribute(target) {
+        match target.transform {
+            Augment(builder) => { builder.require_that("text", "re'^(?:[\\p\{L\}\\p\{M\}]+)$'.matches($value)", "must have only letters", message, each); }
+            _ => { }
+        }
+    }
+    parameter(target) {
+        match target.transform {
+            Augment(builder) => { builder.require_that("text", "re'^(?:[\\p\{L\}\\p\{M\}]+)$'.matches($value)", "must have only letters", message, each); }
+            _ => { }
+        }
+    }
+}
+
+// The text has only letters, of any language, and digits.
+share fn dec Alphanumeric(message: String = "", each: Boolean = false) {
+    attribute(target) {
+        match target.transform {
+            Augment(builder) => { builder.require_that("text", "re'^(?:[\\p\{L\}\\p\{M\}\\p\{Nd\}]+)$'.matches($value)", "must have only letters and digits", message, each); }
+            _ => { }
+        }
+    }
+    parameter(target) {
+        match target.transform {
+            Augment(builder) => { builder.require_that("text", "re'^(?:[\\p\{L\}\\p\{M\}\\p\{Nd\}]+)$'.matches($value)", "must have only letters and digits", message, each); }
+            _ => { }
+        }
+    }
+}
+
+// The text has only ASCII characters.
+share fn dec Ascii(message: String = "", each: Boolean = false) {
+    attribute(target) {
+        match target.transform {
+            Augment(builder) => { builder.require_that("text", "re'^(?:[\\x00-\\x7F]+)$'.matches($value)", "must have only ASCII characters", message, each); }
+            _ => { }
+        }
+    }
+    parameter(target) {
+        match target.transform {
+            Augment(builder) => { builder.require_that("text", "re'^(?:[\\x00-\\x7F]+)$'.matches($value)", "must have only ASCII characters", message, each); }
+            _ => { }
+        }
+    }
+}
+
+// The text is an email address.
+share fn dec Email(message: String = "", each: Boolean = false) {
+    attribute(target) {
+        match target.transform {
+            Augment(builder) => { builder.require_that("text", "$value.length <= 254 && re'^(?:[A-Za-z0-9!#$%&\\x27*+/=?^_`\{|\}~-]+(?:\\.[A-Za-z0-9!#$%&\\x27*+/=?^_`\{|\}~-]+)*@[A-Za-z0-9](?:[A-Za-z0-9-]\{0,61\}[A-Za-z0-9])?(?:\\.[A-Za-z0-9](?:[A-Za-z0-9-]\{0,61\}[A-Za-z0-9])?)+)$'.matches($value)", "must be an email address", message, each); }
+            _ => { }
+        }
+    }
+    parameter(target) {
+        match target.transform {
+            Augment(builder) => { builder.require_that("text", "$value.length <= 254 && re'^(?:[A-Za-z0-9!#$%&\\x27*+/=?^_`\{|\}~-]+(?:\\.[A-Za-z0-9!#$%&\\x27*+/=?^_`\{|\}~-]+)*@[A-Za-z0-9](?:[A-Za-z0-9-]\{0,61\}[A-Za-z0-9])?(?:\\.[A-Za-z0-9](?:[A-Za-z0-9-]\{0,61\}[A-Za-z0-9])?)+)$'.matches($value)", "must be an email address", message, each); }
+            _ => { }
+        }
+    }
+}
+
+// The text is an `http` or `https` address.
+share fn dec Url(message: String = "", each: Boolean = false) {
+    attribute(target) {
+        match target.transform {
+            Augment(builder) => { builder.require_that("text", "re'^(?:https?://(?:[A-Za-z0-9](?:[A-Za-z0-9-]\{0,61\}[A-Za-z0-9])?(?:\\.[A-Za-z0-9](?:[A-Za-z0-9-]\{0,61\}[A-Za-z0-9])?)*|\\[[0-9A-Fa-f:.]+\\])(?::[0-9]\{1,5\})?(?:[/?#][^\\s]*)?)$'.matches($value)", "must be a web address", message, each); }
+            _ => { }
+        }
+    }
+    parameter(target) {
+        match target.transform {
+            Augment(builder) => { builder.require_that("text", "re'^(?:https?://(?:[A-Za-z0-9](?:[A-Za-z0-9-]\{0,61\}[A-Za-z0-9])?(?:\\.[A-Za-z0-9](?:[A-Za-z0-9-]\{0,61\}[A-Za-z0-9])?)*|\\[[0-9A-Fa-f:.]+\\])(?::[0-9]\{1,5\})?(?:[/?#][^\\s]*)?)$'.matches($value)", "must be a web address", message, each); }
+            _ => { }
+        }
+    }
+}
+
+// The text is a UUID.
+share fn dec Uuid(message: String = "", each: Boolean = false) {
+    attribute(target) {
+        match target.transform {
+            Augment(builder) => { builder.require_that("text", "re'^(?:[0-9A-Fa-f]\{8\}-[0-9A-Fa-f]\{4\}-[0-9A-Fa-f]\{4\}-[0-9A-Fa-f]\{4\}-[0-9A-Fa-f]\{12\})$'.matches($value)", "must be a UUID", message, each); }
+            _ => { }
+        }
+    }
+    parameter(target) {
+        match target.transform {
+            Augment(builder) => { builder.require_that("text", "re'^(?:[0-9A-Fa-f]\{8\}-[0-9A-Fa-f]\{4\}-[0-9A-Fa-f]\{4\}-[0-9A-Fa-f]\{4\}-[0-9A-Fa-f]\{12\})$'.matches($value)", "must be a UUID", message, each); }
+            _ => { }
+        }
+    }
+}
+
+// The text is an IP address, of version 4 or 6.
+share fn dec Ip(message: String = "", each: Boolean = false) {
+    attribute(target) {
+        match target.transform {
+            Augment(builder) => { builder.require_that("text", "re'^(?:(?:(?:25[0-5]|2[0-4][0-9]|1[0-9]\{2\}|[1-9]?[0-9])\\.)\{3\}(?:25[0-5]|2[0-4][0-9]|1[0-9]\{2\}|[1-9]?[0-9])|(?:[0-9A-Fa-f]\{1,4\}:)\{7\}[0-9A-Fa-f]\{1,4\}|(?:[0-9A-Fa-f]\{1,4\}:)\{1,7\}:|(?:[0-9A-Fa-f]\{1,4\}:)\{1,6\}:[0-9A-Fa-f]\{1,4\}|(?:[0-9A-Fa-f]\{1,4\}:)\{1,5\}(?::[0-9A-Fa-f]\{1,4\})\{1,2\}|(?:[0-9A-Fa-f]\{1,4\}:)\{1,4\}(?::[0-9A-Fa-f]\{1,4\})\{1,3\}|(?:[0-9A-Fa-f]\{1,4\}:)\{1,3\}(?::[0-9A-Fa-f]\{1,4\})\{1,4\}|(?:[0-9A-Fa-f]\{1,4\}:)\{1,2\}(?::[0-9A-Fa-f]\{1,4\})\{1,5\}|(?:[0-9A-Fa-f]\{1,4\}:)\{1,1\}(?::[0-9A-Fa-f]\{1,4\})\{1,6\}|:(?::[0-9A-Fa-f]\{1,4\})\{1,7\}|::|(?:[0-9A-Fa-f]\{1,4\}:)\{6\}(?:(?:25[0-5]|2[0-4][0-9]|1[0-9]\{2\}|[1-9]?[0-9])\\.)\{3\}(?:25[0-5]|2[0-4][0-9]|1[0-9]\{2\}|[1-9]?[0-9])|::(?:[0-9A-Fa-f]\{1,4\}:)\{0,5\}(?:(?:25[0-5]|2[0-4][0-9]|1[0-9]\{2\}|[1-9]?[0-9])\\.)\{3\}(?:25[0-5]|2[0-4][0-9]|1[0-9]\{2\}|[1-9]?[0-9])|(?:[0-9A-Fa-f]\{1,4\}:)\{1,4\}(?::[0-9A-Fa-f]\{1,4\})\{0,1\}:(?:(?:25[0-5]|2[0-4][0-9]|1[0-9]\{2\}|[1-9]?[0-9])\\.)\{3\}(?:25[0-5]|2[0-4][0-9]|1[0-9]\{2\}|[1-9]?[0-9])|(?:[0-9A-Fa-f]\{1,4\}:)\{1,3\}(?::[0-9A-Fa-f]\{1,4\})\{0,2\}:(?:(?:25[0-5]|2[0-4][0-9]|1[0-9]\{2\}|[1-9]?[0-9])\\.)\{3\}(?:25[0-5]|2[0-4][0-9]|1[0-9]\{2\}|[1-9]?[0-9])|(?:[0-9A-Fa-f]\{1,4\}:)\{1,2\}(?::[0-9A-Fa-f]\{1,4\})\{0,3\}:(?:(?:25[0-5]|2[0-4][0-9]|1[0-9]\{2\}|[1-9]?[0-9])\\.)\{3\}(?:25[0-5]|2[0-4][0-9]|1[0-9]\{2\}|[1-9]?[0-9])|(?:[0-9A-Fa-f]\{1,4\}:)\{1,1\}(?::[0-9A-Fa-f]\{1,4\})\{0,4\}:(?:(?:25[0-5]|2[0-4][0-9]|1[0-9]\{2\}|[1-9]?[0-9])\\.)\{3\}(?:25[0-5]|2[0-4][0-9]|1[0-9]\{2\}|[1-9]?[0-9]))$'.matches($value)", "must be an IP address", message, each); }
+            _ => { }
+        }
+    }
+    parameter(target) {
+        match target.transform {
+            Augment(builder) => { builder.require_that("text", "re'^(?:(?:(?:25[0-5]|2[0-4][0-9]|1[0-9]\{2\}|[1-9]?[0-9])\\.)\{3\}(?:25[0-5]|2[0-4][0-9]|1[0-9]\{2\}|[1-9]?[0-9])|(?:[0-9A-Fa-f]\{1,4\}:)\{7\}[0-9A-Fa-f]\{1,4\}|(?:[0-9A-Fa-f]\{1,4\}:)\{1,7\}:|(?:[0-9A-Fa-f]\{1,4\}:)\{1,6\}:[0-9A-Fa-f]\{1,4\}|(?:[0-9A-Fa-f]\{1,4\}:)\{1,5\}(?::[0-9A-Fa-f]\{1,4\})\{1,2\}|(?:[0-9A-Fa-f]\{1,4\}:)\{1,4\}(?::[0-9A-Fa-f]\{1,4\})\{1,3\}|(?:[0-9A-Fa-f]\{1,4\}:)\{1,3\}(?::[0-9A-Fa-f]\{1,4\})\{1,4\}|(?:[0-9A-Fa-f]\{1,4\}:)\{1,2\}(?::[0-9A-Fa-f]\{1,4\})\{1,5\}|(?:[0-9A-Fa-f]\{1,4\}:)\{1,1\}(?::[0-9A-Fa-f]\{1,4\})\{1,6\}|:(?::[0-9A-Fa-f]\{1,4\})\{1,7\}|::|(?:[0-9A-Fa-f]\{1,4\}:)\{6\}(?:(?:25[0-5]|2[0-4][0-9]|1[0-9]\{2\}|[1-9]?[0-9])\\.)\{3\}(?:25[0-5]|2[0-4][0-9]|1[0-9]\{2\}|[1-9]?[0-9])|::(?:[0-9A-Fa-f]\{1,4\}:)\{0,5\}(?:(?:25[0-5]|2[0-4][0-9]|1[0-9]\{2\}|[1-9]?[0-9])\\.)\{3\}(?:25[0-5]|2[0-4][0-9]|1[0-9]\{2\}|[1-9]?[0-9])|(?:[0-9A-Fa-f]\{1,4\}:)\{1,4\}(?::[0-9A-Fa-f]\{1,4\})\{0,1\}:(?:(?:25[0-5]|2[0-4][0-9]|1[0-9]\{2\}|[1-9]?[0-9])\\.)\{3\}(?:25[0-5]|2[0-4][0-9]|1[0-9]\{2\}|[1-9]?[0-9])|(?:[0-9A-Fa-f]\{1,4\}:)\{1,3\}(?::[0-9A-Fa-f]\{1,4\})\{0,2\}:(?:(?:25[0-5]|2[0-4][0-9]|1[0-9]\{2\}|[1-9]?[0-9])\\.)\{3\}(?:25[0-5]|2[0-4][0-9]|1[0-9]\{2\}|[1-9]?[0-9])|(?:[0-9A-Fa-f]\{1,4\}:)\{1,2\}(?::[0-9A-Fa-f]\{1,4\})\{0,3\}:(?:(?:25[0-5]|2[0-4][0-9]|1[0-9]\{2\}|[1-9]?[0-9])\\.)\{3\}(?:25[0-5]|2[0-4][0-9]|1[0-9]\{2\}|[1-9]?[0-9])|(?:[0-9A-Fa-f]\{1,4\}:)\{1,1\}(?::[0-9A-Fa-f]\{1,4\})\{0,4\}:(?:(?:25[0-5]|2[0-4][0-9]|1[0-9]\{2\}|[1-9]?[0-9])\\.)\{3\}(?:25[0-5]|2[0-4][0-9]|1[0-9]\{2\}|[1-9]?[0-9]))$'.matches($value)", "must be an IP address", message, each); }
+            _ => { }
+        }
+    }
+}
+
+// The text is a domain name, such as `example.com`.
+share fn dec Domain(message: String = "", each: Boolean = false) {
+    attribute(target) {
+        match target.transform {
+            Augment(builder) => { builder.require_that("text", "$value.length <= 253 && re'^(?:[A-Za-z0-9](?:[A-Za-z0-9-]\{0,61\}[A-Za-z0-9])?(?:\\.[A-Za-z0-9](?:[A-Za-z0-9-]\{0,61\}[A-Za-z0-9])?)+)$'.matches($value)", "must be a domain name", message, each); }
+            _ => { }
+        }
+    }
+    parameter(target) {
+        match target.transform {
+            Augment(builder) => { builder.require_that("text", "$value.length <= 253 && re'^(?:[A-Za-z0-9](?:[A-Za-z0-9-]\{0,61\}[A-Za-z0-9])?(?:\\.[A-Za-z0-9](?:[A-Za-z0-9-]\{0,61\}[A-Za-z0-9])?)+)$'.matches($value)", "must be a domain name", message, each); }
+            _ => { }
+        }
+    }
+}
+
+// The text is Base64, with its padding.
+share fn dec Base64(message: String = "", each: Boolean = false) {
+    attribute(target) {
+        match target.transform {
+            Augment(builder) => { builder.require_that("text", "$value.length > 0 && re'^(?:(?:[A-Za-z0-9+/]\{4\})*(?:[A-Za-z0-9+/]\{2\}==|[A-Za-z0-9+/]\{3\}=)?)$'.matches($value)", "must be Base64", message, each); }
+            _ => { }
+        }
+    }
+    parameter(target) {
+        match target.transform {
+            Augment(builder) => { builder.require_that("text", "$value.length > 0 && re'^(?:(?:[A-Za-z0-9+/]\{4\})*(?:[A-Za-z0-9+/]\{2\}==|[A-Za-z0-9+/]\{3\}=)?)$'.matches($value)", "must be Base64", message, each); }
+            _ => { }
+        }
+    }
+}
+
+// The text has only hexadecimal digits.
+share fn dec Hex(message: String = "", each: Boolean = false) {
+    attribute(target) {
+        match target.transform {
+            Augment(builder) => { builder.require_that("text", "re'^(?:[0-9A-Fa-f]+)$'.matches($value)", "must have only hexadecimal digits", message, each); }
+            _ => { }
+        }
+    }
+    parameter(target) {
+        match target.transform {
+            Augment(builder) => { builder.require_that("text", "re'^(?:[0-9A-Fa-f]+)$'.matches($value)", "must have only hexadecimal digits", message, each); }
+            _ => { }
+        }
+    }
+}
+
+// The text is a semantic version, such as `1.4.0`.
+share fn dec SemVer(message: String = "", each: Boolean = false) {
+    attribute(target) {
+        match target.transform {
+            Augment(builder) => { builder.require_that("text", "re'^(?:(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)(?:-(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?(?:\\+[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?)$'.matches($value)", "must be a semantic version", message, each); }
+            _ => { }
+        }
+    }
+    parameter(target) {
+        match target.transform {
+            Augment(builder) => { builder.require_that("text", "re'^(?:(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)(?:-(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?(?:\\+[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?)$'.matches($value)", "must be a semantic version", message, each); }
+            _ => { }
+        }
+    }
+}
+
+// What `@Validate` accepts. A rule of its own implements `Validator`.
+share contract ValueRule { }
+
+// A rule that a program writes. `check` returns what is wrong with the value,
+// or null.
+share contract Validator<T> implements ValueRule {
+    check(value: T): String?;
+}
+
+// A class that implements `Validator` checks the value, or the whole object
+// when it is on the class. A null value is not checked.
+share fn dec Validate(rule: Class<ValueRule>, message: String = "", each: Boolean = false) {
+    class(target) {
+        match target.transform {
+            Augment(builder) => { builder.validate_with(rule.name, rule.package_name, message, each); }
+            _ => { }
+        }
+    }
+    attribute(target) {
+        match target.transform {
+            Augment(builder) => { builder.validate_with(rule.name, rule.package_name, message, each); }
+            _ => { }
+        }
+    }
+    parameter(target) {
+        match target.transform {
+            Augment(builder) => { builder.validate_with(rule.name, rule.package_name, message, each); }
+            _ => { }
+        }
+    }
+}
+
+// An object whose class has rules, or holds one that does. The compiler gives
+// it to those classes when a program uses `check`.
+share contract Validated {
+    __issues(): List<ValidationIssue>;
+}
+
+// The rules that an object does not follow now. Creating it and changing its
+// fields check them already, and adding to one of its lists does not.
+share fn check(value: Validated): List<ValidationIssue> { return value.__issues(); }

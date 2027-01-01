@@ -1262,6 +1262,7 @@ mod tests {
                     name: format!("payload{index}"),
                     ty,
                     unlisted: false,
+                    json_name: None,
                 })
                 .collect(),
             variants: vec![vec![0], vec![1]],

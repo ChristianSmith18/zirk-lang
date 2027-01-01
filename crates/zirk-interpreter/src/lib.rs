@@ -10392,7 +10392,9 @@ impl<'module> Interpreter<'module> {
                             .iter()
                             .zip(fields)
                             .filter(|(field, _)| !field.unlisted)
-                            .map(|(field, value)| (&field.name, value))
+                            .map(|(field, value)| {
+                                (field.json_name.as_ref().unwrap_or(&field.name), value)
+                            })
                             .chain(properties.iter().map(|(key, value)| (key, value)))
                             .collect(),
                         HeapEntry::DynamicObject { properties, .. } => {
@@ -10702,6 +10704,13 @@ impl<'module> Interpreter<'module> {
                     .unwrap_or_default()
                     .to_owned();
                 self.allocate_string(text).map(Value::Heap)
+            }
+            Op::Key => {
+                let key = tape
+                    .and_then(|tape| tape.key(node))
+                    .unwrap_or_default()
+                    .to_owned();
+                self.allocate_string(key).map(Value::Heap)
             }
             Op::Fits(width) => {
                 let bits = width.bits();
@@ -12681,6 +12690,7 @@ mod tests {
                 name: "__secret_payload".into(),
                 ty: IrType::String,
                 unlisted: false,
+                json_name: None,
             }],
             contracts: Vec::new(),
             methods: Vec::new(),
@@ -12698,6 +12708,7 @@ mod tests {
                         name: "value".into(),
                         ty: IrType::String,
                         unlisted: false,
+                        json_name: None,
                     }],
                     ..layout("OrdinaryValue", vec![2])
                 },
@@ -14349,6 +14360,7 @@ mod tests {
                             name: format!("payload_{index}"),
                             ty: *ty,
                             unlisted: false,
+                            json_name: None,
                         })
                         .collect(),
                     variants: (0..layout.alternatives.len())
@@ -14592,6 +14604,7 @@ mod tests {
                     name: format!("payload_{index}"),
                     ty: *ty,
                     unlisted: false,
+                    json_name: None,
                 })
                 .collect(),
             variants: (0..layout.alternatives.len())
@@ -15794,6 +15807,7 @@ mod tests {
                 name: "value".into(),
                 ty,
                 unlisted: false,
+                json_name: None,
             }],
             contracts: Vec::new(),
             methods: Vec::new(),
@@ -15869,6 +15883,7 @@ mod tests {
             name: "payload".into(),
             ty,
             unlisted: false,
+            json_name: None,
         };
         let module = Module {
             functions: vec![main],
@@ -15964,6 +15979,7 @@ mod tests {
                     name: "x".into(),
                     ty: int_type,
                     unlisted: false,
+                    json_name: None,
                 }],
             }],
             ..Module::default()
@@ -16548,6 +16564,7 @@ mod tests {
                     name: "name".into(),
                     ty: IrType::String,
                     unlisted: false,
+                    json_name: None,
                 }],
                 contracts: Vec::new(),
                 methods: Vec::new(),

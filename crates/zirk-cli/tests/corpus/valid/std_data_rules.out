@@ -1,0 +1,44 @@
+good SKU-1
+length [Length] must have a length between 2 and 4
+not_empty [NotEmpty] must not be empty
+one_of [OneOf] must be one of: a, b
+none_of [NoneOf] must not be one of: a, b
+contains [Contains] must contain x
+not_contains [NotContains] must not contain x
+matches [Matches] must match [a-z]+
+alpha [Alpha] must have only letters
+alphanumeric [Alphanumeric] must have only letters and digits
+ascii [Ascii] must have only ASCII characters
+email [Email] write a valid email
+url [Url] must be a web address
+uuid [Uuid] must be a UUID
+ip [Ip] must be an IP address
+domain [Domain] must be a domain name
+base64 [Base64] must be Base64
+hex [Hex] must have only hexadecimal digits
+version [SemVer] must be a semantic version
+sku [Validate] must start with SKU-
+good 10
+year [Min] must be at least 1900
+positive [Positive] must be positive
+negative [Negative] must be negative
+multiple [MultipleOf] must be a multiple of 5
+one_of [OneOf] must be one of: 1, 2, 3
+past [Past] must be in the past
+future [Future] must be in the future
+few [Length] must have a length between 1 and 2
+unique [Unique] must not have repeated elements
+contains [Contains] must contain 7
+each[1] [Length] must have a length of at least 2
+each[1] [Lowered] must be in lower case
+skus[1] [Validate] must start with SKU-
+map [NotEmpty] must not be empty
+ [Validate] the passwords are different
+the passwords are different
+password [Length] must have a length of at least 3
+0
+tags must have a length between 1 and 3
+name [Length] must have a length of at least 3
+5
+name [Length] must have a length of at least 3
+count [Max] must be at most 9

@@ -451,8 +451,48 @@ effectful receiver expressions fail with `E0497` instead of bypassing
 validation, and so does `field++` inside a larger expression; as a statement it
 is checked like an assignment.
 Parameter builders generate ordinary checked entry validation. A violation
-raises `InvalidArgumentError`. Arbitrary validation closures and custom
-validator types are not supported.
+raises `InvalidArgumentError`, or `ParameterError` of `std.data::validate` when
+the program uses that library.
+
+`builder.require_that(kinds, condition, requirement, message, each, ...values)`
+writes the check as Zirk source, for a rule that the others do not cover:
+
+```zirk
+fn dec Even() {
+    attribute(target) {
+        match target.transform {
+            Augment(builder) => { builder.require_that(
+                    "integer",
+                    "$value % $0 == 0",
+                    "must be even",
+                    "",
+                    false,
+                    2,
+                ); }
+            _ => { }
+        }
+    }
+}
+```
+
+- `kinds` are the types that it accepts, separated by `|`: `text`, `integer`,
+  `float`, `decimal`, `list`, `set`, `map`, `date`, `datetime`, `instant` or
+  `any`. A `=` at the start also asks that the values have the type of the
+  field.
+- `condition` is true for a good value. `$value` is the value and `$0`, `$1`…
+  the values of the rule; `$re0` is the first one as a regular expression for
+  the whole text, `$in0` compares with each one of a list, and `$now` is the
+  current date or time.
+- `requirement` is the message, where `$0` shows a value. `message` replaces it
+  when it is not empty.
+- With `each`, the rule is for each element of a list.
+
+`builder.validate_with(name, package, message, each)` runs the `check` method of
+a class that implements `Validator<T>`, and is the only one that a whole class
+accepts. Both report through `std.data`: the file of the decorator has to import
+`ValidationError` from `std.data::validate`. The other operation of that library
+is `builder.data_option(option, value, package)`, which its own decorators of
+`transform` use.
 
 | Operation | Accepted target | Typed input | Generated form | Current limit and rejection |
 | --- | --- | --- | --- | --- |
@@ -467,6 +507,8 @@ validator types are not supported.
 | `builder.require_max_length` | Non-static `String` attribute | One non-negative `Int32` grapheme count | Checked constructor and single-assignment validation in statement and expression blocks | Other types and static fields are rejected; multi-assignment and effectful receivers fail with `E0497`. |
 | `builder.require_at_least` | Non-variadic integer (`Int8`…`UInt128`), binary-float (`Float16`…`Float128`), or `Decimal` parameter on an executable function, method, initializer, or lambda, or non-static attribute of those types | One detached finite numeric bound from the same family | Checked entry validation; for an attribute, checked constructor and single-assignment validation | Variadic, nullable, unsupported, out-of-range, and mismatched bounds fail with `E0497`; failure raises `InvalidArgumentError`. |
 | `builder.require_at_most` | Non-variadic integer (`Int8`…`UInt128`), binary-float (`Float16`…`Float128`), or `Decimal` parameter on an executable function, method, initializer, or lambda, or non-static attribute of those types | One detached finite numeric bound from the same family | Checked entry validation; for an attribute, checked constructor and single-assignment validation | Variadic, nullable, unsupported, out-of-range, and mismatched bounds fail with `E0497`; failure raises `InvalidArgumentError`. |
+| `builder.require_that` | Non-variadic parameter that is not optional, or non-static attribute | Four texts, a `Boolean` and the values of the rule | The same checks, written from the condition | The declared type has to be one of `kinds`; without `std.data`, or with a value that cannot be written in the source, it fails with `E0497`. |
+| `builder.validate_with` | The same, or a `class` | The name and the package of a class, a message and a `Boolean` | The same checks, which call the class | The class has to take the type of the value. |
 
 This table describes the delivered builder API, not the entire future design
 surface. Operation names, target restrictions, generated forms, and diagnostics

@@ -1,0 +1,20 @@
+import { stdout } from std.io;
+import { Email, Unique, ValidationError } from std.data::validate;
+
+// Nothing else here asks for the operations of a list that the rule needs.
+class Team {
+    @Unique
+    names: List<String>;
+    @Email(each: true)
+    emails: List<String>;
+}
+
+fn show(names: List<String>, emails: List<String>): Void {
+    try { stdout.println(Team(names: names, emails: emails).names.length); }
+    catch ValidationError(error) {
+        for issue in error.issues() { stdout.println(issue.path + " " + issue.message); }
+    }
+}
+
+show(["a", "b"], ["a@b.cl"]);
+show(["a", "a"], ["a@b.cl", "a"]);
