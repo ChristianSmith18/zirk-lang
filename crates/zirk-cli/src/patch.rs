@@ -338,8 +338,14 @@ fn writes_any(body: &[&TokenKind], names: &[String]) -> bool {
                 Some(TokenKind::Keyword(word)) => names.iter().any(|name| name == word.as_str()),
                 _ => false,
             };
-            let next = (body.iter().skip(at + 2)).find(|kind| !matches!(kind, TokenKind::RParen));
-            named && (changes_by_one || next.is_some_and(|kind| assigns(kind)))
+            // `a.x, a.y = 1, 2;` writes both.
+            let mut rest = (body.iter().skip(at + 2)).take_while(|kind| {
+                !matches!(
+                    kind,
+                    TokenKind::Semicolon | TokenKind::LBrace | TokenKind::RBrace
+                )
+            });
+            named && (changes_by_one || rest.any(|kind| assigns(kind)))
         }
         _ => false,
     })
@@ -1079,6 +1085,9 @@ main();
                 "this.count++; return 1;",
                 "++this.count; return 1;",
                 "(this.count) = 3; return 1;",
+                "this.count, this.other = 99, 1; return 1;",
+                "this.other, this.count = 1, 99; return 1;",
+                "inmut set = (): Void => { this.count = 99; }; set(); return 1;",
                 "stdout.println(\"{this.count++}\"); return 1;",
             ] {
                 let now = RULED.replace("return this.other;", writes);
