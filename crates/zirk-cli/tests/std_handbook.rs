@@ -12,7 +12,6 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-#[allow(dead_code)]
 #[path = "../../zirk-runtime/src/private_storage.rs"]
 mod private_storage;
 
