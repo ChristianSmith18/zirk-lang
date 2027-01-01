@@ -91,6 +91,14 @@ class Person {
     @Length(1, 3) tags: List<String>;
 }
 
+// A field that the constructor declares has each rule once.
+class Inline {
+    construct(
+        @Length(3) public mut name: String,
+        @Min(1) @Max(9) public mut count: Int32 = 5
+    ) { }
+}
+
 fn show(error: ValidationError): Void {
     for issue in error.issues() { stdout.println("{issue.path} [{issue.rule}] {issue.message}"); }
 }
@@ -145,4 +153,9 @@ try {
     person.tags.add("d");
     for issue in validate.check(person) { stdout.println(issue.path, issue.message); }
     person.city.name = "x";
+} catch ValidationError(error) { show(error); }
+
+try {
+    stdout.println(Inline("lamp").count);
+    _ = Inline("a", 10);
 } catch ValidationError(error) { show(error); }

@@ -47,6 +47,16 @@ pub(super) fn decode(
     let on_method = target_kind == DecoratorTargetKind::Method;
     let (accepted, kind) = match option.as_str() {
         "name" if value.is_empty() => return Err(fail("the name cannot be empty")),
+        // The name is written inside the source of the reader.
+        "name"
+            if value
+                .chars()
+                .any(|letter| letter.is_control() || "\"\\{}".contains(letter)) =>
+        {
+            return Err(fail(
+                "the name cannot have quotes, `\\`, braces or control characters",
+            ));
+        }
         "name" => (on_field || on_method, DataOptionKind::Name(value.clone())),
         "input_only" => (on_field, DataOptionKind::InputOnly),
         "output_only" => (on_field || on_method, DataOptionKind::OutputOnly),

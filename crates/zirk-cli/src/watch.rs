@@ -448,11 +448,13 @@ impl Files {
         };
         let gained = match &self.project {
             Some(before) => {
-                before.requires.is_subset(&now.requires)
+                // The program asks for the named resources when it starts.
+                before.resources == now.resources
+                    && before.requires.is_subset(&now.requires)
                     && without_requires(before) == without_requires(&now)
             }
             // A script that belonged to no project has one from then on.
-            None => !now.requires.is_empty(),
+            None => !now.requires.is_empty() && now.resources.is_empty(),
         };
         if gained {
             self.project = Some(now);
