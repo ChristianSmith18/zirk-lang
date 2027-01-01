@@ -242,6 +242,7 @@ static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 /// supported.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zirk_rt_init() {
+    permissions::take_allow_all();
     io::flush_stdout_when_process_ends();
     collector::reset_registered_object_count();
     // Reset the portable host notification slot before starting the run.

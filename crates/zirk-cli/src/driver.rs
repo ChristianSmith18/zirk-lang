@@ -382,8 +382,19 @@ fn finish(
         );
         return Compilation::failed(sink);
     }
-    match declared_permissions(module_roots, project.as_ref()) {
-        Ok(declared) => ir.declared_permissions = declared,
+    // A program that changes while it runs is never approved as a file, and its
+    // start must not change with its code.
+    let hashed = (product != Product::Objects).then_some(inputs.as_slice());
+    let list = declared_permissions(module_roots, project.as_ref(), hashed);
+    let encoded = list.and_then(|list| {
+        let encoded = list.as_ref().map(crate::program_approvals::embedded);
+        Ok((list, encoded.transpose()?))
+    });
+    let permissions = match encoded {
+        Ok((list, encoded)) => {
+            ir.declared_permissions = encoded;
+            list
+        }
         Err(error) => {
             sink.emit(
                 Diagnostic::error(
@@ -394,7 +405,7 @@ fn finish(
             );
             return Compilation::failed(sink);
         }
-    }
+    };
     // A package's code is compiled apart, but its `Weak<T>` can observe what
     // the program holds, and the other way around.
     let observes_liveness = ir.observes_reference_lifetime()
@@ -632,6 +643,10 @@ fn finish(
         return Compilation::failed(sink);
     }
 
+    if let Some(list) = &permissions {
+        crate::program_approvals::note_new_file(&executable, list);
+    }
+
     if let Some(project) = project.as_ref()
         && project.manifest.kind == crate::project::ProjectKind::Package
         && let Err(error) = write_compiled_package_union_metadata(&ir, program, sources, project)
@@ -656,15 +671,19 @@ fn finish(
     }
 }
 
-/// The resources that the application and then its packages name in
-/// `requires`, for the question of the start. What the application names is
-/// also for its direct dependencies that declare the capability.
+/// What the application and then its packages write in `requires`, for the
+/// question of the start and for the approval of the program, or `None` when
+/// they write nothing. What the application names is also for its direct
+/// dependencies that declare the capability. `inputs` are the files of the
+/// build, when the program can be approved.
 fn declared_permissions(
     roots: &crate::modules::ModuleRoots,
     project: Option<&crate::modules::ProjectContext>,
-) -> Result<Option<String>, String> {
+    inputs: Option<&[crate::reuse::Input]>,
+) -> Result<Option<zirk_runtime_core::program_permissions::ProgramList>, String> {
     use crate::project::{discover, read_manifest};
     use zirk_runtime_core::permission_grant::{APPLICATION_REQUESTER, DeclaredPermission};
+    use zirk_runtime_core::program_permissions::{Part, Parts, ProgramList, Unnamed};
 
     let mut manifests = Vec::new();
     if let Some(project) = project {
@@ -699,12 +718,90 @@ fn declared_permissions(
         let shared = shared_permissions(&project.manifest, &manifests[1..]);
         declared.extend(shared);
     }
-    if declared.is_empty() {
+    let unnamed: Vec<_> = manifests
+        .iter()
+        .flat_map(|(requester, manifest)| {
+            (manifest.requires.iter())
+                .filter(|capability| !manifest.resources.contains_key(capability))
+                .map(|capability| Unnamed {
+                    requester: requester.clone(),
+                    capability: capability.as_str().to_owned(),
+                })
+        })
+        .collect();
+    if declared.is_empty() && unnamed.is_empty() {
         return Ok(None);
     }
-    serde_json::to_string(&declared)
-        .map(Some)
-        .map_err(|error| error.to_string())
+    let mut parts = Parts::new();
+    for (name, manifest) in &manifests {
+        let content = roots.contents.get(name);
+        let hash = match (inputs, project) {
+            (None, _) => String::new(),
+            (Some(inputs), Some(project)) if name == APPLICATION_REQUESTER => {
+                application_hash(project, roots, inputs)
+            }
+            _ => {
+                let hash = content.map_or_else(String::new, |content| content.content.clone());
+                // An artifact says itself which sources it has. What was
+                // verified is the artifact, and its directory has that hash.
+                let verified = (roots.precompiled.get(name)).and_then(|root| root.file_name());
+                match verified {
+                    Some(verified) => format!("{hash}+{}", verified.to_string_lossy()),
+                    None => hash,
+                }
+            }
+        };
+        parts.insert(
+            name.clone(),
+            Part {
+                version: manifest.version.clone(),
+                hash,
+            },
+        );
+    }
+    let program = project.map_or_else(String::new, |project| project.manifest.name.clone());
+    let mut list = ProgramList::new(program, parts);
+    list.resources = declared;
+    list.unnamed = unnamed;
+    Ok(Some(list))
+}
+
+/// The hash of the code of the application: its manifest and each of its files
+/// that the build read. The files of its packages have their own.
+fn application_hash(
+    project: &crate::modules::ProjectContext,
+    roots: &crate::modules::ModuleRoots,
+    inputs: &[crate::reuse::Input],
+) -> String {
+    let real = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let root = real(&project.root);
+    let packages: Vec<PathBuf> = (roots.packages.values())
+        .filter_map(|directory| crate::project::discover(directory))
+        .filter_map(|manifest| manifest.parent().map(real))
+        .filter(|directory| *directory != root)
+        .collect();
+    let files: std::collections::BTreeMap<String, &str> = inputs
+        .iter()
+        .filter(|input| {
+            let path = input.path();
+            path.extension().is_some_and(|extension| extension == "zrk")
+                || path.file_name().is_some_and(|name| name == ".zkinit")
+        })
+        .filter_map(|input| {
+            let path = real(input.path());
+            if packages.iter().any(|package| path.starts_with(package)) {
+                return None;
+            }
+            // A file of elsewhere that the program uses is its code too.
+            let name = path.strip_prefix(&root).unwrap_or(&path).to_string_lossy();
+            Some((name.replace('\\', "/"), input.digest()?))
+        })
+        .collect();
+    let mut text = String::from("zirk-application-v1\0");
+    for (name, digest) in files {
+        text.push_str(&format!("{}:{name}{digest}\0", name.len()));
+    }
+    format!("sha256:{}", crate::reuse::digest(text.as_bytes()))
 }
 
 /// The resources that `application` names, for each of its direct dependencies
@@ -1804,19 +1901,24 @@ pub fn run_with_runtime_grant(
     token: Option<&str>,
     json_diagnostics: bool,
 ) -> Result<i32, Box<Diagnostic>> {
-    run_with_runtime_permissions(executable, token, json_diagnostics, None)
+    run_with_runtime_permissions(executable, token, false, json_diagnostics, None)
 }
 
 /// Runs with the authenticated grant and project identity issued by the
 /// launcher. All inherited Zirk runtime metadata is removed before the
-/// trusted values are installed.
+/// trusted values are installed. `allow_all` answers yes to everything that
+/// this run asks for, and saves nothing.
 pub fn run_with_runtime_permissions(
     executable: &Path,
     token: Option<&str>,
+    allow_all: bool,
     json_diagnostics: bool,
     runtime_environment: Option<&std::collections::BTreeMap<String, String>>,
 ) -> Result<i32, Box<Diagnostic>> {
     let mut command = runtime_command(executable, token, runtime_environment);
+    if allow_all {
+        command.env("ZIRK_ALLOW_ALL", "1");
+    }
     if json_diagnostics {
         command.env("ZIRK_RUNTIME_DIAGNOSTIC_JSON", "1");
     }
