@@ -1132,13 +1132,16 @@ that runs in a browser, so do all handlers.
 `router.dispatch` to test an application without a port or a permission:
 
 ```zirk
-import { HTTPMethod, HTTPRequest, HTTPResponse, HTTPRouter } from std.http;
+import { HTTPMethod, HTTPRequest, HTTPResponse, HTTPRouteParameters, HTTPRouter } from std.http;
 import { stdout } from std.io;
+
+fn health(request: HTTPRequest, params: HTTPRouteParameters): HTTPResponse {
+    return HTTPResponse.from_text(200, "ok");
+}
 
 fn main(): Void {
     mut router = HTTPRouter();
-    _ = router.route(HTTPMethod.Get, "/health", (request: HTTPRequest): HTTPResponse =>
-        HTTPResponse.from_text(200, "ok"));
+    _ = router.route(HTTPMethod.Get, "/health", health);
     match HTTPRequest.create(HTTPMethod.Get, "/health") {
         Ok(request) => stdout.println(router.dispatch(request).status_code());
         Error(_) => stdout.println("invalid request");
