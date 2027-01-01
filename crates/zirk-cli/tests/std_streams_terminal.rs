@@ -1565,6 +1565,29 @@ fn a_named_folder_is_asked_for_once_with_everything_in_it() {
     assert!(!home.join("1.png").exists());
 }
 
+/// A package without its source leaves the list of permissions in the program.
+#[test]
+fn a_program_with_a_compiled_package_can_be_approved() {
+    let shop = Shop::new("streams_compiled_package");
+    let package = ["package", "create", "../plain", "--output", "../plain.zpkg"];
+    let (text, succeeded) = unattended(shop.zirk(&package));
+    assert!(succeeded, "{text}");
+    let manifest = SHOP.replace("path:../plain", "path:../plain.zpkg");
+    std::fs::write(shop.root.join(".zkinit"), manifest).unwrap();
+    for arguments in [&["install"][..], &["build", "."]] {
+        let (text, succeeded) = unattended(shop.zirk(arguments));
+        assert!(succeeded, "{text}");
+    }
+    let approve = shop.zirk(&["permissions", "approve", "build/shop"]);
+    let (text, succeeded) = answered(approve, &[b"y\n"], "Approved:");
+    assert!(succeeded, "{text}");
+    assert!(text.contains("also for the package plain"), "{text}");
+    let (text, _) = unattended(shop.built());
+    for line in ["ZIRK_NAMED_A is one", "file is blue", "plain read two"] {
+        assert!(text.contains(line), "{line}: {text}");
+    }
+}
+
 /// The approval of a program that was deleted can be forgotten.
 #[test]
 fn a_program_that_is_gone_can_be_revoked() {
