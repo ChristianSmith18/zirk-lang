@@ -1740,6 +1740,7 @@ fn reject_parameters(
             let text = match binding.binding {
                 RouteParameterBinding::JsonBody => "JSON body validation failed",
                 RouteParameterBinding::FormBody => "Form validation failed",
+                RouteParameterBinding::Body => "Request body validation failed",
                 _ => "Invalid route parameter",
             };
             Some(format!(
@@ -2374,7 +2375,11 @@ fn resolve_argument(
             "make the parameter required".to_owned(),
         )),
         RouteParameterBinding::Dependency => resolve_provider(context, &binding.type_name),
-        RouteParameterBinding::JsonBody | RouteParameterBinding::FormBody if may_be_absent => {
+        RouteParameterBinding::JsonBody
+        | RouteParameterBinding::FormBody
+        | RouteParameterBinding::Body
+            if may_be_absent =>
+        {
             Err((
                 "is an optional body".to_owned(),
                 "make the parameter required".to_owned(),
@@ -2388,6 +2393,12 @@ fn resolve_argument(
             } else {
                 push_json_class(context, binding, &parameter, prelude, imports)?;
             }
+            push_validators(binding, &parameter, &rejection, prelude)?;
+            Ok(parameter)
+        }
+        RouteParameterBinding::Body => {
+            push_body(binding, &parameter, prelude)?;
+            let rejection = Rejection::new(binding, 400, "Request body validation failed");
             push_validators(binding, &parameter, &rejection, prelude)?;
             Ok(parameter)
         }
@@ -2907,6 +2918,32 @@ fn push_json_text(
     ));
 }
 
+/// The body as the client sent it, of any media type.
+fn push_body(
+    binding: &PortableRouteParameterBinding,
+    parameter: &str,
+    prelude: &mut Vec<String>,
+) -> Result<(), ArgumentFailure> {
+    let too_large = Rejection::new(binding, 413, "Request body too large");
+    let bad_text = Rejection::new(binding, 400, "Invalid UTF-8 request body");
+    let read = match binding.type_name.as_str() {
+        "String" => format!(
+            "mut {parameter}: String = \"\"; match request.text_body() {{ Ok(value) => {{ {parameter} = value; }} Error(_) => {{ return {bad_text}; }} }}"
+        ),
+        "Array<Byte>" => format!("inmut {parameter}: Array<Byte> = request.body();"),
+        other => {
+            return Err((
+                format!("has type `{other}`, and the body is read as it was sent"),
+                "declare it as `String` or `Array<Byte>`, or read JSON with `json_body`".to_owned(),
+            ));
+        }
+    };
+    prelude.push(format!(
+        "if request.body().length > {MAX_BODY_BYTES} {{ return {too_large}; }} {read}"
+    ));
+    Ok(())
+}
+
 fn push_json_scalar(
     binding: &PortableRouteParameterBinding,
     parameter: &str,
@@ -3325,14 +3362,16 @@ fn route_handler(context: &RouteContext<'_>, route: &ResolvedRoute<'_>) -> Strin
     let list = |values: &mut dyn Iterator<Item = String>| {
         format!("[{}]", values.collect::<Vec<_>>().join(", "))
     };
-    let of_module =
-        if context.serves_modules {
+    // A step can protect the route with it, also in a program without modules.
+    let described =
+        if context.serves_modules || !route.metadata.is_empty() {
             format!(
-                "._of_module({}, {})",
+                "._described({}, {}, {})",
                 list(&mut (route.metadata.iter()).map(|(name, _)| zirk_string_literal(name))),
                 list(&mut (route.metadata.iter()).map(|(_, values)| list(
                     &mut values.iter().map(|text| zirk_string_literal(text))
-                )))
+                ))),
+                context.serves_modules
             )
         } else {
             String::new()
@@ -3343,9 +3382,9 @@ fn route_handler(context: &RouteContext<'_>, route: &ResolvedRoute<'_>) -> Strin
         .is_some_and(|scope| scope.holds_resources)
     {
         format!(
-            "HTTPRouteHandler.create_with_lifecycle({method}, {path}, -1, {callback}, (): Void => {{ application.close(); }}){of_module}"
+            "HTTPRouteHandler.create_with_lifecycle({method}, {path}, -1, {callback}, (): Void => {{ application.close(); }}){described}"
         )
     } else {
-        format!("HTTPRouteHandler.create({method}, {path}, -1, {callback}){of_module}")
+        format!("HTTPRouteHandler.create({method}, {path}, -1, {callback}){described}")
     }
 }

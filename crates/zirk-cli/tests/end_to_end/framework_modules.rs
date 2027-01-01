@@ -1280,6 +1280,8 @@ share class Reply implements HTTPResponseEditor {
     ): String { return "[" + shown + "] " + (known == null).to_string(); }
     @Get("/draft") draft(@From("created", "", "required") draft: Draft): HTTPResponse { return draft.with_code(206).text("draft"); }
     @Get("/form") form(@From("form_body", "", "required") order: Sent): Order { return order; }
+    @Get("/raw") raw(@From("body", "", "required") @Length(1, 9) text: String): String { return "<" + text + ">"; }
+    @Get("/size") size(@From("body", "", "required") sent: Array<Byte>): String { return sent.length.to_string(); }
     @Get("/fields") fields(@From("form_body", "", "required") form: HTTPFormData): String { mut all: String = ""; for one in form.get_all("a") { all = all + one + "-"; } return all; }
 }
 @Module([Answers], [], [], []) share class AppModule implements Controlled { construct() {} }
@@ -1331,6 +1333,9 @@ fn main(): Void {
         show(app, "/a/form", "name=%ZZ");
         show(app, "/a/form", "name=Ana", "application/json");
         show(app, "/a/fields", "a=1&b=2&a=3");
+        show(app, "/a/raw", "{ \"a\": 1}", "application/json");
+        show(app, "/a/raw", "", "text/plain");
+        show(app, "/a/size", "ñandú", "image/png");
     } catch Throwable(error) { stdout.println("failed " + error.message()); }
 }
 main();
@@ -1371,6 +1376,9 @@ fn a_route_declares_its_status_its_headers_and_other_parameters() {
             "422 (text/plain; charset=utf-8) /a/form|body|order|Invalid form\n",
             "415 (text/plain; charset=utf-8) /a/form|body|order|Unsupported media type\n",
             "200 (text/plain; charset=utf-8) 1-3-\n",
+            "200 (text/plain; charset=utf-8) <{ \"a\": 1}>\n",
+            "422 (text/plain; charset=utf-8) /a/raw|body|text|Request body validation failed| Length must be between 1 and 9\n",
+            "200 (text/plain; charset=utf-8) 7\n",
         ),
         "{}",
         String::from_utf8_lossy(&output.stderr)
@@ -1414,6 +1422,11 @@ fn a_route_says_why_its_answer_or_its_parameter_is_not_possible() {
             "created",
             r#"@Get("/") run(@From("created", "", "required") id: Needs): String { return ""; }"#,
             "which cannot be created for each request",
+        ),
+        (
+            "form",
+            r#"@Get("/") run(@From("body", "", "required") id: Int32): String { return ""; }"#,
+            "has type `Int32`, and the body is read as it was sent",
         ),
         (
             "form",

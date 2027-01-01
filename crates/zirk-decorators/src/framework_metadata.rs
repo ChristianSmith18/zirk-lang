@@ -235,6 +235,8 @@ pub enum RouteParameterBinding {
     Dependency,
     /// The fields of a form, as a class or as `HTTPFormData`.
     FormBody,
+    /// The body as it was sent, as `String` or `Array<Byte>`.
+    Body,
     /// The `HTTPRequest` itself.
     Request,
     /// The address of the client.
@@ -245,13 +247,14 @@ pub enum RouteParameterBinding {
 
 impl RouteParameterBinding {
     /// The names that `RouteParameterDescriptor.binding` accepts.
-    pub const NAMES: [(&str, Self); 10] = [
+    pub const NAMES: [(&str, Self); 11] = [
         ("path", Self::Path),
         ("query", Self::Query),
         ("header", Self::Header),
         ("cookie", Self::Cookie),
         ("json_body", Self::JsonBody),
         ("form_body", Self::FormBody),
+        ("body", Self::Body),
         ("dependency", Self::Dependency),
         ("request", Self::Request),
         ("client_address", Self::ClientAddress),
@@ -272,6 +275,7 @@ impl RouteParameterBinding {
                 | Self::Cookie
                 | Self::JsonBody
                 | Self::FormBody
+                | Self::Body
         )
     }
 }

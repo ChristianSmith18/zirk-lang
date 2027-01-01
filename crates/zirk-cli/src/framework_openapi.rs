@@ -93,6 +93,17 @@ fn generate_document(
             if binding.is_variadic || !binding.binding.is_sent() {
                 continue;
             }
+            if binding.binding == RouteParameterBinding::Body {
+                // The bytes have no schema of their own: the media type says it.
+                let content = if binding.type_name == "String" {
+                    let schema = apply_validators(serde_json::json!({ "type": "string" }), binding);
+                    serde_json::json!({ "text/plain": { "schema": schema } })
+                } else {
+                    serde_json::json!({ "application/octet-stream": {} })
+                };
+                request_body = Some(serde_json::json!({ "required": true, "content": content }));
+                continue;
+            }
             let schema = schemas
                 .schema_for(&binding.type_name)
                 .ok_or_else(|| OpenApiError {

@@ -4793,8 +4793,12 @@ share class HTTPRouteHandler {
     info(): HTTPRouteInfo { return this.info_value; }
     _runs_steps(): Boolean { return this.runs_steps_value; }
 
-    // For the generated code of a module.
-    _of_module(names: List<String>, values: List<List<String>>): HTTPRouteHandler {
+    // For the generated code of a route.
+    _described(
+        names: List<String>,
+        values: List<List<String>>,
+        runs_steps: Boolean,
+    ): HTTPRouteHandler {
         return HTTPRouteHandler(
             this.method_value,
             this.pattern_value,
@@ -4802,7 +4806,7 @@ share class HTTPRouteHandler {
             this.callback,
             this.lifecycle_close,
             HTTPRouteInfo._of(this.method_value, this.pattern_value, names, values),
-            true,
+            runs_steps,
         );
     }
 
