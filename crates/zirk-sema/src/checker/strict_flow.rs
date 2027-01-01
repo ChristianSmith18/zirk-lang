@@ -982,6 +982,11 @@ impl<'a, 'p> Walk<'a, 'p> {
                 self.block(&s.body);
                 self.scopes.pop();
             }
+            Stmt::Yield(s) => {
+                let value = self.value(&s.value);
+                let result = self.graph.node(Key::Result(self.result));
+                self.link(result, value);
+            }
             Stmt::Return(s) => {
                 if let Some(value) = &s.value {
                     let value = self.value(value);

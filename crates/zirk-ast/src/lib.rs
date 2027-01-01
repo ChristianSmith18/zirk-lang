@@ -177,6 +177,7 @@ fn generated_function(name: String, statements: Vec<Stmt>, shared: bool, span: S
         shared,
         is_unsafe: false,
         is_const: false,
+        is_generator: false,
         span,
     }
 }
@@ -542,6 +543,10 @@ pub struct FnDecl {
     pub is_unsafe: bool,
     /// Explicitly pure function eligible for bounded compile-time evaluation.
     pub is_const: bool,
+    /// `fn gen`: a call answers a `Generator` of `return_type`, whose body
+    /// runs up to the next `yield` each time a value is asked for.
+    #[serde(default)]
+    pub is_generator: bool,
     pub span: Span,
 }
 
@@ -791,6 +796,7 @@ mod decorator_ast_tests {
             shared: false,
             is_unsafe: false,
             is_const: false,
+            is_generator: false,
             span: Span::new(227, 234),
         };
         let source_span = Span::in_file(zirk_diagnostics::FileId(7), 240, 300);
@@ -1243,6 +1249,8 @@ pub enum Stmt {
     /// A `class` declaration inside a body — a local class, scoped to its
     /// enclosing block.
     LocalClass(ClassDecl),
+    /// `yield expr;`, one value of the enclosing `fn gen`.
+    Yield(YieldStmt),
 }
 
 impl Stmt {
@@ -1266,6 +1274,7 @@ impl Stmt {
             Stmt::Unsafe(s) => s.span,
             Stmt::Commit(s) => s.span,
             Stmt::LocalClass(c) => c.span,
+            Stmt::Yield(s) => s.span,
         }
     }
 }
@@ -1547,6 +1556,12 @@ pub enum ElseBranch {
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ReturnStmt {
     pub value: Option<Expr>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct YieldStmt {
+    pub value: Expr,
     pub span: Span,
 }
 

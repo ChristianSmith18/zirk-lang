@@ -1586,3 +1586,94 @@ fn imported_zpkg_semantic_diagnostic_points_to_decorator_origin_without_source()
     );
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[test]
+fn generators_cross_a_compiled_package_and_clean_up_on_either_side() {
+    let root = workspace();
+    let package = root.join("package");
+    let app = root.join("app");
+    std::fs::create_dir_all(package.join("src")).expect("create package source root");
+    std::fs::create_dir_all(app.join("src")).expect("create app source root");
+    std::fs::write(
+        package.join(".zkinit"),
+        "project { name: \"acme.numbers\"; version: \"1.0.0\"; type: package; root: \"src/package.zrk\"; }\nsource \"src\";\n",
+    )
+    .expect("write package manifest");
+    std::fs::write(
+        package.join("src/package.zrk"),
+        "package acme.numbers;\nshare mod api from \"./api\";",
+    )
+    .expect("write package module root");
+    std::fs::write(
+        package.join("src/api.zrk"),
+        r#"package acme.numbers;
+import { stdout } from std.io;
+share fn gen naturals(name: String): Int32 {
+    mut at = 0;
+    try { while true { yield at; at = at + 1; } } finally { stdout.println("close {name}"); }
+}
+share fn doubled(): Iterator<Int32> { return naturals("doubled").map((x: Int32) => x * 2); }
+share fn first_over(source: Iterator<Int32>, limit: Int32): Int32 {
+    for value in source { if value > limit { return value; } }
+    return -1;
+}
+"#,
+    )
+    .expect("write package API");
+    install_project(&package);
+    let created = Command::new(compiler())
+        .args(["package", "create"])
+        .arg(&package)
+        .arg("--output")
+        .arg(root.join("numbers.zpkg"))
+        .output()
+        .expect("create package artifact");
+    assert!(
+        created.status.success(),
+        "{}",
+        String::from_utf8_lossy(&created.stderr)
+    );
+
+    std::fs::write(
+        app.join(".zkinit"),
+        "project { name: \"acme.client\"; version: \"0.1.0\"; type: application; entry: \"src/main.zrk\"; }\n\
+         dependencies { acme.numbers: { from: \"path:../numbers.zpkg\"; version: \"^1.0\"; } }\n",
+    )
+    .expect("write client manifest");
+    // `own` adds a generator of the program to the ones of the package.
+    for (own, call, expected) in [
+        ("", "", ""),
+        (
+            "fn gen mine(): Int32 { try { yield 5; yield 9; yield 12; } finally { stdout.println(\"close mine\"); } }\n",
+            "stdout.println(\"{first_over(mine(), 6)}\");\n",
+            "close mine\n9\n",
+        ),
+    ] {
+        std::fs::write(
+            app.join("src/main.zrk"),
+            format!(
+                "import {{ stdout }} from std.io;\nimport {{ naturals, doubled, first_over }} from acme.numbers::api;\n{own}\
+                 for value in naturals(\"app\") {{ if value == 2 {{ break; }} stdout.println(\"{{value}}\"); }}\n\
+                 for value in doubled() {{ if value == 4 {{ break; }} }}\n\
+                 stdout.println(\"{{first_over(naturals(\"package\"), 3)}}\");\n{call}"
+            ),
+        )
+        .expect("write package client");
+        install_project(&app);
+        let ran = Command::new(compiler())
+            .args(["run", "--no-input"])
+            .current_dir(&app)
+            .output()
+            .expect("run the client");
+        assert!(
+            ran.status.success(),
+            "{}",
+            String::from_utf8_lossy(&ran.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&ran.stdout).replace("\r\n", "\n"),
+            format!("0\n1\nclose app\nclose doubled\nclose package\n4\n{expected}")
+        );
+    }
+    let _ = std::fs::remove_dir_all(root);
+}

@@ -623,8 +623,8 @@ standard-library surface remains incomplete.
 ## Phase 7b — Functional style and generators
 
 - Generators: `fn gen` with `yield`, preserving locals between yield points and
-  implementing both `Iterator<T>` and `Iterable<T>`.
-- The pipe operator `|>` (delivered; generators are not).
+  implementing both `Iterator<T>` and `Iterable<T>` (delivered).
+- The pipe operator `|>` (delivered).
 - `map`, `filter` and `reduce` over collections, without mutating the source.
 
 It lands after the collections it operates on and after the iteration contracts

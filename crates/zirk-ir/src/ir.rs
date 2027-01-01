@@ -807,6 +807,10 @@ pub struct Module {
     /// class and message. Only lowering reads or fills this.
     #[serde(skip)]
     pub native_raisers: std::collections::BTreeMap<(u32, String), String>,
+    /// The generators whose bodies are still one piece. Only lowering reads or
+    /// fills this.
+    #[serde(skip)]
+    pub generators: crate::lower::Generators,
     /// The number of each place whose body became a function of its own. Only
     /// lowering reads or fills this.
     #[serde(skip)]

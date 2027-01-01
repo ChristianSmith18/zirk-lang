@@ -659,7 +659,7 @@ operation raises a controlled invalidation error. Explicit `view(slice)` is a
 read-only bounded-lifetime shared view; a slice is a new collection that holds
 the same elements.
 
-Generators (planned, not available) use `fn gen`,
+Generators use `fn gen`,
 produce values in a suspendable way, preserve locals between `yield` points,
 and implement both iteration contracts. `String` is iterable over its public
 character units. Collections offer `map`, `filter` and `reduce` without

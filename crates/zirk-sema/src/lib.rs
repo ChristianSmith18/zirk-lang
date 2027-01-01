@@ -37,9 +37,9 @@ pub mod type_budget;
 mod types;
 
 pub use checker::{
-    Capture, CheckedProgram, ConcurrentPlan, DURATION_COMPONENTS, DocumentField, DocumentFields,
-    EffectSummary, GENERATED_APPLICATION_FILE, GenericCallInfo, HttpRoute, LambdaInfo,
-    NativeExceptions, OwnershipMarkers, OwnershipProperties, ProjectGlobalCallInfo,
+    CLOSE_ITERATOR, Capture, CheckedProgram, ConcurrentPlan, DURATION_COMPONENTS, DocumentField,
+    DocumentFields, EffectSummary, GENERATED_APPLICATION_FILE, GenericCallInfo, HttpRoute,
+    LambdaInfo, NativeExceptions, OwnershipMarkers, OwnershipProperties, ProjectGlobalCallInfo,
     ProjectGlobalInfo, ProjectGlobalOperation, ProjectGlobalSpec,
     ProjectGlobalSubscriptionCallInfo, ProjectGlobalSubscriptionOperation, RouteObstacle,
     ServiceSpawnInfo, SettledPlan, TypeMapEntry, TypeMapKind, check, check_declarations,
@@ -344,6 +344,10 @@ pub mod codes {
     pub const TEST_IMPORT: Code = Code::new("E0541");
     /// A `std.testing` assertion cannot be checked for the types given.
     pub const ASSERTION: Code = Code::new("E0542");
+    /// A `fn gen` whose declaration or `return` a generator does not allow.
+    pub const INVALID_GENERATOR: Code = Code::new("E0543");
+    /// `yield` outside a `fn gen`, or where the body cannot be paused.
+    pub const INVALID_YIELD: Code = Code::new("E0544");
     /// Decorator syntax reached semantic checking without compile-time expansion.
     pub const DECORATOR_NOT_EXPANDED: Code = Code::new("E0486");
     /// A decorator application names no declaration visible in this file.

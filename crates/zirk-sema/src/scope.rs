@@ -168,6 +168,14 @@ impl Scopes {
         self.levels.iter().flat_map(|level| &level.bindings)
     }
 
+    /// The parameters and locals in scope of the function being checked.
+    pub(crate) fn locals(&self) -> impl Iterator<Item = &Binding> {
+        let body = self.levels.iter().rposition(|level| level.barrier);
+        self.levels[body.unwrap_or(0)..]
+            .iter()
+            .flat_map(|level| &level.bindings)
+    }
+
     /// Looks a name up, reporting whether reaching it crossed a function body.
     pub fn resolve(&self, name: &str) -> Option<Resolution> {
         let mut crossed = false;

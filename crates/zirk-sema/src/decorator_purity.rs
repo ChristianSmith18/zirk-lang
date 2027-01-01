@@ -371,6 +371,7 @@ fn scan_statement<'a>(
                 output,
             );
         }
+        Stmt::Yield(yield_statement) => expression!(&yield_statement.value),
         Stmt::Return(return_statement) => {
             if let Some(value) = &return_statement.value {
                 expression!(value);

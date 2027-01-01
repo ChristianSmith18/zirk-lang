@@ -219,6 +219,10 @@ fn statement_spans(value: &mut Stmt, file: FileId) {
             block_spans(&mut value.body, file);
         }
         Stmt::Break(value) | Stmt::Continue(value) => span(&mut value.span, file),
+        Stmt::Yield(value) => {
+            span(&mut value.span, file);
+            expr(&mut value.value, file);
+        }
         Stmt::Return(value) => {
             span(&mut value.span, file);
             if let Some(returned) = &mut value.value {
