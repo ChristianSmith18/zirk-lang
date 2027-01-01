@@ -110,6 +110,14 @@ The language SHALL combine a managed body failure and a cleanup close failure in
 - **WHEN** the body succeeds but closing returns `Error(close)`
 - **THEN** the block result is `ResourceFailure.Close(close)`
 
+#### Scenario: No arm can receive the close failure
+- **WHEN** closing returns `Error(close)` and the `match ... with` has no `error` arm, or its body is left by `return`, `break`, or `continue`
+- **THEN** the failure is raised as a failed `Result` in statement position, after every other resource closes, with their failures suppressed on it
+
+#### Scenario: Close fails while an exception leaves
+- **WHEN** the body throws and closing returns `Error(close)`
+- **THEN** the exception keeps propagating and its `suppressed()` chain contains the close failure
+
 ### Requirement: TransferableResource supports transfer
 The language SHALL allow `transfer(r)` only for a resource that implements `TransferableResource`; the operation SHALL invalidate the source binding and the receiver SHALL assume ownership.
 

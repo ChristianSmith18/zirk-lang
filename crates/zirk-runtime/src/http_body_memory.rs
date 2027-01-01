@@ -1,0 +1,188 @@
+//! What the request bodies of one server may hold at the same time.
+//!
+//! A small body never waits. To hold more, a request first takes room for all
+//! that its body may need: taking it little by little, two requests could wait
+//! for each other for ever. The ones that wait are not read, so their peers
+//! stop sending, and they enter in order of arrival.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
+use crate::http_limits::ServerLimits;
+use crate::http_runtime::HttpRuntimeError;
+
+/// What a body may hold without taking room.
+pub(crate) const FREE_BYTES: usize = 64 * 1024;
+/// What the bodies of a server may hold, when it does not say how much.
+pub(crate) const DEFAULT_BYTES: usize = 256 * 1024 * 1024;
+/// How long a request waits for room before it is told to come back later.
+const LONGEST_WAIT: Duration = Duration::from_secs(30);
+
+pub(crate) struct BodyMemory {
+    room: Arc<Semaphore>,
+    longest_wait: Duration,
+}
+
+impl BodyMemory {
+    pub(crate) fn new(limits: &ServerLimits) -> Arc<Self> {
+        Self::waiting_up_to(limits, LONGEST_WAIT)
+    }
+
+    fn waiting_up_to(limits: &ServerLimits, longest_wait: Duration) -> Arc<Self> {
+        // The largest body that is allowed has to fit.
+        let bytes = limits.body_memory.max(limits.body_bytes);
+        Arc::new(Self {
+            room: Arc::new(Semaphore::new(bytes.min(Semaphore::MAX_PERMITS))),
+            longest_wait,
+        })
+    }
+}
+
+/// What one request has of [`BodyMemory`], until it has been answered.
+#[derive(Default)]
+pub(crate) struct BodyRoom {
+    memory: Option<Arc<BodyMemory>>,
+    held: Option<OwnedSemaphorePermit>,
+}
+
+impl BodyRoom {
+    /// Without `memory`, nothing is counted.
+    pub(crate) fn new(memory: Option<&Arc<BodyMemory>>) -> Self {
+        Self {
+            memory: memory.map(Arc::clone),
+            held: None,
+        }
+    }
+
+    /// Takes the room of a body of `length` bytes, before any is read.
+    pub(crate) async fn prepare(
+        &mut self,
+        length: usize,
+        coded: bool,
+        limits: &ServerLimits,
+    ) -> Result<(), HttpRuntimeError> {
+        // A body over the limit is not kept, and one that is coded can become
+        // as large as the limit.
+        if length <= FREE_BYTES || length > limits.body_bytes {
+            return Ok(());
+        }
+        let bytes = if coded { limits.body_bytes } else { length };
+        self.take(bytes).await
+    }
+
+    /// The body holds, or is about to hold, `bytes`.
+    pub(crate) async fn grow(
+        &mut self,
+        bytes: usize,
+        limits: &ServerLimits,
+    ) -> Result<(), HttpRuntimeError> {
+        if bytes <= FREE_BYTES || self.held.is_some() {
+            return Ok(());
+        }
+        self.take(limits.body_bytes).await
+    }
+
+    async fn take(&mut self, bytes: usize) -> Result<(), HttpRuntimeError> {
+        let Some(memory) = &self.memory else {
+            return Ok(());
+        };
+        let bytes = u32::try_from(bytes).unwrap_or(u32::MAX);
+        let room = Arc::clone(&memory.room).acquire_many_owned(bytes);
+        match tokio::time::timeout(memory.longest_wait, room).await {
+            Ok(Ok(held)) => {
+                self.held = Some(held);
+                Ok(())
+            }
+            _ => Err(HttpRuntimeError::Overloaded),
+        }
+    }
+
+    /// Keeps what a body of `length` bytes needs, and gives back the rest.
+    pub(crate) fn settle(&mut self, length: usize) {
+        if let Some(mut held) = self.held.take()
+            && length > FREE_BYTES
+        {
+            drop(held.split(held.num_permits().saturating_sub(length)));
+            self.held = Some(held);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MIB: usize = 1024 * 1024;
+
+    fn limits() -> ServerLimits {
+        ServerLimits {
+            body_bytes: 4 * MIB,
+            body_memory: 4 * MIB,
+            ..ServerLimits::default()
+        }
+    }
+
+    fn block_on<T>(scenario: impl Future<Output = T>) -> T {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("a runtime")
+            .block_on(scenario)
+    }
+
+    #[test]
+    fn a_small_body_never_waits() {
+        block_on(async {
+            let memory = BodyMemory::waiting_up_to(&limits(), Duration::from_millis(20));
+            let mut whole = BodyRoom::new(Some(&memory));
+            whole.prepare(4 * MIB, false, &limits()).await.unwrap();
+            let mut small = BodyRoom::new(Some(&memory));
+            small.prepare(FREE_BYTES, true, &limits()).await.unwrap();
+            small.grow(FREE_BYTES, &limits()).await.unwrap();
+            let refused = small.grow(FREE_BYTES + 1, &limits()).await;
+            assert_eq!(refused, Err(HttpRuntimeError::Overloaded));
+        });
+    }
+
+    #[test]
+    fn what_a_body_did_not_need_is_for_the_next_one() {
+        block_on(async {
+            let memory = BodyMemory::waiting_up_to(&limits(), Duration::from_millis(20));
+            let mut unknown = BodyRoom::new(Some(&memory));
+            unknown.grow(MIB, &limits()).await.unwrap();
+            let mut next = BodyRoom::new(Some(&memory));
+            assert!(next.prepare(MIB, false, &limits()).await.is_err());
+            unknown.settle(MIB);
+            next.prepare(3 * MIB, false, &limits()).await.unwrap();
+            assert_eq!(memory.room.available_permits(), 0);
+            unknown.settle(10);
+            drop(next);
+            assert_eq!(memory.room.available_permits(), 4 * MIB);
+        });
+    }
+
+    #[test]
+    fn a_coded_body_takes_all_that_it_may_become() {
+        block_on(async {
+            let memory = BodyMemory::waiting_up_to(&limits(), Duration::from_millis(20));
+            let mut coded = BodyRoom::new(Some(&memory));
+            coded.prepare(MIB, true, &limits()).await.unwrap();
+            assert_eq!(memory.room.available_permits(), 0);
+        });
+    }
+
+    #[test]
+    fn the_largest_body_always_fits() {
+        block_on(async {
+            let limits = ServerLimits {
+                body_memory: 1,
+                ..limits()
+            };
+            let memory = BodyMemory::waiting_up_to(&limits, Duration::from_millis(20));
+            let mut room = BodyRoom::new(Some(&memory));
+            room.prepare(4 * MIB, false, &limits).await.unwrap();
+        });
+    }
+}

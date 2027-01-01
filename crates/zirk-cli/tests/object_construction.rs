@@ -172,3 +172,23 @@ fn a_constructor_calls_what_reads_only_fields_with_a_value() {
     )
     .prints("6\n");
 }
+
+#[test]
+fn a_class_gives_its_reason_to_an_error_of_the_language() {
+    let main = r#"import { println } from std.io::stdout;
+class NotFound extends InvalidArgumentError {
+    construct(name: String) { super(name == "" ? "nothing" : name + " is missing"); }
+}
+class Missing extends NotFound { construct() { super("the key"); } }
+fn find(name: String): Void throws NotFound { throw NotFound(name); }
+try { find("A"); } catch InvalidArgumentError(error) { println(error.message()); }
+try { throw Missing(); } catch Throwable(error) { println(error.message()); }
+"#;
+    zirk(
+        "construction_native_error",
+        "run",
+        &[("main.zrk", main)],
+        &[],
+    )
+    .prints("A is missing\nthe key is missing\n");
+}

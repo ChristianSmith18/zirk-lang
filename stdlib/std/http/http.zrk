@@ -2969,6 +2969,7 @@ share class HTTPRequest {
         request: HTTPRequest,
         handler: Fn(HTTPRequest) => HTTPResponse,
     ): HTTPResponse {
+        if !this.has_steps { return handler(request); }
         inmut steps = this.route_steps;
         return steps(request, handler);
     }
@@ -4199,10 +4200,10 @@ share class HTTPServerOptions {
     }
 
     static create(
-        max_connections: UInt64 = 128,
+        max_connections: UInt64 = 1024,
         max_handshakes: UInt64 = 16,
         max_requests: UInt64 = 65536,
-        max_handler_tasks: UInt64 = 128,
+        max_handler_tasks: UInt64 = 1024,
         max_streams_per_connection: UInt64 = 16,
         max_queued_response_bytes: UInt64 = 67108864,
         drain_timeout_ms: UInt64 = 30000,
@@ -4231,7 +4232,7 @@ share class HTTPServerOptions {
     }
 
     static defaults(): HTTPServerOptions {
-        return HTTPServerOptions(128, 16, 65536, 128, 16, 67108864, 30000, 10000);
+        return HTTPServerOptions(1024, 16, 65536, 1024, 16, 67108864, 30000, 10000);
     }
 
     max_connections(): UInt64 { return this.connection_limit; }
@@ -4253,6 +4254,7 @@ share class HTTPServerLimits {
     private inmut body_byte_limit: UInt64;
     private inmut part_limit: UInt64;
     private inmut handler_time: UInt64;
+    private inmut body_memory: UInt64;
     private inmut forwards_refusals: Boolean;
 
     private construct(
@@ -4261,6 +4263,7 @@ share class HTTPServerLimits {
         body_bytes: UInt64,
         multipart_parts: UInt64,
         handler_timeout_ms: UInt64,
+        body_memory_bytes: UInt64,
         forwards_refusals: Boolean = false,
     ) {
         this.header_byte_limit = header_bytes;
@@ -4268,6 +4271,7 @@ share class HTTPServerLimits {
         this.body_byte_limit = body_bytes;
         this.part_limit = multipart_parts;
         this.handler_time = handler_timeout_ms;
+        this.body_memory = body_memory_bytes;
         this.forwards_refusals = forwards_refusals;
     }
 
@@ -4277,12 +4281,14 @@ share class HTTPServerLimits {
         max_body_bytes: UInt64 = 16777216,
         max_multipart_parts: UInt64 = 256,
         handler_timeout_ms: UInt64 = 30000,
+        max_body_memory_bytes: UInt64 = 268435456,
     ): Result<HTTPServerLimits, HTTPError> {
         if max_header_bytes < 1 || max_header_bytes > 65536 ||
         max_header_count < 1 || max_header_count > 256 ||
         max_body_bytes > 16777216 ||
         max_multipart_parts < 1 || max_multipart_parts > 256 ||
-        handler_timeout_ms < 1 || handler_timeout_ms > 3600000 {
+        handler_timeout_ms < 1 || handler_timeout_ms > 3600000 ||
+        max_body_memory_bytes < 1048576 || max_body_memory_bytes > 1099511627776 {
             return Error<HTTPServerLimits, HTTPError>(HTTPError.InvalidArgument);
         }
         return Ok<HTTPServerLimits, HTTPError>(HTTPServerLimits(
@@ -4291,11 +4297,12 @@ share class HTTPServerLimits {
             max_body_bytes,
             max_multipart_parts,
             handler_timeout_ms,
+            max_body_memory_bytes,
         ));
     }
 
     static defaults(): HTTPServerLimits {
-        return HTTPServerLimits(65536, 256, 16777216, 256, 30000);
+        return HTTPServerLimits(65536, 256, 16777216, 256, 30000, 268435456);
     }
 
     max_header_bytes(): UInt64 { return this.header_byte_limit; }
@@ -4303,6 +4310,10 @@ share class HTTPServerLimits {
     max_body_bytes(): UInt64 { return this.body_byte_limit; }
     max_multipart_parts(): UInt64 { return this.part_limit; }
     handler_timeout_ms(): UInt64 { return this.handler_time; }
+
+    // What the bodies of every request in progress may hold together. Past it, a
+    // request with a body of more than 64 KiB waits for its turn.
+    max_body_memory_bytes(): UInt64 { return this.body_memory; }
 
     // For a router that answers by itself when a body is too large.
     _forwarding_refusals(): HTTPServerLimits {
@@ -4312,6 +4323,7 @@ share class HTTPServerLimits {
             this.body_byte_limit,
             this.part_limit,
             this.handler_time,
+            this.body_memory,
             true,
         );
     }
@@ -4326,6 +4338,7 @@ share class HTTPServerLimits {
             this.part_limit,
             this.handler_time,
             this.forwards_refusals ? 1 as UInt64 : 0 as UInt64,
+            this.body_memory,
         );
     }
 
@@ -4336,6 +4349,7 @@ share class HTTPServerLimits {
         multipart_parts: UInt64,
         handler_timeout_ms: UInt64,
         forward_refusals: UInt64,
+        body_memory: UInt64,
     ): Boolean {
         return false;
     }
@@ -4467,7 +4481,7 @@ share class HTTPServer {
             0,
             30000,
             16,
-            128,
+            1024,
             16,
             67108864,
             (request: HTTPRequest): HTTPResponse =>
@@ -4798,7 +4812,7 @@ share class HTTPServer {
             listener,
             0,
             max_requests,
-            128,
+            1024,
             0,
             10000,
             30000,
@@ -4819,7 +4833,7 @@ share class HTTPServer {
             listener,
             0,
             max_requests,
-            128,
+            1024,
             0,
             10000,
             30000,

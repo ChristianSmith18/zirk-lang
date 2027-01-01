@@ -11304,10 +11304,7 @@ fn mutex_with_rejects_escaping_views_and_nested_capture() {
            mut saved: Box = mutex.with((view: Box): Box => view);\n\
          }",
     );
-    assert!(
-        returned.contains(codes::TYPE_MISMATCH.as_str()),
-        "{returned}"
-    );
+    assert!(returned.contains("borrowed view escapes"), "{returned}");
 
     let nested = rejected_mutex_with(
         "class Box { mut value: Int32; construct() { this.value = 0; } }\n\

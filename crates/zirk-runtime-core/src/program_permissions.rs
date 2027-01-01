@@ -8,7 +8,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::display::escape_display;
-use crate::permission_grant::{APPLICATION_REQUESTER, DeclaredPermission, hex, sign, signed_by};
+use crate::permission_grant::{
+    APPLICATION_REQUESTER, DeclaredPermission, hex, named_folder, sign, signed_by,
+};
 
 const LIST_VERSION: u32 = 1;
 const RECORD_VERSION: u32 = 1;
@@ -241,6 +243,14 @@ impl ServerPermissions {
     }
 }
 
+/// A resource that a manifest names, as a question shows it.
+pub fn resource_text(capability: &str, resource: &str) -> String {
+    match named_folder(capability, resource) {
+        Some(folder) => format!("the folder {} and everything in it", escape_display(folder)),
+        None => escape_display(resource).to_string(),
+    }
+}
+
 /// One line for each resource of `requested`, under the one that asks for it,
 /// whatever the values contain. Also says how many resources there are.
 pub fn requests_text(
@@ -272,7 +282,7 @@ pub fn requests_text(
         text.push_str(&format!(
             "    {}: {}\n",
             escape_display(capability),
-            escape_display(resource)
+            resource_text(capability, resource)
         ));
         let is_named = |item: &&&DeclaredPermission| {
             (&*item.capability, &*item.resource) == (*capability, *resource)
@@ -310,7 +320,7 @@ pub fn requests_text(
             text.push_str(&format!(
                 "    {}: {}\n",
                 escape_display(&permission.capability),
-                escape_display(&permission.resource)
+                resource_text(&permission.capability, &permission.resource)
             ));
         }
     }

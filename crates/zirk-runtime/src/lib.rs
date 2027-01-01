@@ -64,6 +64,7 @@ mod filesystem;
 #[cfg(feature = "http3")]
 mod http3_transport;
 pub mod http_api;
+mod http_body_memory;
 #[cfg(test)]
 mod http_identity_tests;
 mod http_limits;
