@@ -13,9 +13,7 @@
 use wasm_bindgen::prelude::wasm_bindgen;
 use zirk_ast::{Ident, ImportDecl, ImportName, ImportSource, ModuleDecl};
 use zirk_diagnostics::{DiagnosticSink, SourceFile, SourceIdentity, SourceMap, Span};
-use zirk_sema::isolation::{
-    IsolatedNames, colliding_library_names, renames_for, settle_private_imports,
-};
+use zirk_sema::isolation::{IsolatedNames, colliding_library_names, renames_for, settle_imports};
 
 pub mod contract;
 
@@ -259,7 +257,8 @@ fn parse_isolated(
     let tokens = zirk_lexer::tokenize(sources.file(file), sink);
     let tokens = zirk_parser::expand_std_net_namespace(tokens);
     let program = zirk_parser::parse(sources.file(file), &tokens, sink);
-    let renames = renames_for(isolated, package, &program.imports);
+    let written = program.imports.clone();
+    let renames = renames_for(isolated, package, &written);
     let mut program = if renames.is_empty() {
         program
     } else {
@@ -267,7 +266,7 @@ fn parse_isolated(
         let mut silent = DiagnosticSink::new();
         zirk_parser::parse_renaming(sources.file(file), &tokens, &mut silent, &renames)
     };
-    settle_private_imports(&mut program.imports);
+    settle_imports(&mut program.imports, &written, &renames);
     program
 }
 

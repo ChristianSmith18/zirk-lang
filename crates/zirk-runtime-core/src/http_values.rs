@@ -126,6 +126,8 @@ pub struct HttpRequestValues {
     pub body: Vec<u8>,
     /// The address that a server received the request from.
     pub client: Option<std::net::IpAddr>,
+    /// Why a server did not keep the body, which is empty then.
+    pub refusal: Option<&'static str>,
 }
 
 impl HttpRequestValues {
@@ -137,6 +139,7 @@ impl HttpRequestValues {
             headers: Headers::new(),
             body: Vec::new(),
             client: None,
+            refusal: None,
         }
     }
 
@@ -1055,6 +1058,7 @@ mod tests {
             headers,
             body: Vec::new(),
             client: None,
+            refusal: None,
         };
 
         let debug = format!("{request:?}");

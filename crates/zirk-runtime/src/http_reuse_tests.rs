@@ -581,8 +581,9 @@ fn a_bounded_call_counts_requests_and_not_connections() {
 
 #[test]
 fn a_promised_request_that_never_comes_serves_another_peer() {
-    let started = Instant::now();
-    let (_, served) = listen(2, 4, |address, _stop| {
+    // Counted from here, because a test waits for its turn before it listens.
+    let (started, served) = listen(2, 4, |address, _stop| {
+        let started = Instant::now();
         let mut idle = connect(address);
         idle.write_all(GET.as_bytes()).unwrap();
         read_one(&mut idle).unwrap();
@@ -590,6 +591,7 @@ fn a_promised_request_that_never_comes_serves_another_peer() {
         other.write_all(GET.as_bytes()).unwrap();
         read_one(&mut other).unwrap();
         drop(idle);
+        started
     });
     assert_eq!(served, Ok(2));
     assert!(started.elapsed() < BOUND / 2);

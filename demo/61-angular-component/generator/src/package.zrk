@@ -1,2 +1,0 @@
-package acme.template - generator;
-share fn placeholder(): Void { }

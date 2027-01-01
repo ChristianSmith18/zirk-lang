@@ -85,6 +85,27 @@ class SharedLibraries(unittest.TestCase):
         self.assertEqual(self.collect(), 1)
         self.assertEqual(self.provide(self.root / "other"), 2)
 
+    def test_libraries_of_two_builds_are_not_mixed(self):
+        unit(self.target, LIBRARY)
+        self.collect()
+        # Another target compiled the same library by itself, and one on top of it.
+        other = self.root / "other"
+        unit(other, LIBRARY)
+        os.utime(other / "debug" / "deps" / "libserde-0123456789abcdef.rlib", (1000, 1000))
+        unit(other, OTHER)
+        self.assertEqual(self.collect(other), 0)
+        self.assertEqual(self.provide(self.root / "third"), 1)
+        # One that started from the store does add to it.
+        unit(self.root / "third", OTHER)
+        self.assertEqual(self.collect(self.root / "third"), 1)
+
+    def test_vendored_crates_are_not_kept(self):
+        vendored = self.tree / "vendor" / "serde"
+        vendored.mkdir(parents=True)
+        (vendored / "Cargo.toml").write_text("")
+        unit(self.target, LIBRARY)
+        self.assertEqual(self.collect(), 0)
+
     def test_an_existing_build_is_left_alone(self):
         unit(self.target, LIBRARY)
         self.collect()

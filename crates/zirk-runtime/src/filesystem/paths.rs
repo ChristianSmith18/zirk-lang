@@ -467,6 +467,15 @@ pub(super) fn normalize(path: &str, style: Style) -> String {
     if rooted && (prefix.len() <= 2 || !names.is_empty()) {
         result.push(style.separator());
     }
+    // Without what came before it, a name such as `c:` would become a drive.
+    if style == Style::Windows
+        && result.is_empty()
+        && names
+            .first()
+            .is_some_and(|name| windows_prefix_length(name) > 0)
+    {
+        result.extend_from_slice(b".\\");
+    }
     for (index, name) in names.iter().enumerate() {
         if index > 0 {
             result.push(style.separator());
@@ -727,5 +736,20 @@ mod tests {
             with_extension(&base, "zip", style).unwrap(),
             encode(b"/d/\xff.tar.zip")
         );
+    }
+
+    #[test]
+    fn normalizing_does_not_turn_a_name_into_a_drive() {
+        let style = Style::Windows;
+        for text in ["a/../c:/x", "./c:/x"] {
+            assert_eq!(normalize(text, style), r".\c:\x");
+            assert_eq!(
+                join(r"d:\base", &normalize(text, style), style),
+                r"d:\base\.\c:\x"
+            );
+            assert_eq!(normalize(&normalize(text, style), style), r".\c:\x");
+        }
+        assert_eq!(normalize("c:/a/../x", style), r"c:\x");
+        assert_eq!(normalize("./c:/x", Style::Posix), "c:/x");
     }
 }

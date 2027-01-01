@@ -20,7 +20,6 @@ pub mod approvals;
 pub mod build_record;
 pub mod bundled;
 pub mod codes;
-pub mod component_templates;
 mod contract_providers;
 pub mod dependencies;
 pub mod doc;
@@ -28,8 +27,6 @@ pub mod format;
 pub mod framework_openapi;
 mod framework_routes;
 pub mod frontend;
-#[cfg(feature = "backend")]
-pub mod generator;
 pub mod initializer;
 pub mod lint;
 mod manifest_edit;

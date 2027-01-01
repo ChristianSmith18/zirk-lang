@@ -23,7 +23,7 @@ pub struct ApprovalError(pub String);
 
 impl std::fmt::Display for ApprovalError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        zirk_runtime_core::display::write_report(f, &self.0)
     }
 }
 
@@ -31,6 +31,7 @@ impl std::error::Error for ApprovalError {}
 
 struct ApprovalContext {
     root: PathBuf,
+    entry: PathBuf,
     project_name: String,
     project_kind: ProjectKind,
     project_id: String,
@@ -45,6 +46,7 @@ struct ApprovalContext {
 struct RequirementNode {
     name: String,
     root: PathBuf,
+    entry: PathBuf,
     version: String,
     integrity: String,
     path: Vec<String>,
@@ -125,6 +127,7 @@ fn context(start: &Path) -> Result<ApprovalContext, ApprovalError> {
     let manifest_digest = format!("{:x}", fingerprint.finalize());
     Ok(ApprovalContext {
         root,
+        entry: manifest.entry,
         project_name: manifest.name,
         project_kind: manifest.kind,
         project_id,
@@ -168,23 +171,30 @@ fn collect_package_requirements(
         root,
         root,
         manifest,
-        &lock,
+        (root, &lock),
         effective_requires,
         requirement_tree,
         path,
+        &mut BTreeSet::from([(root.to_path_buf(), root.to_path_buf())]),
         fingerprint,
     )
 }
 
+/// Records every package that `manifest` reaches. `lock` is the lockfile in
+/// force together with the directory it came from. `visited` holds the package
+/// roots already walked, each with the directory of its lockfile: a package
+/// that several others share is listed under each of them but walked once, and
+/// the identity is the directory, because a package chooses its own name.
 #[allow(clippy::too_many_arguments)] // Recursive graph walk threads its roots and shared approval accumulators explicitly.
 fn collect_package_requirements_from_lock(
     root: &Path,
     consumer_root: &Path,
     manifest: &ProjectManifest,
-    lock: &project::Lockfile,
+    (lock_root, lock): (&Path, &project::Lockfile),
     effective_requires: &mut BTreeSet<crate::project::Capability>,
     requirement_tree: &mut Vec<RequirementNode>,
     path: &mut Vec<String>,
+    visited: &mut BTreeSet<(PathBuf, PathBuf)>,
     fingerprint: &mut Sha256,
 ) -> Result<(), ApprovalError> {
     if manifest.dependencies.is_empty() {
@@ -249,18 +259,21 @@ fn collect_package_requirements_from_lock(
         requirement_tree.push(RequirementNode {
             name: package_manifest.name.clone(),
             root: package_root.clone(),
+            entry: package_manifest.entry.clone(),
             version: entry.version.clone(),
             integrity: entry.hash.clone(),
             path: dependency_path.clone(),
             requires: package_manifest.requires.clone(),
             resources: package_manifest.resources.clone(),
         });
-        if path.contains(&package_manifest.name) {
+        let package_lock_path = package_root.join("zirk.lock");
+        let has_lock = package_lock_path.is_file();
+        let package_lock_root = if has_lock { &package_root } else { lock_root };
+        if !visited.insert((package_root.clone(), package_lock_root.to_path_buf())) {
             continue;
         }
         path.push(package_manifest.name.clone());
-        let package_lock_path = package_root.join("zirk.lock");
-        let package_lock_bytes = if package_lock_path.is_file() {
+        let package_lock_bytes = if has_lock {
             Some(std::fs::read(&package_lock_path).map_err(|error| {
                 ApprovalError(format!(
                     "could not read dependency lockfile `{}`: {error}",
@@ -288,10 +301,11 @@ fn collect_package_requirements_from_lock(
             &package_root,
             consumer_root,
             &package_manifest,
-            package_lock.as_ref().unwrap_or(lock),
+            (package_lock_root, package_lock.as_ref().unwrap_or(lock)),
             effective_requires,
             requirement_tree,
             path,
+            visited,
             fingerprint,
         )?;
         path.pop();
@@ -306,12 +320,19 @@ fn native_declarations(context: &ApprovalContext) -> Result<NativeDeclarations, 
     let packages = context
         .requirement_tree
         .iter()
-        .map(|node| (node.name.as_str(), node.root.as_path()));
-    for (requester, root) in
-        std::iter::once((APPLICATION_REQUESTER, context.root.as_path())).chain(packages)
-    {
+        .map(|node| (node.name.as_str(), node.root.as_path(), &*node.entry));
+    let application = (
+        APPLICATION_REQUESTER,
+        context.root.as_path(),
+        &*context.entry,
+    );
+    let mut listed = BTreeSet::new();
+    for (requester, root, entry) in std::iter::once(application).chain(packages) {
+        if !listed.insert((requester, root)) {
+            continue;
+        }
         let mut functions = BTreeSet::new();
-        collect_externs(root, &mut BTreeSet::new(), &mut functions).map_err(|error| {
+        collect_externs(root, entry, &mut functions).map_err(|error| {
             ApprovalError(format!(
                 "could not read sources in `{}`: {error}",
                 root.display()
@@ -327,43 +348,79 @@ fn native_declarations(context: &ApprovalContext) -> Result<NativeDeclarations, 
     Ok(declarations)
 }
 
-/// Adds the `extern` functions of every source under `directory`, leaving out
-/// build output, hidden directories, and other projects nested inside it.
-fn collect_externs(
-    directory: &Path,
-    visited: &mut BTreeSet<PathBuf>,
-    functions: &mut BTreeSet<String>,
-) -> io::Result<()> {
-    if !visited.insert(directory.canonicalize()?) {
-        return Ok(());
+/// Adds the `extern` functions of every source under `root`, leaving out build
+/// output, hidden directories, and other projects nested inside it. A source in
+/// one of those is still read when the entry or another source imports it,
+/// because it is then part of the package. Links are not walked.
+fn collect_externs(root: &Path, entry: &Path, functions: &mut BTreeSet<String>) -> io::Result<()> {
+    let root = root.canonicalize()?;
+    let mut directories = vec![root.clone()];
+    let mut pending = vec![root.join(entry)];
+    while let Some(directory) = directories.pop() {
+        for entry in std::fs::read_dir(directory)? {
+            let entry = entry?;
+            let path = entry.path();
+            let file_type = entry.file_type()?;
+            if file_type.is_dir() {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                if !name.starts_with('.') && name != "target" && !path.join(".zkinit").is_file() {
+                    directories.push(path);
+                }
+            } else if file_type.is_file()
+                && path.extension().is_some_and(|extension| extension == "zrk")
+            {
+                pending.push(path);
+            }
+        }
     }
-    for entry in std::fs::read_dir(directory)? {
-        let path = entry?.path();
-        let name = path.file_name().unwrap_or_default().to_string_lossy();
-        if path.is_dir() {
-            if !name.starts_with('.') && name != "target" && !path.join(".zkinit").is_file() {
-                collect_externs(&path, visited, functions)?;
+    let mut read = BTreeSet::new();
+    while let Some(written) = pending.pop() {
+        // Imports resolve from the directory the file was reached through, as in
+        // compilation, which reports one that leads nowhere or out of the package.
+        let directory = written.parent().map(Path::canonicalize);
+        let (Ok(path), Some(Ok(directory))) = (written.canonicalize(), directory) else {
+            continue;
+        };
+        if !path.starts_with(&root)
+            || !path.is_file()
+            || !read.insert((path.clone(), directory.clone()))
+        {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path)?;
+        // Most sources have nothing to list and name no other source.
+        if !["extern", "import", "mod"]
+            .iter()
+            .any(|word| text.contains(word))
+        {
+            continue;
+        }
+        let mut sources = zirk_diagnostics::SourceMap::new();
+        let file = sources.add(zirk_diagnostics::SourceFile::new(
+            path.display().to_string(),
+            text,
+        ));
+        // Compilation reports what is wrong with a file; this only lists.
+        let mut sink = zirk_diagnostics::DiagnosticSink::default();
+        let tokens = zirk_lexer::tokenize(sources.file(file), &mut sink);
+        let program = zirk_parser::parse(sources.file(file), &tokens, &mut sink);
+        functions.extend(
+            program
+                .externs
+                .into_iter()
+                .map(|function| function.name.name),
+        );
+        let imports = program.imports.into_iter().filter_map(|import| {
+            if let zirk_ast::ImportSource::Local { path, .. } = import.source {
+                Some(path)
+            } else {
+                None
             }
-        } else if path.extension().is_some_and(|extension| extension == "zrk") && path.is_file() {
-            let text = std::fs::read_to_string(&path)?;
-            if !text.contains("extern") {
-                continue;
-            }
-            let mut sources = zirk_diagnostics::SourceMap::new();
-            let file = sources.add(zirk_diagnostics::SourceFile::new(
-                path.display().to_string(),
-                text,
-            ));
-            // Compilation reports what is wrong with a file; this only lists.
-            let mut sink = zirk_diagnostics::DiagnosticSink::default();
-            let tokens = zirk_lexer::tokenize(sources.file(file), &mut sink);
-            let program = zirk_parser::parse(sources.file(file), &tokens, &mut sink);
-            functions.extend(
-                program
-                    .externs
-                    .into_iter()
-                    .map(|function| function.name.name),
-            );
+        });
+        let reexports = program.module_reexports.into_iter();
+        for written in imports.chain(reexports.map(|reexport| reexport.source_path)) {
+            pending.push(directory.join(format!("{written}.zrk")));
         }
     }
     Ok(())
@@ -1088,7 +1145,6 @@ fn standalone_manifest(script: &Path) -> Result<(PathBuf, ProjectManifest), Appr
         globals: BTreeMap::new(),
         requires: BTreeSet::new(),
         resources: BTreeMap::new(),
-        generators: BTreeMap::new(),
         spans: Default::default(),
         environment_permissions: Default::default(),
         network_permissions: Default::default(),
@@ -1901,7 +1957,7 @@ mod tests {
                 revision: None,
                 registry_identity: None,
                 signing_key_id: None,
-                hash: format!("sha256:{hash}"),
+                hash,
                 package_root: "src/package.zrk".into(),
             };
             std::fs::write(
@@ -1923,9 +1979,178 @@ mod tests {
         changed_nested_manifest =
             changed_nested_manifest.replace("network.connect", "network.listen");
         std::fs::write(nested.join(".zkinit"), changed_nested_manifest).unwrap();
+        assert!(context(&app).is_err(), "the lock covers the manifest");
+        write_lock(&direct, &nested, "acme.nested", "path:vendor/nested");
         assert_ne!(context(&app).unwrap().manifest_digest, original_digest);
 
         std::fs::remove_dir_all(base).unwrap();
+    }
+
+    /// A directory of its own for one test, removed at the end.
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(name: &str) -> Self {
+            let path = std::env::temp_dir().join(format!("zirk-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path.canonicalize().unwrap())
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn package(root: &Path, name: &str, dependencies: &[&str], source: &str) {
+        let kind = if name == "app" && root.ends_with("root") {
+            "application"
+        } else {
+            "package"
+        };
+        let entry = if kind == "package" { "package" } else { "main" };
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join(format!("src/{entry}.zrk")), source).unwrap();
+        let dependencies = dependencies
+            .iter()
+            .map(|name| format!("{name}: {{ from: \"path:../{name}\"; }}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        std::fs::write(
+            root.join(".zkinit"),
+            format!(
+                "project {{ name: \"{name}\"; version: \"1.0.0\"; type: {kind}; }}\ndependencies {{ {dependencies} }}\n"
+            ),
+        )
+        .unwrap();
+    }
+
+    fn lock(base: &Path, root: &Path, names: &[&str]) {
+        let packages = names
+            .iter()
+            .map(|name| {
+                let directory = base.join(name);
+                let manifest = project::read_manifest(&directory.join(".zkinit")).unwrap();
+                let hash = project::package_integrity_hash(&directory, &manifest).unwrap();
+                let package = project::LockedPackage {
+                    name: (*name).into(),
+                    version: "1.0.0".into(),
+                    source: "local".into(),
+                    locator: format!("path:../{name}"),
+                    revision: None,
+                    registry_identity: None,
+                    signing_key_id: None,
+                    hash,
+                    package_root: "src/package.zrk".into(),
+                };
+                ((*name).to_owned(), package)
+            })
+            .collect();
+        std::fs::write(
+            root.join("zirk.lock"),
+            project::format_lockfile(&project::Lockfile { packages }),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn a_shared_dependency_is_walked_once() {
+        let base = Scratch::new("shared-dependency");
+        let layers = (0..24)
+            .map(|layer| [format!("a{layer}"), format!("b{layer}")])
+            .collect::<Vec<_>>();
+        for layer in (0..layers.len()).rev() {
+            let next = layers.get(layer + 1);
+            let next = next.map_or(vec![], |pair| vec![&*pair[0], &*pair[1]]);
+            for name in &layers[layer] {
+                package(&base.path().join(name), name, &next, "");
+            }
+            for name in &layers[layer] {
+                if !next.is_empty() {
+                    lock(base.path(), &base.path().join(name), &next);
+                }
+            }
+        }
+        let root = base.path().join("root");
+        package(&root, "app", &["a0", "b0"], "");
+        lock(base.path(), &root, &["a0", "b0"]);
+
+        // One entry for each declared dependency, not for each path to it.
+        assert_eq!(context(&root).unwrap().requirement_tree.len(), 2 + 23 * 4);
+    }
+
+    #[test]
+    fn a_dependency_named_like_the_application_does_not_hide_its_own() {
+        let base = Scratch::new("application-name");
+        package(&base.path().join("inner"), "inner", &[], "");
+        package(&base.path().join("app"), "app", &["inner"], "");
+        lock(base.path(), &base.path().join("app"), &["inner"]);
+        let root = base.path().join("root");
+        package(&root, "app", &["app"], "");
+        lock(base.path(), &root, &["app"]);
+
+        let context = context(&root).unwrap();
+        let names = context.requirement_tree.iter().map(|node| &*node.name);
+        assert_eq!(names.collect::<Vec<_>>(), ["app", "inner"]);
+    }
+
+    #[test]
+    fn native_functions_are_listed_wherever_the_package_imports_them() {
+        let base = Scratch::new("native-imports");
+        let root = base.path().join("package");
+        for directory in ["src", "target", ".hidden", "nested", "unused/target"] {
+            std::fs::create_dir_all(root.join(directory)).unwrap();
+        }
+        std::fs::write(root.join("nested/.zkinit"), "").unwrap();
+        std::fs::write(
+            root.join("src/package.zrk"),
+            "import { a } from \"../target/one\";\nimport { b } from \"../nested/three\";\nshare mod six from \"../target/six\";\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("target/one.zrk"),
+            "import { c } from \"../.hidden/two\";\nextern \"C\" fn one(): Int32;\n",
+        )
+        .unwrap();
+        for (file, name) in [
+            (".hidden/two.zrk", "two"),
+            ("nested/three.zrk", "three"),
+            ("target/six.zrk", "six"),
+            ("unused/target/four.zrk", "four"),
+        ] {
+            std::fs::write(
+                root.join(file),
+                format!("extern \"C\" fn {name}(): Int32;\n"),
+            )
+            .unwrap();
+        }
+        let outside = base.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("five.zrk"), "extern \"C\" fn five(): Int32;\n").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, root.join("link")).unwrap();
+
+        let mut functions = BTreeSet::new();
+        collect_externs(&root, Path::new("src/package.zrk"), &mut functions).unwrap();
+        assert_eq!(
+            functions.iter().map(String::as_str).collect::<Vec<_>>(),
+            ["one", "six", "three", "two"]
+        );
+    }
+
+    #[test]
+    fn errors_show_terminal_controls_instead_of_sending_them() {
+        let manifest = "project { \"\\u001b[2J\\u000aok\": 1; \"\\u001b[2J\\u000aok\": 2; }";
+        let error = project::parse_manifest(manifest).unwrap_err();
+        assert!(!error.0.contains(['\u{1b}', '\n']), "{:?}", error.0);
+        let shown = ApprovalError("a\u{1b}[2J".into()).to_string();
+        assert!(!shown.contains('\u{1b}'));
     }
 
     #[test]

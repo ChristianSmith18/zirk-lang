@@ -2,11 +2,8 @@
 
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::fs::{File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
-use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Instant, SystemTime};
 
@@ -35,13 +32,53 @@ struct OwnedHttpClient {
     gate: crate::sync_primitives::CooperativeSemaphore,
     request_slots: crate::sync_primitives::CooperativeSemaphore,
     close_gate: crate::sync_primitives::CooperativeSemaphore,
+    /// One turn for each origin in use: HTTP/1.1 requests to the same origin
+    /// share its connection in order, without holding up other origins.
+    turns: Mutex<HashMap<String, Arc<crate::sync_primitives::CooperativeSemaphore>>>,
     pool: Mutex<crate::http_runtime::HttpClientPool>,
     /// Chosen with `use_resolver`; the system's resolver otherwise.
     resolver: Mutex<Option<Arc<crate::network_transport::ChosenResolver>>>,
     closed: AtomicBool,
 }
 
+/// Whose request an origin is serving or, over HTTP/2 and HTTP/3, preparing.
+struct OriginTurn {
+    _permit: crate::sync_primitives::SemaphorePermit,
+    _origin: Arc<crate::sync_primitives::CooperativeSemaphore>,
+}
+
 impl OwnedHttpClient {
+    /// Waits, in order, until no other HTTP/1.1 request to `origin` is under
+    /// way. Taken before a request slot, so that those who wait for a slow
+    /// origin leave the slots to the others.
+    fn turn_for(&self, origin: &str) -> Result<OriginTurn, i32> {
+        let semaphore = {
+            let mut turns = self
+                .turns
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            turns.retain(|_, turn| Arc::strong_count(turn) > 1);
+            match turns.get(origin) {
+                Some(turn) => Arc::clone(turn),
+                None => {
+                    let turn = crate::sync_primitives::CooperativeSemaphore::new(1, 1)
+                        .map(Arc::new)
+                        .map_err(|_| 0)?;
+                    turns.insert(origin.to_owned(), Arc::clone(&turn));
+                    turn
+                }
+            }
+        };
+        let permit = semaphore.acquire().map_err(|error| match error {
+            crate::sync_primitives::SemaphoreError::Cancelled => 7,
+            _ => 0,
+        })?;
+        Ok(OriginTurn {
+            _permit: permit,
+            _origin: semaphore,
+        })
+    }
+
     /// Resolves the client's host names through `resolver` from now on. Idle
     /// connections are dropped so none predates the choice; a request reads it
     /// under the same gate, so none started afterwards does either.
@@ -98,7 +135,7 @@ impl OwnedHttpClient {
 }
 
 enum PreparedHttpClientRequest {
-    Complete(HttpResponseValues),
+    Http1(Box<crate::http_runtime::Http1Exchange>),
     Http2(
         crate::http_runtime::Http2RequestSender,
         crate::http_runtime::HttpTimeouts,
@@ -107,7 +144,7 @@ enum PreparedHttpClientRequest {
     Http3(
         Arc<crate::http3_transport::Http3ClientSession>,
         crate::http_runtime::HttpTimeouts,
-        HttpRequestValues,
+        Box<HttpRequestValues>,
     ),
 }
 
@@ -168,6 +205,28 @@ fn client_identity_matches_values(
     client.executor_id == executor_id
         && client.project_id == project_id
         && client.manifest_digest == manifest_digest
+}
+
+/// WebSockets out of the registry because an operation is using them.
+static HTTP_WEBSOCKETS_IN_USE: AtomicUsize = AtomicUsize::new(0);
+
+struct WebSocketInUse;
+
+impl WebSocketInUse {
+    fn new() -> Self {
+        HTTP_WEBSOCKETS_IN_USE.fetch_add(1, Ordering::Relaxed);
+        Self
+    }
+}
+
+impl Drop for WebSocketInUse {
+    fn drop(&mut self) {
+        HTTP_WEBSOCKETS_IN_USE.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+fn websockets_open(registered: &HashMap<u64, OwnedHttpWebSocket>) -> usize {
+    registered.len() + HTTP_WEBSOCKETS_IN_USE.load(Ordering::Relaxed)
 }
 
 fn http_websockets() -> &'static Mutex<HashMap<u64, OwnedHttpWebSocket>> {
@@ -288,16 +347,9 @@ pub unsafe extern "C" fn zirk_http_form_parse(
         if rooted_body.is_null() {
             return text_failure(0);
         }
-        let body_len = unsafe { crate::array::zirk_rt_array_length(rooted_body) };
-        if body_len > zirk_runtime_core::http_form::MAX_FORM_BODY_BYTES {
-            return text_failure(4);
-        }
-        let mut bytes = Vec::with_capacity(body_len);
-        for index in 0..body_len {
-            let slot = unsafe { crate::array::zirk_rt_array_element(rooted_body, index as i64, 1) };
-            bytes.push(unsafe { *slot.cast::<u8>() });
-        }
-        let fields = match zirk_runtime_core::http_form::parse_form(&bytes) {
+        // Rooted, and nothing is allocated while the form is read.
+        let bytes = unsafe { crate::array::byte_array_slice(rooted_body) };
+        let fields = match zirk_runtime_core::http_form::parse_form(bytes) {
             Ok(fields) => fields,
             Err(zirk_runtime_core::http_form::FormError::BodyTooLarge) => return text_failure(4),
             Err(zirk_runtime_core::http_form::FormError::TooManyFields) => return text_failure(12),
@@ -344,7 +396,7 @@ pub struct HttpMultipartOut {
     content_types: *mut c_void,
     content_type_present: *mut c_void,
     bodies: *mut c_void,
-    upload_handles: *mut c_void,
+    uploads: *mut c_void,
 }
 
 /// Parses a multipart request into parallel managed lists. Optional text uses
@@ -372,7 +424,7 @@ pub unsafe extern "C" fn zirk_http_multipart_parse(
         mut rooted_content_types,
         mut rooted_content_type_present,
         mut rooted_bodies,
-        mut rooted_upload_handles,
+        mut rooted_uploads,
         mut current_text,
         mut current_bytes,
     ) = (
@@ -397,7 +449,7 @@ pub unsafe extern "C" fn zirk_http_multipart_parse(
         (&mut rooted_content_types as *mut *mut c_void).cast(),
         (&mut rooted_content_type_present as *mut *mut c_void).cast(),
         (&mut rooted_bodies as *mut *mut c_void).cast(),
-        (&mut rooted_upload_handles as *mut *mut c_void).cast(),
+        (&mut rooted_uploads as *mut *mut c_void).cast(),
         (&mut current_text as *mut *mut c_void).cast(),
         (&mut current_bytes as *mut *mut c_void).cast(),
     ];
@@ -422,16 +474,9 @@ pub unsafe extern "C" fn zirk_http_multipart_parse(
         if rooted_body.is_null() {
             return HttpMultipartOut::failure(0);
         }
-        let body_len = unsafe { crate::array::zirk_rt_array_length(rooted_body) };
-        if body_len > zirk_runtime_core::http_form::MAX_FORM_BODY_BYTES {
-            return HttpMultipartOut::failure(4);
-        }
-        let mut body_bytes = Vec::with_capacity(body_len);
-        for index in 0..body_len {
-            let slot = unsafe { crate::array::zirk_rt_array_element(rooted_body, index as i64, 1) };
-            body_bytes.push(unsafe { *slot.cast::<u8>() });
-        }
-        let parts = match zirk_runtime_core::http_multipart::parse_multipart(&body_bytes, &boundary)
+        // Rooted until this call ends, and the collector moves nothing.
+        let body_bytes = unsafe { crate::array::byte_array_slice(rooted_body) };
+        let parts = match zirk_runtime_core::http_multipart::parse_multipart(body_bytes, &boundary)
         {
             Ok(parts) => parts,
             Err(zirk_runtime_core::http_multipart::MultipartError::BodyTooLarge) => {
@@ -443,7 +488,6 @@ pub unsafe extern "C" fn zirk_http_multipart_parse(
             Err(_) => return HttpMultipartOut::failure(3),
         };
 
-        let mut created_uploads = Vec::new();
         let element_size = std::mem::size_of::<*mut c_void>();
         let element_align = std::mem::align_of::<*mut c_void>();
         rooted_names = unsafe { crate::list::zirk_rt_list_new(element_size, element_align, true) };
@@ -454,7 +498,7 @@ pub unsafe extern "C" fn zirk_http_multipart_parse(
             unsafe { crate::list::zirk_rt_list_new(element_size, element_align, true) };
         rooted_content_type_present = unsafe { crate::list::zirk_rt_list_new(1, 1, false) };
         rooted_bodies = unsafe { crate::list::zirk_rt_list_new(element_size, element_align, true) };
-        rooted_upload_handles = unsafe {
+        rooted_uploads = unsafe {
             crate::list::zirk_rt_list_new(
                 std::mem::size_of::<u64>(),
                 std::mem::align_of::<u64>(),
@@ -462,22 +506,8 @@ pub unsafe extern "C" fn zirk_http_multipart_parse(
             )
         };
         for part in parts {
-            let upload_handle = if part.filename.is_some() {
-                match create_http_upload(&part.body, crate::executor::current_task()) {
-                    Ok(handle) => {
-                        created_uploads.push(handle);
-                        handle
-                    }
-                    Err(()) => {
-                        for handle in created_uploads {
-                            close_http_upload(handle, crate::executor::current_task());
-                        }
-                        return HttpMultipartOut::failure(2);
-                    }
-                }
-            } else {
-                0
-            };
+            // `HTTPMultipartPart` marks here the files that the program closes.
+            let upload = u64::from(part.filename.is_some());
             current_text = crate::string::alloc_owned(&part.name);
             unsafe {
                 crate::list::zirk_rt_list_add(
@@ -490,8 +520,8 @@ pub unsafe extern "C" fn zirk_http_multipart_parse(
             };
             unsafe {
                 crate::list::zirk_rt_list_add(
-                    rooted_upload_handles,
-                    (&upload_handle as *const u64).cast(),
+                    rooted_uploads,
+                    (&upload as *const u64).cast(),
                     std::mem::size_of::<u64>(),
                     std::mem::align_of::<u64>(),
                     false,
@@ -557,7 +587,7 @@ pub unsafe extern "C" fn zirk_http_multipart_parse(
             content_types: rooted_content_types,
             content_type_present: rooted_content_type_present,
             bodies: rooted_bodies,
-            upload_handles: rooted_upload_handles,
+            uploads: rooted_uploads,
         }
     })();
     crate::zirk_rt_pop_frame();
@@ -575,72 +605,9 @@ impl HttpMultipartOut {
             content_types: std::ptr::null_mut(),
             content_type_present: std::ptr::null_mut(),
             bodies: std::ptr::null_mut(),
-            upload_handles: std::ptr::null_mut(),
+            uploads: std::ptr::null_mut(),
         }
     }
-}
-
-/// Reads an explicit bounded range from a task-owned multipart temporary file.
-///
-/// # Safety
-/// `out` must point to writable `HttpStreamReadOut` storage.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn zirk_http_upload_read(
-    handle: u64,
-    offset: u64,
-    max_bytes: u64,
-    out: *mut HttpStreamReadOut,
-) {
-    if out.is_null() {
-        return;
-    }
-    let result = (|| {
-        if max_bytes == 0 || max_bytes > 64 * 1024 {
-            return Err(HTTP_ERROR_INVALID_ARGUMENT);
-        }
-        let owner = crate::executor::current_task();
-        let mut uploads = http_uploads()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(upload) = uploads.get_mut(&handle) else {
-            return Err(8);
-        };
-        if upload.owner != owner {
-            return Err(1);
-        }
-        if offset > upload.size {
-            return Err(HTTP_ERROR_INVALID_ARGUMENT);
-        }
-        if offset == upload.size {
-            return Ok(HttpStreamReadOut {
-                kind: 1,
-                error: 0,
-                bytes: std::ptr::null_mut(),
-            });
-        }
-        let length = usize::try_from((upload.size - offset).min(max_bytes)).map_err(|_| 3)?;
-        upload.file.seek(SeekFrom::Start(offset)).map_err(|_| 2)?;
-        let mut bytes = vec![0; length];
-        upload.file.read_exact(&mut bytes).map_err(|_| 2)?;
-        Ok(HttpStreamReadOut {
-            kind: 0,
-            error: 0,
-            bytes: crate::array::alloc_byte_array(&bytes),
-        })
-    })();
-    let outcome = result.unwrap_or_else(|error| HttpStreamReadOut {
-        kind: 2,
-        error,
-        bytes: std::ptr::null_mut(),
-    });
-    unsafe { out.write(outcome) };
-}
-
-/// Closes and deletes a task-owned multipart temporary file. Closing twice is
-/// idempotent; a foreign task cannot close another task's upload.
-#[unsafe(no_mangle)]
-pub extern "C" fn zirk_http_upload_close(handle: u64) -> bool {
-    close_http_upload(handle, crate::executor::current_task())
 }
 
 /// Request values borrowed only for the duration of a generated HTTP handler
@@ -653,6 +620,8 @@ pub struct HttpServerRequest {
     pub body: *mut c_void,
     /// The client's address, or an empty text.
     pub client: *mut c_void,
+    /// Why the body was not kept, or null when it was.
+    pub refusal: *mut c_void,
 }
 
 /// Response fields written by the generated handler thunk. The returned
@@ -1221,8 +1190,7 @@ pub unsafe extern "C-unwind" fn zirk_http_server_serve_http3(
             )
             .and_then(|config| {
                 config.into_http3_quic_config_with_stream_limit(max_streams_per_connection)
-            })
-            .map_err(|_| crate::http_runtime::HttpRuntimeError::Protocol)?;
+            })?;
             let (endpoint, _) =
                 crate::http3_transport::bind_server_endpoint(address, &grant, server_config)?;
             let stop = server_stop(control_handle)
@@ -1304,6 +1272,9 @@ fn http3_request_values(
     let mut values = HttpRequestValues::new(method, url);
     values.method_token = method_token;
     values.client = request.extensions().get::<std::net::IpAddr>().copied();
+    values.refusal = (request.extensions())
+        .get::<crate::http3_transport::BodyRefusal>()
+        .map(|refusal| refusal.0);
     for (name, _) in request.headers().iter() {
         for value in request.headers().get_all(name).iter() {
             values
@@ -1382,7 +1353,8 @@ fn http_server_error_code(error: crate::http_runtime::HttpRuntimeError) -> i32 {
         crate::http_runtime::HttpRuntimeError::UnsupportedMethod => 14,
         crate::http_runtime::HttpRuntimeError::PermissionDenied => 1,
         crate::http_runtime::HttpRuntimeError::Transport => 2,
-        crate::http_runtime::HttpRuntimeError::Protocol => 3,
+        crate::http_runtime::HttpRuntimeError::Protocol
+        | crate::http_runtime::HttpRuntimeError::UnsupportedCoding => 3,
         crate::http_runtime::HttpRuntimeError::BodyTooLarge
         | crate::http_runtime::HttpRuntimeError::HeadersTooLarge
         | crate::http_runtime::HttpRuntimeError::TooManyParts => 4,
@@ -1391,6 +1363,9 @@ fn http_server_error_code(error: crate::http_runtime::HttpRuntimeError) -> i32 {
         crate::http_runtime::HttpRuntimeError::Cancelled => 7,
         crate::http_runtime::HttpRuntimeError::BodyConsumed => 8,
         crate::http_runtime::HttpRuntimeError::InvalidJson => 9,
+        crate::http_runtime::HttpRuntimeError::InvalidServerIdentity => 17,
+        crate::http_runtime::HttpRuntimeError::KeyMismatch => 18,
+        crate::http_runtime::HttpRuntimeError::AddressInUse => 19,
     }
 }
 
@@ -1480,7 +1455,7 @@ pub unsafe extern "C-unwind" fn zirk_http_server_websocket_serve_once(
                 let mut sockets = http_websockets()
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if sockets.len() >= MAX_HTTP_WEBSOCKETS {
+                if websockets_open(&sockets) >= MAX_HTTP_WEBSOCKETS {
                     return Err(crate::http_runtime::HttpRuntimeError::Transport);
                 }
                 let mut handle = NEXT_CLIENT_HANDLE.fetch_add(1, Ordering::Relaxed).max(1);
@@ -1661,7 +1636,7 @@ pub unsafe extern "C-unwind" fn zirk_http_server_websocket_serve_http3_once(
                 let mut sockets = http_websockets()
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if sockets.len() >= MAX_HTTP_WEBSOCKETS {
+                if websockets_open(&sockets) >= MAX_HTTP_WEBSOCKETS {
                     return Err(2);
                 }
                 let mut handle = NEXT_CLIENT_HANDLE.fetch_add(1, Ordering::Relaxed).max(1);
@@ -1698,102 +1673,6 @@ pub unsafe extern "C-unwind" fn zirk_http_server_websocket_serve_http3_once(
 static NEXT_STREAM_HANDLE: AtomicU64 = AtomicU64::new(1);
 static STREAMS: OnceLock<Mutex<HashMap<u64, OwnedHttpStream>>> = OnceLock::new();
 const MAX_HTTP_STREAMS: usize = 1_024;
-
-static NEXT_UPLOAD_HANDLE: AtomicU64 = AtomicU64::new(1);
-static HTTP_UPLOADS: OnceLock<Mutex<HashMap<u64, OwnedHttpUpload>>> = OnceLock::new();
-const MAX_HTTP_UPLOADS: usize = 256;
-
-struct OwnedHttpUpload {
-    owner: TaskId,
-    file: File,
-    path: PathBuf,
-    size: u64,
-}
-
-impl Drop for OwnedHttpUpload {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
-    }
-}
-
-fn http_uploads() -> &'static Mutex<HashMap<u64, OwnedHttpUpload>> {
-    HTTP_UPLOADS.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn close_http_upload(handle: u64, owner: TaskId) -> bool {
-    let mut uploads = http_uploads()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    match uploads.get(&handle) {
-        None => true,
-        Some(upload) if upload.owner != owner => false,
-        Some(_) => {
-            uploads.remove(&handle);
-            true
-        }
-    }
-}
-
-fn create_http_upload(bytes: &[u8], owner: TaskId) -> Result<u64, ()> {
-    {
-        let uploads = http_uploads()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if uploads.len() >= MAX_HTTP_UPLOADS {
-            return Err(());
-        }
-    }
-
-    let directory = std::env::temp_dir();
-    let mut resource = None;
-    for _ in 0..64 {
-        let sequence = NEXT_UPLOAD_HANDLE.fetch_add(1, Ordering::Relaxed).max(1);
-        let path = directory.join(format!(
-            "zirk-http-upload-{}-{sequence}.tmp",
-            std::process::id()
-        ));
-        let mut options = OpenOptions::new();
-        options.read(true).write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        match options.open(&path) {
-            Ok(file) => {
-                resource = Some(OwnedHttpUpload {
-                    owner,
-                    file,
-                    path,
-                    size: bytes.len() as u64,
-                });
-                break;
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(_) => return Err(()),
-        }
-    }
-    let mut resource = resource.ok_or(())?;
-    resource.file.write_all(bytes).map_err(|_| ())?;
-    resource.file.seek(SeekFrom::Start(0)).map_err(|_| ())?;
-
-    let mut uploads = http_uploads()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if uploads.len() >= MAX_HTTP_UPLOADS {
-        return Err(());
-    }
-    let mut handle = NEXT_UPLOAD_HANDLE.fetch_add(1, Ordering::Relaxed).max(1);
-    while handle == 0 || uploads.contains_key(&handle) {
-        handle = NEXT_UPLOAD_HANDLE.fetch_add(1, Ordering::Relaxed).max(1);
-    }
-    uploads.insert(handle, resource);
-    Ok(handle)
-}
-
-pub(crate) fn close_task_uploads(owner: TaskId) {
-    drop(take_owned(&HTTP_UPLOADS, |upload| upload.owner == owner));
-}
 
 struct OwnedHttpStream {
     owner: TaskId,
@@ -2101,7 +1980,9 @@ pub(crate) fn invoke_http_server_callback(
         mut rooted_headers,
         mut rooted_body,
         mut rooted_client,
+        mut rooted_refusal,
     ) = (
+        std::ptr::null_mut(),
         std::ptr::null_mut(),
         std::ptr::null_mut(),
         std::ptr::null_mut(),
@@ -2114,6 +1995,7 @@ pub(crate) fn invoke_http_server_callback(
         (&mut rooted_headers as *mut *mut c_void).cast(),
         (&mut rooted_body as *mut *mut c_void).cast(),
         (&mut rooted_client as *mut *mut c_void).cast(),
+        (&mut rooted_refusal as *mut *mut c_void).cast(),
     ];
     unsafe { crate::zirk_rt_push_frame(roots.as_mut_ptr(), roots.len() as i64) };
     rooted_method = crate::string::alloc_owned(request.method.as_str());
@@ -2121,12 +2003,16 @@ pub(crate) fn invoke_http_server_callback(
     rooted_headers = crate::array::alloc_byte_array(&encoded_headers);
     rooted_body = crate::array::alloc_byte_array(&request.body);
     rooted_client = crate::string::alloc_owned(&client);
+    if let Some(refusal) = request.refusal {
+        rooted_refusal = crate::string::alloc_owned(refusal);
+    }
     let borrowed = HttpServerRequest {
         method: rooted_method,
         target: rooted_target,
         headers: rooted_headers,
         body: rooted_body,
         client: rooted_client,
+        refusal: rooted_refusal,
     };
     let mut response = HttpServerResponse {
         status: 500,
@@ -2349,12 +2235,7 @@ fn copy_response_bytes(body: *const c_void) -> Result<Vec<u8>, i32> {
     if length > zirk_runtime_core::http_values::MAX_HTTP_BUFFERED_BODY_BYTES {
         return Err(4);
     }
-    let mut bytes = Vec::with_capacity(length);
-    for index in 0..length {
-        let slot = unsafe { crate::array::zirk_rt_array_element(body, index as i64, 1) };
-        bytes.push(unsafe { *slot.cast::<u8>() });
-    }
-    Ok(bytes)
+    Ok(unsafe { crate::array::byte_array_slice(body) }.to_vec())
 }
 
 fn decode_response_text(bytes: Vec<u8>) -> Result<String, i32> {
@@ -2386,7 +2267,7 @@ fn error_code(error: crate::http_runtime::HttpRuntimeError) -> i32 {
         E::InvalidRequest => 0,
         E::PermissionDenied => 1,
         E::Transport => 2,
-        E::Protocol => 3,
+        E::Protocol | E::UnsupportedCoding => 3,
         E::BodyTooLarge | E::HeadersTooLarge | E::TooManyParts => 4,
         E::InvalidText => 5,
         E::Timeout => 6,
@@ -2394,6 +2275,9 @@ fn error_code(error: crate::http_runtime::HttpRuntimeError) -> i32 {
         E::BodyConsumed => 8,
         E::InvalidJson => 9,
         E::UnsupportedMethod => 14,
+        E::InvalidServerIdentity => 17,
+        E::KeyMismatch => 18,
+        E::AddressInUse => 19,
     }
 }
 
@@ -2757,6 +2641,7 @@ fn create_http_client_config_with_timeouts_and_protocol(
                 gate,
                 request_slots,
                 close_gate,
+                turns: Mutex::default(),
                 resolver: Mutex::new(None),
                 pool: Mutex::new(pool),
                 closed: AtomicBool::new(false),
@@ -2998,9 +2883,9 @@ pub unsafe extern "C" fn zirk_http_client_request(
     }
 }
 
-/// The part of a buffered client request that runs under the client's gate:
-/// the grant, with the resolver chosen by then, the pooled connection and the
-/// exchange.
+/// One buffered request of a shared client. The grant, with the resolver chosen
+/// by then, and the pooled connection are settled under the client's gate; the
+/// exchange runs outside it.
 fn send_through_client(
     client: &OwnedHttpClient,
     mut request: HttpRequestValues,
@@ -3012,6 +2897,7 @@ fn send_through_client(
     if client.closed.load(Ordering::Acquire) {
         return Err(0);
     }
+    let turn = client.turn_for(&origin)?;
     let _request_slot = client
         .request_slots
         .acquire()
@@ -3037,48 +2923,50 @@ fn send_through_client(
             .pool
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let prepared = {
+        #[cfg_attr(not(feature = "http3"), allow(unused_labels))]
+        let prepared = 'prepared: {
             #[cfg(feature = "http3")]
             if let Some(session) = pool
                 .prepare_shared_http3(&mut request, &grant)
                 .map_err(error_code)?
             {
-                PreparedHttpClientRequest::Http3(session, pool.timeouts(), request.clone())
-            } else {
-                pool.ensure_shared_connection(&request, Arc::clone(&grant))
-                    .map_err(error_code)?;
-                match pool
-                    .prepare_shared_http2(&mut request, &grant)
-                    .map_err(error_code)?
-                {
-                    Some(sender) => PreparedHttpClientRequest::Http2(sender, pool.timeouts()),
-                    None => PreparedHttpClientRequest::Complete(
-                        pool.request(request.clone(), Arc::clone(&grant))
-                            .map_err(error_code)?,
-                    ),
-                }
+                break 'prepared PreparedHttpClientRequest::Http3(
+                    session,
+                    pool.timeouts(),
+                    Box::new(request.clone()),
+                );
             }
-            #[cfg(not(feature = "http3"))]
+            pool.ensure_shared_connection(&request, Arc::clone(&grant))
+                .map_err(error_code)?;
+            match pool
+                .prepare_shared_http2(&mut request, &grant)
+                .map_err(error_code)?
             {
-                pool.ensure_shared_connection(&request, Arc::clone(&grant))
-                    .map_err(error_code)?;
-                match pool
-                    .prepare_shared_http2(&mut request, &grant)
-                    .map_err(error_code)?
-                {
-                    Some(sender) => PreparedHttpClientRequest::Http2(sender, pool.timeouts()),
-                    None => PreparedHttpClientRequest::Complete(
-                        pool.request(request.clone(), Arc::clone(&grant))
-                            .map_err(error_code)?,
-                    ),
-                }
+                Some(sender) => PreparedHttpClientRequest::Http2(sender, pool.timeouts()),
+                None => PreparedHttpClientRequest::Http1(Box::new(
+                    pool.take_shared_http1(&mut request).map_err(error_code)?,
+                )),
             }
         };
         drop(pool);
         (grant, prepared)
     };
+    // Streams of one connection run side by side; an HTTP/1.1 exchange does not.
+    let _turn = matches!(prepared, PreparedHttpClientRequest::Http1(_)).then_some(turn);
     let response = match prepared {
-        PreparedHttpClientRequest::Complete(response) => response,
+        PreparedHttpClientRequest::Http1(mut exchange) => {
+            let response = exchange.send(request, &grant).map_err(error_code)?;
+            let _pool_permit = client.gate.acquire().map_err(|error| match error {
+                crate::sync_primitives::SemaphoreError::Cancelled => 7,
+                _ => 0,
+            })?;
+            client
+                .pool
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .finish_shared_http1(*exchange, &request_url, &response);
+            response
+        }
         PreparedHttpClientRequest::Http2(sender, timeouts) => {
             let response = sender.send(request, &grant, timeouts);
             let _pool_permit = client.gate.acquire().map_err(|error| match error {
@@ -3109,7 +2997,7 @@ fn send_through_client(
         #[cfg(feature = "http3")]
         PreparedHttpClientRequest::Http3(session, timeouts, request) => {
             let response = crate::http_runtime::HttpClientPool::request_http3_session(
-                request,
+                *request,
                 Arc::clone(&grant),
                 session,
                 timeouts,
@@ -3207,6 +3095,7 @@ pub unsafe extern "C" fn zirk_http_client_request_stream(
         if client.closed.load(Ordering::Acquire) {
             return Err(0);
         }
+        let turn = client.turn_for(&origin)?;
         let _request_slot = client
             .request_slots
             .acquire()
@@ -3237,34 +3126,42 @@ pub unsafe extern "C" fn zirk_http_client_request_stream(
                 .prepare_shared_http2(&mut request, &grant)
                 .map_err(error_code)?
             {
-                Some(sender) => Some((sender, pool.timeouts())),
-                None => {
-                    let response = pool
-                        .request_streaming(request, Arc::clone(&grant), || {
-                            next_http_upload_chunk(
-                                callback,
-                                context,
-                                producer_errors,
-                                &mut chunk_index,
-                            )
-                        })
-                        .map_err(error_code)?;
-                    invalidate_cached_uris_after_write(
-                        &request_for_cache_invalidation,
-                        response.status,
-                        &response.headers,
-                    );
-                    return successful_client_response(
-                        response.status.as_u16(),
-                        &response.headers,
-                        &response.body,
-                        response.protocol,
-                    );
-                }
+                Some(sender) => Ok((sender, pool.timeouts())),
+                None => Err(pool.take_shared_http1(&mut request).map_err(error_code)?),
             }
         };
-        let (sender, timeouts) = prepared.expect("HTTP/2 reusable upload preparation has a sender");
         drop(_pool_permit);
+        let _turn = prepared.is_err().then_some(turn);
+        let (sender, timeouts) = match prepared {
+            Ok(prepared) => prepared,
+            Err(mut exchange) => {
+                let response = exchange
+                    .send_streaming(request, &grant, || {
+                        next_http_upload_chunk(callback, context, producer_errors, &mut chunk_index)
+                    })
+                    .map_err(error_code)?;
+                let _pool_permit = client.gate.acquire().map_err(|error| match error {
+                    crate::sync_primitives::SemaphoreError::Cancelled => 7,
+                    _ => 0,
+                })?;
+                client
+                    .pool
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .finish_shared_http1(exchange, &request_url, &response);
+                invalidate_cached_uris_after_write(
+                    &request_for_cache_invalidation,
+                    response.status,
+                    &response.headers,
+                );
+                return successful_client_response(
+                    response.status.as_u16(),
+                    &response.headers,
+                    &response.body,
+                    response.protocol,
+                );
+            }
+        };
         let response = sender.send_streaming(request, &grant, timeouts, || {
             next_http_upload_chunk(callback, context, producer_errors, &mut chunk_index)
         });
@@ -3460,7 +3357,7 @@ fn register_websocket(socket: crate::http_runtime::HttpWebSocket) -> Result<u64,
     let mut sockets = http_websockets()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if sockets.len() >= MAX_HTTP_WEBSOCKETS {
+    if websockets_open(&sockets) >= MAX_HTTP_WEBSOCKETS {
         return Err(2);
     }
     let mut handle = NEXT_CLIENT_HANDLE.fetch_add(1, Ordering::Relaxed).max(1);
@@ -3683,7 +3580,8 @@ fn with_http_websocket<T>(
     handle: u64,
     operation: impl FnOnce(&mut crate::http_runtime::HttpWebSocket) -> Result<T, i32>,
 ) -> Result<T, i32> {
-    let mut owned = {
+    // Counted while the registry is locked, so that no one sees a free place.
+    let (mut owned, in_use) = {
         let mut sockets = http_websockets()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -3692,13 +3590,14 @@ fn with_http_websocket<T>(
             sockets.insert(handle, owned);
             return Err(1);
         }
-        owned
+        (owned, WebSocketInUse::new())
     };
     let outcome = operation(&mut owned.socket);
-    http_websockets()
+    let mut sockets = http_websockets()
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(handle, owned);
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    sockets.insert(handle, owned);
+    drop(in_use);
     outcome
 }
 
@@ -5164,11 +5063,10 @@ fn validate_json_document(body: &[u8]) -> Result<(), crate::http_runtime::HttpRu
 #[cfg(test)]
 mod tests {
     use super::{
-        ClientCloseAttempt, OwnedHttpClient, client_identity_matches_values, create_http_upload,
-        decode_all_headers, decode_header_values, decode_response_text, http_uploads,
-        serialize_request_headers, serialize_response_headers, validate_json_document,
+        ClientCloseAttempt, OwnedHttpClient, client_identity_matches_values, decode_all_headers,
+        decode_header_values, decode_response_text, serialize_request_headers,
+        serialize_response_headers, validate_json_document,
     };
-    use crate::executor::Executor;
     use std::sync::{Mutex, atomic::AtomicBool};
     use zirk_runtime_core::http_values::Headers;
 
@@ -5204,6 +5102,7 @@ mod tests {
             gate: crate::sync_primitives::CooperativeSemaphore::new(1, 1).unwrap(),
             request_slots: crate::sync_primitives::CooperativeSemaphore::new(8, 8).unwrap(),
             close_gate: crate::sync_primitives::CooperativeSemaphore::new(1, 1).unwrap(),
+            turns: Mutex::default(),
             resolver: Mutex::new(None),
             pool: Mutex::new(
                 crate::http_runtime::HttpClientPool::new_shared(
@@ -5274,48 +5173,6 @@ mod tests {
     }
 
     #[test]
-    fn managed_multipart_uploads_delete_temporary_files_on_close_and_task_exit() {
-        use std::sync::{Arc, Mutex};
-
-        let task_exit_path = Arc::new(Mutex::new(None));
-        let path_for_task = Arc::clone(&task_exit_path);
-        let outcome = Executor::new().run_with_root(move || {
-            let owner = crate::executor::current_task();
-            let handle = create_http_upload(b"temporary upload", owner).unwrap();
-            let path = http_uploads()
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .get(&handle)
-                .unwrap()
-                .path
-                .clone();
-            assert!(path.exists());
-            assert!(super::close_http_upload(handle, owner));
-            assert!(!path.exists());
-
-            let task_owned_handle = create_http_upload(b"task cleanup", owner).unwrap();
-            let task_path = http_uploads()
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .get(&task_owned_handle)
-                .unwrap()
-                .path
-                .clone();
-            *path_for_task
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(task_path);
-            0
-        });
-        assert!(matches!(outcome, crate::task::TaskOutcome::Value(0)));
-        let task_path = task_exit_path
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-            .unwrap();
-        assert!(!task_path.exists());
-    }
-
-    #[test]
     fn json_document_validator_accepts_values_and_rejects_malformed_payloads() {
         assert!(validate_json_document(br#"{"filter":{"active":true}}"#).is_ok());
         assert!(validate_json_document(b"true").is_ok());
@@ -5369,6 +5226,7 @@ mod tests {
                 gate: semaphore(1),
                 request_slots: semaphore(8),
                 close_gate: semaphore(1),
+                turns: Mutex::default(),
                 pool: Mutex::new(
                     crate::http_runtime::HttpClientPool::new_shared(
                         1,
@@ -5399,6 +5257,112 @@ mod tests {
         });
         assert_eq!(old.load(Ordering::Relaxed), 0);
         assert_eq!(new.load(Ordering::Relaxed), 1);
+    }
+
+    /// Two HTTP/1.1 origins, the first of which answers only once the second
+    /// has: a request to one does not wait for the other.
+    #[test]
+    fn a_slow_http1_origin_does_not_hold_up_the_others() {
+        use super::{OwnedHttpClient, send_through_client};
+        use std::io::{Read, Write};
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+        use std::time::Duration;
+        use zirk_runtime_core::http_values::{HttpMethod, HttpRequestValues, Url};
+        use zirk_runtime_core::permission_grant::{
+            APPLICATION_REQUESTER, PermissionScopes, ResourceScopes,
+        };
+
+        fn serve(answer: impl FnOnce() + Send + 'static) -> (String, std::thread::JoinHandle<()>) {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let origin = format!("http://{}", listener.local_addr().unwrap());
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    let mut byte = [0];
+                    stream.read_exact(&mut byte).unwrap();
+                    request.push(byte[0]);
+                }
+                answer();
+                stream
+                    .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok")
+                    .unwrap();
+            });
+            (origin, server)
+        }
+
+        let (answered, other_answered) = std::sync::mpsc::channel();
+        let (slow, slow_server) = serve(move || {
+            other_answered
+                .recv_timeout(Duration::from_secs(10))
+                .expect("the other origin answers meanwhile");
+        });
+        let (fast, fast_server) = serve(move || answered.send(()).unwrap());
+
+        let mut approved = PermissionScopes::default();
+        approved.requesters.insert(
+            APPLICATION_REQUESTER.to_owned(),
+            ResourceScopes {
+                network_connect: [slow.clone(), fast.clone()].into(),
+                ..Default::default()
+            },
+        );
+        let _serial = crate::environment::tests::GRANT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::permissions::replace_current_scopes_for_test(approved);
+        let outcome = crate::executor::Executor::new().run_with_root(move || {
+            let semaphore = |permits| {
+                crate::sync_primitives::CooperativeSemaphore::new(permits, permits).unwrap()
+            };
+            let client = Arc::new(OwnedHttpClient {
+                executor_id: 0,
+                project_id: String::new(),
+                manifest_digest: String::new(),
+                proxy_origin: None,
+                gate: semaphore(1),
+                request_slots: semaphore(8),
+                close_gate: semaphore(1),
+                turns: Mutex::default(),
+                pool: Mutex::new(
+                    crate::http_runtime::HttpClientPool::new_shared(
+                        2,
+                        crate::http_runtime::HttpTimeouts::default(),
+                    )
+                    .unwrap(),
+                ),
+                resolver: Mutex::new(None),
+                closed: AtomicBool::new(false),
+            });
+            let requests = [slow, fast].map(|origin| {
+                let client = Arc::clone(&client);
+                let task = crate::executor::spawn(move || {
+                    let url = Url::parse(&format!("{origin}/")).unwrap();
+                    let request = HttpRequestValues::new(HttpMethod::Get, url);
+                    assert_eq!(send_through_client(&client, request).unwrap().body, b"ok");
+                    1
+                });
+                crate::executor::yield_now();
+                task
+            });
+            for request in requests {
+                assert_eq!(crate::executor::await_task(request), 1);
+            }
+            // Both connections are kept for the next request.
+            assert_eq!(client.pool.lock().unwrap().pooled_origin_count(), 2);
+            0
+        });
+        slow_server.join().unwrap();
+        fast_server.join().unwrap();
+        assert!(matches!(outcome, crate::task::TaskOutcome::Value(0)));
+    }
+
+    #[test]
+    fn a_websocket_in_use_keeps_its_place() {
+        let none = std::collections::HashMap::new();
+        let _in_use = super::WebSocketInUse::new();
+        assert!(super::websockets_open(&none) >= 1);
     }
 
     #[test]

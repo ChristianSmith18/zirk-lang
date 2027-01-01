@@ -29,7 +29,7 @@ pub struct StandardModule {
 /// The type and method names that reach the bundled collection pipeline
 /// (`std/collections/pipeline.zrk`). Every adapter not listed as a member is
 /// only reachable through an iterator, whose type or constructor names it.
-const PIPELINE_TYPES: &[&str] = &["Iterable", "Iterator", "iterator"];
+const PIPELINE_TYPES: &[&str] = &["Iterable", "Iterator", "Generator", "gen", "iterator"];
 const PIPELINE_MEMBERS: &[&str] = &[
     "flat_map",
     "take",
@@ -653,8 +653,6 @@ pub fn compiler_binding_for_http_member(name: &str) -> Option<&'static str> {
         "route_match_native" => Some("std.http.route_match"),
         "decode_fields_intrinsic" => Some("std.http.form_parse"),
         "multipart_parse_intrinsic" => Some("std.http.multipart_parse"),
-        "read_upload_native" => Some("std.http.upload_read"),
-        "close_upload_native" => Some("std.http.upload_close"),
         "server_control_create_native" => Some("std.http.server.control_create"),
         "server_control_request_shutdown_native" => {
             Some("std.http.server.control_request_shutdown")

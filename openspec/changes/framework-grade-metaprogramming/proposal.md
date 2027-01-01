@@ -32,3 +32,7 @@ Zirk's bounded decorator pipeline can describe and generate a small set of check
 ## Impact
 
 The change affects decorator expansion, compiler metadata and IR, module-graph processing, project builds and caches, package API/provenance, HTTP routing, diagnostics, CLI/build tooling, generated-source maps, and native/interpreter/browser conformance where supported. It adds framework-oriented compile-time contracts and runtime library behavior but does not add framework-specific language targets such as `module`, `controller`, `component`, or `entity`. It does not add runtime reflection or give decorators host permissions. Public semantics, examples, status, limitations, and roadmap changes require a companion `../zirk-lang-site` sync from the reviewed compiler revision.
+
+## Withdrawn
+
+On 2027-01-01 the build generators (`generators` in `.zkinit`, `zirk generate`) and the component templates that depended on them were removed. A tool that writes source files is a program of its own, not part of the language. The specs `zirk-framework-generators` and `zirk-project-model` of this change were deleted; section 5 of the tasks, except persistence mappings, and the component demonstration describe removed work.

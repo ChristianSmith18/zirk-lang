@@ -51,8 +51,6 @@ fn dispatch(args: &[String]) -> i32 {
     match args.first().map(String::as_str) {
         Some("check") => check(&args[1..]),
         Some("openapi") => openapi(&args[1..]),
-        #[cfg(feature = "backend")]
-        Some("generate") => generate(&args[1..]),
         Some("info") => zirk_cli::query::info(&args[1..]),
         Some("api") => zirk_cli::query::api(&args[1..]),
         Some("format") => format(&args[1..]),
@@ -1016,6 +1014,7 @@ fn openapi(args: &[String]) -> i32 {
         &result.route_parameter_bindings,
         title,
         version,
+        &result.program,
         &result.checked,
         &result.sources,
     ) {
@@ -1066,50 +1065,6 @@ fn openapi(args: &[String]) -> i32 {
         println!("{document}");
     }
     0
-}
-
-#[cfg(feature = "backend")]
-fn generate(args: &[String]) -> i32 {
-    let check = args.iter().any(|arg| arg == "--check");
-    let inputs: Vec<_> = args.iter().filter(|arg| !arg.starts_with('-')).collect();
-    if args
-        .iter()
-        .any(|arg| arg.starts_with('-') && arg != "--check")
-        || inputs.len() > 1
-    {
-        return fail(
-            codes::INVALID_USAGE,
-            "invalid `zirk generate` arguments",
-            "the command accepts one project directory and optional `--check`",
-            Some("run `zirk generate [project] [--check]`"),
-        );
-    }
-    let start = inputs
-        .first()
-        .map_or_else(|| PathBuf::from("."), |path| PathBuf::from(path.as_str()));
-    let manifest_path = if start.is_dir() {
-        start.join(".zkinit")
-    } else {
-        start
-    };
-    let root = manifest_path
-        .parent()
-        .filter(|path| !path.as_os_str().is_empty())
-        .unwrap_or(std::path::Path::new("."));
-    match zirk_cli::generator::run_project_generators(root, check) {
-        Ok(messages) => {
-            for message in messages {
-                println!("{message}");
-            }
-            0
-        }
-        Err(error) => fail(
-            codes::INVALID_PROJECT,
-            "generator execution failed",
-            &error.to_string(),
-            Some("check the exact locked package, declared inputs, and generator resource budgets"),
-        ),
-    }
 }
 
 #[cfg(feature = "backend")]
@@ -1777,8 +1732,6 @@ fn help_text() -> String {
     line!("  lint [path]...     report likely mistakes (--json, --fail-on=error)");
     line!("  doc [project]      write the API page to build/doc (--all, --out)");
     line!("  openapi [project-or-source] [--output FILE]  emit checked route API metadata");
-    #[cfg(feature = "backend")]
-    line!("  generate [project] [--check]  run locked project generators explicitly");
     line!("  format [--check] [--diff] <target>...  canonicalize Zirk source files");
     line!(
         "  migrate --check|--apply [project-or-.zkinit]  preview or apply legacy manifest migration"

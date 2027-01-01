@@ -68,6 +68,19 @@ pub fn framework_metadata_record_schema(
             ("stage", "String"),
             ("order", "Int32"),
         ],
+        // What a step reads with `request.route()`, under `name`.
+        "RouteMetadataDescriptor" => &[
+            ("handler", "String"),
+            ("name", "String"),
+            ("values", "Array<String>"),
+        ],
+        // Puts in the program the OpenAPI document of the routes of a module. An
+        // empty title or version is the one of the project.
+        "RouteDocumentDescriptor" => &[
+            ("path", "String"),
+            ("title", "String"),
+            ("version", "String"),
+        ],
         "RouteGroupDescriptor" => &[
             ("controllers", "Array<String>"),
             ("imports", "Array<String>"),
@@ -82,16 +95,6 @@ pub fn framework_metadata_record_schema(
             ("factory", "String"),
             ("scope", "String"),
             ("dependencies", "Array<String>"),
-        ],
-        "ComponentDescriptor" => &[
-            ("component", "String"),
-            ("template_input", "String"),
-            ("bindings", "List<ComponentBinding>"),
-        ],
-        "ComponentBinding" => &[
-            ("template_name", "String"),
-            ("member", "String"),
-            ("kind", "String"),
         ],
         "PersistenceDescriptor" => &[
             ("entity", "String"),
@@ -121,9 +124,10 @@ pub fn framework_metadata_schema_record_type(schema: &str) -> Option<&'static st
         "route_parameter" => Some("RouteParameterDescriptor"),
         "route_error" => Some("RouteErrorDescriptor"),
         "route_step" => Some("RouteStepDescriptor"),
+        "route_metadata" => Some("RouteMetadataDescriptor"),
+        "route_document" => Some("RouteDocumentDescriptor"),
         "route_group" => Some("RouteGroupDescriptor"),
         "provider" => Some("ProviderDescriptor"),
-        "component" => Some("ComponentDescriptor"),
         "persistence" => Some("PersistenceDescriptor"),
         _ => None,
     }
@@ -148,7 +152,6 @@ pub enum FrameworkDescriptor {
     Route(RouteDescriptor),
     RouteParameter(RouteParameterDescriptor),
     Provider(ProviderDescriptor),
-    Component(ComponentDescriptor),
     Persistence(PersistenceDescriptor),
 }
 
@@ -220,6 +223,8 @@ pub enum RouteParameterBinding {
     Dependency,
     /// The fields of a form, as a class or as `HTTPFormData`.
     FormBody,
+    /// The body as it was sent, as `String` or `Array<Byte>`.
+    Body,
     /// The `HTTPRequest` itself.
     Request,
     /// The address of the client.
@@ -230,13 +235,14 @@ pub enum RouteParameterBinding {
 
 impl RouteParameterBinding {
     /// The names that `RouteParameterDescriptor.binding` accepts.
-    pub const NAMES: [(&str, Self); 10] = [
+    pub const NAMES: [(&str, Self); 11] = [
         ("path", Self::Path),
         ("query", Self::Query),
         ("header", Self::Header),
         ("cookie", Self::Cookie),
         ("json_body", Self::JsonBody),
         ("form_body", Self::FormBody),
+        ("body", Self::Body),
         ("dependency", Self::Dependency),
         ("request", Self::Request),
         ("client_address", Self::ClientAddress),
@@ -257,6 +263,7 @@ impl RouteParameterBinding {
                 | Self::Cookie
                 | Self::JsonBody
                 | Self::FormBody
+                | Self::Body
         )
     }
 }
@@ -945,31 +952,6 @@ fn provider_order_key(provider: &ProviderDescriptor) -> (String, String, String,
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ComponentDescriptor {
-    pub component: DeclarationReference,
-    pub template_input: String,
-    pub bindings: Vec<ComponentBinding>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ComponentBinding {
-    pub template_name: String,
-    pub member: String,
-    pub kind: ComponentBindingKind,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ComponentBindingKind {
-    Text,
-    Input,
-    Output,
-    Event,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct PersistenceDescriptor {
     pub entity: DeclarationReference,
     pub table: String,
@@ -1133,14 +1115,6 @@ impl FrameworkMetadata {
                             "provider dependency positions must be unique",
                         ));
                     }
-                }
-            }
-            FrameworkDescriptor::Component(component) => {
-                validate_identity(&component.component)?;
-                require_non_empty("template input", &component.template_input)?;
-                for binding in &component.bindings {
-                    require_non_empty("template binding name", &binding.template_name)?;
-                    require_non_empty("component member", &binding.member)?;
                 }
             }
             FrameworkDescriptor::Persistence(mapping) => {
@@ -1413,15 +1387,6 @@ mod tests {
                     parameter: reference("clock"),
                     token: ProviderToken::new("Clock").unwrap(),
                     qualifier: None,
-                }],
-            }),
-            FrameworkDescriptor::Component(ComponentDescriptor {
-                component: identity(),
-                template_input: "templates/app.html".into(),
-                bindings: vec![ComponentBinding {
-                    template_name: "title".into(),
-                    member: "title".into(),
-                    kind: ComponentBindingKind::Text,
                 }],
             }),
             FrameworkDescriptor::Persistence(PersistenceDescriptor {

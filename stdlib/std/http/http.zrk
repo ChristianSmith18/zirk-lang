@@ -433,6 +433,12 @@ share enum HTTPError {
     UnsupportedMethod,
     InvalidArgument,
     BrowserPolicy,
+    // The certificate or the private key of a server cannot be used.
+    InvalidServerIdentity,
+    // The private key is not the one of the certificate.
+    KeyMismatch,
+    // Another program, or another listener, has the port.
+    AddressInUse,
 }
 
 share enum HTTPStreamChunk {
@@ -1885,6 +1891,19 @@ share class HTTPResponse {
         return HTTPResponse(status_code, HTTPResponse.utf8_bytes(body), headers);
     }
 
+    // The text that `write` puts in a JSON writer, for the generated code of a
+    // route. A list is opened and closed here.
+    static _json_document(
+        is_list: Boolean,
+        write: Fn(Dynamic) => Void,
+    ): String throws JsonConversionError {
+        inmut writer = JSON.__codec_write_new();
+        if is_list { _ = JSON.__codec_write_open(writer, false); }
+        write(writer);
+        if is_list { _ = JSON.__codec_write_close(writer, false); }
+        return JSON.__codec_write_finish(writer);
+    }
+
     static from_json(status_code: Int32, body: Object): HTTPResponse throws JsonConversionError {
         return HTTPResponse.from_json_text(status_code, JSON.stringify(body));
     }
@@ -2788,7 +2807,8 @@ share class HTTPRejection {
         public inmut status: Int32,
         public inmut source: HTTPRejectionSource,
         // The name in the path, the query, the header or the cookie. For a
-        // body, the parameter that receives it.
+        // body, the parameter that receives it, or empty when the server
+        // refused it before the route.
         public inmut name: String,
         // What the route answers when nothing else is set.
         public inmut message: String,
@@ -2804,7 +2824,7 @@ share class HTTPRejection {
     }
 }
 
-// The server writes the first five fields itself, in this order, and leaves
+// The server writes the first six fields itself, in this order, and leaves
 // the rest null.
 share class HTTPRequest {
     private inmut method_value: String;
@@ -2812,10 +2832,18 @@ share class HTTPRequest {
     private inmut header_data: Array<Byte>;
     private inmut body_value: Array<Byte>;
     private inmut client_value: String;
+    // Why the server did not keep the body.
+    private mut refusal_value: String?;
     private mut scope_value: HTTPRequestScope?;
     // Without this, the next one is not set.
     private mut has_writer: Boolean;
     private mut rejection_writer: Fn(HTTPRequest, HTTPRejection) => HTTPResponse;
+    // Functions, and not what they give: a request that held the lists of its
+    // router would make every handler reach all the other routes.
+    private mut has_route: Boolean;
+    private mut route_info: Fn() => HTTPRouteInfo;
+    private mut has_steps: Boolean;
+    private mut route_steps: Fn(HTTPRequest, Fn(HTTPRequest) => HTTPResponse) => HTTPResponse;
 
     private construct(
         method: String,
@@ -2829,9 +2857,14 @@ share class HTTPRequest {
         this.header_data = headers;
         this.body_value = body;
         this.client_value = client;
+        this.refusal_value = null;
         this.scope_value = null;
         this.has_writer = false;
         this.rejection_writer = HTTPRejection._plain_answer();
+        this.has_route = false;
+        this.route_info = HTTPRouteInfo._unknown();
+        this.has_steps = false;
+        this.route_steps = HTTPRequest._no_steps();
     }
 
     // A request that did not arrive from a client, to give it to
@@ -2891,6 +2924,86 @@ share class HTTPRequest {
         this.rejection_writer = writer;
         this.has_writer = true;
     }
+
+    // Whether the server refused the body, for its size or its coding, so that
+    // `body()` is empty. Only a router with `on_rejection` receives such a request: its
+    // middleware runs, and then the answer is the one of `on_rejection`.
+    body_refused(): Boolean { return this.refusal_value != null; }
+
+    // For the router, when a middleware can pass on another request.
+    _refusal(): String? { return this.refusal_value; }
+    _keep_refusal(earlier: HTTPRequest): Void {
+        if earlier.refusal_value != null { this.refusal_value = earlier.refusal_value; }
+    }
+
+    // The route that answers this request, or null before the router chooses
+    // one: in a middleware and in `HTTPRouter.add_step`, until they call
+    // `next.proceed(request)`.
+    route(): HTTPRouteInfo? {
+        if !this.has_route { return null; }
+        inmut info = this.route_info;
+        return info();
+    }
+
+    // For the router and the generated code of a route.
+    _enter_route(info: Fn() => HTTPRouteInfo): Void {
+        this.route_info = info;
+        this.has_route = true;
+    }
+    // `steps` run around the handler, once its parameters are valid.
+    _surround(steps: Fn(HTTPRequest, Fn(HTTPRequest) => HTTPResponse) => HTTPResponse): Void {
+        this.route_steps = steps;
+        this.has_steps = true;
+    }
+    // For the code of a module, where a step can pass on another request, which
+    // is still for the same route.
+    _keep_route(earlier: HTTPRequest): Void {
+        if earlier.has_route { this._enter_route(earlier.route_info); }
+        if earlier.has_steps { this._surround(earlier.route_steps); }
+    }
+    _has_route_steps(): Boolean { return this.has_steps; }
+    _around(
+        request: HTTPRequest,
+        handler: Fn(HTTPRequest) => HTTPResponse,
+    ): HTTPResponse {
+        inmut steps = this.route_steps;
+        return steps(request, handler);
+    }
+    static _no_steps(): Fn(HTTPRequest, Fn(HTTPRequest) => HTTPResponse) => HTTPResponse {
+        return (
+            request: HTTPRequest,
+            handler: Fn(HTTPRequest) => HTTPResponse,
+        ): HTTPResponse => handler(request);
+    }
+    static _surrounding(
+        steps: List<HTTPModuleStep>,
+    ): Fn(HTTPRequest, Fn(HTTPRequest) => HTTPResponse) => HTTPResponse {
+        return (
+            request: HTTPRequest,
+            handler: Fn(HTTPRequest) => HTTPResponse,
+        ): HTTPResponse => HTTPRequest._run_steps(steps, 0, request, handler);
+    }
+    static _run_steps(
+        steps: List<HTTPModuleStep>,
+        index: UInt64,
+        request: HTTPRequest,
+        last: Fn(HTTPRequest) => HTTPResponse,
+    ): HTTPResponse {
+        if index >= steps.length { return last(request); }
+        // A step can pass on another request, which is still for the same route.
+        inmut info = request.route_info;
+        inmut surrounded = request.has_steps;
+        inmut around = surrounded ? request.route_steps : HTTPRequest._no_steps();
+        return steps[index].run(
+            request,
+            HTTPNext.create((passed: HTTPRequest): HTTPResponse => {
+            passed._enter_route(info);
+            if surrounded { passed._surround(around); }
+            return HTTPRequest._run_steps(steps, index + 1, passed, last);
+        }),
+        );
+    }
+
     static _issues_of(error: JsonConversionError): List<String> {
         if error is JsonIssuesError { return error._issues(); }
         return List();
@@ -2942,9 +3055,6 @@ share class HTTPRequest {
     // Strictly decodes a bounded request body as UTF-8 for typed JSON and
     // text bindings. Invalid byte sequences remain a typed client error.
     text_body(): Result<String, HTTPError> {
-        if this.body_value.length > 1048576 {
-            return Error(HTTPError.BodyTooLarge);
-        }
         return HTTPRequest.decode_body_text_native(this.body_value);
     }
 
@@ -3363,27 +3473,29 @@ share class HTTPFormData {
 }
 
 // One binary-safe multipart part. `filename()` is untrusted peer metadata and
-// must never be treated as a filesystem path. Filename-bearing parts may also
-// expose an opaque, task-owned temporary upload resource.
+// must never be treated as a filesystem path.
 share class HTTPMultipartPart {
     private inmut name_value: String;
     private inmut filename_value: String?;
     private inmut content_type_value: String?;
     private inmut body_value: Array<Byte>;
-    private inmut upload_handle: UInt64;
+    private inmut uploads: List<UInt64>;
+    private inmut index: UInt64;
 
     private construct(
         name: String,
         filename: String?,
         content_type: String?,
         body: Array<Byte>,
-        upload_handle: UInt64,
+        uploads: List<UInt64>,
+        index: UInt64,
     ) {
         this.name_value = name;
         this.filename_value = filename;
         this.content_type_value = content_type;
         this.body_value = body;
-        this.upload_handle = upload_handle;
+        this.uploads = uploads;
+        this.index = index;
     }
 
     name(): String { return this.name_value; }
@@ -3391,34 +3503,40 @@ share class HTTPMultipartPart {
     content_type(): String? { return this.content_type_value; }
     bytes(): Array<Byte> { return this.body_value; }
 
-    has_temporary_upload(): Boolean { return this.upload_handle != 0; }
+    // Whether the part is a file: it has a filename, which can be empty.
+    has_temporary_upload(): Boolean { return this.uploads[this.index] != 0; }
 
-    // Reads a bounded range from the managed temporary upload. The offset is
-    // explicit, so repeated part wrappers cannot race a shared file cursor.
+    // Reads a part of the file, of 64 KiB at most. The offset is explicit, so
+    // two readers of the same part do not disturb each other.
     read_temporary_upload(offset: UInt64, max_bytes: UInt64): HTTPStreamChunk {
-        if this.upload_handle == 0 { return HTTPStreamChunk.Error(HTTPError.Protocol); }
-        return HTTPMultipartPart.read_upload_native(this.upload_handle, offset, max_bytes);
+        inmut state = this.uploads[this.index];
+        if state == 0 { return HTTPStreamChunk.Error(HTTPError.Protocol); }
+        if state == 2 { return HTTPStreamChunk.Error(HTTPError.BodyConsumed); }
+        inmut size = this.body_value.length;
+        if max_bytes == 0 || max_bytes > 65536 || offset > size {
+            return HTTPStreamChunk.Error(HTTPError.InvalidArgument);
+        }
+        if offset == size { return HTTPStreamChunk.End; }
+        mut length = size - offset;
+        if length > max_bytes { length = max_bytes; }
+        mut chunk: Array<Byte> = Array(length);
+        mut at: UInt64 = 0;
+        while at < length {
+            chunk[at] = this.body_value[offset + at];
+            at += 1;
+        }
+        return HTTPStreamChunk.Bytes(chunk);
     }
 
+    // Ends the reads of `read_temporary_upload`, in every value of this part.
     close_temporary_upload(): Boolean {
-        if this.upload_handle == 0 { return true; }
-        return HTTPMultipartPart.close_upload_native(this.upload_handle);
+        if this.uploads[this.index] != 0 { this.uploads[this.index] = 2 as UInt64; }
+        return true;
     }
-
-    private static read_upload_native(
-        handle: UInt64,
-        offset: UInt64,
-        max_bytes: UInt64,
-    ): HTTPStreamChunk {
-        return HTTPStreamChunk.Error(HTTPError.Transport);
-    }
-
-    private static close_upload_native(handle: UInt64): Boolean { return true; }
 }
 
-// Strict, bounded multipart/form-data parts. The native parser caps the
-// request body at 1 MiB and the list at 256 parts; compatibility byte arrays
-// remain available while filename-bearing parts also own temporary resources.
+// Strict, bounded multipart/form-data parts. The limits of the server cap the
+// request body, and the native parser the list at 256 parts.
 share class HTTPMultipartData {
     private inmut names: List<String>;
     private inmut filenames: List<String>;
@@ -3426,7 +3544,8 @@ share class HTTPMultipartData {
     private inmut content_types: List<String>;
     private inmut content_type_present: List<Boolean>;
     private inmut bodies: List<Array<Byte >>;
-    private inmut upload_handles: List<UInt64>;
+    // For each part: 0 without a filename, 1 for a file, 2 for a closed one.
+    private inmut uploads: List<UInt64>;
 
     private construct(
         names: List<String>,
@@ -3435,7 +3554,7 @@ share class HTTPMultipartData {
         content_types: List<String>,
         content_type_present: List<Boolean>,
         bodies: List<Array<Byte >>,
-        upload_handles: List<UInt64>,
+        uploads: List<UInt64>,
     ) {
         this.names = names;
         this.filenames = filenames;
@@ -3443,7 +3562,7 @@ share class HTTPMultipartData {
         this.content_types = content_types;
         this.content_type_present = content_type_present;
         this.bodies = bodies;
-        this.upload_handles = upload_handles;
+        this.uploads = uploads;
     }
 
     static parse(request: HTTPRequest): Result<HTTPMultipartData, HTTPError> {
@@ -3476,7 +3595,8 @@ share class HTTPMultipartData {
             this.content_types[native_index],
         ),
             this.bodies[native_index],
-            this.upload_handles[native_index],
+            this.uploads,
+            native_index,
         );
     }
 
@@ -3869,6 +3989,7 @@ share class HTTPMultipartBuilder {
     private static unit(): Void { return; }
 }
 
+import { NetworkCause } from std.net::cause;
 import { DNSResolver } from std.net::dns;
 import { TCPError, TCPListener, TCPResourceError, TCPStream } from std.net::tcp;
 import { TLSError, TLSListener, TLSResourceError, TLSStream } from std.net::tls;
@@ -4046,6 +4167,7 @@ share class HTTPServerLimits {
     private inmut body_byte_limit: UInt64;
     private inmut part_limit: UInt64;
     private inmut handler_time: UInt64;
+    private inmut forwards_refusals: Boolean;
 
     private construct(
         header_bytes: UInt64,
@@ -4053,12 +4175,14 @@ share class HTTPServerLimits {
         body_bytes: UInt64,
         multipart_parts: UInt64,
         handler_timeout_ms: UInt64,
+        forwards_refusals: Boolean = false,
     ) {
         this.header_byte_limit = header_bytes;
         this.header_count_limit = header_count;
         this.body_byte_limit = body_bytes;
         this.part_limit = multipart_parts;
         this.handler_time = handler_timeout_ms;
+        this.forwards_refusals = forwards_refusals;
     }
 
     static create(
@@ -4094,6 +4218,18 @@ share class HTTPServerLimits {
     max_multipart_parts(): UInt64 { return this.part_limit; }
     handler_timeout_ms(): UInt64 { return this.handler_time; }
 
+    // For a router that answers by itself when a body is too large.
+    _forwarding_refusals(): HTTPServerLimits {
+        return HTTPServerLimits(
+            this.header_byte_limit,
+            this.header_count_limit,
+            this.body_byte_limit,
+            this.part_limit,
+            this.handler_time,
+            true,
+        );
+    }
+
     // Hands these limits to the serving call that follows. Every serving method
     // does this itself; calling it elsewhere has no effect.
     activate(): Boolean {
@@ -4103,6 +4239,7 @@ share class HTTPServerLimits {
             this.body_byte_limit,
             this.part_limit,
             this.handler_time,
+            this.forwards_refusals ? 1 as UInt64 : 0 as UInt64,
         );
     }
 
@@ -4112,6 +4249,7 @@ share class HTTPServerLimits {
         body_bytes: UInt64,
         multipart_parts: UInt64,
         handler_timeout_ms: UInt64,
+        forward_refusals: UInt64,
     ): Boolean {
         return false;
     }
@@ -4123,13 +4261,18 @@ share class HTTPServer {
     static bind(endpoint: String): Result<TCPListener, HTTPError> {
         return match TCPListener.bind(endpoint) {
             Ok(listener) => HTTPServer.bind_ok(listener);
-            Error(error) => HTTPServer.bind_error(HTTPServer.map_accept_error_value(error));
+            Error(error) => HTTPServer.bind_error(
+                error == TCPError.Io
+                    ? HTTPServer.bind_io_error()
+                    : HTTPServer.map_accept_error_value(error),
+            );
         };
     }
 
     // Binds a TLS listener configured to advertise HTTP/2 and HTTP/1.1 via
-    // ALPN. The explicit DER identity and exact listen grant are validated by
-    // std.net::tls before the listener is returned.
+    // ALPN. The chain and the key are DER values or the bytes of PEM files: one
+    // element can hold the whole chain. The identity and the exact listen grant
+    // are validated by std.net::tls before the listener is returned.
     static bind_tls(
         endpoint: String,
         certificate_chain_der: Array<Array<Byte >>,
@@ -4161,7 +4304,20 @@ share class HTTPServer {
             TLSError.AddressNotAllowed => HTTPError.PermissionDenied;
             TLSError.Timeout => HTTPError.Timeout;
             TLSError.Cancelled => HTTPError.Cancelled;
+            TLSError.InvalidServerIdentity => HTTPError.InvalidServerIdentity;
+            TLSError.KeyMismatch => HTTPError.KeyMismatch;
+            TLSError.Io => HTTPServer.bind_io_error();
             _ => HTTPError.Transport;
+        };
+    }
+
+    // What the operating system said when it refused to listen.
+    private static bind_io_error(): HTTPError {
+        return match NetworkCause.last() {
+            null => HTTPError.Transport;
+            found => found.category() == "address_in_use"
+                ? HTTPError.AddressInUse
+                : HTTPError.Transport;
         };
     }
 
@@ -4706,12 +4862,79 @@ share class HTTPRouteParameters {
     }
 }
 
+// What a step can know about the route of a request, with
+// `request.route()`.
+share class HTTPRouteInfo {
+    private inmut method_value: String;
+    private inmut path_value: String;
+    private inmut names: List<String>;
+    private inmut values: List<List<String>>;
+
+    private construct(
+        method: String,
+        path: String,
+        names: List<String>,
+        values: List<List<String>>,
+    ) {
+        this.method_value = method;
+        this.path_value = path;
+        this.names = names;
+        this.values = values;
+    }
+
+    method(): String { return this.method_value; }
+
+    // As it is declared, such as `/items/:id`.
+    path(): String { return this.path_value; }
+
+    // What the decorators of the route say under a name, or null when none
+    // does. What the method says replaces what its class does.
+    metadata(name: String): List<String>? {
+        mut at: UInt64 = 0;
+        while at < this.names.length {
+            if this.names[at] == name { return [...this.values[at]]; }
+            at += 1;
+        }
+        return null;
+    }
+
+    // Each request gets its own, so that no route reaches what the router holds.
+    private _copy(): HTTPRouteInfo {
+        return HTTPRouteInfo(
+            this.method_value.clone(),
+            this.path_value.clone(),
+            this.names.clone(),
+            this.values.clone(),
+        );
+    }
+    static _giving(info: HTTPRouteInfo): Fn() => HTTPRouteInfo {
+        return (): HTTPRouteInfo => info._copy();
+    }
+    static _unknown(): Fn() => HTTPRouteInfo {
+        return (): HTTPRouteInfo => HTTPRouteInfo("", "", [], []);
+    }
+
+    static _of(
+        method: String,
+        path: String,
+        names: List<String>,
+        values: List<List<String>>,
+    ): HTTPRouteInfo {
+        return HTTPRouteInfo(method, path, names, values);
+    }
+}
+
 share class HTTPRouteHandler {
     private inmut method_value: String;
     private inmut pattern_value: String;
     private inmut specificity_value: Int32;
     private inmut callback: Fn(HTTPRequest, HTTPRouteParameters) => HTTPResponse;
     private inmut lifecycle_close: Fn() => Void;
+    private inmut info_value: HTTPRouteInfo;
+    private inmut info_source: Fn() => HTTPRouteInfo;
+    // Whether the callback runs the steps around its handler by itself, which
+    // the code of a module does once the parameters are valid.
+    private inmut runs_steps_value: Boolean;
 
     private construct(
         method: String,
@@ -4719,12 +4942,38 @@ share class HTTPRouteHandler {
         specificity: Int32,
         callback: Fn(HTTPRequest, HTTPRouteParameters) => HTTPResponse,
         lifecycle_close: Fn() => Void,
+        info: HTTPRouteInfo,
+        runs_steps: Boolean,
     ) {
         this.method_value = method;
         this.pattern_value = pattern;
         this.specificity_value = specificity;
         this.callback = callback;
         this.lifecycle_close = lifecycle_close;
+        this.info_value = info;
+        this.info_source = HTTPRouteInfo._giving(info);
+        this.runs_steps_value = runs_steps;
+    }
+
+    info(): HTTPRouteInfo { return this.info_value; }
+    _info_source(): Fn() => HTTPRouteInfo { return this.info_source; }
+    _runs_steps(): Boolean { return this.runs_steps_value; }
+
+    // For the generated code of a route.
+    _described(
+        names: List<String>,
+        values: List<List<String>>,
+        runs_steps: Boolean,
+    ): HTTPRouteHandler {
+        return HTTPRouteHandler(
+            this.method_value,
+            this.pattern_value,
+            this.specificity_value,
+            this.callback,
+            this.lifecycle_close,
+            HTTPRouteInfo._of(this.method_value, this.pattern_value, names, values),
+            runs_steps,
+        );
     }
 
     method_name(): String { return this.method_value; }
@@ -4752,6 +5001,8 @@ share class HTTPRouteHandler {
             specificity,
             this.callback,
             this.lifecycle_close,
+            this.info_value,
+            this.runs_steps_value,
         );
     }
 
@@ -4761,7 +5012,13 @@ share class HTTPRouteHandler {
         specificity: Int32,
         callback: Fn(HTTPRequest, HTTPRouteParameters) => HTTPResponse,
     ): HTTPRouteHandler {
-        return HTTPRouteHandler(method, pattern, specificity, callback, (): Void => {});
+        return HTTPRouteHandler.create_with_lifecycle(
+            method,
+            pattern,
+            specificity,
+            callback,
+            (): Void => {},
+        );
     }
 
     static create_with_lifecycle(
@@ -4771,7 +5028,15 @@ share class HTTPRouteHandler {
         callback: Fn(HTTPRequest, HTTPRouteParameters) => HTTPResponse,
         lifecycle_close: Fn() => Void,
     ): HTTPRouteHandler {
-        return HTTPRouteHandler(method, pattern, specificity, callback, lifecycle_close);
+        return HTTPRouteHandler(
+            method,
+            pattern,
+            specificity,
+            callback,
+            lifecycle_close,
+            HTTPRouteInfo._of(method, pattern, [], []),
+            false,
+        );
     }
 }
 
@@ -5028,6 +5293,12 @@ share class HTTPModuleObject {
     object(): Object { return this.value; }
 }
 
+// What `zirk openapi` writes, for the routes of one module. `path` is where the
+// module wants to offer it.
+share class HTTPModuleDocument {
+    construct(public inmut path: String, public inmut json: String) {}
+}
+
 // The application of a module: its objects, created once, with the routes of
 // the controllers that the module reaches. The compiler writes the answer for
 // each module of the program, so any other class is an error. What the
@@ -5038,13 +5309,16 @@ share class HTTPModule {
     private inmut routes_value: List<HTTPRouteHandler>;
     private inmut steps: List<HTTPModuleStep>;
     private inmut objects: List<HTTPModuleObject>;
+    private inmut document_value: HTTPModuleDocument?;
 
     private construct(
         name: String,
         routes: List<HTTPRouteHandler>,
         steps: List<HTTPModuleStep>,
         objects: List<HTTPModuleObject>,
+        document: HTTPModuleDocument?,
     ) {
+        this.document_value = document;
         this.name = name;
         this.routes_value = routes;
         this.steps = steps;
@@ -5066,9 +5340,14 @@ share class HTTPModule {
         routes: List<HTTPRouteHandler>,
         steps: List<HTTPModuleStep>,
         objects: List<HTTPModuleObject> = [],
+        document: HTTPModuleDocument? = null,
     ): HTTPModule {
-        return HTTPModule(name, routes, steps, objects);
+        return HTTPModule(name, routes, steps, objects, document);
     }
+
+    // The OpenAPI document of the routes, or null when the module does not ask
+    // for it. Nothing serves it by itself.
+    document(): HTTPModuleDocument? { return this.document_value; }
 
     routes(): List<HTTPRouteHandler> { return this.routes_value; }
 
@@ -5118,6 +5397,14 @@ fn _zirk_http_module<T>(
     throw InvalidArgumentError("the class is not a module of this program");
 }
 
+// When `HTTPRouter.add_route_step` runs a step.
+share enum HTTPRouteStage {
+    // Before the route reads its parameters, as a guard does.
+    Before,
+    // Around the handler, once the parameters are valid, as an interceptor does.
+    Around,
+}
+
 share class HTTPMiddleware {
     private inmut callback: Fn(HTTPRequest, HTTPNext) => HTTPResponse;
 
@@ -5142,6 +5429,9 @@ share class HTTPRouter {
     private inmut route_patterns: List<String>;
     private inmut route_methods: List<String>;
     private inmut middleware: List<HTTPMiddleware>;
+    private inmut steps_before: List<HTTPModuleStep>;
+    private inmut steps_around: List<HTTPModuleStep>;
+    private inmut surround: Fn(HTTPRequest, Fn(HTTPRequest) => HTTPResponse) => HTTPResponse;
     private mut has_rejection_writer: Boolean;
     private mut rejection_writer: Fn(HTTPRequest, HTTPRejection) => HTTPResponse;
 
@@ -5154,13 +5444,18 @@ share class HTTPRouter {
         this.route_patterns = patterns;
         this.route_methods = methods;
         this.middleware = middleware;
+        this.steps_before = List();
+        inmut around: List<HTTPModuleStep> = List();
+        this.steps_around = around;
+        this.surround = HTTPRequest._surrounding(around);
         this.has_rejection_writer = false;
         this.rejection_writer = HTTPRejection._plain_answer();
     }
 
     // Writes the answer of every route declared with decorators when it cannot
-    // use the request. Without it, they answer `rejection.response()`. Call it
-    // before passing the router to HTTPServer.
+    // use the request, and the one of any route when the server refuses the body
+    // for its size. Without it, they answer `rejection.response()`. Call it
+    // before the router starts to serve.
     on_rejection(callback: Fn(HTTPRequest, HTTPRejection) => HTTPResponse): Void {
         this.rejection_writer = callback;
         this.has_rejection_writer = true;
@@ -5321,8 +5616,10 @@ share class HTTPRouter {
         return current.invoke(
             request,
             HTTPNext.create(
-            (current_request: HTTPRequest): HTTPResponse =>
-            router.dispatch_with_middleware(index + 1, current_request),
+            (current_request: HTTPRequest): HTTPResponse => {
+            current_request._keep_refusal(request);
+            return router.dispatch_with_middleware(index + 1, current_request);
+        },
         ),
         );
     }
@@ -5362,7 +5659,39 @@ share class HTTPRouter {
         }
         mut selected: HTTPRouteHandler = this.routes[selected_index as UInt64];
         if this.has_rejection_writer { request._answer_rejections(this.rejection_writer); }
-        return selected.invoke(request, selected_values);
+        request._enter_route(selected._info_source());
+        inmut refusal = request._refusal();
+        if refusal != null {
+            // The route has nothing to read, so its handler is not called.
+            inmut message: String = refusal;
+            inmut status = message == "Unsupported content encoding" ? 415 : 413;
+            return HTTPRequest._run_steps(
+                this.steps_before,
+                0,
+                request,
+                (passed: HTTPRequest): HTTPResponse => request._reject(status, "body", "", message),
+            );
+        }
+        if this.steps_before.length == 0 && this.steps_around.length == 0 {
+            return selected.invoke(request, selected_values);
+        }
+        if this.steps_around.length > 0 { request._surround(this.surround); }
+        // Copies: what this function keeps and what it gives to the handler must
+        // not be one value for the check of `.parallel`, or a handler with it
+        // would clash with the other routes.
+        inmut values = selected_values.clone();
+        return HTTPRequest._run_steps(
+            this.steps_before,
+            0,
+            request,
+            (passed: HTTPRequest): HTTPResponse => {
+            if selected._runs_steps() { return selected.invoke(passed, values.clone()); }
+            return passed._around(
+                passed,
+                (last: HTTPRequest): HTTPResponse => selected.invoke(last, values.clone()),
+            );
+        },
+        );
     }
 
     add_middleware(callback: Fn(HTTPRequest, HTTPNext) => HTTPResponse): Result<Void, HTTPRouteError> {
@@ -5377,6 +5706,16 @@ share class HTTPRouter {
         return this.add_middleware(
             (request: HTTPRequest, next: HTTPNext): HTTPResponse => step.run(request, next),
         );
+    }
+
+    // Runs an injected class in every route, and only when one answers the
+    // request. Such a step can read `request.route()`. The ones of the router
+    // are outside the ones of a route, in the order in which they are added.
+    add_route_step(step: HTTPModuleStep, stage: HTTPRouteStage): Result<Void, HTTPRouteError> {
+        inmut steps = stage == HTTPRouteStage.Before ? this.steps_before : this.steps_around;
+        if steps.length >= 256 { return HTTPRouter.middleware_limit_error(); }
+        steps.add(step);
+        return HTTPRouter.route_ok();
     }
 
     // A failed middleware result terminates this request with a generic 500;
@@ -5405,7 +5744,7 @@ share class HTTPRouter {
                 listener,
                 max_requests,
                 (request: HTTPRequest): HTTPResponse => router.dispatch(request),
-                limits,
+                this.serving_limits(limits),
             );
         } finally {
             router.close_route_table();
@@ -5427,7 +5766,7 @@ share class HTTPRouter {
                 listener,
                 max_requests,
                 (request: HTTPRequest): HTTPResponse => router.dispatch(request),
-                limits,
+                this.serving_limits(limits),
             );
         } finally {
             router.close_route_table();
@@ -5448,7 +5787,7 @@ share class HTTPRouter {
             outcome = HTTPServer.serve_forever(
                 listener,
                 (request: HTTPRequest): HTTPResponse => router.dispatch(request),
-                limits,
+                this.serving_limits(limits),
                 options,
             );
         } finally {
@@ -5473,7 +5812,7 @@ share class HTTPRouter {
                 control,
                 options,
                 (request: HTTPRequest): HTTPResponse => router.dispatch(request),
-                limits,
+                this.serving_limits(limits),
             );
         } finally {
             router.close_route_table();
@@ -5497,7 +5836,7 @@ share class HTTPRouter {
                 listener,
                 max_requests,
                 (request: HTTPRequest): HTTPResponse => router.dispatch(request),
-                limits,
+                this.serving_limits(limits),
             );
         } finally {
             router.close_route_table();
@@ -5538,7 +5877,7 @@ share class HTTPRouter {
             outcome = HTTPServer.serve_tls_forever(
                 listener,
                 (request: HTTPRequest): HTTPResponse => router.dispatch(request),
-                limits,
+                this.serving_limits(limits),
                 options,
             );
         } finally {
@@ -5563,7 +5902,7 @@ share class HTTPRouter {
                 control,
                 options,
                 (request: HTTPRequest): HTTPResponse => router.dispatch(request),
-                limits,
+                this.serving_limits(limits),
             );
         } finally {
             router.close_route_table();
@@ -5592,7 +5931,7 @@ share class HTTPRouter {
                 private_key_der,
                 options,
                 (request: HTTPRequest): HTTPResponse => router.dispatch(request),
-                limits,
+                this.serving_limits(limits),
             );
         } finally {
             router.close_route_table();
@@ -5614,12 +5953,16 @@ share class HTTPRouter {
                 stream,
                 max_requests,
                 (request: HTTPRequest): HTTPResponse => router.dispatch(request),
-                limits,
+                this.serving_limits(limits),
             );
         } finally {
             router.close_route_table();
         }
         return outcome;
+    }
+
+    private serving_limits(limits: HTTPServerLimits): HTTPServerLimits {
+        return this.has_rejection_writer ? limits._forwarding_refusals() : limits;
     }
 
     private static serve_tls_error(error: HTTPError): Result<UInt64, HTTPError> {

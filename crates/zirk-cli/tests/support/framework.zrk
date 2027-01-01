@@ -1,6 +1,8 @@
-import { HTTPModule, HTTPModuleEvent, HTTPModuleEventKind, HTTPModuleObject, HTTPNext, HTTPRejection, HTTPRejectionSource, HTTPRequest, HTTPResponder, HTTPResponse, HTTPRouter, HTTPRouteStep, HTTPServer, HTTPStatus } from std.http;
+import { HTTPMethod, HTTPModule, HTTPModuleEvent, HTTPModuleEventKind, HTTPModuleObject, HTTPNext, HTTPRouteParameters, HTTPRejection, HTTPRejectionSource, HTTPRequest, HTTPResponder, HTTPResponse, HTTPRouter, HTTPRouteStage, HTTPRouteStep, HTTPServer, HTTPStatus } from std.http;
 import { stdout } from std.io;
 
+class RouteMetadataDescriptor { construct(public handler: String, public name: String, public values: Array<String>) {} }
+class RouteDocumentDescriptor { construct(public path: String, public title: String, public version: String) {} }
 class RouteDescriptor { construct(public method: String, public path: String, public handler: String, public response_type: String, public media_types: String, public status: String, public headers: Array<String>) {} }
 class RouteParameterDescriptor { construct(public parameter: String, public position: String, public label: String, public type_name: String, public binding: String, public key: String, public validators: Array<String>) {} }
 class ProviderDescriptor { construct(public token: String, public qualifier: String, public implementation: String, public factory: String, public scope: String, public dependencies: Array<String>) {} }
@@ -35,6 +37,9 @@ share fn dec Status(code: Int32) { method(target) { } }
 share fn dec Code(code: HTTPStatus = HTTPStatus.Ok) { method(target) { } }
 share repeatable fn dec Header(name: String, value: String) { method(target) { } }
 share fn dec Guards(guard: Class<Guard>) { method(target) { } }
+share fn dec Documented(path: String, title: String = "") { class(target) { match target.transform { Augment(builder) => { builder.emit_metadata("route_document", RouteDocumentDescriptor(path, title, "")); } _ => {} } } }
+// A decorator of the application can be of this family, to be read by a step.
+share contract Marker {}
 share fn dec Wrap(step: Class<HTTPRouteStep>) { method(target) { } }
 share fn dec Path(key: String) { parameter(target) { match target.transform { Augment(builder) => { builder.emit_metadata("route_parameter", RouteParameterDescriptor(target.name, target.position, target.name, target.type_name, "path", key, no_strings())); } _ => {} } } }
 share fn dec From(source: String, key: String, rule: String) { parameter(target) { match target.transform { Augment(builder) => { builder.emit_metadata("route_parameter", RouteParameterDescriptor(target.name, target.position, target.name, target.type_name, source, key, [rule])); } _ => {} } } }
@@ -59,6 +64,7 @@ share fn dec Controller(prefix: String) { class(target) { match target.transform
         for applied in member.decorators { for argument in applied.arguments {
             if applied.name == "Get" { builder.emit_metadata("route", RouteDescriptor("POST", prefix + argument.value, member.name, member.type_name, "text/plain", status, headers)); }
             if applied.name == "Guards" { builder.emit_metadata("route_step", RouteStepDescriptor(member.name, argument.value, "before", 0)); }
+            for family in applied.families { if family.name == "Marker" { builder.emit_metadata("route_metadata", RouteMetadataDescriptor(member.name, applied.name, [...argument.values])); } }
             if applied.name == "Wrap" { builder.emit_metadata("route_step", RouteStepDescriptor(member.name, argument.value, "around", 0)); }
         } }
     }
@@ -109,10 +115,23 @@ share class App {
         });
         return this;
     }
+    document(): String {
+        inmut document = this.application.document();
+        if document == null { return "none"; }
+        return document.path + " " + document.json;
+    }
     answer(request: HTTPRequest): HTTPResponse { return this.router.dispatch(request); }
     service<S>(service: Class<S>): S throws InvalidArgumentError { return this.application.service(service); }
     everywhere<S>(step: Class<S>): App throws Throwable {
         _ = this.router.add_step(this.application.step(step));
+        return this;
+    }
+    in_routes<S>(step: Class<S>, stage: HTTPRouteStage): App throws Throwable {
+        _ = this.router.add_route_step(this.application.step(step), stage);
+        return this;
+    }
+    by_hand(): App {
+        _ = this.router.route(HTTPMethod.Post, "/by/hand", (request: HTTPRequest, values: HTTPRouteParameters): HTTPResponse => HTTPResponse.from_text(200, "by hand"));
         return this;
     }
     listen(address: String, requests: UInt64): Void {

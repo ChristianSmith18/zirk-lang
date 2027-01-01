@@ -599,6 +599,15 @@ struct Question<C> {
     anchors: Arc<TrustAnchors>,
 }
 
+/// What a negative reply proves. One that carries nothing to judge proves
+/// nothing, whatever the aliases that led to it proved.
+fn absence_proofs(authorities: &[Record], rejected: Option<Proof>) -> Vec<Proof> {
+    if authorities.is_empty() && rejected.is_none() {
+        return vec![Proof::Indeterminate];
+    }
+    authorities.iter().map(|record| record.proof).collect()
+}
+
 /// One response reduced to what a question needs.
 struct Reply {
     message: Message,
@@ -733,10 +742,7 @@ impl<C: Clock> Question<C> {
         if !matches!(code, ResponseCode::NoError | ResponseCode::NXDomain) {
             return Err(ResolveError::ServerFailure);
         }
-        proofs.extend(reply.message.authorities.iter().map(|record| record.proof));
-        if proofs.is_empty() {
-            proofs.push(Proof::Indeterminate);
-        }
+        proofs.extend(absence_proofs(&reply.message.authorities, reply.proof));
         let security = self.security(&proofs, reply.proof)?;
         Ok(Answer {
             records: Vec::new(),
@@ -811,7 +817,7 @@ fn data_of(data: &RData) -> Result<(Data, usize), ResolveError> {
         }
         RData::TXT(txt) => {
             let strings: Vec<Vec<u8>> = txt.txt_data.iter().map(|text| text.to_vec()).collect();
-            let size = strings.iter().map(Vec::len).sum();
+            let size = text_bytes(&strings);
             (Data::Txt(strings), size)
         }
         RData::SRV(srv) => {
@@ -916,12 +922,20 @@ impl Cache {
     }
 }
 
+/// What the strings of one TXT record hold, the empty ones included.
+fn text_bytes(strings: &[Vec<u8>]) -> usize {
+    strings
+        .iter()
+        .map(|text| size_of::<Vec<u8>>() + text.len())
+        .sum()
+}
+
 fn record_bytes(record: &Data) -> usize {
     64 + match record {
         Data::Address(_) => 0,
         Data::Name(name) => name.len(),
         Data::Mx { exchange, .. } => exchange.len(),
-        Data::Txt(strings) => strings.iter().map(Vec::len).sum(),
+        Data::Txt(strings) => text_bytes(strings),
         Data::Srv { target, .. } => target.len(),
     }
 }

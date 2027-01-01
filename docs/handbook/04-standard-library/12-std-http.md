@@ -74,8 +74,8 @@ behavior belong in packages built on this module.
 > `HTTPResponse.protocol()` reports `HTTP1`, `HTTP2`, `HTTP3`, or `Unknown`.
 > Integration tests verify HTTP/1.1 and HTTP/2 reporting against independent
 > peers. A client may be shared by tasks in the same
-> approved executor and project/manifest identity. HTTP/1.1 requests use a
-> cooperative FIFO queue; HTTP/2 allows up to eight simultaneous streams on
+> approved executor and project/manifest identity. HTTP/1.1 requests to one
+> origin use a cooperative FIFO queue, and other origins do not wait for it; HTTP/2 allows up to eight simultaneous streams on
 > one connection. Every request checks its exact network consent. `close()` waits
 > for admitted operations. If cancellation interrupts `close()` before the
 > drain completes, the client remains open and may be closed again. Executor
@@ -544,7 +544,10 @@ framing, connection state, and response decoding run on the native reactor;
 cancelling one request resets only its stream. Explicit proxy constructors are
 available. `HTTPClientOptions` sets connect, response-header, and response-body
 idle timeouts independently; each accepts 1 to 3,600,000 ms, with defaults of
-10,000, 30,000, and 30,000 ms. The options compose with direct, proxy, custom
+10,000, 30,000, and 30,000 ms. Reading a whole buffered response may also wait
+for at most ten idle timeouts in all, plus one second for every 16 KiB
+received, so a server that trickles bytes cannot hold a request indefinitely;
+streamed responses have only the idle timeout. The options compose with direct, proxy, custom
 trust-root, and proxy-plus-trust-root clients through
 `create_with_options`, `create_with_options_and_proxy`,
 `create_with_options_and_trust_roots`, and
@@ -930,7 +933,8 @@ form)` performs the encoding and supplies that content type automatically.
 `HTTPFormData.parse(request)` parses URL-encoded form bodies. It
 requires one `application/x-www-form-urlencoded` content type, accepts UTF-8,
 decodes `+` and percent escapes strictly, preserves repeated fields in order,
-and caps the body at 1 MiB and the field count at 256. Invalid media types,
+and caps the field count at 256. The body is as large as the server accepts
+(`max_body_bytes`). Invalid media types,
 escapes, and UTF-8 return `HTTPError.Protocol`; excess body size returns
 `HTTPError.BodyTooLarge`, and excess fields return `HTTPError.TooManyFields`.
 
@@ -965,17 +969,22 @@ using its `boundary` parameter. It preserves part order and binary payload
 bytes. `part_count()` reports the number of parts and `part(index)` returns an
 optional `HTTPMultipartPart` with `name()`, optional `filename()` and
 `content_type()`, and `bytes()`.
-The parser caps the whole body at 1 MiB, the part count at 256, each part's
+The whole body is as large as the server accepts (`max_body_bytes`). The parser
+caps the part count at 256, each part's
 header block at 16 KiB, and the boundary at 70 bytes. Header framing,
 per-part media types, and disposition parameters are validated strictly. A
-filename is untrusted metadata; Zirk does not interpret it as a path. Parts with a
-filename also receive an opaque task-owned temporary upload resource. Use
-`has_temporary_upload()`, `read_temporary_upload(offset, max_bytes)` (up to
-64 KiB per read), and `close_temporary_upload()`. A read size outside
+filename is untrusted metadata; Zirk does not interpret it as a path. Text before
+the first boundary is ignored, as the format asks.
+
+Nothing is written to the disk: the parts stay in memory, as the body does.
+`bytes()` gives a whole part. To read a file little by little, a part with a
+filename has `read_temporary_upload(offset, max_bytes)`, of 64 KiB at most per
+read; `has_temporary_upload()` says whether the part has one. A read size outside
 1..65,536 bytes or an offset past the part end returns
-`HTTPStreamChunk.Error(HTTPError.InvalidArgument)`. The client filename never
-selects the temporary path. Closing is idempotent, and any remaining files are
-removed when the owning task exits. `bytes()` remains available for compatibility.
+`HTTPStreamChunk.Error(HTTPError.InvalidArgument)`. After
+`close_temporary_upload()`, which can be repeated, those reads return
+`HTTPError.BodyConsumed`.
+
 Streaming
 request producers are available through the bounded `HTTP.request_stream`,
 `HTTP.request_stream_named`, `HTTP.request_stream_result`,
@@ -994,7 +1003,7 @@ boundary)` to send them with the matching content type. The boundary and part
 metadata are validated and quoted safely, and a boundary that collides with
 part framing is rejected; each part header is limited to 16 KiB and the final
 encoded body to 1 MiB. This builder retains payloads in managed memory and
-does not create files or temporary upload resources.
+does not create files.
 
 ```zirk
 inmut multipart = HTTPMultipartBuilder.create();
@@ -1056,7 +1065,14 @@ listener ownership with the caller. `router.serve_and_close(listener,
 max_requests)` and `router.serve_tls_and_close(listener, max_connections)` close
 their listeners after the configured bound or a serving error. Use
 `HTTPServer.bind_tls(endpoint, chain, key)` to create an HTTP-aware TLS
-listener; ALPN negotiates HTTP/2 and falls back to HTTP/1.1. `serve_tls` and
+listener; ALPN negotiates HTTP/2 and falls back to HTTP/1.1. The chain and the
+key are DER values or the bytes of PEM files, such as `fullchain.pem` and
+`privkey.pem`: `HTTPServer.bind_tls(endpoint, [chain], key)`. A certificate or a
+key that cannot be used is `HTTPError.InvalidServerIdentity`, and a key that
+belongs to another certificate is `HTTPError.KeyMismatch`. `bind`, `bind_tls`
+and `serve_http3` answer `HTTPError.AddressInUse` when another program has the
+port. An expired certificate is not an error: read its dates with
+`TLSCertificate`, in `std.net::tls`. `serve_tls` and
 `serve_tls_once` handle one request per accepted connection. For HTTP/2-only
 operation on an accepted TLS stream, use `router.serve_tls_many(stream,
 max_requests)`: it admits the requested number of streams on one connection,
@@ -1131,7 +1147,8 @@ that runs in a browser, so do all handlers.
 
 ### Ending a server
 
-When the program receives `SIGINT` or `SIGTERM`, each of its servers stops
+When the program receives `SIGINT`, `SIGTERM`, or the `SIGHUP` that closing its
+terminal sends, each of its servers stops
 accepting, closes the connections that are waiting for a request, and finishes
 the requests in progress. Only after the last server has ended are the tasks of
 the program cancelled, so a request can still use them. That includes the task
@@ -1269,6 +1286,13 @@ its `routes()` are the generated routes that the module reaches, ready for
 controller of the module or of one that it imports; it throws
 `InvalidArgumentError` for any other class, and for one that each request
 creates.
+`document()` is the OpenAPI document of its routes, or null when the module does
+not ask for it. `HTTPRouter.add_route_step(step, stage)` runs a step only in the
+routes: with `HTTPRouteStage.Before` before the parameters are read, and with
+`HTTPRouteStage.Around` around the handler, once they are valid. There
+`request.route()` is an `HTTPRouteInfo` with the `method()`, the declared
+`path()` and the `metadata(name)` of the route; it is null until the router
+chooses one.
 `HTTPModuleRoutes.of(module)` returns only the routes. Both accept a second
 argument, a function that receives an `HTTPModuleEvent` for each module and each
 object while the application starts; an `HTTPModuleError` names the object that
@@ -1312,7 +1336,8 @@ decodes stacked `Content-Encoding` layers on incoming requests before
 dispatching them, over HTTP/1.1, HTTP/2 and HTTP/3, with the same compressed,
 expanded, ratio, time and queue bounds; receiving and decoding a request body
 share one 60-second deadline.
-Invalid or truncated coding data fails with a typed protocol error; byte-limit
+Invalid or truncated coding data fails with a typed protocol error, and a server
+answers `400` to it, or `415` to a coding it does not know; byte-limit
 and expansion-ratio violations fail with a typed body-limit error.
 
 ## Proxies, caches, and retries
@@ -1778,7 +1803,9 @@ up to one hour, after which a stuck handler still frees its place.
   the header list, 16 KiB by default.
 - The body limit applies to the body as received and to the decoded body. A
   request over it, compressed or not, receives `413` and the handler does not
-  run.
+  run. When `Content-Length` already says so, the answer waits only while the
+  body keeps arriving. A router with `on_rejection` writes that answer itself;
+  see [Refused bodies](#refused-bodies).
 - A `multipart/form-data` request with more parts than a lowered limit
   receives `413` before the handler runs. With the default of 256, the
   handler's own multipart parsing reports `TooManyFields`.
@@ -1795,6 +1822,24 @@ up to one hour, after which a stuck handler still frees its place.
 - A WebSocket method applies only the header limits, to the upgrade request. A
   session has no handler time limit, and `max_body_bytes`,
   `max_multipart_parts` and `handler_timeout_ms` do not apply to it.
+
+#### Refused bodies
+
+When a router has `on_rejection`, the server gives it the requests whose body is
+over `max_body_bytes`, has more parts than `max_multipart_parts`, or has a
+`Content-Encoding` other than `gzip`, `br`, `deflate` and `identity`. The
+middleware of the router runs, and so do the steps of `add_step`. Then the
+function of `on_rejection` answers, in place of the handler. Its `HTTPRejection`
+has the status 413, or 415 for the encoding, the source `Body` and no name, and `request.route()` is the
+route that the client asked for. A path without a route still gets `404`.
+
+The body of such a request is not kept: `request.body()` is empty, and
+`request.body_refused()` is true. A middleware that reads the body, for example
+to check its signature, looks at `body_refused()` first.
+
+Without `on_rejection`, the server answers `413` or `415` with a short text, and no code
+of the program sees the request. The same is true for what a router does not
+serve, and for a request with too many headers.
 
 No wait that depends on the peer is left open, with or without
 `HTTPServerLimits`:

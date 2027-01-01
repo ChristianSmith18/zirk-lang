@@ -299,7 +299,7 @@ fn lock_local_dependency(root: &Path, package: &str, dependency_dir: &str) {
         revision: None,
         registry_identity: None,
         signing_key_id: None,
-        hash: format!("sha256:{hash}"),
+        hash,
         package_root: manifest.entry.to_string_lossy().into_owned(),
     };
     std::fs::write(
@@ -2012,7 +2012,7 @@ fn a_tampered_local_package_is_rejected_before_its_body_is_checked() {
         revision: None,
         registry_identity: None,
         signing_key_id: None,
-        hash: format!("sha256:{}", "0".repeat(64)),
+        hash: format!("sha256-v2:{}", "0".repeat(64)),
         package_root: "src/package.zrk".into(),
     };
     std::fs::write(
@@ -2646,36 +2646,6 @@ fn native_standard_library_io_effects_propagate_through_wrappers() {
     assert!(
         !output.status.success(),
         "environment lookup must not be hidden in a thread callback"
-    );
-    assert!(
-        diagnostics.contains("Thread.run` callback has effects unsupported"),
-        "{diagnostics}"
-    );
-
-    let upload = workspace("http_upload_file_read_is_blocking");
-    std::fs::write(
-        upload.join("main.zrk"),
-        "import { HTTPMultipartData, HTTPMultipartPart, HTTPRequest, HTTPStreamChunk } from std.http;\n\
-         fn read_upload(part: HTTPMultipartPart): Void {\n\
-             mut result: HTTPStreamChunk = part.read_temporary_upload(0, 1);\n\
-             _ = result;\n\
-         }\n\
-         fn parse_upload(request: HTTPRequest): Void { mut result = HTTPMultipartData.parse(request); _ = result; }\n\
-         fn main(part: HTTPMultipartPart, request: HTTPRequest): Void {\n\
-             Thread.run((): Void => read_upload(part));\n\
-             Thread.run((): Void => parse_upload(request));\n\
-         }",
-    )
-    .unwrap();
-    let output = Command::new(compiler())
-        .args(["check", "main.zrk"])
-        .current_dir(&upload)
-        .output()
-        .expect("check blocking multipart upload file read");
-    let diagnostics = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        !output.status.success(),
-        "temporary upload reads must not be hidden in a thread callback"
     );
     assert!(
         diagnostics.contains("Thread.run` callback has effects unsupported"),

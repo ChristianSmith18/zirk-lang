@@ -807,6 +807,10 @@ pub struct Module {
     /// class and message. Only lowering reads or fills this.
     #[serde(skip)]
     pub native_raisers: std::collections::BTreeMap<(u32, String), String>,
+    /// The generators whose bodies are still one piece. Only lowering reads or
+    /// fills this.
+    #[serde(skip)]
+    pub generators: crate::lower::Generators,
     /// The number of each place whose body became a function of its own. Only
     /// lowering reads or fills this.
     #[serde(skip)]
@@ -2909,17 +2913,6 @@ pub enum InstKind {
         enum_id: u32,
         data_class_id: u32,
     },
-    /// Reads a bounded range from a task-owned multipart upload file.
-    HttpUploadRead {
-        handle: Operand,
-        offset: Operand,
-        max_bytes: Operand,
-        enum_id: u32,
-    },
-    /// Closes and removes a task-owned multipart upload file.
-    HttpUploadClose {
-        handle: Operand,
-    },
     /// Allocates an executor-scoped, shareable HTTP server shutdown signal.
     HttpServerControlCreate,
     /// Requests idempotent shutdown through a previously created control.
@@ -2934,6 +2927,8 @@ pub enum InstKind {
         body_bytes: Operand,
         multipart_parts: Operand,
         handler_timeout_ms: Operand,
+        /// 1 when the handler answers the requests whose body is refused.
+        forward_refusals: Operand,
     },
     /// Parses one request from an accepted TCP stream, invokes a generated
     /// Zirk handler on the owning task stack, and serializes its response.
@@ -4096,8 +4091,6 @@ impl InstKind {
             | InstKind::HttpRouteMatch { .. }
             | InstKind::HttpFormParse { .. }
             | InstKind::HttpMultipartParse { .. }
-            | InstKind::HttpUploadRead { .. }
-            | InstKind::HttpUploadClose { .. }
             | InstKind::HttpServerControlCreate
             | InstKind::HttpServerControlRequestShutdown { .. }
             | InstKind::HttpServerApplyLimits { .. }
@@ -4841,12 +4834,14 @@ impl InstKind {
                 body_bytes,
                 multipart_parts,
                 handler_timeout_ms,
+                forward_refusals,
             } => vec![
                 header_bytes,
                 header_count,
                 body_bytes,
                 multipart_parts,
                 handler_timeout_ms,
+                forward_refusals,
             ],
             InstKind::HttpResponseText { body, .. } => vec![body],
             InstKind::HttpResponseHeaderValues { headers, name, .. } => vec![headers, name],
@@ -4857,13 +4852,6 @@ impl InstKind {
             InstKind::HttpMultipartParse {
                 body, content_type, ..
             } => vec![body, content_type],
-            InstKind::HttpUploadRead {
-                handle,
-                offset,
-                max_bytes,
-                ..
-            } => vec![handle, offset, max_bytes],
-            InstKind::HttpUploadClose { handle } => vec![handle],
             InstKind::HttpServerControlCreate => vec![],
             InstKind::HttpServerControlRequestShutdown { handle } => vec![handle],
             InstKind::HttpServerServeOnce {

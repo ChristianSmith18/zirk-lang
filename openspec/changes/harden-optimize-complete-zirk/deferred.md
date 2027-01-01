@@ -40,21 +40,9 @@ Top-level statements already run in the browser runtime.
 
 ## Generators
 
-- [ ] 12.2 Deliver `fn gen` and `yield` natively and in the interpreter; verify laziness, preserved locals, abandonment, exceptions, and collector stress.
+- [x] 12.2 Deliver `fn gen` and `yield` natively and in the interpreter; verify laziness, preserved locals, abandonment, exceptions, and collector stress.
 
-**D12. Generators reuse stackful coroutines** from the executor rather than adding a state-machine transform. Abandoned generators unwind their coroutine to run cleanup.
-
-### Requirement: Generators suspend and clean up deterministically
-
-Calling a `fn gen` SHALL start no work until the first value is requested. Each `yield` SHALL suspend with all locals preserved, and the generator SHALL implement `Iterator<T>` and `Iterable<T>`. Abandoning a generator before it finishes SHALL run its pending cleanup exactly once. `yield` outside `fn gen` SHALL be a compile error.
-
-#### Scenario: Infinite generator
-- **WHEN** a loop takes five values from an infinite generator and breaks
-- **THEN** exactly five values are produced and the generator's cleanup runs
-
-#### Scenario: Exception inside a generator
-- **WHEN** the body throws after two values
-- **THEN** the consumer receives two values and then the exception
+**D12. A generator is an object, not a coroutine.** The stackful coroutines first chosen here exist only in the native runtime, and each needs a stack. Lowering instead splits the body at each `yield` and keeps in an object the locals that are read later, so both engines and the browser run the same code, the collector sees an ordinary object, and a generator costs one small allocation. What a loop leaves early is closed through a hidden method of `Iterator<T>`. The requirement is in `openspec/specs/zirk-callables/spec.md`.
 
 ## Decorators on generic constructors and generic contract methods
 

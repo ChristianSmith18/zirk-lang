@@ -18,6 +18,9 @@ fn dec Listed(handler: String) { class(target) { match target.transform { Augmen
 fn dec Fails(message: String) { function(target) { match target.transform { Augment(builder) => { builder.emit_metadata("route_error", RouteErrorDescriptor("Failure", 409, message)); } _ => {} } } }
 fn dec Bind(source: String, key: String, validators: Array<String>) { parameter(target) { match target.transform { Augment(builder) => { builder.emit_metadata("route_parameter", RouteParameterDescriptor(target.name, target.position, target.name, target.type_name, source, key, validators)); } _ => {} } } }
 class ProviderDescriptor { construct(public token: String, public qualifier: String, public implementation: String, public factory: String, public scope: String, public dependencies: Array<String>) {} }
+class RouteMetadataDescriptor { construct(public handler: String, public name: String, public values: Array<String>) {} }
+fn dec Needs(role: String) { method(target) { match target.transform { Augment(builder) => { builder.emit_metadata("route_metadata", RouteMetadataDescriptor(target.name, "Roles", [role])); } _ => {} } } }
+fn dec ClassNeeds(handler: String, role: String) { class(target) { match target.transform { Augment(builder) => { builder.emit_metadata("route_metadata", RouteMetadataDescriptor(handler, "Roles", [role])); } _ => {} } } }
 class RouteStepDescriptor { construct(public handler: String, public step: Class<HTTPRouteStep>, public stage: String, public order: Int32) {} }
 class RouteGroupDescriptor { construct(public controllers: Array<Class<Controller>>, public imports: Array<Class<Module>>, public providers: Array<String>, public exports: Array<String>) {} }
 share contract Controller {}
@@ -180,8 +183,8 @@ fn a_route_answers_with_the_value_its_handler_returns() {
     )
     .expect("the values a route can return compile");
     for answer in [
-        "inmut _zirk_route_value = _zirk_framework_route_0(); response = HTTPResponse.from_json_text(200, JSON.stringify(_zirk_route_value));",
-        "inmut _zirk_route_value = _zirk_framework_route_1(); response = HTTPResponse.from_json_text(200, JSON.stringify(_zirk_route_value));",
+        "inmut _zirk_route_value = _zirk_framework_route_0(); response = HTTPResponse.from_json_text(200, HTTPResponse._json_document(false, (writer: Dynamic): Void => { Item.__encode_into(writer, _zirk_route_value); }));",
+        "inmut _zirk_route_value = _zirk_framework_route_1(); response = HTTPResponse.from_json_text(200, HTTPResponse._json_document(true, (writer: Dynamic): Void => { for item in _zirk_route_value { Item.__encode_into(writer, item); } }));",
         "return HTTPResponse.from_text(200, _zirk_framework_route_2());",
         "_zirk_framework_route_3(); return HTTPResponse.from_bytes(204, []);",
     ] {
@@ -431,6 +434,62 @@ fn steps_run_before_the_parameters_or_around_the_call() {
     assert_eq!(list.matches(".run(").count(), 1, "only the class step");
 }
 
+/// A guard fails open if the program loses what it reads, so a program without
+/// modules keeps it too.
+#[test]
+fn a_route_keeps_what_its_steps_read_about_it() {
+    let items = |class: &str, method: &str| {
+        format!(
+            r#"{STEPS}
+{class} @Injectable("request") share class Items {{
+    construct() {{}}
+    {method} @GetMethod("/items/:id") show(): HTTPResponse {{ return HTTPResponse.from_text(200, "one"); }}
+    @GetMethod("/items") list(): HTTPResponse {{ return HTTPResponse.from_text(200, "all"); }}
+}}"#
+        )
+    };
+    let described = |generated: &str, path: &str| {
+        let route = generated
+            .split("HTTPRouteHandler.create(")
+            .find(|route| route.contains(&format!("\"{path}\"")))
+            .expect("the route");
+        route.find("._described(").map(|start| {
+            let end = route[start..].find(", false)").expect("no module");
+            route[start + "._described(".len()..start + end].to_owned()
+        })
+    };
+    let roles = |role: &str| Some(format!("[\"Roles\"], [[\"{role}\"]]"));
+
+    let of_method = compile(&items("", r#"@Needs("admin")"#), SERVE).expect("it compiles");
+    assert_eq!(described(&of_method, "/items/:id"), roles("admin"));
+    assert_eq!(described(&of_method, "/items"), None);
+
+    let of_class = compile(
+        &items(r#"@ClassNeeds("", "reader")"#, r#"@Needs("admin")"#),
+        SERVE,
+    )
+    .expect("it compiles");
+    assert_eq!(described(&of_class, "/items/:id"), roles("admin"));
+    assert_eq!(described(&of_class, "/items"), roles("reader"));
+
+    for (class, method, expected) in [
+        (
+            r#"@ClassNeeds("show", "reader")"#,
+            r#"@Needs("admin")"#,
+            "its metadata has `Roles` twice",
+        ),
+        (
+            r#"@ClassNeeds("absent", "reader")"#,
+            "",
+            "has no such method",
+        ),
+    ] {
+        let diagnostics = compile(&items(class, method), SERVE).expect_err(expected);
+        let text = format!("{diagnostics:?}");
+        assert!(text.contains(expected), "{text}");
+    }
+}
+
 #[test]
 fn a_step_needs_a_known_stage() {
     let diagnostics = compile(
@@ -505,7 +564,7 @@ main();
     let app = &generated[position(&generated, "if module == AppModule {")..];
     let app = &app[..position(
         app,
-        "return HTTPModule.of(\"AppModule\", routes, steps, services); }",
+        "return HTTPModule.of(\"AppModule\", routes, steps, services, null); }",
     )];
     assert_eq!(app.matches("routes.add(").count(), 2, "{app}");
     let loose = generated

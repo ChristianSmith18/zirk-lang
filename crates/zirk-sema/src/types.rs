@@ -1177,6 +1177,22 @@ impl EnumType {
     pub fn variant(&self, name: &str) -> Option<&EnumVariantInfo> {
         self.variants.iter().find(|v| v.name == name)
     }
+
+    /// Whether the `value` of its cases is text, because a `->` mapping is.
+    pub fn has_text_values(&self) -> bool {
+        (self.variants.iter()).any(|v| matches!(v.mapping, Some(VariantMapping::Text(_))))
+    }
+}
+
+impl EnumVariantInfo {
+    /// The `value` of this case of an enum with text: its mapping, or its name
+    /// when it declares none.
+    pub fn text_value(&self) -> &str {
+        match &self.mapping {
+            Some(VariantMapping::Text(text)) => text,
+            _ => &self.name,
+        }
+    }
 }
 
 /// One variant of an [`EnumType`], as the checker sees it.

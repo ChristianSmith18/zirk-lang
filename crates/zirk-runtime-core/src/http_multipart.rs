@@ -1,10 +1,12 @@
 //! Strict, bounded parser for `multipart/form-data` request bodies.
 //!
 //! File names are returned as untrusted metadata. This module never maps them
-//! to paths or creates files; upload storage belongs to a separate managed
-//! resource layer.
+//! to paths or creates files.
+
+use std::borrow::Cow;
 
 use crate::http_form::{MAX_FORM_BODY_BYTES, MAX_FORM_FIELDS};
+use crate::http_values::MAX_HTTP_BUFFERED_BODY_BYTES;
 
 pub const MAX_MULTIPART_BOUNDARY_BYTES: usize = 70;
 pub const MAX_MULTIPART_PART_HEADER_BYTES: usize = 16 * 1024;
@@ -12,12 +14,13 @@ pub const MAX_MULTIPART_PARTS: usize = MAX_FORM_FIELDS;
 pub const MAX_MULTIPART_ENCODED_BYTES: usize = MAX_FORM_BODY_BYTES;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MultipartPart {
+pub struct MultipartPart<'a> {
     pub name: String,
     /// Original untrusted filename metadata. Never use this directly as a path.
     pub filename: Option<String>,
     pub content_type: Option<String>,
-    pub body: Vec<u8>,
+    /// A parsed part borrows its bytes from the body of the request.
+    pub body: Cow<'a, [u8]>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,7 +37,7 @@ pub enum MultipartError {
 /// Metadata is validated before any bytes are emitted, so header injection
 /// cannot produce a partially usable request body.
 pub fn encode_multipart(
-    parts: &[MultipartPart],
+    parts: &[MultipartPart<'_>],
     boundary: &str,
 ) -> Result<Vec<u8>, MultipartError> {
     let boundary_bytes = boundary.as_bytes();
@@ -58,7 +61,7 @@ pub fn encode_multipart(
         {
             return Err(MultipartError::InvalidHeaders);
         }
-        if contains_next_part_delimiter(&part.body, boundary_bytes) {
+        if contains_delimiter(&part.body, boundary_bytes) {
             return Err(MultipartError::InvalidSyntax);
         }
 
@@ -91,13 +94,14 @@ pub fn encode_multipart(
     Ok(encoded)
 }
 
-fn contains_next_part_delimiter(body: &[u8], boundary: &[u8]) -> bool {
+/// Whether a line of the body starts with the delimiter. What follows it does
+/// not matter: parsers accept padding after it, and the encoder itself adds the
+/// line break after a body that ends with it.
+fn contains_delimiter(body: &[u8], boundary: &[u8]) -> bool {
     let mut delimiter = Vec::with_capacity(boundary.len() + 4);
     delimiter.extend_from_slice(b"\r\n--");
     delimiter.extend_from_slice(boundary);
-    delimiter.extend_from_slice(b"\r\n");
-    body.windows(delimiter.len())
-        .any(|window| window == delimiter)
+    body.starts_with(&delimiter[2..]) || memchr::memmem::find(body, &delimiter).is_some()
 }
 
 fn validate_quoted_parameter(value: &str, allow_empty: bool) -> Result<(), MultipartError> {
@@ -138,9 +142,12 @@ type DispositionParameters = Vec<(Vec<u8>, Vec<u8>)>;
 /// Parses a complete multipart body while preserving part order and binary
 /// payload bytes. The total body, part count, boundary, and each part's header
 /// block are independently bounded.
-pub fn parse_multipart(body: &[u8], boundary: &str) -> Result<Vec<MultipartPart>, MultipartError> {
+pub fn parse_multipart<'a>(
+    body: &'a [u8],
+    boundary: &str,
+) -> Result<Vec<MultipartPart<'a>>, MultipartError> {
     let boundary = boundary.as_bytes();
-    if body.len() > MAX_FORM_BODY_BYTES {
+    if body.len() > MAX_HTTP_BUFFERED_BODY_BYTES {
         return Err(MultipartError::BodyTooLarge);
     }
     if !valid_boundary(boundary) {
@@ -150,10 +157,7 @@ pub fn parse_multipart(body: &[u8], boundary: &str) -> Result<Vec<MultipartPart>
     let mut marker = Vec::with_capacity(boundary.len() + 2);
     marker.extend_from_slice(b"--");
     marker.extend_from_slice(boundary);
-    if !body.starts_with(&marker) {
-        return Err(MultipartError::InvalidSyntax);
-    }
-    let mut cursor = marker.len();
+    let mut cursor = first_delimiter(body, &marker).ok_or(MultipartError::InvalidSyntax)?;
     if body.get(cursor..cursor + 2) == Some(b"--") {
         return if body.get(cursor + 2..).is_some_and(valid_final_crlf) {
             Ok(Vec::new())
@@ -183,7 +187,7 @@ pub fn parse_multipart(body: &[u8], boundary: &str) -> Result<Vec<MultipartPart>
             name,
             filename,
             content_type,
-            body: body[payload_start..payload_end].to_vec(),
+            body: Cow::Borrowed(&body[payload_start..payload_end]),
         });
         match next {
             Delimiter::Next(cursor_after) => cursor = cursor_after,
@@ -195,6 +199,19 @@ pub fn parse_multipart(body: &[u8], boundary: &str) -> Result<Vec<MultipartPart>
                 };
             }
         }
+    }
+}
+
+/// Where the first delimiter ends. Text before it, on lines of its own, is for
+/// readers that do not know the format, and is ignored.
+fn first_delimiter(body: &[u8], marker: &[u8]) -> Option<usize> {
+    if body.starts_with(marker) {
+        return Some(marker.len());
+    }
+    // A closing one after other text is a body whose first part is missing.
+    match find_delimiter(body, 0, marker).ok()? {
+        (_, Delimiter::Next(after)) => Some(after - 2),
+        (_, Delimiter::Final(_)) => None,
     }
 }
 
@@ -420,11 +437,7 @@ enum Delimiter {
 }
 
 fn find_bytes(haystack: &[u8], start: usize, needle: &[u8]) -> Option<usize> {
-    haystack
-        .get(start..)?
-        .windows(needle.len())
-        .position(|window| window == needle)
-        .map(|offset| start + offset)
+    memchr::memmem::find(haystack.get(start..)?, needle).map(|offset| start + offset)
 }
 
 fn trim_ows(mut bytes: &[u8]) -> &[u8] {
@@ -474,21 +487,42 @@ mod tests {
         let parts = parse_multipart(body, "AaB03x").unwrap();
         assert_eq!(parts.len(), 2);
         assert_eq!(parts[0].name, "caption");
-        assert_eq!(parts[0].body, b"hello");
+        assert_eq!(&*parts[0].body, b"hello");
         assert_eq!(parts[1].name, "upload");
         assert_eq!(parts[1].filename.as_deref(), Some("../secret.bin"));
         assert_eq!(
             parts[1].content_type.as_deref(),
             Some("application/octet-stream")
         );
-        assert_eq!(parts[1].body, b"\x00\xff");
+        assert_eq!(&*parts[1].body, b"\x00\xff");
+    }
+
+    #[test]
+    fn ignores_the_text_before_the_first_delimiter() {
+        let form = "--b\r\nContent-Disposition: form-data; name=x\r\n\r\na\r\n--b--";
+        for before in [
+            "\r\n",
+            "For old readers.\r\n",
+            "a--b\r\n",
+            "one\r\n--bc\r\n",
+        ] {
+            let body = format!("{before}{form}");
+            let parts = parse_multipart(body.as_bytes(), "b").unwrap();
+            assert_eq!((parts.len(), &*parts[0].body), (1, &b"a"[..]), "{before:?}");
+        }
+        for body in ["text", "text\r\n--b--\r\n"] {
+            assert!(parse_multipart(body.as_bytes(), "b").is_err());
+        }
+        // The delimiter starts a line.
+        let inside = format!("text {form}");
+        assert!(parse_multipart(inside.as_bytes(), "b").is_err());
     }
 
     #[test]
     fn ignores_boundary_prefix_inside_binary_payload() {
         let body = b"--b\r\nContent-Disposition: form-data; name=x\r\n\r\na\r\n--bXz\x00\r\n--b--";
         let parts = parse_multipart(body, "b").unwrap();
-        assert_eq!(parts[0].body, b"a\r\n--bXz\x00");
+        assert_eq!(&*parts[0].body, b"a\r\n--bXz\x00");
     }
 
     #[test]
@@ -523,7 +557,7 @@ mod tests {
         let delimiter_prefix =
             b"--b\r\nContent-Disposition: form-data; name=x\r\n\r\na\r\n--b--x\r\n--b--";
         assert_eq!(
-            parse_multipart(delimiter_prefix, "b").unwrap()[0].body,
+            &*parse_multipart(delimiter_prefix, "b").unwrap()[0].body,
             b"a\r\n--b--x"
         );
     }
@@ -531,7 +565,7 @@ mod tests {
     #[test]
     fn enforces_total_body_and_part_count_bounds() {
         assert_eq!(
-            parse_multipart(&vec![b'x'; MAX_FORM_BODY_BYTES + 1], "b"),
+            parse_multipart(&vec![b'x'; MAX_HTTP_BUFFERED_BODY_BYTES + 1], "b"),
             Err(MultipartError::BodyTooLarge)
         );
         let mut body = Vec::new();
@@ -570,19 +604,19 @@ mod tests {
                 name: "note\"\r?".replace('\r', "x"),
                 filename: None,
                 content_type: Some("text/plain; charset=utf-8".to_owned()),
-                body: "hello".as_bytes().to_vec(),
+                body: b"hello".into(),
             },
             MultipartPart {
                 name: "upload".to_owned(),
                 filename: Some("a\\b\".bin".to_owned()),
                 content_type: Some("application/octet-stream".to_owned()),
-                body: vec![0, 0xff, b'\r', b'\n'],
+                body: vec![0, 0xff, b'\r', b'\n'].into(),
             },
             MultipartPart {
                 name: "optional-file".to_owned(),
                 filename: Some(String::new()),
                 content_type: None,
-                body: vec![],
+                body: Cow::default(),
             },
         ];
         let encoded = encode_multipart(&parts, "Zirk-boundary").unwrap();
@@ -601,7 +635,7 @@ mod tests {
             name: "field\r\nX-Evil: yes".to_owned(),
             filename: None,
             content_type: None,
-            body: vec![],
+            body: Cow::default(),
         };
         assert_eq!(
             encode_multipart(&[injected], "boundary"),
@@ -612,7 +646,7 @@ mod tests {
             name: "file".to_owned(),
             filename: Some("large.bin".to_owned()),
             content_type: None,
-            body: vec![b'x'; MAX_MULTIPART_ENCODED_BYTES],
+            body: vec![b'x'; MAX_MULTIPART_ENCODED_BYTES].into(),
         };
         assert_eq!(
             encode_multipart(&[huge], "boundary"),
@@ -623,7 +657,7 @@ mod tests {
             name: "file".to_owned(),
             filename: Some("x".repeat(MAX_MULTIPART_PART_HEADER_BYTES)),
             content_type: None,
-            body: vec![],
+            body: Cow::default(),
         };
         assert_eq!(
             encode_multipart(&[oversized_header], "boundary"),
@@ -637,11 +671,36 @@ mod tests {
             name: "field".to_owned(),
             filename: None,
             content_type: None,
-            body: b"prefix\r\n--chosen\r\nsuffix".to_vec(),
+            body: b"prefix\r\n--chosen\r\nsuffix".into(),
         };
         assert_eq!(
             encode_multipart(&[part], "chosen"),
             Err(MultipartError::InvalidSyntax)
         );
+    }
+
+    #[test]
+    fn a_body_with_any_form_of_the_delimiter_is_refused() {
+        let encode = |body: &[u8]| {
+            encode_multipart(
+                &[MultipartPart {
+                    name: "f".into(),
+                    filename: None,
+                    content_type: None,
+                    body: body.into(),
+                }],
+                "B",
+            )
+        };
+        for body in [
+            &b"x\r\n--B\r\ny"[..],
+            b"x\r\n--B--",
+            b"x\r\n--B \r\ny",
+            b"x\r\n--B",
+            b"--B\r\ny",
+        ] {
+            assert_eq!(encode(body), Err(MultipartError::InvalidSyntax), "{body:?}");
+        }
+        assert!(encode(b"x--B\r\n-B\r\n--C").is_ok());
     }
 }

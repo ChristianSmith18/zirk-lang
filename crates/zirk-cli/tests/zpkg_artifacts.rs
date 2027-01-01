@@ -67,237 +67,6 @@ fn forget_built_against(path: &std::path::Path) {
 }
 
 #[test]
-fn component_template_provenance_is_verified_in_package_artifacts() {
-    let root = workspace().join("component-template-provenance");
-    let package = root.join("package");
-    let generator = package.join("gen");
-    std::fs::create_dir_all(package.join("src")).unwrap();
-    std::fs::create_dir_all(package.join("templates")).unwrap();
-    std::fs::create_dir_all(generator.join("src")).unwrap();
-    std::fs::write(
-        package.join(".zkinit"),
-        "project { name: \"acme.components\"; version: \"1.0.0\"; type: package; root: \"src/main.zrk\"; }\nsource \"src\";\ndependencies { acme.gen: { from: \"path:gen\"; version: \"=1.0.0\"; } }\ngenerators { components: { package: \"acme.gen\"; version: \"1.0.0\"; inputs: [\"templates/card.html\"]; output: \"generated/views\"; budget: { max_steps: 100; max_input_bytes: 2048; max_output_bytes: 4096; max_files: 4; }; } }\n",
-    )
-    .unwrap();
-    std::fs::write(
-        package.join("templates/card.html"),
-        "<button on:click=\"save\">{{ title }}</button>",
-    )
-    .unwrap();
-    std::fs::write(
-        generator.join(".zkinit"),
-        "project { name: \"acme.gen\"; version: \"1.0.0\"; type: package; }\n",
-    )
-    .unwrap();
-    std::fs::write(
-        generator.join("src/package.zrk"),
-        "package acme.gen; share fn placeholder(): Void {}",
-    )
-    .unwrap();
-    let generator_manifest = zirk_cli::project::read_manifest(&generator.join(".zkinit")).unwrap();
-    let hash = zirk_cli::project::package_integrity_hash(&generator, &generator_manifest).unwrap();
-    let locked = zirk_cli::project::LockedPackage {
-        name: "acme.gen".into(),
-        version: "1.0.0".into(),
-        source: "local".into(),
-        locator: "path:gen".into(),
-        revision: None,
-        registry_identity: None,
-        signing_key_id: None,
-        hash: format!("sha256:{hash}"),
-        package_root: "src/package.zrk".into(),
-    };
-    std::fs::write(
-        package.join("zirk.lock"),
-        zirk_cli::project::format_lockfile(&zirk_cli::project::Lockfile {
-            packages: [(locked.name.clone(), locked)].into(),
-        }),
-    )
-    .unwrap();
-    std::fs::write(
-        package.join("src/main.zrk"),
-        r#"package acme.components;
-class ComponentBinding { construct(public template_name: String, public member: String, public kind: String) {} }
-class ComponentDescriptor { construct(public component: String, public template_input: String, public bindings: List<ComponentBinding>) {} }
-fn component_bindings(): List<ComponentBinding> { mut bindings: List<ComponentBinding> = List(); bindings.add(ComponentBinding("title", "title", "text")); bindings.add(ComponentBinding("click", "save", "event")); return bindings; }
-fn dec Component() { class(target) { match target.transform { Augment(builder) => { builder.emit_metadata("component", ComponentDescriptor(target.name, "templates/card.html", component_bindings())); } _ => {} } } }
-@Component share class Card { public inmut title: String; save(): Void {} }
-"#,
-    )
-    .unwrap();
-
-    install_project(&package);
-
-    let mut frontend_diagnostics = zirk_diagnostics::DiagnosticSink::new();
-    let frontend = zirk_cli::frontend::run_frontend(&package, &mut frontend_diagnostics)
-        .unwrap_or_else(|| {
-            panic!(
-                "{}",
-                frontend_diagnostics.render(zirk_diagnostics::RenderStyle::Human)
-            )
-        });
-    let frontend_api =
-        zirk_cli::zpkg::build_portable_api("acme.components", "1.0.0", &frontend).unwrap();
-    assert!(frontend_api.declarations.iter().any(|declaration| {
-        declaration.name == "_zirk_render_Card"
-            && declaration.module_path == ["zirk_framework_components_generated"]
-    }));
-
-    let artifact_path = root.join("components.zpkg");
-    let created = Command::new(compiler())
-        .args(["package", "create"])
-        .arg(&package)
-        .arg("--output")
-        .arg(&artifact_path)
-        .output()
-        .unwrap();
-    assert!(
-        created.status.success(),
-        "package creation failed:\n{}",
-        String::from_utf8_lossy(&created.stderr)
-    );
-    let verified = zirk_cli::zpkg::read(&artifact_path).unwrap();
-    zirk_cli::zpkg::verify_payload(&verified).unwrap();
-    let metadata: serde_json::Value =
-        serde_json::from_slice(&verified.entries["framework-metadata.json"]).unwrap();
-    assert_eq!(metadata["schema_version"], 2);
-    let mappings = metadata["component_templates"].as_array().unwrap();
-    assert_eq!(mappings.len(), 2);
-    assert!(mappings.iter().all(|mapping| {
-        mapping["template"]["file"] == "acme.components/templates/card.html"
-            && mapping["generated_file"] == "src/zirk_framework_components_generated.zrk"
-            && mapping["generated_line"]
-                .as_u64()
-                .is_some_and(|line| line > 0)
-    }));
-    assert_eq!(metadata["generators"][0]["id"], "components");
-    assert_eq!(metadata["generators"][0]["package"], "acme.gen");
-    assert_eq!(metadata["generators"][0]["version"], "1.0.0");
-    assert_eq!(
-        metadata["generators"][0]["inputs"][0],
-        "templates/card.html"
-    );
-    let packaged_manifest = std::str::from_utf8(&verified.entries["manifest.zkinit"]).unwrap();
-    assert!(!packaged_manifest.contains("acme.gen"));
-    assert!(!packaged_manifest.contains("generators {"));
-    let portable_ir: zirk_cli::zpkg::PortableIrEnvelope =
-        serde_json::from_slice(&verified.entries["portable.ir.json"]).unwrap();
-    let portable_function_names = portable_ir
-        .module
-        .functions
-        .iter()
-        .map(|function| function.name.as_str())
-        .collect::<Vec<_>>();
-    assert!(
-        portable_function_names
-            .iter()
-            .any(|name| name.contains("$_zirk_render_Card")),
-        "portable functions: {portable_function_names:?}"
-    );
-    assert!(
-        portable_ir
-            .module
-            .functions
-            .iter()
-            .any(|function| { function.name.contains("$_zirk_event_Card_click") })
-    );
-    assert!(
-        portable_ir
-            .module
-            .strings
-            .iter()
-            .any(|literal| literal == "<button ")
-    );
-    assert!(
-        portable_ir
-            .module
-            .strings
-            .iter()
-            .any(|literal| literal == "</button>")
-    );
-    let public_api: serde_json::Value =
-        serde_json::from_slice(&verified.entries["public.api.json"]).unwrap();
-    assert!(
-        public_api["declarations"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|declaration| declaration["name"] == "_zirk_render_Card"),
-        "portable declarations: {:?}",
-        public_api["declarations"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|declaration| declaration["name"].clone())
-            .collect::<Vec<_>>()
-    );
-    std::fs::remove_dir_all(package.join("src")).unwrap();
-    std::fs::remove_dir_all(package.join("templates")).unwrap();
-    let app = root.join("consumer");
-    std::fs::create_dir_all(app.join("src")).unwrap();
-    std::fs::write(
-        app.join(".zkinit"),
-        "project { name: \"demo.component-consumer\"; version: \"1.0.0\"; type: application; entry: \"src/main.zrk\"; }\ndependencies { acme.components: { from: \"path:../components.zpkg\"; version: \"=1.0.0\"; } }\n",
-    )
-    .unwrap();
-    std::fs::write(
-        app.join("src/main.zrk"),
-        "import { Card } from acme.components;\nimport { _zirk_render_Card } from acme.components::zirk_framework_components_generated;\nfn main(): Void { mut rendered: String = _zirk_render_Card(Card(title: \"Hello\")); }\n",
-    )
-    .unwrap();
-    let installed = Command::new(compiler())
-        .args(["install"])
-        .current_dir(&app)
-        .output()
-        .unwrap();
-    assert!(
-        installed.status.success(),
-        "artifact install failed:\n{}",
-        String::from_utf8_lossy(&installed.stderr)
-    );
-    let checked = Command::new(compiler())
-        .args(["check", "."])
-        .current_dir(&app)
-        .output()
-        .unwrap();
-    assert!(
-        checked.status.success(),
-        "source-free consumer check failed:\n{}",
-        String::from_utf8_lossy(&checked.stderr)
-    );
-    let mut incompatible_types = verified.clone();
-    let mut tampered_types: serde_json::Value =
-        serde_json::from_slice(&incompatible_types.entries["framework-metadata.json"]).unwrap();
-    tampered_types["records"][0]["descriptor"]["value"]["field_types"][0][1] =
-        serde_json::Value::String("Boolean".into());
-    incompatible_types.entries.insert(
-        "framework-metadata.json".into(),
-        serde_json::to_vec(&tampered_types).unwrap(),
-    );
-    assert!(
-        zirk_cli::zpkg::verify_payload(&incompatible_types)
-            .unwrap_err()
-            .0
-            .contains("incompatible declared field types")
-    );
-    let mut invalid = verified.clone();
-    let mut tampered: serde_json::Value =
-        serde_json::from_slice(&invalid.entries["framework-metadata.json"]).unwrap();
-    tampered["component_templates"][0]["component_reference"] =
-        serde_json::Value::String("sha256:invalid".into());
-    invalid.entries.insert(
-        "framework-metadata.json".into(),
-        serde_json::to_vec(&tampered).unwrap(),
-    );
-    assert!(
-        zirk_cli::zpkg::verify_payload(&invalid)
-            .unwrap_err()
-            .0
-            .contains("component template provenance is invalid")
-    );
-}
-
-#[test]
 fn persistence_mapping_provenance_is_portable_and_source_free() {
     let root = workspace().join("persistence-mapping-provenance");
     let package = root.join("package");
@@ -1584,5 +1353,96 @@ fn imported_zpkg_semantic_diagnostic_points_to_decorator_origin_without_source()
         !package.exists(),
         "the consumer diagnostic must not rely on package source checkout"
     );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn generators_cross_a_compiled_package_and_clean_up_on_either_side() {
+    let root = workspace();
+    let package = root.join("package");
+    let app = root.join("app");
+    std::fs::create_dir_all(package.join("src")).expect("create package source root");
+    std::fs::create_dir_all(app.join("src")).expect("create app source root");
+    std::fs::write(
+        package.join(".zkinit"),
+        "project { name: \"acme.numbers\"; version: \"1.0.0\"; type: package; root: \"src/package.zrk\"; }\nsource \"src\";\n",
+    )
+    .expect("write package manifest");
+    std::fs::write(
+        package.join("src/package.zrk"),
+        "package acme.numbers;\nshare mod api from \"./api\";",
+    )
+    .expect("write package module root");
+    std::fs::write(
+        package.join("src/api.zrk"),
+        r#"package acme.numbers;
+import { stdout } from std.io;
+share fn gen naturals(name: String): Int32 {
+    mut at = 0;
+    try { while true { yield at; at = at + 1; } } finally { stdout.println("close {name}"); }
+}
+share fn doubled(): Iterator<Int32> { return naturals("doubled").map((x: Int32) => x * 2); }
+share fn first_over(source: Iterator<Int32>, limit: Int32): Int32 {
+    for value in source { if value > limit { return value; } }
+    return -1;
+}
+"#,
+    )
+    .expect("write package API");
+    install_project(&package);
+    let created = Command::new(compiler())
+        .args(["package", "create"])
+        .arg(&package)
+        .arg("--output")
+        .arg(root.join("numbers.zpkg"))
+        .output()
+        .expect("create package artifact");
+    assert!(
+        created.status.success(),
+        "{}",
+        String::from_utf8_lossy(&created.stderr)
+    );
+
+    std::fs::write(
+        app.join(".zkinit"),
+        "project { name: \"acme.client\"; version: \"0.1.0\"; type: application; entry: \"src/main.zrk\"; }\n\
+         dependencies { acme.numbers: { from: \"path:../numbers.zpkg\"; version: \"^1.0\"; } }\n",
+    )
+    .expect("write client manifest");
+    // `own` adds a generator of the program to the ones of the package.
+    for (own, call, expected) in [
+        ("", "", ""),
+        (
+            "fn gen mine(): Int32 { try { yield 5; yield 9; yield 12; } finally { stdout.println(\"close mine\"); } }\n",
+            "stdout.println(\"{first_over(mine(), 6)}\");\n",
+            "close mine\n9\n",
+        ),
+    ] {
+        std::fs::write(
+            app.join("src/main.zrk"),
+            format!(
+                "import {{ stdout }} from std.io;\nimport {{ naturals, doubled, first_over }} from acme.numbers::api;\n{own}\
+                 for value in naturals(\"app\") {{ if value == 2 {{ break; }} stdout.println(\"{{value}}\"); }}\n\
+                 for value in doubled() {{ if value == 4 {{ break; }} }}\n\
+                 stdout.println(\"{{first_over(naturals(\"package\"), 3)}}\");\n{call}"
+            ),
+        )
+        .expect("write package client");
+        install_project(&app);
+        let ran = Command::new(compiler())
+            .args(["run", "--no-input"])
+            .current_dir(&app)
+            .output()
+            .expect("run the client");
+        assert!(
+            ran.status.success(),
+            "{}",
+            String::from_utf8_lossy(&ran.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&ran.stdout).replace("\r\n", "\n"),
+            format!("0\n1\nclose app\nclose doubled\nclose package\n4\n{expected}")
+        );
+    }
     let _ = std::fs::remove_dir_all(root);
 }

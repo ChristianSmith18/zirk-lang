@@ -28,9 +28,7 @@ use zirk_ast::{Ident, ImportDecl, ImportName, ImportSource, Program};
 use zirk_diagnostics::{Diagnostic, DiagnosticSink, FileId, SourceFile, SourceMap, Span};
 use zirk_parser::Renames;
 use zirk_sema::bundled;
-use zirk_sema::isolation::{
-    IsolatedNames, colliding_library_names, renames_for, settle_private_imports,
-};
+use zirk_sema::isolation::{IsolatedNames, colliding_library_names, renames_for, settle_imports};
 
 /// The parsed files of one crate.
 pub struct Crate {
@@ -82,13 +80,14 @@ pub(crate) fn parse_file(
 ) -> Unit {
     let tokens = zirk_parser::expand_std_net_namespace(tokens);
     let mut program = zirk_parser::parse(source, &tokens, sink);
-    let renames = renames(&program.imports);
+    let written = program.imports.clone();
+    let renames = renames(&written);
     if !renames.is_empty() {
         // The first parse already reported this file's diagnostics.
         program =
             zirk_parser::parse_renaming(source, &tokens, &mut DiagnosticSink::new(), &renames);
     }
-    settle_private_imports(&mut program.imports);
+    settle_imports(&mut program.imports, &written, &renames);
     let derives_json_codec = zirk_sema::isolation::derives_json_codec(&program);
     let has_json_binding = program.imports.iter().any(|import| {
         import
@@ -294,6 +293,7 @@ fn load_standalone(
         loading_stack: Vec::new(),
         overlay: &overlay,
         package_roots: HashMap::new(),
+        covered: HashMap::new(),
         local_root: local_root.clone(),
         isolated,
         sink,
@@ -331,6 +331,7 @@ pub fn load_bundled_package(package: &str, sink: &mut DiagnosticSink) -> Option<
         loading_stack: Vec::new(),
         overlay: &overlay,
         package_roots: HashMap::new(),
+        covered: HashMap::new(),
         local_root: local_root.clone(),
         isolated: &IsolatedNames::new(),
         sink,
@@ -403,6 +404,14 @@ fn load_with_project(
     }
     let package_roots = resolved_package_roots;
     let local_root = absolute_normalize(root);
+    let mut covered = resolved.covered;
+    // Whoever writes a package learns of it before its consumers do. A test or
+    // another file of the package is not what they compile.
+    if manifest.kind == project::ProjectKind::Package
+        && absolute_normalize(entry) == absolute_normalize(&root.join(&manifest.entry))
+    {
+        covered.insert("local".into(), project::covered_sources(root, manifest));
+    }
     let mut loader = Loader {
         sources,
         units: Vec::new(),
@@ -410,6 +419,7 @@ fn load_with_project(
         loading_stack: Vec::new(),
         overlay,
         package_roots: package_roots.clone(),
+        covered,
         local_root: local_root.clone(),
         isolated,
         sink,
@@ -417,52 +427,6 @@ fn load_with_project(
     loader.load(entry, None, &loader.local_root.clone())?;
     loader.load_collection_pipeline()?;
     loader.load_reflect()?;
-    #[cfg(feature = "backend")]
-    if !manifest.generators.is_empty() {
-        let generated_sources = match crate::generator::generated_zirk_sources(root, manifest, lock)
-        {
-            Ok(sources) => sources,
-            Err(error) => {
-                sink.emit(Diagnostic::error(codes::INVALID_PROJECT, error.to_string()));
-                return None;
-            }
-        };
-        let canonical_root = match std::fs::canonicalize(root) {
-            Ok(root) => root,
-            Err(error) => {
-                sink.emit(Diagnostic::error(
-                    codes::INVALID_PROJECT,
-                    format!("could not resolve generated source root: {error}"),
-                ));
-                return None;
-            }
-        };
-        for source in generated_sources {
-            let relative = match source.strip_prefix(&canonical_root) {
-                Ok(relative) => relative,
-                Err(_) => {
-                    loader.sink.emit(Diagnostic::error(
-                        codes::INVALID_PROJECT,
-                        "verified generated source is outside the project root",
-                    ));
-                    return None;
-                }
-            };
-            loader.load(
-                &loader.local_root.join(relative),
-                None,
-                &loader.local_root.clone(),
-            )?;
-        }
-    }
-    #[cfg(not(feature = "backend"))]
-    if !manifest.generators.is_empty() {
-        sink.emit(Diagnostic::error(
-            codes::INVALID_PROJECT,
-            "this frontend build cannot load generated project sources; use the full compiler build",
-        ));
-        return None;
-    }
     let type_sources = manifest
         .globals
         .values()
@@ -543,6 +507,8 @@ struct Loader<'a> {
     /// Logical package roots resolved from the project manifest. Non-local
     /// transports intentionally do not become filesystem imports here.
     package_roots: HashMap<String, PathBuf>,
+    /// What the integrity hash of each package compiled from sources covers.
+    covered: HashMap<String, Vec<PathBuf>>,
     /// Filesystem boundary for the local project (canonicalized for each check).
     local_root: PathBuf,
     /// Library declarations that are read under a package-qualified name.
@@ -632,6 +598,16 @@ impl Loader<'_> {
 
         let importer = from.and_then(|(file, _)| self.sources.file(file).identity().cloned());
         let (package, package_root) = self.owning_package(&identity_path, importer.as_ref());
+        // A file nobody imports is the entry.
+        if from.is_some()
+            && let Some(covered) = self.covered.get(&package)
+            && !covered
+                .iter()
+                .any(|source| identity_path.starts_with(source))
+        {
+            self.uncovered_source(&path, &package, from);
+            return None;
+        }
         let canonical_package_root =
             std::fs::canonicalize(&package_root).unwrap_or_else(|_| package_root.clone());
         let canonical_module_path = identity_path
@@ -963,6 +939,35 @@ impl Loader<'_> {
             ),
         )
         .with_help("keep the source within the project or declared package root");
+        if let Some((file, span)) = from {
+            let span = zirk_diagnostics::Span::in_file(file, span.start, span.end);
+            diagnostic = diagnostic
+                .at(self.sources.location(span))
+                .with_snippet(self.sources.snippet(span));
+        }
+        self.sink.emit(diagnostic);
+    }
+
+    fn uncovered_source(
+        &mut self,
+        path: &Path,
+        package: &str,
+        from: Option<(FileId, zirk_diagnostics::Span)>,
+    ) {
+        let whose = if package == "local" {
+            "this package".to_owned()
+        } else {
+            format!("package `{package}`")
+        };
+        let mut diagnostic = Diagnostic::error(
+            codes::IMPORT_OUTSIDE_ROOT,
+            format!(
+                "source path `{}` is outside the source roots of {whose}",
+                path.display()
+            ),
+        )
+        .with_cause("the integrity hash of a package covers its source roots and its entry")
+        .with_help("move the file into a source root, or add its directory to `source_roots`");
         if let Some((file, span)) = from {
             let span = zirk_diagnostics::Span::in_file(file, span.start, span.end);
             diagnostic = diagnostic
@@ -1521,6 +1526,33 @@ mod tests {
     }
 
     #[test]
+    fn a_package_loads_only_what_its_hash_covers() {
+        let dir = scratch("covered-sources");
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::create_dir_all(dir.join("other")).unwrap();
+        write(&dir.join("src"), "a.zrk", "share fn a(): Void { }\n");
+        write(&dir.join("other"), "b.zrk", "share fn b(): Void { }\n");
+        let load_with = |kind: &str, import: &str| {
+            let entry = if kind == "package" { "root" } else { "entry" };
+            write(
+                &dir,
+                ".zkinit",
+                &format!(
+                    "project {{ name: \"acme.a\"; version: \"1.0.0\"; type: {kind}; {entry}: \"entry.zrk\"; }}"
+                ),
+            );
+            write(&dir, "entry.zrk", &format!("import {import};\n"));
+            let mut sink = DiagnosticSink::new();
+            load_project(&dir, &mut sink);
+            sink.has_errors()
+        };
+        assert!(!load_with("package", "{ a } from \"./src/a\""));
+        assert!(load_with("package", "{ b } from \"./other/b\""));
+        // Nobody locks the hash of an application.
+        assert!(!load_with("application", "{ b } from \"./other/b\""));
+    }
+
+    #[test]
     fn package_root_reexports_and_declared_local_dependencies_are_loaded_once() {
         let dir = scratch("project-packages");
         fs::create_dir_all(dir.join("src")).unwrap();
@@ -1557,7 +1589,7 @@ mod tests {
             revision: None,
             registry_identity: None,
             signing_key_id: None,
-            hash: format!("sha256:{hash}"),
+            hash,
             package_root: "src/package.zrk".into(),
         };
         write(
@@ -1611,7 +1643,7 @@ mod tests {
             revision: None,
             registry_identity: None,
             signing_key_id: None,
-            hash: format!("sha256:{hash}"),
+            hash,
             package_root: "src/package.zrk".into(),
         };
         write(
@@ -1710,7 +1742,7 @@ mod tests {
                 revision: None,
                 registry_identity: None,
                 signing_key_id: None,
-                hash: format!("sha256:{hash}"),
+                hash,
                 package_root: manifest.entry.to_string_lossy().into_owned(),
             };
             locked.insert(name.into(), package);

@@ -98,7 +98,9 @@ Commands and permissions:
 - `zirk build` and `zirk run` without a file name the program after the project,
   `build/<name>`, instead of `build/.zkinit`. The dots of the name become `_`.
 - `zirk openapi` writes the version of the project.
-- `zirk generate` does not write into a folder that holds other content.
+- `zirk generate`, the `generators` section of `.zkinit`, and the `component`
+  metadata schema with its HTML templates are gone. To write source files from
+  other files, run your own program before the build.
 - A program whose `main` is declared and never called is reported as `W0467`.
 - Importing `print` or `println` from `std.io` is reported at the import; import
   them from `std.io::stdout`.

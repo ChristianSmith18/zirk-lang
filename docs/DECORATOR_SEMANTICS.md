@@ -188,6 +188,10 @@ share fn dec Get(path: String = "") {
 }
 ```
 
+Any target has its own decorators in `target.decorators`, in source order and
+with the same fields, including the one that reads them. A controller uses it
+to apply to all its routes what another decorator says about the class.
+
 This is how a controller adds its prefix to the routes of its methods:
 
 ```zirk
@@ -232,7 +236,7 @@ request and an `HTTPRejection`:
 |---|---|
 | `status` | 400, 413 or 415 |
 | `source` | `HTTPRejectionSource`: `Path`, `Query`, `Header`, `Cookie` or `Body` |
-| `name` | The name of the value, or the parameter that receives the body |
+| `name` | The name of the value, or the parameter that receives the body. Empty when the server refused the body |
 | `message` | The text that the route answers by default |
 | `issues` | The rules that failed, each with `path`, `rule` and `message` |
 
@@ -248,6 +252,10 @@ A body has issues when its class uses the rules of `std.data`. The message of
 any other error that reading it throws is not given to the function, because it
 can have details that are not for the client. Guards answer before the values
 are read, so what they refuse is not a rejection.
+
+The function also answers when the server refuses a body for its size, before the
+route can read it. Then `name` and `issues` are empty, and the guards of the
+route do not run. The handbook explains it in the limits of `std.http`.
 
 A class without a codec is refused when writing its fields could show more than
 its type declares: a subclass that adds public fields, a field whose class has
@@ -299,6 +307,7 @@ comes from:
 | `query`, `header`, `cookie` | One with the name of `key` | The same, which can be null or have a default value |
 | `json_body` | The body | A class, or `Int32` |
 | `form_body` | The fields of an `application/x-www-form-urlencoded` body | A class with only public fields, or `HTTPFormData` |
+| `body` | The body as it was sent, of any media type | `String`, which has to be UTF-8, or `Array<Byte>` |
 | `dependency` | A provider | Its class |
 | `request` | The request that the last `"before"` step passes on | `HTTPRequest` |
 | `client_address` | `request.client_address()` | `String?`, or `String`, empty when it is not known |
@@ -341,6 +350,28 @@ marked is not sent, so give its field the default value `false`. A list has the
 values of a repeated field, or none. A file needs `multipart/form-data`, which a
 handler reads from the request.
 
+#### The document of a module
+
+A `route_document` record on the class of a module puts in the program the
+OpenAPI document that `zirk openapi` writes, only with the routes that the module
+reaches:
+
+```zirk
+class RouteDocumentDescriptor {
+    construct(public path: String, public title: String, public version: String) { }
+}
+```
+
+An empty `title` or `version` is the one of the project. `document()` of an
+`HTTPModule` gives the `path` and the `json`, or null for a module without the
+record. No route serves it by itself: the framework adds one, and decides who can
+read it, because the document lists every route.
+
+The document follows `std.data::transform`: a field has the name that `@Name`
+gives it, one with `@Ignore` is in no schema, and a class that is not read as it
+is written has two schemas, `Account` for the answers and `AccountInput` for what
+the client sends.
+
 #### Steps of a route
 
 A `route_step` record adds an `HTTPRouteStep` of `std.http` to a route. Its
@@ -373,6 +404,46 @@ not have is an error. Within a stage, a lower `order` runs first; between equal 
 of the class run before the steps of the method, and then in source order. An
 error of a step gets its answer as an error of the route does, except that
 `route_error` does not apply to it.
+
+#### What a step knows about its route
+
+`request.route()` gives a step the route that answers the request, with its
+`method()` and its `path()` as it is declared. A `route_metadata` record adds
+text that a step can read by name, such as the roles that a route asks for:
+
+```zirk
+class RouteMetadataDescriptor {
+    construct(public handler: String, public name: String, public values: Array<String>) { }
+}
+```
+
+`handler` works as in a `route_step`. `route.metadata(name)` returns the values,
+or null when no record has that name. What a method says under a name replaces
+what its class says, and two records of the same target with one name are an
+error. A framework can emit a record for each decorator that `member.decorators`
+shows, so that an application declares its own:
+
+```zirk
+share fn dec Roles(...roles: Role) implements RouteDecorator { method(target) { } }
+
+share class RolesGuard implements HTTPRouteStep {
+    construct() { }
+
+    run(request: HTTPRequest, next: HTTPNext): HTTPResponse {
+        inmut route = request.route();
+        // Without a route, the guard cannot know whom to let in.
+        if route == null { return HTTPResponse.from_text(403, "Forbidden"); }
+        inmut roles = route.metadata("Roles");
+        if roles == null || has_one_of(request, roles) { return next.proceed(request); }
+        return HTTPResponse.from_text(403, "Forbidden");
+    }
+}
+```
+
+`request.route()` is null until the router chooses the route, so a step of
+`HTTPRouter.add_step` reads it only after it calls `next.proceed(request)`. A
+guard for the whole application that depends on the route needs
+`HTTPRouter.add_route_step`.
 
 #### Routes of a module
 
@@ -407,6 +478,13 @@ once and keeps them. Any package can call it, also with a parameter of type
   answers. `AppModule` must have the class in its `providers` or receive it from
   a module it imports, as a class or from a function; otherwise it throws
   `InvalidArgumentError`, which names the class and the module.
+
+`HTTPRouter.add_route_step(step, stage)` runs the same kind of step in every
+route, and not when none answers. With `HTTPRouteStage.Before` it runs before the
+parameters are read; with `HTTPRouteStage.Around` it runs around the handler,
+once they are valid, so it does not see a rejected request. They are outside the
+steps of the route. A route that is not of a module runs them too, and reads its
+own parameters inside both.
 
 Both calls take an observer, `(event: HTTPModuleEvent): Void => { ... }`, that
 runs while the application starts. A module is announced after the ones it
@@ -539,14 +617,19 @@ contract:
   generated field goes through normal collision and semantic checks.
 
 - `builder.initialize_field(FieldInitializerDescriptor(field, function,
-  arguments))` gives a field its value: every constructor of the class calls the
+  arguments, together))` gives a field its value: every constructor of the class calls the
   top-level `function` with the texts of `arguments`, and throws what it throws.
   A class without a constructor receives one without parameters. A function with
   one type parameter, which it returns, receives the type of the field. When the
   function returns null, the field keeps the value it declares; without one, it
   is null if its type allows it, and otherwise the constructor throws
   `InvalidArgumentError`. A package finds its own function by its declared name
-  and does not have to share it. An artifact includes the functions that a text
+  and does not have to share it. `together` is optional: it names a top-level
+  function that receives a `List` of one kind of error and returns one. The
+  fields of a class with the same `together` are all read before any of them
+  gets its value, so a constructor throws one error that tells everything that is
+  wrong, and not only the first. An error of another kind goes out at once.
+  An artifact includes the functions that a text
   of the decorator names.
 
 All additions are staged and checked for public-name collisions before the AST
@@ -619,7 +702,7 @@ is `builder.data_option(option, value, package)`, which its own decorators of
 | `builder.add_contract` | `class` | `ContractDescriptor(name)` | One compatible contract conformance | Named existing contract only; ordinary conformance checking applies; unsupported target or missing/incompatible contract fails. |
 | `builder.add_descriptor` | `class` | Name plus detached typed record | One immutable public static field | Record values only; unsupported value shapes, invalid names, or collisions fail. |
 | `builder.add_registry_entry` | `class` | Registry name plus detached typed record | One immutable public static `List<T>` aggregated in source order | Entries for one registry must have the same record type; unsupported values or collisions fail transactionally. |
-| `builder.initialize_field` | `class` | `FieldInitializerDescriptor(field, function, arguments)` | One assignment in every constructor, before its own code | The field is not static and is initialized once; the function declares its return type; a field with a value needs a function that can return null; a subclass must declare its constructor. |
+| `builder.initialize_field` | `class` | `FieldInitializerDescriptor(field, function, arguments[, together])` | One assignment in every constructor, before its own code | The field is not static and is initialized once; the function declares its return type; a field with a value needs a function that can return null; a subclass must declare its constructor. |
 | `builder.require_nonempty` | Non-static `String` attribute | No arguments | Checked constructor and single-assignment validation in statement and expression blocks | Other types and static fields are rejected; multi-assignment and effectful receivers fail with `E0497`. |
 | `builder.require_min_length` | Non-static `String` attribute | One non-negative `Int32` grapheme count | Checked constructor and single-assignment validation in statement and expression blocks | Other types and static fields are rejected; multi-assignment and effectful receivers fail with `E0497`. |
 | `builder.require_max_length` | Non-static `String` attribute | One non-negative `Int32` grapheme count | Checked constructor and single-assignment validation in statement and expression blocks | Other types and static fields are rejected; multi-assignment and effectful receivers fail with `E0497`. |

@@ -32,8 +32,9 @@ enum ExitCode {
 ```
 
 `CompassCode.North` remains a `CompassCode`; its associated representation is
-`"N"`. It does not become an untyped string. Every mapping in one traditional
-enum must use a compatible value type.
+`"N"`, which `CompassCode.North.value` gives as a `String`. It does not become an
+untyped string. Every mapping in one traditional enum must use a compatible value
+type. In an enum with text, a case without a mapping has its name as its value.
 
 Closed cases enable exhaustive matching. Names communicate domain meaning more safely than unrelated constants.
 
@@ -72,7 +73,7 @@ built-in static members; user-defined methods are not allowed.
 | Member | Type | Description | Status |
 | --- | --- | --- | --- |
 | `case.name` | `String` | Declared case name | implemented |
-| `case.value` | `Int32` (or mapped type) | Discriminant / explicit mapping value | implemented |
+| `case.value` | `String` if the mappings are text, otherwise `Int32` | The explicit mapping; without one, the name or the position of the case | implemented |
 
 ### Methods
 
@@ -100,6 +101,7 @@ enum ExitCode { Success -> 0, Failure -> 1 }
 
 Direction.North.to_string(); // "North"
 ExitCode.Success.value; // 0
+CompassCode.North.value; // "N"
 Direction.from_name("North"); // Ok(Direction.North) or Err
 Direction.keys(); // ["North", "South", "East", "West"]
 Direction.values(); // [North, South, East, West]

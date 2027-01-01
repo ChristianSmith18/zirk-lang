@@ -13,7 +13,6 @@ use zirk_decorators::{
 };
 use zirk_diagnostics::{Code, Diagnostic, SourceMap, Span};
 
-use crate::component_templates::zirk_string_literal;
 use crate::frontend::{
     FRAMEWORK_ROUTE_FACTORY, is_framework_route_placeholder, module_routes_placeholder,
     portable_component_field, portable_framework_string, provider_declaration_file,
@@ -47,6 +46,7 @@ pub(crate) struct RouteContext<'a> {
     pub application: Option<ScopeContainer<'a>>,
     pub request: Option<ScopeContainer<'a>>,
     pub local_package: &'a str,
+    pub local_version: &'a str,
     /// Set when the program calls the generated route table. Without that
     /// call the routes are only metadata, and nothing is being served.
     pub requires_every_route: bool,
@@ -135,7 +135,6 @@ pub(crate) fn routes_without_a_handler(records: &[PortableFrameworkRecord]) -> V
 const MAX_QUERY_BYTES: usize = 16 * 1024;
 const MAX_FIELDS: usize = 128;
 const MAX_SCALAR_BYTES: usize = 8 * 1024;
-const MAX_BODY_BYTES: usize = 1024 * 1024;
 
 /// What the client receives when the handler throws `type_name`.
 struct ErrorMapping {
@@ -212,7 +211,7 @@ fn resolve_answer(
     let name = checked.describe_type(element);
     let codecs = json_codecs(checked, context.sources, &name);
     let codec = if codecs.is_empty() {
-        match transformed_class(context, element) {
+        match transformed_class(context, element).or_else(|| plain_class(context, element, 0)) {
             Some(class) => {
                 let import = class_import(context, class).ok_or_else(refuse)?;
                 imports.insert(import);
@@ -272,6 +271,52 @@ fn resolve_answer(
         })?;
     }
     Ok(Answer::Json { list, codec })
+}
+
+/// The class of a route's answer, when its fields hold only text, numbers and
+/// other such classes. Its codec writes the same text as `JSON.stringify`, and
+/// faster: that one asks each object for its fields while it runs.
+fn plain_class<'a>(
+    context: &RouteContext<'a>,
+    answer: zirk_sema::Type,
+    depth: u32,
+) -> Option<&'a zirk_sema::ClassType> {
+    let checked = context.checked;
+    let zirk_sema::Base::Class(id) = answer.base else {
+        return None;
+    };
+    let class = &checked.classes[id as usize];
+    // A class that can hold itself can hold a cycle, which only
+    // `JSON.stringify` refuses.
+    if depth > 8
+        || !class.shared
+        || class.base.is_some()
+        || !checked.data_classes.contains(&class.name)
+        || class_import(context, class).is_none()
+    {
+        return None;
+    }
+    let plain = (class.fields.iter())
+        .filter(|field| !field.is_static)
+        .all(|field| {
+            let mut ty = field.ty;
+            while let zirk_sema::Base::List(id) = ty.base {
+                ty = checked.list_types[id as usize];
+            }
+            field.visibility == zirk_ast::Visibility::Public
+                && match ty.base {
+                    zirk_sema::Base::String
+                    | zirk_sema::Base::Boolean
+                    | zirk_sema::Base::Int(
+                        zirk_sema::IntWidth::I32
+                        | zirk_sema::IntWidth::I64
+                        | zirk_sema::IntWidth::U64,
+                    )
+                    | zirk_sema::Base::Float(zirk_sema::FloatWidth::F64) => true,
+                    _ => plain_class(context, ty, depth + 1).is_some(),
+                }
+        });
+    plain.then_some(class)
 }
 
 /// The class of a route's answer, when it or what it holds has a decorator of
@@ -545,16 +590,16 @@ impl Answer {
             } => format!(
                 "inmut {value} = {call}; {}",
                 target(&format!(
-                    "HTTPResponse.from_json_text({status}, JSON.stringify({class}.encode_json({value})))"
+                    "HTTPResponse.from_json_text({status}, HTTPResponse._json_document(false, (writer: Dynamic): Void => {{ {class}.__encode_into(writer, {value}); }}))"
                 ))
             ),
             Self::Json {
                 list: true,
                 codec: AnswerCodec::Generated(class),
             } => format!(
-                "mut {value}: List<Dynamic> = List(); for item in {call} {{ {value}.add({class}.encode_json(item)); }} {}",
+                "inmut {value} = {call}; {}",
                 target(&format!(
-                    "HTTPResponse.from_json_text({status}, JSON.stringify({value}))"
+                    "HTTPResponse.from_json_text({status}, HTTPResponse._json_document(true, (writer: Dynamic): Void => {{ for item in {value} {{ {class}.__encode_into(writer, item); }} }}))"
                 ))
             ),
             Self::Json { list, codec } => match (codec_of(codec, value), list) {
@@ -612,6 +657,8 @@ struct ResolvedRoute<'a> {
     before: Vec<ResolvedStep>,
     /// The steps that run around the call, once the parameters are valid.
     around: Vec<ResolvedStep>,
+    /// What its steps can read about it: each name with its values.
+    metadata: Vec<(String, Vec<String>)>,
     /// Where the name of the class that declares the route is written.
     controller: Option<Span>,
 }
@@ -1069,6 +1116,7 @@ fn append_module_routes(
     imports.extend(
         [
             "HTTPModule",
+            "HTTPModuleDocument",
             "HTTPModuleEvent",
             "HTTPModuleEventKind",
             "HTTPModuleObject",
@@ -1096,11 +1144,12 @@ fn append_module_routes(
             steps.extend(step.map(|step| format!("steps.add({step}); ")));
         }
         branches.push_str(&format!(
-            "if module == {} {{ {}mut routes: List<HTTPRouteHandler> = List(); {registrations}mut steps: List<HTTPModuleStep> = List(); {steps}mut services: List<HTTPModuleObject> = List(); {}return HTTPModule.of({}, routes, steps, services); }} ",
+            "if module == {} {{ {}mut routes: List<HTTPRouteHandler> = List(); {registrations}mut steps: List<HTTPModuleStep> = List(); {steps}mut services: List<HTTPModuleObject> = List(); {}return HTTPModule.of({}, routes, steps, services, {}); }} ",
             module.class.name,
             start_module(context, &modules, module),
             module_objects(context, &modules, module, imports),
-            zirk_string_literal(zirk_ast::declared_name(&module.class.name))
+            zirk_string_literal(zirk_ast::declared_name(&module.class.name)),
+            module_document(context, module, &controllers)?
         ));
     }
     source.push_str(&format!(
@@ -1108,6 +1157,82 @@ fn append_module_routes(
         placeholder.name.name
     ));
     Ok(())
+}
+
+/// The OpenAPI document of the routes that a module reaches, when a
+/// `route_document` record of its class asks for it, or `null`.
+fn module_document(
+    context: &RouteContext<'_>,
+    module: &Module<'_>,
+    controllers: &HashSet<Span>,
+) -> Result<String, GenerationFailure> {
+    let Some(record) = (context.metadata_graph.iter())
+        .filter(|record| record.schema == "route_document")
+        .find(|record| {
+            decorated_class(context, record)
+                .is_some_and(|class| class.name.span == module.class.span)
+        })
+    else {
+        return Ok("null".to_owned());
+    };
+    let text = |name: &str| {
+        portable_component_field(&record.descriptor, name)
+            .and_then(portable_framework_string)
+            .unwrap_or_default()
+    };
+    let or_project =
+        |text: &'_ str, project: &str| if text.is_empty() { project } else { text }.to_owned();
+    let refuse = |cause: String, help: &str| {
+        Err(GenerationFailure::Routes(vec![
+            module.fail(cause, help.to_owned()),
+        ]))
+    };
+    let path = text("path");
+    if !path.starts_with('/') {
+        return refuse(
+            format!("the path of its document is `{path}`"),
+            "write a path that starts with `/`, such as `/docs`",
+        );
+    }
+    let of_module = (context.metadata_graph.iter())
+        .filter(|record| {
+            record.schema != "route"
+                || find_method(context, record)
+                    .is_some_and(|(class, _)| controllers.contains(&class.name.span))
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    let title = or_project(text("title"), context.local_package);
+    let version = or_project(text("version"), context.local_version);
+    let document = crate::framework_openapi::generate_for_program(
+        &of_module,
+        context.route_parameter_bindings,
+        &title,
+        &version,
+        context.program,
+        context.checked,
+        context.sources,
+    );
+    let document = match document {
+        Ok(document) => document,
+        Err(error) => {
+            return refuse(
+                format!(
+                    "its document cannot describe `{}`, of the route `{}`",
+                    error.type_name, error.route
+                ),
+                "use a type with a generated JSON form, or remove the document",
+            );
+        }
+    };
+    // The same document, without the spaces that are only for people.
+    let compact = serde_json::from_str::<serde_json::Value>(&document)
+        .map_or(document, |document| document.to_string());
+    Ok(format!(
+        "HTTPModuleDocument({}, {})",
+        zirk_string_literal(path),
+        zirk_string_literal(&compact)
+    ))
 }
 
 /// The statements that create the application of a module and tell `observer`
@@ -1609,6 +1734,7 @@ fn resolve_route<'a>(
         .map_err(|(cause, help)| fail(cause, &help))?;
     let around = resolve_steps(context, record, "around", &mut imports)
         .map_err(|(cause, help)| fail(cause, &help))?;
+    let metadata = resolve_metadata(context, record).map_err(|(cause, help)| fail(cause, &help))?;
 
     Ok(ResolvedRoute {
         method,
@@ -1616,7 +1742,7 @@ fn resolve_route<'a>(
         imports,
         rules: rejects
             .as_ref()
-            .filter(|_| !around.is_empty())
+            .filter(|_| !around.is_empty() || context.serves_modules)
             .and(handler.rules),
         callee: handler.callee,
         rejects,
@@ -1631,6 +1757,7 @@ fn resolve_route<'a>(
         has_unmapped_error,
         before,
         around,
+        metadata,
         controller: find_method(context, record).map(|(class, _)| class.name.span),
     })
 }
@@ -1658,6 +1785,7 @@ fn reject_parameters(
             let text = match binding.binding {
                 RouteParameterBinding::JsonBody => "JSON body validation failed",
                 RouteParameterBinding::FormBody => "Form validation failed",
+                RouteParameterBinding::Body => "Request body validation failed",
                 _ => "Invalid route parameter",
             };
             Some(format!(
@@ -1790,25 +1918,18 @@ fn integer_field(record: &PortableFrameworkRecord, name: &str) -> Option<i64> {
     }
 }
 
-/// The steps of one stage of a route: the ones of its class and its own, by
-/// their order.
-/// With the same order, the ones of the class run first.
-fn resolve_steps(
-    context: &RouteContext<'_>,
+/// The records of `schema` that are about a route, in source order, and whether
+/// each one is about every route of its class.
+fn records_of_route<'a>(
+    context: &RouteContext<'a>,
     route: &PortableFrameworkRecord,
-    stage: &str,
-    imports: &mut BTreeSet<String>,
-) -> Result<Vec<ResolvedStep>, ArgumentFailure> {
+    schema: &str,
+) -> Vec<(bool, &'a PortableFrameworkRecord)> {
     let controller = find_method(context, route).map(|(class, _)| class.span);
-    let mut records = context
+    context
         .metadata_graph
         .iter()
-        .filter(|record| record.schema == "route_step")
-        .filter(|record| {
-            portable_component_field(&record.descriptor, "stage")
-                .and_then(portable_framework_string)
-                == Some(stage)
-        })
+        .filter(|record| record.schema == schema)
         .filter_map(|record| {
             let of_class = match decorated_class(context, record) {
                 Some(class) => {
@@ -1824,8 +1945,66 @@ fn resolve_steps(
                 None if record.target.id == route.target.id => false,
                 None => return None,
             };
-            Some((integer_field(record, "order"), !of_class, record))
+            Some((of_class, record))
         })
+        .collect()
+}
+
+/// What the steps of a route can read about it. What the route says under a
+/// name replaces what its class does.
+fn resolve_metadata(
+    context: &RouteContext<'_>,
+    route: &PortableFrameworkRecord,
+) -> Result<Vec<(String, Vec<String>)>, ArgumentFailure> {
+    let mut found: Vec<(bool, String, Vec<String>)> = Vec::new();
+    for (of_class, record) in records_of_route(context, route, "route_metadata") {
+        let name = portable_component_field(&record.descriptor, "name")
+            .and_then(portable_framework_string)
+            .unwrap_or_default();
+        let values = match portable_component_field(&record.descriptor, "values") {
+            Some(PortableFrameworkValue::Sequence(values)) => values
+                .iter()
+                .filter_map(portable_framework_string)
+                .map(str::to_owned)
+                .collect(),
+            _ => Vec::new(),
+        };
+        match found.iter_mut().find(|(_, known, _)| known == name) {
+            // Choosing one of them could open a route.
+            Some((known, ..)) if *known == of_class => {
+                return Err((
+                    format!("its metadata has `{name}` twice"),
+                    "give all its values in one record".to_owned(),
+                ));
+            }
+            Some(known) if !of_class => *known = (of_class, name.to_owned(), values),
+            Some(_) => {}
+            None => found.push((of_class, name.to_owned(), values)),
+        }
+    }
+    Ok(found
+        .into_iter()
+        .map(|(_, name, values)| (name, values))
+        .collect())
+}
+
+/// The steps of one stage of a route: the ones of its class and its own, by
+/// their order.
+/// With the same order, the ones of the class run first.
+fn resolve_steps(
+    context: &RouteContext<'_>,
+    route: &PortableFrameworkRecord,
+    stage: &str,
+    imports: &mut BTreeSet<String>,
+) -> Result<Vec<ResolvedStep>, ArgumentFailure> {
+    let mut records = records_of_route(context, route, "route_step")
+        .into_iter()
+        .filter(|(_, record)| {
+            portable_component_field(&record.descriptor, "stage")
+                .and_then(portable_framework_string)
+                == Some(stage)
+        })
+        .map(|(of_class, record)| (integer_field(record, "order"), !of_class, record))
         .collect::<Vec<_>>();
     records.sort_by_key(|(order, of_route, _)| (*order, *of_route));
     records
@@ -1889,7 +2068,7 @@ fn steps_without_a_method(context: &RouteContext<'_>) -> Vec<RouteFailure> {
     context
         .metadata_graph
         .iter()
-        .filter(|record| record.schema == "route_step")
+        .filter(|record| matches!(record.schema.as_str(), "route_step" | "route_metadata"))
         .filter_map(|record| {
             let class = decorated_class(context, record)?;
             let handler = portable_component_field(&record.descriptor, "handler")
@@ -1903,7 +2082,7 @@ fn steps_without_a_method(context: &RouteContext<'_>) -> Vec<RouteFailure> {
                 subject: "route",
                 route: handler.to_owned(),
                 cause: format!(
-                    "a step names it, and `{}` has no such method",
+                    "a decorator names it, and `{}` has no such method",
                     class.name.name
                 ),
                 help: "name a method of the class, or leave `handler` empty for every route"
@@ -2249,7 +2428,11 @@ fn resolve_argument(
             "make the parameter required".to_owned(),
         )),
         RouteParameterBinding::Dependency => resolve_provider(context, &binding.type_name),
-        RouteParameterBinding::JsonBody | RouteParameterBinding::FormBody if may_be_absent => {
+        RouteParameterBinding::JsonBody
+        | RouteParameterBinding::FormBody
+        | RouteParameterBinding::Body
+            if may_be_absent =>
+        {
             Err((
                 "is an optional body".to_owned(),
                 "make the parameter required".to_owned(),
@@ -2263,6 +2446,12 @@ fn resolve_argument(
             } else {
                 push_json_class(context, binding, &parameter, prelude, imports)?;
             }
+            push_validators(binding, &parameter, &rejection, prelude)?;
+            Ok(parameter)
+        }
+        RouteParameterBinding::Body => {
+            push_body(binding, &parameter, prelude)?;
+            let rejection = Rejection::new(binding, 400, "Request body validation failed");
             push_validators(binding, &parameter, &rejection, prelude)?;
             Ok(parameter)
         }
@@ -2611,7 +2800,6 @@ fn push_form(
 ) -> Result<(), ArgumentFailure> {
     let type_name = &binding.type_name;
     let bad_form = Rejection::new(binding, 400, "Invalid form");
-    let too_large = Rejection::new(binding, 413, "Request body too large");
     let bad_media = Rejection::new(binding, 415, "Unsupported media type");
     imports.insert("import { HTTPError, HTTPFormData } from std.http;".to_owned());
     let form = if type_name == "HTTPFormData" {
@@ -2620,7 +2808,7 @@ fn push_form(
         format!("{parameter}_form")
     };
     let read = format!(
-        "mut {parameter}_content_types: List<String> = List(); match request.header_values(\"content-type\") {{ Ok(values) => {{ {parameter}_content_types = values; }} Error(_) => {{ return {bad_media}; }} }} if {parameter}_content_types.length != 1 || {parameter}_content_types[0].split(\";\")[0].trim().to_lowercase() != \"application/x-www-form-urlencoded\" {{ return {bad_media}; }} if request.body().length > {MAX_BODY_BYTES} {{ return {too_large}; }} mut {form}: HTTPFormData = HTTPFormData.create(); match HTTPFormData.parse(request) {{ Ok(fields) => {{ {form} = fields; }} Error(_) => {{ return {bad_form}; }} }}"
+        "mut {parameter}_content_types: List<String> = List(); match request.header_values(\"content-type\") {{ Ok(values) => {{ {parameter}_content_types = values; }} Error(_) => {{ return {bad_media}; }} }} if {parameter}_content_types.length != 1 || {parameter}_content_types[0].split(\";\")[0].trim().to_lowercase() != \"application/x-www-form-urlencoded\" {{ return {bad_media}; }} mut {form}: HTTPFormData = HTTPFormData.create(); match HTTPFormData.parse(request) {{ Ok(fields) => {{ {form} = fields; }} Error(_) => {{ return {bad_form}; }} }}"
     );
     if type_name == "HTTPFormData" {
         prelude.push(read);
@@ -2768,7 +2956,6 @@ fn push_json_text(
     prelude: &mut Vec<String>,
 ) {
     let bad_text = Rejection::new(binding, 400, "Invalid UTF-8 request body");
-    let too_large = Rejection::new(binding, 413, "Request body too large");
     let bad_media = Rejection::new(binding, 415, "Unsupported media type");
     prelude.push(format!(
         "mut {parameter}_content_types: List<String> = List(); match request.header_values(\"content-type\") {{ Ok(values) => {{ {parameter}_content_types = values; }} Error(_) => {{ return {bad_media}; }} }} if {parameter}_content_types.length != 1 {{ return {bad_media}; }}"
@@ -2778,8 +2965,31 @@ fn push_json_text(
         "inmut {parameter}_media: String = {parameter}_content_types[0].split(\";\")[0].trim().to_lowercase(); if {parameter}_media != \"application/json\" && !({parameter}_media.starts_with(\"application/\") && {parameter}_media.ends_with(\"+json\")) {{ return {bad_media}; }}"
     ));
     prelude.push(format!(
-        "if request.body().length > {MAX_BODY_BYTES} {{ return {too_large}; }} mut {parameter}_text: String = \"\"; match request.text_body() {{ Ok(value) => {{ {parameter}_text = value; }} Error(_) => {{ return {bad_text}; }} }}"
+        "mut {parameter}_text: String = \"\"; match request.text_body() {{ Ok(value) => {{ {parameter}_text = value; }} Error(_) => {{ return {bad_text}; }} }}"
     ));
+}
+
+/// The body as the client sent it, of any media type.
+fn push_body(
+    binding: &PortableRouteParameterBinding,
+    parameter: &str,
+    prelude: &mut Vec<String>,
+) -> Result<(), ArgumentFailure> {
+    let bad_text = Rejection::new(binding, 400, "Invalid UTF-8 request body");
+    let read = match binding.type_name.as_str() {
+        "String" => format!(
+            "mut {parameter}: String = \"\"; match request.text_body() {{ Ok(value) => {{ {parameter} = value; }} Error(_) => {{ return {bad_text}; }} }}"
+        ),
+        "Array<Byte>" => format!("inmut {parameter}: Array<Byte> = request.body();"),
+        other => {
+            return Err((
+                format!("has type `{other}`, and the body is read as it was sent"),
+                "declare it as `String` or `Array<Byte>`, or read JSON with `json_body`".to_owned(),
+            ));
+        }
+    };
+    prelude.push(read);
+    Ok(())
 }
 
 fn push_json_scalar(
@@ -3017,6 +3227,7 @@ fn handler_body(
         body.push_str("mut response: HTTPResponse = HTTPResponse.from_text(500, \"handler cancelled\"); try { ");
     }
     body.push_str(&route.prelude.join(" "));
+    body.push_str(&application_steps(context, route, "request"));
     if route.throws {
         if !closes_request {
             body.push_str(&format!("mut response: HTTPResponse = {INTERNAL_ERROR}; "));
@@ -3079,6 +3290,37 @@ fn call_body(route: &ResolvedRoute<'_>) -> String {
     )
 }
 
+/// Runs the steps that the application put around every route, if there are
+/// some, and then the ones of the route and its handler. `entered` is the
+/// request that the router passed.
+fn application_steps(
+    context: &RouteContext<'_>,
+    route: &ResolvedRoute<'_>,
+    entered: &str,
+) -> String {
+    if !context.serves_modules {
+        return String::new();
+    }
+    // The steps of the route already need the rules, before this.
+    let rules = if route.around.is_empty() {
+        check_rules(route)
+    } else {
+        String::new()
+    };
+    format!(
+        "if {entered}._has_route_steps() {{ {rules}return {entered}._around(request, (request_application: HTTPRequest): HTTPResponse => {{ {} }}); }} ",
+        around_call(route, "request_application")
+    )
+}
+
+/// The steps of a route around its handler, which receive the request `first`.
+fn around_call(route: &ResolvedRoute<'_>, first: &str) -> String {
+    let requests = std::iter::once(first.to_owned())
+        .chain((1..=route.around.len()).map(|level| format!("request_around_{level}")))
+        .collect::<Vec<_>>();
+    run_steps(&route.around, "around", &requests, call_body(route))
+}
+
 /// The body that runs `steps`, the first one outermost, and then `inner`.
 /// Each step receives the request that the one before passes on: `requests`
 /// has their names and, last, the name that `inner` can read.
@@ -3086,10 +3328,12 @@ fn run_steps(steps: &[ResolvedStep], stage: &str, requests: &[String], inner: St
     let mut body = inner;
     for (level, step) in steps.iter().enumerate().rev() {
         let call = format!(
-            "{}.run({}, HTTPNext.create(({}: HTTPRequest): HTTPResponse => {{ {body} }}))",
+            "{}.run({}, HTTPNext.create(({}: HTTPRequest): HTTPResponse => {{ {}._keep_route({}); {body} }}))",
             step.instance,
             requests[level],
             requests[level + 1],
+            requests[level + 1],
+            requests[level],
         );
         body = if step.errors.any() {
             let response = format!("response_{stage}_{level}");
@@ -3120,18 +3364,20 @@ fn steps_body(
 ) -> (String, String) {
     // The parameters are read from `request`, the one the last step before
     // them passes on.
-    let around = std::iter::once("request".to_owned())
-        .chain((1..=route.around.len()).map(|level| format!("request_around_{level}")))
-        .collect::<Vec<_>>();
     let before = (0..route.before.len())
         .map(|level| format!("request_before_{level}"))
         .chain(std::iter::once("request".to_owned()))
         .collect::<Vec<_>>();
     let inner = format!(
-        "{} {}{}",
+        "{} {}{}{}",
         route.prelude.join(" "),
-        check_rules(route),
-        run_steps(&route.around, "around", &around, call_body(route))
+        if route.around.is_empty() {
+            String::new()
+        } else {
+            check_rules(route)
+        },
+        application_steps(context, route, &before[0]),
+        around_call(route, "request")
     );
     let mut body = run_steps(&route.before, "before", &before, inner);
     if closes_request {
@@ -3161,15 +3407,53 @@ fn route_handler(context: &RouteContext<'_>, route: &ResolvedRoute<'_>) -> Strin
     // source as encoded text.
     let method = zirk_string_literal(route.method);
     let path = zirk_string_literal(route.path);
+    let list = |values: &mut dyn Iterator<Item = String>| {
+        format!("[{}]", values.collect::<Vec<_>>().join(", "))
+    };
+    // A step can protect the route with it, also in a program without modules.
+    let described =
+        if context.serves_modules || !route.metadata.is_empty() {
+            format!(
+                "._described({}, {}, {})",
+                list(&mut (route.metadata.iter()).map(|(name, _)| zirk_string_literal(name))),
+                list(&mut (route.metadata.iter()).map(|(_, values)| list(
+                    &mut values.iter().map(|text| zirk_string_literal(text))
+                ))),
+                context.serves_modules
+            )
+        } else {
+            String::new()
+        };
     if context
         .application
         .as_ref()
         .is_some_and(|scope| scope.holds_resources)
     {
         format!(
-            "HTTPRouteHandler.create_with_lifecycle({method}, {path}, -1, {callback}, (): Void => {{ application.close(); }})"
+            "HTTPRouteHandler.create_with_lifecycle({method}, {path}, -1, {callback}, (): Void => {{ application.close(); }}){described}"
         )
     } else {
-        format!("HTTPRouteHandler.create({method}, {path}, -1, {callback})")
+        format!("HTTPRouteHandler.create({method}, {path}, -1, {callback}){described}")
     }
+}
+
+pub(crate) fn zirk_string_literal(value: &str) -> String {
+    let mut output = String::with_capacity(value.len() + 2);
+    output.push('"');
+    for character in value.chars() {
+        match character {
+            '\\' => output.push_str("\\\\"),
+            '"' => output.push_str("\\\""),
+            '\n' => output.push_str("\\n"),
+            '\r' => output.push_str("\\r"),
+            '\t' => output.push_str("\\t"),
+            '\0' => output.push_str("\\0"),
+            // Braces would otherwise open an interpolation.
+            '{' => output.push_str("\\{"),
+            '}' => output.push_str("\\}"),
+            value => output.push(value),
+        }
+    }
+    output.push('"');
+    output
 }

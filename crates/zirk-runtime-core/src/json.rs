@@ -61,6 +61,11 @@ impl Default for JsonLimits {
     }
 }
 
+/// The key with which the JSON library marks a number inside its own data
+/// model. An object with this key would be read as a number, so documents that
+/// contain it are refused.
+const NUMBER_TOKEN: &str = "$serde_json::private::Number";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JsonValidationError {
     DocumentTooLarge,
@@ -787,6 +792,38 @@ pub fn parse_reader_with_limits<R: std::io::Read>(
         }
     }
 
+    /// Reads the first key of a map, or `None` for the marker with which the
+    /// parser itself presents a number. The parser lends that marker, while a
+    /// key read from a stream is always copied, so no document can forge it.
+    struct FirstKey;
+
+    impl<'de> DeserializeSeed<'de> for FirstKey {
+        type Value = Option<String>;
+
+        fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+        where
+            D: Deserializer<'de>,
+        {
+            deserializer.deserialize_str(self)
+        }
+    }
+
+    impl<'de> Visitor<'de> for FirstKey {
+        type Value = Option<String>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("an object key")
+        }
+
+        fn visit_borrowed_str<E>(self, value: &'de str) -> Result<Self::Value, E> {
+            Ok((value != NUMBER_TOKEN).then(|| value.to_owned()))
+        }
+
+        fn visit_str<E>(self, value: &str) -> Result<Self::Value, E> {
+            Ok(Some(value.to_owned()))
+        }
+    }
+
     struct ValueVisitor {
         depth: usize,
         limits: JsonLimits,
@@ -865,21 +902,27 @@ pub fn parse_reader_with_limits<R: std::io::Read>(
         where
             A: MapAccess<'de>,
         {
-            let Some(first_key) = map.next_key::<String>()? else {
+            let Some(first_key) = map.next_key_seed(FirstKey)? else {
                 return Ok(serde_json::Value::Object(serde_json::Map::new()));
             };
-            if first_key == "$serde_json::private::Number" {
-                let number_text = map.next_value::<String>()?;
-                if number_text.len() > self.limits.max_number_bytes {
-                    return Err(serde::de::Error::custom("ZIRK_JSON_NUMBER_LIMIT"));
+            let first_key = match first_key {
+                Some(key) if key == NUMBER_TOKEN => {
+                    return Err(serde::de::Error::custom("reserved JSON key"));
                 }
-                if map.next_key::<String>()?.is_some() {
-                    return Err(serde::de::Error::custom("invalid JSON number token"));
+                Some(key) => key,
+                None => {
+                    let number_text = map.next_value::<String>()?;
+                    if number_text.len() > self.limits.max_number_bytes {
+                        return Err(serde::de::Error::custom("ZIRK_JSON_NUMBER_LIMIT"));
+                    }
+                    if map.next_key::<String>()?.is_some() {
+                        return Err(serde::de::Error::custom("invalid JSON number token"));
+                    }
+                    let number = serde_json::from_str::<serde_json::Number>(&number_text)
+                        .map_err(serde::de::Error::custom)?;
+                    return Ok(serde_json::Value::Number(number));
                 }
-                let number = serde_json::from_str::<serde_json::Number>(&number_text)
-                    .map_err(serde::de::Error::custom)?;
-                return Ok(serde_json::Value::Number(number));
-            }
+            };
 
             let mut result = serde_json::Map::new();
             let mut seen = HashSet::new();
@@ -890,6 +933,9 @@ pub fn parse_reader_with_limits<R: std::io::Read>(
                 }
                 if !seen.insert(name.clone()) {
                     return Err(serde::de::Error::custom("ZIRK_JSON_DUPLICATE_KEY"));
+                }
+                if name == NUMBER_TOKEN {
+                    return Err(serde::de::Error::custom("reserved JSON key"));
                 }
                 let value = map.next_value_seed(ValueSeed {
                     depth: self.depth + 1,
@@ -2252,7 +2298,8 @@ pub fn validate_document_with_limits(
                         if keys.len() >= limits.max_container_items {
                             return Err(JsonValidationError::TooManyContainerItems);
                         }
-                        if !keys.insert(self.string(limits.max_string_bytes)?) {
+                        let key = self.string(limits.max_string_bytes)?;
+                        if key == NUMBER_TOKEN || !keys.insert(key) {
                             return Err(JsonValidationError::InvalidDocument);
                         }
                         self.whitespace();
@@ -2412,6 +2459,26 @@ mod tests {
             ))
         );
         assert!(reader.cursor < br#"{"x":1,"\u0078":2}"#.len());
+    }
+
+    #[test]
+    fn an_object_cannot_pose_as_a_number() {
+        for document in [
+            r#"{"$serde_json::private::Number":"1"}"#,
+            r#"[{"a":1,"$serde_json::private::\u004eumber":"1"}]"#,
+        ] {
+            assert_eq!(
+                validate_document(document),
+                Err(JsonValidationError::InvalidDocument)
+            );
+            let mut reader = document.as_bytes();
+            assert_eq!(
+                parse_reader_with_limits(&mut reader, JsonLimits::default(), || false),
+                Err(JsonStreamError::Validation(
+                    JsonValidationError::InvalidDocument
+                ))
+            );
+        }
     }
 
     #[test]

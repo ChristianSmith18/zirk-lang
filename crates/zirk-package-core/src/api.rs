@@ -2,7 +2,7 @@
 
 use crate::decorators::PortableDecorators;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PackageError(pub String);
@@ -196,6 +196,22 @@ pub fn generate_api_shims_with_origins(
             "unsupported portable API or source-map schema".into(),
         ));
     }
+    crate::api_text::validate(api)?;
+    let mut imports: HashMap<&str, Vec<&PortableModuleImport>> = HashMap::new();
+    for import in &api.module_imports {
+        imports.entry(&import.source_file).or_default().push(import);
+    }
+    let mut reexports: HashMap<&str, Vec<&PortableModuleReexport>> = HashMap::new();
+    let mut reexported = HashSet::new();
+    for reexport in &api.module_reexports {
+        reexports
+            .entry(&reexport.source_file)
+            .or_default()
+            .push(reexport);
+        if let Some(target) = reexport_target_file(reexport) {
+            reexported.insert((target, reexport.name.clone()));
+        }
+    }
     let mut modules = BTreeMap::new();
     for file in &source_map.files {
         if !file.path.ends_with(".zrk")
@@ -211,11 +227,7 @@ pub fn generate_api_shims_with_origins(
             ));
         }
         let mut text = format!("package {};\n", api.package);
-        for import in api
-            .module_imports
-            .iter()
-            .filter(|item| item.source_file == file.path)
-        {
+        for import in imports.remove(file.path.as_str()).unwrap_or_default() {
             let names = import
                 .names
                 .iter()
@@ -239,11 +251,7 @@ pub fn generate_api_shims_with_origins(
             };
             text.push_str(&format!("import {{ {names} }} from {source};\n"));
         }
-        for reexport in api
-            .module_reexports
-            .iter()
-            .filter(|item| item.source_file == file.path)
-        {
+        for reexport in reexports.remove(file.path.as_str()).unwrap_or_default() {
             let quoted = serde_json::to_string(&reexport.source_path)
                 .map_err(|error| PackageError(format!("could not encode module path: {error}")))?;
             text.push_str(&format!("share mod {} from {quoted};\n", reexport.name));
@@ -269,23 +277,22 @@ pub fn generate_api_shims_with_origins(
                 declaration.name
             ))
         })?;
-        let mut path = declaration.module_path.clone();
-        if let Some(first) = path.first()
-            && api.module_reexports.iter().any(|item| {
-                item.name == *first && reexport_target_file(item).as_deref() == Some(relative)
-            })
+        let mut path = declaration.module_path.as_slice();
+        if let Some((first, rest)) = path.split_first()
+            && reexported.contains(&(relative.to_owned(), first.clone()))
         {
-            path.remove(0);
+            path = rest;
         }
         let body = decorators
             .filter(|_| declaration.kind == "function" && declaration.module_path.is_empty())
             .and_then(|decorators| decorators.body_of(relative, &declaration.name));
-        let mut rendered = render_api_declaration(declaration, body)?;
-        for name in path.iter().rev() {
-            rendered = format!("share mod {name} {{\n{rendered}}}\n");
-        }
+        let rendered = render_api_declaration(declaration, body)?;
         let start = module.len() as u32;
+        for name in path {
+            module.push_str(&format!("share mod {name} {{\n"));
+        }
         module.push_str(&rendered);
+        module.push_str(&"}\n".repeat(path.len()));
         let end = module.len() as u32;
         let mut origin_ids = declaration.generated_by.clone();
         origin_ids.extend(
@@ -383,18 +390,18 @@ fn render_api_declaration(
                 header.push_str(&declaration.implements.join(", "));
             }
             out.push_str(&format!("share {header} {{\n"));
+            let promoted: HashSet<&str> = declaration
+                .members
+                .iter()
+                .filter(|member| member.kind == "constructor")
+                .flat_map(|constructor| &constructor.parameters)
+                .filter(|parameter| parameter.promoted_visibility.is_some())
+                .map(|parameter| parameter.name.as_str())
+                .collect();
             for member in &declaration.members {
                 match member.kind.as_str() {
                     "field" => {
-                        let is_promoted_constructor_field =
-                            declaration.members.iter().any(|candidate| {
-                                candidate.kind == "constructor"
-                                    && candidate.parameters.iter().any(|parameter| {
-                                        parameter.name == member.name
-                                            && parameter.promoted_visibility.is_some()
-                                    })
-                            });
-                        if is_promoted_constructor_field {
+                        if promoted.contains(member.name.as_str()) {
                             continue;
                         }
                         let ty = api_type_syntax(member.returns.as_deref().unwrap_or("Dynamic"));
@@ -591,7 +598,7 @@ fn render_api_parameters(parameters: &[TypedApiParameter]) -> Result<String, Pac
         .map(|parameters| parameters.join(", "))
 }
 
-fn api_type_syntax(ty: &str) -> String {
+pub(crate) fn api_type_syntax(ty: &str) -> String {
     let trimmed = ty.trim();
     if trimmed.starts_with('(') && trimmed.contains("=>") {
         format!("Fn{trimmed}")
@@ -661,5 +668,52 @@ fn api_throws_suffix(values: &[String]) -> String {
         String::new()
     } else {
         format!(" throws {}", values.join(" | "))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn api(module_path: &[&str]) -> (PortableApi, PortableSourceMap) {
+        let range = serde_json::json!({ "file": "acme.a/src/package.zrk", "start": 0, "end": 1 });
+        let api = serde_json::json!({
+            "schema_version": 1, "package": "acme.a", "version": "1.0.0",
+            "fingerprint": "", "module_reexports": [],
+            "declarations": [{
+                "kind": "function", "name": "work", "module_path": module_path,
+                "visibility": "public", "signature": "", "type_parameters": [],
+                "parameters": [], "returns": "Void", "throws": [], "capabilities": [],
+                "mutability": null, "is_static": false, "members": [], "variants": [],
+                "documentation": null, "source": range, "generated_by": []
+            }]
+        });
+        let source_map = serde_json::json!({
+            "schema_version": 1,
+            "files": [{ "path": "src/package.zrk", "length": 1, "sha256": "" }]
+        });
+        (
+            serde_json::from_value(api).unwrap(),
+            serde_json::from_value(source_map).unwrap(),
+        )
+    }
+
+    #[test]
+    fn a_declaration_is_written_inside_its_modules() {
+        let (api, source_map) = api(&["a", "b"]);
+        let shims = generate_api_shims(&api, &source_map, None).unwrap();
+        assert_eq!(
+            shims["src/package.zrk"],
+            "package acme.a;\nshare mod a {\nshare mod b {\nshare fn work(): Void { fatalError(\"unlinked package API stub\"); }\n}\n}\n"
+        );
+    }
+
+    #[test]
+    fn modules_nested_too_deep_and_text_that_is_not_a_name_are_refused() {
+        let (deep, source_map) = api(&["a"; 33]);
+        let error = generate_api_shims(&deep, &source_map, None).unwrap_err();
+        assert!(error.0.contains("more than 32 modules"), "{error}");
+        let (named, source_map) = api(&["a { } work(); mod b"]);
+        assert!(generate_api_shims(&named, &source_map, None).is_err());
     }
 }

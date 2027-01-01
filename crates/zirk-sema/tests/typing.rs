@@ -14588,6 +14588,55 @@ fn a_task_may_not_write_what_a_thread_reads() {
     }
 }
 
+/// Code that calls a function value may give it what a task writes. That
+/// matters when a function value has a thread that reads what it receives,
+/// directly, inside it or through a function it calls, and not when the thread
+/// reads only what the function makes.
+#[test]
+fn a_thread_in_a_function_value_reads_only_what_the_value_receives() {
+    let program = |handler: &str| {
+        format!(
+            "class Box {{ public items: List<Int32> = [1]; }}
+             class Counter {{ public box: Box = Box(); public value: Int32 = 0;
+                 next(): Void {{ this.value += 1; mut items = this.box.items; items.add(1); }} }}
+             fn count(box: Box): Int32 {{ return Thread.run((): Int32 => box.items.length as Int32); }}
+             fn own(): Int32 {{ inmut made: List<Int32> = [1, 2];
+                 return Thread.run((): Int32 => made.length as Int32); }}
+             class Routes {{ public handlers: List<Fn(Counter) => Int32> = [];
+                 answer(counter: Counter): Void {{
+                     for handler in this.handlers {{ inmut n = handler(counter); }} }} }}
+             class App {{ public static counter: Counter = Counter(); public static routes: Routes = Routes();
+                 static answer(): Void {{ mut routes = App.routes; routes.answer(App.counter); }}
+                 static next(): Void {{ mut counter = App.counter; counter.next(); }} }}
+             fn main(): Void {{
+                 mut routes = App.routes;
+                 routes.handlers.add({handler});
+                 concurrent {{ _ = Timer.after(1ms, (): Void => {{ App.answer(); }});
+                     _ = Timer.after(1ms, (): Void => {{ App.next(); }}); }}
+             }}"
+        )
+    };
+    for handler in [
+        "(c: Counter): Int32 => own()",
+        "(c: Counter): Int32 => { c.next(); return own(); }",
+        "(c: Counter): Int32 => { inmut made: List<Int32> = [c.value]; return made.parallel.map((n: Int32): Int32 => n + 1).to_list().length as Int32; }",
+    ] {
+        accepted(&program(handler));
+    }
+    for handler in [
+        "(c: Counter): Int32 => Thread.run((): Int32 => c.value)",
+        "(c: Counter): Int32 => Thread.run((): Int32 => c.box.items.length as Int32)",
+        "(c: Counter): Int32 => count(c.box)",
+        "(c: Counter): Int32 => { inmut kept = c.box.items; return kept.parallel.map((n: Int32): Int32 => n + 1).to_list().length as Int32; }",
+    ] {
+        let output = rejected(&program(handler));
+        assert!(
+            output.contains(codes::STRICT_ALIAS_VIOLATION.as_str()),
+            "{handler}\n{output}"
+        );
+    }
+}
+
 /// Writes that cannot happen while the thread runs need nothing.
 #[test]
 fn writes_before_and_after_a_thread_are_accepted() {
@@ -15640,4 +15689,98 @@ fn a_subclass_without_constructor_does_not_skip_the_one_of_its_base() {
             .iter()
             .any(|diagnostic| diagnostic.code == codes::WRONG_ARGUMENT_COUNT)
     );
+}
+
+fn codes_of(source: &str) -> Vec<String> {
+    let (_, sink) = parse_and_check(source);
+    sink.diagnostics()
+        .iter()
+        .filter(|diagnostic| diagnostic.severity == Severity::Error)
+        .map(|diagnostic| diagnostic.code.as_str().to_string())
+        .collect()
+}
+
+#[test]
+fn a_call_to_a_generator_is_an_iterator_and_an_iterable_of_its_values() {
+    let found = codes_of(
+        "fn gen numbers(start: Int32): Int32 { yield start; if start > 1 { return; } yield 2; }\n\
+         fn first(values: Iterator<Int32>): Void { inmut step: Iteration<Int32> = values.next(); }\n\
+         fn each(values: Iterable<Int32>): Void { for value in values { inmut same: Int32 = value; } }\n\
+         fn main(): Void {\n\
+             mut made: Generator<Int32> = numbers(1);\n\
+             first(made); each(made); made.close();\n\
+             inmut doubled: List<Int32> = numbers(3).map((n: Int32) => n * 2).to_list();\n\
+         }",
+    );
+    assert!(found.is_empty(), "{found:?}");
+}
+
+#[test]
+fn yield_belongs_to_the_body_of_a_generator() {
+    for body in [
+        "fn plain(): Int32 { yield 1; return 1; }",
+        "fn gen g(): Int32 { inmut f = (): Int32 => { yield 1; return 1; }; yield f(); }",
+        "fn gen g(): Int32 { try { yield 1; } finally { yield 2; } }",
+        "fn gen g(): Int32 { unsafe { yield 1; } }",
+        "fn gen g(): Int32 { concurrent { yield 1; } }",
+    ] {
+        let found = codes_of(&format!("{body}\nfn main(): Void {{ }}"));
+        assert_eq!(found, [codes::INVALID_YIELD.as_str()], "{body}");
+    }
+}
+
+#[test]
+fn what_a_generator_declares_is_checked() {
+    for (declaration, code) in [
+        ("fn gen g() { yield 1; }", codes::INVALID_GENERATOR),
+        ("fn gen g(): Void { }", codes::INVALID_GENERATOR),
+        (
+            "const fn gen g(): Int32 { yield 1; }",
+            codes::INVALID_GENERATOR,
+        ),
+        (
+            "fn gen g(): Int32 throws RuntimeError { yield 1; }",
+            codes::INVALID_GENERATOR,
+        ),
+        ("fn gen g(): Int32 { yield \"a\"; }", codes::TYPE_MISMATCH),
+    ] {
+        let found = codes_of(&format!("{declaration}\nfn main(): Void {{ }}"));
+        assert!(
+            found.iter().any(|found| found == code.as_str()),
+            "{declaration}: {found:?}"
+        );
+    }
+    assert!(!codes_of("fn gen g(): Int32 { yield 1; return 2; }\nfn main(): Void { }").is_empty());
+}
+
+#[test]
+fn closing_an_iterator_is_not_a_member_anyone_can_name() {
+    let (_, sink) = parse_and_check(
+        "fn finish(values: Iterator<Int32>): Void { values.__zirk_close(); }\n\
+         fn main(): Void { }",
+    );
+    assert!(sink.has_errors());
+    assert!(
+        sink.diagnostics()
+            .iter()
+            .all(|diagnostic| !diagnostic.help.iter().any(|help| help.contains("__zirk")))
+    );
+}
+
+#[test]
+fn a_generator_keeps_no_pointer_between_values() {
+    for source in [
+        "fn gen g(): Int32 { mut x: Int32 = 1; mut p: Pointer<Int32>; unsafe { p = Pointer.from(x); } yield 1; }",
+        "fn gen g(p: Pointer<Int32>): Int32 { yield 1; }",
+        "fn gen g<T>(held: T): Int32 { yield 1; }\n\
+         fn keep(): Void { mut x: Int32 = 1; unsafe { inmut made = g(Pointer.from(x)); } }",
+    ] {
+        let found = codes_of(&format!("{source}\nfn main(): Void {{ }}"));
+        assert!(
+            found
+                .iter()
+                .any(|code| code == codes::POINTER_ESCAPES.as_str()),
+            "{source}: {found:?}"
+        );
+    }
 }

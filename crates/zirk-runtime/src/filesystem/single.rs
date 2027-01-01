@@ -13,7 +13,7 @@ use zirk_runtime_core::permission_grant::FilesystemScopeExtent;
 
 use super::{
     FsError, MAX_DIRECTORY_BYTES, ResolvedPath, authorize_operation, map_io, path_scope,
-    rename_without_replacement, resolve_target_entry,
+    rename_without_replacement, resolve_entry_for,
 };
 
 const COPY_CHUNK: usize = 64 * 1024;
@@ -273,9 +273,17 @@ pub(super) fn copy_file(
     replace: bool,
     cancelled: Cancelled<'_>,
 ) -> Result<u64, FsError> {
-    let source = resolve_target_entry(source)?;
-    let destination = resolve_target_entry(destination)?;
+    let exactly = FilesystemScopeExtent::Exact;
+    let source = resolve_entry_for(source, "filesystem.read", "file.copy.source", exactly)?;
     let source_scope = path_scope(&source.canonical)?;
+    // Before the destination, whose own failure would tell that the source exists.
+    exact("filesystem.read", &source_scope, "file.copy.source")?;
+    let destination = resolve_entry_for(
+        destination,
+        "filesystem.write",
+        "file.copy.destination",
+        exactly,
+    )?;
     let destination_scope = path_scope(&destination.canonical)?;
     let checkpoint = || {
         stop_if(cancelled)?;
@@ -360,9 +368,17 @@ pub(super) fn move_file(
     replace: bool,
     cancelled: Cancelled<'_>,
 ) -> Result<(), FsError> {
-    let source = resolve_target_entry(source)?;
-    let destination = resolve_target_entry(destination)?;
+    let exactly = FilesystemScopeExtent::Exact;
+    let source = resolve_entry_for(source, "filesystem.write", "file.move.source", exactly)?;
     let source_scope = path_scope(&source.canonical)?;
+    // Before the destination, whose own failure would tell that the source exists.
+    exact("filesystem.write", &source_scope, "file.move.source")?;
+    let destination = resolve_entry_for(
+        destination,
+        "filesystem.write",
+        "file.move.destination",
+        exactly,
+    )?;
     let destination_scope = path_scope(&destination.canonical)?;
     let authorize = || {
         stop_if(cancelled)?;
@@ -428,7 +444,12 @@ pub(super) fn move_file(
 
 /// Removes one non-directory entry; a link is removed, not its target.
 pub(super) fn remove_file(path: &str, cancelled: Cancelled<'_>) -> Result<(), FsError> {
-    let resolved = resolve_target_entry(path)?;
+    let resolved = resolve_entry_for(
+        path,
+        "filesystem.write",
+        "file.remove",
+        FilesystemScopeExtent::Exact,
+    )?;
     let scope = path_scope(&resolved.canonical)?;
     stop_if(cancelled)?;
     exact("filesystem.write", &scope, "file.remove")?;
@@ -452,6 +473,7 @@ mod identity {
 
     use super::super::{
         FsError, authorize, map_io, open_verified_parent, path_scope, requested_path,
+        unresolved_scope,
     };
     use super::{Dir, HostPath, io};
 
@@ -508,16 +530,15 @@ mod identity {
     }
 
     /// Follows links, authorizes metadata for the canonical result (or for
-    /// the requested spelling when it does not exist), then pins the object.
+    /// the place where the lookup stopped), then pins the object.
     pub(super) fn open(path: &str) -> Result<Object, FsError> {
         let requested = requested_path(path)?;
         let canonical = match std::fs::canonicalize(HostPath::new(&requested)) {
             Ok(canonical) => canonical,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                authorize("filesystem.metadata", &path_scope(&requested)?)?;
-                return Err(FsError::NotFound);
+            Err(error) => {
+                authorize("filesystem.metadata", &unresolved_scope(path)?)?;
+                return Err(map_io(error));
             }
-            Err(error) => return Err(map_io(error)),
         };
         authorize("filesystem.metadata", &path_scope(&canonical)?)?;
         let (Some(parent), Some(name)) = (canonical.parent(), canonical.file_name()) else {
@@ -536,9 +557,8 @@ mod identity {
 mod identity {
     use super::super::{
         FsError, authorize, map_io, open_directory_chain, open_verified_parent, path_scope,
-        requested_path, win32,
+        requested_path, unresolved_scope, win32,
     };
-    use super::io;
 
     /// The identity of one object, held open so its file index cannot be
     /// reused before the comparison.
@@ -548,16 +568,15 @@ mod identity {
     }
 
     /// Follows links, authorizes metadata for the canonical result (or for
-    /// the requested spelling when it does not exist), then opens the object.
+    /// the place where the lookup stopped), then opens the object.
     pub(super) fn open(path: &str) -> Result<Object, FsError> {
         let requested = requested_path(path)?;
         let canonical = match std::fs::canonicalize(&requested) {
             Ok(canonical) => canonical,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                authorize("filesystem.metadata", &path_scope(&requested)?)?;
-                return Err(FsError::NotFound);
+            Err(error) => {
+                authorize("filesystem.metadata", &unresolved_scope(path)?)?;
+                return Err(map_io(error));
             }
-            Err(error) => return Err(map_io(error)),
         };
         authorize("filesystem.metadata", &path_scope(&canonical)?)?;
         let (Some(parent), Some(name)) = (canonical.parent(), canonical.file_name()) else {

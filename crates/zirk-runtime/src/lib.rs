@@ -41,6 +41,7 @@
 mod array;
 mod atomic;
 pub mod background;
+mod certificate;
 mod channel;
 mod char;
 mod clone;

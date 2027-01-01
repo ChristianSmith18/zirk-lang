@@ -29,11 +29,13 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 mod contract_defaults;
 mod data_fields;
+pub use data_fields::{DocumentField, DocumentFields, document_fields};
 mod equality;
 mod erasure;
 mod explicit_type_args;
 mod failure_text;
 mod field_throws;
+mod generators;
 mod lambda_context;
 mod loop_flow;
 mod native_memory;
@@ -52,6 +54,10 @@ use zirk_ast::*;
 use zirk_diagnostics::{Code, Diagnostic, DiagnosticSink, FileId, Places, SourceMap, Span};
 use zirk_runtime_core::collections::{CollectionHashEq, CollectionTextKind};
 use zirk_runtime_core::permission_grant::APPLICATION_REQUESTER;
+
+/// The method of `Iterator<T>` that finishes an iterator left before its end.
+/// No program names it: a class that does not declare it does nothing there.
+pub const CLOSE_ITERATOR: &str = "__zirk_close";
 
 /// The permission requester of each source file (see
 /// [`CheckedProgram::source_packages`]).
@@ -1984,6 +1990,9 @@ pub struct CheckedProgram {
     /// The `Timer.sleep`, `Timer.after` and `Timer.every` that name the
     /// built-in waits and not a class called `Timer`.
     pub timer_calls: HashSet<Span>,
+    /// The `App` and `Concurrent` that name what the language provides and not
+    /// a class with that name.
+    pub builtin_namespace_uses: HashSet<Span>,
     /// The `Class<T>` that name the built-in type and not a class called
     /// `Class`.
     pub class_ref_uses: HashSet<Span>,
@@ -3755,6 +3764,8 @@ struct Checker<'a> {
     decorator_provisional_member_accesses: std::collections::HashSet<Span>,
     static_type_param_accesses: HashMap<Span, u32>,
     timer_calls: HashSet<Span>,
+    /// See [`CheckedProgram::builtin_namespace_uses`].
+    builtin_namespace_uses: HashSet<Span>,
     /// See [`CheckedProgram::class_ref_uses`].
     class_ref_uses: HashSet<Span>,
     /// Private declarations already reported for the generated application.
@@ -3901,6 +3912,11 @@ struct Checker<'a> {
     /// 4e). Zero means a pointer operation or an extern call has nothing
     /// justifying it. Mirrors `loop_depth` exactly.
     unsafe_depth: u32,
+    /// How many `finally` blocks of the function enclose the statement.
+    finally_depth: u32,
+    /// The type of each `yield` of the function being checked, when it is a
+    /// `fn gen`.
+    generator: Option<Type>,
     /// How many `commit {}` boundaries enclose the statement being checked
     /// (design D3, roadmap Phase 4e). Zero means an extern call is still
     /// missing its irreversible-effect boundary even inside `unsafe`.
@@ -4506,6 +4522,7 @@ fn collect_statement_lambdas(statement: &Stmt, targets: &mut Vec<DecoratorTarget
                 collect_expr_lambdas(expr, targets);
             }
         }
+        Stmt::Yield(value) => collect_expr_lambdas(&value.value, targets),
         Stmt::Expr(value) => collect_expr_lambdas(&value.expr, targets),
         Stmt::Block(value) => collect_block_lambdas(value, targets),
         Stmt::Concurrent(value) => collect_block_lambdas(&value.body, targets),
@@ -4818,6 +4835,8 @@ struct NativeIteration {
     iterable: u32,
     iterator: u32,
     iteration: u32,
+    /// `Generator<T>`, what a call to a `fn gen` answers.
+    generator: u32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -5119,6 +5138,7 @@ impl<'a> Checker<'a> {
             decorator_provisional_member_accesses: std::collections::HashSet::new(),
             static_type_param_accesses: HashMap::new(),
             timer_calls: HashSet::new(),
+            builtin_namespace_uses: HashSet::new(),
             class_ref_uses: HashSet::new(),
             unshared_reported: HashSet::new(),
             enum_static_accesses: std::collections::HashSet::new(),
@@ -5182,6 +5202,8 @@ impl<'a> Checker<'a> {
             branch_bodies: Vec::new(),
             nesting_branches: HashSet::new(),
             unsafe_depth: 0,
+            finally_depth: 0,
+            generator: None,
             commit_depth: 0,
             parallel_depth: 0,
             capture_stack: Vec::new(),
@@ -5789,9 +5811,6 @@ impl<'a> Checker<'a> {
             | "std.http.request_stream"
             | "std.http.get_stream"
             | "std.http.response_read_chunk" => self.mark_may_suspend(),
-            "std.http.multipart_parse" | "std.http.upload_read" | "std.http.upload_close" => {
-                self.mark_may_block()
-            }
             _ => {}
         }
     }
@@ -6490,6 +6509,7 @@ impl<'a> Checker<'a> {
             decorator_provisional_member_accesses: self.decorator_provisional_member_accesses,
             static_type_param_accesses: self.static_type_param_accesses,
             timer_calls: self.timer_calls,
+            builtin_namespace_uses: self.builtin_namespace_uses,
             class_ref_uses: self.class_ref_uses,
             enum_static_accesses: self.enum_static_accesses,
             temporal_constructions: self.temporal_constructions,
@@ -10261,7 +10281,8 @@ impl<'a> Checker<'a> {
                 "Error" | "Throwable" | "RuntimeError" | "JsonConversionError"
             ))
             || (what == "contract" && used.name == "Resource")
-            || (what == "contract" && matches!(used.name.as_str(), "Iterable" | "Iterator"))
+            || (what == "contract"
+                && matches!(used.name.as_str(), "Iterable" | "Iterator" | "Generator"))
             || (what == "enum" && used.name == "Iteration")
         {
             return;
@@ -10486,10 +10507,15 @@ impl<'a> Checker<'a> {
                 is_static: false,
             });
 
+        self.contracts[iterator as usize]
+            .methods
+            .push(generators::closing_method(CLOSE_ITERATOR, 1));
+        let generator = self.register_native_generator_contract(iterable, iterator);
         self.native_iteration = Some(NativeIteration {
             iterable,
             iterator,
             iteration,
+            generator,
         });
     }
 
@@ -11911,7 +11937,7 @@ impl<'a> Checker<'a> {
     fn is_native_contract_name(name: &str) -> bool {
         matches!(
             name,
-            "Iterable" | "Iterator" | "Resource" | "TransferableResource" | "Clone"
+            "Iterable" | "Iterator" | "Generator" | "Resource" | "TransferableResource" | "Clone"
         )
     }
 
@@ -12210,7 +12236,7 @@ impl<'a> Checker<'a> {
         };
         let native = self
             .native_iteration
-            .is_some_and(|n| contract == n.iterable || contract == n.iterator)
+            .is_some_and(|n| [n.iterable, n.iterator, n.generator].contains(&contract))
             || self.native_resource.is_some_and(|n| contract == n.resource);
         let class_params = &self.classes[class as usize].type_params;
         let directly_lowerable = args.iter().all(|arg| {
@@ -12654,6 +12680,10 @@ impl<'a> Checker<'a> {
                     self.adopt_default(class, contract, method);
                     continue;
                 }
+                // Most iterators have nothing to finish.
+                if method.name == CLOSE_ITERATOR {
+                    continue;
+                }
 
                 self.error(
                     codes::MISSING_IMPLEMENTATION,
@@ -12892,7 +12922,10 @@ impl<'a> Checker<'a> {
     /// Registers a class by name, before anything about it is resolved.
     fn register_class(&mut self, decl: &ClassDecl) {
         if Self::is_native_type_name(&decl.name.name)
-            || matches!(decl.name.name.as_str(), "Iterable" | "Iterator")
+            || matches!(
+                decl.name.name.as_str(),
+                "Iterable" | "Iterator" | "Generator"
+            )
         {
             self.error(
                 codes::DUPLICATE_DECLARATION,
@@ -16605,6 +16638,8 @@ impl<'a> Checker<'a> {
         let previous_return = self.current_return;
         let previous_this = self.this_type;
         let previous_class_body = self.current_class_body;
+        let previous_generator = std::mem::take(&mut self.generator);
+        let previous_finally = std::mem::take(&mut self.finally_depth);
         self.current_return = returns;
         self.this_type = if bind_this { Some(class_type) } else { None };
         self.current_class_body = match class_type.base {
@@ -16672,6 +16707,8 @@ impl<'a> Checker<'a> {
         self.scopes.pop();
         self.flow_state.restore(outer_flow);
         self.current_function = previous_function;
+        self.generator = previous_generator;
+        self.finally_depth = previous_finally;
         self.current_return = previous_return;
         self.this_type = previous_this;
         self.current_class_body = previous_class_body;
@@ -17316,6 +17353,11 @@ impl<'a> Checker<'a> {
             .as_ref()
             .map(|r| self.resolve_type(r))
             .unwrap_or(Type::UNKNOWN);
+        let returns = if f.is_generator {
+            self.declared_generator_return(f, &params, returns)
+        } else {
+            returns
+        };
         let throws = self.resolve_throws_clause(&f.throws);
         let signature = Signature {
             name: f.name.name.clone(),
@@ -22773,6 +22815,16 @@ impl<'a> Checker<'a> {
             .as_ref()
             .map(|s| s.returns)
             .unwrap_or(Type::UNKNOWN);
+        // The body of a generator only ends; its values leave by `yield`.
+        let outer_generator = std::mem::take(&mut self.generator);
+        if f.is_generator {
+            self.generator = Some(
+                self.generator_element(self.current_return)
+                    .unwrap_or(Type::UNKNOWN),
+            );
+            self.current_return = Type::VOID;
+        }
+        let outer_finally = std::mem::take(&mut self.finally_depth);
         self.current_throws = signature
             .as_ref()
             .map(|s| s.throws.clone())
@@ -22869,7 +22921,8 @@ impl<'a> Checker<'a> {
         // sees the pre-narrowed signature — a known limitation of doing this
         // structurally, in one pass, without real interprocedural
         // dataflow (see `design.md`'s D14 addendum).
-        if let Some(mut updated) = self.functions.get(&f.name.name).cloned()
+        if !f.is_generator
+            && let Some(mut updated) = self.functions.get(&f.name.name).cloned()
             && updated.returns != self.current_return
         {
             updated.returns = self.current_return;
@@ -22880,6 +22933,8 @@ impl<'a> Checker<'a> {
         self.pending_throws.extend(spawned);
         self.report_uncaught_throws(f.body.span, &f.name.name);
         self.pending_throws = outer_pending;
+        self.generator = outer_generator;
+        self.finally_depth = outer_finally;
         self.in_main_scope = outer_main_scope;
         self.leave_type_params();
         self.current_function = enclosing_function;
@@ -22986,6 +23041,10 @@ impl<'a> Checker<'a> {
             Stmt::Return(s) => {
                 self.check_return(s);
                 true
+            }
+            Stmt::Yield(s) => {
+                self.check_yield(s);
+                false
             }
             // A `match` whose arms all return, and which covers every case,
             // guarantees the function returned — the same way an `if` with
@@ -23402,7 +23461,10 @@ impl<'a> Checker<'a> {
     /// produces (tasks.md 2.6).
     fn infer_return_types(&mut self, program: &Program) {
         for f in &program.functions {
-            if f.return_type.is_none() && self.functions.contains_key(&f.name.name) {
+            if f.return_type.is_none()
+                && !f.is_generator
+                && self.functions.contains_key(&f.name.name)
+            {
                 self.pending_fn_decls.insert(f.name.name.clone(), f.clone());
             }
         }
@@ -24027,6 +24089,11 @@ impl<'a> Checker<'a> {
                 }
                 Stmt::Expr(s) => {
                     if self.expr_mutates_receiver(ctx, &s.expr, aliases) {
+                        return true;
+                    }
+                }
+                Stmt::Yield(s) => {
+                    if self.expr_mutates_receiver(ctx, &s.value, aliases) {
                         return true;
                     }
                 }
@@ -25952,10 +26019,12 @@ impl<'a> Checker<'a> {
         // as an ordinary field assignment; the browser backend rejects the
         // lowered operation at its capability boundary.
         if let AssignTarget::Field(field) = &stmt.target
-            && matches!(&*field.object, Expr::Path(base) if base.name == "App")
+            && let Expr::Path(base) = &*field.object
+            && base.name == "App"
             && field.name.name == "on_background_error"
-            && self.is_builtin_namespace_unshadowed("App")
+            && self.is_builtin_namespace_unshadowed(base)
         {
+            self.builtin_namespace_uses.insert(base.span);
             self.task_starts.insert(stmt.value.span(), true);
             let actual = self.check_expr(&stmt.value);
             if actual.borrowed_scope().is_some() {
@@ -27473,6 +27542,17 @@ impl<'a> Checker<'a> {
             return;
         }
 
+        if self.generator.is_some() && stmt.value.is_some() {
+            self.error(
+                codes::INVALID_GENERATOR,
+                stmt.span,
+                "a generator cannot return a value",
+                "its values leave by `yield`, and `return;` ends it",
+                Some("write `yield` before the value, then `return;`".into()),
+            );
+            return;
+        }
+
         if self.current_return == Type::VOID && stmt.value.is_some() {
             self.error(
                 codes::TYPE_MISMATCH,
@@ -27749,7 +27829,9 @@ impl<'a> Checker<'a> {
             self.flow_state.set_written(Default::default());
             self.flow_state.set_dead(after.is_dead());
             self.tries.push(loop_flow::TryFrame::new(&after));
+            self.finally_depth += 1;
             self.check_block(finally);
+            self.finally_depth -= 1;
             self.scopes.keep_moves_since(&before, &entry);
             let ran = self.tries.pop().expect("the frame pushed above");
             // Past it only the paths that did not throw go on, so what held
@@ -28420,6 +28502,7 @@ impl<'a> Checker<'a> {
         let enclosing_return = self.current_return;
         let outer_flow = self.flow_state.checkpoint();
         let enclosing_depth = self.begin_capture_scope();
+        let enclosing_generator = std::mem::take(&mut self.generator);
         // What the task throws leaves where its scope closes, not at the
         // `spawn`, so it is kept apart from what a `try` here would receive.
         let outer_pending = std::mem::take(&mut self.pending_throws);
@@ -28439,6 +28522,7 @@ impl<'a> Checker<'a> {
                 value
             }
         };
+        self.generator = enclosing_generator;
         self.branch_bodies.pop();
         self.inferred_returns = outer_inferred;
         let thrown = std::mem::replace(&mut self.pending_throws, outer_pending);
@@ -34729,15 +34813,21 @@ impl<'a> Checker<'a> {
                 return Type::INT32;
             }
             // A traditional-enum case: `name` is the declared case name, and
-            // `value` is its `Int32` discriminant. Algebraic `EnumInstance`
-            // payloads have their own field names instead.
+            // `value` is its `->` mapping, or its `Int32` discriminant.
+            // Algebraic `EnumInstance` payloads have their own field names
+            // instead.
             Base::Enum(_) | Base::EnumInstance(_)
                 if matches!(member.name.as_str(), "name" | "value") =>
             {
                 if member.name == "name" {
                     return Type::STRING;
                 }
-                return Type::INT32;
+                let id = match object.base {
+                    Base::EnumInstance(id) => self.enum_instances[id as usize].enum_id,
+                    Base::Enum(id) => id,
+                    _ => unreachable!("the pattern takes only an enum"),
+                };
+                return self.enum_mapped_value_type(member.span, id);
             }
             Base::Enum(id)
                 if self.is_http_enum(id, "HTTPStatus")
@@ -35452,7 +35542,7 @@ impl<'a> Checker<'a> {
             let expected_arg = if member == "from_name" {
                 Type::STRING
             } else {
-                self.enum_mapped_value_type(field, enum_id)
+                self.enum_mapped_value_type(field.name.span, enum_id)
             };
             if expected_arg.is_unknown() {
                 return Some(Type::UNKNOWN);
@@ -35569,13 +35659,14 @@ impl<'a> Checker<'a> {
         }
     }
 
-    /// The type `E.from_value(value)` compares `value` against
+    /// The type of the `value` of a case, which `E.from_value(value)` compares
+    /// against
     /// (`enum-static-members`): `String` when the enum's `->` mappings are
     /// strings, `Int32` when they are integers — or when the enum declares
     /// none at all, in which case the discriminant each case's `.value`
     /// already reports is what a lookup matches. Mixed mappings are
     /// rejected: a single argument type cannot name both.
-    fn enum_mapped_value_type(&mut self, field: &FieldExpr, enum_id: u32) -> Type {
+    fn enum_mapped_value_type(&mut self, span: Span, enum_id: u32) -> Type {
         let mut has_text = false;
         let mut has_int = false;
         for variant in &self.enums[enum_id as usize].variants {
@@ -35589,9 +35680,9 @@ impl<'a> Checker<'a> {
             let enum_name = self.enums[enum_id as usize].name.clone();
             self.error(
                 codes::TYPE_MISMATCH,
-                field.name.span,
+                span,
                 format!("`{enum_name}` mixes string and integer mappings"),
-                "every mapping in one enum must share a type for `from_value` to look a case up",
+                "every mapping in one enum must share a type for `value` and `from_value`",
                 None,
             );
             return Type::UNKNOWN;
@@ -35692,6 +35783,7 @@ impl<'a> Checker<'a> {
                 self.check_recursive_reference_block(&s.body, name, nested);
             }
             Stmt::Break(_) | Stmt::Continue(_) => {}
+            Stmt::Yield(s) => self.check_recursive_reference(&s.value, name, nested),
             Stmt::Return(s) => {
                 if let Some(value) = &s.value {
                     self.check_recursive_reference(value, name, nested);
@@ -36009,6 +36101,8 @@ impl<'a> Checker<'a> {
             && params[0].ty == Type::SERVICE_CONTEXT
             && returns == Type::VOID;
 
+        let enclosing_generator = std::mem::take(&mut self.generator);
+        let enclosing_finally = std::mem::take(&mut self.finally_depth);
         let enclosing_return = self.current_return;
         // A lambda is its own function context: a `return` inside its block
         // body belongs to the lambda, not to the enclosing function — so it
@@ -36124,6 +36218,8 @@ impl<'a> Checker<'a> {
         self.catch_type = enclosing_catch_type;
         let captures = self.finish_capture_scope(enclosing_depth);
         self.flow_state.restore(outer_flow);
+        self.generator = enclosing_generator;
+        self.finally_depth = enclosing_finally;
         self.current_return = enclosing_return;
         self.inferred_returns = enclosing_inferred;
 
@@ -36209,8 +36305,12 @@ impl<'a> Checker<'a> {
     fn check_contract_call(&mut self, expr: &CallExpr, field: &FieldExpr, id: u32) -> Type {
         let contract = &self.contracts[id as usize];
         let contract_name = contract.name.clone();
-        let Some(method) = contract.method(&field.name.name).cloned() else {
-            let known: Vec<&str> = contract.methods.iter().map(|m| m.name.as_str()).collect();
+        let hidden = field.name.name == CLOSE_ITERATOR && !self.is_pipeline_source(expr.span);
+        let Some(method) = (contract.method(&field.name.name).cloned()).filter(|_| !hidden) else {
+            let known: Vec<&str> = (contract.methods.iter())
+                .map(|m| m.name.as_str())
+                .filter(|name| *name != CLOSE_ITERATOR)
+                .collect();
             let help = if known.is_empty() {
                 format!("`{contract_name}` declares no methods")
             } else {
@@ -36420,8 +36520,12 @@ impl<'a> Checker<'a> {
             .collect();
         let contract = &self.contracts[instance.contract as usize];
         let contract_name = contract.name.clone();
-        let Some(method) = contract.method(&field.name.name).cloned() else {
-            let known: Vec<&str> = contract.methods.iter().map(|m| m.name.as_str()).collect();
+        let hidden = field.name.name == CLOSE_ITERATOR && !self.is_pipeline_source(expr.span);
+        let Some(method) = (contract.method(&field.name.name).cloned()).filter(|_| !hidden) else {
+            let known: Vec<&str> = (contract.methods.iter())
+                .map(|m| m.name.as_str())
+                .filter(|name| *name != CLOSE_ITERATOR)
+                .collect();
             let help = if known.is_empty() {
                 format!("`{contract_name}` declares no methods")
             } else {
@@ -39592,7 +39696,7 @@ impl<'a> Checker<'a> {
         let is_builtin_of = matches!(&*pipeline.callee, Expr::Field(field)
             if field.name.name == "of"
                 && matches!(&*field.object, Expr::Path(base)
-                    if base.name == "Concurrent" && self.is_builtin_namespace_unshadowed(&base.name)));
+                    if base.name == "Concurrent" && self.is_builtin_namespace_unshadowed(base)));
         if !is_builtin_of {
             self.check_expr(receiver);
             self.error(
@@ -39653,18 +39757,19 @@ impl<'a> Checker<'a> {
         match field.name.name.as_str() {
             "of" => {
                 matches!(&*field.object, Expr::Path(base)
-                    if base.name == "Concurrent" && self.is_builtin_namespace_unshadowed(&base.name))
+                    if base.name == "Concurrent" && self.is_builtin_namespace_unshadowed(base))
             }
             "first" | "settled" | "within" => self.is_concurrent_pipeline_expression(&field.object),
             _ => false,
         }
     }
 
-    /// A compiler-provided namespace is active only when neither a value nor
-    /// a user-declared class shadows its name. Static methods on a user class
-    /// named `Concurrent` must continue through ordinary member resolution.
-    fn is_builtin_namespace_unshadowed(&self, name: &str) -> bool {
-        self.scopes.lookup(name).is_none() && self.class_id(name).is_none()
+    /// A compiler-provided namespace is active unless a value, or a class that
+    /// the file of `used` can name, shadows it. Static methods on a user class
+    /// named `Concurrent` must continue through ordinary member resolution,
+    /// and a class of a package hides nothing in the files that do not import it.
+    fn is_builtin_namespace_unshadowed(&self, used: &Ident) -> bool {
+        self.scopes.lookup(&used.name).is_none() && !self.names_a_class(&used.name, used.span)
     }
 
     /// Whether the file at `used` can name a class called `name`: one of its
@@ -41888,7 +41993,7 @@ impl<'a> Checker<'a> {
         if let Expr::Field(field) = &*expr.callee
             && let Expr::Path(namespace) = &*field.object
             && namespace.name == "Global"
-            && self.is_builtin_namespace_unshadowed("Global")
+            && self.is_builtin_namespace_unshadowed(namespace)
             && matches!(field.name.name.as_str(), "get" | "set" | "watch")
         {
             return self.check_project_global_call(expr, field);
@@ -41932,14 +42037,14 @@ impl<'a> Checker<'a> {
             && field.name.name == "spawn_service"
             && !field.safe
             && matches!(&*field.object, Expr::Path(base)
-                if base.name == "application" && self.is_builtin_namespace_unshadowed(&base.name))
+                if base.name == "application" && self.is_builtin_namespace_unshadowed(base))
         {
             return self.check_application_spawn_service(expr);
         }
         let thread_namespace_is_shadowed = match &*expr.callee {
             Expr::Field(field) => match &*field.object {
                 Expr::Path(base) if base.name == "Thread" => {
-                    !self.is_builtin_namespace_unshadowed(&base.name)
+                    !self.is_builtin_namespace_unshadowed(base)
                 }
                 _ => false,
             },
@@ -42278,7 +42383,7 @@ impl<'a> Checker<'a> {
         if let Expr::Field(field) = &*expr.callee
             && matches!(field.name.name.as_str(), "each" | "each_settled")
             && matches!(&*field.object, Expr::Path(base)
-                if base.name == "Concurrent" && self.is_builtin_namespace_unshadowed(&base.name))
+                if base.name == "Concurrent" && self.is_builtin_namespace_unshadowed(base))
         {
             self.task_starts.insert(expr.span, false);
             return self.check_concurrent_each_call(expr, field.name.name == "each_settled");
@@ -42375,7 +42480,7 @@ impl<'a> Checker<'a> {
         if let Expr::Field(field) = &*expr.callee
             && let Expr::Path(base) = &*field.object
             && base.name == "Parallel"
-            && self.is_builtin_namespace_unshadowed(&base.name)
+            && self.is_builtin_namespace_unshadowed(base)
             && field.name.name == "each"
         {
             self.parallel_each_calls.insert(expr.span);
@@ -42388,7 +42493,7 @@ impl<'a> Checker<'a> {
         if let Expr::Field(field) = &*expr.callee
             && let Expr::Path(base) = &*field.object
             && base.name == "Concurrent"
-            && self.is_builtin_namespace_unshadowed(&base.name)
+            && self.is_builtin_namespace_unshadowed(base)
             && field.name.name == "of"
         {
             return self.check_concurrent_of_call(expr, false).0;
@@ -42397,18 +42502,20 @@ impl<'a> Checker<'a> {
         if let Expr::Field(field) = &*expr.callee
             && let Expr::Path(base) = &*field.object
             && base.name == "Concurrent"
-            && self.is_builtin_namespace_unshadowed(&base.name)
+            && self.is_builtin_namespace_unshadowed(base)
             && field.name.name == "protect"
         {
+            self.builtin_namespace_uses.insert(base.span);
             return self.check_concurrent_protect_call(expr);
         }
 
         if let Expr::Field(field) = &*expr.callee
             && let Expr::Path(base) = &*field.object
             && base.name == "App"
-            && self.is_builtin_namespace_unshadowed(&base.name)
+            && self.is_builtin_namespace_unshadowed(base)
             && field.name.name == "set_shutdown_grace"
         {
+            self.builtin_namespace_uses.insert(base.span);
             if expr.args.len() != 1 || expr.args[0].name.is_some() || expr.args[0].is_spread {
                 self.error(
                     codes::WRONG_ARGUMENT_COUNT,
@@ -42449,9 +42556,10 @@ impl<'a> Checker<'a> {
         if let Expr::Field(field) = &*expr.callee
             && let Expr::Path(base) = &*field.object
             && base.name == "Concurrent"
-            && self.is_builtin_namespace_unshadowed(&base.name)
+            && self.is_builtin_namespace_unshadowed(base)
             && field.name.name == "detach"
         {
+            self.builtin_namespace_uses.insert(base.span);
             self.task_starts.insert(expr.span, true);
             if expr.args.len() != 1 || expr.args[0].name.is_some() || expr.args[0].is_spread {
                 self.error(
@@ -42523,7 +42631,7 @@ impl<'a> Checker<'a> {
             Expr::Field(field)
                 if field.name.name == "spawn_service"
                     && matches!(&*field.object, Expr::Path(base)
-                        if base.name == "application" && self.is_builtin_namespace_unshadowed(&base.name)) =>
+                        if base.name == "application" && self.is_builtin_namespace_unshadowed(base)) =>
             {
                 Some("`application.spawn_service`")
             }
@@ -45541,6 +45649,10 @@ impl<'a> Checker<'a> {
                 .iter()
                 .map(|parameter| self.substitute(parameter.ty, &substitution))
                 .collect();
+            let given: Vec<Type> = (signature.type_params.iter())
+                .filter_map(|parameter| substitution.get(parameter).copied())
+                .collect();
+            self.reject_kept_arguments(signature.returns, &given, expr.span);
             self.generic_call_substitutions.insert(
                 expr.span,
                 GenericCallInfo {
@@ -47493,6 +47605,7 @@ fn each_expression_of_statement(statement: &Stmt, visit: &mut dyn FnMut(&Expr)) 
             each_expression_of_block(&s.body, visit);
         }
         Stmt::Return(s) => s.value.iter().for_each(|e| each_expression(e, visit)),
+        Stmt::Yield(s) => each_expression(&s.value, visit),
         Stmt::Throw(s) => s.value.iter().for_each(|e| each_expression(e, visit)),
         Stmt::Expr(s) => each_expression(&s.expr, visit),
         Stmt::Block(b) => each_expression_of_block(b, visit),
@@ -47805,6 +47918,7 @@ fn collect_stmt_path_names(stmt: &Stmt, out: &mut Vec<(String, Span)>) {
             }
         }
         Stmt::Assign(s) => collect_path_names(&s.value, out),
+        Stmt::Yield(s) => collect_path_names(&s.value, out),
         Stmt::Return(s) => {
             if let Some(value) = &s.value {
                 collect_path_names(value, out);

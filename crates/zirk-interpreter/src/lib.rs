@@ -12276,8 +12276,6 @@ pub fn instruction_support(instruction: &InstKind) -> BrowserSupport {
         | InstKind::HttpResponseHeaderValues { .. }
         | InstKind::HttpFormParse { .. }
         | InstKind::HttpMultipartParse { .. }
-        | InstKind::HttpUploadRead { .. }
-        | InstKind::HttpUploadClose { .. }
         | InstKind::HttpRouteMatch { .. } => BrowserSupport::Excluded,
         InstKind::HttpGet { .. }
         | InstKind::HttpRequest { .. }
@@ -13863,6 +13861,7 @@ mod tests {
                 body_bytes: value,
                 multipart_parts: value,
                 handler_timeout_ms: value,
+                forward_refusals: value,
             },
             InstKind::HttpServerWebSocketServeHttp3Once {
                 endpoint: value,

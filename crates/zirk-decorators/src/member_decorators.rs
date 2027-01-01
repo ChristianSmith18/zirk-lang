@@ -12,7 +12,8 @@ use zirk_sema::{
 /// contains: the members of a class, for the decorators that read
 /// `member.decorators`, the class of a method, for those that read
 /// `owner_decorators`, and the parameters of a constructor, method, or
-/// function, for those that also read `parameters`. Evaluating the arguments
+/// function, for those that also read `parameters`. The decorators that read
+/// `target.decorators` get the ones of the target itself. Evaluating the arguments
 /// for the others would only reject values that nobody asks for.
 pub(super) fn attach(
     sources: &SourceMap,
@@ -22,20 +23,24 @@ pub(super) fn attach(
 ) -> bool {
     let mut attached = Vec::new();
     for (index, group) in resolved.decorator_application_groups.iter().enumerate() {
-        let reads = |word| reads_word(sources, program, group, word);
+        let (own, words) = read_words(sources, program, group);
+        let reads = |word: &str| words.contains(word);
         let owner = match group.target_kind {
             DecoratorTargetKind::Method if reads("owner_decorators") => {
                 owner_of(&program.classes, group.target_span)
             }
             _ => None,
         };
-        if owner.is_none() && !reads("decorators") {
+        if !own && owner.is_none() && !reads("decorators") {
             continue;
         }
         let parameters = reads("parameters") && reads("decorators");
         let mut visible = HashSet::new();
         visible.extend(owner);
-        if group.target_kind == DecoratorTargetKind::Class {
+        visible.extend(own.then_some(group.target_span));
+        if !reads("decorators") {
+            // Nothing of what the target contains.
+        } else if group.target_kind == DecoratorTargetKind::Class {
             let Some(class) = find_class(&program.classes, group.target_span) else {
                 continue;
             };
@@ -55,8 +60,7 @@ pub(super) fn attach(
             .decorator_applications
             .iter()
             .filter(|application| {
-                (application.target_kind != DecoratorTargetKind::Class || owner.is_some())
-                    && visible.contains(&application.target_span)
+                visible.contains(&application.target_span)
                     && seen.insert((
                         &application.decorator_name,
                         application.target_span,
@@ -89,25 +93,39 @@ pub(super) fn attach(
     true
 }
 
-/// Whether the block that handles this target mentions a metadata field.
-fn reads_word(
+/// Whether the block that handles this target reads `decorators` of the target
+/// itself, and the other words in the block.
+fn read_words(
     sources: &SourceMap,
     program: &Program,
     group: &DecoratorApplicationGroup,
-    field: &str,
-) -> bool {
-    program
+) -> (bool, HashSet<String>) {
+    let mut own = false;
+    let mut words = HashSet::new();
+    let targets = program
         .decorator_declarations
         .iter()
         .filter(|declaration| declaration.name.name == group.decorator_name)
         .flat_map(|declaration| &declaration.targets)
-        .filter(|target| target.kind == group.target_kind)
-        .any(|target| {
-            sources
-                .slice(target.span)
-                .split(|letter: char| !letter.is_alphanumeric() && letter != '_')
-                .any(|word| word == field)
-        })
+        .filter(|target| target.kind == group.target_kind);
+    for target in targets {
+        let text = sources.slice(target.span);
+        let mut before = (0, "");
+        for word in text.split(|letter: char| !letter.is_alphanumeric() && letter != '_') {
+            if word.is_empty() {
+                continue;
+            }
+            let start = word.as_ptr() as usize - text.as_ptr() as usize;
+            let follows = before.1 == target.binding.name && text[before.0..start].trim() == ".";
+            if word == "decorators" && follows {
+                own = true;
+            } else {
+                words.insert(word.to_owned());
+            }
+            before = (start + word.len(), word);
+        }
+    }
+    (own, words)
 }
 
 /// The parameters of the function or method at `target`, or of the callable
@@ -180,6 +198,16 @@ pub(super) fn of_owner(
         .member_decorators
         .iter()
         .filter(|decorator| Some(decorator.member) == owner)
+        .collect::<Vec<_>>();
+    input(&decorators)
+}
+
+/// The list a decorator sees as `target.decorators`.
+pub(super) fn of_target(application: &ResolvedDecoratorApplication) -> CompileTimeInput {
+    let decorators = application
+        .member_decorators
+        .iter()
+        .filter(|decorator| decorator.member == application.target_span)
         .collect::<Vec<_>>();
     input(&decorators)
 }

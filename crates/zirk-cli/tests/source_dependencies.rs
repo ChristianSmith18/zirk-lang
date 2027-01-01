@@ -175,41 +175,6 @@ fn a_transitive_artifact_is_checked_against_its_digest_at_build() {
     );
 }
 
-/// A generator whose single generated file holds `value`.
-fn generator(value: &str) -> String {
-    format!(
-        "import {{ List }} from std.collections;\nshare fn generate_view(inputs: List<Array<UInt8>>, config: String): String {{ return \"\\{{\\\"schema_version\\\":1,\\\"files\\\":[\\{{\\\"path\\\":\\\"view.txt\\\",\\\"content\\\":\\\"{value}\\\"}}]}}\"; }}"
-    )
-}
-
-#[test]
-fn a_source_generator_is_compiled_from_its_sources() {
-    let root = workspace("generator");
-    package(&root, "pre", &generator("sources"));
-    add_precompiled_files(&root, &generator("precompiled"), "pre");
-    application(
-        &root,
-        "acme.pre: { from: \"path:../pre\"; version: \"=1.0.0\"; }",
-    );
-    let manifest = root.join("app/.zkinit");
-    let mut text = fs::read_to_string(&manifest).unwrap();
-    text.push_str(
-        "generators { view: { package: \"acme.pre\"; version: \"1.0.0\"; inputs: [\"input.txt\"]; output: \"generated/view\"; budget: { max_steps: 10000; max_input_bytes: 100; max_output_bytes: 1000; max_files: 4; }; } }\n",
-    );
-    fs::write(&manifest, text).unwrap();
-    write(&root.join("app/input.txt"), "input");
-    write(
-        &root.join("app/src/main.zrk"),
-        "fn main(): Void {}\nmain();\n",
-    );
-    succeed(zirk(&root, "app", &["install"]));
-    succeed(zirk(&root, "app", &["generate"]));
-    assert_eq!(
-        fs::read_to_string(root.join("app/generated/view/view.txt")).unwrap(),
-        "sources"
-    );
-}
-
 /// Writes a package whose one public function, `name`, returns `body`.
 fn library(
     root: &Path,
@@ -365,7 +330,7 @@ fn a_second_importer_integrity_value_is_checked() {
     let root = workspace("integrity");
     library(&root, "open", "open", "", "", "\"one\"");
     let pinned = format!(
-        "acme.open: {{ from: \"path:../open\"; version: \"^1.0\"; integrity: \"sha256:{}\"; }}",
+        "acme.open: {{ from: \"path:../open\"; version: \"^1.0\"; integrity: \"sha256-v2:{}\"; }}",
         "0".repeat(64)
     );
     two_importers(
@@ -424,7 +389,7 @@ fn other_content_than_an_artifact_was_built_against_is_refused_at_install() {
     fs::remove_file(root.join("app/zirk.lock")).unwrap();
     refused(
         zirk(&root, "app", &["install"]),
-        &["`acme.closed` was built against `acme.open` 1.0.0 (content sha256:"],
+        &["`acme.closed` was built against `acme.open` 1.0.0 (content sha256-v2:"],
     );
 }
 
@@ -456,7 +421,7 @@ fn other_content_than_an_artifact_was_built_against_is_refused_at_build() {
     let mut lock = zirk_cli::project::read_lockfile(&path).unwrap();
     let locked = lock.packages.get_mut("acme.open").unwrap();
     locked.revision = Some(second);
-    locked.hash = format!("sha256:{hash}");
+    locked.hash = hash;
     fs::write(&path, zirk_cli::project::format_lockfile(&lock)).unwrap();
     refused(
         zirk(&root, "app", &["run", "."]),

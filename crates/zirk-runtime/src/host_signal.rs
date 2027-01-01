@@ -121,7 +121,8 @@ unsafe extern "C" fn os_signal_handler(signal: libc::c_int) {
 #[cfg(unix)]
 pub fn install_cli_signal_handlers() -> CliSignalHandlers {
     let mut previous = Vec::new();
-    for signal in [libc::SIGINT, libc::SIGTERM] {
+    // Closing the terminal sends SIGHUP.
+    for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
         // SAFETY: zero is a valid initial representation for sigaction, then
         // sigemptyset initializes its mask before the structure is installed.
         let mut old: libc::sigaction = unsafe { std::mem::zeroed() };

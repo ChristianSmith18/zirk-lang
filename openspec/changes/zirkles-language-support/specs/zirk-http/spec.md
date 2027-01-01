@@ -17,3 +17,80 @@ A `provider` record emitted for a class SHALL match its dependencies, in order, 
 
 - **WHEN** a class declares `construct(private items: ItemsService)` and its decorator emits a provider with the dependency `ItemsService`
 - **THEN** each object the program creates for it receives the `ItemsService` of its scope
+
+### Requirement: A server identity can be PEM
+
+A listener with TLS SHALL accept its certificate chain and its private key as DER values or as the bytes of PEM files, and one file MAY hold the whole chain. A key that belongs to another certificate MUST have an error of its own, different from the one of a certificate or a key that cannot be read.
+
+#### Scenario: Files of a certificate authority
+
+- **WHEN** a program passes the bytes of `fullchain.pem` and `privkey.pem` to `HTTPServer.bind_tls`
+- **THEN** the listener presents every certificate of the file
+
+#### Scenario: Key of another certificate
+
+- **WHEN** the key is valid and is not the one of the certificate
+- **THEN** the error is `HTTPError.KeyMismatch`
+
+### Requirement: The server limits the body that a route reads
+
+A route SHALL read, as bytes, text, JSON, form or multipart, any body that `max_body_bytes` accepts. A body whose announced length is over that limit SHALL be refused without waiting for a peer that sends nothing.
+
+#### Scenario: Two megabytes in JSON
+
+- **WHEN** the limit is 16 MiB and a client sends 2 MB of JSON
+- **THEN** the route receives the value
+
+#### Scenario: A peer that announces and does not send
+
+- **WHEN** `Content-Length` is over the limit and the body does not arrive
+- **THEN** the client receives 413 in about half a second
+
+### Requirement: A port that is taken has its own error
+
+`HTTPServer.bind`, `bind_tls` and `serve_http3` SHALL answer `HTTPError.AddressInUse` when the operating system says that the address is in use.
+
+#### Scenario: Two listeners
+
+- **WHEN** a program binds the same port twice
+- **THEN** the second result is `HTTPError.AddressInUse`
+
+### Requirement: A program can read the dates of a certificate
+
+`TLSCertificate.read` SHALL give the start and the end of the validity of the first certificate of a DER value or a PEM file, and an error for anything else.
+
+#### Scenario: Warn before the end
+
+- **WHEN** a server reads its `fullchain.pem`
+- **THEN** `valid_until()` is the end of its own certificate, not of the ones that signed it
+
+### Requirement: An unknown content encoding has its own answer
+
+A server SHALL answer 415 to a request whose `Content-Encoding` it does not decode, through the function of `on_rejection` when the router has one, and 400 to a body that does not match a known encoding.
+
+#### Scenario: A body in zstd
+
+- **WHEN** a client sends `Content-Encoding: zstd` to a router with `on_rejection`
+- **THEN** that function receives a rejection with the status 415 and an empty body
+- **AND** without the function the client receives 415
+
+## MODIFIED Requirements
+
+### Requirement: Multipart form parsing is bounded and binary safe
+
+Servers SHALL parse `multipart/form-data` only when one valid content type and boundary are present. Parsing SHALL preserve part order, names, valid optional media metadata, and payload bytes; it SHALL reject malformed or duplicate part media headers and bound total body bytes, part count, boundary length, and per-part header bytes. Text before the first boundary SHALL be ignored. A submitted filename SHALL remain untrusted metadata and SHALL NOT be interpreted as a filesystem path. Parsing SHALL NOT write to the disk. Filename-bearing parts SHALL offer bounded offset reads and an explicit idempotent close, with no limit on files other than the part count.
+
+#### Scenario: A multipart upload contains binary data and a path-like filename
+- **WHEN** an approved route parses a bounded multipart request
+- **THEN** it receives the exact binary bytes and original filename metadata in wire order
+- **AND** no file is created
+
+#### Scenario: A managed multipart upload is closed with its task
+- **WHEN** a route reads a filename-bearing part through `read_temporary_upload`
+- **THEN** each read is bounded and uses an explicit offset
+- **AND** after an explicit close, which can be repeated, a read returns `HTTPError.BodyConsumed`
+- **AND** nothing remains to clean when the task ends
+
+#### Scenario: Multipart framing or limits are invalid
+- **WHEN** a body has malformed framing, invalid disposition metadata, or exceeds a configured bound
+- **THEN** parsing returns a typed protocol or limit error without exposing partial parts

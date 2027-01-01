@@ -268,6 +268,8 @@ pub enum NetworkTransportError {
     CertificateStore,
     InvalidServerName,
     InvalidServerIdentity,
+    /// The private key is not the one of the certificate.
+    KeyMismatch,
     InvalidTlsConfiguration,
     TlsHandshake,
     BufferLimitExceeded,
@@ -551,12 +553,17 @@ impl TcpStream {
     }
 
     pub fn shutdown(&mut self) -> Result<(), NetworkTransportError> {
-        map_wait(crate::network_future::block_on_current(async {
-            self.inner
-                .shutdown()
-                .await
-                .map_err(crate::network_cause::io)
-        }))?
+        // The goodbye waits for a peer that has stopped reading.
+        let limit = self.io.write_timeout.unwrap_or(DEFAULT_NETWORK_TIMEOUT);
+        map_wait(crate::network_future::block_on_current(timed(
+            Some(limit),
+            async {
+                self.inner
+                    .shutdown()
+                    .await
+                    .map_err(crate::network_cause::io)
+            },
+        )))?
     }
 }
 
@@ -1241,6 +1248,75 @@ pub(crate) fn client_tls_config_with_identity(
     Ok(Arc::new(config))
 }
 
+/// The certificates of an identity. Each element is one DER value or the text
+/// of a PEM file, which can hold the whole chain.
+fn identity_chain(
+    elements: Vec<Vec<u8>>,
+) -> Option<Vec<tokio_rustls::rustls::pki_types::CertificateDer<'static>>> {
+    use tokio_rustls::rustls::pki_types::{CertificateDer, pem::PemObject};
+
+    const MAX_CERTIFICATES: usize = 64;
+    let mut certificates = Vec::with_capacity(elements.len());
+    for element in elements {
+        if !is_pem(&element) {
+            certificates.push(CertificateDer::from(element));
+            continue;
+        }
+        let before = certificates.len();
+        for certificate in CertificateDer::pem_slice_iter(&element) {
+            certificates.push(certificate.ok()?);
+        }
+        if certificates.len() == before {
+            return None;
+        }
+    }
+    (certificates.len() <= MAX_CERTIFICATES).then_some(certificates)
+}
+
+/// The private key of an identity, as a DER value or the text of a PEM file.
+fn identity_key(key: &[u8]) -> Option<tokio_rustls::rustls::pki_types::PrivateKeyDer<'static>> {
+    use tokio_rustls::rustls::pki_types::{PrivateKeyDer, pem::PemObject};
+    if is_pem(key) {
+        PrivateKeyDer::from_pem_slice(key).ok()
+    } else {
+        Some(PrivateKeyDer::try_from(key).ok()?.clone_key())
+    }
+}
+
+/// Reads the identity of a server.
+fn server_identity(
+    chain: Vec<Vec<u8>>,
+    private_key: &[u8],
+) -> Result<
+    (
+        Vec<tokio_rustls::rustls::pki_types::CertificateDer<'static>>,
+        tokio_rustls::rustls::pki_types::PrivateKeyDer<'static>,
+    ),
+    NetworkTransportError,
+> {
+    identity_chain(chain)
+        .zip(identity_key(private_key))
+        .ok_or(NetworkTransportError::InvalidServerIdentity)
+}
+
+/// PEM is text with a mark, after any other text. DER is not valid UTF-8 in
+/// practice: a key or a signature has random bytes.
+pub(crate) fn is_pem(bytes: &[u8]) -> bool {
+    const MARK: &[u8] = b"-----BEGIN ";
+    std::str::from_utf8(bytes).is_ok() && bytes.windows(MARK.len()).any(|part| part == MARK)
+}
+
+/// Why rustls did not take an identity whose parts could be read.
+fn refused_identity(error: tokio_rustls::rustls::Error) -> NetworkTransportError {
+    use tokio_rustls::rustls::{Error, InconsistentKeys};
+    match error {
+        Error::InconsistentKeys(InconsistentKeys::KeyMismatch) => {
+            NetworkTransportError::KeyMismatch
+        }
+        _ => NetworkTransportError::InvalidServerIdentity,
+    }
+}
+
 /// Why caller-supplied client identity material was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ClientIdentityError {
@@ -1257,7 +1333,6 @@ pub(crate) fn client_identity_resolver(
     certificate_chain_der: Vec<Vec<u8>>,
     private_key_der: &[u8],
 ) -> Result<Arc<dyn tokio_rustls::rustls::client::ResolvesClientCert>, ClientIdentityError> {
-    use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
     use tokio_rustls::rustls::server::ParsedCertificate;
     use tokio_rustls::rustls::{Error, InconsistentKeys, RootCertStore, client::ClientConfig};
 
@@ -1272,17 +1347,14 @@ pub(crate) fn client_identity_resolver(
     {
         return Err(ClientIdentityError::TooLarge);
     }
-    let chain: Vec<_> = certificate_chain_der
-        .into_iter()
-        .map(CertificateDer::from)
-        .collect();
+    let chain =
+        identity_chain(certificate_chain_der).ok_or(ClientIdentityError::InvalidCertificate)?;
     for certificate in &chain {
         ParsedCertificate::try_from(certificate)
             .map_err(|_| ClientIdentityError::InvalidCertificate)?;
     }
-    let private_key = PrivateKeyDer::try_from(private_key_der)
-        .map_err(|_| ClientIdentityError::InvalidPrivateKey)?
-        .clone_key();
+    let private_key =
+        identity_key(private_key_der).ok_or(ClientIdentityError::InvalidPrivateKey)?;
     let config = ClientConfig::builder()
         .with_root_certificates(RootCertStore::empty())
         .with_client_auth_cert(chain, private_key)
@@ -1385,6 +1457,10 @@ impl TlsClientStream {
         prepared: PreparedTlsClient,
     ) -> Result<Self, NetworkTransportError> {
         let peer = stream.peer_address();
+        let io = StreamIo {
+            accepted: 0,
+            ..stream.io
+        };
         let stream = stream.into_inner();
         let connector = tokio_rustls::TlsConnector::from(prepared.config);
         let inner = map_wait(crate::network_future::block_on_current(async move {
@@ -1400,11 +1476,7 @@ impl TlsClientStream {
             .await
             .map_err(|_| NetworkTransportError::TlsHandshake)?
         }))??;
-        Ok(Self {
-            inner,
-            peer,
-            io: StreamIo::default(),
-        })
+        Ok(Self { inner, peer, io })
     }
 
     /// Completes an HTTP/1.1 TLS handshake over an already-authorized TCP
@@ -1947,12 +2019,17 @@ impl TlsClientStream {
     }
 
     pub fn shutdown(&mut self) -> Result<(), NetworkTransportError> {
-        map_wait(crate::network_future::block_on_current(async {
-            self.inner
-                .shutdown()
-                .await
-                .map_err(crate::network_cause::io)
-        }))?
+        // The goodbye waits for a peer that has stopped reading.
+        let limit = self.io.write_timeout.unwrap_or(DEFAULT_NETWORK_TIMEOUT);
+        map_wait(crate::network_future::block_on_current(timed(
+            Some(limit),
+            async {
+                self.inner
+                    .shutdown()
+                    .await
+                    .map_err(crate::network_cause::io)
+            },
+        )))?
     }
 }
 
@@ -2024,7 +2101,7 @@ impl TlsServerConfig {
         private_key: Vec<u8>,
         allow_tls12: bool,
     ) -> Result<Self, NetworkTransportError> {
-        use tokio_rustls::rustls::{pki_types::PrivateKeyDer, server::ServerConfig, version};
+        use tokio_rustls::rustls::{server::ServerConfig, version};
         use zeroize::Zeroizing;
 
         if certificate_chain.is_empty()
@@ -2039,14 +2116,8 @@ impl TlsServerConfig {
         {
             return Err(NetworkTransportError::InvalidServerIdentity);
         }
-        let certificates = certificate_chain
-            .into_iter()
-            .map(tokio_rustls::rustls::pki_types::CertificateDer::from)
-            .collect();
         let private_key = Zeroizing::new(private_key);
-        let key = PrivateKeyDer::try_from(private_key.as_slice())
-            .map_err(|_| NetworkTransportError::InvalidServerIdentity)?;
-        let key = key.clone_key();
+        let (certificates, key) = server_identity(certificate_chain, &private_key)?;
         let versions = if allow_tls12 {
             &[&version::TLS13, &version::TLS12][..]
         } else {
@@ -2055,7 +2126,7 @@ impl TlsServerConfig {
         let config = ServerConfig::builder_with_protocol_versions(versions)
             .with_no_client_auth()
             .with_single_cert(certificates, key)
-            .map_err(|_| NetworkTransportError::InvalidServerIdentity)?;
+            .map_err(refused_identity)?;
         Ok(Self(Arc::new(config)))
     }
 
@@ -2071,19 +2142,14 @@ impl TlsServerConfig {
         client_roots_der: &[Vec<u8>],
         versions: &[&'static tokio_rustls::rustls::SupportedProtocolVersion],
     ) -> Result<Self, NetworkTransportError> {
-        use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
+        use tokio_rustls::rustls::pki_types::CertificateDer;
         use tokio_rustls::rustls::{RootCertStore, server::WebPkiClientVerifier};
 
         let private_key = zeroize::Zeroizing::new(private_key);
         if certificate_chain.is_empty() || private_key.is_empty() {
             return Err(NetworkTransportError::InvalidServerIdentity);
         }
-        let certificates: Vec<_> = certificate_chain
-            .into_iter()
-            .map(CertificateDer::from)
-            .collect();
-        let key = PrivateKeyDer::try_from(private_key.to_vec())
-            .map_err(|_| NetworkTransportError::InvalidServerIdentity)?;
+        let (certificates, key) = server_identity(certificate_chain, &private_key)?;
         let provider = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
         let builder =
             tokio_rustls::rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
@@ -2105,7 +2171,7 @@ impl TlsServerConfig {
         };
         let config = builder
             .with_single_cert(certificates, key)
-            .map_err(|_| NetworkTransportError::InvalidServerIdentity)?;
+            .map_err(refused_identity)?;
         Ok(Self(Arc::new(config)))
     }
 
@@ -2115,7 +2181,7 @@ impl TlsServerConfig {
         client_roots_der: Vec<Vec<u8>>,
         allow_tls12: bool,
     ) -> Result<Self, NetworkTransportError> {
-        use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
+        use tokio_rustls::rustls::pki_types::CertificateDer;
         use tokio_rustls::rustls::{RootCertStore, server::WebPkiClientVerifier, version};
         use zeroize::Zeroizing;
 
@@ -2151,14 +2217,8 @@ impl TlsServerConfig {
             .build()
             .map_err(|_| NetworkTransportError::CertificateStore)?;
 
-        let certificates = certificate_chain
-            .into_iter()
-            .map(CertificateDer::from)
-            .collect();
         let private_key = Zeroizing::new(private_key);
-        let key = PrivateKeyDer::try_from(private_key.as_slice())
-            .map_err(|_| NetworkTransportError::InvalidServerIdentity)?
-            .clone_key();
+        let (certificates, key) = server_identity(certificate_chain, &private_key)?;
         let versions = if allow_tls12 {
             &[&version::TLS13, &version::TLS12][..]
         } else {
@@ -2167,7 +2227,7 @@ impl TlsServerConfig {
         let config = tokio_rustls::rustls::ServerConfig::builder_with_protocol_versions(versions)
             .with_client_cert_verifier(verifier)
             .with_single_cert(certificates, key)
-            .map_err(|_| NetworkTransportError::InvalidServerIdentity)?;
+            .map_err(refused_identity)?;
         Ok(Self(Arc::new(config)))
     }
 
@@ -2460,12 +2520,17 @@ impl TlsServerStream {
     }
 
     pub fn shutdown(&mut self) -> Result<(), NetworkTransportError> {
-        map_wait(crate::network_future::block_on_current(async {
-            self.inner
-                .shutdown()
-                .await
-                .map_err(crate::network_cause::io)
-        }))?
+        // The goodbye waits for a peer that has stopped reading.
+        let limit = self.io.write_timeout.unwrap_or(DEFAULT_NETWORK_TIMEOUT);
+        map_wait(crate::network_future::block_on_current(timed(
+            Some(limit),
+            async {
+                self.inner
+                    .shutdown()
+                    .await
+                    .map_err(crate::network_cause::io)
+            },
+        )))?
     }
 }
 
@@ -3383,6 +3448,13 @@ mod tests {
             TlsServerConfig::from_der(vec![certificate], vec![0, 1, 2], false).err(),
             Some(NetworkTransportError::InvalidServerIdentity)
         );
+        // An RSA key of 1024 bits, which rustls does not take.
+        let weak = include_bytes!("../testdata/tls-weak-rsa-cert.der").to_vec();
+        let weak_key = include_bytes!("../testdata/tls-weak-rsa-key.der").to_vec();
+        assert_eq!(
+            TlsServerConfig::from_der(vec![weak], weak_key, false).err(),
+            Some(NetworkTransportError::InvalidServerIdentity)
+        );
     }
 
     #[test]
@@ -3544,7 +3616,9 @@ mod tests {
             .unwrap(),
         );
         let outcome = Executor::new().run_with_root(move || {
-            let tcp = TcpStream::connect(&tcp_origin, Arc::clone(&grant)).unwrap();
+            let mut tcp = TcpStream::connect(&tcp_origin, Arc::clone(&grant)).unwrap();
+            tcp.io.read_timeout = Some(Duration::from_secs(21));
+            tcp.io.write_timeout = Some(Duration::from_secs(22));
             let prepared = TlsClientStream::prepare_tcp_upgrade(
                 &https_origin,
                 tcp.peer_address(),
@@ -3555,6 +3629,8 @@ mod tests {
             )
             .unwrap();
             let mut tls = TlsClientStream::wrap_tcp(tcp, prepared).unwrap();
+            assert_eq!(tls.io.read_timeout, Some(Duration::from_secs(21)));
+            assert_eq!(tls.io.write_timeout, Some(Duration::from_secs(22)));
             assert_eq!(
                 tls.negotiated_alpn().as_deref(),
                 Some("zirk-runtime-upgrade/1")
@@ -3563,6 +3639,57 @@ mod tests {
             assert_eq!(tls.read(4).unwrap(), Some(b"pong".to_vec()));
             0
         });
+        server.join().unwrap();
+        assert!(matches!(outcome, crate::task::TaskOutcome::Value(0)));
+    }
+
+    #[test]
+    fn a_tls_shutdown_does_not_wait_for_a_peer_that_never_reads() {
+        let server_config = TlsServerConfig::from_der(
+            vec![include_bytes!("../testdata/tls-loopback-cert.der").to_vec()],
+            include_bytes!("../testdata/tls-loopback-key.der").to_vec(),
+            false,
+        )
+        .unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let (done, finished) = tokio::sync::oneshot::channel::<()>();
+        let server = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async move {
+                let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+                let (socket, _) = listener.accept().await.unwrap();
+                let acceptor = tokio_rustls::TlsAcceptor::from(Arc::clone(&server_config.0));
+                let _stream = acceptor.accept(socket).await.unwrap();
+                let _ = finished.await;
+            });
+        });
+
+        let origin = format!("https://127.0.0.1:{}", address.port());
+        let grant = Arc::new(
+            EffectiveNetworkGrant::from_verified_scopes([origin.clone()], [address.to_string()])
+                .unwrap(),
+        );
+        let outcome = Executor::new().run_with_root(move || {
+            let mut stream = TlsClientStream::connect_with_trust_roots(
+                &origin,
+                grant,
+                vec![include_bytes!("../testdata/tls-loopback-root.der").to_vec()],
+                false,
+            )
+            .unwrap();
+            stream.io.write_timeout = Some(Duration::from_millis(200));
+            let chunk = vec![0; MAX_TCP_WRITE_BYTES];
+            let refused = (0..64).find_map(|_| stream.write_all(&chunk).err());
+            assert_eq!(refused, Some(NetworkTransportError::Timeout));
+            assert_eq!(stream.shutdown(), Err(NetworkTransportError::Timeout));
+            0
+        });
+        let _ = done.send(());
         server.join().unwrap();
         assert!(matches!(outcome, crate::task::TaskOutcome::Value(0)));
     }
