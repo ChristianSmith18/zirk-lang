@@ -3031,7 +3031,7 @@ share fn demo(): Int32 {
                     revision: None,
                     registry_identity: None,
                     signing_key_id: None,
-                    hash: format!("sha256:{package_hash}"),
+                    hash: package_hash,
                     package_root: "src/package.zrk".into(),
                 },
             )]
@@ -3767,7 +3767,7 @@ fn protected_operation_prompt_uses_the_active_dependency_identity_and_path() {
     );
     let stderr = String::from_utf8_lossy(&run.stderr);
     assert!(
-        stderr.contains("requested by acme.permissions 1.0.0 [sha256:")
+        stderr.contains("requested by acme.permissions 1.0.0 [sha256-v2:")
             && stderr.contains("via permission.consumer -> acme.permissions"),
         "dependency identity and active dependency path are missing: {stderr}"
     );
@@ -8722,6 +8722,7 @@ fn main(): Void {{
         &frontend.route_parameter_bindings,
         "Generated scopes fixture",
         "1.0.0",
+        &frontend.program,
         &frontend.checked,
         &frontend.sources,
     )
@@ -12962,7 +12963,7 @@ fn an_external_package_reexport_compiles_and_runs_through_the_native_backend() {
                     revision: None,
                     registry_identity: None,
                     signing_key_id: None,
-                    hash: format!("sha256:{hash}"),
+                    hash,
                     package_root: manifest.entry.to_string_lossy().into_owned(),
                 },
             )]
@@ -13030,7 +13031,7 @@ fn generic_union_aliases_cross_external_source_package_boundaries() {
                     revision: None,
                     registry_identity: None,
                     signing_key_id: None,
-                    hash: format!("sha256:{hash}"),
+                    hash,
                     package_root: manifest.entry.to_string_lossy().into_owned(),
                 },
             )]
@@ -13128,7 +13129,7 @@ fn compiled_package_union_metadata_is_checked_before_link() {
                         revision: None,
                         registry_identity: None,
                         signing_key_id: None,
-                        hash: format!("sha256:{hash}"),
+                        hash,
                         package_root: "src/package.zrk".into(),
                     },
                 )]
@@ -22072,6 +22073,96 @@ fn an_imported_library_declaration_still_conflicts_with_a_program_declaration() 
         output.stderr.contains("E0421"),
         "stderr:\n{}",
         output.stderr
+    );
+}
+
+#[test]
+fn a_package_may_declare_in_another_file_the_name_it_imports_from_a_library() {
+    let dir = workspace("library_name_in_another_file");
+    for folder in ["marks/src", "app/src"] {
+        std::fs::create_dir_all(dir.join(folder)).unwrap();
+    }
+    let files = [
+        (
+            "marks/.zkinit",
+            "project { name: \"marks\"; version: \"1.0.0\"; type: package; root: \"src/package.zrk\"; }\n",
+        ),
+        (
+            "marks/src/package.zrk",
+            "package marks;\n\
+             share mod decorators from \"./decorators\";\n\
+             share mod types from \"./types\";\n\
+             share mod values from \"./values\";\n\
+             share mod both from \"./both\";\n",
+        ),
+        (
+            "marks/src/decorators.zrk",
+            "share fn dec Cookie() { method(target) { } }\n",
+        ),
+        (
+            "marks/src/types.zrk",
+            "share class Path { text: String; construct(text: String) { this.text = text; } }\n",
+        ),
+        (
+            "marks/src/values.zrk",
+            "import { Cookie } from std.http;\n\
+             import { Path } from std.path;\n\
+             share fn cookie_name(): String {\n\
+             return match Cookie.create(\"web\", \"b\") { Ok(made) => made.name(); Error(_) => \"error\"; };\n\
+             }\n\
+             share fn joined(): String { return Path(\"a\").join(\"b\").as_string(); }\n",
+        ),
+        (
+            "marks/src/both.zrk",
+            "import { Cookie } from \"./decorators\";\n\
+             import { Path } from \"./types\";\n\
+             import { Cookie -> Biscuit } from std.http;\n\
+             import { Path -> FilePath } from std.path;\n\
+             share class Jar { construct() { } @Cookie() text(): String {\n\
+             inmut made = match Biscuit.create(\"jar\", \"b\") { Ok(made) => made.name(); Error(_) => \"error\"; };\n\
+             return made + \" \" + Path(\"own\").text + \" \" + FilePath(\"c\").as_string();\n\
+             } }\n",
+        ),
+        (
+            "app/.zkinit",
+            "project { name: \"names\"; version: \"0.1.0\"; type: application; entry: \"src/main.zrk\"; }\n\
+             dependencies { marks: { from: \"path:../marks\"; } }\n",
+        ),
+        (
+            "app/src/own.zrk",
+            "share class Cookie { text: String; construct(text: String) { this.text = text; } }\n",
+        ),
+        (
+            "app/src/main.zrk",
+            "import { stdout } from std.io;\n\
+             import { Cookie -> Jam } from std.http;\n\
+             import { Cookie -> Biscuit } from \"./own\";\n\
+             import { cookie_name, joined } from marks::values;\n\
+             import { Cookie } from marks::decorators;\n\
+             import { Jar } from marks::both;\n\
+             class Shown { construct() { } @Cookie() text(): String { return Biscuit(\"own\").text; } }\n\
+             fn main(): Void {\n\
+             stdout.println(cookie_name());\n\
+             stdout.println(joined());\n\
+             stdout.println(Jar().text());\n\
+             stdout.println(Shown().text());\n\
+             match Jam.create(\"app\", \"b\") { Ok(made) => stdout.println(made.name()); Error(_) => stdout.println(\"error\"); }\n\
+             }\n\
+             main();\n",
+        ),
+    ];
+    for (name, text) in files {
+        std::fs::write(dir.join(name), text).unwrap();
+    }
+    let home = workspace("library_name_in_another_file_home");
+    expect_success(&run_zirk(&dir.join("app"), &home, &["install"]));
+
+    let output = run_zirk(&dir.join("app"), &home, &["run", "."]);
+
+    expect_success(&output);
+    assert_eq!(
+        normalize(&String::from_utf8_lossy(&output.stdout)),
+        "web\na/b\njar own c\nown\napp\n"
     );
 }
 

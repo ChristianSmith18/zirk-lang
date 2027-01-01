@@ -1,0 +1,33 @@
+import { stdout } from std.io;
+
+enum Kind { Json -> "application/json", Text -> "text/plain", Other }
+enum Code { Good -> 200, Bad -> 400 }
+enum Side { Left, Right }
+
+class Answer {
+    kind: Kind;
+    construct(kind: Kind) { this.kind = kind; }
+    header(): String { return "type: " + this.kind.value; }
+}
+
+fn length_of(kind: Kind): Int32 { return kind.value.length; }
+
+fn main(): Void {
+    for kind in Kind.values() {
+        stdout.println("{kind.name} {kind.value} {length_of(kind)}");
+        match Kind.from_value(kind.value) {
+            Ok(found) => stdout.println(found == kind);
+            Error(_) => stdout.println("not found");
+        }
+    }
+    inmut text: String = Kind.Json.value;
+    stdout.println(text);
+    stdout.println(Kind.Other.value);
+    stdout.println(Answer(Kind.Text).header());
+    stdout.println(Code.Bad.value + 1);
+    inmut code = Code.Good;
+    stdout.println(code.value + 1);
+    stdout.println(Side.Right.value);
+}
+
+main();

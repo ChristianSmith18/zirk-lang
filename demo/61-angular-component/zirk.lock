@@ -7,7 +7,7 @@
       "source": "local",
       "locator": "path:generator",
       "revision": null,
-      "hash": "sha256:3dbf957fd28d7512c182c13538d0b113616f40b54364b55d68e04c56b9375e0a",
+      "hash": "sha256-v2:3993fd84c47aa49b20f4f4fe00e8756910f2094f9330bc73f3662ae4061bcc62",
       "package_root": "src/package.zrk"
     }
   }

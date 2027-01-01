@@ -248,10 +248,12 @@ fn interrupted_run(signal: libc::c_int) {
         .stdout(Stdio::null())
         .spawn()
         .expect("start the tool");
+    // The program itself: the linker and the guard also name it, and between
+    // two guards nobody is left to clean up after a killed tool.
     eventually("compiled program running", || {
         running(&marker)
             .iter()
-            .any(|line| line.ends_with("/default/program"))
+            .any(|line| line.starts_with(&marker) && line.ends_with("/default/program"))
     });
     // SAFETY: the child has not been reaped.
     unsafe { libc::kill(child.id() as libc::pid_t, signal) };

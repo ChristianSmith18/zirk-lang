@@ -299,7 +299,7 @@ fn lock_local_dependency(root: &Path, package: &str, dependency_dir: &str) {
         revision: None,
         registry_identity: None,
         signing_key_id: None,
-        hash: format!("sha256:{hash}"),
+        hash,
         package_root: manifest.entry.to_string_lossy().into_owned(),
     };
     std::fs::write(
@@ -2012,7 +2012,7 @@ fn a_tampered_local_package_is_rejected_before_its_body_is_checked() {
         revision: None,
         registry_identity: None,
         signing_key_id: None,
-        hash: format!("sha256:{}", "0".repeat(64)),
+        hash: format!("sha256-v2:{}", "0".repeat(64)),
         package_root: "src/package.zrk".into(),
     };
     std::fs::write(

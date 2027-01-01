@@ -170,7 +170,10 @@ impl CookieJar {
     /// Removes the cookie with exactly this domain, name, and path.
     pub fn remove(&mut self, domain: &str, name: &str, path: &str) -> bool {
         let before = self.cookies.len();
-        self.remove_key(name, &domain.to_ascii_lowercase(), path);
+        let domain = domain.to_ascii_lowercase();
+        for host_only in [true, false] {
+            self.remove_key(name, &domain, host_only, path);
+        }
         self.cookies.len() != before
     }
 
@@ -239,7 +242,7 @@ impl CookieJar {
             }
             // A jar holds one cookie per scope, so a repeated one is not a
             // document this jar wrote.
-            if !scopes.insert((&cookie.name, &cookie.domain, &cookie.path)) {
+            if !scopes.insert((&cookie.name, &cookie.domain, cookie.host_only, &cookie.path)) {
                 return Err(CookieError::InvalidDocument);
             }
             // The document is not a secure origin with respect to the cookies
@@ -257,10 +260,20 @@ impl CookieJar {
     fn restore(&mut self, cookie: &DocumentCookie, now: SystemTime) -> Result<(), CookieError> {
         // The domain becomes the authority of the synthetic origin, so it must
         // be exactly one host and nothing else.
-        let origin = Url::parse(&format!("https://{}/", cookie.domain))
+        let mut origin = Url::parse(&format!("https://{}/", cookie.domain))
             .map_err(|_| CookieError::InvalidDomain)?;
         if origin.host() != cookie.domain || origin.path() != "/" || origin.port() != 443 {
             return Err(CookieError::InvalidDomain);
+        }
+        // A `Path` attribute cannot hold `;`, but the default path of a page
+        // can: store that cookie the way the page did.
+        let from_page = cookie.path.starts_with('/') && cookie.path.contains(';');
+        if from_page {
+            origin = Url::parse(&format!("https://{}{}/", cookie.domain, cookie.path))
+                .map_err(|_| CookieError::InvalidSyntax)?;
+            if origin.path().strip_suffix('/') != Some(cookie.path.as_str()) {
+                return Err(CookieError::InvalidSyntax);
+            }
         }
         self.insert(
             &origin,
@@ -268,7 +281,7 @@ impl CookieJar {
                 name: &cookie.name,
                 value: &cookie.value,
                 domain: (!cookie.host_only).then_some(cookie.domain.as_str()),
-                path: Some(&cookie.path),
+                path: (!from_page).then_some(cookie.path.as_str()),
                 expires: cookie.expires,
                 secure: cookie.secure,
                 http_only: cookie.http_only,
@@ -584,7 +597,7 @@ mod tests {
                 CookieError::InvalidSyntax,
             ),
             (
-                document(1, &[good.replace("\"path\":\"/\"", "\"path\":\"/a;b\"")]),
+                document(1, &[good.replace("\"path\":\"/\"", "\"path\":\"/a;b?c\"")]),
                 CookieError::InvalidSyntax,
             ),
             (

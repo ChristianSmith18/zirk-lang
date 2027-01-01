@@ -85,31 +85,37 @@ pub(crate) fn is_directed_broadcast(
 /// broadcast address, or the broadcast address of a network this host is on.
 /// The interfaces are read for this decision only and never exposed.
 pub(crate) fn is_broadcast_destination(address: IpAddr) -> bool {
-    broadcast_destination(address, || Some(host_networks()?.into()))
+    // Without the interfaces it could be one, so it needs the approval.
+    broadcast_destination(address, || Some(host_networks()?.into())).unwrap_or(true)
 }
 
 /// Like [`is_broadcast_destination`], with a reading of the interfaces up to a
 /// second old. Only for a socket the operating system does not let broadcast,
 /// where the answer chooses the error and not what may be sent.
 pub(crate) fn is_broadcast_destination_recent(address: IpAddr) -> bool {
-    broadcast_destination(address, recent_host_networks)
+    broadcast_destination(address, recent_host_networks).unwrap_or(false)
 }
 
 type Networks = std::sync::Arc<[(std::net::Ipv4Addr, u8)]>;
 
-fn broadcast_destination(address: IpAddr, networks: impl FnOnce() -> Option<Networks>) -> bool {
-    let IpAddr::V4(address) = address else {
-        return false;
+/// `None` when that depends on the networks and they cannot be read.
+fn broadcast_destination(
+    address: IpAddr,
+    networks: impl FnOnce() -> Option<Networks>,
+) -> Option<bool> {
+    // A dual-stack socket sends to an IPv4-mapped address over IPv4.
+    let IpAddr::V4(address) = address.to_canonical() else {
+        return Some(false);
     };
     if address.is_broadcast() {
-        return true;
+        return Some(true);
     }
     // A broadcast address has every host bit set, and a network that has one
     // has at least two host bits.
     if address.octets()[3] & 3 != 3 {
-        return false;
+        return Some(false);
     }
-    networks().is_some_and(|networks| is_directed_broadcast(address, &networks))
+    networks().map(|networks| is_directed_broadcast(address, &networks))
 }
 
 fn host_networks() -> Option<Vec<(std::net::Ipv4Addr, u8)>> {
@@ -218,6 +224,29 @@ fn snapshot_network_interfaces_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_mapped_address_is_checked_as_the_ipv4_address_it_reaches() {
+        assert!(is_broadcast_destination(
+            "::ffff:255.255.255.255".parse().unwrap()
+        ));
+        let networks = || Some(vec![(std::net::Ipv4Addr::new(192, 168, 1, 7), 24)].into());
+        assert_eq!(
+            broadcast_destination("::ffff:192.168.1.255".parse().unwrap(), networks),
+            Some(true)
+        );
+        assert_eq!(
+            broadcast_destination("ff02::1".parse().unwrap(), networks),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn unreadable_interfaces_leave_the_answer_open() {
+        let answer = |address: &str| broadcast_destination(address.parse().unwrap(), || None);
+        assert_eq!(answer("192.168.1.255"), None);
+        assert_eq!(answer("192.168.1.8"), Some(false));
+    }
 
     #[test]
     fn a_networks_broadcast_address_is_told_apart_from_its_hosts() {

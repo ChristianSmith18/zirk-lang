@@ -782,6 +782,24 @@ fn cached_answers_expire_and_stay_with_their_resolver_and_policy() {
 }
 
 #[test]
+fn a_negative_reply_without_records_proves_nothing() {
+    assert_eq!(absence_proofs(&[], None), [Proof::Indeterminate]);
+    assert_eq!(absence_proofs(&[], Some(Proof::Insecure)), []);
+    let mut authority = soa("test.", 60);
+    authority.proof = Proof::Secure;
+    assert_eq!(absence_proofs(&[authority], None), [Proof::Secure]);
+}
+
+#[test]
+#[allow(deprecated)]
+fn empty_text_strings_count_towards_the_limits() {
+    let text = RData::TXT(TXT::from_bytes(vec![b""; 1_000]));
+    let (data, size) = data_of(&text).unwrap();
+    assert!(size >= 1_000 * size_of::<Vec<u8>>());
+    assert!(record_bytes(&data) >= size);
+}
+
+#[test]
 fn the_cache_is_bounded_in_entries_and_bytes() {
     let mut cache = Cache::default();
     let now = Instant::now();

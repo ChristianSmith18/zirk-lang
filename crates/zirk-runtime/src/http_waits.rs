@@ -23,6 +23,55 @@ use crate::network_future::{ReactorTask, block_on_current, spawn_on_reactor};
 /// that a slow download shows progress.
 const RESPONSE_PIECE_BYTES: usize = 16 * 1024;
 
+/// A peer must move a body at this rate on average, besides each of its waits
+/// having a limit of its own.
+const MIN_BODY_BYTES_PER_SECOND: u64 = 16 * 1024;
+
+/// The time a peer may add to an exchange for a body of `bytes`.
+pub(crate) fn transfer_allowance(bytes: u64) -> Duration {
+    Duration::from_micros(bytes.saturating_mul(1_000_000) / MIN_BODY_BYTES_PER_SECOND)
+}
+
+/// How many idle limits a server may spend in all on a buffered response,
+/// besides the allowance for its size.
+const RESPONSE_IDLE_LIMITS: u32 = 10;
+
+/// How long the body of one buffered response has kept its reader waiting. An
+/// idle limit alone would let a server that trickles bytes hold a request for
+/// hours.
+pub(crate) struct ResponseWait {
+    idle: Duration,
+    allowance: Duration,
+    waited: Duration,
+}
+
+impl ResponseWait {
+    pub(crate) fn new(idle: Duration) -> Self {
+        Self {
+            idle,
+            allowance: idle.saturating_mul(RESPONSE_IDLE_LIMITS),
+            waited: Duration::ZERO,
+        }
+    }
+
+    /// Waits for the next part of the body.
+    pub(crate) async fn next<F: Future>(&mut self, part: F) -> Result<F::Output, HttpRuntimeError> {
+        let limit = self.idle.min(self.allowance.saturating_sub(self.waited));
+        let started = Instant::now();
+        let part = tokio::time::timeout(limit, part)
+            .await
+            .map_err(|_| HttpRuntimeError::Timeout)?;
+        self.waited += started.elapsed();
+        Ok(part)
+    }
+
+    pub(crate) fn received(&mut self, bytes: usize) {
+        self.allowance = self
+            .allowance
+            .saturating_add(transfer_allowance(bytes as u64));
+    }
+}
+
 /// The streams in flight on one multiplexed connection. Only requests and their
 /// responses count: control traffic neither admits a stream nor moves one.
 pub(crate) struct Activity {
@@ -44,6 +93,19 @@ struct Stream {
     /// Since when the current wait for the peer has lasted. `None` while the
     /// server is the one at work.
     waiting: Option<Instant>,
+    /// When a response of known length was ready, and the time its size adds
+    /// to the limit for taking all of it.
+    whole: Option<(Instant, Duration)>,
+}
+
+impl Stream {
+    /// When the peer has had `transfer` for its current wait, or for the whole
+    /// of a response of known length.
+    fn deadline(&self, transfer: Duration) -> Option<Instant> {
+        let wait = self.waiting.map(|since| since + transfer);
+        let whole = self.whole.map(|(ready, added)| ready + transfer + added);
+        wait.into_iter().chain(whole).min()
+    }
 }
 
 /// Why a connection has to be closed.
@@ -91,12 +153,12 @@ impl Activity {
                 if streams.in_flight.is_empty() {
                     (Some(streams.last_progress + idle), Expired::Quiet)
                 } else {
-                    let oldest = streams
+                    let first = streams
                         .in_flight
                         .values()
-                        .filter_map(|stream| stream.waiting)
+                        .filter_map(|stream| stream.deadline(transfer))
                         .min();
-                    (oldest.map(|since| since + transfer), Expired::Stalled)
+                    (first, Expired::Stalled)
                 }
             };
             let now = Instant::now();
@@ -114,8 +176,8 @@ impl Activity {
     pub(crate) async fn only_stalled(&self, transfer: Duration) {
         while !self.streams().in_flight.values().all(|stream| {
             stream
-                .waiting
-                .is_some_and(|since| since.elapsed() >= transfer)
+                .deadline(transfer)
+                .is_some_and(|deadline| deadline <= Instant::now())
         }) {
             tokio::time::sleep(Duration::from_millis(50).min(transfer)).await;
         }
@@ -138,9 +200,14 @@ impl InFlight {
     }
 
     /// The response exists: until its body is asked for, the protocol is
-    /// waiting for the peer to make room.
-    fn response_ready(&self) {
-        self.update(|stream| stream.waiting = Some(Instant::now()));
+    /// waiting for the peer to make room. `length` is the size of a body that
+    /// no producer is still writing.
+    fn response_ready(&self, length: Option<u64>) {
+        let now = Instant::now();
+        self.update(|stream| {
+            stream.waiting = Some(now);
+            stream.whole = length.map(|length| (now, transfer_allowance(length)));
+        });
     }
 
     fn producer_pending(&self) {
@@ -186,7 +253,8 @@ impl Drop for InFlight {
 
 /// A response body that keeps its stream in flight until the protocol has let
 /// go of the body and of every piece of data taken from it. The peer has the
-/// transfer limit to take each piece, however long the whole body is.
+/// transfer limit to take each piece. A body of known length also has a limit
+/// for the whole of it; a streamed one may last as long as its producer.
 pub(crate) struct TrackedBody<B> {
     inner: B,
     rest: Bytes,
@@ -196,7 +264,7 @@ pub(crate) struct TrackedBody<B> {
 impl<B: Body<Data = Bytes>> TrackedBody<B> {
     pub(crate) fn new(inner: B, stream: InFlight) -> Self {
         if !inner.is_end_stream() {
-            stream.response_ready();
+            stream.response_ready(inner.size_hint().exact());
         }
         Self {
             inner,
@@ -454,6 +522,56 @@ mod tests {
             Some(Expired::Stalled)
         );
         drop(piece);
+    }
+
+    #[test]
+    fn a_response_of_known_length_has_a_limit_for_the_whole_of_it() {
+        let activity = Activity::new();
+        let whole = |activity: &Activity| {
+            let streams = activity.streams();
+            streams.in_flight.values().next().unwrap().whole
+        };
+        let body = http_body_util::Full::new(Bytes::from(vec![0; 32 * 1024]));
+        let sized = TrackedBody::new(body, activity.admit());
+        let (ready, added) = whole(&activity).unwrap();
+        assert_eq!(added, Duration::from_secs(2));
+        drop(sized);
+
+        // The piece at hand was asked for just now, the response long ago.
+        let stream = Stream {
+            waiting: Some(ready + LONG),
+            whole: Some((ready, added)),
+            ..Stream::default()
+        };
+        assert_eq!(stream.deadline(LIMIT), Some(ready + LIMIT + added));
+
+        let (_sender, receiver) = mpsc::channel(1);
+        let _streamed = TrackedBody::new(Fed(receiver), activity.admit());
+        assert!(whole(&activity).is_none());
+    }
+
+    #[test]
+    fn a_buffered_response_that_trickles_runs_out_of_time() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let idle = Duration::from_millis(50);
+        let parts = |bytes: usize| {
+            runtime.block_on(async {
+                let mut wait = ResponseWait::new(idle);
+                for part in 0..100 {
+                    let step = tokio::time::sleep(Duration::from_millis(10));
+                    if wait.next(step).await.is_err() {
+                        return part;
+                    }
+                    wait.received(bytes);
+                }
+                100
+            })
+        };
+        assert!(parts(1) < 60);
+        assert_eq!(parts(16 * 1024), 100);
     }
 
     #[test]

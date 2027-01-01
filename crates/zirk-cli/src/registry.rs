@@ -368,7 +368,7 @@ impl RegistryTrustConfig {
         if !key
             .package_prefixes
             .iter()
-            .any(|prefix| package.starts_with(prefix))
+            .any(|prefix| zirk_package_core::prefix_covers(prefix, package))
         {
             return Err(ProjectError(format!(
                 "registry signing key `{key_id}` is not trusted for package `{package}`"
@@ -398,7 +398,7 @@ impl RegistryTrustConfig {
                     && key
                         .package_prefixes
                         .iter()
-                        .any(|prefix| package.starts_with(prefix))
+                        .any(|prefix| zirk_package_core::prefix_covers(prefix, package))
             })
             .max_by_key(|key| key.valid_from_unix)
             .ok_or_else(|| {

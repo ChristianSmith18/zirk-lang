@@ -104,7 +104,7 @@ fn component_template_provenance_is_verified_in_package_artifacts() {
         revision: None,
         registry_identity: None,
         signing_key_id: None,
-        hash: format!("sha256:{hash}"),
+        hash,
         package_root: "src/package.zrk".into(),
     };
     std::fs::write(

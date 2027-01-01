@@ -231,11 +231,13 @@ pub fn parameter_rules_name<'a>(
     format!("__zirk_internal_rules_{handler}_{before}")
 }
 
-/// The handlers of the routes, in a program with steps around a call.
+/// The handlers of the routes, in a program with steps around a call. The
+/// application of a module can add them while it runs.
 fn handlers_with_steps(emissions: &[TargetMetadataEmission]) -> Vec<Span> {
     let has_steps = emissions.iter().any(|emission| {
-        emission.schema == "route_step"
-            && metadata_string_field(emission, "stage") == Some("around")
+        emission.schema == "route_group"
+            || emission.schema == "route_step"
+                && metadata_string_field(emission, "stage") == Some("around")
     });
     (emissions.iter())
         .filter(|emission| has_steps && emission.schema == "route")
@@ -2929,6 +2931,7 @@ fn decorator_target_metadata_classes(name: &str, span: Span) -> Vec<ClassDecl> {
                 list_field("contracts", "String"),
                 // Last, because packages read the others by position.
                 list_field("owner_decorators", &decorator_name),
+                list_field("decorators", &decorator_name),
             ])
             .collect(),
         ),
@@ -3129,6 +3132,7 @@ fn decorator_target_metadata_input(
                 .collect(),
         ),
         member_decorators::of_owner(program, application),
+        member_decorators::of_target(application),
     ])
 }
 
@@ -7725,7 +7729,7 @@ fn decode_framework_metadata_emission(
         ));
     }
     let misplaced = match schema.as_str() {
-        "route_step"
+        "route_step" | "route_metadata"
             if !matches!(
                 target_kind,
                 DecoratorTargetKind::Function
@@ -7734,11 +7738,11 @@ fn decode_framework_metadata_emission(
             ) =>
         {
             Some((
-                "a step runs around the routes of a function, a method or a class",
+                "it belongs to the routes of a function, a method or a class",
                 "apply the decorator to a route handler or to the class that declares the routes",
             ))
         }
-        "route_group" if target_kind != DecoratorTargetKind::Class => Some((
+        "route_group" | "route_document" if target_kind != DecoratorTargetKind::Class => Some((
             "a group of routes is named by the class that declares it",
             "apply the decorator to a class",
         )),
@@ -7808,7 +7812,7 @@ fn decode_framework_metadata_emission(
                 intrinsic.span,
                 "route bindings require a supported source, a non-negative parameter position, and closed validators",
                 Some(
-                    "use path, query, header, cookie, json_body, form_body, dependency, request, client_address, or created with required, non_empty, min, max, min_length, or max_length validators",
+                    "use path, query, header, cookie, json_body, form_body, body, dependency, request, client_address, or created with required, non_empty, min, max, min_length, or max_length validators",
                 ),
             ));
         }

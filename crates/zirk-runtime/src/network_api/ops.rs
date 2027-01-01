@@ -86,7 +86,7 @@ fn address_operation(op: i32, text: &str) -> Result<String, i32> {
 }
 
 fn register<T>(
-    registry: &Mutex<HashMap<u64, T>>,
+    registry: &Registry<T>,
     value: impl FnOnce(TaskId) -> T,
 ) -> Result<String, TcpApiError> {
     let handle = NEXT_HANDLE.fetch_add(1, Ordering::Relaxed);

@@ -29,6 +29,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 mod contract_defaults;
 mod data_fields;
+pub use data_fields::{DocumentField, DocumentFields, document_fields};
 mod equality;
 mod erasure;
 mod explicit_type_args;
@@ -34806,15 +34807,21 @@ impl<'a> Checker<'a> {
                 return Type::INT32;
             }
             // A traditional-enum case: `name` is the declared case name, and
-            // `value` is its `Int32` discriminant. Algebraic `EnumInstance`
-            // payloads have their own field names instead.
+            // `value` is its `->` mapping, or its `Int32` discriminant.
+            // Algebraic `EnumInstance` payloads have their own field names
+            // instead.
             Base::Enum(_) | Base::EnumInstance(_)
                 if matches!(member.name.as_str(), "name" | "value") =>
             {
                 if member.name == "name" {
                     return Type::STRING;
                 }
-                return Type::INT32;
+                let id = match object.base {
+                    Base::EnumInstance(id) => self.enum_instances[id as usize].enum_id,
+                    Base::Enum(id) => id,
+                    _ => unreachable!("the pattern takes only an enum"),
+                };
+                return self.enum_mapped_value_type(member.span, id);
             }
             Base::Enum(id)
                 if self.is_http_enum(id, "HTTPStatus")
@@ -35529,7 +35536,7 @@ impl<'a> Checker<'a> {
             let expected_arg = if member == "from_name" {
                 Type::STRING
             } else {
-                self.enum_mapped_value_type(field, enum_id)
+                self.enum_mapped_value_type(field.name.span, enum_id)
             };
             if expected_arg.is_unknown() {
                 return Some(Type::UNKNOWN);
@@ -35646,13 +35653,14 @@ impl<'a> Checker<'a> {
         }
     }
 
-    /// The type `E.from_value(value)` compares `value` against
+    /// The type of the `value` of a case, which `E.from_value(value)` compares
+    /// against
     /// (`enum-static-members`): `String` when the enum's `->` mappings are
     /// strings, `Int32` when they are integers — or when the enum declares
     /// none at all, in which case the discriminant each case's `.value`
     /// already reports is what a lookup matches. Mixed mappings are
     /// rejected: a single argument type cannot name both.
-    fn enum_mapped_value_type(&mut self, field: &FieldExpr, enum_id: u32) -> Type {
+    fn enum_mapped_value_type(&mut self, span: Span, enum_id: u32) -> Type {
         let mut has_text = false;
         let mut has_int = false;
         for variant in &self.enums[enum_id as usize].variants {
@@ -35666,9 +35674,9 @@ impl<'a> Checker<'a> {
             let enum_name = self.enums[enum_id as usize].name.clone();
             self.error(
                 codes::TYPE_MISMATCH,
-                field.name.span,
+                span,
                 format!("`{enum_name}` mixes string and integer mappings"),
-                "every mapping in one enum must share a type for `from_value` to look a case up",
+                "every mapping in one enum must share a type for `value` and `from_value`",
                 None,
             );
             return Type::UNKNOWN;

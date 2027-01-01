@@ -6619,7 +6619,10 @@ impl<'a> Parser<'a> {
                         self.expect_identifier("after the access operator")?
                     };
                     if let Expr::Path(class) = &object
-                        && matches!(name.name.as_str(), "decode_json" | "encode_json")
+                        && matches!(
+                            name.name.as_str(),
+                            "decode_json" | "encode_json" | "__encode_into"
+                        )
                     {
                         self.json_requests.push(class.clone());
                     }

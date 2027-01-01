@@ -1016,6 +1016,7 @@ fn openapi(args: &[String]) -> i32 {
         &result.route_parameter_bindings,
         title,
         version,
+        &result.program,
         &result.checked,
         &result.sources,
     ) {

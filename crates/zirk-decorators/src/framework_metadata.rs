@@ -68,6 +68,19 @@ pub fn framework_metadata_record_schema(
             ("stage", "String"),
             ("order", "Int32"),
         ],
+        // What a step reads with `request.route()`, under `name`.
+        "RouteMetadataDescriptor" => &[
+            ("handler", "String"),
+            ("name", "String"),
+            ("values", "Array<String>"),
+        ],
+        // Puts in the program the OpenAPI document of the routes of a module. An
+        // empty title or version is the one of the project.
+        "RouteDocumentDescriptor" => &[
+            ("path", "String"),
+            ("title", "String"),
+            ("version", "String"),
+        ],
         "RouteGroupDescriptor" => &[
             ("controllers", "Array<String>"),
             ("imports", "Array<String>"),
@@ -121,6 +134,8 @@ pub fn framework_metadata_schema_record_type(schema: &str) -> Option<&'static st
         "route_parameter" => Some("RouteParameterDescriptor"),
         "route_error" => Some("RouteErrorDescriptor"),
         "route_step" => Some("RouteStepDescriptor"),
+        "route_metadata" => Some("RouteMetadataDescriptor"),
+        "route_document" => Some("RouteDocumentDescriptor"),
         "route_group" => Some("RouteGroupDescriptor"),
         "provider" => Some("ProviderDescriptor"),
         "component" => Some("ComponentDescriptor"),
@@ -220,6 +235,8 @@ pub enum RouteParameterBinding {
     Dependency,
     /// The fields of a form, as a class or as `HTTPFormData`.
     FormBody,
+    /// The body as it was sent, as `String` or `Array<Byte>`.
+    Body,
     /// The `HTTPRequest` itself.
     Request,
     /// The address of the client.
@@ -230,13 +247,14 @@ pub enum RouteParameterBinding {
 
 impl RouteParameterBinding {
     /// The names that `RouteParameterDescriptor.binding` accepts.
-    pub const NAMES: [(&str, Self); 10] = [
+    pub const NAMES: [(&str, Self); 11] = [
         ("path", Self::Path),
         ("query", Self::Query),
         ("header", Self::Header),
         ("cookie", Self::Cookie),
         ("json_body", Self::JsonBody),
         ("form_body", Self::FormBody),
+        ("body", Self::Body),
         ("dependency", Self::Dependency),
         ("request", Self::Request),
         ("client_address", Self::ClientAddress),
@@ -257,6 +275,7 @@ impl RouteParameterBinding {
                 | Self::Cookie
                 | Self::JsonBody
                 | Self::FormBody
+                | Self::Body
         )
     }
 }

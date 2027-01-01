@@ -88,6 +88,15 @@ pub struct VerifiedPackage {
     pub api_fingerprint: String,
 }
 
+/// Whether a signing key limited to `prefix` may sign `package`. A prefix ends at
+/// a name segment: `acme` covers `acme` and `acme.web`, but not `acmecorp`.
+pub fn prefix_covers(prefix: &str, package: &str) -> bool {
+    !prefix.is_empty()
+        && package
+            .strip_prefix(prefix)
+            .is_some_and(|rest| prefix.ends_with('.') || rest.is_empty() || rest.starts_with('.'))
+}
+
 /// Verify trust, signature, lock, artifact integrity and portable metadata in
 /// one pure operation before a caller can consume declarations or IR.
 pub fn verify_signed_package(
@@ -116,7 +125,7 @@ pub fn verify_signed_package(
             && key
                 .package_prefixes
                 .iter()
-                .any(|prefix| input.package.starts_with(prefix))
+                .any(|prefix| prefix_covers(prefix, input.package))
             && key.valid_from_unix <= trust.verified_at_unix
             && key
                 .expires_at_unix
@@ -646,8 +655,22 @@ fn hex(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{typed_api_fingerprint, validate_provenance_chains, validate_provenance_links};
+    use super::{
+        prefix_covers, typed_api_fingerprint, validate_provenance_chains, validate_provenance_links,
+    };
     use serde_json::json;
+
+    #[test]
+    fn a_key_prefix_ends_at_a_name_segment() {
+        for prefix in ["acme", "acme."] {
+            assert!(prefix_covers(prefix, "acme.web"));
+            assert!(!prefix_covers(prefix, "acmecorp.web"));
+            assert!(!prefix_covers(prefix, "acme-tools"));
+        }
+        assert!(prefix_covers("acme", "acme"));
+        assert!(!prefix_covers("acme.", "acme"));
+        assert!(!prefix_covers("", "acme"));
+    }
 
     #[test]
     fn provenance_looks_up_each_origin_only_once_in_a_long_chain() {
