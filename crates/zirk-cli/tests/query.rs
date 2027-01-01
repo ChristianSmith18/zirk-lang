@@ -477,6 +477,11 @@ fn api_lists_a_project_and_a_standard_library_package() {
     ] {
         assert!(members.contains(&expected), "{expected} in {members:?}");
     }
+    // What only an import of its own module loads is part of the package too.
+    for (package, name) in [("std.environment", "EnvFile"), ("std.json", "JSONStream")] {
+        let value = answer(&outside, &["api", package, name, "--json"]);
+        assert_eq!(value["declarations"][0]["name"], name, "{value}");
+    }
     for package in [
         "io",
         "environment",
