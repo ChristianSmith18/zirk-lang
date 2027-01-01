@@ -15558,7 +15558,7 @@ fn an_implicit_constructor_cannot_leave_an_object_without_value() {
         format!(
             "class Address {{ city: String; }}\n\
              class Item {{ {field} }}\n\
-             fn main(): Void {{ let item = Item(); }}"
+             fn main(): Void {{ inmut item = Item(); }}"
         )
     };
     for field in [
@@ -15594,7 +15594,7 @@ fn a_class_without_constructor_receives_its_fields_by_name() {
     let build = |arguments: &str| {
         format!(
             "class Item {{ name: String; price: Int32; stock: Int32 = 1; note: String?; }}\n\
-             fn main(): Void {{ let item = Item({arguments}); }}"
+             fn main(): Void {{ inmut item = Item({arguments}); }}"
         )
     };
     for arguments in [
