@@ -157,6 +157,15 @@ mod server {
                 return None;
             }
         };
+        // A package can be in several programs, and it was approved for one.
+        if approved.program != list.program {
+            eprintln!(
+                "zirk: {} is ignored: it is for the program {}",
+                path.display(),
+                escape_display(&approved.program)
+            );
+            return None;
+        }
         for part in changed_parts(&approved.parts, list) {
             eprintln!(
                 "zirk: {} approved other code of {part}, so its permissions are ignored",
@@ -168,16 +177,22 @@ mod server {
             &approved.parts,
             list,
             |_, named| {
-                if let Some(link) = link_of_another(named, ROOT) {
+                let ignored = |why: String| {
                     eprintln!(
-                        "zirk: the permission for {} is ignored: {} is a link that does not \
-                         belong to root",
+                        "zirk: the permission for {} is ignored: {}",
                         escape_display(named),
-                        escape_display(&link.to_string_lossy())
+                        escape_display(&why)
                     );
+                };
+                let real = follow(named, ROOT).map_err(ignored).ok()?;
+                let file = crate::filesystem::declared_path_from(None, named)?;
+                // Somebody else can change the links meanwhile.
+                let same = crate::filesystem::declared_path_from(None, real.to_str()?)?;
+                if file != same {
+                    ignored("its links changed".into());
                     return None;
                 }
-                crate::filesystem::declared_path_from(None, named)
+                Some(file)
             },
         ))
     }
@@ -237,27 +252,51 @@ mod server {
         Ok(Some(contents))
     }
 
-    /// The first link in `path` that `owner` did not make. The program itself
-    /// could have made it, to reach a file that nobody approved.
-    pub(super) fn link_of_another(path: &str, owner: u32) -> Option<PathBuf> {
-        let mut so_far = if path.starts_with('/') {
-            PathBuf::new()
-        } else {
-            std::env::current_dir().ok()?
+    /// Where `path` leads through links that only `owner` made. The program
+    /// itself could have made another one, to reach a file that nobody
+    /// approved.
+    pub(super) fn follow(path: &str, owner: u32) -> Result<PathBuf, String> {
+        const MAX_LINKS: usize = 40;
+        let parts = |path: &Path| -> Vec<std::ffi::OsString> {
+            let names = path.components().map(|name| name.as_os_str().to_owned());
+            names.rev().collect()
         };
-        for component in Path::new(path).components() {
-            if component == Component::ParentDir {
-                so_far.pop();
+        let start = std::env::current_dir().map_err(|error| error.to_string())?;
+        // What is left to walk, the next name last.
+        let mut left = parts(&start.join(path));
+        let mut so_far = PathBuf::new();
+        let mut links = 0;
+        while let Some(name) = left.pop() {
+            match Path::new(&name).components().next() {
+                Some(Component::ParentDir) => {
+                    so_far.pop();
+                    continue;
+                }
+                Some(Component::CurDir) | None => continue,
+                _ => {}
+            }
+            let next = so_far.join(&name);
+            let link = std::fs::symlink_metadata(&next)
+                .ok()
+                .filter(|metadata| metadata.file_type().is_symlink());
+            let Some(metadata) = link else {
+                so_far = next;
                 continue;
+            };
+            links += 1;
+            if metadata.uid() != owner {
+                return Err(format!(
+                    "{} is a link that does not belong to root",
+                    next.display()
+                ));
             }
-            so_far.push(component);
-            if std::fs::symlink_metadata(&so_far)
-                .is_ok_and(|metadata| metadata.file_type().is_symlink() && metadata.uid() != owner)
-            {
-                return Some(so_far);
+            if links > MAX_LINKS {
+                return Err("it goes through too many links".into());
             }
+            let target = std::fs::read_link(&next).map_err(|error| error.to_string())?;
+            left.extend(parts(&target));
         }
-        None
+        Ok(so_far)
     }
 }
 
@@ -353,11 +392,16 @@ mod tests {
         symlink(&real, &file).unwrap();
         assert!(read(owner).unwrap_err().contains("is a link"));
 
-        let link = file.to_str().unwrap();
-        assert_eq!(
-            server::link_of_another(link, owner + 1).as_ref(),
-            Some(&file)
-        );
+        // A link is followed to the end, and each one has to be of the owner.
+        let (far, near) = (directory.join("far"), directory.join("near"));
+        symlink("real", &far).unwrap();
+        symlink(&far, &near).unwrap();
+        let follow = |owner| server::follow(near.to_str().unwrap(), owner);
+        let top = top.canonicalize().unwrap();
+        if top == directory.parent().unwrap() {
+            assert_eq!(follow(owner), Ok(real.clone()));
+        }
+        assert!(follow(owner + 1).unwrap_err().contains("is a link"));
         std::fs::remove_dir_all(&top).unwrap();
     }
 }
