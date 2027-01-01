@@ -2934,6 +2934,12 @@ share class HTTPRequest {
         this.route_steps = steps;
         this.has_steps = true;
     }
+    // For the code of a module, where a step can pass on another request, which
+    // is still for the same route.
+    _keep_route(earlier: HTTPRequest): Void {
+        if earlier.has_route { this._enter_route(earlier.route_info); }
+        if earlier.has_steps { this._surround(earlier.route_steps); }
+    }
     _has_route_steps(): Boolean { return this.has_steps; }
     _around(
         request: HTTPRequest,
