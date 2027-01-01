@@ -21,10 +21,6 @@ use zirk_runtime_core::display::escape_display;
 
 type TestCommand = Command;
 
-// Native project startup can compile substantial standard-library code before
-// binding the test server. Keep loopback clients alive for up to ten minutes.
-const LOOPBACK_CONNECT_ATTEMPTS: usize = 12_000;
-
 /// Path to the `zirk` executable produced by the workspace.
 fn compiler() -> PathBuf {
     orphans::end_programs_if_interrupted();
@@ -66,7 +62,21 @@ fn workspace(name: &str) -> PathBuf {
 /// step. It covers compiling and linking the fixture, which can take over three
 /// minutes for a framework demo on a busy Intel runner; it does not bound the
 /// behavior under test.
-const STARTUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
+///
+/// A fixture that does not compile leaves its client waiting this long, so a
+/// machine known to be fast can say it with `ZIRK_TEST_STARTUP_SECONDS`.
+fn startup_timeout() -> std::time::Duration {
+    let seconds = std::env::var("ZIRK_TEST_STARTUP_SECONDS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(600);
+    std::time::Duration::from_secs(seconds)
+}
+
+/// How many times a client that waits 50 milliseconds between attempts tries.
+fn loopback_connect_attempts() -> usize {
+    startup_timeout().as_secs() as usize * 20
+}
 
 /// Whether a failed connection only means that the fixture is still compiling.
 /// Windows retries a refused loopback connection, so it reports a timeout.
@@ -160,7 +170,7 @@ fn wait_within_limit(mut child: std::process::Child) -> std::io::Result<std::pro
 
     let stdout = drain(child.stdout.take());
     let stderr = drain(child.stderr.take());
-    let limit = STARTUP_TIMEOUT * 2;
+    let limit = startup_timeout() * 2;
     let deadline = std::time::Instant::now() + limit;
     let status = loop {
         if let Some(status) = child.try_wait()? {
@@ -768,6 +778,10 @@ fn check_valid_corpus(extra: &[&str], prefix: &str, workers: usize) {
         Ok(always) => corpus_sample(programs, &always),
         Err(_) => programs,
     };
+    let (programs, workers) = match std::env::var("ZIRK_CORPUS_PART") {
+        Ok(part) => (corpus_part(programs, &part), 1),
+        Err(_) => (programs, workers),
+    };
 
     let next = std::sync::atomic::AtomicUsize::new(0);
     std::thread::scope(|scope| {
@@ -796,6 +810,20 @@ fn corpus_sample(mut programs: Vec<PathBuf>, always: &str) -> Vec<PathBuf> {
         (*position - 1) % 6 == 0 || always.split(',').any(|other| other == name)
     });
     programs
+}
+
+/// The programs of one part of the corpus, such as `0/8`, the first of eight.
+/// `scripts/run-tests.py` runs every part, each in its own process.
+fn corpus_part(mut programs: Vec<PathBuf>, part: &str) -> Vec<PathBuf> {
+    let numbers = part
+        .split_once('/')
+        .and_then(|(index, parts)| Some((index.parse().ok()?, parts.parse().ok()?)));
+    let Some((index, parts)) = numbers.filter(|(index, parts): &(usize, usize)| index < parts)
+    else {
+        panic!("`{part}` is not a part of the corpus");
+    };
+    programs.sort();
+    programs.into_iter().skip(index).step_by(parts).collect()
 }
 
 /// The programs whose references the compiler cannot yet follow by value, so
@@ -1312,7 +1340,7 @@ fn main(): Void {{
     let mut client = loop {
         match std::net::TcpStream::connect(address) {
             Ok(client) => break client,
-            Err(error) if started.elapsed() < STARTUP_TIMEOUT => {
+            Err(error) if started.elapsed() < startup_timeout() => {
                 assert!(listener_is_not_ready(&error), "{error}");
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
@@ -3993,7 +4021,7 @@ fn bundled_std_http_websocket_server_dispatches_approved_owner_task_session() {
         tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async move {
             let endpoint = format!("ws://{address}/socket");
             let mut malformed_stream = None;
-            for _ in 0..LOOPBACK_CONNECT_ATTEMPTS {
+            for _ in 0..loopback_connect_attempts() {
                 match tokio::net::TcpStream::connect(address).await {
                     Ok(connected) => { malformed_stream = Some(connected); break; }
                     Err(_) => tokio::time::sleep(std::time::Duration::from_millis(50)).await,
@@ -4176,7 +4204,7 @@ fn main(): Void {{
         .spawn()
         .unwrap();
     let client = std::thread::spawn(move || -> Result<(), String> {
-        let deadline = std::time::Instant::now() + STARTUP_TIMEOUT;
+        let deadline = std::time::Instant::now() + startup_timeout();
         let socket = loop {
             match std::net::TcpStream::connect(("127.0.0.1", port)) {
                 Ok(socket) => break socket,
@@ -6817,7 +6845,7 @@ fn bundled_std_http_explicit_cache_reuses_get_and_revalidates_query() {
         ] {
             // Permission approval and compiler startup can take several
             // seconds under emulation; the socket is bound before either runs.
-            let deadline = Instant::now() + STARTUP_TIMEOUT;
+            let deadline = Instant::now() + startup_timeout();
             let (stream, _) = loop {
                 match listener.accept() {
                     Ok(accepted) => break accepted,
@@ -7455,7 +7483,7 @@ fn bundled_std_net_tls_client_completes_approved_trusted_public_api_handshake() 
         .unwrap()
         .alpn_protocols = vec![b"zirktest/1".to_vec()];
     let server = std::thread::spawn(move || -> Result<(), String> {
-        let deadline = std::time::Instant::now() + STARTUP_TIMEOUT;
+        let deadline = std::time::Instant::now() + startup_timeout();
         let (socket, _) = loop {
             match listener.accept() {
                 Ok(connection) => break connection,
@@ -7589,7 +7617,7 @@ fn bundled_std_net_tcp_upgrades_the_same_authorized_socket_to_tls() {
         .unwrap()
         .alpn_protocols = vec![b"zirk-upgrade/1".to_vec()];
     let server = std::thread::spawn(move || -> Result<(), String> {
-        let deadline = std::time::Instant::now() + STARTUP_TIMEOUT;
+        let deadline = std::time::Instant::now() + startup_timeout();
         let (socket, _) = loop {
             match listener.accept() {
                 Ok(connection) => break connection,
@@ -7736,7 +7764,7 @@ fn bundled_std_net_tls_client_identity_completes_approved_mutual_authentication(
     let address = listener.local_addr().unwrap();
     let origin = format!("https://127.0.0.1:{}", address.port());
     let server = std::thread::spawn(move || -> Result<(), String> {
-        let deadline = std::time::Instant::now() + STARTUP_TIMEOUT;
+        let deadline = std::time::Instant::now() + startup_timeout();
         let (socket, _) = loop {
             match listener.accept() {
                 Ok(connection) => break connection,
@@ -8092,7 +8120,7 @@ fn main(): Void {{
         .spawn()
         .expect("start compiled Zirk TLS server");
     let client = std::thread::spawn(move || -> Result<(), String> {
-        let deadline = std::time::Instant::now() + STARTUP_TIMEOUT;
+        let deadline = std::time::Instant::now() + startup_timeout();
         let socket = loop {
             match std::net::TcpStream::connect(("127.0.0.1", port)) {
                 Ok(socket) => break socket,
@@ -8259,7 +8287,7 @@ fn main(): Void {{
         .expect("start compiled Zirk mTLS server");
 
     let client = std::thread::spawn(move || -> Result<(), String> {
-        let deadline = std::time::Instant::now() + STARTUP_TIMEOUT;
+        let deadline = std::time::Instant::now() + startup_timeout();
         let unauthenticated_socket = loop {
             match std::net::TcpStream::connect(("127.0.0.1", port)) {
                 Ok(socket) => break socket,
@@ -8439,7 +8467,7 @@ fn main(): Void {{
             .build()
             .map_err(|error| error.to_string())?;
         runtime.block_on(async move {
-            let deadline = std::time::Instant::now() + STARTUP_TIMEOUT;
+            let deadline = std::time::Instant::now() + startup_timeout();
             let socket = loop {
                 match tokio::net::TcpStream::connect(address).await {
                     Ok(socket) => break socket,
@@ -8746,7 +8774,7 @@ fn main(): Void {{
             // This generated application compiles several framework modules
             // before it binds the listener. Under a full workspace run, allow
             // enough time for that first native build to finish.
-            let deadline = std::time::Instant::now() + STARTUP_TIMEOUT;
+            let deadline = std::time::Instant::now() + startup_timeout();
             let mut stream = loop {
                 match std::net::TcpStream::connect(address) {
                     Ok(stream) => break stream,
@@ -8896,7 +8924,7 @@ fn fastapi_like_demo_serves_its_typed_route_over_loopback() {
         .expect("start the FastAPI-like demo");
     let client_result = (|| -> Result<Vec<String>, String> {
         let mut responses = Vec::new();
-        let startup_deadline = std::time::Instant::now() + STARTUP_TIMEOUT;
+        let startup_deadline = std::time::Instant::now() + startup_timeout();
         for (path, body) in [("/items/2", "3"), ("/items/0", "3"), ("/items/9", "3")] {
             let mut stream = None;
             while std::time::Instant::now() < startup_deadline {
@@ -9015,7 +9043,7 @@ fn nestjs_like_modules_run_guard_interceptor_and_scoped_lifecycle() {
         .expect("start the NestJS-like demo");
     let client_result = (|| -> Result<Vec<String>, String> {
         let mut responses = Vec::new();
-        let startup_deadline = std::time::Instant::now() + STARTUP_TIMEOUT;
+        let startup_deadline = std::time::Instant::now() + startup_timeout();
         for authorization in [None, Some("Bearer demo")] {
             let mut stream = None;
             while std::time::Instant::now() < startup_deadline {
@@ -9094,7 +9122,7 @@ fn request_when_ready(
     address: std::net::SocketAddr,
     request: &str,
 ) -> Result<String, String> {
-    let deadline = std::time::Instant::now() + STARTUP_TIMEOUT;
+    let deadline = std::time::Instant::now() + startup_timeout();
     let mut stream = loop {
         if let Some(status) = child.try_wait().map_err(|error| error.to_string())? {
             return Err(format!("the program ended first, with {status}"));
@@ -9630,7 +9658,7 @@ fn main(): Void {{
         .spawn()
         .expect("start compiled Zirk server with throwing handler");
     let peer = std::thread::spawn(move || {
-        let deadline = std::time::Instant::now() + STARTUP_TIMEOUT;
+        let deadline = std::time::Instant::now() + startup_timeout();
         let mut responses = Vec::new();
         for path in ["/fail", "/structured", "/middleware-error", "/ok"] {
             let mut stream = loop {
@@ -9767,7 +9795,7 @@ fn main(): Void {{
         .spawn()
         .expect("start compiled Zirk HTTPS server");
     let client = std::thread::spawn(move || -> Result<String, String> {
-        let deadline = std::time::Instant::now() + STARTUP_TIMEOUT;
+        let deadline = std::time::Instant::now() + startup_timeout();
         let socket = loop {
             match std::net::TcpStream::connect(("127.0.0.1", port)) {
                 Ok(socket) => break socket,
@@ -9946,7 +9974,7 @@ fn free_loopback_port() -> u16 {
 }
 
 fn connect_to_fixture(port: u16) -> std::net::TcpStream {
-    let deadline = std::time::Instant::now() + STARTUP_TIMEOUT;
+    let deadline = std::time::Instant::now() + startup_timeout();
     let stream = loop {
         match std::net::TcpStream::connect(("127.0.0.1", port)) {
             Ok(stream) => break stream,
@@ -10551,7 +10579,7 @@ fn main(): Void {{
         .spawn()
         .unwrap();
     let client = std::thread::spawn(move || -> Result<Vec<u8>, String> {
-        let deadline = std::time::Instant::now() + STARTUP_TIMEOUT;
+        let deadline = std::time::Instant::now() + startup_timeout();
         let mut socket = loop {
             match std::net::TcpStream::connect(address) {
                 Ok(socket) => break socket,
@@ -10691,7 +10719,7 @@ fn main(): Void {{
         .expect("start compiled HTTP/2 TLS server");
 
     let client = std::thread::spawn(move || -> Result<(), String> {
-        let deadline = std::time::Instant::now() + STARTUP_TIMEOUT;
+        let deadline = std::time::Instant::now() + startup_timeout();
         let socket = loop {
             match std::net::TcpStream::connect(address) {
                 Ok(socket) => break socket,
@@ -11035,7 +11063,7 @@ fn main(): Void {{
         .spawn()
         .expect("start compiled Zirk HTTP/2 server");
     let client = std::thread::spawn(move || -> Result<(u16, String), String> {
-        let deadline = std::time::Instant::now() + STARTUP_TIMEOUT;
+        let deadline = std::time::Instant::now() + startup_timeout();
         let socket = loop {
             match std::net::TcpStream::connect(("127.0.0.1", port)) {
                 Ok(socket) => break socket,
@@ -11280,7 +11308,7 @@ fn main(): Void {{
         .spawn()
         .unwrap();
     let client = std::thread::spawn(move || -> Result<(u16, String), String> {
-        let deadline = std::time::Instant::now() + STARTUP_TIMEOUT;
+        let deadline = std::time::Instant::now() + startup_timeout();
         let socket = loop {
             match std::net::TcpStream::connect(("127.0.0.1", port)) {
                 Ok(socket) => break socket,
@@ -11587,7 +11615,7 @@ fn bundled_std_net_tcp_stream_runs_an_approved_loopback_exchange() {
 #[test]
 fn bundled_std_net_udp_socket_runs_an_approved_loopback_exchange() {
     let server = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-    server.set_read_timeout(Some(STARTUP_TIMEOUT)).unwrap();
+    server.set_read_timeout(Some(startup_timeout())).unwrap();
     let address = server.local_addr().unwrap();
     let server_thread = std::thread::spawn(move || {
         let mut request = [0; 8];
@@ -11889,7 +11917,7 @@ fn bundled_std_net_tcp_listener_accepts_only_with_listen_authority() {
     let address_for_client = address;
     let client = std::thread::spawn(move || {
         let mut stream = None;
-        for _ in 0..LOOPBACK_CONNECT_ATTEMPTS {
+        for _ in 0..loopback_connect_attempts() {
             if let Ok(connected) = std::net::TcpStream::connect(address_for_client) {
                 stream = Some(connected);
                 break;
@@ -12064,7 +12092,7 @@ fn main(): Void {{
         .stderr(Stdio::piped())
         .spawn()
         .expect("start SSE server");
-    let deadline = Instant::now() + STARTUP_TIMEOUT;
+    let deadline = Instant::now() + startup_timeout();
     let mut client = loop {
         match TcpStream::connect(address) {
             Ok(stream) => break stream,
@@ -12211,7 +12239,7 @@ fn bundled_http_server_invokes_handler_on_accepted_stream() {
     let client_address = address;
     let client = std::thread::spawn(move || {
         let mut stream = None;
-        for _ in 0..LOOPBACK_CONNECT_ATTEMPTS {
+        for _ in 0..loopback_connect_attempts() {
             if let Ok(connected) = std::net::TcpStream::connect(client_address) {
                 stream = Some(connected);
                 break;
@@ -12440,7 +12468,7 @@ fn main(): Void {{
         let mut responses = Vec::new();
         for body in requests {
             let mut stream = None;
-            for _ in 0..LOOPBACK_CONNECT_ATTEMPTS {
+            for _ in 0..loopback_connect_attempts() {
                 if let Ok(connected) = std::net::TcpStream::connect(client_address) {
                     stream = Some(connected);
                     break;
@@ -12534,7 +12562,7 @@ fn main(): Void {{
     let client = std::thread::spawn(move || {
         use std::io::{Read, Write};
         let mut stream = None;
-        for _ in 0..LOOPBACK_CONNECT_ATTEMPTS {
+        for _ in 0..loopback_connect_attempts() {
             if let Ok(connected) = std::net::TcpStream::connect(client_address) {
                 stream = Some(connected);
                 break;
@@ -16410,7 +16438,7 @@ fn bundled_http_client_uses_authenticated_proxy_for_custom_root_tunnel() {
             .unwrap();
         runtime.block_on(async move {
             let listener = tokio::net::TcpListener::from_std(proxy_listener).unwrap();
-            let (socket, _) = tokio::time::timeout(STARTUP_TIMEOUT, listener.accept())
+            let (socket, _) = tokio::time::timeout(startup_timeout(), listener.accept())
                 .await
                 .unwrap()
                 .unwrap();
@@ -18548,7 +18576,7 @@ fn main(): Void {
         .spawn()
         .expect("start async lock contention fixture");
 
-    let deadline = Instant::now() + STARTUP_TIMEOUT;
+    let deadline = Instant::now() + startup_timeout();
     while !progress.exists() && Instant::now() < deadline {
         if let Some(status) = child.try_wait().expect("poll Zirk process") {
             let output = child
@@ -20572,7 +20600,7 @@ fn main(): Void {{
         .spawn()
         .expect("start the server program");
     let exchange = |request: &str| {
-        let deadline = std::time::Instant::now() + STARTUP_TIMEOUT;
+        let deadline = std::time::Instant::now() + startup_timeout();
         let mut socket = loop {
             match std::net::TcpStream::connect(address) {
                 Ok(socket) => break socket,
@@ -20972,7 +21000,7 @@ fn bundled_std_http_websocket_uses_the_client_identity() {
             .unwrap()
             .block_on(async move {
                 let listener = tokio::net::TcpListener::from_std(listener).unwrap();
-                let (socket, _) = tokio::time::timeout(STARTUP_TIMEOUT, listener.accept())
+                let (socket, _) = tokio::time::timeout(startup_timeout(), listener.accept())
                     .await
                     .expect("no client connected")
                     .unwrap();
@@ -22851,11 +22879,11 @@ fn main(): Void {
                               path: &str,
                               fields: &[(&str, &str)],
                               body: &'static [u8]| {
-                let deadline = std::time::Instant::now() + STARTUP_TIMEOUT;
+                let deadline = std::time::Instant::now() + startup_timeout();
                 loop {
                     let request =
                         limits_fixture_request(peer_ports[index], tls, path, fields, body);
-                    let answer = tokio::time::timeout(STARTUP_TIMEOUT, request)
+                    let answer = tokio::time::timeout(startup_timeout(), request)
                         .await
                         .unwrap_or_else(|_| panic!("no answer from port {index} {path}"));
                     if let Some(answer) = answer {
@@ -23302,7 +23330,7 @@ fn bundled_std_net_tls_configuration_upgrades_and_listens() {
         .port();
     // Connects to the program's listener once it is there.
     let client = std::thread::spawn(move || -> Result<(), String> {
-        let deadline = std::time::Instant::now() + STARTUP_TIMEOUT;
+        let deadline = std::time::Instant::now() + startup_timeout();
         let socket = loop {
             match std::net::TcpStream::connect(("127.0.0.1", listen)) {
                 Ok(socket) => break socket,
@@ -23465,7 +23493,7 @@ fn bundled_std_net_chapter_transport_operations() {
         .unwrap()
         .port();
     let client = std::thread::spawn(move || {
-        let deadline = std::time::Instant::now() + STARTUP_TIMEOUT;
+        let deadline = std::time::Instant::now() + startup_timeout();
         let mut stream = loop {
             match std::net::TcpStream::connect(("127.0.0.1", free_tcp)) {
                 Ok(stream) => break stream,

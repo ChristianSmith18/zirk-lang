@@ -76,6 +76,8 @@ else
 fi
 export PATH="$TOOLS:$HOME/.cargo/bin:$PATH:$LLVM_BIN"
 export CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=line-tables-only CARGO_TERM_COLOR=never
+# As in scripts/run-tests.py: most of the tests' time goes to compiling programs with this compiler.
+export CARGO_PROFILE_DEV_OPT_LEVEL=1
 # Not ZIRK_TRACE: it writes to standard error, and some tests compare that output exactly.
 export RUST_BACKTRACE=1
 
