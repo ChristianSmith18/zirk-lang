@@ -523,8 +523,13 @@ fn create_application(context: &RouteContext<'_>) -> String {
         .application
         .as_ref()
         .map(|scope| {
+            let start = if context.serves_modules {
+                "HTTPModuleStart.silent()"
+            } else {
+                ""
+            };
             format!(
-                "mut application: {} = {}(); ",
+                "mut application: {} = {}({start}); ",
                 scope.type_name, scope.create_name
             )
         })
@@ -541,6 +546,8 @@ struct Module<'a> {
     providers: Vec<&'a ProviderConstructionStep>,
     exports: Vec<&'a ProviderConstructionStep>,
     exported_modules: Vec<Span>,
+    /// Every module receives what this one exports, once any of them imports it.
+    global: bool,
 }
 
 impl Module<'_> {
@@ -581,6 +588,14 @@ fn listed_provider<'a>(
         .iter()
         .find(|step| step.implementation.declaration() == name)
         .or_else(|| find_provider(context, name))
+}
+
+/// Whether a module offers its exports to every module of the program.
+pub(crate) fn is_global_module(record: &PortableFrameworkRecord) -> bool {
+    matches!(
+        portable_component_field(&record.descriptor, "global"),
+        Some(PortableFrameworkValue::Boolean(true))
+    )
 }
 
 fn listed_names<'a>(record: &'a PortableFrameworkRecord, field: &str) -> Vec<&'a str> {
@@ -635,7 +650,16 @@ fn visible_providers<'a>(
     module: &Module<'a>,
 ) -> Vec<&'a ProviderConstructionStep> {
     let mut visible = module.providers.clone();
-    for import in &module.imports {
+    let global = modules
+        .iter()
+        .filter(|global| {
+            global.global
+                && modules
+                    .iter()
+                    .any(|module| module.imports.contains(&global.class.span))
+        })
+        .map(|global| &global.class.span);
+    for import in module.imports.iter().chain(global) {
         for provider in exported_providers(modules, *import) {
             if !contains_provider(&visible, provider) {
                 visible.push(provider);
@@ -800,10 +824,12 @@ fn append_module_routes(
         ));
         names.push(name);
     }
-    let application = create_application(context);
     imports.extend(
         [
             "HTTPModule",
+            "HTTPModuleEvent",
+            "HTTPModuleEventKind",
+            "HTTPModuleStart",
             "HTTPModuleStep",
             "HTTPNext",
             "HTTPRequestScope",
@@ -827,16 +853,122 @@ fn append_module_routes(
             steps.extend(step.map(|step| format!("steps.add({step}); ")));
         }
         branches.push_str(&format!(
-            "if module == {} {{ {application}mut routes: List<HTTPRouteHandler> = List(); {registrations}mut steps: List<HTTPModuleStep> = List(); {steps}return HTTPModule.of({}, routes, steps); }} ",
+            "if module == {} {{ {}mut routes: List<HTTPRouteHandler> = List(); {registrations}mut steps: List<HTTPModuleStep> = List(); {steps}return HTTPModule.of({}, routes, steps); }} ",
             module.class.name,
+            start_module(context, &modules, module),
             zirk_string_literal(zirk_ast::declared_name(&module.class.name))
         ));
     }
     source.push_str(&format!(
-        "fn {}<T>(module: Class<T>): HTTPModule throws Throwable {{ {branches}throw InvalidArgumentError(\"the class is not a module of this program\"); }}\n",
+        "fn {}<T>(module: Class<T>, observer: Fn(HTTPModuleEvent) => Void): HTTPModule throws Throwable {{ {branches}throw InvalidArgumentError(\"the class is not a module of this program\"); }}\n",
         placeholder.name.name
     ));
     Ok(())
+}
+
+/// The statements that create the application of a module and tell `observer`
+/// about each object. An error names the object that was not created.
+fn start_module(context: &RouteContext<'_>, modules: &[Module<'_>], root: &Module<'_>) -> String {
+    let owner_of = |provider: &ProviderConstructionStep| {
+        let class = context
+            .checked
+            .classes
+            .iter()
+            .find(|class| class.name == provider.implementation.declaration())
+            .map(|class| class.span);
+        let controls =
+            |module: &&Module<'_>| class.is_some_and(|class| module.controllers.contains(&class));
+        match modules.iter().find(controls) {
+            Some(module) => (Some(module), "Controller"),
+            None => (
+                modules.iter().find(|module| module.has(provider)),
+                "Provider",
+            ),
+        }
+    };
+    let objects: Vec<_> = context
+        .steps
+        .iter()
+        .filter(|step| step.scope == ProviderScope::Application)
+        .map(|step| (step, owner_of(step)))
+        .collect();
+    // The objects of the modules that this one does not import exist too.
+    let mut order = import_order(modules, root);
+    for (_, (owner, _)) in &objects {
+        if let Some(owner) = owner {
+            for at in import_order(modules, owner) {
+                if !order.contains(&at) {
+                    order.push(at);
+                }
+            }
+        }
+    }
+    let event = |kind: &str, name: &str, module: Option<&Module<'_>>| {
+        format!(
+            "HTTPModuleEvent(HTTPModuleEventKind.{kind}, {}, {}, {})",
+            zirk_string_literal(zirk_ast::declared_name(name)),
+            zirk_string_literal(
+                module.map_or("", |module| zirk_ast::declared_name(&module.class.name))
+            ),
+            module.is_some_and(|module| module.global)
+        )
+    };
+    let announced: String = order
+        .iter()
+        .filter_map(|at| modules.iter().find(|module| module.class.span == *at))
+        .map(|module| {
+            format!(
+                "modules.add({}); ",
+                event("Module", &module.class.name, Some(module))
+            )
+        })
+        .collect();
+    let created: String = objects
+        .iter()
+        .map(|(step, (owner, kind))| {
+            let name = context
+                .value_types
+                .get(step.implementation.stable_id())
+                .map_or(step.implementation.declaration(), String::as_str);
+            let before = owner.map_or(0, |owner| {
+                order
+                    .iter()
+                    .position(|at| *at == owner.class.span)
+                    .map_or(0, |position| position + 1)
+            });
+            format!(
+                "objects.add({}); before.add({before}); ",
+                event(kind, name, *owner)
+            )
+        })
+        .collect();
+    let create = context.application.as_ref().map_or_else(String::new, |scope| {
+        format!(
+            "mut application: {}; try {{ application = {}(start); }} catch Throwable(error) {{ throw start.failed(error); }} ",
+            scope.type_name, scope.create_name
+        )
+    });
+    format!(
+        "mut modules: List<HTTPModuleEvent> = List(); {announced}mut objects: List<HTTPModuleEvent> = List(); mut before: List<UInt64> = List(); {created}mut start: HTTPModuleStart = HTTPModuleStart.of(observer, modules, objects, before); {create}start.finish(); "
+    )
+}
+
+/// A module and every module it imports, once each, after the ones it imports.
+fn import_order(modules: &[Module<'_>], root: &Module<'_>) -> Vec<Span> {
+    let mut order = Vec::new();
+    let mut seen = HashSet::new();
+    let mut pending = vec![(root.class.span, false)];
+    while let Some((at, imported)) = pending.pop() {
+        if imported {
+            order.push(at);
+        } else if seen.insert(at) {
+            pending.push((at, true));
+            if let Some(module) = modules.iter().find(|module| module.class.span == at) {
+                pending.extend(module.imports.iter().rev().map(|&import| (import, false)));
+            }
+        }
+    }
+    order
 }
 
 /// The expression that creates the step of an injected class, or `None` when
@@ -1019,6 +1151,7 @@ fn resolve_modules<'a>(
             providers,
             exports,
             exported_modules,
+            global: is_global_module(record),
         });
     }
     if failures.is_empty() {

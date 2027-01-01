@@ -366,10 +366,12 @@ fn format_time(nanos: i64) -> String {
 /// to the UTC civil time — the same value `now_utc` reports.
 #[cfg(unix)]
 fn local_civil_now() -> (i64, i64) {
-    unsafe extern "C" {
-        fn time(t: *mut i64) -> i64;
-    }
-    local_civil_at(unsafe { time(std::ptr::null_mut()) }).unwrap_or_else(utc_civil_now)
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    local_civil_at(now.as_secs() as i64).map_or_else(utc_civil_now, |(days, nanos)| {
+        (days, nanos + i64::from(now.subsec_nanos()))
+    })
 }
 
 /// The host's local civil time at a Unix time in seconds.

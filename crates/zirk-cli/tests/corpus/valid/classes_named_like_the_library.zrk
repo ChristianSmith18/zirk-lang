@@ -1,0 +1,33 @@
+// A program can use for its own classes names that the library uses inside,
+// or that name a type or a member of the language there.
+import { stdout } from std.io;
+import { Clock } from std.time;
+import { FS } from std.fs;
+import { HTTPRouter } from std.http;
+
+class Timer {
+    construct(public laps: Int32) { }
+
+    static sleep(laps: Int32): Timer { return Timer(laps); }
+}
+
+class File {
+    construct(public name: String) { }
+}
+
+class Directory {
+    construct(public file: File) { }
+}
+
+class Class {
+    construct(public students: Int32) { }
+}
+
+fn main(): Void {
+    stdout.println(Timer.sleep(3).laps);
+    stdout.println(Clock.monotonic.measure((): Int32 => 1).value);
+    stdout.println(Directory(File("notes")).file.name);
+    inmut class_of: Class = Class(12);
+    stdout.println(class_of.students);
+}
+main();

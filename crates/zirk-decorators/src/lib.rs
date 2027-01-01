@@ -23,8 +23,9 @@ pub use framework_metadata::{
     ProviderDescriptor, ProviderGraphError, ProviderGraphOverlay, ProviderOverlayError,
     ProviderPlan, ProviderQualifier, ProviderScope, ProviderToken, ResolvedProviderDependency,
     RouteDescriptor, RouteParameterBinding, RouteParameterDescriptor, RouteValidator,
-    framework_metadata_record_schema, framework_metadata_schema_record_type, parse_route_validator,
-    resolve_provider_graph, resolve_provider_graph_with_overlay,
+    framework_metadata_record_fields, framework_metadata_record_schema,
+    framework_metadata_schema_record_type, parse_route_validator, resolve_provider_graph,
+    resolve_provider_graph_with_overlay,
 };
 
 use std::collections::{HashMap, HashSet};
@@ -7394,57 +7395,7 @@ fn decode_framework_metadata_emission(
             ),
         ));
     };
-    let fields_for_schema: (&str, &[&str]) = match schema.as_str() {
-        "route" => (
-            "RouteDescriptor",
-            &["method", "path", "handler", "response_type", "media_types"],
-        ),
-        "route_parameter" => (
-            "RouteParameterDescriptor",
-            &[
-                "parameter",
-                "position",
-                "label",
-                "type_name",
-                "binding",
-                "key",
-                "validators",
-            ],
-        ),
-        "route_error" => (
-            "RouteErrorDescriptor",
-            &["error_type", "status", "public_message"],
-        ),
-        "route_step" => (
-            "RouteStepDescriptor",
-            &["handler", "step", "stage", "order"],
-        ),
-        "route_group" => (
-            "RouteGroupDescriptor",
-            &["controllers", "imports", "providers", "exports"],
-        ),
-        "provider" => (
-            "ProviderDescriptor",
-            &[
-                "token",
-                "qualifier",
-                "implementation",
-                "factory",
-                "scope",
-                "dependencies",
-            ],
-        ),
-        "component" => (
-            "ComponentDescriptor",
-            &["component", "template_input", "bindings"],
-        ),
-        "persistence" => (
-            "PersistenceDescriptor",
-            &["entity", "table", "fields", "constraints"],
-        ),
-        _ => ("", &[]),
-    };
-    if fields_for_schema.0.is_empty() || type_name != fields_for_schema.0 {
+    if framework_metadata_schema_record_type(schema) != Some(type_name.as_str()) {
         return Err(source_error(
             sources,
             Code::new("E0497"),
@@ -7542,11 +7493,6 @@ fn decode_framework_metadata_emission(
         .map(|(name, _)| name.as_str())
         .collect::<std::collections::HashSet<_>>();
     if actual_fields.len() != fields.len()
-        || actual_fields.len() != fields_for_schema.1.len()
-        || fields_for_schema
-            .1
-            .iter()
-            .any(|field| !actual_fields.contains(field))
         || fields
             .iter()
             .any(|(_, value)| compile_time_input_expression(value, intrinsic.span).is_none())
@@ -7710,7 +7656,8 @@ fn typed_record_matches_closed_schema(record: &CompileTimeInput, expected_type: 
     if type_name != expected_type {
         return false;
     }
-    let Some(expected_fields) = framework_metadata_record_schema(expected_type) else {
+    let Some(expected_fields) = framework_metadata_record_fields(expected_type, field_types.len())
+    else {
         return false;
     };
     if field_types.len() != expected_fields.len() || fields.len() != expected_fields.len() {

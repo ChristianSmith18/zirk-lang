@@ -2186,7 +2186,7 @@ fn check_generated_provider_factories(
     }
 
     let generated_file_name = Path::new(sources.entry().name())
-        .with_file_name(".zirk-framework-di.generated.zrk")
+        .with_file_name(zirk_sema::GENERATED_APPLICATION_FILE)
         .to_string_lossy()
         .into_owned();
     match append_provider_scope_containers(
@@ -2653,7 +2653,12 @@ fn append_provider_scope_containers(
         }
         application_create_name = Some(create_name.clone());
         source.push_str(&format!(
-            "fn {create_name}(): {application_type}{throws} {{\n"
+            "fn {create_name}({}): {application_type}{throws} {{\n",
+            if serves_modules {
+                "start: HTTPModuleStart"
+            } else {
+                ""
+            }
         ));
         let mut constructed = std::collections::HashMap::<String, String>::new();
         for (step_position, step) in application_steps.iter().enumerate() {
@@ -2675,6 +2680,9 @@ fn append_provider_scope_containers(
             })?;
             let local = format!("provider_value_{index}");
             let provider_type = &value_types[step.implementation.stable_id()];
+            if serves_modules {
+                source.push_str(&format!("        start.creating({step_position});\n"));
+            }
             construct_scoped_provider(
                 source,
                 &local,
@@ -2683,6 +2691,9 @@ fn append_provider_scope_containers(
                 factory_effects.get(step.implementation.stable_id()),
                 &open_resources(&application_steps[..step_position], &constructed),
             );
+            if serves_modules {
+                source.push_str("        start.created();\n");
+            }
             constructed.insert(step.implementation.stable_id().to_owned(), local);
         }
         let values = application_steps

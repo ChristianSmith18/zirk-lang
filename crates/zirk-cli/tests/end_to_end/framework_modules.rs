@@ -5,14 +5,14 @@ use super::*;
 use std::net::SocketAddr;
 
 const FRAMEWORK: &str = r#"
-import { HTTPModule, HTTPNext, HTTPRequest, HTTPResponder, HTTPResponse, HTTPRouter, HTTPRouteStep, HTTPServer } from std.http;
+import { HTTPModule, HTTPModuleEvent, HTTPModuleEventKind, HTTPNext, HTTPRequest, HTTPResponder, HTTPResponse, HTTPRouter, HTTPRouteStep, HTTPServer } from std.http;
 import { stdout } from std.io;
 
 class RouteDescriptor { construct(public method: String, public path: String, public handler: String, public response_type: String, public media_types: String) {} }
 class RouteParameterDescriptor { construct(public parameter: String, public position: String, public label: String, public type_name: String, public binding: String, public key: String, public validators: Array<String>) {} }
 class ProviderDescriptor { construct(public token: String, public qualifier: String, public implementation: String, public factory: String, public scope: String, public dependencies: Array<String>) {} }
 class RouteStepDescriptor { construct(public handler: String, public step: String, public stage: String, public order: Int32) {} }
-class RouteGroupDescriptor { construct(public controllers: Array<String>, public imports: Array<String>, public providers: Array<String>, public exports: Array<String>) {} }
+class RouteGroupDescriptor { construct(public controllers: Array<String>, public imports: Array<String>, public providers: Array<String>, public exports: Array<String>, public global: Boolean = false) {} }
 
 share class Refused implements Throwable, HTTPResponder {
     construct() {}
@@ -57,7 +57,7 @@ share fn dec Controller(prefix: String) { class(target) { match target.transform
     }
     builder.emit_metadata("provider", ProviderDescriptor(target.name, "", target.name, "", "request", needs));
 } _ => {} } } }
-share fn dec Module(controllers: Array<Class<Controlled>>, imports: Array<Class<Controlled>>, providers: Array<Class<Object>>, exports: Array<Class<Object>>) { class(target) { match target.transform { Augment(builder) => {
+share fn dec Module(controllers: Array<Class<Controlled>>, imports: Array<Class<Controlled>>, providers: Array<Class<Object>>, exports: Array<Class<Object>>, global: Boolean = false) { class(target) { match target.transform { Augment(builder) => {
     mut own: Array<String> = [];
     for controller in controllers { own = [...own, controller.name]; }
     mut others: Array<String> = [];
@@ -66,7 +66,7 @@ share fn dec Module(controllers: Array<Class<Controlled>>, imports: Array<Class<
     for provider in providers { owned = [...owned, provider.name]; }
     mut offered: Array<String> = [];
     for offer in exports { offered = [...offered, offer.name]; }
-    builder.emit_metadata("route_group", RouteGroupDescriptor(own, others, owned, offered));
+    builder.emit_metadata("route_group", RouteGroupDescriptor(own, others, owned, offered, global));
 } _ => {} } } }
 
 share class App {
@@ -78,6 +78,17 @@ share class App {
         _ = this.router.register_route_table(application.routes());
     }
     static create<T>(module: Class<T>): App throws Throwable { return App(HTTPModule.create(module)); }
+    static create_loudly<T>(module: Class<T>): App throws Throwable {
+        return App(HTTPModule.create(module, (event: HTTPModuleEvent): Void => {
+            inmut kind = match event.kind { HTTPModuleEventKind.Module => "module "; HTTPModuleEventKind.Provider => "provider "; HTTPModuleEventKind.Controller => "controller "; };
+            mut text = kind + event.name;
+            if event.kind != HTTPModuleEventKind.Module { text += " of " + event.module; }
+            if event.global { text += " global"; }
+            inmut elapsed = event.elapsed;
+            if elapsed != null { text += elapsed >= 0ms && elapsed < 1m ? " done" : " wrong time"; }
+            stdout.println(text);
+        }));
+    }
     everywhere<S>(step: Class<S>): App throws Throwable {
         _ = this.router.add_step(this.application.step(step));
         return this;
@@ -141,23 +152,13 @@ share class NoModule { construct() {} }
 
 fn main(): Void {
     try { _ = App.create(NoModule); } catch Throwable(error) { stdout.println(error.message()); }
-    try { App.create(AppModule).listen("ADDRESS", REQUESTS); } catch Throwable(_) { stdout.println("not started"); }
+    try { inmut app: App = App.create_loudly(AppModule); app.listen("ADDRESS", REQUESTS); } catch Throwable(_) { stdout.println("not started"); }
 }
 main();
 "#;
 
-/// Runs the application for these requests, one after the other. Returns what
-/// it printed and the status and the body of each answer.
-fn serve(
-    name: &str,
-    application: &str,
-    requests: &[(&str, &str, &str)],
-) -> (String, Vec<(u16, String)>) {
-    let reserved = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = reserved.local_addr().unwrap();
-    drop(reserved);
+fn write_project(name: &str, application: &str, address: &str, requests: usize) -> PathBuf {
     let project = workspace(&format!("framework_modules_{name}"));
-    let home = workspace(&format!("framework_modules_{name}_home"));
     std::fs::create_dir_all(project.join("src")).unwrap();
     std::fs::write(
         project.join(".zkinit"),
@@ -170,10 +171,42 @@ fn serve(
     std::fs::write(
         project.join("src/main.zrk"),
         application
-            .replace("REQUESTS", &requests.len().to_string())
-            .replace("ADDRESS", &address.to_string()),
+            .replace("REQUESTS", &requests.to_string())
+            .replace("ADDRESS", address),
     )
     .unwrap();
+    project
+}
+
+/// The errors of an application that must not compile.
+fn refused(name: &str, application: &str) -> String {
+    let project = write_project(name, application, "127.0.0.1:1", 0);
+    std::fs::write(
+        project.join(".zkinit"),
+        "project {\n    name: \"framework.modules.fixture\";\n    version: \"0.1.0\";\n    type: application;\n    entry: \"src/main.zrk\";\n}\n",
+    )
+    .unwrap();
+    let output = TestCommand::new(compiler())
+        .args(["check", "."])
+        .current_dir(&project)
+        .output()
+        .unwrap();
+    assert!(!output.status.success(), "the application compiled");
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+/// Runs the application for these requests, one after the other. Returns what
+/// it printed and the status and the body of each answer.
+fn serve(
+    name: &str,
+    application: &str,
+    requests: &[(&str, &str, &str)],
+) -> (String, Vec<(u16, String)>) {
+    let reserved = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = reserved.local_addr().unwrap();
+    drop(reserved);
+    let project = write_project(name, application, &address.to_string(), requests.len());
+    let home = workspace(&format!("framework_modules_{name}_home"));
     seed_exact_test_consent(&project, &home);
     let mut child = TestCommand::new(compiler())
         .args(["run", "."])
@@ -270,7 +303,20 @@ fn a_module_serves_guarded_routes_and_checks_the_body() {
         ("/hidden/", "", ""),
     ];
     let (printed, answers) = serve("guards", APPLICATION, &requests);
-    assert_eq!(printed, "the class is not a module of this program\n");
+    // Each module follows the ones it imports. `Hidden` is in none.
+    assert_eq!(
+        printed,
+        "the class is not a module of this program\n\
+         module KeysModule\n\
+         provider Keys of KeysModule\n\
+         provider Keys of KeysModule done\n\
+         provider KeyGuard of KeysModule\n\
+         provider KeyGuard of KeysModule done\n\
+         module ItemsModule\n\
+         provider Marker of ItemsModule\n\
+         provider Marker of ItemsModule done\n\
+         module AppModule\n"
+    );
     let expected = [
         (200, "item 7"),
         (403, "refused"),
@@ -406,4 +452,104 @@ fn steps_of_the_application_share_the_objects_of_the_request() {
         "`Outside` is not a step that `AppModule` has in its `providers` or receives from the modules it imports\n\
          open\nclose ada\nopen\nclose nobody\nopen\nclose bob\nopen\nclose eve\n"
     );
+}
+
+/// `Data` is global: `Users` receives its database without importing it, and
+/// `Local` replaces the clock for itself.
+const GLOBAL: &str = r#"
+import { App, Controlled, Controller, Get, Injectable, Module } from "./framework";
+import { stdout } from std.io;
+
+share contract Clocked { now(): String; }
+@Injectable() share class RealClock implements Clocked { construct() {} now(): String { return "real"; } }
+@Injectable() share class FixedClock implements Clocked { construct() {} now(): String { return "fixed"; } }
+@Injectable() share class Database { construct() {} find(): String { return "row"; } }
+@Injectable() share class Secret { construct() {} }
+@Module([], [], [Database, RealClock, Secret], [Database, RealClock], global: true) share class DataModule implements Controlled { construct() {} }
+
+@Injectable() share class Users { construct(private database: Database, private clock: Clocked) {} show(): String { return this.database.find() + " " + this.clock.now(); } }
+@Controller("/users") share class UsersController implements Controlled { construct(private users: Users) {} @Get("/one") one(): String { return this.users.show(); } }
+@Module([UsersController], [], [Users], []) share class UsersModule implements Controlled { construct() {} }
+
+@Controller("/local") share class LocalController implements Controlled { construct(private clock: Clocked) {} @Get("/one") one(): String { return this.clock.now(); } }
+@Module([LocalController], [], [FixedClock], []) share class LocalModule implements Controlled { construct() {} }
+@Module([], [DataModule, UsersModule, LocalModule], [], []) share class AppModule implements Controlled { construct() {} }
+
+fn main(): Void {
+    try { App.create_loudly(AppModule).listen("ADDRESS", REQUESTS); }
+    catch Throwable(error) { stdout.println(error.message() + " | " + error.code()); }
+}
+main();
+"#;
+
+#[test]
+fn a_global_module_offers_its_exports_to_every_module() {
+    let requests = [("/users/one", "", ""), ("/local/one", "", "")];
+    let (printed, answers) = serve("global", GLOBAL, &requests);
+    assert_eq!(answers[0], (200, "row real".to_owned()));
+    assert_eq!(answers[1], (200, "fixed".to_owned()));
+    let position = |line: &str| {
+        printed
+            .lines()
+            .position(|printed| printed == line)
+            .unwrap_or_else(|| panic!("`{line}` is missing in {printed}"))
+    };
+    let order = [
+        "module DataModule global",
+        "provider Database of DataModule global",
+        "provider Database of DataModule global done",
+        "module UsersModule",
+        "provider Users of UsersModule",
+        "provider Users of UsersModule done",
+    ];
+    assert!(order.map(position).is_sorted(), "{printed}");
+    assert!(
+        !printed.contains("Controller"),
+        "each request creates them: {printed}"
+    );
+}
+
+#[test]
+fn an_object_that_cannot_be_created_is_named_with_its_module() {
+    let application = GLOBAL.replace(
+        "class Users { construct(private database: Database, private clock: Clocked) {}",
+        "class Users { construct(private database: Database, private clock: Clocked) throws InvalidArgumentError { throw InvalidArgumentError(\"no users\"); }",
+    );
+    assert_ne!(application, GLOBAL);
+    let (printed, _) = serve("unborn", &application, &[]);
+    assert!(
+        printed.ends_with(
+            "provider Users of UsersModule\ncould not create `Users` of `UsersModule`: no users | E_INVALID_ARGUMENT\n"
+        ),
+        "{printed}"
+    );
+}
+
+#[test]
+fn a_module_that_is_not_global_or_not_imported_offers_nothing() {
+    for (from, to) in [
+        (", global: true)", ")"),
+        (
+            "[DataModule, UsersModule, LocalModule]",
+            "[UsersModule, LocalModule]",
+        ),
+    ] {
+        let application = GLOBAL.replace(from, to);
+        assert_ne!(application, GLOBAL);
+        let error = refused("private", &application);
+        assert!(error.contains("`Users` has no provider"), "{error}");
+    }
+    let secret = GLOBAL.replace("private database: Database", "private database: Secret");
+    let error = refused("secret", &secret.replace("this.database.find()", "\"\""));
+    assert!(error.contains("Secret"), "{error}");
+}
+
+#[test]
+fn a_provider_that_is_not_shared_is_reported_at_its_class() {
+    let application = GLOBAL.replace("share class Secret", "class Secret");
+    assert_ne!(application, GLOBAL);
+    let error = refused("unshared", &application);
+    assert!(error.contains("class `Secret` must be `share`"), "{error}");
+    assert!(error.contains("main.zrk"), "{error}");
+    assert!(!error.contains("generated"), "{error}");
 }

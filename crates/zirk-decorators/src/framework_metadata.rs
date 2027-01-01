@@ -9,6 +9,19 @@ use std::collections::BTreeMap;
 
 pub const FRAMEWORK_METADATA_SCHEMA_VERSION: u16 = 1;
 
+/// The fields that a record of this many can have: all of the schema, or all
+/// but the last one where that one is optional.
+pub fn framework_metadata_record_fields(
+    type_name: &str,
+    count: usize,
+) -> Option<&'static [(&'static str, &'static str)]> {
+    let fields = framework_metadata_record_schema(type_name)?;
+    if type_name == "RouteGroupDescriptor" && count + 1 == fields.len() {
+        return Some(&fields[..count]);
+    }
+    Some(fields)
+}
+
 /// Closed source-level record contracts accepted by framework metadata
 /// emission. The field spellings are captured from each materialized record's
 /// IR layout and checked before the record can enter a compiler graph.
@@ -49,6 +62,7 @@ pub fn framework_metadata_record_schema(
             ("imports", "Array<String>"),
             ("providers", "Array<String>"),
             ("exports", "Array<String>"),
+            ("global", "Boolean"),
         ],
         "ProviderDescriptor" => &[
             ("token", "String"),
