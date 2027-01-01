@@ -10,11 +10,16 @@ use std::time::{Duration, SystemTime};
 use crate::http_values::Url;
 use zeroize::{Zeroize, Zeroizing};
 
+mod date;
 mod document;
 pub use document::{CookieFields, CookieMetadata, serialize_set_cookie};
 
 const MAX_COOKIES: usize = 3000;
 const MAX_COOKIES_PER_DOMAIN: usize = 50;
+/// One site can spread cookies over many host names, so it has its own share
+/// of the jar and is evicted from first.
+const MAX_COOKIES_PER_SITE: usize = 300;
+const MAX_SITE_BYTES: usize = 256 * 1024;
 const MAX_SET_COOKIE_BYTES: usize = 8192;
 const MAX_COOKIE_PAIR_BYTES: usize = 4096;
 const MAX_COOKIE_ATTRIBUTE_VALUE_BYTES: usize = 1024;
@@ -48,6 +53,8 @@ struct Cookie {
     name: String,
     value: String,
     domain: String,
+    /// The registrable domain of `domain`, which quotas are counted by.
+    site: String,
     path: String,
     host_only: bool,
     secure: bool,
@@ -80,8 +87,13 @@ impl fmt::Debug for Cookie {
 }
 
 impl Cookie {
-    fn key_matches(&self, name: &str, domain: &str, path: &str) -> bool {
-        self.name == name && self.domain == domain && self.path == path
+    /// A host-only cookie and a domain cookie are different cookies even when
+    /// their domain is the same text, so a subdomain cannot replace the former.
+    fn key_matches(&self, name: &str, domain: &str, host_only: bool, path: &str) -> bool {
+        self.name == name
+            && self.domain == domain
+            && self.host_only == host_only
+            && self.path == path
     }
 
     fn encoded_size(&self) -> usize {
@@ -89,6 +101,7 @@ impl Cookie {
             .len()
             .saturating_add(self.value.len())
             .saturating_add(self.domain.len())
+            .saturating_add(self.site.len())
             .saturating_add(self.path.len())
             .saturating_add(96)
     }
@@ -271,9 +284,7 @@ impl CookieJar {
                     }
                 }
                 "expires" => {
-                    if let Some(parsed) =
-                        attribute_value.and_then(|value| httpdate::parse_http_date(value).ok())
-                    {
+                    if let Some(parsed) = attribute_value.and_then(date::parse_cookie_date) {
                         expires = Some(parsed);
                     }
                 }
@@ -332,7 +343,7 @@ impl CookieJar {
         }
         if let Some(max_age) = max_age {
             if max_age <= 0 {
-                self.remove_key(name, &domain, &path);
+                self.remove_key(name, &domain, host_only, &path);
                 return Ok(());
             }
             expires = Some(
@@ -347,14 +358,14 @@ impl CookieJar {
             expires = Some(maximum_deadline);
         }
         if expires.is_some_and(|deadline| deadline <= now) {
-            self.remove_key(name, &domain, &path);
+            self.remove_key(name, &domain, host_only, &path);
             return Ok(());
         }
 
         let existing = self
             .cookies
             .iter()
-            .position(|cookie| cookie.key_matches(name, &domain, &path));
+            .position(|cookie| cookie.key_matches(name, &domain, host_only, &path));
         let creation = if let Some(index) = existing {
             self.cookies[index].creation
         } else {
@@ -363,6 +374,7 @@ impl CookieJar {
         let cookie = Cookie {
             name: name.to_owned(),
             value: value.to_owned(),
+            site: registrable_domain(&domain),
             domain,
             path,
             host_only,
@@ -381,26 +393,35 @@ impl CookieJar {
             let old = self.cookies.remove(index);
             self.bytes = self.bytes.saturating_sub(old.encoded_size());
         }
-        while self.cookies.len() >= MAX_COOKIES
-            || self.bytes.saturating_add(size) > MAX_JAR_BYTES
-            || self
-                .cookies
-                .iter()
-                .filter(|existing| existing.domain == cookie.domain)
-                .count()
-                >= MAX_COOKIES_PER_DOMAIN
-        {
-            let domain_is_full = self
-                .cookies
-                .iter()
-                .filter(|existing| existing.domain == cookie.domain)
-                .count()
-                >= MAX_COOKIES_PER_DOMAIN;
+        loop {
+            let in_domain = |existing: &Cookie| existing.domain == cookie.domain;
+            let in_site = |existing: &Cookie| existing.site == cookie.site;
+            let (mut domain_count, mut site_count, mut site_bytes) = (0, 0, size);
+            for existing in &self.cookies {
+                domain_count += usize::from(in_domain(existing));
+                if in_site(existing) {
+                    site_count += 1;
+                    site_bytes = site_bytes.saturating_add(existing.encoded_size());
+                }
+            }
+            let domain_is_full = domain_count >= MAX_COOKIES_PER_DOMAIN;
+            let site_is_full = site_count >= MAX_COOKIES_PER_SITE || site_bytes > MAX_SITE_BYTES;
+            let jar_is_full = self.cookies.len() >= MAX_COOKIES
+                || self.bytes.saturating_add(size) > MAX_JAR_BYTES;
+            if !(domain_is_full || site_is_full || jar_is_full) {
+                break;
+            }
             let candidate = self
                 .cookies
                 .iter()
                 .enumerate()
-                .filter(|(_, existing)| !domain_is_full || existing.domain == cookie.domain)
+                .filter(|(_, existing)| {
+                    if domain_is_full {
+                        in_domain(existing)
+                    } else {
+                        !site_is_full || in_site(existing)
+                    }
+                })
                 .min_by_key(|(_, existing)| (existing.secure, existing.last_access))
                 .map(|(index, _)| index);
             let Some(index) = candidate else {
@@ -508,11 +529,11 @@ impl CookieJar {
         }
     }
 
-    fn remove_key(&mut self, name: &str, domain: &str, path: &str) {
+    fn remove_key(&mut self, name: &str, domain: &str, host_only: bool, path: &str) {
         if let Some(index) = self
             .cookies
             .iter()
-            .position(|cookie| cookie.key_matches(name, domain, path))
+            .position(|cookie| cookie.key_matches(name, domain, host_only, path))
         {
             let removed = self.cookies.remove(index);
             self.bytes = self.bytes.saturating_sub(removed.encoded_size());
@@ -626,14 +647,18 @@ fn path_matches(request_path: &str, cookie_path: &str) -> bool {
 
 fn schemeful_site(url: &Url) -> (String, String) {
     let host = url.host().to_ascii_lowercase();
-    let site = if host.parse::<std::net::IpAddr>().is_ok() || host == "localhost" {
-        host
-    } else {
-        psl2::lookup(&host)
-            .and_then(|domain| domain.registrable_domain().map(str::to_owned))
-            .unwrap_or(host)
-    };
-    (url.scheme().to_owned(), site)
+    (url.scheme().to_owned(), registrable_domain(&host))
+}
+
+/// The registrable domain of a lowercase host, or the host itself when it has
+/// none.
+fn registrable_domain(host: &str) -> String {
+    if host.parse::<std::net::IpAddr>().is_ok() || host == "localhost" {
+        return host.to_owned();
+    }
+    psl2::lookup(host)
+        .and_then(|domain| domain.registrable_domain().map(str::to_owned))
+        .unwrap_or_else(|| host.to_owned())
 }
 
 #[cfg(test)]
@@ -1120,5 +1145,99 @@ mod tests {
         assert!(!format!("{jar:?}").contains("private-session-token"));
         assert!(!format!("{header:?}").contains("private-session-token"));
         assert_eq!(header.as_str(), "session=private-session-token");
+    }
+
+    fn sent_to(jar: &mut CookieJar, at: &str, now: SystemTime) -> String {
+        let at = url(at);
+        jar.cookie_header(&at, Some(&at), true, true, now)
+            .map(|header| header.as_str().to_owned())
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn a_subdomain_cannot_replace_or_delete_a_host_only_cookie() {
+        let mut jar = CookieJar::new();
+        let now = SystemTime::now();
+        let parent = url("https://example.com/");
+        let child = url("https://sub.example.com/");
+        jar.store_set_cookie(&parent, b"sid=good; Path=/; Secure", now)
+            .unwrap();
+        for attack in [
+            &b"sid=other; Domain=example.com; Path=/; Secure"[..],
+            b"sid=x; Domain=example.com; Path=/; Secure; Max-Age=0",
+        ] {
+            jar.store_set_cookie(&child, attack, now).unwrap();
+            assert!(sent_to(&mut jar, "https://example.com/", now).contains("sid=good"));
+        }
+        jar.store_set_cookie(
+            &child,
+            b"sid=other; Domain=example.com; Path=/; Secure",
+            now,
+        )
+        .unwrap();
+        let document = jar.export(true, now);
+        assert_eq!(CookieJar::new().import(&document, now), Ok(2));
+        assert!(jar.remove("example.com", "sid", "/"));
+        assert!(jar.is_empty());
+    }
+
+    #[test]
+    fn one_site_does_not_evict_the_cookies_of_another() {
+        let mut jar = CookieJar::new();
+        let now = SystemTime::now();
+        jar.store_set_cookie(
+            &url("https://bank.example.org/"),
+            b"sid=good; Path=/; Secure",
+            now,
+        )
+        .unwrap();
+        let large = "v".repeat(4000);
+        for host in 0..80 {
+            for index in 0..50 {
+                let value = if host % 2 == 0 { "v" } else { &large };
+                jar.store_set_cookie(
+                    &url(&format!("https://h{host}.other.com/")),
+                    format!("c{index}={value}; Path=/; Secure").as_bytes(),
+                    now,
+                )
+                .unwrap();
+            }
+        }
+        assert!(jar.len() <= MAX_COOKIES_PER_SITE + 1);
+        assert!(jar.bytes <= MAX_SITE_BYTES + 1024);
+        assert_eq!(
+            sent_to(&mut jar, "https://bank.example.org/", now),
+            "sid=good"
+        );
+    }
+
+    #[test]
+    fn a_hyphenated_expiry_deletes_the_cookie() {
+        let mut jar = CookieJar::new();
+        let now = SystemTime::now();
+        let site = url("https://example.com/");
+        jar.store_set_cookie(&site, b"sid=old; Path=/", now)
+            .unwrap();
+        jar.store_set_cookie(
+            &site,
+            b"sid=old; Path=/; Expires=Thu, 01-Jan-1970 00:00:10 GMT",
+            now,
+        )
+        .unwrap();
+        assert!(jar.is_empty());
+    }
+
+    #[test]
+    fn a_jar_with_a_semicolon_in_a_default_path_can_be_imported() {
+        let mut jar = CookieJar::new();
+        let now = SystemTime::now();
+        let page = "https://example.com/a;b/c";
+        jar.store_set_cookie(&url(page), b"s=1; Max-Age=600", now)
+            .unwrap();
+        let document = jar.export(true, now);
+        let mut restored = CookieJar::new();
+        assert_eq!(restored.import(&document, now), Ok(1));
+        assert_eq!(sent_to(&mut restored, page, now), "s=1");
+        assert_eq!(sent_to(&mut restored, "https://example.com/", now), "");
     }
 }

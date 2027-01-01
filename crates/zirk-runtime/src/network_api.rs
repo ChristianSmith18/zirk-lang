@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use crate::local_transport::{LocalListener, LocalStream, StaleEndpointPolicy};
@@ -21,14 +21,14 @@ mod ops;
 
 const MAX_NETWORK_HANDLES: usize = 1_024;
 static NEXT_HANDLE: AtomicU64 = AtomicU64::new(1);
-static STREAMS: OnceLock<Mutex<HashMap<u64, OwnedTcpStream>>> = OnceLock::new();
-static TLS_STREAMS: OnceLock<Mutex<HashMap<u64, OwnedTlsStream>>> = OnceLock::new();
-static TLS_LISTENERS: OnceLock<Mutex<HashMap<u64, OwnedTlsListener>>> = OnceLock::new();
-static TLS_SERVER_STREAMS: OnceLock<Mutex<HashMap<u64, OwnedTlsStream>>> = OnceLock::new();
-static LISTENERS: OnceLock<Mutex<HashMap<u64, OwnedTcpListener>>> = OnceLock::new();
-static UDP_SOCKETS: OnceLock<Mutex<HashMap<u64, OwnedUdpSocket>>> = OnceLock::new();
-static LOCAL_STREAMS: OnceLock<Mutex<HashMap<u64, OwnedLocalStream>>> = OnceLock::new();
-static LOCAL_LISTENERS: OnceLock<Mutex<HashMap<u64, OwnedLocalListener>>> = OnceLock::new();
+static STREAMS: OnceLock<Registry<OwnedTcpStream>> = OnceLock::new();
+static TLS_STREAMS: OnceLock<Registry<OwnedTlsStream>> = OnceLock::new();
+static TLS_LISTENERS: OnceLock<Registry<OwnedTlsListener>> = OnceLock::new();
+static TLS_SERVER_STREAMS: OnceLock<Registry<OwnedTlsStream>> = OnceLock::new();
+static LISTENERS: OnceLock<Registry<OwnedTcpListener>> = OnceLock::new();
+static UDP_SOCKETS: OnceLock<Registry<OwnedUdpSocket>> = OnceLock::new();
+static LOCAL_STREAMS: OnceLock<Registry<OwnedLocalStream>> = OnceLock::new();
+static LOCAL_LISTENERS: OnceLock<Registry<OwnedLocalListener>> = OnceLock::new();
 
 fn network_connect_grant(
     endpoint: &str,
@@ -150,49 +150,90 @@ struct OwnedTlsListener {
     listener: Option<TlsListener>,
 }
 
-fn streams() -> &'static Mutex<HashMap<u64, OwnedTcpStream>> {
-    STREAMS.get_or_init(|| Mutex::new(HashMap::new()))
+/// The open handles of one kind.
+struct Registry<T> {
+    handles: Mutex<HashMap<u64, T>>,
+    /// Handles taken out while an operation uses them.
+    in_use: AtomicUsize,
 }
 
-fn tls_streams() -> &'static Mutex<HashMap<u64, OwnedTlsStream>> {
-    TLS_STREAMS.get_or_init(|| Mutex::new(HashMap::new()))
+impl<T> Default for Registry<T> {
+    fn default() -> Self {
+        Self {
+            handles: Mutex::default(),
+            in_use: AtomicUsize::new(0),
+        }
+    }
 }
 
-fn listeners() -> &'static Mutex<HashMap<u64, OwnedTcpListener>> {
-    LISTENERS.get_or_init(|| Mutex::new(HashMap::new()))
+impl<T> std::ops::Deref for Registry<T> {
+    type Target = Mutex<HashMap<u64, T>>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.handles
+    }
 }
 
-fn udp_sockets() -> &'static Mutex<HashMap<u64, OwnedUdpSocket>> {
-    UDP_SOCKETS.get_or_init(|| Mutex::new(HashMap::new()))
+impl<T> Registry<T> {
+    /// Counts a handle as open until the guard is dropped. Called with the
+    /// registry locked, so that no one sees a free place.
+    fn lend(&self) -> HandleInUse<'_> {
+        self.in_use.fetch_add(1, Ordering::Relaxed);
+        HandleInUse(&self.in_use)
+    }
 }
 
-fn local_streams() -> &'static Mutex<HashMap<u64, OwnedLocalStream>> {
-    LOCAL_STREAMS.get_or_init(|| Mutex::new(HashMap::new()))
+struct HandleInUse<'a>(&'a AtomicUsize);
+
+impl Drop for HandleInUse<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
-fn local_listeners() -> &'static Mutex<HashMap<u64, OwnedLocalListener>> {
-    LOCAL_LISTENERS.get_or_init(|| Mutex::new(HashMap::new()))
+fn streams() -> &'static Registry<OwnedTcpStream> {
+    STREAMS.get_or_init(Registry::default)
 }
 
-fn tls_listeners() -> &'static Mutex<HashMap<u64, OwnedTlsListener>> {
-    TLS_LISTENERS.get_or_init(|| Mutex::new(HashMap::new()))
+fn tls_streams() -> &'static Registry<OwnedTlsStream> {
+    TLS_STREAMS.get_or_init(Registry::default)
 }
 
-fn tls_server_streams() -> &'static Mutex<HashMap<u64, OwnedTlsStream>> {
-    TLS_SERVER_STREAMS.get_or_init(|| Mutex::new(HashMap::new()))
+fn listeners() -> &'static Registry<OwnedTcpListener> {
+    LISTENERS.get_or_init(Registry::default)
+}
+
+fn udp_sockets() -> &'static Registry<OwnedUdpSocket> {
+    UDP_SOCKETS.get_or_init(Registry::default)
+}
+
+fn local_streams() -> &'static Registry<OwnedLocalStream> {
+    LOCAL_STREAMS.get_or_init(Registry::default)
+}
+
+fn local_listeners() -> &'static Registry<OwnedLocalListener> {
+    LOCAL_LISTENERS.get_or_init(Registry::default)
+}
+
+fn tls_listeners() -> &'static Registry<OwnedTlsListener> {
+    TLS_LISTENERS.get_or_init(Registry::default)
+}
+
+fn tls_server_streams() -> &'static Registry<OwnedTlsStream> {
+    TLS_SERVER_STREAMS.get_or_init(Registry::default)
 }
 
 /// Publishes an owned network resource only while its registry is below the
 /// per-kind ceiling. On failure `value` is dropped by the caller's scope,
 /// closing any socket it owns instead of retaining an unbounded handle.
-fn insert_network_handle<T>(registry: &Mutex<HashMap<u64, T>>, handle: u64, value: T) -> bool {
-    let mut registry = registry
+fn insert_network_handle<T>(registry: &Registry<T>, handle: u64, value: T) -> bool {
+    let mut handles = registry
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if registry.len() >= MAX_NETWORK_HANDLES {
+    if handles.len() + registry.in_use.load(Ordering::Relaxed) >= MAX_NETWORK_HANDLES {
         return false;
     }
-    registry.insert(handle, value);
+    handles.insert(handle, value);
     true
 }
 
@@ -217,9 +258,12 @@ pub(crate) type Handles<T> = OnceLock<Mutex<HashMap<u64, T>>>;
 /// Removes the entries that `owned` accepts and returns them. It runs at the
 /// end of every task, so a table that nobody used costs nothing.
 pub(crate) fn take_owned<T>(handles: &Handles<T>, owned: impl Fn(&T) -> bool) -> Vec<T> {
-    let Some(handles) = handles.get() else {
-        return Vec::new();
-    };
+    handles
+        .get()
+        .map_or_else(Vec::new, |handles| take_from(handles, owned))
+}
+
+fn take_from<T>(handles: &Mutex<HashMap<u64, T>>, owned: impl Fn(&T) -> bool) -> Vec<T> {
     let mut handles = handles
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -229,8 +273,10 @@ pub(crate) fn take_owned<T>(handles: &Handles<T>, owned: impl Fn(&T) -> bool) ->
         .collect()
 }
 
-fn drop_owned<T>(handles: &Handles<T>, owned: impl Fn(&T) -> bool) {
-    drop(take_owned(handles, owned));
+fn drop_owned<T>(registry: &OnceLock<Registry<T>>, owned: impl Fn(&T) -> bool) {
+    if let Some(registry) = registry.get() {
+        drop(take_from(registry, owned));
+    }
 }
 
 fn with_udp_socket<T>(
@@ -420,10 +466,12 @@ fn parse_udp_multicast_group(text: &str) -> Result<std::net::IpAddr, NetworkTran
 fn request_udp_send_grant(
     address: std::net::SocketAddr,
 ) -> Option<std::sync::Arc<zirk_runtime_core::network_policy::EffectiveNetworkGrant>> {
-    if address.ip().is_multicast()
+    // A dual-stack socket sends to an IPv4-mapped address over IPv4.
+    let reached = address.ip().to_canonical();
+    if reached.is_multicast()
         && !crate::permissions::request_resource(
             "network.udp.send",
-            &format!("udp-multicast://{}", address.ip()),
+            &format!("udp-multicast://{reached}"),
         )
     {
         return None;
@@ -556,7 +604,7 @@ fn with_stream<T>(
     operation: impl FnOnce(&mut TcpStream) -> Result<T, NetworkTransportError>,
 ) -> Result<T, TcpApiError> {
     let owner = crate::executor::current_task();
-    let mut owned = {
+    let (mut owned, _in_use) = {
         let mut registry = streams()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -566,9 +614,10 @@ fn with_stream<T>(
         if entry.owner != owner {
             return Err(TcpApiError::WrongOwner);
         }
-        registry
+        let owned = registry
             .remove(&handle)
-            .expect("the checked TCP handle exists")
+            .expect("the checked TCP handle exists");
+        (owned, streams().lend())
     };
 
     let result = operation(&mut owned.stream);
@@ -669,13 +718,14 @@ fn with_tls_stream<T>(
     let owner = crate::executor::current_task();
     let client_registry = tls_streams();
     let server_registry = tls_server_streams();
-    let (registry, mut owned) = match take_owned_tls_stream(client_registry, handle, owner)? {
-        Some(owned) => (client_registry, owned),
-        None => match take_owned_tls_stream(server_registry, handle, owner)? {
-            Some(owned) => (server_registry, owned),
-            None => return Err(TcpApiError::Closed),
-        },
-    };
+    let (registry, (mut owned, _in_use)) =
+        match take_owned_tls_stream(client_registry, handle, owner)? {
+            Some(owned) => (client_registry, owned),
+            None => match take_owned_tls_stream(server_registry, handle, owner)? {
+                Some(owned) => (server_registry, owned),
+                None => return Err(TcpApiError::Closed),
+            },
+        };
 
     let result = operation(&mut owned.stream);
     if !matches!(&result, Err(NetworkTransportError::Cancelled)) {
@@ -688,20 +738,22 @@ fn with_tls_stream<T>(
 }
 
 fn take_owned_tls_stream(
-    registry: &'static Mutex<HashMap<u64, OwnedTlsStream>>,
+    registry: &'static Registry<OwnedTlsStream>,
     handle: u64,
     owner: TaskId,
-) -> Result<Option<OwnedTlsStream>, TcpApiError> {
-    let mut registry = registry
+) -> Result<Option<(OwnedTlsStream, HandleInUse<'static>)>, TcpApiError> {
+    let mut handles = registry
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let Some(entry) = registry.get(&handle) else {
+    let Some(entry) = handles.get(&handle) else {
         return Ok(None);
     };
     if entry.owner != owner {
         return Err(TcpApiError::WrongOwner);
     }
-    Ok(registry.remove(&handle))
+    Ok(handles
+        .remove(&handle)
+        .map(|owned| (owned, registry.lend())))
 }
 
 fn take_tcp_stream_for_tls(handle: u64) -> Result<TcpStream, TcpApiError> {
@@ -719,7 +771,7 @@ fn take_tcp_stream_for_tls(handle: u64) -> Result<TcpStream, TcpApiError> {
 }
 
 fn remove_owned_tls_stream(
-    registry: &'static Mutex<HashMap<u64, OwnedTlsStream>>,
+    registry: &'static Registry<OwnedTlsStream>,
     handle: u64,
     owner: TaskId,
 ) -> Result<bool, TcpApiError> {
@@ -3304,6 +3356,18 @@ mod tests {
     }
 
     #[test]
+    fn a_handle_in_use_keeps_its_place() {
+        let registry = Registry::default();
+        for id in 1..MAX_NETWORK_HANDLES as u64 {
+            assert!(insert_network_handle(&registry, id, ()));
+        }
+        let in_use = registry.lend();
+        assert!(!insert_network_handle(&registry, u64::MAX, ()));
+        drop(in_use);
+        assert!(insert_network_handle(&registry, u64::MAX, ()));
+    }
+
+    #[test]
     fn network_handle_registry_rejects_and_drops_resources_at_its_bound() {
         struct DropProbe(Arc<AtomicBool>);
         impl Drop for DropProbe {
@@ -3313,11 +3377,14 @@ mod tests {
         }
 
         let dropped = Arc::new(AtomicBool::new(false));
-        let registry = Mutex::new(
-            (0..MAX_NETWORK_HANDLES)
-                .map(|id| (id as u64, DropProbe(Arc::clone(&dropped))))
-                .collect(),
-        );
+        let registry = Registry {
+            handles: Mutex::new(
+                (0..MAX_NETWORK_HANDLES)
+                    .map(|id| (id as u64, DropProbe(Arc::clone(&dropped))))
+                    .collect(),
+            ),
+            in_use: AtomicUsize::new(0),
+        };
         assert!(!insert_network_handle(
             &registry,
             u64::MAX,

@@ -96,9 +96,30 @@ pub fn escape_display(text: &str) -> Cow<'_, str> {
     Cow::Owned(escaped)
 }
 
+/// Writes a report that may quote package-supplied text: every character
+/// [`escape_display`] hides becomes visible, but the report keeps its own line
+/// breaks and backslashes.
+pub fn write_report(output: &mut impl std::fmt::Write, text: &str) -> std::fmt::Result {
+    for character in text.chars() {
+        if character != '\n' && is_unsafe_to_display(character) {
+            write!(output, "{}", character.escape_default())?;
+        } else {
+            output.write_char(character)?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_report_keeps_its_lines_but_not_terminal_controls() {
+        let mut shown = String::new();
+        write_report(&mut shown, "C:\\a\nb\u{1b}[2J\r").unwrap();
+        assert_eq!(shown, "C:\\a\nb\\u{1b}[2J\\r");
+    }
 
     #[test]
     fn invisible_and_line_breaking_characters_become_visible() {

@@ -484,7 +484,11 @@ fn unique_publish_directory() -> Result<PathBuf, ProjectError> {
         .unwrap_or_default()
         .as_nanos();
     let path = std::env::temp_dir().join(format!("zirk-publish-{}-{nonce}", std::process::id()));
-    fs::create_dir(&path).map_err(|error| {
+    // It will hold unpublished sources and a copy of the registry.
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(&path).map_err(|error| {
         ProjectError(format!("could not create publication workspace: {error}"))
     })?;
     Ok(path)
@@ -723,6 +727,12 @@ fn publish_registry_record(
 
     let checkout = temporary.join("registry");
     clone_registry_for_publication(endpoint, &checkout)?;
+    // Whoever writes to the registry could commit a link in place of any of
+    // these directories.
+    let stage_root = ensure_registry_directory(&checkout, Path::new(".staging"))?;
+    if let Some(parent) = relative.parent() {
+        ensure_registry_directory(&checkout, parent)?;
+    }
     let final_path = checkout.join(relative);
     match fs::symlink_metadata(&final_path) {
         Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
@@ -748,18 +758,13 @@ fn publish_registry_record(
             ));
         }
     }
-    let stage = checkout.join(".staging").join(format!(
+    let stage = stage_root.join(format!(
         "{}-{}-{}",
         std::process::id(),
         package.replace('.', "_"),
         version
     ));
     write_registry_stage(&stage, artifact_bytes, envelope_bytes)?;
-    if let Some(parent) = final_path.parent() {
-        fs::create_dir_all(parent).map_err(|error| {
-            ProjectError(format!("could not create registry namespace: {error}"))
-        })?;
-    }
     fs::rename(&stage, &final_path).map_err(|_| {
         ProjectError("registry version already exists or staged finalization failed".into())
     })?;
@@ -950,6 +955,20 @@ fn write_registry_stage(
     result
 }
 
+/// Reads one file of a registry checkout or directory, whose contents are not
+/// verified yet: only a regular file within the limit of the HTTPS client.
+fn read_registry_file(path: &Path, limit: u64) -> Result<Vec<u8>, ()> {
+    let is_file = fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file());
+    if !is_file {
+        return Err(());
+    }
+    let mut bytes = Vec::new();
+    let file = fs::File::open(path).map_err(|_| ())?;
+    std::io::Read::read_to_end(&mut std::io::Read::take(file, limit + 1), &mut bytes)
+        .map_err(|_| ())?;
+    (bytes.len() as u64 <= limit).then_some(bytes).ok_or(())
+}
+
 fn verify_idempotent_publication(
     existing: &Path,
     artifact_digest: &str,
@@ -959,16 +978,22 @@ fn verify_idempotent_publication(
     package: &str,
     version: &str,
 ) -> Result<(), ProjectError> {
-    let artifact_bytes = fs::read(existing.join("artifact.zpkg"))
-        .map_err(|_| ProjectError("existing registry artifact is missing".into()))?;
+    let artifact_bytes = read_registry_file(
+        &existing.join("artifact.zpkg"),
+        registry::MAX_REGISTRY_ARTIFACT_BYTES,
+    )
+    .map_err(|_| ProjectError("existing registry artifact is missing".into()))?;
     if raw_artifact_digest(&artifact_bytes) != artifact_digest {
         return Err(ProjectError(format!(
             "immutable registry version `{package}@{version}` already exists with different artifact bytes"
         )));
     }
     let envelope: registry::SignatureEnvelope = serde_json::from_slice(
-        &fs::read(existing.join("signature.json"))
-            .map_err(|_| ProjectError("existing registry signature is missing".into()))?,
+        &read_registry_file(
+            &existing.join("signature.json"),
+            registry::MAX_REGISTRY_METADATA_BYTES as u64,
+        )
+        .map_err(|_| ProjectError("existing registry signature is missing".into()))?,
     )
     .map_err(|_| ProjectError("existing registry signature is malformed".into()))?;
     envelope.validate()?;
@@ -1162,18 +1187,15 @@ impl Resolver {
                 (Some(identity), Some(key_id), digest)
             });
         let integrity = if let Some(digest) = registry_digest {
-            digest.trim_start_matches("sha256:").to_owned()
+            digest
         } else if let Some(path) = local_artifact_path(&dependency.source) {
             let artifact_path = resolve_local_path(importer_root, path, &dependency.name)?;
-            crate::zpkg::read(&artifact_path)?
-                .integrity
-                .trim_start_matches("sha256:")
-                .to_owned()
+            crate::zpkg::read(&artifact_path)?.integrity
         } else {
             project::package_integrity_hash(&package_root, &package_manifest)?
         };
         if let Some(expected) = &dependency.integrity
-            && expected != &format!("sha256:{integrity}")
+            && expected != &integrity
         {
             return Err(ProjectError(format!(
                 "dependency `{}` does not match its declared integrity value",
@@ -1188,7 +1210,7 @@ impl Resolver {
             revision,
             registry_identity,
             signing_key_id,
-            hash: format!("sha256:{integrity}"),
+            hash: integrity,
             package_root: package_manifest.entry.to_string_lossy().into_owned(),
         };
         self.new_lock
@@ -1777,15 +1799,15 @@ impl Resolver {
 
         let cached_version = version.to_string();
 
-        let artifact_bytes = fs::read(source.join("artifact.zpkg")).map_err(|_| {
+        let artifact_bytes = read_registry_file(&source.join("artifact.zpkg"), registry::MAX_REGISTRY_ARTIFACT_BYTES).map_err(|_| {
             ProjectError(format!(
-                "registry artifact for `{}@{cached_version}` is missing",
+                "registry artifact for `{}@{cached_version}` is missing or is not a file within the size limit",
                 dependency.name
             ))
         })?;
-        let envelope_bytes = fs::read(source.join("signature.json")).map_err(|_| {
+        let envelope_bytes = read_registry_file(&source.join("signature.json"), registry::MAX_REGISTRY_METADATA_BYTES as u64).map_err(|_| {
             ProjectError(format!(
-                "registry signature for `{}@{cached_version}` is missing",
+                "registry signature for `{}@{cached_version}` is missing or is not a file within the size limit",
                 dependency.name
             ))
         })?;
@@ -2417,7 +2439,7 @@ fn verify_cached_package(
         )));
     }
     let hash = project::package_integrity_hash(root, &manifest)?;
-    if lock.hash != format!("sha256:{hash}") {
+    if lock.hash != hash {
         return Err(ProjectError(format!(
             "cached package `{}` does not match the locked integrity value",
             dependency.name
@@ -2433,11 +2455,14 @@ fn verify_locked_checkout(
     dependency: &Dependency,
     lock: &LockedPackage,
 ) -> Result<(), ProjectError> {
+    // A lock from before the hash covered the manifest is rewritten; its commit
+    // already fixes the contents of this checkout.
+    let outdated = !lock.hash.starts_with(project::SOURCE_HASH_PREFIX);
     let matches = lock
         .revision
         .as_deref()
         .is_some_and(|locked| locked.eq_ignore_ascii_case(revision))
-        && verify_cached_package(checkout, dependency, lock).is_ok();
+        && (outdated || verify_cached_package(checkout, dependency, lock).is_ok());
     if matches {
         return Ok(());
     }
@@ -2537,10 +2562,7 @@ fn copy_tree_without_symlinks(source: &Path, destination: &Path) -> Result<(), P
 }
 
 fn read_registry_config() -> Result<BTreeMap<String, String>, ProjectError> {
-    let Some(config_root) = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
-    else {
+    let Some(config_root) = project::user_config_root() else {
         return Ok(BTreeMap::new());
     };
     let path = config_root.join("zirk/registries.conf");
@@ -2589,10 +2611,7 @@ fn read_registry_config() -> Result<BTreeMap<String, String>, ProjectError> {
 }
 
 fn read_registry_trust() -> Result<RegistryTrustConfig, ProjectError> {
-    let Some(config_root) = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
-    else {
+    let Some(config_root) = project::user_config_root() else {
         return Ok(RegistryTrustConfig::default());
     };
     let path = config_root.join("zirk/registry-trust.json");
@@ -2724,6 +2743,31 @@ fn atomic_write(path: &Path, contents: &[u8]) -> Result<(), ProjectError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn registry_files_must_be_regular_and_bounded() {
+        let directory = unique_publish_directory().unwrap();
+        let file = directory.join("file");
+        let link = directory.join("link");
+        fs::write(&file, b"four").unwrap();
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        assert_eq!(read_registry_file(&file, 4), Ok(b"four".to_vec()));
+        assert_eq!(read_registry_file(&file, 3), Err(()));
+        assert_eq!(read_registry_file(&link, 4), Err(()));
+        assert_eq!(read_registry_file(Path::new("/dev/zero"), 4), Err(()));
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_publication_workspace_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = unique_publish_directory().unwrap();
+        let mode = fs::metadata(&path).unwrap().permissions().mode();
+        fs::remove_dir(&path).unwrap();
+        assert_eq!(mode & 0o777, 0o700);
+    }
 
     #[test]
     fn a_package_from_the_network_cannot_name_a_repository_on_this_host() {
@@ -4550,7 +4594,7 @@ mod tests {
         resolver.resolve_one(&consumer, &dependency).unwrap();
         let locked = &resolver.new_lock["acme.git"];
         assert_eq!(locked.revision.as_deref().unwrap().len(), 40);
-        assert!(locked.hash.starts_with("sha256:"));
+        assert!(locked.hash.starts_with("sha256-v2:"));
         assert!(
             consumer
                 .join(".zirk/packages/acme.git/1.0.0")
@@ -4705,8 +4749,16 @@ mod tests {
         assert_eq!(updated.packages["acme.pinned"].revision, locked.revision);
         assert_eq!(updated.packages["acme.pinned"].hash, locked.hash);
 
+        // A lock whose hash does not cover the manifest is rewritten.
+        let older = lock.replace(&locked.hash, &format!("sha256:{}", "b".repeat(64)));
+        assert_ne!(older, lock);
+        fs::write(&lock_path, older).unwrap();
+        let rewritten = install_project(&consumer, false).unwrap();
+        assert_eq!(rewritten.packages["acme.pinned"].hash, locked.hash);
+        assert_eq!(rewritten.packages["acme.pinned"].revision, locked.revision);
+
         // Contents that differ from the lock change neither lock nor cache.
-        let other = format!("sha256:{}", "a".repeat(64));
+        let other = format!("sha256-v2:{}", "a".repeat(64));
         let altered = fs::read_to_string(&lock_path)
             .unwrap()
             .replace(&locked.hash, &other);

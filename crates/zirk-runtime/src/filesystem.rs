@@ -1418,19 +1418,29 @@ fn watcher_next(args: &[i64]) -> Result<FilesystemOut, FsError> {
         }
         return Ok(output_string(&encode_watcher_record(record)));
     }
-    if let WatcherRecord::Created(path) = &record
-        && recursive
-    {
-        register_created_watch_subtree(handle, path)?;
-    }
-    match &record {
-        WatcherRecord::Removed(path) if recursive => {
-            invalidate_recursive_watch_subtree(handle, path, false)?;
+    if recursive {
+        let followed = match &record {
+            WatcherRecord::Created(path) => {
+                register_created_watch_subtree(handle, path).map(|_| ())
+            }
+            WatcherRecord::Removed(path) => {
+                invalidate_recursive_watch_subtree(handle, path, false).map(|_| ())
+            }
+            WatcherRecord::Renamed(path) => {
+                invalidate_recursive_watch_subtree(handle, path, true).map(|_| ())
+            }
+            _ => Ok(()),
+        };
+        // The event did happen, so it is still delivered. What is below that
+        // directory may now go unwatched: the next call asks for a rescan.
+        if followed.is_err()
+            && let Some(watcher) = file_watchers()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&handle)
+        {
+            watcher.overflow.store(true, Ordering::Release);
         }
-        WatcherRecord::Renamed(path) if recursive => {
-            invalidate_recursive_watch_subtree(handle, path, true)?;
-        }
-        _ => {}
     }
     Ok(output_string(&encode_watcher_record(record)))
 }
@@ -1554,7 +1564,12 @@ fn directory_size(
 }
 
 fn link_is_link(path: &str) -> Result<bool, FsError> {
-    let resolved = resolve_target_entry(path)?;
+    let resolved = resolve_entry_for(
+        path,
+        "filesystem.metadata",
+        "link.is_link",
+        FilesystemScopeExtent::Exact,
+    )?;
     let scope = path_scope(&resolved.canonical)?;
     authorize_operation(
         "filesystem.metadata",
@@ -1570,7 +1585,12 @@ fn link_is_link(path: &str) -> Result<bool, FsError> {
 }
 
 fn link_read_target(path: &str) -> Result<String, FsError> {
-    let resolved = resolve_target_entry(path)?;
+    let resolved = resolve_entry_for(
+        path,
+        "filesystem.metadata",
+        "link.read_target",
+        FilesystemScopeExtent::Exact,
+    )?;
     let scope = path_scope(&resolved.canonical)?;
     authorize_operation(
         "filesystem.metadata",
@@ -1606,7 +1626,12 @@ fn link_create(target: &str, destination: &str, kind: u64) -> Result<(), FsError
     if kind > 1 {
         return Err(FsError::InvalidOptions);
     }
-    let destination = resolve_target_entry(destination)?;
+    let destination = resolve_entry_for(
+        destination,
+        "filesystem.write",
+        "link.create.destination",
+        FilesystemScopeExtent::Exact,
+    )?;
     let scope = path_scope(&destination.canonical)?;
     authorize_operation(
         "filesystem.write",
@@ -1668,7 +1693,9 @@ fn open_regular_file_nofollow(
     #[cfg(unix)]
     {
         use cap_std::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW);
+        // Opening a FIFO would otherwise wait for its other end, before the
+        // check below can refuse it.
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     #[cfg(windows)]
     {
@@ -2021,7 +2048,12 @@ fn copy_directory(
         "directory.copy.source",
         FilesystemScopeExtent::Descendants,
     )?;
-    let destination = resolve_target_entry(destination_path)?;
+    let destination = resolve_entry_for(
+        destination_path,
+        "filesystem.write",
+        "directory.copy.destination",
+        FilesystemScopeExtent::Descendants,
+    )?;
     if destination.canonical.starts_with(host_path(&source_scope)?) {
         return Err(FsError::InvalidPath);
     }
@@ -2300,17 +2332,26 @@ fn move_directory_entry(
     destination_path: &str,
     replace: bool,
 ) -> Result<(), FsError> {
-    let source = resolve_target_entry(source_path)?;
-    let destination = resolve_target_entry(destination_path)?;
+    let source = resolve_entry_for(
+        source_path,
+        "filesystem.write",
+        "directory.move.source",
+        FilesystemScopeExtent::Exact,
+    )?;
     let source_scope = path_scope(&source.canonical)?;
-    let destination_scope = path_scope(&destination.canonical)?;
-
     authorize_operation(
         "filesystem.write",
         &source_scope,
         "directory.move.source",
         FilesystemScopeExtent::Exact,
     )?;
+    let destination = resolve_entry_for(
+        destination_path,
+        "filesystem.write",
+        "directory.move.destination",
+        FilesystemScopeExtent::Exact,
+    )?;
+    let destination_scope = path_scope(&destination.canonical)?;
     authorize_operation(
         "filesystem.write",
         &destination_scope,
@@ -2442,7 +2483,12 @@ fn remove_tree_entry(
 }
 
 fn remove_one(path: &str) -> Result<(), FsError> {
-    let resolved = resolve_target_entry(path)?;
+    let resolved = resolve_entry_for(
+        path,
+        "filesystem.write",
+        "directory.remove",
+        FilesystemScopeExtent::Exact,
+    )?;
     let scope = path_scope(&resolved.canonical)?;
     authorize_operation(
         "filesystem.write",
@@ -2474,7 +2520,12 @@ fn remove_all(path: &str, max_depth: u32, max_entries: u64) -> Result<(), FsErro
     if max_depth > MAX_DIRECTORY_DEPTH || max_entries == 0 || max_entries > MAX_DIRECTORY_ENTRIES {
         return Err(FsError::Limit);
     }
-    let resolved = resolve_target_entry(path)?;
+    let resolved = resolve_entry_for(
+        path,
+        "filesystem.write",
+        "directory.remove_all",
+        FilesystemScopeExtent::Descendants,
+    )?;
     let scope = path_scope(&resolved.canonical)?;
     authorize_operation(
         "filesystem.write",
@@ -3323,7 +3374,14 @@ fn resolve_path(path: &str, allow_missing: bool) -> Result<ResolvedPath, FsError
             }
             let parent = requested.parent().ok_or(FsError::InvalidPath)?;
             let parent = std::fs::canonicalize(parent).map_err(map_io)?;
-            (parent.join(name), None)
+            let canonical = parent.join(name);
+            // A link that leads nowhere: what is missing is its target.
+            if std::fs::symlink_metadata(&canonical)
+                .is_ok_and(|entry| entry.file_type().is_symlink())
+            {
+                return Err(FsError::NotFound);
+            }
+            (canonical, None)
         }
         Err(error) => return Err(map_io(error)),
     };
@@ -3550,9 +3608,100 @@ fn resolve_target_entry(path: &str) -> Result<ResolvedPath, FsError> {
     })
 }
 
-fn create_directories(path: &str) -> Result<(), FsError> {
-    let requested = requested_path(path)?;
-    let mut existing = requested.clone();
+/// [`resolve_target_entry`] for one operation. A failure tells whether a
+/// directory exists, so it is reported only to who may use that path.
+fn resolve_entry_for(
+    path: &str,
+    capability: &str,
+    operation: &str,
+    extent: FilesystemScopeExtent,
+) -> Result<ResolvedPath, FsError> {
+    resolve_target_entry(path)
+        .map_err(|error| conceal_failure(path, error, capability, operation, extent))
+}
+
+/// `error`, or a denial when the operation is not approved for `path`.
+fn conceal_failure(
+    path: &str,
+    error: FsError,
+    capability: &str,
+    operation: &str,
+    extent: FilesystemScopeExtent,
+) -> FsError {
+    let scope = match unresolved_scope(path) {
+        Ok(scope) => scope,
+        Err(FsError::PermissionDenied) => return FsError::PermissionDenied,
+        // A path that cannot be spelled tells nothing about the host.
+        Err(_) => return error,
+    };
+    match authorize_operation(capability, &scope, operation, extent) {
+        Ok(()) => error,
+        Err(denied) => denied,
+    }
+}
+
+/// The resource of a path that does not resolve: where its lookup stopped, which
+/// a link can place outside the directory that the path names, and below it what
+/// was left to look up.
+fn unresolved_scope(path: &str) -> Result<String, FsError> {
+    let stopped = lookup_stop(&requested_path(path)?).ok_or(FsError::PermissionDenied)?;
+    path_scope(&stopped)
+}
+
+/// Follows every link of an absolute path, also one that leads nowhere. `None`
+/// when that does not end or a part before the stop has no canonical form.
+fn lookup_stop(requested: &HostPath) -> Option<PathBuf> {
+    const MAX_LINKS: usize = 40;
+    let parts = |path: &HostPath| {
+        path.components()
+            .rev()
+            .map(|part| PathBuf::from(part.as_os_str()))
+            .collect::<Vec<_>>()
+    };
+    let mut pending = parts(requested);
+    let mut reached = PathBuf::new();
+    let mut links = 0;
+    while let Some(part) = pending.pop() {
+        match part.components().next()? {
+            Component::Prefix(_) | Component::RootDir => reached.push(&part),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                reached.pop();
+            }
+            Component::Normal(name) => {
+                let next = reached.join(name);
+                match std::fs::symlink_metadata(&next) {
+                    Ok(metadata) if metadata.file_type().is_symlink() => {
+                        links += 1;
+                        if links > MAX_LINKS {
+                            return None;
+                        }
+                        pending.extend(parts(&std::fs::read_link(&next).ok()?));
+                    }
+                    Ok(_) => reached = next,
+                    Err(_) => {
+                        let mut stopped = std::fs::canonicalize(&reached).ok()?;
+                        stopped.push(name);
+                        for part in pending.iter().rev() {
+                            match part.components().next()? {
+                                Component::Normal(name) => stopped.push(name),
+                                Component::CurDir => {}
+                                _ => return None,
+                            }
+                        }
+                        return Some(stopped);
+                    }
+                }
+            }
+        }
+    }
+    std::fs::canonicalize(reached).ok()
+}
+
+/// The closest existing directory at or above `requested`, and the path from it
+/// to `requested`.
+fn existing_directory(requested: &HostPath) -> Result<(PathBuf, PathBuf), FsError> {
+    let mut existing = requested.to_path_buf();
     let metadata = loop {
         match std::fs::symlink_metadata(&existing) {
             Ok(metadata) => break metadata,
@@ -3586,7 +3735,21 @@ fn create_directories(path: &str) -> Result<(), FsError> {
         return Err(FsError::Limit);
     }
 
-    let approved_root = std::fs::canonicalize(&existing).map_err(map_io)?;
+    let existing = std::fs::canonicalize(&existing).map_err(map_io)?;
+    Ok((existing, relative))
+}
+
+fn create_directories(path: &str) -> Result<(), FsError> {
+    let requested = requested_path(path)?;
+    let (approved_root, relative) = existing_directory(&requested).map_err(|error| {
+        conceal_failure(
+            path,
+            error,
+            "filesystem.write",
+            "directory.create_all",
+            FilesystemScopeExtent::Descendants,
+        )
+    })?;
     let scope = path_scope(&approved_root)?;
     authorize_operation(
         "filesystem.write",
@@ -3634,7 +3797,7 @@ fn open_authorized_directory(
         let directory = open_directory_chain(&canonical)?;
         return Ok((scope, directory));
     }
-    let resolved = resolve_target_entry(path)?;
+    let resolved = resolve_entry_for(path, capability, operation, extent)?;
     let scope = path_scope(&resolved.canonical)?;
     authorize_operation(capability, &scope, operation, extent)?;
     let expected = resolved
@@ -3692,16 +3855,12 @@ fn resolve_authorized(
             authorize(capability, &scope)?;
             Ok(resolved)
         }
-        Err(FsError::NotFound) => {
-            // An absent path has no physical identity yet. Authorize its
-            // normalized absolute spelling before returning absence so an
-            // unapproved caller cannot use NotFound as an existence oracle.
-            let requested = requested_path(path)?;
-            let scope = path_scope(&requested)?;
-            authorize(capability, &scope)?;
-            Err(FsError::NotFound)
+        Err(error) => {
+            // The reason tells what exists where the lookup stopped, so it is
+            // reported only to who may use that place.
+            authorize(capability, &unresolved_scope(path)?)?;
+            Err(error)
         }
-        Err(error) => Err(error),
     }
 }
 
@@ -3747,7 +3906,9 @@ fn open_resolved(
     #[cfg(unix)]
     {
         use cap_std::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW);
+        // Opening a FIFO would otherwise wait for its other end, before the
+        // check below can refuse it.
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     #[cfg(windows)]
     {
@@ -4268,13 +4429,13 @@ fn file_exists(path: &str) -> Result<bool, FsError> {
             authorize("filesystem.metadata", &scope)?;
             resolved
         }
-        Err(FsError::NotFound) => {
-            let requested = requested_path(path)?;
-            let scope = path_scope(&requested)?;
-            authorize("filesystem.metadata", &scope)?;
-            return Ok(false);
+        Err(error) => {
+            authorize("filesystem.metadata", &unresolved_scope(path)?)?;
+            return match error {
+                FsError::NotFound => Ok(false),
+                error => Err(error),
+            };
         }
-        Err(error) => return Err(error),
     };
     match metadata_in_resolved(&resolved) {
         Ok(_) => Ok(true),
@@ -4284,7 +4445,12 @@ fn file_exists(path: &str) -> Result<bool, FsError> {
 }
 
 fn create_directory(path: &str) -> Result<(), FsError> {
-    let resolved = resolve_target_entry(path)?;
+    let resolved = resolve_entry_for(
+        path,
+        "filesystem.write",
+        "directory.create",
+        FilesystemScopeExtent::Directory,
+    )?;
     let resource = path_scope(&resolved.canonical)?;
     authorize_operation(
         "filesystem.write",
@@ -4296,7 +4462,12 @@ fn create_directory(path: &str) -> Result<(), FsError> {
 }
 
 fn set_readonly(path: &str, readonly: bool) -> Result<(), FsError> {
-    let mut resolved = resolve_target_entry(path)?;
+    let mut resolved = resolve_entry_for(
+        path,
+        "filesystem.write",
+        "file.set_readonly",
+        FilesystemScopeExtent::Exact,
+    )?;
     let scope = path_scope(&resolved.canonical)?;
     authorize_operation(
         "filesystem.write",
@@ -4327,11 +4498,17 @@ fn set_readonly(path: &str, readonly: bool) -> Result<(), FsError> {
         "file.set_readonly",
         FilesystemScopeExtent::Exact,
     )?;
-    drop(file);
-    resolved
-        .parent
-        .set_permissions(&resolved.name, permissions)
-        .map_err(map_io)
+    // The name may lead to another file by now; the open handle does not.
+    #[cfg(unix)]
+    return file.set_permissions(permissions).map_err(map_io);
+    #[cfg(not(unix))]
+    {
+        drop(file);
+        resolved
+            .parent
+            .set_permissions(&resolved.name, permissions)
+            .map_err(map_io)
+    }
 }
 
 fn read_line_of_handle(handle: u64) -> Result<Option<String>, FsError> {
@@ -5476,3 +5653,7 @@ mod tests {
 #[cfg(all(test, unix))]
 #[path = "filesystem/copy_directory_tests.rs"]
 mod copy_directory_tests;
+
+#[cfg(all(test, unix))]
+#[path = "filesystem/exposure_tests.rs"]
+mod exposure_tests;

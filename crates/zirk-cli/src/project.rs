@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use zirk_ast::Program;
+use zirk_runtime_core::display::escape_display;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProjectKind {
@@ -429,10 +430,18 @@ fn resolve_generator_output_root(root: &Path, relative: &Path) -> Result<PathBuf
     Ok(resolved)
 }
 
-fn valid_lock_integrity(value: &str) -> bool {
-    value.strip_prefix("sha256:").is_some_and(|digest| {
-        digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
-    })
+/// Starts the hash of a package's sources. The hash of an artifact starts with
+/// `sha256:`, as did the one of sources before it covered the manifest.
+pub(crate) const SOURCE_HASH_PREFIX: &str = "sha256-v2:";
+
+/// Whether `value` is the hash of an artifact or of a package's sources.
+pub(crate) fn valid_lock_integrity(value: &str) -> bool {
+    value
+        .strip_prefix("sha256:")
+        .or_else(|| value.strip_prefix(SOURCE_HASH_PREFIX))
+        .is_some_and(|digest| {
+            digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+        })
 }
 
 /// Public, deterministic summary used by package inspection and later `.zpkg`
@@ -904,7 +913,8 @@ pub struct ProjectError(pub String);
 
 impl std::fmt::Display for ProjectError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        // The message may quote names and values from a package.
+        zirk_runtime_core::display::write_report(f, &self.0)
     }
 }
 impl std::error::Error for ProjectError {}
@@ -925,7 +935,9 @@ pub fn parse_manifest(text: &str) -> Result<ProjectManifest, ProjectError> {
             "legacy `.zkinit` syntax is not accepted for normal project loading; run `zirk migrate --check` to preview conversion".into(),
         ));
     }
+    // A decoded string could otherwise start a new line of the message.
     crate::manifest_parser::parse_manifest(text)
+        .map_err(|error| ProjectError(escape_display(&error.0).into_owned()))
 }
 
 fn looks_like_legacy_manifest(text: &str) -> bool {
@@ -1750,10 +1762,12 @@ pub fn discover(start: &Path) -> Option<PathBuf> {
     } else {
         absolute_start.parent()?.to_path_buf()
     };
+    let start = cursor.clone();
     loop {
         let manifest = cursor.join(".zkinit");
         if manifest.is_file() {
-            return Some(manifest);
+            return (cursor == start || is_from_trusted_owner(&manifest, &start))
+                .then_some(manifest);
         }
         if !cursor.pop() {
             return None;
@@ -1761,8 +1775,67 @@ pub fn discover(start: &Path) -> Option<PathBuf> {
     }
 }
 
+/// Whether a manifest found above `start` may govern it. In a shared directory
+/// such as `/tmp` another user can leave a manifest above someone else's work.
+#[cfg(unix)]
+fn is_from_trusted_owner(manifest: &Path, start: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let (Ok(link), Ok(target), Ok(start)) = (
+        std::fs::symlink_metadata(manifest),
+        std::fs::metadata(manifest),
+        std::fs::metadata(start),
+    ) else {
+        return false;
+    };
+    // A link of another user could lead to a file of the current one.
+    let user = unsafe { libc::geteuid() };
+    [link, target]
+        .iter()
+        .all(|manifest| is_trusted_owner(manifest.uid(), start.uid(), user))
+}
+
+#[cfg(not(unix))]
+fn is_from_trusted_owner(_manifest: &Path, _start: &Path) -> bool {
+    true
+}
+
+/// The administrator, the current user, and whoever owns the directory where
+/// the work happens, which covers a checkout mounted into a container.
+#[cfg(unix)]
+fn is_trusted_owner(manifest: u32, start: u32, user: u32) -> bool {
+    manifest == 0 || manifest == user || manifest == start
+}
+
+/// The largest manifest that is read. Real ones take a few kilobytes.
+pub(crate) const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
+
+/// The user's configuration directory. A relative or empty variable names no
+/// directory, because it would load configuration from the working directory.
+pub(crate) fn user_config_root() -> Option<PathBuf> {
+    config_root(
+        std::env::var_os("XDG_CONFIG_HOME"),
+        std::env::var_os("HOME"),
+    )
+}
+
+fn config_root(
+    config: Option<std::ffi::OsString>,
+    home: Option<std::ffi::OsString>,
+) -> Option<PathBuf> {
+    let absolute =
+        |value: Option<std::ffi::OsString>| value.map(PathBuf::from).filter(|p| p.is_absolute());
+    absolute(config).or_else(|| absolute(home).map(|home| home.join(".config")))
+}
+
 pub fn read_manifest(path: &Path) -> Result<ProjectManifest, ProjectError> {
-    let text = std::fs::read_to_string(path)
+    use std::io::Read;
+    let mut text = String::new();
+    std::fs::File::open(path)
+        .and_then(|file| {
+            // One more byte than allowed, which the parser then refuses.
+            file.take(MAX_MANIFEST_BYTES as u64 + 1)
+                .read_to_string(&mut text)
+        })
         .map_err(|error| ProjectError(format!("could not read `{}`: {error}", path.display())))?;
     parse_manifest(&text)
 }
@@ -1882,6 +1955,9 @@ pub struct ResolvedPackages {
     /// Package name to the root materialized from its verified `.zpkg`, for
     /// the packages that have one.
     pub artifacts: BTreeMap<String, PathBuf>,
+    /// Package name to the directories and the entry that its hash covers, for
+    /// the packages that are compiled from their sources.
+    pub covered: HashMap<String, Vec<PathBuf>>,
     /// Package name to the content that was resolved for it.
     pub contents: HashMap<String, PackageContent>,
 }
@@ -1987,6 +2063,11 @@ pub fn resolve_packages_with_dev(
                 resolved
                     .artifacts
                     .insert(dependency.name.clone(), canonical_root.clone());
+            } else {
+                resolved.covered.insert(
+                    dependency.name.clone(),
+                    covered_sources(&canonical_root, &package_manifest),
+                );
             }
             if !resolved.contents.contains_key(&dependency.name) {
                 let digest =
@@ -2326,14 +2407,14 @@ fn validate_locked_dependency(
                 dependency.name
             )));
         }
-        let expected_hash = entry.hash.strip_prefix("sha256:").ok_or_else(|| {
-            ProjectError(format!(
-                "lock entry `{}` must use a `sha256:` integrity hash",
+        let is_registry = matches!(&dependency.source, DependencySource::Registry(_));
+        if !is_registry && !entry.hash.starts_with(SOURCE_HASH_PREFIX) {
+            return Err(ProjectError(format!(
+                "lock entry `{}` does not use a `{SOURCE_HASH_PREFIX}` integrity hash, which also covers the package manifest; run `zirk install` to rewrite `zirk.lock`",
                 dependency.name
-            ))
-        })?;
-        if expected_hash.len() != 64 || !expected_hash.bytes().all(|byte| byte.is_ascii_hexdigit())
-        {
+            )));
+        }
+        if !valid_lock_integrity(&entry.hash) {
             return Err(ProjectError(format!(
                 "lock entry `{}` has an invalid SHA-256 hash",
                 dependency.name
@@ -2347,7 +2428,7 @@ fn validate_locked_dependency(
                 dependency.name
             )));
         }
-        if matches!(&dependency.source, DependencySource::Registry(_)) {
+        if is_registry {
             crate::packages::verify_locked_registry_package(
                 consumer_root,
                 dependency,
@@ -2357,7 +2438,7 @@ fn validate_locked_dependency(
             return Ok(());
         }
         let actual_hash = package_integrity_hash(&canonical_root, &package_manifest)?;
-        if expected_hash != actual_hash {
+        if entry.hash != actual_hash {
             return Err(ProjectError(format!(
                 "package `{}` does not match the integrity hash in `zirk.lock`",
                 dependency.name
@@ -2367,7 +2448,18 @@ fn validate_locked_dependency(
     Ok(())
 }
 
-/// Returns the deterministic SHA-256 of a package's configured source roots.
+/// The directories and the entry of a package from which its code may come.
+pub(crate) fn covered_sources(root: &Path, manifest: &ProjectManifest) -> Vec<PathBuf> {
+    manifest
+        .source_roots
+        .iter()
+        .chain([&manifest.entry])
+        .filter_map(|path| root.join(path).canonicalize().ok())
+        .collect()
+}
+
+/// Returns the deterministic SHA-256 of a package's manifest, its entry, and its
+/// configured source roots, after [`SOURCE_HASH_PREFIX`].
 /// Paths and bytes are length-delimited so different source trees cannot
 /// collide by concatenation. Manifest and lock metadata are checked separately.
 pub fn package_integrity_hash(
@@ -2439,8 +2531,21 @@ pub fn package_integrity_hash(
             canonical_child_without_symlinks(&canonical_root, source_root, "package source root")?;
         collect(&source_directory, &canonical_root, &mut files)?;
     }
+    let required = [
+        (Path::new(".zkinit"), "package manifest"),
+        (manifest.entry.as_path(), "package entry"),
+    ];
+    for (path, label) in required {
+        files.push(canonical_child_without_symlinks(
+            &canonical_root,
+            path,
+            label,
+        )?);
+    }
     files.sort();
+    files.dedup();
     let mut hasher = Sha256::new();
+    hasher.update(b"zirk-package-v2\0");
     for path in files {
         let relative = path
             .strip_prefix(&canonical_root)
@@ -2457,12 +2562,79 @@ pub fn package_integrity_hash(
         hasher.update((bytes.len() as u64).to_be_bytes());
         hasher.update(bytes);
     }
-    Ok(format!("{:x}", hasher.finalize()))
+    Ok(format!("{SOURCE_HASH_PREFIX}{:x}", hasher.finalize()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_package_hash_covers_the_manifest_and_an_entry_outside_the_source_roots() {
+        let root = std::env::temp_dir().join(format!("zirk-package-hash-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let manifest_path = root.join(".zkinit");
+        let text = "project { name: \"acme.a\"; version: \"1.0.0\"; type: package; root: \"entry.zrk\"; }\n";
+        std::fs::write(&manifest_path, text).unwrap();
+        std::fs::write(root.join("entry.zrk"), "").unwrap();
+        std::fs::write(root.join("src/a.zrk"), "").unwrap();
+        let hash =
+            || package_integrity_hash(&root, &read_manifest(&manifest_path).unwrap()).unwrap();
+        let mut seen = BTreeSet::from([hash()]);
+        assert!(seen.iter().all(|hash| valid_lock_integrity(hash)));
+        assert!(!seen.insert(hash()));
+        for (file, contents) in [
+            (".zkinit", format!("{text}// changed\n")),
+            ("entry.zrk", "// changed\n".into()),
+            ("src/a.zrk", "// changed\n".into()),
+        ] {
+            std::fs::write(root.join(file), contents).unwrap();
+            assert!(seen.insert(hash()), "{file}");
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_manifest_has_a_size_and_a_depth_limit() {
+        let project = "project { name: \"a\"; version: \"1.0.0\"; type: package; }\n";
+        let large = format!("{project}{}", " ".repeat(MAX_MANIFEST_BYTES));
+        assert!(parse_manifest(&large).unwrap_err().0.contains("larger"));
+        for open in ["[", "{ a: "] {
+            let deep = format!("project {{ name: {}", open.repeat(100_000));
+            let error = parse_manifest(&deep).unwrap_err();
+            assert!(error.0.contains("nested levels"), "{error}");
+        }
+    }
+
+    #[test]
+    fn manifest_errors_name_the_line_and_column() {
+        let error = parse_manifest("project {\n  é: 1; x: 2; x: 3;\n}").unwrap_err();
+        assert!(error.0.contains("2:15 (first declared at 2:9)"), "{error}");
+    }
+
+    #[test]
+    fn a_relative_configuration_directory_is_ignored() {
+        let root = std::env::temp_dir();
+        let at = |path: &Path| Some(path.as_os_str().to_owned());
+        assert_eq!(config_root(at(&root), None), Some(root.clone()));
+        for relative in ["", "config"] {
+            let relative = Some(std::ffi::OsString::from(relative));
+            assert_eq!(config_root(relative.clone(), None), None);
+            assert_eq!(config_root(None, relative.clone()), None);
+            assert_eq!(config_root(relative, at(&root)), Some(root.join(".config")));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_manifest_above_the_start_needs_a_trusted_owner() {
+        assert!(is_trusted_owner(501, 501, 501));
+        assert!(is_trusted_owner(0, 501, 501));
+        assert!(is_trusted_owner(1000, 1000, 0));
+        assert!(!is_trusted_owner(502, 501, 501));
+        assert!(!is_trusted_owner(502, 501, 0));
+    }
 
     #[test]
     fn canonical_manifest_parses_all_project_sections_with_spans() {
@@ -3289,8 +3461,9 @@ inspect_interfaces: { enabled: true; during: runtime; }
         .unwrap();
         std::fs::write(staging.join("src/package.zrk"), "package acme.web;").unwrap();
         let dependency_manifest = read_manifest(&staging.join(".zkinit")).unwrap();
-        let hash = package_integrity_hash(&staging, &dependency_manifest).unwrap();
-        let cached = root.join(".zirk/packages/acme.web/1.0.0").join(&hash);
+        assert!(package_integrity_hash(&staging, &dependency_manifest).is_ok());
+        let digest = "a".repeat(64);
+        let cached = root.join(".zirk/packages/acme.web/1.0.0").join(&digest);
         std::fs::create_dir_all(cached.parent().unwrap()).unwrap();
         std::fs::rename(&staging, &cached).unwrap();
         let manifest = read_manifest(&root.join(".zkinit")).unwrap();
@@ -3302,7 +3475,7 @@ inspect_interfaces: { enabled: true; during: runtime; }
             revision: None,
             registry_identity: None,
             signing_key_id: None,
-            hash: format!("sha256:{hash}"),
+            hash: format!("sha256:{digest}"),
             package_root: "src/package.zrk".into(),
         };
         let lock = Lockfile {

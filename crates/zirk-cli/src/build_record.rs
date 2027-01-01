@@ -57,7 +57,7 @@ fn read_record(package: &str, root: &Path) -> Result<Record, ProjectError> {
 
 /// The hash of a package's own sources.
 pub fn source_fingerprint(root: &Path, manifest: &ProjectManifest) -> Result<String, ProjectError> {
-    project::package_integrity_hash(root, manifest).map(|hash| format!("sha256:{hash}"))
+    project::package_integrity_hash(root, manifest)
 }
 
 /// Identifies the content of a resolved package. `artifact_digest` is given
