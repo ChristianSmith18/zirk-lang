@@ -299,6 +299,46 @@ and no tool SHALL materialize it into source.
 - **AND** a warning suggests writing the constructor and `super()`
   explicitly
 
+#### Scenario: Implicit constructors run the nearest written one
+
+- **WHEN** `class C extends B {}` and `class B extends A {}` are declared and
+  only `A` has a constructor, whose arguments can all be omitted
+- **THEN** `C()` gives the fields of `B` and `C` their defaults and then runs
+  the constructor of `A`
+- **AND** the values that the constructor of `A` gives its fields are kept
+
+### Requirement: A constructor does not expose a field without a value
+
+A field whose type has no default SHALL NOT be read before the constructor
+gives it a value. This covers what the constructor calls with the object it is
+building: its own methods, with every override a subclass declares, the base
+constructor run by `super(...)`, and a function or constructor that receives
+`this`. A function value that the constructor only stores runs later and is not
+part of this rule.
+
+#### Scenario: Method called too early
+
+- **WHEN** a constructor calls `this.show()` before it assigns `this.pet`, and
+  `show` reads `this.pet`, directly or through another method
+- **THEN** compilation fails at that call, naming the field and the method
+
+#### Scenario: Override reached through the base constructor
+
+- **WHEN** a base constructor calls a method, and a subclass overrides it to
+  read a field that the subclass assigns after `super(...)`
+- **THEN** compilation fails at `super(...)`
+
+### Requirement: A concrete class has every method of its abstract base
+
+A concrete class that `extends` an abstract class SHALL implement each of its
+abstract methods, as one that `implements` it does. This includes the abstract
+error classes of the language, such as `RuntimeError`.
+
+#### Scenario: Missing method
+
+- **WHEN** a class `extends RuntimeError` and declares only `message`
+- **THEN** compilation fails and names the methods that are missing
+
 #### Scenario: Implicit constructor cannot satisfy a base constructor
 
 - **WHEN** `class B extends A {}` is declared and `A` only declares

@@ -1291,7 +1291,7 @@ fn a_route_declares_its_status_its_headers_and_other_parameters() {
 
 /// Bodies of every form, with what each one can have wrong.
 const BODIES: &str = r#"
-import { App, Body, Controlled, Controller, From, Get, Length, Min, Module } from "./framework";
+import { App, Body, Controlled, Controller, From, Get, Length, Module } from "./framework";
 import { HTTPFormData, HTTPHeaders, HTTPMethod, HTTPRequest } from std.http;
 import { JSON, JSONCodec, JsonConversionError } from std.json;
 import { ValidationError } from std.data::validate;

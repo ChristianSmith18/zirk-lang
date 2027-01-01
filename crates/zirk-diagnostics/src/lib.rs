@@ -21,7 +21,7 @@ mod source;
 
 pub use color::Color;
 pub use render::RenderStyle;
-pub use source::{FileId, Places, SourceFile, SourceIdentity, SourceMap, Span};
+pub use source::{FileId, Places, RefusedImport, SourceFile, SourceIdentity, SourceMap, Span};
 
 /// A phase of `docs/init/ZIRK_ROADMAP.md`.
 ///
@@ -330,7 +330,7 @@ pub mod codes {
     use crate::Code;
 
     /// The report was truncated for exceeding the limit.
-    pub const TOO_MANY_DIAGNOSTICS: Code = Code::new("E0101");
+    pub const TOO_MANY_DIAGNOSTICS: Code = Code::new("E0106");
     /// A generated program terminated because of an unrecoverable runtime error.
     pub const RUNTIME_FAILURE: Code = Code::new("E0601");
 }
@@ -572,7 +572,7 @@ mod limit_tests {
         }
 
         let json = sink.render(RenderStyle::Json);
-        assert!(json.contains("E0101"), "{json}");
+        assert!(json.contains("E0106"), "{json}");
         assert!(json.contains("1 more problem"), "{json}");
     }
 

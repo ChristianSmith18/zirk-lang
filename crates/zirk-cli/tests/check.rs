@@ -1070,7 +1070,7 @@ fn network_resources_cannot_cross_managed_thread_boundaries() {
     );
     assert!(stdout.is_empty(), "zirk check must not write to stdout");
     assert_eq!(
-        stderr.matches("error[E0482]").count(),
+        stderr.matches("error[E0612]").count(),
         2,
         "both network resource types must fail the transfer proof:\n{stderr}"
     );
@@ -1603,15 +1603,15 @@ fn imported_file_scope_runs_depth_first_and_once_for_a_diamond() {
         ),
         (
             "a.zrk",
-            "import { stdout } from std.io;\nimport { shared } from \"./shared\";\nfn a(): Void { }\nstdout.println(\"a\");\n",
+            "import { stdout } from std.io;\nimport { shared } from \"./shared\";\nshare fn a(): Void { }\nstdout.println(\"a\");\n",
         ),
         (
             "b.zrk",
-            "import { stdout } from std.io;\nimport { shared } from \"./shared\";\nfn b(): Void { }\nstdout.println(\"b\");\n",
+            "import { stdout } from std.io;\nimport { shared } from \"./shared\";\nshare fn b(): Void { }\nstdout.println(\"b\");\n",
         ),
         (
             "shared.zrk",
-            "import { stdout } from std.io;\nfn shared(): Void { }\nstdout.println(\"shared\");\n",
+            "import { stdout } from std.io;\nshare fn shared(): Void { }\nstdout.println(\"shared\");\n",
         ),
     ] {
         std::fs::write(dir.join(file), text).unwrap();

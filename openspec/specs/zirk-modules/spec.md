@@ -36,6 +36,11 @@ This phase does not implement the three levels of `public`/`private`/`protected`
 #### Scenario: Name not shared in the destination file
 - **WHEN** a name that exists in the destination file but is not marked `share` is imported
 - **THEN** the same visibility diagnostic as a direct reference is emitted
+- **AND** it points at the name in the import, whether the file uses the name or not
+
+#### Scenario: Name the destination file does not declare
+- **WHEN** an `import` names something that the destination file neither declares nor publishes
+- **THEN** a diagnostic at that name says that the destination file does not declare it
 
 ### Requirement: Import alias
 

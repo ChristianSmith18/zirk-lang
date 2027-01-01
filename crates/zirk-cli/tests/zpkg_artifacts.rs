@@ -90,7 +90,7 @@ fn decorated_zpkg_is_created_verified_locked_imported_and_run_natively() {
     .expect("write package module root");
     std::fs::write(
         package.join("src/api.zrk"),
-        "import { stdout } from std.io; import { InvalidArgumentError } from \"./package\"; import { Env } from std.environment; import { EnvironmentError } from std.environment::environment;\n\
+        "import { stdout } from std.io; import { Env } from std.environment; import { EnvironmentError } from std.environment::environment;\n\
          share class MemberDescriptor { construct(public name: String, public type_name: String, public visibility: String, public mutability: String, public is_static: Boolean) {} }\n\
          fn dec WithId() { class(target) { match target.transform { Augment(builder) => { builder.add_member(MemberDescriptor(\"id\", \"Int32\", \"public\", \"immutable\", false)); } _ => {} } } }\n\
          fn dec ScheduleWithId() { class(target) { match target.transform { Augment(builder) => { builder.apply_to_target(\"WithId\"); } _ => {} } } }\n\
