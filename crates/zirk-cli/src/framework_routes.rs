@@ -2153,7 +2153,11 @@ fn resolve_handler<'a>(
             })?;
             let callee = format!("_zirk_framework_route_{index}");
             imports.insert(format!("import {{ {name} -> {callee} }} from {source};"));
-            let rules = zirk_decorators::parameter_rules_name(name, declaration.span.start);
+            let rules = zirk_decorators::parameter_rules_name(
+                name,
+                declaration.span,
+                (context.program.functions.iter()).map(|item| (item.name.name.as_str(), item.span)),
+            );
             let has_rules = (context.program.functions.iter()).any(|item| item.name.name == rules);
             let rules = has_rules.then(|| {
                 let alias = format!("{callee}_rules");
@@ -2192,7 +2196,11 @@ fn resolve_handler<'a>(
                 .and_then(|checked| checked.method(name))
                 .ok_or_else(missing)?;
             let instance = resolve_provider(context, class_name)?;
-            let rules = zirk_decorators::parameter_rules_name(name, method.span.start);
+            let rules = zirk_decorators::parameter_rules_name(
+                name,
+                method.span,
+                (class.methods.iter()).map(|item| (item.name.name.as_str(), item.span)),
+            );
             let has_rules = class.methods.iter().any(|item| item.name.name == rules);
             Ok(Handler {
                 callee: format!("{instance}.{name}"),

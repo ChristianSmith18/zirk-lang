@@ -99,6 +99,9 @@ pub(crate) struct ReadBodies {
     pub used: Vec<zirk_diagnostics::Span>,
     /// And every body that writes a field with one of these names.
     pub writing: Vec<String>,
+    /// The parameters with a rule, which is a statement before those of the
+    /// body, once for each rule.
+    pub rules_of_parameters: Vec<zirk_diagnostics::Span>,
 }
 
 /// The check of a program that nothing else will change.
@@ -3342,6 +3345,7 @@ fn check_and_expand_decorators(
         ReadBodies {
             used: result.used_by_decorators,
             writing: result.fields_with_rules,
+            rules_of_parameters: result.rules_of_parameters,
         },
     ))
 }
