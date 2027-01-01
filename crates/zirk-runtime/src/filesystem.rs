@@ -2281,8 +2281,11 @@ fn rename_without_replacement(
         let destination_name = std::ffi::CString::new(destination_name.as_bytes())
             .map_err(|_| FsError::InvalidPath)?;
         #[cfg(target_os = "linux")]
+        // By its number: the C library that the programs for Linux are linked
+        // with has no function for it.
         let result = unsafe {
-            libc::renameat2(
+            libc::syscall(
+                libc::SYS_renameat2,
                 source_parent.as_raw_fd(),
                 source_name.as_ptr(),
                 destination_parent.as_raw_fd(),
