@@ -42,8 +42,8 @@ pub use checker::{
     LambdaInfo, NativeExceptions, OwnershipMarkers, OwnershipProperties, ProjectGlobalCallInfo,
     ProjectGlobalInfo, ProjectGlobalOperation, ProjectGlobalSpec,
     ProjectGlobalSubscriptionCallInfo, ProjectGlobalSubscriptionOperation, RouteObstacle,
-    ServiceSpawnInfo, SettledPlan, TypeMapEntry, TypeMapKind, check, check_declarations,
-    check_for_decorator_expansion, check_for_decorator_expansion_with_globals,
+    ServiceSpawnInfo, SettledPlan, TypeMapEntry, TypeMapKind, admits_arity, check,
+    check_declarations, check_for_decorator_expansion, check_for_decorator_expansion_with_globals,
     check_for_decorator_expansion_with_globals_cancellable, check_to_lower, check_with_globals,
     check_with_globals_cancellable, document_fields, flatten_intersection, present_call,
     substitute_alias_type_ref,
@@ -324,13 +324,13 @@ pub mod codes {
     /// directly or through a cycle — and no member declares it.
     pub const CIRCULAR_RETURN_INFERENCE: Code = Code::new("E0476");
     /// A resource move inside a loop whose body may run more than once.
-    pub const TRANSFER_IN_LOOP: Code = Code::new("E0477");
+    pub const TRANSFER_IN_LOOP: Code = Code::new("E0610");
     /// A captured resource moved by a reusable closure.
-    pub const TRANSFER_IN_REUSABLE_CLOSURE: Code = Code::new("E0478");
+    pub const TRANSFER_IN_REUSABLE_CLOSURE: Code = Code::new("E0611");
     /// A concurrent boundary has no proven Transfer/Share capability.
-    pub const UNSAFE_CONCURRENT_BOUNDARY: Code = Code::new("E0482");
+    pub const UNSAFE_CONCURRENT_BOUNDARY: Code = Code::new("E0612");
     /// `Concurrent.protect` contains a blocking or suspending effect.
-    pub const SUSPENDING_PROTECTED_REGION: Code = Code::new("E0483");
+    pub const SUSPENDING_PROTECTED_REGION: Code = Code::new("E0613");
     /// `Thread.run` is unavailable, and its literal lambda has effects the
     /// future managed-thread boundary cannot currently account for.
     pub const THREAD_RUN_UNSUPPORTED_EFFECT: Code = Code::new("E0484");
@@ -375,6 +375,10 @@ pub mod codes {
     /// Two names visible in the same scope that differ only by confusable
     /// characters.
     pub const CONFUSABLE_NAMES: Code = Code::new("W0497");
+    /// A resource leaves the `match ... with` that closes it.
+    pub const RESOURCE_ESCAPE: Code = Code::new("E0464");
+    /// A resource that nothing closes.
+    pub const RESOURCE_NEVER_CLOSED: Code = Code::new("W0499");
     /// A shorter array taken as `T[n]`, the rest filled with defaults.
     pub const ARRAY_FILLED_WITH_DEFAULTS: Code = Code::new("W0498");
     /// A package declares or calls native code without requiring `native.call`.

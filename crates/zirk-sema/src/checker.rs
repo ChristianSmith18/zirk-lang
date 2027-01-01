@@ -31,6 +31,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 mod contract_defaults;
 mod data_fields;
+mod declarations;
+mod early_reads;
 pub use data_fields::{DocumentField, DocumentFields, document_fields};
 mod equality;
 mod erasure;
@@ -41,6 +43,7 @@ mod generators;
 mod lambda_context;
 mod loop_flow;
 mod native_memory;
+mod resource_escape;
 mod strict_flow;
 pub use strict_flow::{HttpRoute, RouteObstacle};
 mod testing;
@@ -2191,6 +2194,9 @@ pub struct CheckedProgram {
     /// The constructor overload selected for each construction or base
     /// constructor call. Lowering consumes this decision directly.
     pub resolved_constructor_indices: std::collections::HashMap<Span, usize>,
+    /// The resources that nothing closes, by where their names are declared.
+    /// The block of each one closes it on every way out.
+    pub closed_by_block: std::collections::HashMap<Span, String>,
     /// Which `Iteration<T>` instantiation a `for ... in` loop over a type's
     /// own `Iterable<T>` resolves to, keyed by the iterable expression's
     /// span — an id into `enum_instances` (roadmap task 13.5).
@@ -2287,6 +2293,17 @@ struct Shapes {
 }
 
 impl CheckedProgram {
+    /// The nearest class that `id` extends with a written constructor: the one
+    /// that runs when `id` is built without one of its own.
+    pub fn base_with_constructor(&self, id: u32) -> Option<u32> {
+        base_with_constructor(&self.classes, id)
+    }
+
+    /// Whether `id` is `base` or extends it.
+    pub fn extends_or_is(&self, id: u32, base: u32) -> bool {
+        lineage(&self.classes, id).any(|class| class == base)
+    }
+
     /// Lets the server run the independent routes on several threads. Only for
     /// a target with threads: elsewhere every route runs as it is written.
     pub fn share_independent_routes(&mut self) {
@@ -3913,6 +3930,8 @@ struct Checker<'a> {
     in_constructor: bool,
     /// The fields that some way out of the constructor leaves without a value.
     empty_fields: HashSet<String>,
+    /// Where a constructor lets other code see an object with empty fields.
+    early_uses: BTreeMap<Span, early_reads::EarlyUse>,
     /// How many loops enclose the statement being checked.
     ///
     /// Zero means `break` and `continue` have nothing to jump out of.
@@ -4247,6 +4266,7 @@ struct Checker<'a> {
     /// and local classes carry registered names the source text does not.
     resolved_constructions: HashMap<Span, u32>,
     resolved_constructor_indices: HashMap<Span, usize>,
+    closed_by_block: HashMap<Span, String>,
     /// `#override` markers on methods of a class with `implements`, whose
     /// "overrides nothing" verdict waits for conformance: the target may be
     /// a contract or abstract-class requirement declared nowhere in the
@@ -5220,6 +5240,7 @@ impl<'a> Checker<'a> {
             current_class_body: None,
             in_constructor: false,
             empty_fields: HashSet::new(),
+            early_uses: BTreeMap::new(),
             loop_depth: 0,
             loops: Vec::new(),
             tries: Vec::new(),
@@ -5338,6 +5359,7 @@ impl<'a> Checker<'a> {
             inner_constructions: HashMap::new(),
             resolved_constructions: HashMap::new(),
             resolved_constructor_indices: HashMap::new(),
+            closed_by_block: HashMap::new(),
             override_pending: Vec::new(),
             inferred_returns: None,
             pending_fn_decls: HashMap::new(),
@@ -6376,6 +6398,8 @@ impl<'a> Checker<'a> {
             Vec::new()
         } else {
             self.reject_fields_that_start_with_their_class();
+            self.report_early_reads(program);
+            self.report_resource_misuse(program);
             self.validate_strict_flow(program)
         };
         if !declarations_only {
@@ -6589,6 +6613,7 @@ impl<'a> Checker<'a> {
             inner_constructions: self.inner_constructions,
             resolved_constructions: self.resolved_constructions,
             resolved_constructor_indices: self.resolved_constructor_indices,
+            closed_by_block: self.closed_by_block,
             data_classes: self.data_classes,
             for_in_iteration: self.for_in_iteration,
             for_in_iterators: self.for_in_iterators,
@@ -9687,6 +9712,50 @@ impl<'a> Checker<'a> {
         signature.replacen("fn(", &format!("fn<{names}>("), 1)
     }
 
+    /// Reports each `import` of a name that the other file does not declare,
+    /// or keeps to itself, whether the program uses it or not.
+    fn report_refused_imports(&mut self) {
+        for refused in self.sources.refused_imports.clone() {
+            let sources = &*self.sources;
+            let name = sources.file(refused.span.file).slice(refused.span);
+            let file = sources.file(refused.target).name();
+            let (message, cause, help) = match refused.private {
+                Some((what, declared)) => {
+                    let line = sources.location(declared).line;
+                    let keyword = if what == "function" { "fn" } else { what };
+                    (
+                        format!("{what} `{name}` is not accessible from this file"),
+                        format!("it is declared on line {line} of `{file}` without `share`"),
+                        if what == "extern function" {
+                            "publish a function that calls it".to_owned()
+                        } else {
+                            format!("mark it `share {keyword} {name}` to publish it")
+                        },
+                    )
+                }
+                None => (
+                    format!("`{file}` does not declare `{name}`"),
+                    "an import names what the other file publishes with `share`".to_owned(),
+                    "check the name, or remove it from the import".to_owned(),
+                ),
+            };
+            self.error(
+                codes::UNDECLARED_NAME,
+                refused.span,
+                message,
+                cause,
+                Some(help),
+            );
+        }
+    }
+
+    /// Whether an import of `name` in `file` was reported already.
+    fn import_was_refused(&self, file: FileId, name: &str) -> bool {
+        self.sources.refused_imports.iter().any(|refused| {
+            refused.span.file == file && self.sources.file(file).slice(refused.span) == name
+        })
+    }
+
     /// Notes which names each file brought in with `import`.
     ///
     /// A name is visible in a file when it was declared there, or when it is
@@ -9694,6 +9763,7 @@ impl<'a> Checker<'a> {
     /// something private must fail, and so must naming something shared that
     /// was never imported.
     fn record_imports(&mut self, program: &Program) {
+        self.report_refused_imports();
         self.module_files
             .extend(program.modules.iter().map(|module| module.body.span.file));
         for module in &program.modules {
@@ -10373,6 +10443,9 @@ impl<'a> Checker<'a> {
         }
 
         if !shared {
+            if self.import_was_refused(used_file, zirk_ast::declared_name(&used.name)) {
+                return;
+            }
             self.error(
                 codes::UNDECLARED_NAME,
                 used.span,
@@ -12210,6 +12283,16 @@ impl<'a> Checker<'a> {
 
             if !class_type_params.is_empty() {
                 self.type_param_scope.pop();
+            }
+
+            // What an abstract class asks for is asked of a class that
+            // extends it too.
+            if let Some(extends) = &decl.extends
+                && self.classes[id as usize].kind != ClassKind::Abstract
+                && let Some(base) = self.classes[id as usize].base
+                && self.classes[base as usize].kind == ClassKind::Abstract
+            {
+                self.require_abstract_conformance(id, base, extends.span, decl);
             }
 
             self.classes[id as usize].contracts = satisfied;
@@ -28311,6 +28394,7 @@ impl<'a> Checker<'a> {
                     if !self.capture_stack.is_empty() {
                         self.record_this_capture(ty);
                     }
+                    self.note_early_use(e.span);
                     ty
                 }
                 None => {
@@ -36870,6 +36954,7 @@ impl<'a> Checker<'a> {
         }
 
         self.require_constructible(base, expr.span);
+        self.note_early_use(expr.span);
         let class = &self.classes[base as usize];
         let name = class.name.clone();
         let span = class.span;
@@ -38050,6 +38135,7 @@ impl<'a> Checker<'a> {
                 // implicit zero-argument constructor.  It remains absent
                 // from the AST and tooling tables.
                 if let Some(base) = base {
+                    let base = base_with_constructor(&self.classes, id).unwrap_or(base);
                     let base_info = &self.classes[base as usize];
                     if !base_info.constructors.is_empty()
                         && !base_info
@@ -48160,12 +48246,25 @@ fn collect_stmt_path_names(stmt: &Stmt, out: &mut Vec<(String, Span)>) {
     }
 }
 
+/// `id` and the classes it extends, nearest first. A class that extends itself
+/// is reported elsewhere, and is not followed twice here.
+fn lineage(classes: &[ClassType], id: u32) -> impl Iterator<Item = u32> + '_ {
+    std::iter::successors(Some(id), |&id| classes[id as usize].base).take(classes.len())
+}
+
+/// The nearest class that `id` extends with a written constructor.
+fn base_with_constructor(classes: &[ClassType], id: u32) -> Option<u32> {
+    lineage(classes, id)
+        .skip(1)
+        .find(|&base| !classes[base as usize].constructors.is_empty())
+}
+
 /// Whether a constructor's parameters admit a call with this many arguments.
 ///
 /// Only arity is consulted here: it is what tells the candidates apart without
 /// checking the arguments, and checking them against the wrong constructor
 /// would report errors about a signature the author never meant.
-fn admits_arity(params: &[ParamInfo], arity: usize) -> bool {
+pub fn admits_arity(params: &[ParamInfo], arity: usize) -> bool {
     let required = params
         .iter()
         .filter(|p| !p.optional && !p.variadic && !p.has_default)

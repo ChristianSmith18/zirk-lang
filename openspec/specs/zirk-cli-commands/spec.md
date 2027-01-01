@@ -59,7 +59,12 @@ The CLI SHALL expose a subcommand that compiles a source file and produces a nat
 
 ### Requirement: Compile and run
 
-The CLI SHALL expose a subcommand that compiles and runs a program in a single step. `zirk run <path>` SHALL execute the given source file, with or without the `.zrk` extension. When the source path is omitted, `zirk run` SHALL discover the nearest applicable application `.zkinit` and execute its configured or default entry. An explicit path inside a project SHALL override only the selected entry for that invocation while retaining project dependencies, lockfile, globals, and capability requirements. A file without a project manifest MAY run as a standalone entry under standalone import rules.
+The CLI SHALL expose a subcommand that compiles and runs a program in a single step. `zirk run <path>` SHALL execute the given source file, with or without the `.zrk` extension. When the source path is omitted, `zirk run` SHALL discover the nearest applicable application `.zkinit` and execute its configured or default entry. An explicit path inside a project SHALL override only the selected entry for that invocation while retaining project dependencies, lockfile, globals, and capability requirements. A file without a project manifest MAY run as a standalone entry under standalone import rules. Everything after `--` SHALL be given to the program as its arguments, in order and as written, and SHALL NOT be read as an option of `zirk run`.
+
+#### Scenario: The program receives arguments
+- **WHEN** `zirk run main -- 90 --json` is invoked
+- **THEN** the program starts with the arguments `90` and `--json`
+- **AND** `zirk run` does not apply its own `--json` option
 
 #### Scenario: Execution after compiling with extension
 - **WHEN** a valid program file is run using the `.zrk` extension

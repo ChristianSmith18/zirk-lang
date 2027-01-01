@@ -492,7 +492,9 @@ class with a written `construct`, every omitted attribute receives its type
 default before explicit initializers and constructor execution. A constructor may finalize an `inmut` attribute before
 the instance becomes available. An `inmut::strict` attribute takes its value
 only from its declaration or from a promoted constructor parameter; a
-constructor body cannot assign it. There is no property declaration or implicit
+constructor body cannot assign it. While an attribute whose type has no default
+is still empty, a constructor cannot call a method, a base constructor, or a
+function that would read it. There is no property declaration or implicit
 accessor dispatch; APIs use ordinary `get_` and `set_` methods.
 
 `contract` is the structural declaration for required properties and
