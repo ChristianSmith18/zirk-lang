@@ -846,6 +846,14 @@ pub struct Module {
     /// serialized form.
     #[serde(skip)]
     pub called_from_outside: Option<std::collections::BTreeSet<String>>,
+    /// The package that declares each class, contract and enum. Two modules can
+    /// each have a class with the same name.
+    #[serde(default, skip_serializing_if = "Origins::is_empty")]
+    pub origins: Origins,
+    /// The numbers of the types in the whole program. Set by whoever puts the
+    /// modules of a program together; never read from the serialized form.
+    #[serde(skip)]
+    pub program_types: ProgramTypes,
     /// Application-only project globals. Each payload is backed by a
     /// GC-managed mutex cell so replacement and snapshot reads remain
     /// synchronized across executor workers.
@@ -917,6 +925,81 @@ pub struct Module {
     /// such a module.
     #[serde(skip)]
     pub too_many_instances: bool,
+}
+
+/// The package of each declaration, in the order of the lists of the module.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Origins {
+    pub objects: Vec<String>,
+    pub contracts: Vec<String>,
+    pub enums: Vec<String>,
+}
+
+impl Origins {
+    pub fn is_empty(&self) -> bool {
+        self.objects.is_empty() && self.contracts.is_empty() && self.enums.is_empty()
+    }
+}
+
+/// What a type is called at run time.
+///
+/// A type is its position in a list of its module, and each package is a module
+/// with lists of its own. A value carries that number to other modules, so the
+/// program needs one for each type: the numbers of the main module stay, and a
+/// package says here which ones it uses in place of its own.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct ProgramTypes {
+    /// By the tag of a type in this module, its tag in the program. What is not
+    /// here keeps its own.
+    pub tags: std::collections::BTreeMap<u32, u32>,
+    /// In a package, the name its tables of collections go by.
+    pub name: Option<String>,
+    /// In the main module, the tables of collections of the packages.
+    pub packages: Vec<PackageCollections>,
+}
+
+/// How many collection types a package has.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct PackageCollections {
+    pub name: String,
+    pub lists: usize,
+    pub arrays: usize,
+}
+
+/// A nullable type with its own tag keeps it under this mark.
+const NULLABLE_TAG: u32 = 0x100_0000;
+
+impl Module {
+    /// The tag that a type has in the program, by the one it has here.
+    pub fn program_tag(&self, tag: u32) -> u32 {
+        let (mark, plain) = (tag & NULLABLE_TAG, tag & !NULLABLE_TAG);
+        mark | self.program_types.tags.get(&plain).unwrap_or(&plain)
+    }
+
+    fn program_id(&self, ty: IrType, id: u32) -> u32 {
+        let tag = ty.dynamic_tag().expect("a type of a list has a tag");
+        self.program_tag(tag) - (tag - id)
+    }
+
+    /// The number of a class in the program.
+    pub fn program_class(&self, id: u32) -> u32 {
+        self.program_id(IrType::Object(id), id)
+    }
+
+    /// The number of a contract in the program.
+    pub fn program_contract(&self, id: u32) -> u32 {
+        self.program_id(IrType::Contract(id), id)
+    }
+
+    /// The number of a list type in the program.
+    pub fn program_list(&self, id: u32) -> u32 {
+        self.program_id(IrType::List(id), id)
+    }
+
+    /// The number of an array type in the program.
+    pub fn program_array(&self, id: u32) -> u32 {
+        self.program_id(IrType::Array(id), id)
+    }
 }
 
 /// One `extern "C" fn` declaration (roadmap Phase 4e, design D7).

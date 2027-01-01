@@ -1245,6 +1245,15 @@ pub fn create_from_project(root: &Path, output: &Path) -> Result<VerifiedArtifac
         ))
     })?;
     let mut module = zirk_ir::lower_package(&frontend.program, &frontend.checked);
+    module.origins = crate::program_types::origins(
+        &module,
+        &frontend.checked,
+        &frontend.sources,
+        Some(&crate::program_types::Package {
+            name: &manifest.name,
+            root: manifest.entry.parent().unwrap_or(Path::new("")),
+        }),
+    );
     let portable_packages = crate::driver::load_portable_package_links(&frontend.module_roots)
         .map_err(|error| ProjectError(format!("could not load a package dependency: {error}")))?;
     let mut portable_dependencies = Vec::new();

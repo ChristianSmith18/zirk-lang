@@ -63,6 +63,8 @@ mod patch;
 #[cfg(feature = "backend")]
 mod precompiled;
 #[cfg(feature = "backend")]
+mod program_types;
+#[cfg(feature = "backend")]
 pub mod reuse;
 #[cfg(all(feature = "backend", unix))]
 mod test_child;
