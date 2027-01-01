@@ -171,15 +171,43 @@ impl Activity {
         }
     }
 
-    /// Resolves once every stream left in flight is one whose peer has left
-    /// its response untaken for `transfer`.
-    pub(crate) async fn only_stalled(&self, transfer: Duration) {
-        while !self.streams().in_flight.values().all(|stream| {
+    /// Whether the connection has had streams, and none for `time`.
+    pub(crate) fn is_quiet_for(&self, time: Duration) -> bool {
+        let streams = self.streams();
+        streams.next > 0 && streams.in_flight.is_empty() && streams.last_progress.elapsed() >= time
+    }
+
+    /// How many streams the connection has had.
+    pub(crate) fn admitted(&self) -> u64 {
+        self.streams().next
+    }
+
+    /// Whether every stream left in flight is one whose peer has left its
+    /// response untaken for `transfer`.
+    fn is_only_stalled(&self, transfer: Duration) -> bool {
+        self.streams().in_flight.values().all(|stream| {
             stream
                 .deadline(transfer)
                 .is_some_and(|deadline| deadline <= Instant::now())
-        }) {
+        })
+    }
+
+    /// Resolves once [`Self::is_only_stalled`].
+    pub(crate) async fn only_stalled(&self, transfer: Duration) {
+        while !self.is_only_stalled(transfer) {
             tokio::time::sleep(Duration::from_millis(50).min(transfer)).await;
+        }
+    }
+
+    /// Resolves once nothing has been left to wait for during `margin`: what a
+    /// connection that admits no more streams has to finish.
+    pub(crate) async fn finished(&self, transfer: Duration, margin: Duration) {
+        loop {
+            self.only_stalled(transfer).await;
+            tokio::time::sleep(margin).await;
+            if self.is_only_stalled(transfer) {
+                return;
+            }
         }
     }
 }

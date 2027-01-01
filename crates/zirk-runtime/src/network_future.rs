@@ -485,6 +485,29 @@ impl MovingStream {
         self.stream.as_ref().ok_or_else(lost_stream)?.peer_addr()
     }
 
+    /// Whether the client begins with the HTTP/2 preface, without reading it.
+    /// Waits for the bytes that tell, or for the end of what it sends.
+    pub(crate) async fn begins_http2(&mut self) -> std::io::Result<bool> {
+        // No method of HTTP/1.1 may have this name.
+        const START: &[u8] = b"PRI ";
+        loop {
+            let mut bytes = [0; START.len()];
+            let count = std::future::poll_fn(|context| {
+                let mut buffer = tokio::io::ReadBuf::new(&mut bytes);
+                self.here()?.poll_peek(context, &mut buffer)
+            })
+            .await?;
+            if count == 0 || bytes[..count] != START[..count] {
+                return Ok(false);
+            }
+            if count == START.len() {
+                return Ok(true);
+            }
+            // What is there already does not announce what follows it.
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    }
+
     /// The stream, registered with the reactor that this thread runs.
     pub(crate) fn here(&mut self) -> std::io::Result<Pin<&mut tokio::net::TcpStream>> {
         let reactor = REACTOR.get();
