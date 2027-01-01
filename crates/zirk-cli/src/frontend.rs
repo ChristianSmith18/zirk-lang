@@ -37,8 +37,11 @@ pub struct FrontendResult {
 ///
 /// On failure it returns `None` and `sink` contains the diagnostics that
 /// explain why. On success it returns the merged program and the checked tree.
+///
+/// It brings its own stack: the one of an ordinary thread does not hold the
+/// check of a framework in an unoptimized build.
 pub fn run_frontend(path: &Path, sink: &mut DiagnosticSink) -> Option<FrontendResult> {
-    run_frontend_twice(path, &|_, _| {}, true, sink)
+    crate::on_compiler_stack(|| run_frontend_twice(path, &|_, _| {}, true, sink))
 }
 
 /// A change to the loaded program made before it is checked.

@@ -64,6 +64,11 @@ blue "== VS Code extension tests =="
 green "  ok"
 echo
 
+blue "== shared libraries of the builds =="
+python3 scripts/test_shared_libraries.py
+green "  ok"
+echo
+
 blue "== formatting =="
 cargo fmt --all --check
 green "  ok"

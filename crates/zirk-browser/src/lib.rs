@@ -225,7 +225,26 @@ fn check_source_with_packages(
 ) -> (Option<FrontendResult>, DiagnosticSink) {
     let source = source.into();
     let virtual_name = virtual_name.into();
-    check_isolated_source(&source, &virtual_name, packages, &IsolatedNames::new())
+    on_browser_stack(|| {
+        check_isolated_source(&source, &virtual_name, packages, &IsolatedNames::new())
+    })
+}
+
+/// Runs `work` with the stack that `.cargo/config.toml` reserves for the
+/// WebAssembly module. A thread of a native program, such as one of a test,
+/// has a quarter of it.
+fn on_browser_stack<T: Send>(work: impl FnOnce() -> T + Send) -> T {
+    #[cfg(target_arch = "wasm32")]
+    return work();
+    #[cfg(not(target_arch = "wasm32"))]
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .stack_size(8 << 20)
+            .spawn_scoped(scope, work)
+            .expect("start the compiler thread")
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    })
 }
 
 /// Parses one file of `package`, under the names that keep it apart from the
@@ -1424,6 +1443,10 @@ fn preflight_encoded_package_lengths(
 /// Executes the browser `check` operation. It deliberately stops at the
 /// frontend boundary: invalid source cannot reach lowering or interpretation.
 pub fn check(request: contract::Request) -> contract::Response {
+    on_browser_stack(|| check_request(request))
+}
+
+fn check_request(request: contract::Request) -> contract::Response {
     use contract::{Completion, Diagnostic, Failure, FailureKind, Limits, Response};
 
     let limits = request
@@ -1606,6 +1629,10 @@ fn invalid_limit(limits: contract::Limits) -> Option<&'static str> {
 /// interpreter. Compiler diagnostics always win over execution: no partial
 /// program is ever lowered after a frontend error.
 pub fn run(request: contract::Request) -> contract::Response {
+    on_browser_stack(|| run_request(request))
+}
+
+fn run_request(request: contract::Request) -> contract::Response {
     use contract::{Failure, FailureKind, OutputEvent};
 
     let source = request.source.clone();

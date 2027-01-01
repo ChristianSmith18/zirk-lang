@@ -16482,9 +16482,11 @@ fn bundled_http_client_uses_authenticated_proxy_for_custom_root_tunnel() {
             tls.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
                 .await
                 .unwrap();
-            tokio::io::copy_bidirectional(&mut tls, &mut upstream)
-                .await
-                .unwrap();
+            // Either end may reset its connection once it has all it needs, as
+            // one that closes before reading the last TLS record does. What
+            // the client printed and the destination received says whether the
+            // tunnel worked.
+            let _ = tokio::io::copy_bidirectional(&mut tls, &mut upstream).await;
         });
     });
 

@@ -47,7 +47,7 @@ The guest stops the suite 10 minutes before the limit so partial logs still get 
 `c3d-standard-8` (8 vCPU, 32 GB) with a 100 GB balanced disk for each system. Memory leaves room for eight tests that each compile and link. Four vCPUs cost half per hour but would take close to twice as long, so a run would cost about the same. The type is a variable, since a new project may lack C3D quota. Spot machines are left out at first: an interruption loses the run, and the Windows licence is not discounted.
 
 ### One process per test
-`cargo nextest` gives every test its own process, which removes the shared LLVM state and allows eight at a time. Tests that measure time or depend on tight deadlines run alone: the hostile HTTP/2 and HTTP/3 tests, HTTP limits, the executor, operating-system signals, fuzz limits, and every benchmark. Corpus tests that start four workers count as four. A test that hangs is ended.
+`cargo nextest` gives every test its own process, which removes the shared LLVM state and allows eight at a time. The tests that measure time or depend on tight deadlines ran alone until 31 December 2026, which cost each machine over three minutes; the Mac runs them next to the others without failures, and so do the machines now. Corpus tests that start four workers count as four. A test that hangs is ended.
 
 A failed test is retried once and reported as flaky, never as a plain pass. Loopback tests reserve a port, release it, and use it later, so another process can take it. Documentation tests run separately, because nextest does not cover them.
 
