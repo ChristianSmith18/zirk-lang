@@ -2550,6 +2550,10 @@ mod tests {
     }
 }
 
+/// The variable in which generated checks gather the rules that an object does
+/// not follow.
+pub const VALIDATION_ISSUES: &str = "__zirk_internal_validation_issues";
+
 /// The name a declaration was written with, without the package qualifier the
 /// loader adds to keep a library's declaration apart from another package's
 /// (`std_http$HTTPStatus`).

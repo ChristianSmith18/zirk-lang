@@ -158,6 +158,31 @@ enum NumericBound {
     Decimal(String),
 }
 
+impl GeneratedValidationRule {
+    /// What the rule asks of a value, without the value.
+    fn requirement(&self) -> String {
+        let characters = |count: usize| match count {
+            1 => "1 character".to_owned(),
+            count => format!("{count} characters"),
+        };
+        match self {
+            Self::NonEmptyString => "must not be empty".to_owned(),
+            Self::MinimumStringLength(minimum) => {
+                format!("must have at least {}", characters(*minimum))
+            }
+            Self::MaximumStringLength(maximum) => {
+                format!("must have at most {}", characters(*maximum))
+            }
+            Self::MinimumNumeric(bound) => {
+                format!("must be at least {}", numeric_bound_text(bound))
+            }
+            Self::MaximumNumeric(bound) => {
+                format!("must be at most {}", numeric_bound_text(bound))
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct StagedGeneratedValidator {
     target_span: Span,
@@ -166,9 +191,18 @@ struct StagedGeneratedValidator {
     decorator_name: String,
     application_span: Span,
     rule: GeneratedValidationRule,
+    /// What reports a failure, when the program uses `std.data`.
+    issues: Option<Arc<IssueClasses>>,
 }
 
 impl StagedGeneratedValidator {
+    /// The error that a value which does not follow the rule throws.
+    fn error(&self) -> &str {
+        self.issues
+            .as_ref()
+            .map_or("InvalidArgumentError", |issues| issues.error.as_str())
+    }
+
     /// Whether the rule guards a field, which is checked at the end of the
     /// constructors and at every later assignment, or a parameter.
     fn is_on_field(&self) -> bool {
@@ -8036,6 +8070,7 @@ fn decode_generated_validator(
         decorator_name: decorator_name.to_owned(),
         application_span,
         rule,
+        issues: None,
     })
 }
 
@@ -9571,7 +9606,7 @@ fn apply_staged_generated_validators(
     sources: &SourceMap,
     program: &mut Program,
     checked: &CheckedProgram,
-    validators: Vec<StagedGeneratedValidator>,
+    mut validators: Vec<StagedGeneratedValidator>,
     sink: &mut DiagnosticSink,
 ) -> bool {
     let mut valid = true;
@@ -9636,6 +9671,10 @@ fn apply_staged_generated_validators(
         return false;
     }
 
+    let issues = IssueClasses::of(sources, program).map(Arc::new);
+    for validator in &mut validators {
+        validator.issues.clone_from(&issues);
+    }
     if !apply_field_assignment_validators(sources, program, checked, &validators, sink) {
         return false;
     }
@@ -9645,85 +9684,7 @@ fn apply_staged_generated_validators(
     // assignments, immediately before every normal exit.
     for validator in validators.iter().rev() {
         match &validator.rule {
-            rule if validator.is_on_field() => {
-                let numeric_type = numeric_field_type(program, validator.target_span);
-                let Some(field_name) = find_field(&program.classes, validator.target_span)
-                    .map(|field| field.name.to_owned())
-                else {
-                    return false;
-                };
-                let Some(class) =
-                    find_class_with_field_mut(&mut program.classes, validator.target_span)
-                else {
-                    return false;
-                };
-                let validation = match rule {
-                    GeneratedValidationRule::NonEmptyString => nonempty_field_check(
-                        &field_name,
-                        &validator.decorator_name,
-                        validator.application_span,
-                    ),
-                    GeneratedValidationRule::MinimumStringLength(minimum) => {
-                        string_length_field_check(
-                            &field_name,
-                            *minimum,
-                            true,
-                            &validator.decorator_name,
-                            validator.application_span,
-                        )
-                    }
-                    GeneratedValidationRule::MaximumStringLength(maximum) => {
-                        string_length_field_check(
-                            &field_name,
-                            *maximum,
-                            false,
-                            &validator.decorator_name,
-                            validator.application_span,
-                        )
-                    }
-                    GeneratedValidationRule::MinimumNumeric(bound)
-                    | GeneratedValidationRule::MaximumNumeric(bound) => {
-                        let Some(type_name) = numeric_type else {
-                            return false;
-                        };
-                        numeric_field_check(
-                            &field_name,
-                            &type_name,
-                            bound,
-                            matches!(rule, GeneratedValidationRule::MinimumNumeric(_)),
-                            &validator.decorator_name,
-                            validator.application_span,
-                        )
-                    }
-                };
-                if class.constructors.is_empty() {
-                    class.constructors.push(ConstructDecl {
-                        params: Vec::new(),
-                        throws: Some(TypeRef::new(
-                            "InvalidArgumentError",
-                            validator.application_span,
-                        )),
-                        body: Block {
-                            statements: vec![validation],
-                            span: validator.application_span,
-                        },
-                        visibility: Visibility::Public,
-                        span: validator.application_span,
-                    });
-                } else {
-                    for constructor in &mut class.constructors {
-                        include_throw_type(
-                            &mut constructor.throws,
-                            "InvalidArgumentError",
-                            validator.application_span,
-                        );
-                        insert_validation_before_returns_and_at_end(
-                            &mut constructor.body,
-                            validation.clone(),
-                        );
-                    }
-                }
-            }
+            _ if validator.is_on_field() => {}
             GeneratedValidationRule::MinimumNumeric(bound)
             | GeneratedValidationRule::MaximumNumeric(bound) => {
                 let Some(parameter_type) =
@@ -9731,7 +9692,7 @@ fn apply_staged_generated_validators(
                 else {
                     return false;
                 };
-                let statement = numeric_check(
+                let mut statement = numeric_check(
                     &validator.target_name,
                     &validator.target_name,
                     &parameter_type,
@@ -9740,10 +9701,13 @@ fn apply_staged_generated_validators(
                     &validator.decorator_name,
                     validator.application_span,
                 );
+                if let Some(issues) = &issues {
+                    issues.report_one(&mut statement, validator, &validator.target_name);
+                }
                 if !insert_parameter_validation(
                     program,
                     validator.target_span,
-                    "InvalidArgumentError",
+                    validator.error(),
                     validator.application_span,
                     statement,
                 ) {
@@ -9754,16 +9718,284 @@ fn apply_staged_generated_validators(
             _ => return false,
         }
     }
+    apply_constructor_field_validators(program, &validators, issues.as_deref())
+}
+
+/// Checks the fields that have rules at the end of each constructor of their
+/// class. With `std.data`, one error has all the failures; without it, the
+/// first one is thrown.
+fn apply_constructor_field_validators(
+    program: &mut Program,
+    validators: &[StagedGeneratedValidator],
+    issues: Option<&IssueClasses>,
+) -> bool {
+    let mut by_class: Vec<(Span, Span, Vec<Stmt>)> = Vec::new();
+    for validator in validators.iter().filter(|item| item.is_on_field()) {
+        let numeric_type = numeric_field_type(program, validator.target_span);
+        let Some(field_name) =
+            find_field(&program.classes, validator.target_span).map(|field| field.name.to_owned())
+        else {
+            return false;
+        };
+        let Some(class) = find_class_with_field_mut(&mut program.classes, validator.target_span)
+        else {
+            return false;
+        };
+        let class = class.span;
+        let check = match &validator.rule {
+            GeneratedValidationRule::NonEmptyString => nonempty_field_check(
+                &field_name,
+                &validator.decorator_name,
+                validator.application_span,
+            ),
+            GeneratedValidationRule::MinimumStringLength(minimum) => string_length_field_check(
+                &field_name,
+                *minimum,
+                true,
+                &validator.decorator_name,
+                validator.application_span,
+            ),
+            GeneratedValidationRule::MaximumStringLength(maximum) => string_length_field_check(
+                &field_name,
+                *maximum,
+                false,
+                &validator.decorator_name,
+                validator.application_span,
+            ),
+            GeneratedValidationRule::MinimumNumeric(bound)
+            | GeneratedValidationRule::MaximumNumeric(bound) => {
+                let Some(type_name) = numeric_type else {
+                    return false;
+                };
+                numeric_field_check(
+                    &field_name,
+                    &type_name,
+                    bound,
+                    matches!(validator.rule, GeneratedValidationRule::MinimumNumeric(_)),
+                    &validator.decorator_name,
+                    validator.application_span,
+                )
+            }
+        };
+        let mut check = check;
+        if let Some(issues) = issues {
+            issues.collect(&mut check, validator, &field_name);
+        }
+        match by_class.iter_mut().find(|(span, _, _)| *span == class) {
+            Some((_, _, known)) => known.push(check),
+            None => by_class.push((class, validator.application_span, vec![check])),
+        }
+    }
+    for (class, at, mut checks) in by_class {
+        let Some(class) = find_class_at_span_mut(program, class) else {
+            return false;
+        };
+        let validations = match issues {
+            Some(issues) => vec![issues.report_all(checks, at)],
+            None => {
+                // The last rule goes first, as it always did.
+                checks.reverse();
+                checks
+            }
+        };
+        let error = issues.map_or("InvalidArgumentError", |issues| issues.error.as_str());
+        if class.constructors.is_empty() {
+            class.constructors.push(ConstructDecl {
+                params: Vec::new(),
+                throws: None,
+                body: Block {
+                    statements: Vec::new(),
+                    span: at,
+                },
+                visibility: Visibility::Public,
+                span: at,
+            });
+        }
+        for constructor in &mut class.constructors {
+            include_throw_type(&mut constructor.throws, error, at);
+            for validation in &validations {
+                insert_validation_before_returns_and_at_end(
+                    &mut constructor.body,
+                    validation.clone(),
+                );
+            }
+        }
+    }
     true
 }
 
-/// Whether a `catch` of `ty` receives every `InvalidArgumentError`.
-fn catches_invalid_argument(ty: &TypeRef) -> bool {
+/// The classes of `std.data` that report the rules a value does not follow,
+/// under the names that the program knows them by.
+#[derive(Debug)]
+struct IssueClasses {
+    error: String,
+    issue: String,
+}
+
+impl IssueClasses {
+    /// `None` when the program does not use `std.data`.
+    fn of(sources: &SourceMap, program: &Program) -> Option<Self> {
+        let named = |name: &str| {
+            program
+                .classes
+                .iter()
+                .find(|class| {
+                    zirk_ast::declared_name(&class.name.name) == name
+                        && sources
+                            .file(class.span.file)
+                            .identity()
+                            .is_some_and(|identity| identity.package == "std.data")
+                })
+                .map(|class| class.name.name.clone())
+        };
+        Some(Self {
+            error: named("ValidationError")?,
+            issue: named("ValidationIssue")?,
+        })
+    }
+
+    fn call(callee: Expr, args: Vec<Expr>, span: Span) -> Expr {
+        Expr::Call(CallExpr {
+            callee: Box::new(callee),
+            type_args: Vec::new(),
+            args: args.into_iter().map(Arg::positional).collect(),
+            span,
+        })
+    }
+
+    fn member(object: Expr, name: &str, span: Span) -> Expr {
+        Expr::Field(FieldExpr {
+            object: Box::new(object),
+            name: Ident::new(name, span),
+            safe: false,
+            access: FieldAccess::Dot,
+            span,
+        })
+    }
+
+    fn issue(&self, validator: &StagedGeneratedValidator, path: &str) -> Expr {
+        let span = validator.application_span;
+        let rule = zirk_ast::declared_name(&validator.decorator_name);
+        let texts = [path, rule, &validator.rule.requirement()];
+        Self::call(
+            Expr::Path(Ident::new(&self.issue, span)),
+            texts
+                .map(|text| {
+                    Expr::Str(StrLit {
+                        value: text.to_owned(),
+                        span,
+                    })
+                })
+                .into(),
+            span,
+        )
+    }
+
+    /// Makes a check throw a `ValidationError` with its failure.
+    fn report_one(&self, check: &mut Stmt, validator: &StagedGeneratedValidator, path: &str) {
+        let span = validator.application_span;
+        let found = Expr::Collection(CollectionLiteralExpr {
+            elements: vec![CollectionElement::Scalar(self.issue(validator, path))],
+            span,
+        });
+        replace_throw(
+            check,
+            &Stmt::Throw(ThrowStmt {
+                value: Some(Self::call(
+                    Expr::Path(Ident::new(&self.error, span)),
+                    vec![found],
+                    span,
+                )),
+                span,
+            }),
+        );
+    }
+
+    /// Makes a check add its failure to the list of [`Self::report_all`].
+    fn collect(&self, check: &mut Stmt, validator: &StagedGeneratedValidator, path: &str) {
+        let span = validator.application_span;
+        let found = Expr::Path(Ident::new(zirk_ast::VALIDATION_ISSUES, span));
+        replace_throw(
+            check,
+            &Stmt::Expr(ExprStmt {
+                expr: Self::call(
+                    Self::member(found, "add", span),
+                    vec![self.issue(validator, path)],
+                    span,
+                ),
+                span,
+            }),
+        );
+    }
+
+    /// Runs every check and throws once, with what they found.
+    fn report_all(&self, checks: Vec<Stmt>, span: Span) -> Stmt {
+        let found = || Expr::Path(Ident::new(zirk_ast::VALIDATION_ISSUES, span));
+        let mut list = TypeRef::new("List", span);
+        list.arguments.push(TypeRef::new(&self.issue, span));
+        let mut statements = vec![Stmt::Let(LetStmt {
+            mutability: Mutability::Mutable,
+            pattern: Pattern::Binding(Ident::new(zirk_ast::VALIDATION_ISSUES, span)),
+            ty: Some(list),
+            init: Some(Self::call(
+                Expr::Path(Ident::new("List", span)),
+                Vec::new(),
+                span,
+            )),
+            span,
+        })];
+        statements.extend(checks);
+        statements.push(Stmt::If(IfStmt {
+            condition: Expr::Binary(BinaryExpr {
+                op: BinaryOp::Gt,
+                left: Box::new(Self::member(found(), "length", span)),
+                right: Box::new(Expr::Int(IntLit { value: 0, span })),
+                op_span: span,
+                span,
+            }),
+            then_branch: Block {
+                statements: vec![Stmt::Throw(ThrowStmt {
+                    value: Some(Self::call(
+                        Expr::Path(Ident::new(&self.error, span)),
+                        vec![found()],
+                        span,
+                    )),
+                    span,
+                })],
+                span,
+            },
+            else_branch: None,
+            span,
+        }));
+        Stmt::Block(Block { statements, span })
+    }
+}
+
+/// Replaces what a generated check does when it fails.
+fn replace_throw(check: &mut Stmt, replacement: &Stmt) {
+    match check {
+        Stmt::Throw(_) => *check = replacement.clone(),
+        Stmt::Block(block) => {
+            for statement in &mut block.statements {
+                replace_throw(statement, replacement);
+            }
+        }
+        Stmt::If(branch) => {
+            for statement in &mut branch.then_branch.statements {
+                replace_throw(statement, replacement);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Whether a `catch` of `ty` receives every error of a field that has rules.
+fn catches_failed_rule(ty: &TypeRef, validators: &[StagedGeneratedValidator]) -> bool {
     std::iter::once(ty).chain(&ty.union_with).any(|ty| {
         matches!(
             ty.name.as_str(),
             "InvalidArgumentError" | "RuntimeError" | "Throwable"
-        )
+        ) || validators.iter().any(|rule| rule.error() == ty.name)
     })
 }
 
@@ -10406,12 +10638,12 @@ fn apply_field_assignment_validators(
                                 span,
                             })];
                             for validator in matching {
-                                statements.push(value_check(
-                                    &value_name,
-                                    &value_type,
-                                    &field_name,
-                                    validator,
-                                ));
+                                let mut check =
+                                    value_check(&value_name, &value_type, &field_name, validator);
+                                if let Some(issues) = &validator.issues {
+                                    issues.report_one(&mut check, validator, &field_name);
+                                }
+                                statements.push(check);
                             }
                             statements.push(Stmt::Assign(AssignStmt {
                                 target: AssignTarget::Field(original_field),
@@ -10538,7 +10770,7 @@ fn apply_field_assignment_validators(
                         && !value
                             .catches
                             .iter()
-                            .any(|clause| catches_invalid_argument(&clause.ty));
+                            .any(|clause| catches_failed_rule(&clause.ty, validators));
                     for clause in &mut value.catches {
                         changed |=
                             rewrite_block(&mut clause.body, checked, validators, sources, sink)?;
@@ -10635,7 +10867,7 @@ fn apply_field_assignment_validators(
                 {
                     include_throw_type(
                         &mut method.throws,
-                        "InvalidArgumentError",
+                        validator.error(),
                         validator.application_span,
                     );
                 }
@@ -10664,7 +10896,7 @@ fn apply_field_assignment_validators(
                 {
                     include_throw_type(
                         &mut function.throws,
-                        "InvalidArgumentError",
+                        validator.error(),
                         validator.application_span,
                     );
                 }

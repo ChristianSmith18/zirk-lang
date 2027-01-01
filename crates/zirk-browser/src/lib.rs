@@ -952,7 +952,8 @@ fn bundled_standard_sources(
             let package = package.split("::").next().unwrap_or(package);
             if matches!(
                 package,
-                "environment"
+                "data"
+                    | "environment"
                     | "fs"
                     | "http"
                     | "json"
@@ -1012,6 +1013,11 @@ fn bundled_standard_sources(
                 ("stdout", bundled_text("io/stdout.zrk")),
                 ("stderr", bundled_text("io/stderr.zrk")),
             ],
+        ),
+        (
+            "data",
+            bundled_text("data/package.zrk"),
+            vec![("validate", bundled_text("data/validate.zrk"))],
         ),
         (
             "environment",

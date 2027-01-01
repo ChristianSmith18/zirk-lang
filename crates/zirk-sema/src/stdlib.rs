@@ -185,6 +185,10 @@ pub fn standard_module(path: &str) -> Option<StandardModule> {
             package: "std.json",
             module: "json",
         }),
+        "std.data" | "std.data::validate" => Some(StandardModule {
+            package: "std.data",
+            module: "validate",
+        }),
         "std.collections" => Some(StandardModule {
             package: "std.collections",
             module: "collections",

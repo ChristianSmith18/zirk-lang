@@ -249,7 +249,11 @@ fn has_no_written_constructor(class: &ClassDecl) -> bool {
 fn is_data_class(class: &ClassDecl) -> bool {
     let fields_of_constructor = match class.constructors.as_slice() {
         [constructor] => {
-            constructor.body.statements.is_empty()
+            constructor
+                .body
+                .statements
+                .iter()
+                .all(|statement| is_added_rule(constructor, statement))
                 && class.fields.iter().all(|field| field.is_static)
                 && constructor
                     .params
@@ -277,6 +281,58 @@ fn each_type_name(reference: &TypeRef, found: &mut impl FnMut(&str)) {
     found(&reference.name);
     for argument in &reference.arguments {
         each_type_name(argument, found);
+    }
+}
+
+/// Whether a decorator added the statement to the constructor. It keeps the
+/// place of the decorator, which is never inside the body the user wrote.
+fn is_added_rule(constructor: &ConstructDecl, statement: &Stmt) -> bool {
+    let (at, written) = (statement.span(), constructor.body.span);
+    at == constructor.span
+        || at.file != written.file
+        || at.end <= written.start
+        || at.start >= written.end
+}
+
+/// Whether the statement checks the fields of `this` and throws one
+/// `ValidationError` with what it found.
+fn checks_every_field(statement: &Stmt) -> bool {
+    matches!(statement, Stmt::Block(block) if matches!(
+        block.statements.first(),
+        Some(Stmt::Let(LetStmt { pattern: Pattern::Binding(name), .. }))
+            if name.name == zirk_ast::VALIDATION_ISSUES
+    ))
+}
+
+/// The classes of `std.data` that a generated codec reports failed rules with,
+/// and the classes that have rules, in them or in what they hold.
+struct JsonRules {
+    issue: String,
+    error: String,
+    json_error: String,
+    types: HashSet<String>,
+}
+
+impl JsonRules {
+    fn mentions(&self, reference: &TypeRef) -> bool {
+        let mut found = false;
+        each_type_name(reference, &mut |name| found |= self.types.contains(name));
+        found
+    }
+
+    /// Declares `target` with what `code` leaves in `value`. The failures it
+    /// adds to the list get `path`, an expression, before their own.
+    fn within(&self, path: &str, ty: &str, target: &str, value: &str, code: &str) -> String {
+        let Self {
+            issue, json_error, ..
+        } = self;
+        format!(
+            "inmut {target}_before: UInt64 = __json_issues.length;\n\
+             mut {target}: {ty};\n\
+             try {{\n{code}{target} = {value};\n}} catch {json_error}(__json_error) {{\n\
+             {issue}.__within(__json_issues, {target}_before, {path}); throw __json_error;\n}}\n\
+             if __json_issues.length > {target}_before {{ {issue}.__within(__json_issues, {target}_before, {path}); }}\n"
+        )
     }
 }
 
@@ -491,6 +547,7 @@ fn json_codec_row_code(
                 output,
                 next_id,
                 field_name,
+                None,
             );
         }
     };
@@ -511,6 +568,7 @@ fn json_codec_decode_code(
     output: &mut String,
     next_id: &mut u32,
     field_name: &str,
+    rules: Option<&JsonRules>,
 ) -> Option<()> {
     let ty = json_codec_type_source(reference)?;
     let id = *next_id;
@@ -525,7 +583,26 @@ fn json_codec_decode_code(
             output,
             next_id,
             field_name,
+            rules,
         )
+    };
+    // The place of an element in the path of a failed rule. The path never has
+    // a value, so it does not have the key of a map either.
+    let place = |reference: &TypeRef, holder: &str, name: &str, code: String| match rules
+        .filter(|rules| rules.mentions(reference))
+    {
+        Some(rules) => Some(rules.within(
+            &format!("\"[\" + {holder}.length.to_string() + \"]\""),
+            &json_codec_type_source(reference)?,
+            name,
+            &format!("{name}_value"),
+            &code,
+        )),
+        None => Some(code),
+    };
+    let placed = |reference: &TypeRef, name: &str| match rules {
+        Some(rules) if rules.mentions(reference) => format!("{name}_value"),
+        _ => name.to_owned(),
     };
     if reference.nullable {
         let mut inner = reference.clone();
@@ -565,7 +642,10 @@ fn json_codec_decode_code(
         output.push_str(&format!(
             "mut {item}: UInt64 = JSON.__codec_child(__json_document, {node});\nwhile {item} != 0 {{\n"
         ));
-        decode(&reference.arguments[0], &item, &converted, output)?;
+        let element = &reference.arguments[0];
+        let mut code = String::new();
+        decode(element, &item, &placed(element, &converted), &mut code)?;
+        output.push_str(&place(element, holder, &converted, code)?);
         output.push_str(&format!(
             "{store}{item} = JSON.__codec_next(__json_document, {item});\n}}\n"
         ));
@@ -589,7 +669,10 @@ fn json_codec_decode_code(
              inmut {value_node}: UInt64 = JSON.__codec_next(__json_document, {key_node});\n"
         ));
         decode(&reference.arguments[0], &key_node, &key, output)?;
-        decode(&reference.arguments[1], &value_node, &value, output)?;
+        let held = &reference.arguments[1];
+        let mut code = String::new();
+        decode(held, &value_node, &placed(held, &value), &mut code)?;
+        output.push_str(&place(held, target, &value, code)?);
         output.push_str(&format!(
             "{target}.set({key}, {value});\n{pair} = JSON.__codec_next(__json_document, {pair});\n}}\n"
         ));
@@ -663,6 +746,9 @@ fn json_codec_decode_code(
     }
 
     let expression = match reference.name.as_str() {
+        name if rules.is_some_and(|rules| rules.types.contains(name)) => {
+            format!("{name}.__decode_checked(__json_document, {node}, __json_issues)")
+        }
         name if generated_types.contains(name) => {
             format!("{name}.__decode_node(__json_document, {node})")
         }
@@ -7153,6 +7239,8 @@ impl<'a> Checker<'a> {
         let mut codec_fields = JsonCodecFields::new();
         collect_fields(&program.classes, &generated_types, &mut codec_fields);
 
+        let rules = self.json_rules(program, &codec_fields, &generated_enums);
+
         fn expand_nested(
             checker: &mut Checker<'_>,
             classes: &mut [ClassDecl],
@@ -7161,6 +7249,7 @@ impl<'a> Checker<'a> {
             generated_enums: &HashMap<String, EnumDecl>,
             codec_fields: &JsonCodecFields,
             data_classes: &HashSet<String>,
+            rules: Option<&JsonRules>,
         ) {
             for class in classes {
                 expand_nested(
@@ -7172,6 +7261,7 @@ impl<'a> Checker<'a> {
                     codec_fields,
                     // Only a class of the top level is one.
                     &HashSet::new(),
+                    rules,
                 );
                 let is_data = data_classes.contains(&class.name.name);
                 let derives_self = class.implements.iter().any(|implemented| {
@@ -7311,8 +7401,53 @@ impl<'a> Checker<'a> {
                 // one of its own receives them in the added overload too.
                 let implicit_constructor =
                     is_data && !promotes && has_no_written_constructor(class);
-                let uses_immutable_default_constructor =
-                    implicit_constructor || !immutable_default_fields.is_empty();
+                let rules = rules.filter(|rules| rules.types.contains(&class.name.name));
+                // The rules of these fields can be checked after the object is
+                // made, so that its failures are known with all the others.
+                let only_declares_fields = rules.is_some()
+                    && promotes
+                    && class.constructors[0]
+                        .body
+                        .statements
+                        .iter()
+                        .all(checks_every_field);
+                let uses_immutable_default_constructor = implicit_constructor
+                    || only_declares_fields
+                    || !immutable_default_fields.is_empty();
+                // Reads the field at `node` into `target`.
+                let mut read_field = |reference: &TypeRef,
+                                      node: &str,
+                                      target: &str,
+                                      next_id: &mut u32,
+                                      name: &str| {
+                    let held = rules.filter(|rules| rules.mentions(reference));
+                    let value = match held {
+                        Some(_) => format!("{target}_value"),
+                        None => target.to_owned(),
+                    };
+                    let mut code = String::new();
+                    json_codec_decode_code(
+                        reference,
+                        node,
+                        &value,
+                        generated_types,
+                        generated_enums,
+                        &mut code,
+                        next_id,
+                        name,
+                        rules,
+                    );
+                    match held {
+                        Some(rules) => rules.within(
+                            &format!("\"{name}\""),
+                            &json_codec_type_source(reference).unwrap_or_default(),
+                            target,
+                            &value,
+                            &code,
+                        ),
+                        None => code,
+                    }
+                };
 
                 let instance_fields = || declared.iter().filter(|field| !field.is_static);
                 let mut shape = format!("{{{};", instance_fields().count());
@@ -7325,12 +7460,16 @@ impl<'a> Checker<'a> {
                     );
                 }
                 let shape = shape.replace('{', "\\{");
-                let row_shape = json_codec_row_shape(
-                    &class.name.name,
-                    codec_fields,
-                    generated_enums,
-                    &mut Vec::new(),
-                );
+                // A row has no place for the failures of its rules.
+                let row_shape = match rules {
+                    Some(_) => None,
+                    None => json_codec_row_shape(
+                        &class.name.name,
+                        codec_fields,
+                        generated_enums,
+                        &mut Vec::new(),
+                    ),
+                };
 
                 let decode_argument_names = fields
                     .iter()
@@ -7349,16 +7488,13 @@ impl<'a> Checker<'a> {
                         let mut code = format!(
                             "inmut {node}: UInt64 = JSON.__codec_field(__json_document, __json_node, \"{name}\");\n"
                         );
-                        json_codec_decode_code(
+                        code.push_str(&read_field(
                             field_type,
                             &node,
                             &format!("__json_field_{index}"),
-                            generated_types,
-                            generated_enums,
-                            &mut code,
                             &mut next_decode_id,
                             name,
-                        );
+                        ));
                         code
                     })
                     .collect::<Vec<_>>()
@@ -7382,16 +7518,13 @@ impl<'a> Checker<'a> {
                         let mut code = format!(
                             "inmut {node}: UInt64 = JSON.__codec_field(__json_document, __json_node, \"{name}\");\nif {node} != 0 {{\n"
                         );
-                        json_codec_decode_code(
+                        code.push_str(&read_field(
                             field_type,
                             &node,
                             &target,
-                            generated_types,
-                            generated_enums,
-                            &mut code,
                             &mut next_optional_decode_id,
                             name,
-                        );
+                        ));
                         code.push_str(&format!("__json_instance.{name} = {target};\n}}\n"));
                         code
                     })
@@ -7412,14 +7545,10 @@ impl<'a> Checker<'a> {
                         let node = format!("__json_node_{index}");
                         let decoded = format!("__json_decoded_{index}");
                         let target = format!("__json_field_{index}");
-                        let mut decode_body = String::new();
-                        json_codec_decode_code(
+                        let decode_body = read_field(
                             &field.ty,
                             &node,
                             &decoded,
-                            generated_types,
-                            generated_enums,
-                            &mut decode_body,
                             &mut decode_id,
                             &field.name.name,
                         );
@@ -7429,10 +7558,34 @@ impl<'a> Checker<'a> {
                             name = field.name.name,
                         ));
                     }
-                    let arguments = (0..fields.len())
+                    let mut arguments = (0..fields.len())
                         .map(|index| format!("__json_field_{index}"))
-                        .collect::<Vec<_>>()
-                        .join(", ");
+                        .collect::<Vec<_>>();
+                    if only_declares_fields {
+                        // The same constructor without its rules.
+                        let markers = fields.len() + 1;
+                        let mut parameters = (0..markers)
+                            .map(|index| match index {
+                                0 => format!("{JSON_CODEC_PARAMETER}: Dynamic"),
+                                _ => format!("__json_marker_{index}: Dynamic"),
+                            })
+                            .collect::<Vec<_>>();
+                        let mut body = String::new();
+                        for (argument, (field, ty, _, _)) in arguments.iter().zip(&fields) {
+                            parameters.push(format!("{argument}: {ty}"));
+                            body.push_str(&format!("this.{field} = {argument};\n"));
+                        }
+                        arguments.splice(
+                            0..0,
+                            std::iter::repeat_n(JSON_CODEC_PARAMETER.to_owned(), markers),
+                        );
+                        generated_constructor = format!(
+                            "class {class_name} {{\nconstruct({parameters}) {{\n{body}}}\n}}\n",
+                            class_name = class.name.name,
+                            parameters = parameters.join(", "),
+                        );
+                    }
+                    let arguments = arguments.join(", ");
                     format!(
                         "{code}mut __json_instance: {name} = {name}({arguments});",
                         name = class.name.name
@@ -7458,6 +7611,10 @@ impl<'a> Checker<'a> {
                     let mut constructor_call_args = (0..marker_count)
                         .map(|_| "__json_document".to_owned())
                         .collect::<Vec<_>>();
+                    if let Some(rules) = rules {
+                        constructor_params.push(format!("__json_issues: List<{}>", rules.issue));
+                        constructor_call_args.push("__json_issues".to_owned());
+                    }
                     for (index, (field_name, field_type, _, has_default)) in
                         fields.iter().enumerate()
                     {
@@ -7478,14 +7635,10 @@ impl<'a> Checker<'a> {
                             field.name.name
                         ));
                         let decoded = format!("__json_default_decoded_{index}");
-                        let mut decode_body = String::new();
-                        json_codec_decode_code(
+                        let decode_body = read_field(
                             &field.ty,
                             &raw,
                             &decoded,
-                            generated_types,
-                            generated_enums,
-                            &mut decode_body,
                             &mut constructor_decode_id,
                             &field.name.name,
                         );
@@ -7526,11 +7679,26 @@ impl<'a> Checker<'a> {
                 // invalid. Fields with a default receive the decoded value
                 // outside the user's constructors, so the rules that a
                 // decorator added to them are checked once more at the end.
-                let validations = class
-                    .constructors
-                    .first()
-                    .map(json_codec_added_rules)
-                    .unwrap_or_default();
+                let validations = match class.constructors.first() {
+                    Some(constructor) if only_declares_fields => {
+                        constructor.body.statements.clone()
+                    }
+                    Some(constructor) => json_codec_added_rules(constructor),
+                    None => Vec::new(),
+                };
+                // With `std.data`, what the rules find goes to the list of the
+                // document. Without an object there is nothing else to read.
+                let failed_rules = rules.map_or(String::new(), |rules| {
+                    let after = if implicit_constructor || only_declares_fields {
+                        String::new()
+                    } else {
+                        format!("throw {}(__json_issues); ", rules.json_error)
+                    };
+                    format!(
+                        " catch {}(__json_error) {{ for __json_issue in __json_error.issues() {{ __json_issues.add(__json_issue); }} {after}}}",
+                        rules.error
+                    )
+                });
                 let construct_instance = if class
                     .constructors
                     .iter()
@@ -7541,7 +7709,7 @@ impl<'a> Checker<'a> {
                         .split_once(&created)
                         .expect("every form of the codec creates the instance this way");
                     format!(
-                        "{before}mut __json_instance: {name};\ntry {{\n__json_instance = {after}\n{validate}}} catch JsonConversionError(__json_error) {{ throw __json_error; }} catch Throwable(__json_error) {{ throw JsonConversionError(__json_error.message()); }}",
+                        "{before}mut __json_instance: {name};\ntry {{\n__json_instance = {after}\n{validate}}}{failed_rules} catch JsonConversionError(__json_error) {{ throw __json_error; }} catch Throwable(__json_error) {{ throw JsonConversionError(__json_error.message()); }}",
                         name = class.name.name,
                         validate = if validations.is_empty() {
                             ""
@@ -7621,6 +7789,29 @@ impl<'a> Checker<'a> {
                         &mut next_encode_id,
                     );
                 }
+                // The failures of every object of the document are gathered
+                // before the one error that has them.
+                let (decode_signature, decode_all) = match rules {
+                    Some(JsonRules {
+                        issue, json_error, ..
+                    }) => (
+                        format!(
+                            "__decode_checked(__json_document: Dynamic, __json_node: UInt64, __json_issues: List<{issue}>)"
+                        ),
+                        format!(
+                            "static __decode_node(__json_document: Dynamic, __json_node: UInt64): {name} throws JsonConversionError {{\n\
+                             mut __json_issues: List<{issue}> = List();\n\
+                             inmut __json_instance: {name} = {name}.__decode_checked(__json_document, __json_node, __json_issues);\n\
+                             if __json_issues.length > 0 {{ throw {json_error}(__json_issues); }}\n\
+                             return __json_instance;\n}}\n",
+                            name = class.name.name
+                        ),
+                    ),
+                    None => (
+                        "__decode_node(__json_document: Dynamic, __json_node: UInt64)".to_owned(),
+                        String::new(),
+                    ),
+                };
                 let generated_source = format!(
                     "class __GeneratedJSONCodec {{\n\
                      decode(value: Dynamic): {name} throws JsonConversionError {{\n\
@@ -7637,7 +7828,8 @@ impl<'a> Checker<'a> {
                      __decode_part(document: Dynamic, node: UInt64): {name} throws JsonConversionError {{\n\
                          return {name}.__decode_node(document, node);\n\
                      }}\n\
-                     static __decode_node(__json_document: Dynamic, __json_node: UInt64): {name} throws JsonConversionError {{\n\
+                     {decode_all}\
+                     static {decode_signature}: {name} throws JsonConversionError {{\n\
                          if !JSON.__codec_matches(__json_document, __json_node, \"{shape}\") {{ throw JsonConversionError(\"JSON value does not match the declared `{name}` fields\"); }}\n\
                          {decode_field_bindings}\n\
                          {construct_instance}\n\
@@ -7705,7 +7897,8 @@ impl<'a> Checker<'a> {
                     );
                     continue;
                 };
-                let expected_methods = if validations.is_empty() { 12 } else { 13 };
+                let expected_methods =
+                    12 + usize::from(!validations.is_empty()) + usize::from(rules.is_some());
                 if generated_sink.has_errors() || generated_class.methods.len() != expected_methods
                 {
                     checker.error(
@@ -7760,6 +7953,7 @@ impl<'a> Checker<'a> {
             &generated_enums,
             &codec_fields,
             &data_classes,
+            rules.as_ref(),
         );
 
         // The generated codecs of a class read and write whole documents
@@ -7844,6 +8038,69 @@ impl<'a> Checker<'a> {
     /// The data classes that need a generated codec: the ones the program reads
     /// or writes with `decode_json` and `encode_json`, and the ones inside
     /// another class that has a codec.
+    /// The rules that a codec has to report with `std.data`. `None` when the
+    /// program does not use it, or no class of a codec has rules.
+    fn json_rules(
+        &self,
+        program: &Program,
+        fields: &JsonCodecFields,
+        enums: &HashMap<String, EnumDecl>,
+    ) -> Option<JsonRules> {
+        let named = |name: &str| {
+            program
+                .classes
+                .iter()
+                .find(|class| self.is_declared_by(&class.name.name, class.span, "std.data", name))
+                .map(|class| class.name.name.clone())
+        };
+        let mut rules = JsonRules {
+            issue: named("ValidationIssue")?,
+            error: named("ValidationError")?,
+            json_error: named("JsonValidationError")?,
+            types: HashSet::new(),
+        };
+        for class in Self::class_decls_flat(program) {
+            let has_rules = class.constructors.iter().any(|constructor| {
+                constructor
+                    .body
+                    .statements
+                    .iter()
+                    .any(|statement| is_added_rule(constructor, statement))
+            });
+            if has_rules && fields.contains_key(&class.name.name) {
+                rules.types.insert(class.name.name.clone());
+            }
+        }
+        // Then what holds one of them, until nothing else does. An enum only
+        // passes on what its values hold.
+        loop {
+            let classes = fields
+                .iter()
+                .filter(|(_, fields)| fields.iter().any(|field| rules.mentions(&field.ty)))
+                .map(|(name, _)| name);
+            let enums = enums
+                .iter()
+                .filter(|(_, declaration)| {
+                    declaration
+                        .variants
+                        .iter()
+                        .flat_map(|variant| &variant.associated)
+                        .any(|field| rules.mentions(&field.ty))
+                })
+                .map(|(name, _)| name);
+            let more = classes
+                .chain(enums)
+                .filter(|name| !rules.types.contains(*name))
+                .cloned()
+                .collect::<Vec<_>>();
+            if more.is_empty() {
+                break;
+            }
+            rules.types.extend(more);
+        }
+        (!rules.types.is_empty()).then_some(rules)
+    }
+
     fn requested_data_classes(
         &mut self,
         program: &Program,
