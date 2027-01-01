@@ -52,6 +52,9 @@ pub enum JsonTapeOp {
     Index,
     /// `(document, node, String)`: whether the node has the given shape.
     Matches,
+    /// `(document, node, String)`: what of the node does not have that shape,
+    /// as three lines for each difference.
+    Explain,
     /// `(document, node, String)`: the member with the given key.
     Field,
     /// `(document, node)`: the first item of an array.
@@ -104,7 +107,7 @@ impl JsonTapeOp {
             Self::Matches | Self::Fits(_) => IrType::Boolean,
             Self::Field | Self::Child | Self::Next | Self::Length => IrType::Int(IntWidth::U64),
             Self::Kind => IrType::Int(IntWidth::I32),
-            Self::Text | Self::Key => IrType::String,
+            Self::Text | Self::Key | Self::Explain => IrType::String,
             Self::Integer(width) => IrType::Int(width),
             Self::WriteOpen
             | Self::WriteClose
@@ -135,7 +138,7 @@ impl JsonTapeOp {
                 NODE,
             ],
             Self::Index => &[IrType::Dynamic],
-            Self::Matches | Self::Field => &[IrType::Dynamic, NODE, IrType::String],
+            Self::Matches | Self::Explain | Self::Field => &[IrType::Dynamic, NODE, IrType::String],
             Self::WriteNew => &[],
             Self::WriteNull | Self::WriteFinish => &[IrType::Dynamic],
             Self::WriteOpen | Self::WriteClose | Self::WriteBoolean => {

@@ -43,6 +43,129 @@ share trait JSONCodec<T> {
 // after the other.
 share class JsonIssuesError extends JsonConversionError {
     _issues(): List<String> { return []; }
+
+    // The same list for an error about a part of a document, which is at
+    // `place`.
+    _issues_at(place: String): List<String> {
+        mut placed: List<String> = List();
+        mut at: UInt64 = 0;
+        for text in this._issues() {
+            inmut is_path = at % 3 == 0;
+            inmut joined = text == "" || text.starts_with("[") ? place + text : place + "." + text;
+            placed.add(is_path ? joined : text);
+            at += 1;
+        }
+        return placed;
+    }
+}
+
+// The items of a JSON list, for the code of a route: it reads each one with the
+// codec of its class, and keeps what every item has wrong.
+share class JsonItems {
+    private inmut document: Dynamic;
+    private mut node: UInt64;
+    private mut index: UInt64;
+    private mut found: List<String>;
+
+    private construct(document: Dynamic) {
+        this.document = document;
+        this.node = JSON.__codec_child(document, 0);
+        this.index = 0;
+        this.found = List();
+    }
+
+    static _read(text: String): JsonItems throws JsonConversionError {
+        inmut document = JSON.__codec_read(text);
+        if JSON.__codec_kind(document, 0) != 5 {
+            JSON.__codec_refuse(document, 0, "=must be a list", "JSON document is not an array");
+        }
+        return JsonItems(document);
+    }
+
+    // One hundred failures are enough to answer, with three texts for each.
+    _has_item(): Boolean { return this.node != 0 && this.found.length < 300; }
+    _document(): Dynamic { return this.document; }
+    _node(): UInt64 { return this.node; }
+    _value(): Dynamic { return JSON.__codec_value(this.document, this.node); }
+
+    // An item that is not of a class.
+    _text(): String throws JsonConversionError {
+        this.expect("s");
+        return JSON.__codec_text(this.document, this.node);
+    }
+    _boolean(): Boolean throws JsonConversionError {
+        this.expect("b");
+        return JSON.__codec_kind(this.document, this.node) == 2;
+    }
+    _float64(): Float64 throws JsonConversionError {
+        this.expect("n");
+        return match Float64.parse(JSON.__codec_text(this.document, this.node)) {
+            Ok(value) => value;
+            Error(_) => {
+                this.refuse("=must be a number");
+                0 as Float64
+            }
+        };
+    }
+    _int32(): Int32 throws JsonConversionError {
+        this.expect("i");
+        if !JSON.__codec_fits_int32(this.document, this.node) {
+            this.refuse("=must be an integer between -2147483648 and 2147483647");
+        }
+        return JSON.__codec_int32(this.document, this.node);
+    }
+    _int64(): Int64 throws JsonConversionError {
+        this.expect("i");
+        if !JSON.__codec_fits_int64(this.document, this.node) {
+            this.refuse("=must be an integer between -9223372036854775808 and 9223372036854775807");
+        }
+        return JSON.__codec_int64(this.document, this.node);
+    }
+    _uint64(): UInt64 throws JsonConversionError {
+        this.expect("i");
+        if !JSON.__codec_fits_uint64(this.document, this.node) {
+            this.refuse("=must be an integer between 0 and 18446744073709551615");
+        }
+        return JSON.__codec_uint64(this.document, this.node);
+    }
+
+    private expect(shape: String): Void throws JsonConversionError {
+        if !JSON.__codec_matches(this.document, this.node, shape) { this.refuse(shape); }
+    }
+    private refuse(shape: String): Void throws JsonConversionError {
+        JSON.__codec_refuse(this.document, this.node, shape, "JSON item is not of the declared type");
+    }
+
+    _advance(): Void {
+        this.node = JSON.__codec_next(this.document, this.node);
+        this.index += 1;
+    }
+
+    _fail(error: JsonIssuesError): Void {
+        for text in error._issues_at("[" + this.index.to_string() + "]") { this.found.add(text); }
+    }
+    _issues(): List<String> { return this.found; }
+}
+
+// A document does not have the fields of a class, or they have other types.
+class JsonShapeError extends JsonIssuesError {
+    private inmut found: List<String>;
+    private inmut shown: String;
+
+    construct(found: List<String>, shown: String) {
+        this.found = found;
+        this.shown = shown;
+    }
+
+    #override
+    _issues(): List<String> { return this.found; }
+
+    // Its paths already start at the whole document.
+    #override
+    _issues_at(place: String): List<String> { return this.found; }
+
+    #override
+    message(): String { return this.shown; }
 }
 
 share class JSONLimits {
@@ -469,7 +592,7 @@ share class JSON {
         codec: JSONCodec<T>,
     ): List<T> throws JsonConversionError {
         if JSON.__codec_kind(document, 0) != 5 {
-            throw JsonConversionError("JSON document is not an array");
+            JSON.__codec_refuse(document, 0, "=must be a list", "JSON document is not an array");
         }
         mut items: List<T> = List();
         mut node = JSON.__codec_child(document, 0);
@@ -656,6 +779,28 @@ share class JSON {
 
     static __codec_matches(document: Dynamic, node: UInt64, shape: String): Boolean {
         return false;
+    }
+
+    static __codec_explain(document: Dynamic, node: UInt64, shape: String): String {
+        return "";
+    }
+
+    // Throws the error of a node that does not have a shape, with what it has
+    // different. Generated codecs call it after `__codec_matches`.
+    static __codec_refuse(
+        document: Dynamic,
+        node: UInt64,
+        shape: String,
+        message: String,
+    ): Void throws JsonConversionError {
+        inmut differences = JSON.__codec_explain(document, node, shape);
+        if differences.length == 0 { throw JsonConversionError(message); }
+        throw JsonShapeError(differences.split("\n"), message);
+    }
+
+    // For a form: `found` has the path, the rule and the message of each failure.
+    static __codec_fail(found: List<String>, message: String): Void throws JsonConversionError {
+        throw JsonShapeError(found, message);
     }
 
     static __codec_field(document: Dynamic, node: UInt64, name: String): UInt64 {

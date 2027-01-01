@@ -18,10 +18,12 @@ use crate::json::JsonLimits;
 
 mod build;
 mod events;
+mod explain;
 mod rows;
 
 pub use build::{Builder, from_value};
 pub use events::{Events, events};
+pub use explain::Mismatch;
 pub use rows::{Rows, RowsBlock, read_rows};
 
 /// Values a document may hold, as in `JSON.parse`.

@@ -36,6 +36,10 @@ pub(crate) const DEFAULT_HANDLERS: usize = 128;
 /// connection takes up to two of the tasks that a program may have.
 pub(crate) const MOST_AT_ONCE: u64 = 1_024;
 
+/// Requests that the HTTP/2 connections of a server may hand over at the same
+/// time, when it runs fewer handlers. Each one takes up to two tasks.
+const LEAST_STREAMS: usize = 256;
+
 /// A listener the serving loop can admit connections from.
 pub(crate) enum Listener {
     Tcp(TcpListener),
@@ -205,6 +209,7 @@ where
     let reuse = limits.reuse.then(|| Reuse {
         budget: Arc::clone(&budget),
         phase: phase_updates,
+        streams: Arc::new(Semaphore::new(limits.max_handlers.max(LEAST_STREAMS))),
     });
     let enter = |next| {
         phase.send_if_modified(|current| std::mem::replace(current, next) != next);

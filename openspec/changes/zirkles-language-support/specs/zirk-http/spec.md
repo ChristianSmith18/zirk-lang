@@ -74,6 +74,27 @@ A server SHALL answer 415 to a request whose `Content-Encoding` it does not deco
 - **THEN** that function receives a rejection with the status 415 and an empty body
 - **AND** without the function the client receives 415
 
+### Requirement: A kept HTTP/2 connection carries simultaneous requests
+
+The server methods that keep connections SHALL answer simultaneous requests over one HTTP/2 connection, each independently of the others, whether TLS negotiated HTTP/2 or the client began with it without TLS. They SHALL bound the simultaneous requests, the memory of their bodies and the tasks of the program, and SHALL refuse a request that they cannot take with `REFUSED_STREAM`, so that the client may send it again.
+
+#### Scenario: A browser opens a page
+- **WHEN** a client sends ten requests at the same time over one HTTP/2 connection
+- **THEN** each one gets its own answer, over that connection
+
+#### Scenario: Prior knowledge
+- **WHEN** a client without TLS begins a connection with the HTTP/2 preface
+- **THEN** the server answers with HTTP/2
+- **AND** HTTP/1.1 clients of the same port are answered as before
+
+#### Scenario: One request is cancelled
+- **WHEN** a client cancels one of the requests of a connection
+- **THEN** its handler is cancelled, and the others are answered
+
+#### Scenario: Shutdown with requests in flight
+- **WHEN** the server is asked to stop while a connection has requests in flight
+- **THEN** it takes no more, answers those and closes the connection
+
 ## MODIFIED Requirements
 
 ### Requirement: Multipart form parsing is bounded and binary safe

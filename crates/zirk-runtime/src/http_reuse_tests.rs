@@ -52,6 +52,7 @@ fn serve<T: Send + 'static>(
                     Reuse {
                         budget,
                         phase: updates,
+                        streams: Arc::new(tokio::sync::Semaphore::new(256)),
                     },
                     move |request: HttpRequestValues| {
                         calls
@@ -186,6 +187,7 @@ fn requests_that_follow_closely_share_a_task_and_nothing_else() {
                     Reuse {
                         budget,
                         phase: updates,
+                        streams: Arc::new(tokio::sync::Semaphore::new(256)),
                     },
                     move |_: HttpRequestValues| {
                         let task = crate::executor::current_task();
@@ -400,6 +402,7 @@ fn outlasts_a_second_of_pieces(size: usize) -> bool {
         let reuse = Reuse {
             budget: Budget::new(u64::MAX),
             phase,
+            streams: Arc::new(tokio::sync::Semaphore::new(256)),
         };
         let connection = KeptConnection::new(reuse, BOUND, Duration::from_millis(300));
         let pieces = async {

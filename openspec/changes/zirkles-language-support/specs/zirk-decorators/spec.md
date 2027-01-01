@@ -245,3 +245,54 @@ The OpenAPI document SHALL give the fields of a class the names, and only the fi
 
 - **WHEN** a class has `@Controller` and `@Roles(Role.Admin)`
 - **THEN** `@Controller` finds `Roles` and its values in `target.decorators`
+
+### Requirement: A body can be optional or a list
+
+A `json_body`, `form_body` or `body` parameter with a nullable type SHALL be null when the request has no body, and one with a default value SHALL have it. A body that is present MUST be read as a required one. A `json_body` SHALL accept a list of a class, of text, of numbers or of `Boolean`.
+
+#### Scenario: No body
+
+- **WHEN** a route with `data: NewItem?` receives a request without a body
+- **THEN** the handler receives null
+
+#### Scenario: A wrong body where it is optional
+
+- **WHEN** the same route receives `{`
+- **THEN** it answers 400 without calling the handler
+
+#### Scenario: A list with two wrong items
+
+- **WHEN** a `List<NewItem>` receives items whose second and third have errors
+- **THEN** the rejection has the issues of both, with paths that start with `[1]` and `[2]`
+
+### Requirement: A rejected body names its fields
+
+The rejection of a JSON body or a form SHALL have an issue for each field that is missing, has another type or is out of range, with its path from the start of the body and what it has to be. It MUST NOT have the value that was sent.
+
+#### Scenario: A nested field with another type
+
+- **WHEN** `place.zip` has to be an integer and the body has a text there
+- **THEN** the issue has the path `place.zip`, the rule `Type` and `must be an integer`
+
+### Requirement: A parameter can be the files of a form
+
+The binding `form_file` SHALL give the files of a `multipart/form-data` body with one name: exactly one, one or null, or a list, as the type of the parameter says. `form_body` SHALL read the parts of the same body that are not files. Several parameters MUST share one reading of the body.
+
+#### Scenario: A file and the data of its form
+
+- **WHEN** a route has a file, a list of files and a class with `form_body`, and the client sends all in one form
+- **THEN** each parameter has its part
+
+#### Scenario: Two files where one is expected
+
+- **WHEN** the client sends two files with the name of a parameter that is not a list
+- **THEN** the route answers 400, and the rejection names the field
+
+### Requirement: An answer has the names of enums
+
+A route that answers a class with a field of an enum without values SHALL write the name of its case, which is the text that a body has for it.
+
+#### Scenario: The same object comes back
+
+- **WHEN** a client sends `"color":"Green"` and the route returns the object
+- **THEN** the answer has `"color":"Green"`

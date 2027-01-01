@@ -1,0 +1,13 @@
+// A wrapped function beside a method of the collection library.
+import { stdout } from std.io;
+fn dec Trace() { function(target) { match target.transform { Wrap(wrapper) => { match target.wrap {
+                    Around(next) => { stdout.println("enter " + target.name); return next(...); }
+                    _ => { }
+                } } _ => { } } } }
+@Trace
+fn double(value: Int32): Int32 { return value * 2; }
+fn main(): Void {
+    inmut list: List<Int32> = [3, 1];
+    stdout.println(double(list.take(1)[0]));
+}
+main();

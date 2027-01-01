@@ -373,7 +373,7 @@ impl Transform {
                  try {{\n\
                  inmut __json_document: Dynamic = JSON.__codec_read(text);\n\
                  inmut __json_node: UInt64 = 0;\n\
-                 if !JSON.__codec_matches(__json_document, __json_node, \"{list_shape}\") {{ throw JsonConversionError(\"JSON value is not a list of `{shown}`\"); }}\n\
+                 if !JSON.__codec_matches(__json_document, __json_node, \"{list_shape}\") {{ JSON.__codec_refuse(__json_document, __json_node, \"{list_shape}\", \"JSON value is not a list of `{shown}`\"); }}\n\
                  mut __json_issues: List<{issue}> = List();\n\
                  {read_list}\
                  if __json_issues.length > 0 {{ throw {json_error}(__json_issues); }}\n\

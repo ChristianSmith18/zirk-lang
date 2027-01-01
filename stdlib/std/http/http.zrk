@@ -2844,6 +2844,8 @@ share class HTTPRequest {
     private mut route_info: Fn() => HTTPRouteInfo;
     private mut has_steps: Boolean;
     private mut route_steps: Fn(HTTPRequest, Fn(HTTPRequest) => HTTPResponse) => HTTPResponse;
+    // The parts of the body, once a parameter of the route asked for them.
+    private mut multipart_value: HTTPMultipartData?;
 
     private construct(
         method: String,
@@ -2865,6 +2867,7 @@ share class HTTPRequest {
         this.route_info = HTTPRouteInfo._unknown();
         this.has_steps = false;
         this.route_steps = HTTPRequest._no_steps();
+        this.multipart_value = null;
     }
 
     // A request that did not arrive from a client, to give it to
@@ -3058,6 +3061,52 @@ share class HTTPRequest {
         return HTTPRequest.decode_body_text_native(this.body_value);
     }
 
+    static _text_of(body: Array<Byte>): Result<String, HTTPError> {
+        return HTTPRequest.decode_body_text_native(body);
+    }
+
+    // For the generated code of a route: the type of the body, without its
+    // parameters, or an empty text when the request does not say one.
+    _media_type(): String {
+        return match this.header_values("content-type") {
+            Error(_) => "";
+            Ok(values) => values.length == 1
+                ? values[0].split(";")[0].trim().to_lowercase()
+                : "";
+        };
+    }
+
+    // The parts of a form with files. Several parameters can ask for them, and
+    // the body is read once.
+    _multipart(): Result<HTTPMultipartData, HTTPError> {
+        inmut known = this.multipart_value;
+        if known != null { return Ok(known); }
+        return match HTTPMultipartData.parse(this) {
+            Error(error) => Error<HTTPMultipartData, HTTPError>(error);
+            Ok(parts) => {
+                this.multipart_value = parts;
+                Ok<HTTPMultipartData, HTTPError>(parts)
+            }
+        };
+    }
+
+    // The texts of a form, with files or without them.
+    _form_fields(): Result<HTTPFormData, HTTPError> {
+        if this._media_type() != "multipart/form-data" { return HTTPFormData.parse(this); }
+        return match this._multipart() {
+            Error(error) => Error<HTTPFormData, HTTPError>(error);
+            Ok(parts) => parts._texts();
+        };
+    }
+
+    // The files of a form with this name.
+    _form_files(name: String): Result<List<HTTPMultipartPart>, HTTPError> {
+        return match this._multipart() {
+            Error(error) => Error<List<HTTPMultipartPart>, HTTPError>(error);
+            Ok(parts) => Ok<List<HTTPMultipartPart>, HTTPError>(parts._files(name));
+        };
+    }
+
     // The server routes on the origin-form path and keeps the query separate.
     path(): String {
         if ! this.target_value.contains("?") { return this.target_value; }
@@ -3156,6 +3205,8 @@ share class HTTPFormData {
         return HTTPFormData(fields);
     }
 
+    static _of(fields: List<String>): HTTPFormData { return HTTPFormData(fields); }
+
     // Adds a repeated name/value pair in insertion order. The raw UTF-8 input
     // is bounded before it is retained; encode_urlencoded also checks the
     // larger percent-encoded representation against the 1 MiB wire limit.
@@ -3222,6 +3273,7 @@ share class HTTPFormData {
         inmut writer = JSON.__codec_write_new();
         _ = JSON.__codec_write_open(writer, true);
         mut names: List<String> = List();
+        mut repeated: List<String> = List();
         mut at: UInt64 = 0;
         while at + 1 < known.length {
             inmut name = known[at + 1];
@@ -3237,9 +3289,15 @@ share class HTTPFormData {
                 for value in values { HTTPFormData.write_value(writer, kind, value); }
                 _ = JSON.__codec_write_close(writer, false);
             } else {
+                if values.length > 1 {
+                    repeated.add(name);
+                    repeated.add("Type");
+                    repeated.add("must be only one value");
+                }
                 this.write_field(writer, name, kind, values);
             }
         }
+        if repeated.length != 0 { JSON.__codec_fail(repeated, "a form repeats a field"); }
         mut is_name: Boolean = true;
         for field in this.fields {
             if is_name && !names.contains(field) {
@@ -3576,6 +3634,34 @@ share class HTTPMultipartData {
                 }
             }
         };
+    }
+
+    // The files with this name. An input that nobody filled is sent without a
+    // name of file and without content.
+    _files(name: String): List<HTTPMultipartPart> {
+        mut found: List<HTTPMultipartPart> = List();
+        for mut index: UInt64 = 0; index < this.names.length; index++ {
+            inmut is_empty = this.filenames[index] == "" && this.bodies[index].length == 0;
+            if this.filename_present[index] && this.names[index] == name && !is_empty {
+                inmut part = this.part(index as Int32);
+                if part != null { found.add(part); }
+            }
+        }
+        return found;
+    }
+
+    // The parts that are not files.
+    _texts(): Result<HTTPFormData, HTTPError> {
+        mut fields: List<String> = List();
+        for mut index: UInt64 = 0; index < this.names.length; index++ {
+            if !this.filename_present[index] {
+                match HTTPRequest._text_of(this.bodies[index]) {
+                    Error(error) => { return Error(error); }
+                    Ok(text) => { fields.add(this.names[index]); fields.add(text); }
+                }
+            }
+        }
+        return Ok(HTTPFormData._of(fields));
     }
 
     part_count(): UInt64 { return this.names.length; }
