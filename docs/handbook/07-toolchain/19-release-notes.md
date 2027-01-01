@@ -101,6 +101,8 @@ Commands and permissions:
 - `zirk generate`, the `generators` section of `.zkinit`, and the `component`
   metadata schema with its HTML templates are gone. To write source files from
   other files, run your own program before the build.
+- The `persistence` metadata schema, with the row classes and adapters it
+  generated, is gone. A library or framework maps its own entities.
 - A program whose `main` is declared and never called is reported as `W0467`.
 - Importing `print` or `println` from `std.io` is reported at the import; import
   them from `std.io::stdout`.

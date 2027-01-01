@@ -35,4 +35,6 @@ The change affects decorator expansion, compiler metadata and IR, module-graph p
 
 ## Withdrawn
 
-On 2027-01-01 the build generators (`generators` in `.zkinit`, `zirk generate`) and the component templates that depended on them were removed. A tool that writes source files is a program of its own, not part of the language. The specs `zirk-framework-generators` and `zirk-project-model` of this change were deleted; section 5 of the tasks, except persistence mappings, and the component demonstration describe removed work.
+On 2027-01-01 the build generators (`generators` in `.zkinit`, `zirk generate`) and the component templates that depended on them were removed. A tool that writes source files is a program of its own, not part of the language. The specs `zirk-framework-generators` and `zirk-project-model` of this change were deleted; section 5 of the tasks and the component demonstration describe removed work.
+
+The persistence mapping (schema `persistence`, its generated row classes and adapters) was removed the same day for the same reason: a framework or a library maps its own entities.

@@ -43,8 +43,7 @@ Status: normative design source for Zirk 1.x. This document defines the language
 > Decorator code has no host permissions and fails closed for unsupported
 > builder/wrapper operations.
 > Typed framework metadata now feeds static provider graphs and direct factory
-> calls, generated HTTP route tables and parameter bindings, bounded component
-> templates, and persistence row adapters. Runnable Angular-like,
+> calls, generated HTTP route tables and parameter bindings. Runnable
 > FastAPI-like, NestJS-like, and Spring-like vertical demos cover these slices.
 > They are capability examples, not claims of compatibility with those
 > frameworks: arbitrary syntax generation, runtime reflection, general ORM,
