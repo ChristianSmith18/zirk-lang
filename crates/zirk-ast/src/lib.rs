@@ -100,6 +100,11 @@ pub struct Program {
     /// this file tree. This index lets frontends fail closed before expansion,
     /// including applications on nested lambda parameters.
     pub decorator_syntax_spans: Vec<Span>,
+    /// The names before `.decode_json` and `.encode_json`, such as `User` in
+    /// `User.decode_json(value)`. A data class has those methods only when
+    /// something asks for them.
+    #[serde(default)]
+    pub json_requests: Vec<Ident>,
     pub type_aliases: Vec<TypeAliasDecl>,
     /// `extern "C" fn name(...): T;` (roadmap Phase 4e, `ADR-015`).
     pub externs: Vec<ExternFnDecl>,
@@ -767,6 +772,7 @@ mod decorator_ast_tests {
             functions: vec![function.clone()],
             decorator_declarations: vec![declaration.clone()],
             decorator_syntax_spans: vec![first.span, declaration.span],
+            json_requests: Vec::new(),
             type_aliases: Vec::new(),
             externs: Vec::new(),
             body: Vec::new(),

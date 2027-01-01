@@ -226,6 +226,60 @@ fn json_codec_declared_fields(class: &ClassDecl) -> (Vec<FieldDecl>, bool) {
     (fields, true)
 }
 
+/// The name of the files that hold generated codecs.
+const JSON_CODEC_FILE: &str = "<generated-json-codec>";
+
+/// The parameter that starts the constructor a generated codec adds.
+const JSON_CODEC_PARAMETER: &str = "__json_document";
+
+/// The methods of a generated codec that a class can have on its own.
+const JSON_CODEC_METHODS: [&str; 4] = ["decode", "encode", "decode_json", "encode_json"];
+
+/// Whether the class has no `construct` of its own. Decorators add an empty
+/// one to hold their rules, which starts and ends where they do.
+fn has_no_written_constructor(class: &ClassDecl) -> bool {
+    class.constructors.iter().all(|constructor| {
+        constructor.params.is_empty() && constructor.span == constructor.body.span
+    })
+}
+
+/// Whether the class is only data, so a codec can build it without asking the
+/// author for anything: public fields, and no constructor or one that only
+/// declares them.
+fn is_data_class(class: &ClassDecl) -> bool {
+    let fields_of_constructor = match class.constructors.as_slice() {
+        [constructor] => {
+            constructor.body.statements.is_empty()
+                && class.fields.iter().all(|field| field.is_static)
+                && constructor
+                    .params
+                    .iter()
+                    .all(|param| param.promoted.is_some() && !param.optional)
+        }
+        _ => false,
+    };
+    let (fields, _) = json_codec_declared_fields(class);
+    let mut instance = fields.iter().filter(|field| !field.is_static).peekable();
+    class.kind == ClassKind::Class
+        && class.type_params.is_empty()
+        && class.extends.is_none()
+        && (has_no_written_constructor(class) || fields_of_constructor)
+        && instance.peek().is_some()
+        && instance.all(|field| field.visibility == Visibility::Public)
+        && !class
+            .methods
+            .iter()
+            .any(|method| JSON_CODEC_METHODS.contains(&method.name.name.as_str()))
+}
+
+/// Calls `found` with each name that a type mentions.
+fn each_type_name(reference: &TypeRef, found: &mut impl FnMut(&str)) {
+    found(&reference.name);
+    for argument in &reference.arguments {
+        each_type_name(argument, found);
+    }
+}
+
 /// The checks that decorators such as `require_min_length` added to a
 /// constructor. They keep the place of the decorator, which is outside the
 /// constructor the user wrote, or is the whole of the one the compiler added.
@@ -1545,6 +1599,9 @@ pub struct CheckedProgram {
     pub decorator_applications: Vec<crate::decorators::ResolvedDecoratorApplication>,
     /// Source-ordered contiguous repeatable applications by decorated target.
     pub decorator_application_groups: Vec<crate::decorators::DecoratorApplicationGroup>,
+    /// The classes that are only data, which `decode_json` and `encode_json`
+    /// read and write without `JSONCodec`. Empty without `std.json`.
+    pub data_classes: HashSet<String>,
     /// Application globals from `.zkinit`, resolved against the complete
     /// project's declarations before any function body is type-checked.
     pub project_globals: HashMap<String, ProjectGlobalInfo>,
@@ -3414,6 +3471,8 @@ struct Checker<'a> {
     only_declared_contracts: bool,
     contracts: Vec<ContractType>,
     invalid_json_codec_implementations: HashSet<Span>,
+    /// The classes that a codec can be generated for without asking for it.
+    data_classes: HashSet<String>,
     fn_types: Vec<FnType>,
     /// Interned result types for `Job<T>`.
     job_types: Vec<Type>,
@@ -4769,6 +4828,7 @@ impl<'a> Checker<'a> {
             only_declared_contracts: false,
             contracts: Vec::new(),
             invalid_json_codec_implementations: HashSet::new(),
+            data_classes: HashSet::new(),
             fn_types: Vec::new(),
             job_types: Vec::new(),
             lambdas: HashMap::new(),
@@ -6157,6 +6217,7 @@ impl<'a> Checker<'a> {
             inner_constructions: self.inner_constructions,
             resolved_constructions: self.resolved_constructions,
             resolved_constructor_indices: self.resolved_constructor_indices,
+            data_classes: self.data_classes,
             for_in_iteration: self.for_in_iteration,
             for_in_iterators: self.for_in_iterators,
             for_in_shutdown_events: self.for_in_shutdown_events,
@@ -7059,6 +7120,13 @@ impl<'a> Checker<'a> {
             .iter()
             .map(|enum_decl| (enum_decl.name.name.clone(), enum_decl.clone()))
             .collect::<HashMap<_, _>>();
+        let data_classes = self.requested_data_classes(
+            program,
+            json_codec_contract as u32,
+            &generated_types,
+            &generated_enums,
+        );
+        generated_types.extend(data_classes.iter().cloned());
 
         fn collect_fields(
             classes: &[ClassDecl],
@@ -7088,6 +7156,7 @@ impl<'a> Checker<'a> {
             generated_types: &HashSet<String>,
             generated_enums: &HashMap<String, EnumDecl>,
             codec_fields: &JsonCodecFields,
+            data_classes: &HashSet<String>,
         ) {
             for class in classes {
                 expand_nested(
@@ -7097,14 +7166,17 @@ impl<'a> Checker<'a> {
                     generated_types,
                     generated_enums,
                     codec_fields,
+                    // Only a class of the top level is one.
+                    &HashSet::new(),
                 );
+                let is_data = data_classes.contains(&class.name.name);
                 let derives_self = class.implements.iter().any(|implemented| {
                     let resolved = checker.resolved_name(&implemented.name, implemented.span);
                     checker.contract_id(&resolved) == Some(json_codec_contract)
                         && implemented.arguments.len() == 1
                         && implemented.arguments[0].name == class.name.name
                 });
-                if !derives_self {
+                if !derives_self && !is_data {
                     continue;
                 }
 
@@ -7231,7 +7303,12 @@ impl<'a> Checker<'a> {
                             && field.mutability != Mutability::Mutable
                     })
                     .collect::<Vec<_>>();
-                let uses_immutable_default_constructor = !immutable_default_fields.is_empty();
+                // The implicit constructor takes no values, so a class without
+                // one of its own receives them in the added overload too.
+                let implicit_constructor =
+                    is_data && !promotes && has_no_written_constructor(class);
+                let uses_immutable_default_constructor =
+                    implicit_constructor || !immutable_default_fields.is_empty();
 
                 let instance_fields = || declared.iter().filter(|field| !field.is_static);
                 let mut shape = format!("{{{};", instance_fields().count());
@@ -7369,7 +7446,7 @@ impl<'a> Checker<'a> {
                         + 1;
                     let mut constructor_params = (0..marker_count)
                         .map(|index| match index {
-                            0 => "__json_document: Dynamic".to_owned(),
+                            0 => format!("{JSON_CODEC_PARAMETER}: Dynamic"),
                             _ => format!("__json_marker_{index}: Dynamic"),
                         })
                         .collect::<Vec<_>>();
@@ -7420,8 +7497,14 @@ impl<'a> Checker<'a> {
                         ));
                     }
                     let parameters = constructor_params.join(", ");
+                    // Declaring one removes the implicit one, so it is added.
+                    let implicit = if implicit_constructor && class.constructors.is_empty() {
+                        "construct() {}\n"
+                    } else {
+                        ""
+                    };
                     generated_constructor = format!(
-                        "class {class_name} {{\nconstruct({parameters}) {{\n{constructor_body}}}\n}}\n",
+                        "class {class_name} {{\n{implicit}construct({parameters}) {{\n{constructor_body}}}\n}}\n",
                         class_name = class.name.name
                     );
                     format!(
@@ -7590,10 +7673,8 @@ impl<'a> Checker<'a> {
                     construct_instance = construct_instance,
                     generated_constructor = generated_constructor,
                 );
-                let mut generated_file = zirk_diagnostics::SourceFile::new(
-                    "<generated-json-codec>",
-                    generated_source.clone(),
-                );
+                let mut generated_file =
+                    zirk_diagnostics::SourceFile::new(JSON_CODEC_FILE, generated_source.clone());
                 // The codec copies the class's own expressions, so it belongs
                 // to the package that wrote the class.
                 if let Some(identity) = checker.sources.file(class.span.file).identity() {
@@ -7635,9 +7716,17 @@ impl<'a> Checker<'a> {
                     );
                     continue;
                 }
-                class
-                    .methods
-                    .extend(generated_class.methods.iter().cloned());
+                // A data class does not become its own `JSONCodec`: it only gets
+                // the functions that read and write it.
+                class.methods.extend(
+                    generated_class
+                        .methods
+                        .iter()
+                        .filter(|method| {
+                            !is_data || method.is_static || method.name.name == "__json_validate"
+                        })
+                        .cloned(),
+                );
                 if !validations.is_empty()
                     && let Some(body) = class
                         .methods
@@ -7666,6 +7755,7 @@ impl<'a> Checker<'a> {
             &generated_types,
             &generated_enums,
             &codec_fields,
+            &data_classes,
         );
 
         // The generated codecs of a class read and write whole documents
@@ -7713,7 +7803,7 @@ impl<'a> Checker<'a> {
                     continue;
                 }
                 let mut file = zirk_diagnostics::SourceFile::new(
-                    "<generated-json-codec>",
+                    JSON_CODEC_FILE,
                     format!("class __GeneratedJSONCodec {{\n{methods}}}\n"),
                 );
                 if let Some(identity) = checker.sources.file(class.span.file).identity() {
@@ -7734,6 +7824,7 @@ impl<'a> Checker<'a> {
 
         let mut codecs: HashMap<_, _> = generated_types
             .iter()
+            .filter(|name| !data_classes.contains(*name))
             .map(|name| (name.clone(), name.clone()))
             .collect();
         // A class may come before the one it extends.
@@ -7744,6 +7835,86 @@ impl<'a> Checker<'a> {
                 break;
             }
         }
+    }
+
+    /// The data classes that need a generated codec: the ones the program reads
+    /// or writes with `decode_json` and `encode_json`, and the ones inside
+    /// another class that has a codec.
+    fn requested_data_classes(
+        &mut self,
+        program: &Program,
+        json_codec_contract: u32,
+        derived: &HashSet<String>,
+        enums: &HashMap<String, EnumDecl>,
+    ) -> HashSet<String> {
+        // A class whose codec is another class is read by that one.
+        let mut by_another = HashSet::new();
+        for class in Self::class_decls_flat(program) {
+            for implemented in &class.implements {
+                let resolved = self.resolved_name(&implemented.name, implemented.span);
+                if self.contract_id(&resolved) == Some(json_codec_contract)
+                    && let [value] = implemented.arguments.as_slice()
+                {
+                    by_another.insert(value.name.clone());
+                }
+            }
+        }
+        let classes = program
+            .classes
+            .iter()
+            .map(|class| (class.name.name.as_str(), class))
+            .collect::<HashMap<_, _>>();
+        let can_have_one = |name: &str| {
+            classes.get(name).is_some_and(|class| {
+                let package = self.sources.file(class.span.file).identity();
+                is_data_class(class)
+                    && !by_another.contains(name)
+                    && !package.is_some_and(|package| package.package.starts_with("std."))
+            })
+        };
+        self.data_classes = classes
+            .keys()
+            .filter(|name| can_have_one(name))
+            .map(|name| (*name).to_owned())
+            .collect();
+
+        let mut pending = derived.iter().cloned().collect::<Vec<_>>();
+        let mut seen = HashSet::new();
+        let mut requested = HashSet::new();
+        for class in &program.json_requests {
+            let name = self.resolved_name(&class.name, class.span);
+            if self.data_classes.contains(&name) {
+                requested.insert(name.clone());
+                pending.push(name);
+            }
+        }
+        while let Some(name) = pending.pop() {
+            if !seen.insert(name.clone()) {
+                continue;
+            }
+            let mut types = Vec::new();
+            if let Some(class) = classes.get(name.as_str()) {
+                let (fields, _) = json_codec_declared_fields(class);
+                types.extend(fields.into_iter().map(|field| field.ty));
+            } else if let Some(declaration) = enums.get(&name) {
+                let values = declaration
+                    .variants
+                    .iter()
+                    .flat_map(|item| &item.associated);
+                types.extend(values.map(|field| field.ty.clone()));
+            }
+            for reference in &types {
+                each_type_name(reference, &mut |name| {
+                    if self.data_classes.contains(name) {
+                        requested.insert(name.to_owned());
+                    } else if !enums.contains_key(name) {
+                        return;
+                    }
+                    pending.push(name.to_owned());
+                });
+            }
+        }
+        requested
     }
 
     fn resolve_project_globals(&mut self, fallback_span: Span) {
@@ -9295,7 +9466,7 @@ impl<'a> Checker<'a> {
     /// wrapper is a generated file too, but a person wrote its code.
     fn in_generated_codec(&self, at: Span) -> bool {
         let file = self.sources.file(at.file);
-        file.generated_for().is_some() && file.name() == "<generated-json-codec>"
+        file.generated_for().is_some() && file.name() == JSON_CODEC_FILE
     }
 
     /// Reports naming a declaration that another file keeps to itself.
@@ -15739,6 +15910,11 @@ impl<'a> Checker<'a> {
         let Some(id) = self.class_decl_id(decl) else {
             return;
         };
+        // The implicit constructor, written down next to a generated codec,
+        // leaves what it always did.
+        if constructor.params.is_empty() && self.in_generated_codec(constructor.span) {
+            return;
+        }
 
         // Only a field with no type default has to be written: an omitted
         // attribute receives its default before any initializer or constructor
@@ -36603,15 +36779,25 @@ impl<'a> Checker<'a> {
         }
 
         let arity = expr.args.len();
+        // Only a generated codec calls the constructor it added.
+        let in_codec = self.in_generated_codec(expr.span);
+        let is_hidden = |params: &[ParamInfo]| {
+            !in_codec
+                && params
+                    .first()
+                    .is_some_and(|first| first.name == JSON_CODEC_PARAMETER)
+        };
         let arity_candidates: Vec<usize> = constructors
             .iter()
             .enumerate()
+            .filter(|(_, params)| !is_hidden(params))
             .filter_map(|(index, params)| admits_arity(params, arity).then_some(index))
             .collect();
 
         if arity_candidates.is_empty() {
             let arities: Vec<String> = constructors
                 .iter()
+                .filter(|params| !is_hidden(params))
                 .map(|p| p.len().to_string())
                 .collect::<std::collections::BTreeSet<_>>()
                 .into_iter()

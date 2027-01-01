@@ -1,0 +1,86 @@
+import { JSON, JSONCodec, JsonConversionError } from std.json;
+import { stdout } from std.io;
+
+fn dec Min(size: Int32) {
+    attribute(target) {
+        match target.transform {
+            Augment(builder) => { builder.require_min_length(size); }
+            _ => { }
+        }
+    }
+}
+
+class City {
+    name: String;
+    inmut code: Int32 = 7;
+}
+
+// Nothing asks for JSON here: not a constructor, not `JSONCodec`.
+class Item {
+    @Min(3)
+    name: String;
+    inmut price: Float64;
+    city: City;
+    others: List<City> = [];
+    note: String?;
+    amount: Int32 = 1;
+}
+
+class Short {
+    construct(@Min(3) public name: String, public amount: Int32 = 2) { }
+}
+
+// A class with its own codec can hold one without it.
+class Order implements JSONCodec<Order> {
+    public item: Item;
+    construct(item: Item) { this.item = item; }
+}
+
+class Empty {
+    name: String;
+    amount: Int32 = 4;
+}
+
+fn read(text: String): String {
+    try {
+        inmut item: Item = Item.decode_json(JSON.parse(text));
+        return item.name + " " + item.price.to_string() + " " + item.city.name + " "
+            + item.city.code.to_string() + " " + item.others.length.to_string() + " "
+            + (item.note ?? "-") + " " + item.amount.to_string();
+    }
+    catch JsonConversionError(error) { return error.message(); }
+}
+
+fn short(text: String): String {
+    try {
+        inmut value: Short = Short.decode_json(JSON.parse(text));
+        return value.name + " " + value.amount.to_string();
+    }
+    catch JsonConversionError(error) { return error.message(); }
+}
+
+fn main(): Void {
+    inmut city: String = "\{\"name\":\"Arica\"\}";
+    stdout.println(read("\{\"name\":\"lamp\",\"price\":2.5,\"note\":null,\"city\":" + city + "\}"));
+    stdout.println(read(
+        "\{\"name\":\"lamp\",\"price\":2.5,\"note\":\"new\",\"amount\":9,\"city\":\{\"name\":\"Iquique\",\"code\":8\},\"others\":[" + city + "]\}"
+    ));
+    stdout.println(read("\{\"price\":2.5,\"note\":null,\"city\":" + city + "\}"));
+    stdout.println(read("\{\"name\":\"la\",\"price\":2.5,\"note\":null,\"city\":" + city + "\}"));
+    stdout.println(short("\{\"name\":\"lamp\"\}"));
+    stdout.println(short("\{\"name\":\"la\"\}"));
+    try {
+        inmut text: String = "\{\"item\":\{\"name\":\"desk\",\"price\":1.5,\"note\":null,\"city\":" + city + "\}\}";
+        inmut order: Order = Order.decode_json(JSON.parse(text));
+        stdout.println(order.item.name);
+        stdout.println(JSON.stringify(Order.encode_json(order)));
+        // The constructor that every class has without writing one stays.
+        mut empty: Empty = Empty();
+        stdout.println("[" + empty.name + "] " + empty.amount.to_string());
+        empty = Empty.decode_json(JSON.parse("\{\"name\":\"full\"\}"));
+        stdout.println(JSON.stringify(Empty.encode_json(empty)));
+    }
+    catch JsonConversionError(error) { stdout.println(error.message()); }
+}
+
+main();
