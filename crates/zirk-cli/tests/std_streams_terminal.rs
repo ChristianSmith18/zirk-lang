@@ -1308,8 +1308,13 @@ fn a_compiled_program_is_approved_once_until_its_code_changes() {
         text.contains("the code of the package plain changed"),
         "{text}"
     );
-    assert!(text.contains("Allow these 2 exact operations"), "{text}");
-    assert!(!text.contains("filesystem.read"), "{text}");
+    assert!(
+        text.contains("Allow these 2 exact operations, and the 3 approved before, whenever"),
+        "{text}"
+    );
+    let (asked, kept) = text.split_once("also for this file:").unwrap();
+    assert!(!asked.contains("filesystem.read"), "{text}");
+    assert!(kept.contains("filesystem.read"), "{text}");
     assert!(started(shop.built()).contains("plain also read one"));
 
     // The code of the application.
@@ -1355,6 +1360,11 @@ fn everything_is_allowed_only_in_the_run_that_says_so() {
     all(&output(shop.zirk(&["run", ".", "--allow-all"])));
     let text = output(shop.zirk(&["run", "."]));
     assert!(text.contains("ZIRK_NAMED_A denied"), "{text}");
+    // The variable is for a program that is started without `zirk`.
+    let mut run = shop.zirk(&["run", "."]);
+    run.env("ZIRK_ALLOW_ALL", "1");
+    let text = output(run);
+    assert!(text.contains("ZIRK_NAMED_A denied"), "{text}");
 
     assert!(
         shop.zirk(&["build", "."])
@@ -1381,6 +1391,124 @@ fn everything_is_allowed_only_in_the_run_that_says_so() {
     );
     let text = output(shop.zirk(&["build", ".", "--allow-all"]));
     assert!(text.contains("only for `zirk run`"), "{text}");
+}
+
+/// What a command printed, and whether it succeeded, with nobody to answer.
+fn unattended(mut command: Command) -> (String, bool) {
+    let output = command.stdin(Stdio::null()).output().unwrap();
+    let text = [output.stdout, output.stderr].concat();
+    let text = String::from_utf8_lossy(&text).into_owned();
+    (text, output.status.success())
+}
+
+/// An approval is for the manifest that the question came from.
+#[test]
+fn what_the_manifest_no_longer_names_is_not_allowed() {
+    let shop = Shop::new("streams_manifest");
+    let build = || unattended(shop.zirk(&["build", "."])).0;
+    let approve = || shop.zirk(&["permissions", "approve", "build/shop"]);
+    build();
+    answered(approve(), &[b"y\n"], "Approved:");
+    assert!(unattended(shop.built()).0.contains("file is blue"));
+
+    let manifest = shop.root.join(".zkinit");
+    let fewer = SHOP.replace("    filesystem.read: \"config.txt\";\n", "");
+    assert_ne!(fewer, SHOP);
+    std::fs::write(&manifest, fewer).unwrap();
+    let text = build();
+    assert!(text.contains("changed since it was approved"), "{text}");
+    let (text, _) = unattended(shop.built());
+    assert!(text.contains("file denied"), "{text}");
+    let (text, succeeded) = answered(approve(), &[b"y\n"], "Approved:");
+    assert!(succeeded && !text.contains("config.txt"), "{text}");
+    let (text, _) = unattended(shop.built());
+    assert!(text.contains("ZIRK_NAMED_A is one"), "{text}");
+    assert!(text.contains("file denied"), "{text}");
+}
+
+/// A file that `zirk build` did not write says itself what code it has, so a
+/// person has to answer for it.
+#[test]
+fn another_file_with_the_same_list_is_asked_for_again() {
+    let shop = Shop::new("streams_other_file");
+    let approve = || shop.zirk(&["permissions", "approve", "build/shop"]);
+    unattended(shop.zirk(&["build", "."]));
+    answered(approve(), &[b"y\n"], "Approved:");
+    // The same file: there is nothing to ask.
+    let (text, succeeded) = unattended(approve());
+    assert!(succeeded && text.contains("Approved:"), "{text}");
+
+    let program = shop.root.join("build/shop");
+    let mut contents = std::fs::read(&program).unwrap();
+    contents.push(b'x');
+    std::fs::write(&program, contents).unwrap();
+    let (text, succeeded) = unattended(approve());
+    assert!(!succeeded && text.contains("in a terminal"), "{text}");
+    assert!(!unattended(shop.zirk(&["permissions", "export", "build/shop"])).1);
+    let (text, succeeded) = answered(approve(), &[b"y\n"], "Approved:");
+    assert!(succeeded, "{text}");
+    assert!(text.contains("another file"), "{text}");
+    assert!(text.contains("Allow these 4 exact operations"), "{text}");
+}
+
+/// Only what is typed after the question answers it, and only for the record
+/// that it was about.
+#[test]
+fn an_approval_answers_the_question_that_is_on_the_screen() {
+    let shop = Shop::new("streams_question");
+    unattended(shop.zirk(&["build", "."]));
+    let start = |pty: &Pty| {
+        let stream = || Stdio::from(pty.terminal.try_clone().unwrap());
+        let child = shop
+            .zirk(&["permissions", "approve", "build/shop"])
+            .stdin(stream())
+            .stdout(stream())
+            .stderr(stream())
+            .spawn()
+            .unwrap();
+        let output = Transcript::default();
+        output.follow(pty.master.try_clone().unwrap());
+        (child, output)
+    };
+    let mut pty = Pty::open();
+    pty.send(b"y\n");
+    let (mut child, output) = start(&pty);
+    output.wait_for("[y/N]");
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(child.try_wait().unwrap().is_none(), "{}", output.text());
+    pty.send(b"y\n");
+    output.wait_for("Approved:");
+    assert!(wait(&mut child).success());
+
+    // Revoked while the question is open.
+    let program = shop.root.join("build/shop");
+    let mut contents = std::fs::read(&program).unwrap();
+    contents.push(b'x');
+    std::fs::write(&program, contents).unwrap();
+    let mut pty = Pty::open();
+    let (mut child, output) = start(&pty);
+    output.wait_for("[y/N]");
+    let revoke = || unattended(shop.zirk(&["permissions", "revoke", "build/shop"]));
+    assert!(revoke().0.contains("revoked"));
+    pty.send(b"y\n");
+    let text = output.wait_for("nothing was approved");
+    assert!(!wait(&mut child).success(), "{text}");
+    assert!(revoke().0.contains("No saved permission approval"));
+}
+
+/// The approval of a program that was deleted can be forgotten.
+#[test]
+fn a_program_that_is_gone_can_be_revoked() {
+    let shop = Shop::new("streams_gone");
+    unattended(shop.zirk(&["build", "."]));
+    let approve = shop.zirk(&["permissions", "approve", "build/shop"]);
+    answered(approve, &[b"y\n"], "Approved:");
+    std::fs::remove_dir_all(shop.root.join("build")).unwrap();
+    let revoke = || unattended(shop.zirk(&["permissions", "revoke", "build/shop"]));
+    let (text, succeeded) = revoke();
+    assert!(succeeded && text.contains("revoked for"), "{text}");
+    let records = shop.home.join(".local/share/zirk/security/programs");
+    assert_eq!(std::fs::read_dir(records).unwrap().count(), 0);
 }
 
 /// A file that runs as the application is in its hash, also when it is between

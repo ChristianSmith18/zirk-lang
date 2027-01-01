@@ -1469,7 +1469,9 @@ fn permissions(args: &[String]) -> i32 {
     use zirk_cli::program_approvals as programs;
 
     if let [command, program] = args
-        && programs::is_program(std::path::Path::new(program))
+        && (programs::is_program(std::path::Path::new(program))
+            || matches!(command.as_str(), "history" | "revoke")
+                && programs::is_gone(std::path::Path::new(program)))
     {
         let program = std::path::Path::new(program);
         let result = match command.as_str() {
