@@ -1108,6 +1108,8 @@ fn check_generated_component_templates(
     }
     program.imports.extend(generated.imports);
     program.functions.extend(generated.functions);
+    program.json_requests.extend(generated.json_requests);
+    program.named_calls.extend(generated.named_calls);
     let mut generated_diagnostics = DiagnosticSink::new();
     let checked = match cancellation {
         Some(cancellation) => zirk_sema::check_with_globals_cancellable(
@@ -1741,6 +1743,8 @@ fn check_generated_persistence_mappings(
     program.imports.extend(generated.imports);
     program.classes.extend(generated.classes);
     program.functions.extend(generated.functions);
+    program.json_requests.extend(generated.json_requests);
+    program.named_calls.extend(generated.named_calls);
     let mut generated_diagnostics = DiagnosticSink::new();
     let checked = match cancellation {
         Some(cancellation) => zirk_sema::check_with_globals_cancellable(
@@ -2133,6 +2137,8 @@ fn check_generated_provider_factories(
     }
     program.imports.extend(generated.imports);
     program.classes.extend(generated.classes);
+    program.json_requests.extend(generated.json_requests);
+    program.named_calls.extend(generated.named_calls);
     let module_routes = module_routes_placeholder(program, sources).map(|function| function.span);
     for mut generated_function in generated.functions {
         if let Some(index) = program.functions.iter().position(|function| {
@@ -3080,6 +3086,8 @@ fn install_framework_route_factory_placeholder(
     }
     program.imports.extend(generated.imports);
     program.functions.extend(generated.functions);
+    program.json_requests.extend(generated.json_requests);
+    program.named_calls.extend(generated.named_calls);
     true
 }
 
