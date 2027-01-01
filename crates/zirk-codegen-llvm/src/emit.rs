@@ -2349,6 +2349,18 @@ fn emit_c_entrypoint<'ctx>(
     ] {
         register_elements(context, builder, llvm, module, elements, name, register);
     }
+    if let Some(declared) = &module.declared_permissions {
+        let declared = builder
+            .build_global_string_ptr(declared, "zk.permissions")
+            .expect("the named permissions");
+        builder
+            .build_call(
+                runtime.ask_declared_permissions,
+                &[declared.as_pointer_value().into()],
+                "",
+            )
+            .expect("call asking for the named permissions");
+    }
     // `zirk_main` runs as the body of the cooperative executor's root task
     // (`ADR-017`) rather than being called directly, so a `main` that spawns
     // tasks is driven to completion before this returns.

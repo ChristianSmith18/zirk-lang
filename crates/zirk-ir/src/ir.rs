@@ -817,6 +817,11 @@ pub struct Module {
     /// package cannot choose it.
     #[serde(skip)]
     pub requester: Option<String>,
+    /// The resources that the manifests of the program name, as the JSON that
+    /// the runtime reads when it starts. Set by whoever compiles the program;
+    /// never read from the serialized form.
+    #[serde(skip)]
+    pub declared_permissions: Option<String>,
     /// Whether some module of the program creates a `Weak<T>`, which lets it
     /// see how long a reference is held. Set by whoever compiles the program;
     /// never read from the serialized form.

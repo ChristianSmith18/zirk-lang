@@ -138,6 +138,7 @@ pub mod symbols {
     /// Registers a joinable branch with a scope.
     pub const BRANCH_REGISTER: &str = "zirk_rt_branch_register";
     /// Registers how an uncaught Throwable is worded.
+    pub const ASK_DECLARED_PERMISSIONS: &str = "zirk_rt_ask_declared_permissions";
     pub const SET_FAILURE_REPORT: &str = "zirk_rt_set_failure_report";
     /// Why the service callback that just returned should not have.
     pub const SERVICE_RETURNED_CURRENT: &str = "zirk_rt_service_returned_current";
@@ -893,6 +894,7 @@ pub struct Runtime<'ctx> {
     pub branch_register: FunctionValue<'ctx>,
     pub job_discard: FunctionValue<'ctx>,
     pub offer_pending_exception: FunctionValue<'ctx>,
+    pub ask_declared_permissions: FunctionValue<'ctx>,
     pub set_failure_report: FunctionValue<'ctx>,
     pub service_returned_current: FunctionValue<'ctx>,
     pub cancel: FunctionValue<'ctx>,
@@ -1662,6 +1664,11 @@ pub fn declare<'ctx>(context: &'ctx Context, module: &Module<'ctx>) -> Runtime<'
     let branch_register = module.add_function(
         symbols::BRANCH_REGISTER,
         void.fn_type(&[i64.into(), i64.into()], false),
+        external,
+    );
+    let ask_declared_permissions = module.add_function(
+        symbols::ASK_DECLARED_PERMISSIONS,
+        void.fn_type(&[ptr.into()], false),
         external,
     );
     let set_failure_report = module.add_function(
@@ -4482,6 +4489,7 @@ pub fn declare<'ctx>(context: &'ctx Context, module: &Module<'ctx>) -> Runtime<'
         branch_register,
         job_discard,
         offer_pending_exception,
+        ask_declared_permissions,
         set_failure_report,
         service_returned_current,
         cancel,

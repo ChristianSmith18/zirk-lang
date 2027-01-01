@@ -173,6 +173,9 @@ pub struct ProjectManifest {
     pub dev_dependencies: BTreeMap<String, Dependency>,
     pub globals: BTreeMap<String, GlobalVariable>,
     pub requires: std::collections::BTreeSet<Capability>,
+    /// The exact resources that `requires` names, which the program asks for
+    /// when it starts. Their capabilities are in `requires` too.
+    pub resources: BTreeMap<Capability, std::collections::BTreeSet<String>>,
     pub generators: BTreeMap<String, GeneratorDeclaration>,
     pub spans: ManifestSpans,
     /// Environment requirements declared by this application or package.
@@ -1161,6 +1164,7 @@ pub fn parse_legacy_manifest(text: &str) -> Result<ProjectManifest, ProjectError
         dev_dependencies: BTreeMap::new(),
         globals: BTreeMap::new(),
         requires,
+        resources: BTreeMap::new(),
         generators: BTreeMap::new(),
         spans: ManifestSpans::default(),
         environment_permissions,
@@ -3366,6 +3370,50 @@ inspect_interfaces: { enabled: true; during: runtime; }
                 .contains(&"field User.id: Int32 [public inmut]".into())
         );
         assert_ne!(integer.fingerprint, text.fingerprint);
+    }
+
+    #[test]
+    fn requires_names_exact_resources() {
+        let manifest = |requires: &str| {
+            parse_manifest(&format!(
+                "project {{ name: \"a\"; version: \"0.1.0\"; type: application; }}\nrequires {{ {requires} }}"
+            ))
+        };
+        let parsed = manifest(
+            "environment.read: \"PORT\"; environment.read: \"HOST\"; filesystem.read: \"config/app.json\"; network.connect;",
+        )
+        .unwrap();
+        assert!(parsed.requires.contains(&Capability::EnvironmentRead));
+        assert_eq!(parsed.resources[&Capability::EnvironmentRead].len(), 2);
+        assert!(!parsed.resources.contains_key(&Capability::NetworkConnect));
+        let text = format_manifest(&parsed);
+        assert!(text.contains("    environment.read: \"HOST\";\n"), "{text}");
+        assert_eq!(parse_manifest(&text).unwrap().resources, parsed.resources);
+
+        for (requires, expected) in [
+            ("network.listen: \"somewhere\";", "such as `127.0.0.1:8080`"),
+            (
+                "environment.read: \"A\"; environment.read: \"A\";",
+                "duplicate resource",
+            ),
+            (
+                "environment.read; environment.read: \"A\";",
+                "with and without a resource",
+            ),
+            (
+                "environment.read: \"A\"; environment.read;",
+                "with and without a resource",
+            ),
+            (
+                "environment.read; environment.read;",
+                "duplicate capability",
+            ),
+            ("process.shell: \"ls\";", "cannot name a resource"),
+            ("filesystem.read: \"\";", "the path of a file"),
+        ] {
+            let error = manifest(requires).unwrap_err().to_string();
+            assert!(error.contains(expected), "{requires}: {error}");
+        }
     }
 
     #[test]

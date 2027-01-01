@@ -14,9 +14,9 @@ use zirk_runtime_core::network_policy::{
     EffectiveNetworkGrant, NetworkOrigin, NetworkPolicyError, validate_local_endpoint,
 };
 use zirk_runtime_core::permission_grant::{
-    APPLICATION_REQUESTER, FilesystemOperationScope, FilesystemScopeExtent,
-    PermissionHistoryAction, PermissionScopes, ResourceScopes, SignedPermissionGrant,
-    SignedPermissionHistoryEvent, VerifiedPermissionGrant,
+    APPLICATION_REQUESTER, DeclaredPermission, FilesystemOperationScope, FilesystemScopeExtent,
+    NATIVE_RESOURCE, PermissionHistoryAction, PermissionScopes, ResourceScopes,
+    SignedPermissionGrant, SignedPermissionHistoryEvent, VerifiedPermissionGrant, resource_problem,
 };
 
 use crate::filesystem::paths;
@@ -26,6 +26,8 @@ static VERIFIED_GRANT: OnceLock<Option<VerifiedPermissionGrant>> = OnceLock::new
 static LIVE_SCOPES: OnceLock<RwLock<PermissionScopes>> = OnceLock::new();
 static PROMPT_LOCK: Mutex<()> = Mutex::new(());
 static WARNED_DENIALS: OnceLock<Mutex<BTreeSet<String>>> = OnceLock::new();
+/// What the user refused when the program started, for as long as it runs.
+static REFUSED: OnceLock<Vec<DeclaredPermission>> = OnceLock::new();
 static NEXT_TEMP_FILE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 pub(crate) use crate::context::requester::{
@@ -181,10 +183,6 @@ pub fn request_resource(capability: &str, resource: &str) -> bool {
     request_resource_for(&active_requester(), capability, resource)
 }
 
-/// The resource a `native.call` consent names: the package's native code as a
-/// whole, since a call cannot be confined to less.
-const NATIVE_RESOURCE: &str = "native functions";
-
 /// Whether `package` may call native code, asking the user the first time.
 /// Generated code calls this before a package's native call and raises
 /// `PermissionDeniedError` when it answers 0.
@@ -275,6 +273,10 @@ fn request_resource_for(identity: &str, capability: &str, resource: &str) -> boo
     if scope_contains(&current.of(identity), capability, resource) {
         return true;
     }
+    if was_refused(identity, capability, resource) {
+        warn_denied(capability, resource, &requester_text(identity));
+        return false;
+    }
 
     let _prompt = PROMPT_LOCK
         .lock()
@@ -330,6 +332,112 @@ fn request_resource_for(identity: &str, capability: &str, resource: &str) -> boo
             .unwrap_or_else(std::sync::PoisonError::into_inner) = updated;
     }
     true
+}
+
+fn was_refused(identity: &str, capability: &str, resource: &str) -> bool {
+    REFUSED.get().is_some_and(|refused| {
+        refused.iter().any(|permission| {
+            permission.requester == identity
+                && permission.capability == capability
+                && permission.resource == resource
+        })
+    })
+}
+
+/// Asks once for every resource that the manifests name and that is not
+/// approved yet, before the program runs. Naming a resource grants nothing.
+///
+/// # Safety
+/// `declared` is a NUL-terminated string that lives for the rest of the
+/// process.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zirk_rt_ask_declared_permissions(declared: *const c_char) {
+    // SAFETY: generated code passes a constant string.
+    let declared = unsafe { CStr::from_ptr(declared) };
+    let Ok(declared) = serde_json::from_slice::<Vec<DeclaredPermission>>(declared.to_bytes())
+    else {
+        return;
+    };
+    if !can_ask(io::stdin().is_terminal(), io::stderr().is_terminal()) {
+        return;
+    }
+    let scopes = current_scopes();
+    let missing = missing_permissions(declared, &scopes);
+    if missing.is_empty() {
+        return;
+    }
+    let terminal = crate::terminal::prompt_guard();
+    eprint!(
+        "{}",
+        startup_prompt_text(
+            &project_display_name(),
+            &missing,
+            requester_text,
+            started_directly(),
+        )
+    );
+    let mut answer = String::new();
+    let approved = io::stderr().flush().is_ok()
+        && io::stdin().read_line(&mut answer).is_ok()
+        && matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes");
+    drop(terminal);
+    if !approved {
+        let _ = REFUSED.set(missing);
+        return;
+    }
+    let mut updated = scopes;
+    for permission in missing {
+        let add = |scopes: &mut PermissionScopes| {
+            add_scope(
+                scopes.of_mut(&permission.requester),
+                &permission.capability,
+                &permission.resource,
+            );
+        };
+        let requester = requester_text(&permission.requester);
+        if save_approval(
+            &permission.requester,
+            &permission.capability,
+            &permission.resource,
+            &requester,
+            add,
+        ) {
+            add(&mut updated);
+        } else {
+            warn_denied(&permission.capability, &permission.resource, &requester);
+        }
+    }
+    if let Some(live) = LIVE_SCOPES.get() {
+        *live
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = updated;
+    }
+}
+
+/// The named resources that can be approved and are not, as an operation on
+/// each would name it.
+fn missing_permissions(
+    declared: Vec<DeclaredPermission>,
+    scopes: &PermissionScopes,
+) -> Vec<DeclaredPermission> {
+    let mut missing: Vec<DeclaredPermission> = Vec::new();
+    for mut permission in declared {
+        if permission.capability.starts_with("filesystem.") {
+            let Some(path) = crate::filesystem::declared_path(&permission.resource) else {
+                continue;
+            };
+            permission.resource = path;
+        }
+        let (capability, resource) = (&permission.capability, &permission.resource);
+        if is_canonical_resource(capability, resource)
+            && !reaches_approval_store(capability, resource, None)
+            && !scope_contains(&scopes.of(&permission.requester), capability, resource)
+            && !missing.contains(&permission)
+        {
+            missing.push(permission);
+        }
+    }
+    missing
 }
 
 /// Requests one operation-specific filesystem scope. These approvals are
@@ -564,27 +672,6 @@ fn scope_contains(scopes: &ResourceScopes, capability: &str, resource: &str) -> 
 
 fn is_canonical_resource(capability: &str, resource: &str) -> bool {
     match capability {
-        "network.connect" => NetworkOrigin::parse(resource).is_ok(),
-        "network.listen" | "network.udp.listen" => resource
-            .parse::<std::net::SocketAddr>()
-            .is_ok_and(|address| address.to_string() == resource),
-        "network.udp.send" => {
-            if let Some(group) = resource.strip_prefix("udp-multicast://") {
-                zirk_runtime_core::network_policy::parse_multicast_resource(group).is_some()
-            } else if let Some(destination) = resource.strip_prefix("udp://") {
-                destination
-                    .parse::<std::net::SocketAddr>()
-                    .is_ok_and(|address| address.port() != 0 && address.to_string() == destination)
-            } else {
-                false
-            }
-        }
-        "network.local.connect" | "network.local.listen" => {
-            validate_local_endpoint(resource).is_ok()
-        }
-        "network.inspect_interfaces" => resource == "network interfaces",
-        "environment.read" | "secrets.read" => validate_name(resource).is_ok(),
-        "environment.list_names" => resource == "all environment names",
         "filesystem.read" | "filesystem.write" | "filesystem.metadata" => {
             // The codec rejects NUL and any spelling it would not produce.
             let Ok(path) = paths::host_path(resource) else {
@@ -600,9 +687,7 @@ fn is_canonical_resource(capability: &str, resource: &str) -> bool {
                 && paths::spelled(&path).as_deref() == Ok(resource)
         }
         "process.execute" => crate::process::is_canonical_resource(resource),
-        "process.shell" => false,
-        "native.call" => resource == NATIVE_RESOURCE,
-        _ => false,
+        _ => resource_problem(capability, resource).is_none(),
     }
 }
 
@@ -730,6 +815,49 @@ fn prompt_text(
         escape_display(resource),
         escape_display(requester),
     )
+}
+
+/// The question of the start: one line for each resource, under the one that
+/// asks for it, whatever the values contain.
+fn startup_prompt_text(
+    project: &str,
+    missing: &[DeclaredPermission],
+    requester_text: impl Fn(&str) -> String,
+    until_exit: bool,
+) -> String {
+    let mut text = format!(
+        "Zirk permission request\n  Project: {}\n",
+        escape_display(project)
+    );
+    let mut requesters: Vec<&str> = Vec::new();
+    for permission in missing {
+        if !requesters.contains(&permission.requester.as_str()) {
+            requesters.push(&permission.requester);
+        }
+    }
+    for requester in requesters {
+        text.push_str(&format!(
+            "  Requested by: {}\n",
+            escape_display(&requester_text(requester))
+        ));
+        for permission in missing.iter().filter(|item| item.requester == requester) {
+            text.push_str(&format!(
+                "    {}: {}\n",
+                escape_display(&permission.capability),
+                escape_display(&permission.resource)
+            ));
+        }
+    }
+    let duration = if until_exit {
+        " until the program ends"
+    } else {
+        ""
+    };
+    text.push_str(&match missing.len() {
+        1 => format!("Allow this exact operation{duration}? [y/N] "),
+        count => format!("Allow these {count} exact operations{duration}? [y/N] "),
+    });
+    text
 }
 
 /// The one-line warning for a denied `attempted` operation.
@@ -1491,6 +1619,46 @@ mod tests {
             prompt(true).ends_with("Allow this exact operation until the program ends? [y/N] ")
         );
         assert!(prompt(false).ends_with("Allow this exact operation? [y/N] "));
+    }
+
+    #[test]
+    fn the_question_of_the_start_names_each_missing_resource_once() {
+        let named = |requester: &str, capability: &str, resource: &str| DeclaredPermission {
+            requester: requester.into(),
+            capability: capability.into(),
+            resource: resource.into(),
+        };
+        let mut scopes = PermissionScopes::default();
+        add_scope(
+            scopes.of_mut(APPLICATION_REQUESTER),
+            "environment.read",
+            "HOST",
+        );
+        let missing = missing_permissions(
+            vec![
+                named(APPLICATION_REQUESTER, "environment.read", "HOST"),
+                named(APPLICATION_REQUESTER, "environment.read", "PORT"),
+                named(APPLICATION_REQUESTER, "network.listen", "127.0.0.1:8080"),
+                named(APPLICATION_REQUESTER, "network.listen", "somewhere"),
+                named(APPLICATION_REQUESTER, "process.shell", "ls"),
+                // The approval of the application is not for a package.
+                named("acme.log", "environment.read", "HOST"),
+            ],
+            &scopes,
+        );
+        assert_eq!(
+            startup_prompt_text("shop", &missing, |name| format!("<{name}>\nx"), false),
+            format!(
+                "Zirk permission request\n  Project: shop\n  Requested by: <{APPLICATION_REQUESTER}>\\nx\n    \
+                 environment.read: PORT\n    network.listen: 127.0.0.1:8080\n  \
+                 Requested by: <acme.log>\\nx\n    environment.read: HOST\n\
+                 Allow these 3 exact operations? [y/N] "
+            )
+        );
+        assert!(
+            startup_prompt_text("shop", &missing[..1], str::to_owned, true)
+                .ends_with("Allow this exact operation until the program ends? [y/N] ")
+        );
     }
 
     #[test]

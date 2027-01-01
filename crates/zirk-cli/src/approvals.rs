@@ -91,6 +91,7 @@ fn context(start: &Path) -> Result<ApprovalContext, ApprovalError> {
         None => manifest.clone(),
     };
     identity_manifest.requires.clear();
+    identity_manifest.resources.clear();
     digest_field(
         &mut fingerprint,
         project::format_manifest(&identity_manifest).as_bytes(),
@@ -1068,6 +1069,7 @@ fn standalone_manifest(script: &Path) -> Result<(PathBuf, ProjectManifest), Appr
         dev_dependencies: BTreeMap::new(),
         globals: BTreeMap::new(),
         requires: BTreeSet::new(),
+        resources: BTreeMap::new(),
         generators: BTreeMap::new(),
         spans: Default::default(),
         environment_permissions: Default::default(),
@@ -1090,6 +1092,7 @@ fn standalone_script(start: &Path, root: &Path, manifest: &ProjectManifest) -> O
     // The directory can have been renamed since.
     generated.name.clone_from(&manifest.name);
     generated.requires.clone_from(&manifest.requires);
+    generated.resources.clone_from(&manifest.resources);
     if project::format_manifest(&generated) != project::format_manifest(manifest) {
         return None;
     }
