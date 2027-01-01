@@ -478,6 +478,16 @@ main();
         }
 
         fn start(name: &str) -> Self {
+            let program = |address| Self::program(address, GREETING, LABEL);
+            Self::start_with(name, program, |_| {})
+        }
+
+        /// A server that says `listening` right before it does.
+        fn start_with(
+            name: &str,
+            program: impl Fn(std::net::SocketAddr) -> String,
+            prepare: impl FnOnce(&Path),
+        ) -> Self {
             let address = std::net::TcpListener::bind("127.0.0.1:0")
                 .and_then(|free| free.local_addr())
                 .expect("a free port");
@@ -489,12 +499,11 @@ main();
 }
 requires { network.listen; }
 ";
-            let session = Session::start_prepared(
-                name,
-                &Self::program(address, GREETING, LABEL),
-                Some(manifest),
-                |home| server::allow_listening(&home.join("program.zrk"), home, address, "local"),
-            );
+            let session =
+                Session::start_prepared(name, &program(address), Some(manifest), |home| {
+                    prepare(home);
+                    server::allow_listening(&home.join("program.zrk"), home, address, "local");
+                });
             let server = Self { session, address };
             server.session.wait_for("listening");
             server
@@ -731,6 +740,75 @@ class Visits"
             .write(&limited("\"a longer one \" + value.to_string()"));
         server.session.wait_for(APPLIED);
         assert_eq!(server.count("hello ", ".a longer one 3"), 2);
+        server.session.interrupt();
+    }
+
+    /// The rules of a route run in a method of their own when something wraps
+    /// the route, and the class has it in its table.
+    #[test]
+    fn a_route_with_a_rule_changes_without_starting_again() {
+        let program = |address: std::net::SocketAddr, text: &str| {
+            r#"import { App, Controlled, Controller, Get, Injectable, Module, Path, Wrap } from "./framework";
+import { HTTPNext, HTTPRequest, HTTPResponse, HTTPRouteStep } from std.http;
+import { Min } from std.data::validate;
+import { println } from std.io::stdout;
+
+@Injectable() share class Marker implements HTTPRouteStep {
+    construct() {}
+    run(request: HTTPRequest, next: HTTPNext): HTTPResponse { return next.proceed(request); }
+}
+@Controller("/a") share class Numbers implements Controlled {
+    construct() {}
+    @Wrap(Marker) @Get("/first/:id") first(@Path("id") @Min(2) id: Int32): String { return TEXT; }
+    @Wrap(Marker) @Get("/second/:id") second(@Path("id") @Min(5) id: Int32): String { return "second " + id.to_string(); }
+}
+@Module([Numbers], [], [Marker], []) share class AppModule implements Controlled { construct() {} }
+
+fn main(): Void {
+    try {
+        inmut app: App = App.create(AppModule);
+        println("listening");
+        app.listen("ADDRESS", 1000);
+    } catch Throwable(_) { println("not started"); }
+}
+main();
+"#
+            .replace("TEXT", text)
+            .replace("ADDRESS", &address.to_string())
+        };
+        let mut server = Server::start_with(
+            "route",
+            |address| program(address, "\"one \" + id.to_string()"),
+            |directory| {
+                let framework = include_str!("support/framework.zrk");
+                std::fs::write(directory.join("framework.zrk"), framework).expect("write");
+            },
+        );
+        let asked = |server: &Server, path: &str| {
+            let request = format!(
+                "POST /a/{path} HTTP/1.1\r\nhost: localhost\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+            );
+            let start = Instant::now();
+            loop {
+                if let Some(answer) = server::ask(server.address, &request) {
+                    return answer.rsplit("\r\n").next().expect("a body").to_owned();
+                }
+                assert!(start.elapsed() < PATIENCE, "no answer");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        assert_eq!(asked(&server, "first/3"), "one 3");
+        for (text, answer) in [
+            ("\"a longer one \" + id.to_string()", "a longer one 3"),
+            ("id.to_string()", "3"),
+        ] {
+            server.session.write(&program(server.address, text));
+            server.session.wait_for(APPLIED);
+            assert_eq!(asked(&server, "first/3"), answer);
+            assert_eq!(asked(&server, "first/1"), "Invalid route parameter");
+            assert_eq!(asked(&server, "second/5"), "second 5");
+            assert_eq!(asked(&server, "second/3"), "Invalid route parameter");
+        }
         server.session.interrupt();
     }
 
