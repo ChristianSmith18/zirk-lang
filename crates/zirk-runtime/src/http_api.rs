@@ -150,14 +150,13 @@ fn client_by_handle(handle: u64) -> Option<Arc<OwnedHttpClient>> {
 }
 
 fn client_identity_matches(client: &OwnedHttpClient) -> bool {
-    crate::permissions::verified_grant().is_some_and(|verified| {
-        client_identity_matches_values(
-            client,
-            crate::executor::current_executor_id(),
-            verified.project_id(),
-            verified.manifest_digest(),
-        )
-    })
+    let (project_id, manifest_digest) = crate::permissions::project_identity();
+    client_identity_matches_values(
+        client,
+        crate::executor::current_executor_id(),
+        project_id,
+        manifest_digest,
+    )
 }
 
 fn client_identity_matches_values(
@@ -711,21 +710,19 @@ fn http_server_controls() -> &'static Mutex<HashMap<u64, OwnedHttpServerControl>
 }
 
 fn http_server_control_matches(control: &OwnedHttpServerControl) -> bool {
-    crate::permissions::verified_grant().is_some_and(|verified| {
-        control.executor_id == crate::executor::current_executor_id()
-            && control.project_id == verified.project_id()
-            && control.manifest_digest == verified.manifest_digest()
-    })
+    let (project_id, manifest_digest) = crate::permissions::project_identity();
+    control.executor_id == crate::executor::current_executor_id()
+        && control.project_id == project_id
+        && control.manifest_digest == manifest_digest
 }
 
 /// Creates an executor-scoped shutdown signal. The returned handle is a
 /// shareable capability within that executor, but cannot be used by a
-/// different project grant or executor.
+/// different project grant or executor. It gives no access to anything: what
+/// listens asks for its own permission.
 #[unsafe(no_mangle)]
 pub extern "C-unwind" fn zirk_http_server_control_create() -> u64 {
-    let Some(verified) = crate::permissions::verified_grant() else {
-        return 0;
-    };
+    let (project_id, manifest_digest) = crate::permissions::project_identity();
     let mut controls = http_server_controls()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -742,8 +739,8 @@ pub extern "C-unwind" fn zirk_http_server_control_create() -> u64 {
         OwnedHttpServerControl {
             owner: crate::executor::current_task(),
             executor_id: crate::executor::current_executor_id(),
-            project_id: verified.project_id().to_owned(),
-            manifest_digest: verified.manifest_digest().to_owned(),
+            project_id: project_id.to_owned(),
+            manifest_digest: manifest_digest.to_owned(),
             shutdown,
         },
     );
@@ -770,11 +767,21 @@ pub extern "C-unwind" fn zirk_http_server_control_request_shutdown(handle: u64) 
 pub(crate) fn http_server_control_shutdown_receiver(
     handle: u64,
 ) -> Option<tokio::sync::watch::Receiver<bool>> {
+    (handle != 0)
+        .then(|| server_stop(handle))?
+        .map(|stop| stop.subscribe())
+}
+
+/// What stops a server: its control, or one of its own when the handle is zero.
+fn server_stop(handle: u64) -> Option<tokio::sync::watch::Sender<bool>> {
+    if handle == 0 {
+        return Some(tokio::sync::watch::Sender::new(false));
+    }
     let controls = http_server_controls()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let control = controls.get(&handle)?;
-    http_server_control_matches(control).then(|| control.shutdown.subscribe())
+    http_server_control_matches(control).then(|| control.shutdown.clone())
 }
 
 /// Owner-task exit is also a shutdown request. Other tasks can continue to
@@ -1013,8 +1020,8 @@ pub unsafe extern "C-unwind" fn zirk_http_server_serve_listener(
 
     let result = (|| {
         let callback = callback.ok_or(HttpRuntimeError::Protocol)?;
-        if !(1..=256).contains(&max_connections)
-            || max_handlers > 64
+        if !(1..=crate::http_serve::MOST_AT_ONCE).contains(&max_connections)
+            || max_handlers > crate::http_serve::MOST_AT_ONCE
             || !(1..=3_600_000).contains(&header_timeout_ms)
             || drain_timeout_ms > 3_600_000
         {
@@ -1035,14 +1042,9 @@ pub unsafe extern "C-unwind" fn zirk_http_server_serve_listener(
             drain_timeout: std::time::Duration::from_millis(drain_timeout_ms),
             server: server_limits,
         };
-        // The sender lives until serving ends, so a call without a control
-        // never observes a shutdown.
-        let (_keep, never) = tokio::sync::watch::channel(false);
-        let shutdown = match control_handle {
-            0 => never,
-            handle => http_server_control_shutdown_receiver(handle)
-                .ok_or(HttpRuntimeError::InvalidRequest)?,
-        };
+        let stop = server_stop(control_handle).ok_or(HttpRuntimeError::InvalidRequest)?;
+        let shutdown = stop.subscribe();
+        let _running = crate::executor::RunningServer::new(stop);
         let context = context as usize;
         let handler =
             move |request| invoke_http_server_callback(request, callback, context as *mut c_void);
@@ -1194,7 +1196,7 @@ pub unsafe extern "C-unwind" fn zirk_http_server_serve_http3(
             let drain_timeout = std::time::Duration::from_millis(drain_timeout_ms);
             if drain_timeout > std::time::Duration::from_secs(3_600)
                 || !(1..=256).contains(&max_handshakes)
-                || !(1..=64).contains(&max_handler_tasks)
+                || !(1..=crate::http_serve::MOST_AT_ONCE).contains(&max_handler_tasks)
                 || !(1..=1_024).contains(&max_streams_per_connection)
                 || !(65_536..=134_217_728).contains(&max_queued_response_bytes)
             {
@@ -1223,19 +1225,10 @@ pub unsafe extern "C-unwind" fn zirk_http_server_serve_http3(
             .map_err(|_| crate::http_runtime::HttpRuntimeError::Protocol)?;
             let (endpoint, _) =
                 crate::http3_transport::bind_server_endpoint(address, &grant, server_config)?;
-            let (_shutdown_keepalive, shutdown) = if control_handle == 0 {
-                // The legacy finite-server API has no external control
-                // capability; retain its sender until serve_endpoint returns
-                // so a closed watch channel cannot be mistaken for shutdown.
-                let (sender, receiver) = tokio::sync::watch::channel(false);
-                (Some(sender), receiver)
-            } else {
-                (
-                    None,
-                    crate::http_api::http_server_control_shutdown_receiver(control_handle)
-                        .ok_or(crate::http_runtime::HttpRuntimeError::InvalidRequest)?,
-                )
-            };
+            let stop = server_stop(control_handle)
+                .ok_or(crate::http_runtime::HttpRuntimeError::InvalidRequest)?;
+            let shutdown = stop.subscribe();
+            let _running = crate::executor::RunningServer::new(stop);
             let context = context as usize;
             crate::http3_transport::serve_endpoint_with_limits(
                 endpoint,
@@ -2729,7 +2722,7 @@ fn create_http_client_config_with_timeouts_and_protocol(
     protocol: crate::http_runtime::HttpProtocolPreference,
 ) -> Result<u64, i32> {
     (|| {
-        let verified = crate::permissions::verified_grant().ok_or(1)?;
+        let (project_id, manifest_digest) = crate::permissions::project_identity();
         let max_origins = usize::try_from(max_origins).map_err(|_| 0)?;
         let proxy_origin = proxy.as_ref().map(|proxy| proxy.origin());
         let pool = crate::http_runtime::HttpClientPool::new_shared_with_protocol(
@@ -2758,8 +2751,8 @@ fn create_http_client_config_with_timeouts_and_protocol(
             handle,
             Arc::new(OwnedHttpClient {
                 executor_id: crate::executor::current_executor_id(),
-                project_id: verified.project_id().to_owned(),
-                manifest_digest: verified.manifest_digest().to_owned(),
+                project_id: project_id.to_owned(),
+                manifest_digest: manifest_digest.to_owned(),
                 proxy_origin,
                 gate,
                 request_slots,
@@ -3892,8 +3885,7 @@ pub unsafe extern "C" fn zirk_http_get_cached(url: *const c_void, out: *mut Http
         let grant = crate::permissions::network_grant_for("network.connect", &url.origin())
             .map_err(|_| 1)?;
         grant.authorize_origin(&url.origin()).map_err(|_| 1)?;
-        let verified = crate::permissions::verified_grant().ok_or(1)?;
-        let partition = cache_partition(verified.project_id(), verified.manifest_digest());
+        let partition = cache_partition();
         let request = HttpRequestValues::new(HttpMethod::Get, url);
         let response = send_cached(request, Arc::clone(&grant), &partition).map_err(error_code)?;
         successful_response(
@@ -3909,7 +3901,8 @@ pub unsafe extern "C" fn zirk_http_get_cached(url: *const c_void, out: *mut Http
     }
 }
 
-fn cache_partition(project_id: &str, manifest_digest: &str) -> [u8; 32] {
+fn cache_partition() -> [u8; 32] {
+    let (project_id, manifest_digest) = crate::permissions::project_identity();
     let mut digest = Sha256::new();
     digest.update((project_id.len() as u64).to_be_bytes());
     digest.update(project_id.as_bytes());
@@ -3929,10 +3922,7 @@ pub(crate) fn invalidate_cached_uris_after_write(
     if request.method.is_safe() || !(200..400).contains(&status.as_u16()) {
         return;
     }
-    let Some(verified) = crate::permissions::verified_grant() else {
-        return;
-    };
-    let partition = cache_partition(verified.project_id(), verified.manifest_digest());
+    let partition = cache_partition();
     let origin = request.url.origin();
     let related_uris = ["location", "content-location"]
         .into_iter()
@@ -4184,8 +4174,7 @@ pub unsafe extern "C" fn zirk_http_request_cached(
         grant
             .authorize_origin(&request.url.origin())
             .map_err(|_| 1)?;
-        let verified = crate::permissions::verified_grant().ok_or(1)?;
-        let partition = cache_partition(verified.project_id(), verified.manifest_digest());
+        let partition = cache_partition();
         let response = send_cached(request, Arc::clone(&grant), &partition).map_err(error_code)?;
         successful_response(
             response.status.as_u16(),

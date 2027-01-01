@@ -3995,16 +3995,16 @@ share class HTTPServerOptions {
         max_connections: UInt64 = 128,
         max_handshakes: UInt64 = 16,
         max_requests: UInt64 = 65536,
-        max_handler_tasks: UInt64 = 4,
+        max_handler_tasks: UInt64 = 128,
         max_streams_per_connection: UInt64 = 16,
         max_queued_response_bytes: UInt64 = 67108864,
         drain_timeout_ms: UInt64 = 30000,
         header_timeout_ms: UInt64 = 10000,
     ): Result<HTTPServerOptions, HTTPError> {
-        if max_connections < 1 || max_connections > 256 ||
+        if max_connections < 1 || max_connections > 1024 ||
         max_handshakes < 1 || max_handshakes > 256 ||
         max_requests < 1 ||
-        max_handler_tasks < 1 || max_handler_tasks > 64 ||
+        max_handler_tasks < 1 || max_handler_tasks > 1024 ||
         max_streams_per_connection < 1 || max_streams_per_connection > 1024 ||
         max_queued_response_bytes < 65536 || max_queued_response_bytes > 134217728 ||
         drain_timeout_ms > 3600000 ||
@@ -4021,6 +4021,10 @@ share class HTTPServerOptions {
             drain_timeout_ms,
             header_timeout_ms,
         ));
+    }
+
+    static defaults(): HTTPServerOptions {
+        return HTTPServerOptions(128, 16, 65536, 128, 16, 67108864, 30000, 10000);
     }
 
     max_connections(): UInt64 { return this.connection_limit; }
@@ -4221,7 +4225,7 @@ share class HTTPServer {
             0,
             30000,
             16,
-            4,
+            128,
             16,
             67108864,
             (request: HTTPRequest): HTTPResponse =>
@@ -4601,14 +4605,47 @@ share class HTTPServer {
         };
     }
 
-    // Long-lived service loop with the default HTTPServerOptions bounds. It
-    // runs until the owner task is cancelled or accept fails.
+    // Long-lived service loop. It runs until the program is asked to end, the
+    // owner task is cancelled or accept fails. max_requests does not apply.
     static serve_forever(
         listener: TCPListener,
         handler: Fn(HTTPRequest) => HTTPResponse,
         limits: HTTPServerLimits = HTTPServerLimits.defaults(),
+        options: HTTPServerOptions = HTTPServerOptions.defaults(),
     ): Result<UInt64, HTTPError> {
-        return HTTPServer.serve_many(listener, UInt64.MAX, handler, limits);
+        mut limits_applied: Boolean = limits.activate();
+        return HTTPServer.serve_listener_native(
+            listener,
+            0,
+            UInt64.MAX,
+            options.max_connections(),
+            options.max_handler_tasks(),
+            options.header_timeout_ms(),
+            options.drain_timeout_ms(),
+            (request: HTTPRequest): HTTPResponse =>
+            HTTPServer.invoke_handler(handler, request),
+        );
+    }
+
+    // TLS counterpart of serve_forever.
+    static serve_tls_forever(
+        listener: TLSListener,
+        handler: Fn(HTTPRequest) => HTTPResponse,
+        limits: HTTPServerLimits = HTTPServerLimits.defaults(),
+        options: HTTPServerOptions = HTTPServerOptions.defaults(),
+    ): Result<UInt64, HTTPError> {
+        mut limits_applied: Boolean = limits.activate();
+        return HTTPServer.serve_tls_listener_native(
+            listener,
+            0,
+            UInt64.MAX,
+            options.max_connections(),
+            options.max_handler_tasks(),
+            options.header_timeout_ms(),
+            options.drain_timeout_ms(),
+            (request: HTTPRequest): HTTPResponse =>
+            HTTPServer.invoke_handler(handler, request),
+        );
     }
 
     private static map_accept_error_value(error: TCPError): HTTPError {
@@ -5398,11 +5435,12 @@ share class HTTPRouter {
         return outcome;
     }
 
-    // Routes every accepted TCP connection until the serving task is
-    // cancelled.
+    // Routes every accepted TCP connection until the program is asked to end
+    // or the serving task is cancelled. max_requests does not apply.
     serve_forever(
         listener: TCPListener,
         limits: HTTPServerLimits = HTTPServerLimits.defaults(),
+        options: HTTPServerOptions = HTTPServerOptions.defaults(),
     ): Result<UInt64, HTTPError> {
         mut router: HTTPRouter = this;
         mut outcome: Result<UInt64, HTTPError> = Error<UInt64, HTTPError>(HTTPError.Transport);
@@ -5411,6 +5449,7 @@ share class HTTPRouter {
                 listener,
                 (request: HTTPRequest): HTTPResponse => router.dispatch(request),
                 limits,
+                options,
             );
         } finally {
             router.close_route_table();
@@ -5491,8 +5530,21 @@ share class HTTPRouter {
     serve_tls_forever(
         listener: TLSListener,
         limits: HTTPServerLimits = HTTPServerLimits.defaults(),
+        options: HTTPServerOptions = HTTPServerOptions.defaults(),
     ): Result<UInt64, HTTPError> {
-        return this.serve_tls(listener, UInt64.MAX, limits);
+        mut router: HTTPRouter = this;
+        mut outcome: Result<UInt64, HTTPError> = Error<UInt64, HTTPError>(HTTPError.Transport);
+        try {
+            outcome = HTTPServer.serve_tls_forever(
+                listener,
+                (request: HTTPRequest): HTTPResponse => router.dispatch(request),
+                limits,
+                options,
+            );
+        } finally {
+            router.close_route_table();
+        }
+        return outcome;
     }
 
     // TLS counterpart to serve_until_shutdown; shutdown also interrupts a

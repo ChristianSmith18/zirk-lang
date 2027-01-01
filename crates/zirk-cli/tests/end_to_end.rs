@@ -63,7 +63,8 @@ fn workspace(name: &str) -> PathBuf {
 /// minutes for a framework demo on a busy Intel runner; it does not bound the
 /// behavior under test.
 ///
-/// A fixture that does not compile leaves its client waiting this long, so a
+/// A client that starts before its program may wait this long for one that does
+/// not compile, so a
 /// machine known to be fast can say it with `ZIRK_TEST_STARTUP_SECONDS`.
 fn startup_timeout() -> std::time::Duration {
     let seconds = std::env::var("ZIRK_TEST_STARTUP_SECONDS")
@@ -71,6 +72,99 @@ fn startup_timeout() -> std::time::Duration {
         .and_then(|value| value.parse().ok())
         .unwrap_or(600);
     std::time::Duration::from_secs(seconds)
+}
+
+/// A program that was started, seen from the thread that connects to it.
+#[derive(Clone)]
+struct Launch(std::sync::Arc<Launched>);
+
+struct Launched {
+    #[cfg(unix)]
+    process: u32,
+    #[cfg(windows)]
+    process: std::os::windows::io::OwnedHandle,
+    /// Other ends of what the program prints, when the test keeps it.
+    prints: std::sync::Mutex<Vec<std::fs::File>>,
+}
+
+impl Launch {
+    fn of(child: &std::process::Child) -> Self {
+        #[cfg(unix)]
+        use std::os::fd::{AsFd as Borrow, OwnedFd as Owned};
+        #[cfg(windows)]
+        use std::os::windows::io::{AsHandle as Borrow, OwnedHandle as Owned};
+        fn copy(pipe: Option<&impl Borrow>) -> Option<std::fs::File> {
+            #[cfg(unix)]
+            let pipe: Owned = pipe?.as_fd().try_clone_to_owned().ok()?;
+            #[cfg(windows)]
+            let pipe: Owned = pipe?.as_handle().try_clone_to_owned().ok()?;
+            Some(pipe.into())
+        }
+        let prints = [copy(child.stdout.as_ref()), copy(child.stderr.as_ref())];
+        Self(std::sync::Arc::new(Launched {
+            #[cfg(unix)]
+            process: child.id(),
+            #[cfg(windows)]
+            process: child.as_handle().try_clone_to_owned().unwrap(),
+            prints: std::sync::Mutex::new(prints.into_iter().flatten().collect()),
+        }))
+    }
+
+    /// Whether it ended. It leaves its exit status for whoever waits for it.
+    #[cfg(unix)]
+    fn ended(&self) -> bool {
+        // SAFETY: `info` is valid for writing, and zeros are a valid value.
+        unsafe {
+            let mut info: libc::siginfo_t = std::mem::zeroed();
+            let options = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
+            let found = libc::waitid(libc::P_PID, self.0.process as _, &mut info, options);
+            // It fails once somebody else has collected the status.
+            found != 0 || info.si_pid() != 0
+        }
+    }
+
+    #[cfg(windows)]
+    fn ended(&self) -> bool {
+        use std::os::windows::io::{AsRawHandle, RawHandle};
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn WaitForSingleObject(handle: RawHandle, milliseconds: u32) -> u32;
+        }
+        // SAFETY: the handle is open while `self` lives.
+        unsafe { WaitForSingleObject(self.0.process.as_raw_handle(), 0) == 0 }
+    }
+
+    /// Connects once the program listens. Fails as soon as the program ends
+    /// without doing it, with what it printed.
+    #[track_caller]
+    fn connect(
+        &self,
+        address: impl std::net::ToSocketAddrs + std::fmt::Debug,
+    ) -> std::net::TcpStream {
+        let deadline = std::time::Instant::now() + startup_timeout();
+        loop {
+            // Asked first, so a program that listened and ended is not blamed.
+            let ended = self.ended();
+            match std::net::TcpStream::connect(&address) {
+                Ok(stream) => return stream,
+                Err(_) if ended => {
+                    let mut printed = Vec::new();
+                    for pipe in self.0.prints.lock().unwrap().iter_mut() {
+                        let _ = pipe.read_to_end(&mut printed);
+                    }
+                    panic!(
+                        "the program ended before it listened on {address:?}:\n{}",
+                        String::from_utf8_lossy(&printed)
+                    );
+                }
+                Err(error) => assert!(
+                    std::time::Instant::now() < deadline,
+                    "could not connect to {address:?}: {error}"
+                ),
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+    }
 }
 
 /// How many times a client that waits 50 milliseconds between attempts tries.
@@ -1336,17 +1430,8 @@ fn main(): Void {{
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let started = std::time::Instant::now();
-    let mut client = loop {
-        match std::net::TcpStream::connect(address) {
-            Ok(client) => break client,
-            Err(error) if started.elapsed() < startup_timeout() => {
-                assert!(listener_is_not_ready(&error), "{error}");
-                std::thread::sleep(std::time::Duration::from_millis(50));
-            }
-            Err(error) => panic!("the server never listened: {error}"),
-        }
-    };
+    let launch = Launch::of(&child);
+    let mut client = launch.connect(address);
     let _ = client.write_all(b"hello");
     let output = child.wait_with_output().unwrap();
     assert!(
@@ -4203,18 +4288,9 @@ fn main(): Void {{
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
+    let launch = Launch::of(&child);
     let client = std::thread::spawn(move || -> Result<(), String> {
-        let deadline = std::time::Instant::now() + startup_timeout();
-        let socket = loop {
-            match std::net::TcpStream::connect(("127.0.0.1", port)) {
-                Ok(socket) => break socket,
-                Err(error) if std::time::Instant::now() < deadline => {
-                    let _ = error;
-                    std::thread::sleep(std::time::Duration::from_millis(25));
-                }
-                Err(error) => return Err(format!("TLS WebSocket connect failed: {error}")),
-            }
-        };
+        let socket = launch.connect(("127.0.0.1", port));
         socket
             .set_read_timeout(Some(std::time::Duration::from_secs(5)))
             .map_err(|error| error.to_string())?;
@@ -8119,18 +8195,9 @@ fn main(): Void {{
         .stderr(Stdio::piped())
         .spawn()
         .expect("start compiled Zirk TLS server");
+    let launch = Launch::of(&child);
     let client = std::thread::spawn(move || -> Result<(), String> {
-        let deadline = std::time::Instant::now() + startup_timeout();
-        let socket = loop {
-            match std::net::TcpStream::connect(("127.0.0.1", port)) {
-                Ok(socket) => break socket,
-                Err(error) if std::time::Instant::now() < deadline => {
-                    let _ = error;
-                    std::thread::sleep(std::time::Duration::from_millis(25));
-                }
-                Err(error) => return Err(format!("could not connect to TLS listener: {error}")),
-            }
-        };
+        let socket = launch.connect(("127.0.0.1", port));
         socket
             .set_read_timeout(Some(std::time::Duration::from_secs(5)))
             .map_err(|error| error.to_string())?;
@@ -8285,19 +8352,10 @@ fn main(): Void {{
         .stderr(Stdio::piped())
         .spawn()
         .expect("start compiled Zirk mTLS server");
+    let launch = Launch::of(&child);
 
     let client = std::thread::spawn(move || -> Result<(), String> {
-        let deadline = std::time::Instant::now() + startup_timeout();
-        let unauthenticated_socket = loop {
-            match std::net::TcpStream::connect(("127.0.0.1", port)) {
-                Ok(socket) => break socket,
-                Err(error) if std::time::Instant::now() < deadline => {
-                    let _ = error;
-                    std::thread::sleep(std::time::Duration::from_millis(25));
-                }
-                Err(error) => return Err(format!("could not connect to mTLS listener: {error}")),
-            }
-        };
+        let unauthenticated_socket = launch.connect(("127.0.0.1", port));
         unauthenticated_socket
             .set_read_timeout(Some(std::time::Duration::from_secs(5)))
             .map_err(|error| error.to_string())?;
@@ -8332,17 +8390,7 @@ fn main(): Void {{
         if !rejected {
             return Err("server accepted a client without a certificate".to_owned());
         }
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-        let socket = loop {
-            match std::net::TcpStream::connect(("127.0.0.1", port)) {
-                Ok(socket) => break socket,
-                Err(error) if std::time::Instant::now() < deadline => {
-                    let _ = error;
-                    std::thread::sleep(std::time::Duration::from_millis(25));
-                }
-                Err(error) => return Err(format!("could not reconnect to mTLS listener: {error}")),
-            }
-        };
+        let socket = launch.connect(("127.0.0.1", port));
         socket
             .set_read_timeout(Some(std::time::Duration::from_secs(5)))
             .map_err(|error| error.to_string())?;
@@ -8755,6 +8803,7 @@ fn main(): Void {{
         .stderr(Stdio::piped())
         .spawn()
         .expect("start generated framework HTTP server");
+    let launch = Launch::of(&child);
 
     let client_result = (|| -> Result<Vec<String>, String> {
         let mut bodies = Vec::new();
@@ -8774,19 +8823,7 @@ fn main(): Void {{
             // This generated application compiles several framework modules
             // before it binds the listener. Under a full workspace run, allow
             // enough time for that first native build to finish.
-            let deadline = std::time::Instant::now() + startup_timeout();
-            let mut stream = loop {
-                match std::net::TcpStream::connect(address) {
-                    Ok(stream) => break stream,
-                    Err(error) if std::time::Instant::now() < deadline => {
-                        let _ = error;
-                        std::thread::sleep(std::time::Duration::from_millis(25));
-                    }
-                    Err(error) => {
-                        return Err(format!("could not connect to scoped route: {error}"));
-                    }
-                }
-            };
+            let mut stream = launch.connect(address);
             stream
                 .set_read_timeout(Some(std::time::Duration::from_secs(10)))
                 .map_err(|error| error.to_string())?;
@@ -9657,20 +9694,11 @@ fn main(): Void {{
         .stderr(Stdio::piped())
         .spawn()
         .expect("start compiled Zirk server with throwing handler");
+    let launch = Launch::of(&child);
     let peer = std::thread::spawn(move || {
-        let deadline = std::time::Instant::now() + startup_timeout();
         let mut responses = Vec::new();
         for path in ["/fail", "/structured", "/middleware-error", "/ok"] {
-            let mut stream = loop {
-                match std::net::TcpStream::connect(address) {
-                    Ok(stream) => break stream,
-                    Err(error) if std::time::Instant::now() < deadline => {
-                        let _ = error;
-                        std::thread::sleep(std::time::Duration::from_millis(25));
-                    }
-                    Err(error) => panic!("could not connect to Zirk server: {error}"),
-                }
-            };
+            let mut stream = launch.connect(address);
             stream
                 .set_read_timeout(Some(std::time::Duration::from_secs(5)))
                 .unwrap();
@@ -9794,18 +9822,9 @@ fn main(): Void {{
         .stderr(Stdio::piped())
         .spawn()
         .expect("start compiled Zirk HTTPS server");
+    let launch = Launch::of(&child);
     let client = std::thread::spawn(move || -> Result<String, String> {
-        let deadline = std::time::Instant::now() + startup_timeout();
-        let socket = loop {
-            match std::net::TcpStream::connect(("127.0.0.1", port)) {
-                Ok(socket) => break socket,
-                Err(error) if std::time::Instant::now() < deadline => {
-                    let _ = error;
-                    std::thread::sleep(std::time::Duration::from_millis(25));
-                }
-                Err(error) => return Err(format!("could not connect to HTTPS listener: {error}")),
-            }
-        };
+        let socket = launch.connect(("127.0.0.1", port));
         socket
             .set_read_timeout(Some(std::time::Duration::from_secs(5)))
             .map_err(|error| error.to_string())?;
@@ -9954,7 +9973,7 @@ fn spawn_listening_fixture(name: &str, port: u16, source: &str) -> std::process:
     .unwrap();
     write_entry(project.join("src/main.zrk"), source).unwrap();
     seed_exact_test_consent(&project, &home);
-    TestCommand::new(compiler())
+    let child = TestCommand::new(compiler())
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
@@ -9962,8 +9981,17 @@ fn spawn_listening_fixture(name: &str, port: u16, source: &str) -> std::process:
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .expect("start compiled Zirk HTTP server")
+        .expect("start compiled Zirk HTTP server");
+    LISTENING_FIXTURES
+        .lock()
+        .unwrap()
+        .insert(port, Launch::of(&child));
+    child
 }
+
+/// The last program that was started to listen on each port.
+static LISTENING_FIXTURES: std::sync::Mutex<std::collections::BTreeMap<u16, Launch>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
 
 fn free_loopback_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0")
@@ -9974,16 +10002,8 @@ fn free_loopback_port() -> u16 {
 }
 
 fn connect_to_fixture(port: u16) -> std::net::TcpStream {
-    let deadline = std::time::Instant::now() + startup_timeout();
-    let stream = loop {
-        match std::net::TcpStream::connect(("127.0.0.1", port)) {
-            Ok(stream) => break stream,
-            Err(_) if std::time::Instant::now() < deadline => {
-                std::thread::sleep(std::time::Duration::from_millis(25));
-            }
-            Err(error) => panic!("could not connect to the fixture: {error}"),
-        }
-    };
+    let launch = LISTENING_FIXTURES.lock().unwrap()[&port].clone();
+    let stream = launch.connect(("127.0.0.1", port));
     stream
         .set_read_timeout(Some(std::time::Duration::from_secs(30)))
         .unwrap();
@@ -10427,6 +10447,145 @@ fn main(): Void {{
     assert_eq!(fixture_stdout(child), "served 3\n");
 }
 
+/// A server whose only route waits `wait`, started with `serve_forever`.
+#[cfg(unix)]
+fn spawn_slow_server(name: &str, port: u16, wait: &str, before: &str) -> std::process::Child {
+    let source = format!(
+        r#"
+import {{ HTTPRequest, HTTPResponse, HTTPServer }} from std.http;
+import {{ stdout }} from std.io;
+fn respond(_request: HTTPRequest): HTTPResponse {{
+    Timer.sleep({wait});
+    return HTTPResponse.from_text(200, "finished");
+}}
+fn main(): Void {{
+    {before}
+    match HTTPServer.bind("tcp://127.0.0.1:{port}") {{
+        Error(_) => stdout.println("bind failed");
+        Ok(listener) => {{
+            try {{
+                _ = HTTPServer.serve_forever(listener, respond);
+            }} finally {{
+                stdout.println("cleaned up");
+            }}
+        }}
+    }}
+}}
+"#
+    );
+    spawn_listening_fixture(name, port, &source)
+}
+
+/// What the program printed, once it ended because of a signal.
+#[cfg(unix)]
+fn interrupted_stdout(child: std::process::Child) -> String {
+    let output = wait_within_limit(child).unwrap();
+    assert!(!output.status.success());
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+#[cfg(unix)]
+fn signal_fixture(child: &std::process::Child, signal: &str) {
+    let sent = Command::new("kill")
+        .args(["-s", signal, &child.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(sent.success());
+}
+
+#[cfg(unix)]
+#[test]
+fn bundled_http_server_answers_many_waiting_requests_at_once_and_finishes_them_when_interrupted() {
+    const REQUESTS: usize = 100;
+    let port = free_loopback_port();
+    let child = spawn_slow_server("http_server_waits", port, "1500ms", "");
+    let mut clients: Vec<_> = (0..REQUESTS).map(|_| connect_to_fixture(port)).collect();
+    let started = std::time::Instant::now();
+    clients.iter_mut().for_each(send_get);
+    // All of them are waiting in their handlers.
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    signal_fixture(&child, "INT");
+    for client in &mut clients {
+        let response = read_until_closed(client);
+        assert!(response.ends_with("\r\n\r\nfinished"), "{response}");
+    }
+    // One after another, in groups of four, they would take 37 seconds.
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(interrupted_stdout(child), "cleaned up\n");
+    assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn bundled_http_server_cuts_what_does_not_finish_within_the_shutdown_bound() {
+    let port = free_loopback_port();
+    let child = spawn_slow_server(
+        "http_server_cut",
+        port,
+        "20s",
+        "App.set_shutdown_grace(1s);",
+    );
+    let mut client = connect_to_fixture(port);
+    // It never asks for anything, so it has nothing to wait for.
+    let mut idle = connect_to_fixture(port);
+    send_get(&mut client);
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let asked = std::time::Instant::now();
+    signal_fixture(&child, "INT");
+    assert_eq!(read_until_closed(&mut idle), "");
+    assert!(asked.elapsed() < std::time::Duration::from_millis(700));
+    assert!(!read_until_closed(&mut client).contains("finished"));
+    assert!(
+        asked.elapsed() < std::time::Duration::from_secs(4),
+        "{:?}",
+        asked.elapsed()
+    );
+    assert_eq!(interrupted_stdout(child), "cleaned up\n");
+}
+
+#[test]
+fn a_program_started_directly_creates_an_http_server_control() {
+    let directory = workspace("http_control_direct");
+    let source = directory.join("control.zrk");
+    write_entry(
+        source.clone(),
+        r#"
+import { HTTPServerControl } from std.http;
+import { stdout } from std.io;
+fn main(): Void {
+    match HTTPServerControl.create() {
+        Error(_) => stdout.println("control failed");
+        Ok(control) => match control.request_shutdown() {
+            Ok(_) => stdout.println("control works");
+            Error(_) => stdout.println("control refused");
+        };
+    }
+}
+"#,
+    )
+    .unwrap();
+    let built = TestCommand::new(compiler())
+        .arg("build")
+        .arg(&source)
+        .current_dir(&directory)
+        .output()
+        .unwrap();
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let program = directory
+        .join("build")
+        .join(format!("control{}", std::env::consts::EXE_SUFFIX));
+    let output = TestCommand::new(program).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "control works\n");
+}
+
 #[test]
 fn bundled_http_server_long_lived_loop_serves_until_cancelled_and_releases_listener() {
     let reserved = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -10578,20 +10737,9 @@ fn main(): Void {{
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
+    let launch = Launch::of(&child);
     let client = std::thread::spawn(move || -> Result<Vec<u8>, String> {
-        let deadline = std::time::Instant::now() + startup_timeout();
-        let mut socket = loop {
-            match std::net::TcpStream::connect(address) {
-                Ok(socket) => break socket,
-                Err(error) if std::time::Instant::now() < deadline => {
-                    let _ = error;
-                    std::thread::sleep(std::time::Duration::from_millis(20));
-                }
-                Err(error) => {
-                    return Err(format!("could not connect to active HTTP server: {error}"));
-                }
-            }
-        };
+        let mut socket = launch.connect(address);
         socket
             .set_read_timeout(Some(std::time::Duration::from_secs(5)))
             .map_err(|error| error.to_string())?;
@@ -10717,19 +10865,10 @@ fn main(): Void {{
         .stderr(Stdio::piped())
         .spawn()
         .expect("start compiled HTTP/2 TLS server");
+    let launch = Launch::of(&child);
 
     let client = std::thread::spawn(move || -> Result<(), String> {
-        let deadline = std::time::Instant::now() + startup_timeout();
-        let socket = loop {
-            match std::net::TcpStream::connect(address) {
-                Ok(socket) => break socket,
-                Err(error) if std::time::Instant::now() < deadline => {
-                    let _ = error;
-                    std::thread::sleep(std::time::Duration::from_millis(25));
-                }
-                Err(error) => return Err(format!("could not connect to TLS listener: {error}")),
-            }
-        };
+        let socket = launch.connect(address);
         let root = include_bytes!("../../zirk-runtime/testdata/tls-loopback-root.der");
         let mut roots = tokio_rustls::rustls::RootCertStore::empty();
         roots
@@ -11062,18 +11201,9 @@ fn main(): Void {{
         .stderr(Stdio::piped())
         .spawn()
         .expect("start compiled Zirk HTTP/2 server");
+    let launch = Launch::of(&child);
     let client = std::thread::spawn(move || -> Result<(u16, String), String> {
-        let deadline = std::time::Instant::now() + startup_timeout();
-        let socket = loop {
-            match std::net::TcpStream::connect(("127.0.0.1", port)) {
-                Ok(socket) => break socket,
-                Err(error) if std::time::Instant::now() < deadline => {
-                    let _ = error;
-                    std::thread::sleep(std::time::Duration::from_millis(25));
-                }
-                Err(error) => return Err(format!("could not connect to HTTP/2 listener: {error}")),
-            }
-        };
+        let socket = launch.connect(("127.0.0.1", port));
         let root = include_bytes!("../../zirk-runtime/testdata/tls-loopback-root.der");
         let mut roots = tokio_rustls::rustls::RootCertStore::empty();
         roots
@@ -11307,22 +11437,9 @@ fn main(): Void {{
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
+    let launch = Launch::of(&child);
     let client = std::thread::spawn(move || -> Result<(u16, String), String> {
-        let deadline = std::time::Instant::now() + startup_timeout();
-        let socket = loop {
-            match std::net::TcpStream::connect(("127.0.0.1", port)) {
-                Ok(socket) => break socket,
-                Err(error) if std::time::Instant::now() < deadline => {
-                    let _ = error;
-                    std::thread::sleep(std::time::Duration::from_millis(25));
-                }
-                Err(error) => {
-                    return Err(format!(
-                        "could not connect to HTTP/2 WebSocket listener: {error}"
-                    ));
-                }
-            }
-        };
+        let socket = launch.connect(("127.0.0.1", port));
         let root = include_bytes!("../../zirk-runtime/testdata/tls-loopback-root.der");
         let mut roots = tokio_rustls::rustls::RootCertStore::empty();
         roots
@@ -20601,17 +20718,9 @@ fn main(): Void {{
         .stderr(Stdio::piped())
         .spawn()
         .expect("start the server program");
+    let launch = Launch::of(&child);
     let exchange = |request: &str| {
-        let deadline = std::time::Instant::now() + startup_timeout();
-        let mut socket = loop {
-            match std::net::TcpStream::connect(address) {
-                Ok(socket) => break socket,
-                Err(_) if std::time::Instant::now() < deadline => {
-                    std::thread::sleep(std::time::Duration::from_millis(25));
-                }
-                Err(error) => panic!("could not reach the server: {error}"),
-            }
-        };
+        let mut socket = launch.connect(address);
         socket
             .set_read_timeout(Some(std::time::Duration::from_secs(10)))
             .unwrap();
