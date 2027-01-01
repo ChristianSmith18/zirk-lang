@@ -52,6 +52,10 @@ pub fn verify(module: &Module) -> Result<(), Vec<IrError>> {
     verify_functions(module, &functions)
 }
 
+const MOST_THREADS: usize = 8;
+/// Fewer than these take less time than starting a thread.
+const FUNCTIONS_WORTH_A_THREAD: usize = 32;
+
 /// Verifies module layouts and only the bodies named by `function_names`.
 /// This supports static execution profiles that prove and execute a reachable
 /// call graph without rejecting unrelated runtime-only function bodies.
@@ -74,18 +78,51 @@ pub fn verify_functions(
     if errors.is_empty() {
         let direct_effects = direct_call_effects(module);
         let mutex_callback_functions = mutex_callback_functions(module);
-        for function in module
+        let mut functions = Functions::new();
+        for function in &module.functions {
+            functions.entry(&function.name).or_insert(function);
+        }
+        let wanted: Vec<&Function> = module
             .functions
             .iter()
             .filter(|function| function_names.contains(&function.name))
-        {
-            verify_function(
-                module,
-                function,
-                &direct_effects,
-                &mutex_callback_functions,
-                &mut errors,
-            );
+            .collect();
+        let verify = |some: &[&Function]| {
+            let mut errors = Vec::new();
+            for function in some {
+                verify_function(
+                    module,
+                    &functions,
+                    function,
+                    &direct_effects,
+                    &mutex_callback_functions,
+                    &mut errors,
+                );
+            }
+            errors
+        };
+        let threads = std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .min(MOST_THREADS)
+            .min(wanted.len() / FUNCTIONS_WORTH_A_THREAD);
+        if threads < 2 {
+            errors = verify(&wanted);
+        } else {
+            // Joined in the order of the functions, so the errors are too.
+            errors = std::thread::scope(|scope| {
+                let verify = &verify;
+                let parts: Vec<_> = wanted
+                    .chunks(wanted.len().div_ceil(threads))
+                    .map(|some| scope.spawn(move || verify(some)))
+                    .collect();
+                parts
+                    .into_iter()
+                    .flat_map(|part| {
+                        part.join()
+                            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                    })
+                    .collect()
+            });
         }
     }
 
@@ -718,7 +755,12 @@ fn verify_abstract_tables(module: &Module, errors: &mut Vec<IrError>) {
 }
 
 fn verify_module_layouts(module: &Module, errors: &mut Vec<IrError>) {
-    fn check_type(module: &Module, errors: &mut Vec<IrError>, ty: IrType, context: &str) {
+    fn check_type(
+        module: &Module,
+        errors: &mut Vec<IrError>,
+        ty: IrType,
+        context: std::fmt::Arguments<'_>,
+    ) {
         let valid = match ty {
             // Borrowed views are instruction-local capabilities, never
             // admissible in a module-level layout table.
@@ -826,7 +868,7 @@ fn verify_module_layouts(module: &Module, errors: &mut Vec<IrError>) {
                 module,
                 errors,
                 field.ty,
-                &format!("object layout {index} field `{}`", field.name),
+                format_args!("object layout {index} field `{}`", field.name),
             );
         }
     }
@@ -836,7 +878,7 @@ fn verify_module_layouts(module: &Module, errors: &mut Vec<IrError>) {
                 module,
                 errors,
                 field.ty,
-                &format!("value layout {index} field `{}`", field.name),
+                format_args!("value layout {index} field `{}`", field.name),
             );
         }
     }
@@ -855,7 +897,7 @@ fn verify_module_layouts(module: &Module, errors: &mut Vec<IrError>) {
                 module,
                 errors,
                 *ty,
-                &format!("union layout {index} alternative"),
+                format_args!("union layout {index} alternative"),
             );
         }
         if let Some(enum_id) = layout.representation_layout {
@@ -939,7 +981,7 @@ fn verify_module_layouts(module: &Module, errors: &mut Vec<IrError>) {
                 module,
                 errors,
                 field.ty,
-                &format!("enum layout {index} field `{}`", field.name),
+                format_args!("enum layout {index} field `{}`", field.name),
             );
         }
         let mut assigned = vec![false; layout.fields.len()];
@@ -967,21 +1009,21 @@ fn verify_module_layouts(module: &Module, errors: &mut Vec<IrError>) {
     }
     for (index, layout) in module.closures.iter().enumerate() {
         for &ty in &layout.captures {
-            check_type(module, errors, ty, &format!("closure layout {index}"));
+            check_type(module, errors, ty, format_args!("closure layout {index}"));
         }
         for (parameter_index, &ty) in layout.params.iter().enumerate() {
             if !(mutex_callback_layouts.contains(&(index as u32))
                 && parameter_index == 0
                 && matches!(ty, IrType::BorrowedView { .. }))
             {
-                check_type(module, errors, ty, &format!("closure layout {index}"));
+                check_type(module, errors, ty, format_args!("closure layout {index}"));
             }
         }
         check_type(
             module,
             errors,
             layout.returns,
-            &format!("closure layout {index} return"),
+            format_args!("closure layout {index} return"),
         );
     }
 
@@ -1002,7 +1044,7 @@ fn verify_module_layouts(module: &Module, errors: &mut Vec<IrError>) {
                 module,
                 errors,
                 ty,
-                &format!("{table_name} type table entry {index}"),
+                format_args!("{table_name} type table entry {index}"),
             );
         }
     }
@@ -1022,13 +1064,13 @@ fn verify_module_layouts(module: &Module, errors: &mut Vec<IrError>) {
             module,
             errors,
             key,
-            &format!("map type table entry {index} key"),
+            format_args!("map type table entry {index} key"),
         );
         check_type(
             module,
             errors,
             value,
-            &format!("map type table entry {index} value"),
+            format_args!("map type table entry {index} value"),
         );
     }
     for (index, function) in module.functions.iter().enumerate() {
@@ -1036,7 +1078,7 @@ fn verify_module_layouts(module: &Module, errors: &mut Vec<IrError>) {
             module,
             errors,
             function.return_type,
-            &format!("function {index} return"),
+            format_args!("function {index} return"),
         );
         for (slot_index, slot) in function.slots.iter().enumerate() {
             let slot_id = SlotId(slot_index as u32);
@@ -1048,7 +1090,7 @@ fn verify_module_layouts(module: &Module, errors: &mut Vec<IrError>) {
                     module,
                     errors,
                     slot.ty,
-                    &format!("function {index} slot {slot_index}"),
+                    format_args!("function {index} slot {slot_index}"),
                 );
             }
         }
@@ -1073,7 +1115,7 @@ fn verify_module_layouts(module: &Module, errors: &mut Vec<IrError>) {
                     module,
                     errors,
                     instruction.ty,
-                    &format!(
+                    format_args!(
                         "function {index} block {block_index} instruction {instruction_index} ({:?})",
                         instruction.kind
                     ),
@@ -1087,14 +1129,14 @@ fn verify_module_layouts(module: &Module, errors: &mut Vec<IrError>) {
                 module,
                 errors,
                 ty,
-                &format!("extern function {index} parameter"),
+                format_args!("extern function {index} parameter"),
             );
         }
         check_type(
             module,
             errors,
             function.return_type,
-            &format!("extern function {index} return"),
+            format_args!("extern function {index} return"),
         );
     }
     for detail in layout_errors {
@@ -1176,8 +1218,29 @@ fn unchecked_contract_views(function: &Function, report: &mut impl FnMut(String)
     }
 }
 
+/// Where an instruction is, written only when there is something to report.
+#[derive(Clone, Copy)]
+struct Position {
+    block: BlockId,
+    instruction: usize,
+}
+
+impl std::fmt::Display for Position {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "block {:?}, instruction {}",
+            self.block, self.instruction
+        )
+    }
+}
+
+/// The functions of a module by name.
+type Functions<'m> = HashMap<&'m str, &'m Function>;
+
 fn verify_function(
     module: &Module,
+    functions: &Functions<'_>,
     function: &Function,
     direct_effects: &HashMap<String, bool>,
     mutex_callback_functions: &HashSet<String>,
@@ -1271,7 +1334,10 @@ fn verify_function(
         let mut open_borrows: HashMap<ValueId, u32> = HashMap::new();
 
         for (index, inst) in block.instructions.iter().enumerate() {
-            let position = format!("block {:?}, instruction {index}", block.id);
+            let position = Position {
+                block: block.id,
+                instruction: index,
+            };
 
             match &inst.kind {
                 InstKind::BorrowViewStart { region, mutex } => {
@@ -1425,7 +1491,15 @@ fn verify_function(
                 }
             }
 
-            verify_instruction(module, function, inst, &values, &position, &mut report);
+            verify_instruction(
+                module,
+                functions,
+                function,
+                inst,
+                &values,
+                &position,
+                &mut report,
+            );
 
             if let Some(result) = inst.result {
                 if values.contains_key(&result) {
@@ -1602,7 +1676,7 @@ fn verify_mutex_lock_dataflow(
 fn expect_object(
     ty: Option<IrType>,
     action: &str,
-    position: &str,
+    position: &Position,
     report: &mut impl FnMut(String),
 ) {
     if let Some(ty) = ty
@@ -1620,10 +1694,11 @@ fn expect_object(
 
 fn verify_instruction(
     module: &Module,
+    functions: &Functions<'_>,
     function: &Function,
     inst: &Instruction,
     values: &HashMap<ValueId, (BlockId, IrType)>,
-    position: &str,
+    position: &Position,
     report: &mut impl FnMut(String),
 ) {
     let type_of = |operand: &Operand| values.get(&operand.0).map(|(_, ty)| *ty);
@@ -3961,7 +4036,7 @@ fn verify_instruction(
         // An `extern "C" fn` (roadmap Phase 4e, design D7) shares this same
         // instruction — no body to check argument count against a
         // `Function`'s own slots, only its declared signature.
-        InstKind::Call { callee, args } if module.function(callee).is_none() => {
+        InstKind::Call { callee, args } if functions.get(callee.as_str()).is_none() => {
             // One C symbol may be declared once per concrete element type
             // (`zirk_rt_array_from_list`), so prefer the declaration whose
             // signature this call uses.
@@ -4032,7 +4107,7 @@ fn verify_instruction(
                 }
             }
         }
-        InstKind::Call { callee, args } => match module.function(callee) {
+        InstKind::Call { callee, args } => match functions.get(callee.as_str()) {
             None => report(format!(
                 "{position}: calls `{callee}`, which does not exist"
             )),
@@ -7315,7 +7390,7 @@ fn verify_instruction(
                 return;
             };
 
-            if module.function(target).is_none() {
+            if functions.get(target.as_str()).is_none() {
                 report(format!(
                     "{position}: MakeClosure targets `{target}`, which is not a module function"
                 ));
@@ -7779,14 +7854,14 @@ fn verify_instruction(
                 return;
             };
 
-            if module.function(target).is_none() {
+            if functions.get(target.as_str()).is_none() {
                 report(format!(
                     "{position}: MakeCallable targets `{target}`, which is not a module function"
                 ));
                 return;
             }
 
-            let target_function = module.function(target).expect("checked above");
+            let target_function = functions.get(target.as_str()).expect("checked above");
             let expected_params: Vec<IrType> = layout
                 .captures
                 .iter()
@@ -9276,7 +9351,7 @@ fn verify_instruction(
                     inst.ty.as_str()
                 ));
             }
-            if module.function(target).is_none() {
+            if functions.get(target.as_str()).is_none() {
                 report(format!(
                     "{position}: BranchStart targets `{target}`, which is not a module function"
                 ));
@@ -9326,7 +9401,7 @@ fn verify_instruction(
             status_slot,
         } => {
             expect(inst.ty, IrType::Void, position, "BackgroundStart", report);
-            if module.function(target).is_none() {
+            if functions.get(target.as_str()).is_none() {
                 report(format!(
                     "{position}: BackgroundStart targets `{target}`, which is not a module function"
                 ));
@@ -9361,7 +9436,7 @@ fn verify_instruction(
             status_slot,
         } => {
             expect(inst.ty, IrType::Void, position, "ServiceStart", report);
-            if module.function(target).is_none() {
+            if functions.get(target.as_str()).is_none() {
                 report(format!(
                     "{position}: ServiceStart target `{target}` is not a module function"
                 ));
@@ -9384,7 +9459,7 @@ fn verify_instruction(
                     "{position}: ServiceStart callback must have signature (ServiceContext): Void"
                 ));
             }
-            if let Some(target_function) = module.function(target) {
+            if let Some(target_function) = functions.get(target.as_str()) {
                 let mut expected = layout.captures.clone();
                 expected.extend(layout.params.iter().copied());
                 let actual: Vec<_> = target_function
@@ -9420,7 +9495,7 @@ fn verify_instruction(
             budget_b,
         } => {
             expect(inst.ty, IrType::Void, position, "ParallelForStart", report);
-            if module.function(target).is_none() {
+            if functions.get(target.as_str()).is_none() {
                 report(format!(
                     "{position}: ParallelForStart targets `{target}`, which is not a module function"
                 ));
@@ -9933,7 +10008,7 @@ fn verify_instruction(
 fn verify_atomic_receiver(
     _function: &Function,
     ty: Option<IrType>,
-    position: &str,
+    position: &Position,
     report: &mut impl FnMut(String),
 ) {
     if !matches!(ty, Some(IrType::Atomic(_))) {
@@ -9946,7 +10021,7 @@ fn verify_atomic_receiver(
 fn verify_atomic_value(
     receiver: Option<IrType>,
     value: Option<IrType>,
-    position: &str,
+    position: &Position,
     report: &mut impl FnMut(String),
 ) {
     let expected = match receiver {
@@ -9964,7 +10039,7 @@ fn verify_atomic_output(
     function: &Function,
     slot: SlotId,
     receiver: Option<IrType>,
-    position: &str,
+    position: &Position,
     report: &mut impl FnMut(String),
 ) {
     let expected = match receiver {
@@ -9981,7 +10056,7 @@ fn verify_atomic_output(
 fn verify_atomic_order(
     type_of: impl Fn(&Operand) -> Option<IrType>,
     order: Option<Operand>,
-    position: &str,
+    position: &Position,
     report: &mut impl FnMut(String),
 ) {
     if let Some(order) = order
@@ -10102,7 +10177,7 @@ fn verify_terminator(
 fn expect(
     actual: IrType,
     expected: IrType,
-    position: &str,
+    position: &Position,
     what: &str,
     report: &mut impl FnMut(String),
 ) {
@@ -10119,7 +10194,7 @@ fn verify_local_object_result(
     module: &Module,
     enum_id: u32,
     class_id: u32,
-    position: &str,
+    position: &Position,
     report: &mut impl FnMut(String),
 ) {
     let Some(layout) = module.enums.get(enum_id as usize) else {

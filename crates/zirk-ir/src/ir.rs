@@ -827,6 +827,12 @@ pub struct Module {
     /// never read from the serialized form.
     #[serde(skip)]
     pub observes_liveness: bool,
+    /// The symbols other objects of the program call here. With them, what
+    /// nothing reaches is left out of the object; without them, all of it
+    /// stays. Set by whoever compiles the program; never read from the
+    /// serialized form.
+    #[serde(skip)]
+    pub called_from_outside: Option<std::collections::BTreeSet<String>>,
     /// Application-only project globals. Each payload is backed by a
     /// GC-managed mutex cell so replacement and snapshot reads remain
     /// synchronized across executor workers.

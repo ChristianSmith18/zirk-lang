@@ -33,6 +33,7 @@ const NEVER_COLLECT: &[&str] = &[
     crate::runtime::symbols::POP_FRAME,
     crate::emit::ARRAY_ELEMENT,
     "zirk_rt_stack_check",
+    "zirk_rt_stack_limit_cell",
     "zirk_float_sqrt",
     "zirk_rt_index_out_of_bounds",
     // Read or update the state of the thread or of its task.

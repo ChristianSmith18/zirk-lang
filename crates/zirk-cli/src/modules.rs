@@ -26,6 +26,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use zirk_ast::{Ident, ImportDecl, ImportName, ImportSource, Program};
 use zirk_diagnostics::{Diagnostic, DiagnosticSink, FileId, SourceFile, SourceMap, Span};
+use zirk_parser::Renames;
 use zirk_sema::bundled;
 use zirk_sema::isolation::{
     IsolatedNames, colliding_library_names, renames_for, settle_private_imports,
@@ -68,6 +69,50 @@ pub struct ModuleRoots {
 
 pub struct Unit {
     pub program: Program,
+    /// The names this file reads as others.
+    pub(crate) renames: Renames,
+}
+
+/// Parses the tokens of a file as the loader does.
+pub(crate) fn parse_file(
+    source: &SourceFile,
+    tokens: Vec<zirk_lexer::Token>,
+    renames: impl FnOnce(&[ImportDecl]) -> Renames,
+    sink: &mut DiagnosticSink,
+) -> Unit {
+    let tokens = zirk_parser::expand_std_net_namespace(tokens);
+    let mut program = zirk_parser::parse(source, &tokens, sink);
+    let renames = renames(&program.imports);
+    if !renames.is_empty() {
+        // The first parse already reported this file's diagnostics.
+        program =
+            zirk_parser::parse_renaming(source, &tokens, &mut DiagnosticSink::new(), &renames);
+    }
+    settle_private_imports(&mut program.imports);
+    let derives_json_codec = zirk_sema::isolation::derives_json_codec(&program);
+    let has_json_binding = program.imports.iter().any(|import| {
+        import
+            .names
+            .iter()
+            .any(|name| name.bound_name().name == "JSON")
+    });
+    if derives_json_codec && !has_json_binding {
+        let end = program.span.end;
+        let span = Span::in_file(source.id(), end, end);
+        program.imports.push(ImportDecl {
+            names: vec![ImportName {
+                name: Ident::new("JSON", span),
+                alias: None,
+                span,
+            }],
+            source: ImportSource::Package {
+                path: "std.json".into(),
+                span,
+            },
+            span,
+        });
+    }
+    Unit { program, renames }
 }
 
 /// Reads and parses the entry file and everything it imports.
@@ -719,42 +764,15 @@ impl Loader<'_> {
         self.by_path.insert(identity_path.clone(), file);
 
         let tokens = zirk_lexer::tokenize(self.sources.file(file), self.sink);
-        let tokens = zirk_parser::expand_std_net_namespace(tokens);
-        let mut program = zirk_parser::parse(self.sources.file(file), &tokens, self.sink);
-        let renames = renames_for(self.isolated, &package, &program.imports);
-        if !renames.is_empty() {
-            // The first parse already reported this file's diagnostics.
-            program = zirk_parser::parse_renaming(
-                self.sources.file(file),
-                &tokens,
-                &mut DiagnosticSink::new(),
-                &renames,
-            );
-        }
-        settle_private_imports(&mut program.imports);
-        let derives_json_codec = zirk_sema::isolation::derives_json_codec(&program);
-        let has_json_binding = program.imports.iter().any(|import| {
-            import
-                .names
-                .iter()
-                .any(|name| name.bound_name().name == "JSON")
-        });
-        if derives_json_codec && !has_json_binding {
-            let end = program.span.end;
-            let span = Span::in_file(file, end, end);
-            program.imports.push(ImportDecl {
-                names: vec![ImportName {
-                    name: Ident::new("JSON", span),
-                    alias: None,
-                    span,
-                }],
-                source: ImportSource::Package {
-                    path: "std.json".into(),
-                    span,
-                },
-                span,
-            });
-        }
+        let Unit {
+            mut program,
+            renames,
+        } = parse_file(
+            self.sources.file(file),
+            tokens,
+            |imports| renames_for(self.isolated, &package, imports),
+            self.sink,
+        );
         self.loading_stack.push(LoadingEntry {
             path: identity_path.clone(),
             has_executable_body: !program.body.is_empty(),
@@ -852,7 +870,7 @@ impl Loader<'_> {
         }
 
         self.loading_stack.pop();
-        self.units.push(Unit { program });
+        self.units.push(Unit { program, renames });
 
         Some(())
     }

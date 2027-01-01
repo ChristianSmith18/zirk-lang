@@ -36,7 +36,8 @@ def run(command: list[str], *, cwd: Path, env: dict[str, str], input_text: str |
         text=True,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
-        timeout=180,
+        # Building the optimized compiler takes some minutes on a small machine.
+        timeout=900,
         check=False,
     )
     if result.returncode:

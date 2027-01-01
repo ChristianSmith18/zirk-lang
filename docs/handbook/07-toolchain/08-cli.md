@@ -138,6 +138,27 @@ dots, because macOS does not start some names that have an ending. Target select
 the explicit CLI `--target`, then an application's `build_targets` list, then
 host detection; `run` always chooses the host target.
 
+## Run again on every change
+
+```bash
+zirk watch
+zirk watch src/dev.zrk
+```
+
+`watch` takes the same path as `run`. It builds the program, starts it, and
+does both again when one of the files it was built from changes, until Ctrl-C.
+
+- A build that fails reports its errors and leaves the previous version running.
+- The previous program gets the signal to end, and has five seconds to finish
+  its work. What it held in memory is lost.
+- Permissions are those of `run`: the same questions, and the same saved
+  answers.
+- On macOS the program is loaded in memory without linking an executable, so it
+  starts sooner. Its files in `build` cannot be run by themselves; use `build`
+  for that.
+
+It needs macOS or Linux.
+
 ## Release builds
 
 ```bash

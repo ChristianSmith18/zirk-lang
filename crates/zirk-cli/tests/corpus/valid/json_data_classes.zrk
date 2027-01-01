@@ -45,8 +45,8 @@ fn read(text: String): String {
     try {
         inmut item: Item = Item.decode_json(JSON.parse(text));
         return item.name + " " + item.price.to_string() + " " + item.city.name + " "
-            + item.city.code.to_string() + " " + item.others.length.to_string() + " "
-            + (item.note ?? "-") + " " + item.amount.to_string();
+        + item.city.code.to_string() + " " + item.others.length.to_string() + " "
+        + (item.note ?? "-") + " " + item.amount.to_string();
     }
     catch JsonConversionError(error) { return error.message(); }
 }
@@ -62,9 +62,11 @@ fn short(text: String): String {
 fn main(): Void {
     inmut city: String = "\{\"name\":\"Arica\"\}";
     stdout.println(read("\{\"name\":\"lamp\",\"price\":2.5,\"note\":null,\"city\":" + city + "\}"));
-    stdout.println(read(
+    stdout.println(
+        read(
         "\{\"name\":\"lamp\",\"price\":2.5,\"note\":\"new\",\"amount\":9,\"city\":\{\"name\":\"Iquique\",\"code\":8\},\"others\":[" + city + "]\}"
-    ));
+    ),
+    );
     stdout.println(read("\{\"price\":2.5,\"note\":null,\"city\":" + city + "\}"));
     stdout.println(read("\{\"name\":\"la\",\"price\":2.5,\"note\":null,\"city\":" + city + "\}"));
     stdout.println(short("\{\"name\":\"lamp\"\}"));

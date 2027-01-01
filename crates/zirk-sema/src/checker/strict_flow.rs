@@ -18,6 +18,8 @@
 
 use super::*;
 use crate::task_sources;
+use foldhash::{HashMap, HashMapExt, HashSet, HashSetExt};
+use std::cell::RefCell;
 use std::rc::Rc;
 
 mod routes;
@@ -417,12 +419,14 @@ impl std::ops::Deref for ClassRef<'_, '_> {
     }
 }
 
+/// The bodies a method name can stand for, by receiver type.
+type Found = HashMap<Type, HashMap<String, Rc<[Rc<Callee>]>>>;
+
 /// A body a call can reach.
-#[derive(Clone)]
 struct Callee {
     span: Span,
     name: String,
-    params: Vec<Param>,
+    params: Rc<[Param]>,
     has_receiver: bool,
     has_body: bool,
 }
@@ -453,7 +457,7 @@ struct Walk<'a, 'p> {
     index: &'a Index<'p>,
     graph: Graph,
     scopes: Vec<HashMap<String, Local>>,
-    lambdas: HashMap<Span, Vec<Param>>,
+    lambdas: HashMap<Span, Rc<[Param]>>,
     /// Whether anything is `inmut::strict` at all.
     strict: bool,
     this: Option<usize>,
@@ -462,6 +466,9 @@ struct Walk<'a, 'p> {
     class: Option<u32>,
     /// Classes declared inside a body.
     local_classes: HashMap<Span, Rc<ClassDecl>>,
+    /// What `methods` answered: the same calls are seen in every round. It
+    /// holds only while no other local class is declared.
+    found: RefCell<Found>,
     /// The body being walked.
     body: Body,
     /// Where each enclosing body starts in `scopes`.
@@ -482,6 +489,24 @@ struct Walk<'a, 'p> {
     unknown_call: Option<(Span, String)>,
     /// The number each registered route is marked with.
     route_ids: HashMap<Span, u32>,
+}
+
+/// What a value is for the body a call runs.
+#[derive(Clone, Copy)]
+enum Slot<'n> {
+    Receiver,
+    Parameter(&'n str),
+    Answer,
+}
+
+impl std::fmt::Display for Slot<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Slot::Receiver => f.write_str("its receiver"),
+            Slot::Parameter(name) => write!(f, "its parameter `{name}`"),
+            Slot::Answer => f.write_str("what it answers"),
+        }
+    }
 }
 
 /// One value a call gives to a body.
@@ -587,9 +612,10 @@ impl<'a, 'p> Walk<'a, 'p> {
             .rev()
             .find_map(|(depth, scope)| scope.get(name).map(|local| (depth, *local)))?;
         if let Some(node) = local.node {
-            let name: Arc<str> = Arc::from(name);
+            let mut shared: Option<Arc<str>> = None;
             for &(start, body) in &self.boundaries {
                 if depth < start {
+                    let name = shared.get_or_insert_with(|| Arc::from(name));
                     self.flow
                         .uses
                         .entry(Some(body))
@@ -988,6 +1014,7 @@ impl<'a, 'p> Walk<'a, 'p> {
                     scope.insert(decl.name.name.clone(), local);
                 }
                 self.local_classes.insert(decl.name.span, class.clone());
+                self.found.borrow_mut().clear();
                 let result = self.result;
                 let outer = self.class.take();
                 let this = self.this.take();
@@ -1054,7 +1081,8 @@ impl<'a, 'p> Walk<'a, 'p> {
     }
 
     fn lambda(&mut self, lambda: &LambdaExpr) {
-        self.lambdas.insert(lambda.span, lambda.params.clone());
+        self.lambdas
+            .insert(lambda.span, lambda.params.as_slice().into());
         let outer_result = std::mem::replace(&mut self.result, lambda.span);
         self.enter(lambda.span, |walk| {
             walk.scopes.push(HashMap::new());
@@ -1134,7 +1162,7 @@ impl<'a, 'p> Walk<'a, 'p> {
                     .is_some_and(|ty| matches!(ty.base, Base::Function(_)))
                     && let Some(ty) = self.ty(&field.object)
                 {
-                    for callee in self.methods(ty, &field.name.name) {
+                    for callee in self.methods(ty, &field.name.name).iter() {
                         let formal = self.graph.node(Key::This(callee.span));
                         self.graph.unify(formal, object);
                         self.escape(callee.span);
@@ -1351,7 +1379,7 @@ impl<'a, 'p> Walk<'a, 'p> {
             return Some(Callee {
                 span: method.span,
                 name: format!("{contract}.{name}"),
-                params: method.params.clone(),
+                params: method.params.as_slice().into(),
                 has_receiver: true,
                 has_body: method.body.is_some(),
             });
@@ -1362,16 +1390,34 @@ impl<'a, 'p> Walk<'a, 'p> {
         Some(Callee {
             span: method.span,
             name: format!("{owner}.{name}"),
-            params: method.params.clone(),
+            params: method.params.as_slice().into(),
             has_receiver: !method.is_static,
             has_body: method.body.is_some(),
         })
     }
 
     /// Every body a call on a receiver of this type may run.
-    fn methods(&self, ty: Type, name: &str) -> Vec<Callee> {
+    fn methods(&self, ty: Type, name: &str) -> Rc<[Rc<Callee>]> {
+        if let Some(found) = self
+            .found
+            .borrow()
+            .get(&ty)
+            .and_then(|names| names.get(name))
+        {
+            return Rc::clone(found);
+        }
+        let found: Rc<[Rc<Callee>]> = self.find_methods(ty, name).into();
+        self.found
+            .borrow_mut()
+            .entry(ty)
+            .or_default()
+            .insert(name.to_owned(), Rc::clone(&found));
+        found
+    }
+
+    fn find_methods(&self, ty: Type, name: &str) -> Vec<Rc<Callee>> {
         let classes = &self.checker.classes;
-        let mut found: Vec<Callee> = Vec::new();
+        let mut found: Vec<Rc<Callee>> = Vec::new();
         // An abstract class is implemented by classes that do not derive from
         // it, so it is matched by method name, as a contract is.
         let class = self
@@ -1411,7 +1457,7 @@ impl<'a, 'p> Walk<'a, 'p> {
             if let Some(callee) = self.method_of(class, name)
                 && !found.iter().any(|other| other.span == callee.span)
             {
-                found.push(callee);
+                found.push(Rc::new(callee));
             }
         }
         // A method without a body never runs where one that has it exists.
@@ -1439,12 +1485,12 @@ impl<'a, 'p> Walk<'a, 'p> {
             return;
         }
         // The callee's value for each slot, the caller's, and its name.
-        let mut slots: Vec<(usize, usize, String)> = Vec::new();
+        let mut slots: Vec<(usize, usize, Slot<'_>)> = Vec::new();
         if callee.has_receiver
             && let Some(receiver) = receiver
         {
             let formal = self.graph.node(Key::This(callee.span));
-            slots.push((formal, receiver, "its receiver".to_owned()));
+            slots.push((formal, receiver, Slot::Receiver));
         }
         let mut positional = 0;
         for argument in arguments {
@@ -1473,15 +1519,11 @@ impl<'a, 'p> Walk<'a, 'p> {
             } else {
                 value
             };
-            slots.push((
-                formal,
-                actual,
-                format!("its parameter `{}`", param.name.name),
-            ));
+            slots.push((formal, actual, Slot::Parameter(&param.name.name)));
         }
         let answer = slots.len();
         let formal = self.graph.node(Key::Result(callee.span));
-        slots.push((formal, result, "what it answers".to_owned()));
+        slots.push((formal, result, Slot::Answer));
         // Writing the object a constructor builds, or a value before it is
         // answered, is making it. One the caller already holds shares its
         // node with a parameter too, and is reported through it.
@@ -1497,7 +1539,7 @@ impl<'a, 'p> Walk<'a, 'p> {
         &mut self,
         at: Span,
         name: &str,
-        slots: &[(usize, usize, String)],
+        slots: &[(usize, usize, Slot<'_>)],
         initializing: &[Option<usize>],
     ) {
         let sides: Vec<(usize, usize, usize)> = slots
@@ -1513,7 +1555,7 @@ impl<'a, 'p> Walk<'a, 'p> {
         let outer: Vec<usize> = self.scopes[0].values().filter_map(|l| l.node).collect();
         for (position, &(formal, actual, slot)) in sides.iter().enumerate() {
             if !initializing.contains(&Some(slot)) && self.graph.written(formal).is_some() {
-                let what = slots[slot].2.clone();
+                let what = slots[slot].2;
                 self.write(actual, at, || {
                     format!("`{name}` modifies {what} in this call")
                 });
@@ -1682,8 +1724,8 @@ impl<'a, 'p> Walk<'a, 'p> {
         arguments: &[Arg<'_>],
         result: usize,
     ) {
-        for callee in self.methods(ty, name) {
-            self.apply(at, &callee, Some(receiver), arguments, result, false);
+        for callee in self.methods(ty, name).iter() {
+            self.apply(at, callee, Some(receiver), arguments, result, false);
         }
     }
 
@@ -1934,7 +1976,7 @@ impl<'a, 'p> Walk<'a, 'p> {
                     .and_then(|at| Some((at, self.lambdas.get(&at)?.clone()))),
                 None => self
                     .function_named(&path.name, path.span)
-                    .map(|function| (function.span, function.params.clone())),
+                    .map(|function| (function.span, function.params.as_slice().into())),
             },
             _ => None,
         };
@@ -1944,13 +1986,13 @@ impl<'a, 'p> Walk<'a, 'p> {
             // the elements.
             Some((body, params)) => {
                 self.runs(Some(body));
-                let slots: Vec<(usize, usize, String)> = params
+                let slots: Vec<(usize, usize, Slot<'_>)> = params
                     .iter()
                     .map(|param| {
                         (
                             self.graph.node(Key::Binding(param.name.span)),
                             element,
-                            format!("its parameter `{}`", param.name.name),
+                            Slot::Parameter(&param.name.name),
                         )
                     })
                     .collect();
@@ -2025,26 +2067,26 @@ impl<'a, 'p> Walk<'a, 'p> {
                 {
                     match local.lambda {
                         Some(lambda) if self.lambdas.contains_key(&lambda) => {
-                            callees.push(Callee {
+                            callees.push(Rc::new(Callee {
                                 span: lambda,
                                 name: ident.name.clone(),
                                 params: self.lambdas[&lambda].clone(),
                                 has_receiver: false,
                                 has_body: true,
-                            });
+                            }));
                         }
                         _ => function_value = Some(format!("`{}`", ident.name)),
                     }
                 } else if let Some(class) = self.constructed(ident, call.span) {
                     constructs = true;
                     for constructor in &class.constructors {
-                        callees.push(Callee {
+                        callees.push(Rc::new(Callee {
                             span: constructor.span,
                             name: ident.name.clone(),
-                            params: constructor.params.clone(),
+                            params: constructor.params.as_slice().into(),
                             has_receiver: true,
                             has_body: true,
-                        });
+                        }));
                     }
                     stores = class.constructors.is_empty();
                     // Base classes initialize their fields too.
@@ -2063,7 +2105,7 @@ impl<'a, 'p> Walk<'a, 'p> {
                         }
                     }
                 } else if let Some(function) = self.function_named(&ident.name, ident.span) {
-                    callees.push(callee_of(function));
+                    callees.push(Rc::new(callee_of(function)));
                 } else {
                     stores = true;
                 }
@@ -2078,13 +2120,13 @@ impl<'a, 'p> Walk<'a, 'p> {
                 match base {
                     Some(base) => {
                         for constructor in &base.constructors {
-                            callees.push(Callee {
+                            callees.push(Rc::new(Callee {
                                 span: constructor.span,
                                 name: base.name.name.clone(),
-                                params: constructor.params.clone(),
+                                params: constructor.params.as_slice().into(),
                                 has_receiver: true,
                                 has_body: true,
-                            });
+                            }));
                         }
                     }
                     None => function_value = Some("of the base constructor".to_owned()),
@@ -2106,7 +2148,7 @@ impl<'a, 'p> Walk<'a, 'p> {
                         .class
                         .and_then(|class| self.checker.classes[class as usize].base)
                     {
-                        callees.extend(self.method_of(base, name));
+                        callees.extend(self.method_of(base, name).map(Rc::new));
                     }
                     if callees.is_empty() {
                         function_value = Some(format!("`super.{name}`"));
@@ -2116,7 +2158,7 @@ impl<'a, 'p> Walk<'a, 'p> {
                         .class_named(namespace)
                         .and_then(|class| self.index.ids.get(&class.name.span).copied());
                     if let Some(id) = class {
-                        callees.extend(self.method_of(id, name));
+                        callees.extend(self.method_of(id, name).map(Rc::new));
                         if callees.is_empty() {
                             function_value = Some(format!("`{namespace}.{name}`"));
                         }
@@ -2125,7 +2167,7 @@ impl<'a, 'p> Walk<'a, 'p> {
                     } else if let Some(function) = self.index.functions.get(name)
                         && !self.runs_code(call.span)
                     {
-                        callees.push(callee_of(function));
+                        callees.push(Rc::new(callee_of(function)));
                     } else {
                         stores = true;
                         builtin_namespace = true;
@@ -2134,7 +2176,7 @@ impl<'a, 'p> Walk<'a, 'p> {
                     receiver = self.value(&field.object);
                     receiver_expr = Some(&*field.object);
                     let ty = self.ty(&field.object).unwrap_or(Type::UNKNOWN);
-                    callees = self.methods(ty, name);
+                    callees = self.methods(ty, name).to_vec();
                     if callees.is_empty() {
                         if matches!(ty.base, Base::Contract(_) | Base::ContractInstance(_))
                             || (self.class_of(ty).is_some() && name != "clone")
@@ -2484,7 +2526,7 @@ fn callee_of(function: &FnDecl) -> Callee {
     Callee {
         span: function.span,
         name: function.name.name.clone(),
-        params: function.params.clone(),
+        params: function.params.as_slice().into(),
         has_receiver: false,
         has_body: true,
     }
@@ -2551,6 +2593,7 @@ impl Checker<'_> {
             result: program.span,
             class: None,
             local_classes: HashMap::new(),
+            found: RefCell::default(),
             body: None,
             boundaries: Vec::new(),
             unsafe_depth: 0,

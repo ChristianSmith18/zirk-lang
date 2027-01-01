@@ -37,7 +37,7 @@ fn dec AtMost(maximum: Int32) {
 class Product implements JSONCodec<Product> {
     construct(
         @Length(3, 10) public mut name: String,
-        @Positive() @AtMost(99) public mut count: Int32
+        @Positive() @AtMost(99) public mut count: Int32,
     ) { }
 }
 

@@ -557,6 +557,8 @@ pub mod symbols {
     pub const STW_REQUESTED: &str = "ZIRK_RT_STW_REQUESTED";
     /// Consulted on entry to every function lowered from source.
     pub const STACK_CHECK: &str = "zirk_rt_stack_check";
+    /// The thread's copy of the limit, for code that is loaded, not linked.
+    pub const STACK_LIMIT_CELL: &str = "zirk_rt_stack_limit_cell";
     pub const CANCEL_SHIELD_ENTER: &str = "zirk_rt_cancel_shield_enter";
     pub const CANCEL_SHIELD_EXIT: &str = "zirk_rt_cancel_shield_exit";
     /// Closes a group of acquired resources right-to-left (roadmap Phase 4c,
@@ -828,6 +830,15 @@ pub mod symbols {
     pub const LIST_REMOVE_VALUE: &str = "zirk_rt_list_remove_value";
     /// Reports an out-of-bounds index and terminates.
     pub const INDEX_OUT_OF_BOUNDS: &str = "zirk_rt_index_out_of_bounds";
+}
+
+/// Where this thread's copy of the stack limit is.
+#[derive(Clone, Copy)]
+pub enum StackLimit<'ctx> {
+    /// Thread-local storage of the module.
+    InModule(GlobalValue<'ctx>),
+    /// Storage of the runtime, whose address this function returns.
+    InRuntime(FunctionValue<'ctx>),
 }
 
 /// The runtime functions available to generated code.
@@ -1181,7 +1192,7 @@ pub struct Runtime<'ctx> {
     /// `zirk_rt_stack_check`: the slow path of the function-entry stack check.
     pub stack_check: FunctionValue<'ctx>,
     /// This thread's copy of the stack limit, compared on function entry.
-    pub stack_limit: GlobalValue<'ctx>,
+    pub stack_limit: StackLimit<'ctx>,
     pub cancel_shield_enter: FunctionValue<'ctx>,
     pub cancel_shield_exit: FunctionValue<'ctx>,
     /// `zirk_rt_resource_close_group` (roadmap Phase 4c,
@@ -1328,7 +1339,10 @@ pub struct Runtime<'ctx> {
 }
 
 /// Declares every runtime symbol in the module.
-pub fn declare<'ctx>(context: &'ctx Context, module: &Module<'ctx>) -> Runtime<'ctx> {
+///
+/// `loaded` is for code that a running process loads: thread-local storage
+/// needs the loader of the system, so the runtime keeps it for that code.
+pub fn declare<'ctx>(context: &'ctx Context, module: &Module<'ctx>, loaded: bool) -> Runtime<'ctx> {
     let void = context.void_type();
     let i64 = context.i64_type();
     let i32 = context.i32_type();
@@ -3122,10 +3136,19 @@ pub fn declare<'ctx>(context: &'ctx Context, module: &Module<'ctx>) -> Runtime<'
         external,
     );
     // Above every address until the runtime writes the real limit.
-    let stack_limit = module.add_global(context.i64_type(), None, "zirk.stack.limit");
-    stack_limit.set_linkage(Linkage::Internal);
-    stack_limit.set_thread_local(true);
-    stack_limit.set_initializer(&context.i64_type().const_all_ones());
+    let stack_limit = if loaded {
+        StackLimit::InRuntime(module.add_function(
+            symbols::STACK_LIMIT_CELL,
+            ptr.fn_type(&[], false),
+            external,
+        ))
+    } else {
+        let cell = module.add_global(context.i64_type(), None, "zirk.stack.limit");
+        cell.set_linkage(Linkage::Internal);
+        cell.set_thread_local(true);
+        cell.set_initializer(&context.i64_type().const_all_ones());
+        StackLimit::InModule(cell)
+    };
     let cancel_shield_enter = module.add_function(
         symbols::CANCEL_SHIELD_ENTER,
         void.fn_type(&[], false),
