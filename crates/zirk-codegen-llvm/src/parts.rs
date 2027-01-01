@@ -10,7 +10,7 @@
 //! What nothing reaches from the entry of the program is left out before any
 //! code is generated: a program carries whole the library modules it imports.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -23,7 +23,7 @@ use zirk_ir::Module;
 
 use crate::emit::{self, FUNCTION_PREFIX, Share, Uses};
 use crate::scan::{Hash, Scan, hash_of};
-use crate::{CodegenOptimizationLevel, compiler_bug, expect_word_alignment, host_triple};
+use crate::{CodegenOptimizationLevel, compiler_bug, doors, expect_word_alignment, host_triple};
 use crate::{target_machine, verify};
 
 /// With more, less is written again after a change, and more is repeated in
@@ -41,6 +41,42 @@ pub struct Parts {
     shares: Vec<Option<Written>>,
     /// What each function used when its code was generated.
     uses: HashMap<String, (Hash, Used)>,
+    summary: Summary,
+}
+
+/// What the objects of a build have, to tell what changed since another.
+#[derive(Clone, Default, PartialEq)]
+pub struct Summary {
+    /// What is not a function: types, globals, and what the code takes from
+    /// them without naming it.
+    pub tables: Hash,
+    /// The classes whose tables are written.
+    pub types: BTreeMap<u32, Vec<String>>,
+    pub functions: BTreeMap<String, FunctionCode>,
+}
+
+/// A function of a [`Summary`].
+#[derive(Clone, PartialEq)]
+pub struct FunctionCode {
+    pub code: Hash,
+    /// What a caller has to know of it.
+    pub signature: Hash,
+    /// The functions it names.
+    pub functions: Vec<String>,
+    /// The classes it names.
+    pub types: Vec<u32>,
+}
+
+impl FunctionCode {
+    /// The symbols of the slot and the code of the function `name` of
+    /// `module`.
+    pub fn symbols(&self, module: &str, name: &str) -> (String, String) {
+        let symbol = emit::symbol(module, name);
+        (
+            doors::slot_name(&symbol),
+            doors::code_name(&symbol, self.code),
+        )
+    }
 }
 
 /// An object, as it was left.
@@ -95,6 +131,11 @@ struct Reached {
 }
 
 impl Parts {
+    /// What the last build that ended well has.
+    pub fn summary(&self) -> &Summary {
+        &self.summary
+    }
+
     /// Writes the objects of `module` that are not there yet, next to
     /// `output`, and returns all of them. `name` tells what it defines from
     /// what the other modules of the program do.
@@ -196,6 +237,7 @@ impl Parts {
         };
         self.uses
             .retain(|name, _| places.contains_key(name.as_str()));
+        self.summary = builder.summary(&reached);
         Ok(objects
             .into_iter()
             .zip(shares.iter().zip(&contents))
@@ -248,6 +290,8 @@ impl Parts {
 #[derive(Clone)]
 struct Planned {
     functions: Vec<usize>,
+    /// What each function says.
+    hashes: Vec<Hash>,
     /// In the last share, the classes whose tables it has.
     types: Option<Vec<u32>>,
     /// What its object depends on.
@@ -298,6 +342,29 @@ impl Build<'_> {
             .filter_map(|name| self.places.get(name.as_str()).copied())
     }
 
+    fn summary(&self, reached: &Reached) -> Summary {
+        let name = |place: usize| self.module.functions[place].name.clone();
+        let types = (reached.types.iter())
+            .map(|&id| (id, self.methods(id).map(name).collect()))
+            .collect();
+        let functions = (reached.functions.iter())
+            .map(|(&place, known)| {
+                let code = FunctionCode {
+                    code: known.hash,
+                    signature: self.signatures[place],
+                    functions: known.functions.iter().map(|&place| name(place)).collect(),
+                    types: known.types.iter().copied().collect(),
+                };
+                (name(place), code)
+            })
+            .collect();
+        Summary {
+            tables: self.tables,
+            types,
+            functions,
+        }
+    }
+
     fn shares(&self, reached: &Reached) -> Vec<Planned> {
         let mut shares: Vec<Vec<usize>> = vec![Vec::new(); SHARES];
         for &place in reached.functions.keys() {
@@ -306,7 +373,7 @@ impl Build<'_> {
         }
         let mut planned: Vec<Planned> = shares
             .into_iter()
-            .map(|mut functions| {
+            .map(|mut functions: Vec<usize>| {
                 // In the order of the module, so that a program always gives
                 // the same objects.
                 functions.sort_unstable();
@@ -323,6 +390,9 @@ impl Build<'_> {
                     }
                 }
                 Planned {
+                    hashes: (functions.iter())
+                        .map(|place| reached.functions[place].hash)
+                        .collect(),
                     functions,
                     types: None,
                     key: key.finish(),
@@ -338,6 +408,7 @@ impl Build<'_> {
         }
         planned.push(Planned {
             functions: Vec::new(),
+            hashes: Vec::new(),
             types: Some(reached.types.iter().copied().collect()),
             key: key.finish(),
         });
@@ -381,6 +452,7 @@ impl Build<'_> {
             name: self.name,
             places: self.places,
             functions: &planned.functions,
+            doors: doors::SUPPORTED.then_some(&planned.hashes),
             shared: planned.types.as_deref(),
         };
         let (llvm, uses) = emit::emit_share(&context, self.module, &share);

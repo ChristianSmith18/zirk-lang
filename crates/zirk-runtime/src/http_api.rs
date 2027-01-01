@@ -1045,6 +1045,7 @@ pub unsafe extern "C-unwind" fn zirk_http_server_serve_listener(
         let handler =
             move |request| invoke_http_server_callback(request, callback, context as *mut c_void);
         crate::network_api::with_listener_for_http(handle, secure != 0, |listener| {
+            crate::program_phase::serving();
             crate::http_serve::serve_listener(listener, &limits, shutdown, handler)
         })
         .ok_or(HttpRuntimeError::Transport)?
