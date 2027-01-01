@@ -76,7 +76,8 @@ fn approved_here(list: &ProgramList) -> Option<PermissionScopes> {
     ))
 }
 
-/// The approvals whose code is still the same, as the operations name their
+/// The approvals that the program still asks for and whose code is still the
+/// same, as the operations name their
 /// resources. `file` finds the one of a path, if it can be allowed.
 fn scopes(
     permissions: &[Approved],
@@ -86,7 +87,13 @@ fn scopes(
 ) -> PermissionScopes {
     let mut scopes = PermissionScopes::default();
     for approved in permissions {
-        if !approved.holds(parts, &list.parts) {
+        let asked = list.resources.iter().any(|item| {
+            item.requester == approved.requester
+                && item.capability == approved.capability
+                && item.resource == approved.resource
+                && item.shared == approved.shared
+        });
+        if !asked || !approved.holds(parts, &list.parts) {
             continue;
         }
         let resource = if approved.capability.starts_with("filesystem.") {
@@ -299,6 +306,7 @@ mod tests {
     use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 
     use super::*;
+    use zirk_runtime_core::permission_grant::DeclaredPermission;
     use zirk_runtime_core::program_permissions::Part;
 
     fn part(hash: &str) -> Part {
@@ -333,6 +341,15 @@ mod tests {
             // Nothing that could not be named in a manifest.
             named("acme.web", "process.shell", "ls"),
         ];
+        list.resources = permissions
+            .iter()
+            .map(|item| DeclaredPermission {
+                requester: item.requester.clone(),
+                capability: item.capability.clone(),
+                resource: item.resource.clone(),
+                shared: item.shared,
+            })
+            .collect();
         let file = |_: &Approved, name: &str| Some(format!("/srv/{name}"));
         let all = scopes(&permissions, &parts, &list, file);
         assert!(
@@ -345,6 +362,12 @@ mod tests {
         assert!(web.filesystem_read.contains("/srv/config.txt"));
         assert!(web.process_shell.is_empty());
         assert!(changed_parts(&parts, &list).is_empty());
+
+        let port = list.resources.remove(0);
+        let fewer = scopes(&permissions, &parts, &list, file);
+        assert!(fewer.of(APPLICATION_REQUESTER).environment_read.is_empty());
+        assert!(fewer.of("acme.web").network_listen.contains("0.0.0.0:80"));
+        list.resources.push(port);
 
         list.parts.insert("acme.web".into(), part("c"));
         let some = scopes(&permissions, &parts, &list, file);
