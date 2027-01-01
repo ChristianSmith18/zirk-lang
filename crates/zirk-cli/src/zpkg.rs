@@ -1423,7 +1423,7 @@ pub fn create_from_project(root: &Path, output: &Path) -> Result<VerifiedArtifac
             crate::frontend::render(&sink, false, zirk_diagnostics::Color::Never)
         ))
     })?;
-    let mut module = zirk_ir::lower(&frontend.program, &frontend.checked);
+    let mut module = zirk_ir::lower_package(&frontend.program, &frontend.checked);
     let portable_packages = crate::driver::load_portable_package_links(&frontend.module_roots)
         .map_err(|error| ProjectError(format!("could not load a package dependency: {error}")))?;
     let mut portable_dependencies = Vec::new();

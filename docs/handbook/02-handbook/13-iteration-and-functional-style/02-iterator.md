@@ -22,6 +22,10 @@ declared `Result`-shaped item or completion contract, never as a hidden third
 meaning of `Done`. Structural mutation of a source invalidates existing
 iterators; the next operation reports a deterministic controlled error.
 
+A loop that stops before the end finishes the iterator it was reading when that
+iterator is, or reads from, a [generator](03-generators.md). Other iterators
+stay where they were, and a later loop goes on from there.
+
 Prefer an iterator-returning API when callers need streaming consumption or composition. Return a collection when callers require stable repeated access or indexing.
 
 ---

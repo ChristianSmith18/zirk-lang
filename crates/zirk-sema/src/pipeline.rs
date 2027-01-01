@@ -132,10 +132,12 @@ impl Checker<'_> {
         if ty.nullable {
             return None;
         }
-        let iterator = self.native_iteration?.iterator;
+        let native = self.native_iteration?;
         let from_instance = |instance: u32| {
             let instance = &self.contract_instances[instance as usize];
-            (instance.contract == iterator).then(|| instance.args[0])
+            [native.iterator, native.generator]
+                .contains(&instance.contract)
+                .then(|| instance.args[0])
         };
         match ty.base {
             Base::ContractInstance(instance) => from_instance(instance),
@@ -185,9 +187,11 @@ impl Checker<'_> {
                 Some((collection_family(ty.base)?, self.element_of_collection(ty)?))
             }
             Base::ContractInstance(instance) => {
-                let iterator = self.native_iteration?.iterator;
+                let native = self.native_iteration?;
                 let instance = &self.contract_instances[instance as usize];
-                (instance.contract == iterator).then(|| ("iterator", instance.args[0]))
+                [native.iterator, native.generator]
+                    .contains(&instance.contract)
+                    .then(|| ("iterator", instance.args[0]))
             }
             _ => None,
         }

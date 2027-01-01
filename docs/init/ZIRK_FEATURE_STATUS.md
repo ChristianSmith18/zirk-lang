@@ -386,7 +386,7 @@ final OpenSpec close-out commit advances its provenance manifest.
 
 | Feature | Lexer | Parsed | Sema | Lowered | Runtime | CLI | Notes |
 |---|---|---|---|---|---|---|---|
-| `fn gen` / `yield` | yes | no | no | no | no | no | `Keyword::Gen`/`Yield` gated to Phase 7b. Planned, not available. |
+| `fn gen` / `yield` | yes | yes | yes | yes | yes | yes | A call answers a lazy `Generator<T>`, an object that keeps the locals between values; no stack or runtime support of its own. Leaving a loop or an operation early runs the pending cleanup once. Class methods, `throws` and decorators are refused. Evidence: `crates/zirk-cli/tests/generators.rs`, in both engines. |
 | `|>` pipe | yes | yes | yes | yes | yes | yes | An ordinary call with the left side as its first argument, in both engines, the formatter, and the language server. One chain holds at most 1,000 operators. Evidence: `crates/zirk-cli/tests/corpus/valid/pipe_operator.zrk`. |
 | `map`/`filter`/`reduce` | n/a | yes | yes | yes | yes | yes | Delivered for sequences, sets, maps, ranges, and lazy iterators; see the collection rows of Phase 7. |
 

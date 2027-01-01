@@ -21,6 +21,7 @@ fn module_with(blocks: Vec<Block>, return_type: IrType, slots: Vec<Slot>) -> Mod
         equality_functions: Default::default(),
         render_functions: Default::default(),
         native_raisers: Default::default(),
+        generators: Default::default(),
         lifted_places: Default::default(),
         functions: vec![Function {
             name: "f".into(),
@@ -2956,6 +2957,7 @@ fn a_binary_operation_between_different_types_is_rejected() {
         equality_functions: Default::default(),
         render_functions: Default::default(),
         native_raisers: Default::default(),
+        generators: Default::default(),
         lifted_places: Default::default(),
         functions: vec![Function {
             name: "f".into(),

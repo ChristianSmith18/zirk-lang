@@ -241,6 +241,7 @@ impl<'a> Rewriter<'a> {
             Stmt::Break(_) | Stmt::Continue(_) => {}
             Stmt::Return(value) => self.optional(&mut value.value),
             Stmt::Expr(value) => self.expr(&mut value.expr),
+            Stmt::Yield(value) => self.expr(&mut value.value),
             Stmt::Block(value) => self.block(value),
             Stmt::Concurrent(value) => {
                 for binding in &mut value.bindings {

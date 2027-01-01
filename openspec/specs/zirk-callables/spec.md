@@ -59,6 +59,21 @@ Naming a function SHALL produce its callable without address syntax. Bound metho
 - **WHEN** `users |> paginate(page: 2)` is evaluated
 - **THEN** it is checked as `paginate(users, page: 2)`
 
+### Requirement: Generators suspend and clean up deterministically
+Calling a `fn gen` SHALL start no work until the first value is requested. Each `yield` SHALL suspend with all locals preserved, and the call SHALL answer a `Generator<T>` that implements `Iterator<T>` and `Iterable<T>`. Leaving a loop or an iterator operation before the generator finishes SHALL run its pending cleanup exactly once and leave it finished, as SHALL `close()`. `yield` outside the body of a `fn gen`, or inside `finally`, `unsafe`, `parallel` or `concurrent`, SHALL be a compile error.
+
+#### Scenario: Infinite generator
+- **WHEN** a loop takes five values from an infinite generator and breaks
+- **THEN** exactly five values are produced and the generator's cleanup runs once
+
+#### Scenario: Exception inside a generator
+- **WHEN** the body throws after two values
+- **THEN** the consumer receives two values and then the exception
+
+#### Scenario: Operation that stops early
+- **WHEN** `first()`, `find(...)` or `take(3).to_list()` stops reading a generator
+- **THEN** the generator runs its cleanup before the operation answers
+
 ### Requirement: Callable values support polymorphic captures
 The language SHALL allow the same `Fn(P...) => R` binding to hold differently-captured closures at different times without changing the static type.
 

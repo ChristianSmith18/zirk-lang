@@ -71,7 +71,7 @@
 - [x] 11.5 Let a constructor read several fields before one error; verify one, several, and an error of another kind.
 - [x] 11.6 Add the binding `body`; verify text, bytes and a refused type.
 - [x] 11.7 Make the OpenAPI document follow what `std.data` says about each field; verify renamed, hidden and answer-only fields, and a strict class.
-- [ ] 11.8 Write the objects of a list in one writer instead of one text for each; measure a route that answers a list.
+- [x] 11.8 Write the objects of a list in one writer instead of one text for each; measure a route that answers a list.
 - [x] 11.9 Run the full suite and `openspec validate --strict`.
 
 ## 12. What the first version of Zirkles found
@@ -82,8 +82,8 @@
 
 ## 13. What using the framework found
 
-- [ ] 13.1 Let a class named like something the language provides hide it only in the files that can name the class; verify `App`, `Concurrent` and `Parallel`.
-- [ ] 13.2 Forward SIGTERM and SIGHUP from `zirk run` to the program, and end with its status.
-- [ ] 13.3 Protect from threads only what a function value receives; verify a route with `.parallel` beside a service that keeps state.
-- [ ] 13.4 Run the full suite and `openspec validate --strict`.
+- [x] 13.1 Let a class named like something the language provides hide it only in the files that can name the class; verify `App`, `Concurrent` and `Parallel`.
+- [x] 13.2 Forward SIGTERM and SIGHUP from `zirk run` to the program, and end with its status.
+- [x] 13.3 Protect from threads only what a function value receives; verify a route with `.parallel` beside a service that keeps state.
+- [x] 13.4 Run the full suite and `openspec validate --strict`.
 - [ ] 13.5 End in order when the terminal is closed (SIGHUP), as with SIGTERM.

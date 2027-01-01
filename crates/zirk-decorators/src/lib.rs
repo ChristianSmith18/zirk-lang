@@ -1770,6 +1770,7 @@ fn synthesize_decorator_callable(
         shared: false,
         is_unsafe: false,
         is_const: false,
+        is_generator: false,
         span: target.span,
     });
     functions.extend(intrinsic_functions);
@@ -1894,6 +1895,7 @@ fn synthesize_decorator_callable(
             shared: false,
             is_unsafe: false,
             is_const: false,
+            is_generator: false,
             span: group.target_span,
         });
     } else if let Some(application) = application {
@@ -1957,6 +1959,7 @@ fn synthesize_decorator_callable(
             shared: false,
             is_unsafe: false,
             is_const: false,
+            is_generator: false,
             span: call_span,
         });
     }
@@ -2095,6 +2098,14 @@ fn rewrite_compile_time_diagnostics(
                     intrinsics,
                 )?;
                 visit_block(&mut value.body, target_binding, payload_binding, intrinsics)?;
+            }
+            Stmt::Yield(value) => {
+                visit_expression(
+                    &mut value.value,
+                    target_binding,
+                    payload_binding,
+                    intrinsics,
+                )?;
             }
             Stmt::Return(value) => {
                 if let Some(expression) = &mut value.value {
@@ -2410,6 +2421,7 @@ fn rewrite_compile_time_diagnostics(
                         shared: false,
                         is_unsafe: false,
                         is_const: false,
+                        is_generator: false,
                         span: call.span,
                     });
                 } else {
@@ -4294,6 +4306,13 @@ fn rewrite_decorator_context_accessors(
                     applications_binding,
                     repeatable,
                 )?,
+                Stmt::Yield(statement) => expression(
+                    &mut statement.value,
+                    target_binding,
+                    context_binding,
+                    applications_binding,
+                    repeatable,
+                )?,
                 Stmt::Return(statement) => {
                     if let Some(value) = &mut statement.value {
                         expression(
@@ -4494,6 +4513,9 @@ fn rewrite_decorator_type_accessors(
                     }
                 }
                 Stmt::If(value) => if_statement(value, binding, implemented_contracts),
+                Stmt::Yield(value) => {
+                    expression(&mut value.value, binding, implemented_contracts);
+                }
                 Stmt::Return(value) => {
                     if let Some(result) = &mut value.value {
                         expression(result, binding, implemented_contracts);
@@ -6122,6 +6144,7 @@ fn target_block_uses_builder(target: &DecoratorTargetBlock) -> bool {
                 .as_ref()
                 .is_some_and(expression_uses_builder),
             Stmt::Expr(statement) => expression_uses_builder(&statement.expr),
+            Stmt::Yield(statement) => expression_uses_builder(&statement.value),
             Stmt::Block(block) => block_uses_builder(block),
             Stmt::Concurrent(statement) => block_uses_builder(&statement.body),
             Stmt::Parallel(statement) => {
@@ -6401,6 +6424,7 @@ fn erase_target_wrapper_payload_matches(block: &mut Block, target_binding: &str)
                 | Stmt::Break(_)
                 | Stmt::Continue(_)
                 | Stmt::Return(_)
+                | Stmt::Yield(_)
                 | Stmt::Throw(_)
                 | Stmt::LocalClass(_) => {}
             }
@@ -11292,6 +11316,15 @@ fn apply_field_assignment_validators(
                         sink,
                     )?
                 }
+                Stmt::Yield(value) => {
+                    changed |= rewrite_expression_blocks(
+                        &mut value.value,
+                        checked,
+                        validators,
+                        sources,
+                        sink,
+                    )?;
+                }
                 Stmt::Return(value) => {
                     if let Some(item) = &mut value.value {
                         changed |=
@@ -11719,6 +11752,7 @@ fn visit_program_lambdas_mut(
                 .as_mut()
                 .is_some_and(|item| expression(item, visitor)),
             Stmt::Expr(value) => expression(&mut value.expr, visitor),
+            Stmt::Yield(value) => expression(&mut value.value, visitor),
             Stmt::Block(value) => block(value, visitor),
             Stmt::Concurrent(value) => block(&mut value.body, visitor),
             Stmt::Parallel(value) => {
@@ -14210,6 +14244,7 @@ fn decorator_variant_arms(target: &DecoratorTargetBlock, enum_name: &str) -> Vec
                 scan_expression(&loop_statement.iterable, enum_name, found);
                 scan_block(&loop_statement.body, enum_name, found);
             }
+            Stmt::Yield(statement) => scan_expression(&statement.value, enum_name, found),
             Stmt::Return(statement) => {
                 if let Some(value) = &statement.value {
                     scan_expression(value, enum_name, found);
@@ -14506,6 +14541,9 @@ fn one_shot_transform_usage(body: &ArmBody, name: &str) -> TransformUsage {
                     usage,
                 );
                 scan_block(&loop_statement.body, name, deferred, true, usage);
+            }
+            Stmt::Yield(statement) => {
+                scan_expression(&statement.value, name, false, deferred, repeated, usage)
             }
             Stmt::Return(statement) => {
                 if let Some(value) = &statement.value {
@@ -14991,6 +15029,7 @@ fn erase_statement(statement: &mut Stmt) {
             }
         }
         Stmt::Expr(value) => erase_expr(&mut value.expr),
+        Stmt::Yield(value) => erase_expr(&mut value.value),
         Stmt::Block(value) => erase_block(value),
         Stmt::Concurrent(value) => erase_block(&mut value.body),
         Stmt::Parallel(value) => {

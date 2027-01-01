@@ -95,7 +95,10 @@ fn each_body(program: &mut Program, visit: &mut dyn FnMut(Declared, &mut Block))
     for function in &mut program.functions {
         let declared = Declared {
             span: function.span,
-            contained: function.return_type.is_some() && !function.is_const,
+            // A generator already running keeps the shape its body had.
+            contained: function.return_type.is_some()
+                && !function.is_const
+                && !function.is_generator,
         };
         visit(declared, &mut function.body);
     }

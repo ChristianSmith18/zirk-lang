@@ -125,8 +125,8 @@ Current high-impact delivery limits include:
   - `unsafe {}` is accepted inside a function, not among the top-level statements
     of a file.
 
-- Generators (`fn gen`, `yield`) and `std.crypto` with its `crypto { }`
-  setting are planned, not available.
+- `std.crypto` with its `crypto { }` setting is planned, not available.
+- A class method cannot be a generator, and a `fn gen` takes no decorators.
 
 - `export extern "C"` is not available: a Zirk function cannot be exported to C.
 
