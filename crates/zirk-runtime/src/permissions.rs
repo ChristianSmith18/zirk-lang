@@ -12,9 +12,9 @@ use zirk_runtime_core::display::escape_display;
 use zirk_runtime_core::network_policy::{EffectiveNetworkGrant, NetworkPolicyError};
 use zirk_runtime_core::permission_grant::{
     APPLICATION_REQUESTER, DeclaredPermission, FOLDER_OPERATION, FilesystemOperationScope,
-    FilesystemScopeExtent, NATIVE_RESOURCE, PermissionHistoryAction, PermissionScopes,
-    ResourceScopes, SignedPermissionGrant, SignedPermissionHistoryEvent, VerifiedPermissionGrant,
-    named_folder, resource_problem,
+    FilesystemScopeExtent, NATIVE_RESOURCE, PRIVATE_PREFIX, PermissionHistoryAction,
+    PermissionScopes, ResourceScopes, SignedPermissionGrant, SignedPermissionHistoryEvent,
+    VerifiedPermissionGrant, named_folder, private_origin, resource_problem,
 };
 
 use zirk_runtime_core::program_permissions::{ProgramList, requests_text};
@@ -421,7 +421,11 @@ fn was_refused(identity: &str, capability: &str, resource: &str) -> bool {
                 && permission.capability == capability
                 && match named_folder(capability, &permission.resource) {
                     Some(folder) => filesystem_resource_starts_with(resource, folder),
-                    None => permission.resource == resource,
+                    None => {
+                        permission.resource == resource
+                            || capability == "network.connect"
+                                && private_origin(&permission.resource) == Some(resource)
+                    }
                 }
         })
     })
@@ -459,6 +463,19 @@ pub unsafe extern "C" fn zirk_rt_ask_declared_permissions(declared: *const c_cha
     };
     let _ = PROGRAM_NAME.set(list.program.clone());
     if allows_all() {
+        // A connection asks for its origin, which does not say that the name may
+        // lead to a private network. The manifest does.
+        change_live_scopes(|scopes| {
+            for permission in &list.resources {
+                if permission.capability == "network.connect"
+                    && private_origin(&permission.resource).is_some()
+                    && can_declare(&permission.capability, &permission.resource)
+                {
+                    let requester = scopes.of_mut(&permission.requester);
+                    add_scope(requester, &permission.capability, &permission.resource);
+                }
+            }
+        });
         return;
     }
     let directly = started_directly();
@@ -889,7 +906,12 @@ fn scope_contains(scopes: &ResourceScopes, capability: &str, resource: &str) -> 
                     .iter()
                     .any(|saved| filesystem_resource_eq(saved, resource))
         }
-        "network.connect" => scopes.network_connect.contains(resource),
+        "network.connect" => {
+            scopes.network_connect.contains(resource)
+                || (scopes.network_connect)
+                    .iter()
+                    .any(|saved| private_origin(saved) == Some(resource))
+        }
         "network.listen" => scopes.network_listen.contains(resource),
         "network.udp.send" => {
             if let Some(group) = resource.strip_prefix("udp-multicast://") {
@@ -1112,6 +1134,16 @@ fn warn_denied(capability: &str, resource: &str, requester: &str) {
     report_denial_to_test_runner(capability, resource);
     let key = format!("{capability}\0{resource}\0{requester}");
     warn_once(key, || denial_text(capability, resource, requester));
+}
+
+/// Says how to allow an approved name that leads to a private network.
+pub(crate) fn warn_private_network(origin: &str) {
+    warn_once(format!("private\0{origin}"), || {
+        let origin = escape_display(origin);
+        format!(
+            "zirk warning: {origin} leads to a private network or to this computer, which its approval does not include; to ask for it, write `network.connect: \"{PRIVATE_PREFIX}{origin}\";` in `requires`"
+        )
+    });
 }
 
 /// How many different denials a process reports. The resource can come from a

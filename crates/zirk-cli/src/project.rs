@@ -2222,6 +2222,10 @@ dependencies {
         for (requires, expected) in [
             ("network.listen: \"somewhere\";", "such as `127.0.0.1:8080`"),
             (
+                "network.connect: \"private tcp://10.0.0.1:5432\";",
+                "`private tcp://db:5432` for a name",
+            ),
+            (
                 "environment.read: \"A\"; environment.read: \"A\";",
                 "duplicate resource",
             ),

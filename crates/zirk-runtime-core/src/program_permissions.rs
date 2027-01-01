@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 
 use crate::display::escape_display;
 use crate::permission_grant::{
-    APPLICATION_REQUESTER, DeclaredPermission, hex, named_folder, sign, signed_by,
+    APPLICATION_REQUESTER, DeclaredPermission, hex, named_folder, private_origin, sign, signed_by,
 };
 
 const LIST_VERSION: u32 = 1;
@@ -245,6 +245,14 @@ impl ServerPermissions {
 
 /// A resource that a manifest names, as a question shows it.
 pub fn resource_text(capability: &str, resource: &str) -> String {
+    if capability == "network.connect"
+        && let Some(origin) = private_origin(resource)
+    {
+        return format!(
+            "{}, also in a private network or in this computer",
+            escape_display(origin)
+        );
+    }
     match named_folder(capability, resource) {
         Some(folder) => format!("the folder {} and everything in it", escape_display(folder)),
         None => escape_display(resource).to_string(),

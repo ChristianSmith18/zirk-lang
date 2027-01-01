@@ -75,9 +75,12 @@ fn validate_dns_answers(
         return Err(NetworkTransportError::DnsFailure);
     }
     for address in addresses {
-        grant
-            .authorize_connect(origin, *address)
-            .map_err(NetworkTransportError::from)?;
+        grant.authorize_connect(origin, *address).map_err(|error| {
+            if grant.lacks_private_network(origin, *address) {
+                crate::permissions::warn_private_network(origin);
+            }
+            NetworkTransportError::from(error)
+        })?;
     }
     Ok(())
 }
