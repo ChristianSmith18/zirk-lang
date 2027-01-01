@@ -2934,11 +2934,6 @@ share class HTTPRequest {
         this.route_steps = steps;
         this.has_steps = true;
     }
-    // A step can pass on another request, which is still for the same route.
-    _keep_route(earlier: HTTPRequest): Void {
-        if earlier.has_route { this._enter_route(earlier.route_info); }
-        if earlier.has_steps { this._surround(earlier.route_steps); }
-    }
     _has_route_steps(): Boolean { return this.has_steps; }
     _around(
         request: HTTPRequest,
@@ -2968,10 +2963,15 @@ share class HTTPRequest {
         last: Fn(HTTPRequest) => HTTPResponse,
     ): HTTPResponse {
         if index >= steps.length { return last(request); }
+        // A step can pass on another request, which is still for the same route.
+        inmut info = request.route_info;
+        inmut surrounded = request.has_steps;
+        inmut around = surrounded ? request.route_steps : HTTPRequest._no_steps();
         return steps[index].run(
             request,
             HTTPNext.create((passed: HTTPRequest): HTTPResponse => {
-            passed._keep_route(request);
+            passed._enter_route(info);
+            if surrounded { passed._surround(around); }
             return HTTPRequest._run_steps(steps, index + 1, passed, last);
         }),
         );
@@ -4791,8 +4791,17 @@ share class HTTPRouteInfo {
         return null;
     }
 
+    // Each request gets its own, so that no route reaches what the router holds.
+    private _copy(): HTTPRouteInfo {
+        return HTTPRouteInfo(
+            this.method_value.clone(),
+            this.path_value.clone(),
+            this.names.clone(),
+            this.values.clone(),
+        );
+    }
     static _giving(info: HTTPRouteInfo): Fn() => HTTPRouteInfo {
-        return (): HTTPRouteInfo => info;
+        return (): HTTPRouteInfo => info._copy();
     }
     static _unknown(): Fn() => HTTPRouteInfo {
         return (): HTTPRouteInfo => HTTPRouteInfo("", "", [], []);
@@ -5545,15 +5554,19 @@ share class HTTPRouter {
             return selected.invoke(request, selected_values);
         }
         if this.steps_around.length > 0 { request._surround(this.surround); }
+        // Copies: what this function keeps and what it gives to the handler must
+        // not be one value for the check of `.parallel`, or a handler with it
+        // would clash with the other routes.
+        inmut values = selected_values.clone();
         return HTTPRequest._run_steps(
             this.steps_before,
             0,
             request,
             (passed: HTTPRequest): HTTPResponse => {
-            if selected._runs_steps() { return selected.invoke(passed, selected_values); }
+            if selected._runs_steps() { return selected.invoke(passed, values.clone()); }
             return passed._around(
                 passed,
-                (last: HTTPRequest): HTTPResponse => selected.invoke(last, selected_values),
+                (last: HTTPRequest): HTTPResponse => selected.invoke(last, values.clone()),
             );
         },
         );

@@ -1962,7 +1962,7 @@ fn canonical_literal(text: &str, start: usize, end: usize) -> String {
     // end are part of the text.
     let body = body.strip_prefix('\n').unwrap_or(body);
     let content = body
-        .lines()
+        .split('\n')
         .map(|line| {
             if line.trim().is_empty() {
                 String::new()
