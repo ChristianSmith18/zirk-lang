@@ -130,6 +130,11 @@ def used_by_process(directory):
         pid = processes.pop(pid)[0]
     if any(f"{directory}/" in command for _, command in processes.values()):
         return True
+    return being_built(directory)
+
+
+def being_built(directory):
+    """True when Cargo holds a lock of the directory."""
     locks = [str(p) for p in directory.glob("*/.cargo-lock")]
     locks += [str(p) for p in directory.glob("*/*/.cargo-lock")]
     if not locks:
@@ -219,7 +224,8 @@ def finish(state, record, path, code, args):
         busy = used_by_process(target) or any(
             r["live"] and r["target"] == str(target) for r in others
         )
-        if not failed and not busy and is_target(target):
+        # A program that a test left running does not touch the libraries.
+        if not failed and is_target(target) and not being_built(target):
             added = libraries(shared_libraries.collect, state, Path(worktree), target)
             if added:
                 say(f"{added} external libraries kept for the other worktrees")

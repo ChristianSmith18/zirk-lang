@@ -12,6 +12,10 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
+#[allow(dead_code)]
+#[path = "../../zirk-runtime/src/private_storage.rs"]
+mod private_storage;
+
 use zirk_runtime_core::permission_grant::{
     FilesystemOperationScope, FilesystemScopeExtent, PermissionScopes, SignedPermissionGrant,
 };
@@ -62,7 +66,7 @@ impl Fixture {
         #[cfg(not(windows))]
         let security = self.home.join(".local/share/zirk/security");
         let approvals = security.join("approvals");
-        std::fs::create_dir_all(&approvals).unwrap();
+        private_storage::create_dir_all(&approvals).unwrap();
         let key = [0x5a; 32];
         let id = &runtime["ZIRK_RUNTIME_PROJECT_ID"];
         let signed = SignedPermissionGrant::sign(

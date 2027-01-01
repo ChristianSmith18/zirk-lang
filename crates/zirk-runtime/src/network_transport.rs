@@ -3029,7 +3029,12 @@ mod tests {
                 IpAddr::V4(v4)
                     if interface.oper_status == if_addrs::IfOperStatus::Up
                         && !interface.is_loopback()
-                        && !interface.is_p2p =>
+                        && !interface.is_p2p
+                        // No permission can name the others, such as the
+                        // `vEthernet (nat)` of a Windows machine.
+                        && zirk_runtime_core::network_policy::is_valid_interface_name(
+                            &interface.name,
+                        ) =>
                 {
                     Some(MulticastInterface {
                         index: crate::network_interfaces::interface_index(&interface.name),

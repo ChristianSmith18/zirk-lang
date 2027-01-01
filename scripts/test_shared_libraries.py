@@ -29,6 +29,9 @@ def unit(target, name):
 
 class SharedLibraries(unittest.TestCase):
     def setUp(self):
+        on = mock.patch.dict(os.environ, ZIRK_LIBRARIES_LIMIT_GB="4")
+        on.start()
+        self.addCleanup(on.stop)
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.root = Path(folder.name).resolve()
@@ -107,8 +110,8 @@ class SharedLibraries(unittest.TestCase):
 
     def test_it_can_be_turned_off(self):
         unit(self.target, LIBRARY)
-        with mock.patch.dict(os.environ, ZIRK_LIBRARIES_LIMIT_GB="0"):
-            self.assertEqual(self.collect(), 0)
+        del os.environ["ZIRK_LIBRARIES_LIMIT_GB"]
+        self.assertEqual(self.collect(), 0)
         self.assertEqual(libraries.stores(self.state), [])
 
 
