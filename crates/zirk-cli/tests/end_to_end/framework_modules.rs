@@ -649,7 +649,7 @@ fn a_step_of_the_application_reads_the_route_and_runs_around_every_handler() {
         (403, "<(refused)>"),
         (400, "Invalid route parameter"),
         (200, "<by hand>"),
-        (404, "Not Found"),
+        (404, "not found"),
     ];
     for ((answer, expected), request) in answers.iter().zip(expected).zip(requests) {
         assert_eq!((answer.0, answer.1.as_str()), expected, "{request:?}");
@@ -1409,7 +1409,7 @@ fn a_route_declares_its_status_its_headers_and_other_parameters() {
             "415 (text/plain; charset=utf-8) /a/form|body|order|Unsupported media type\n",
             "200 (text/plain; charset=utf-8) 1-3-\n",
             "200 (text/plain; charset=utf-8) <[ \"a\", 1]>\n",
-            "422 (text/plain; charset=utf-8) /a/raw|body|text|Request body validation failed| Length must be between 1 and 9\n",
+            "422 (text/plain; charset=utf-8) /a/raw|body|text|Request body validation failed| Length must have a length between 1 and 9\n",
             "200 (text/plain; charset=utf-8) 7\n",
         ),
         "{}",
