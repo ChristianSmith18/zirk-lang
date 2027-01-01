@@ -1381,10 +1381,14 @@ fn complete_error_mappings(
     }
     errors.sort_by_key(|mapping| std::cmp::Reverse(ancestors(checked, &mapping.type_name)));
     for mapping in &*errors {
-        let import = checked
+        let class = checked
             .classes
             .iter()
-            .find(|class| class.name == mapping.type_name)
+            .find(|class| class.name == mapping.type_name);
+        if class.is_some_and(|class| crate::frontend::is_built_in(class.span)) {
+            continue;
+        }
+        let import = class
             .and_then(|class| class_import(context, class))
             .ok_or_else(|| {
                 (
