@@ -1632,7 +1632,7 @@ fn a_route_reads_lists_and_optional_bodies_and_names_what_is_wrong() {
 /// Forms with files, as `HTTPMultipartPart` and as a class of the program.
 const FILES: &str = r#"
 import { App, Body, Controlled, Controller, From, Get, Module } from "./framework";
-import { Length } from std.data::validate;
+import { Length, ValidationError } from std.data::validate;
 import { HTTPFormData, HTTPHeaders, HTTPMethod, HTTPMultipartPart, HTTPRequest } from std.http;
 import { stdout } from std.io;
 
@@ -1640,8 +1640,10 @@ share class Upload {
     inmut name: String;
     private inmut content: Array<Byte>;
     construct(part: HTTPMultipartPart) { this.name = part.filename() ?? ""; this.content = part.bytes(); }
+    size(): Int32 { return this.content.length as Int32; }
     shown(): String { return this.name + ":" + this.content.length.to_string(); }
 }
+fn dec Small() { parameter(target) { match target.transform { Augment(builder) => { builder.require_that("any", "$value.size() <= 1", "must be small", "", true); } _ => { } } } }
 share class Album { @Length(2) title: String; year: Int32 = 2000; tags: List<String>; }
 fn shown(files: List<Upload>): String { mut all = ""; for file in files { all += file.shown() + " "; } return all; }
 
@@ -1652,6 +1654,7 @@ fn shown(files: List<Upload>): String { mut all = ""; for file in files { all +=
         return (file.content_type() ?? "-") + " " + file.has_temporary_upload().to_string();
     }
     @Get("/maybe") maybe(@From("form_file", "cover", "required") file: Upload?): String { if file != null { return file.shown(); } return "nothing"; }
+    @Get("/rules") rules(@From("form_file", "photos[]", "required") @Length(0, 1) @Small files: List<Upload>): String { return shown(files); }
     @Get("/list") list(@From("form_file", "photos[]", "required") @Length(0, 2) files: List<Upload>): String { return "<" + shown(files) + ">"; }
     @Get("/all") all(
         @From("form_file", "cover", "required") cover: Upload,
@@ -1710,6 +1713,7 @@ fn main(): Void {
         show(app, "/list", field("title", "x"));
         show(app, "/list", file("photos[]", "a", "1") + cover + file("photos[]", "b", "22"));
         show(app, "/list", file("photos[]", "a", "1") + file("photos[]", "b", "1") + file("photos[]", "c", "1"));
+        show(app, "/rules", file("photos[]", "a", "1") + file("photos[]", "b", "22"));
         show(app, "/all", field("title", "Sea") + cover + field("tags", "a") + file("photos", "b", "1") + field("tags", "b") + field("year", "2026"));
         show(app, "/all", field("title", "S") + cover);
         show(app, "/all", cover + field("year", "x"));
@@ -1749,7 +1753,8 @@ fn a_route_receives_the_files_of_a_form() {
             "200 <>\n",
             "200 <>\n",
             "200 <a:1 b:2 >\n",
-            "422 /a/list|body|photos[]|File validation failed| Length must have a length between 0 and 2\n",
+            "422 /a/list|body|photos[]|File validation failed|photos[] Length must have a length between 0 and 2\n",
+            "422 /a/rules|body|photos[]|File validation failed|photos[] Length must have a length between 0 and 1|photos[1] Small must be small\n",
             "200 Sea 2026 2 a.png:5 b:1 \n",
             "422 /a/all|body|data|Invalid form|title Length must have a length of at least 2\n",
             "422 /a/all|body|data|Invalid form|title Required is required|year Type must be an integer\n",

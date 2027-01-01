@@ -669,8 +669,8 @@ pub struct ExpansionResult {
     /// The names of the fields that have a rule. What was generated depends on
     /// every body that writes one of them.
     pub fields_with_rules: Vec<String>,
-    /// The parameters that have a rule, once for each. It is a statement
-    /// before the ones that were written in the body.
+    /// The parameter that each statement with rules checks. Those statements
+    /// are before the ones that were written in the body.
     pub rules_of_parameters: Vec<Span>,
 }
 
@@ -5675,10 +5675,7 @@ fn expand_inner_round(
         .filter_map(|validator| find_field(&program.classes, validator.target_span))
         .map(|field| field.name.to_owned())
         .collect::<Vec<_>>();
-    let mut rules_of_parameters = (staged_generated_validators.iter())
-        .filter(|validator| validator.is_on_parameter())
-        .map(|validator| validator.target_span)
-        .collect::<Vec<_>>();
+    let mut rules_of_parameters = Vec::new();
     let complete = (leave_bodies && !staged_generated_validators.is_empty())
         .then(|| check_for_decorator_expansion_with_globals(sources, program, globals, sink));
     if !apply_staged_generated_validators(
@@ -5687,6 +5684,7 @@ fn expand_inner_round(
         complete.as_ref().unwrap_or(&resolved),
         staged_generated_validators,
         &handlers_with_steps(&staged_framework_metadata),
+        &mut rules_of_parameters,
         sink,
     ) || sink.has_errors()
     {
@@ -9944,6 +9942,7 @@ fn apply_staged_generated_validators(
     checked: &CheckedProgram,
     mut validators: Vec<StagedGeneratedValidator>,
     handlers: &[Span],
+    checked_parameters: &mut Vec<Span>,
     sink: &mut DiagnosticSink,
 ) -> bool {
     // A parameter that is also a field has the rule once, as a field: the
@@ -10065,12 +10064,12 @@ fn apply_staged_generated_validators(
     // Prefix operations are inserted in reverse so their runtime order stays
     // identical to source order. Constructor rules run after constructor
     // assignments, immediately before every normal exit.
-    for validator in validators.iter().rev() {
-        if !validator.is_on_parameter() {
-            continue;
-        }
-        let Some(statement) = parameter_check(sources, program, validator, issues.as_deref())
-        else {
+    for rules in rules_by_parameter(&validators, issues.is_some())
+        .iter()
+        .rev()
+    {
+        let validator = rules[0];
+        let Some(statement) = parameter_check(sources, program, rules, issues.as_deref()) else {
             return false;
         };
         if !insert_parameter_validation(
@@ -10082,12 +10081,54 @@ fn apply_staged_generated_validators(
         ) {
             return false;
         }
+        checked_parameters.push(validator.target_span);
     }
     apply_constructor_field_validators(sources, program, &validators, issues.as_deref())
 }
 
-/// The statement that throws when a parameter does not follow its rule.
+/// The rules on parameters, in order. The ones of a parameter go `together` when
+/// one error can tell all its failures.
+fn rules_by_parameter<'a>(
+    validators: impl IntoIterator<Item = &'a StagedGeneratedValidator>,
+    together: bool,
+) -> Vec<Vec<&'a StagedGeneratedValidator>> {
+    let mut groups: Vec<Vec<&StagedGeneratedValidator>> = Vec::new();
+    for validator in validators {
+        if !validator.is_on_parameter() {
+            continue;
+        }
+        let known = (groups.iter_mut())
+            .find(|group| together && group[0].target_span == validator.target_span);
+        match known {
+            Some(group) => group.push(validator),
+            None => groups.push(vec![validator]),
+        }
+    }
+    groups
+}
+
+/// The statement that throws when a parameter does not follow its rules.
 fn parameter_check(
+    sources: &mut SourceMap,
+    program: &mut Program,
+    rules: &[&StagedGeneratedValidator],
+    issues: Option<&IssueClasses>,
+) -> Option<Stmt> {
+    let Some(issues) = issues else {
+        let [validator] = rules else { return None };
+        return collected_check(sources, program, validator, None);
+    };
+    let checks = (rules.iter())
+        .map(|validator| collected_check(sources, program, validator, Some(issues)))
+        .collect::<Option<Vec<_>>>()?;
+    let at = rules[0].application_span;
+    let thrown = issues.throw_of_parameter(issues.found(at), rules[0]);
+    Some(issues.report_with(checks, thrown, at))
+}
+
+/// The statement that checks one rule of a parameter. With `issues` it adds the
+/// failure to the list of them, and otherwise it throws.
+fn collected_check(
     sources: &mut SourceMap,
     program: &mut Program,
     validator: &StagedGeneratedValidator,
@@ -10097,10 +10138,7 @@ fn parameter_check(
     match &validator.rule {
         GeneratedValidationRule::That(rule) => {
             let (issues, ty) = (issues?, validator.ty.as_ref()?);
-            let check = rule.check(sources, validator, issues, name, name, ty)?;
-            let at = validator.application_span;
-            let thrown = issues.throw_of_parameter(issues.found(at), validator);
-            Some(issues.report_with(vec![check], thrown, at))
+            rule.check(sources, validator, issues, name, name, ty)
         }
         GeneratedValidationRule::MinimumNumeric(bound)
         | GeneratedValidationRule::MaximumNumeric(bound) => {
@@ -10115,7 +10153,7 @@ fn parameter_check(
                 validator.application_span,
             );
             if let Some(issues) = issues {
-                issues.report_one(&mut statement, validator, name);
+                issues.collect(&mut statement, validator, name);
             }
             Some(statement)
         }
@@ -10163,8 +10201,8 @@ fn add_parameter_rules(
         }
         let at = first.application_span;
         let mut statements = Vec::new();
-        for validator in &of_handler {
-            let Some(check) = parameter_check(sources, program, validator, Some(issues)) else {
+        for rules in rules_by_parameter(of_handler.iter().copied(), true) {
+            let Some(check) = parameter_check(sources, program, &rules, Some(issues)) else {
                 return false;
             };
             statements.push(check);

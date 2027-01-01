@@ -552,8 +552,23 @@ impl Checker<'_> {
     }
 
     fn sequence_equal(&mut self, rewrite: &mut Rewrite, actual: &Expr, expected: &Expr) {
-        let actual = self.evaluate(rewrite, actual, None);
-        let expected = self.evaluate(rewrite, expected, None);
+        // `[]` has no type of its own. Only the length of the other one matters,
+        // so it is not evaluated.
+        let is_empty =
+            |value: &Expr| matches!(value, Expr::Collection(list) if list.elements.is_empty());
+        let mut operand = |value: &Expr| {
+            if is_empty(value) {
+                return Operand {
+                    expr: value.clone(),
+                    ty: Type::UNKNOWN,
+                    literal: Some("[]".to_owned()),
+                };
+            }
+            self.evaluate(rewrite, value, None)
+        };
+        let has_empty = is_empty(actual) || is_empty(expected);
+        let actual = operand(actual);
+        let expected = operand(expected);
         for operand in [&actual, &expected] {
             if !matches!(
                 operand.ty.base,
@@ -569,12 +584,19 @@ impl Checker<'_> {
                 return;
             }
         }
-        let actual_length = rewrite.field(actual.expr.clone(), "length");
-        let expected_length = rewrite.field(expected.expr.clone(), "length");
+        let mut length = |operand: &Operand| match operand.literal {
+            Some(_) => rewrite.int(0),
+            None => rewrite.field(operand.expr.clone(), "length"),
+        };
+        let actual_length = length(&actual);
+        let expected_length = length(&expected);
         let differ = rewrite.binary(BinaryOp::NotEq, actual_length, expected_length);
         let failure = self.sequence_mismatch(rewrite, &actual, &expected);
         let check = rewrite.when(differ, vec![failure]);
         self.check_rewritten(rewrite, check);
+        if has_empty {
+            return;
+        }
 
         let index = rewrite.fresh();
         let zero = rewrite.int(0);

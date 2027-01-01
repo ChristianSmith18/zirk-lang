@@ -1825,13 +1825,18 @@ fn reject_parameters(
                 RouteParameterBinding::Body => "Request body validation failed",
                 _ => "Invalid route parameter",
             };
+            let label = zirk_string_literal(&binding.label);
+            // A file is one of the fields of the form.
+            let texts = match binding.binding {
+                RouteParameterBinding::FormFile => {
+                    format!("failed.__texts_in({label}, {})", binding_key(binding))
+                }
+                _ => format!("failed.__texts({label})"),
+            };
             Some(format!(
                 "if failed.__place() == {} {{ rejected = {}; }} ",
                 zirk_string_literal(&place),
-                Rejection::new(binding, 400, text).with(&format!(
-                    "failed.__texts({})",
-                    zirk_string_literal(&binding.label)
-                ))
+                Rejection::new(binding, 400, text).with(&texts)
             ))
         })
         .collect::<String>();

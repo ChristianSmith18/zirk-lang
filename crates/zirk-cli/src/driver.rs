@@ -1172,7 +1172,11 @@ fn link(
             detail.push_str(out.trim());
         }
         if detail.is_empty() {
-            detail = format!("clang exited with {} and produced no output", output.status);
+            detail = format!(
+                "`{}` exited with {} and produced no output",
+                driver.display(),
+                output.status
+            );
         }
 
         return Err(Diagnostic::error(codes::LINK_FAILED, "linking failed")
@@ -1550,6 +1554,8 @@ fn wire_portable_package_dependencies(packages: &mut [PortablePackageLink]) -> R
 pub(crate) fn linker_help() -> &'static str {
     if cfg!(target_os = "macos") {
         "run `xcode-select --install` to install the Command Line Tools, which provide the Apple clang and macOS SDK that native builds need"
+    } else if cfg!(target_os = "linux") {
+        "install `gcc` or `clang`, such as with `apt install gcc`; see docs/TOOLCHAIN.md"
     } else {
         "check the native linker toolchain; see docs/TOOLCHAIN.md"
     }
@@ -1723,7 +1729,20 @@ pub(crate) fn link_driver() -> PathBuf {
             return candidate;
         }
     }
+    // Many Linux systems only have `gcc`, and it takes the same options.
+    if cfg!(target_os = "linux") {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        return PathBuf::from(first_program(&path, &["clang", "gcc", "cc"]));
+    }
     PathBuf::from(exe_name("clang"))
+}
+
+/// The first of `names` that is in a directory of `path`, or the first of all
+/// when there is none, so that the error names it.
+fn first_program<'a>(path: &std::ffi::OsStr, names: &[&'a str]) -> &'a str {
+    let exists =
+        |name: &&&str| std::env::split_paths(path).any(|directory| directory.join(name).is_file());
+    names.iter().find(exists).unwrap_or(&names[0])
 }
 
 fn object_extension() -> &'static str {
@@ -2184,5 +2203,30 @@ mod permission_tests {
                 "web network.listen 127.0.0.1:3000"
             ]
         );
+    }
+}
+
+#[cfg(test)]
+mod linker_tests {
+    use super::first_program;
+
+    #[test]
+    fn the_linker_is_the_first_program_that_is_installed() {
+        let root = std::env::temp_dir().join(format!("zirk-linker-{}", std::process::id()));
+        let (first, second) = (root.join("a"), root.join("b"));
+        std::fs::create_dir_all(&first).unwrap();
+        std::fs::create_dir_all(&second).unwrap();
+        let path = std::env::join_paths([&first, &second]).unwrap();
+        let chosen = || first_program(&path, &["clang", "gcc", "cc"]);
+
+        // With none, the error names the preferred one.
+        assert_eq!(chosen(), "clang");
+        std::fs::write(first.join("cc"), "").unwrap();
+        assert_eq!(chosen(), "cc");
+        std::fs::write(second.join("gcc"), "").unwrap();
+        assert_eq!(chosen(), "gcc");
+        std::fs::write(second.join("clang"), "").unwrap();
+        assert_eq!(chosen(), "clang");
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

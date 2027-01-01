@@ -1,0 +1,10 @@
+file|MaxSize|must have at most 3
+file|Kind|must be of type png
+--
+files|Length|must have a length between 0 and 1
+files[0]|MaxSize|must have at most 3
+files[0]|Kind|must be of type png
+files[1]|Kind|must be of type png
+--
+a|Min|must be at least 5
+--
