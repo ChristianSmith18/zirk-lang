@@ -3969,7 +3969,8 @@ impl<'a> Parser<'a> {
             .iter()
             .enumerate()
             .filter_map(|(statement_index, statement)| match statement {
-                Stmt::Let(let_stmt) => match &let_stmt.pattern {
+                // Without an initializer there is nothing to run.
+                Stmt::Let(let_stmt) if let_stmt.init.is_some() => match &let_stmt.pattern {
                     Pattern::Binding(name) => Some(ConcurrentBinding {
                         name: name.clone(),
                         statement_index,
