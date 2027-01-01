@@ -3792,9 +3792,13 @@ pub fn find_portable_source(
     package: &str,
     file: &str,
 ) -> Option<zirk_diagnostics::FileId> {
+    // Comparing the end of the name is much cheaper than comparing whole paths.
+    let last = file.rsplit('/').next().unwrap_or(file);
     sources.files().find_map(|(file_id, source)| {
         let identity = source.identity()?;
-        if identity.package != package && identity.package != "local" {
+        if (identity.package != package && identity.package != "local")
+            || !source.name().ends_with(last)
+        {
             return None;
         }
         let relative = path_below(source.name(), &identity.package_root)?;
