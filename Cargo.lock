@@ -3890,6 +3890,7 @@ dependencies = [
  "json5",
  "jsonpath-rfc9535",
  "jsonschema",
+ "memchr",
  "mime",
  "num-bigint",
  "num-traits",

@@ -718,6 +718,17 @@ pub(crate) fn alloc_u64_array(values: &[u64]) -> *mut c_void {
     object
 }
 
+/// The content of an `Array<Byte>`, where it is.
+///
+/// # Safety
+///
+/// `array` must be a live `Array<Byte>` that stays rooted, and that the program
+/// does not write, while the slice is used.
+pub(crate) unsafe fn byte_array_slice<'a>(array: *mut c_void) -> &'a [u8] {
+    let length = unsafe { zirk_rt_array_length(array) };
+    unsafe { std::slice::from_raw_parts((array as *const u8).add(DATA_OFFSET), length) }
+}
+
 /// Copies an `Array<Byte>` into runtime-owned storage for a host protocol
 /// boundary. The caller must keep the managed array rooted for the duration
 /// of this call.

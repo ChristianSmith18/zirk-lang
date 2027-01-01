@@ -10629,7 +10629,10 @@ fn main(): Void {
         .join("build")
         .join(format!("control{}", std::env::consts::EXE_SUFFIX));
     let output = TestCommand::new(program).output().unwrap();
-    assert_eq!(String::from_utf8_lossy(&output.stdout), "control works\n");
+    assert_eq!(
+        normalize(&String::from_utf8_lossy(&output.stdout)),
+        "control works\n"
+    );
 }
 
 #[test]
@@ -22206,7 +22209,7 @@ fn a_package_may_declare_in_another_file_the_name_it_imports_from_a_library() {
 
     expect_success(&output);
     assert_eq!(
-        normalize(&String::from_utf8_lossy(&output.stdout)),
+        normalize(&String::from_utf8_lossy(&output.stdout)).replace('\\', "/"),
         "web\na/b\njar own c\nown\napp\n"
     );
 }

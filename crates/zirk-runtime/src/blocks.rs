@@ -289,7 +289,7 @@ struct Large {
 }
 
 fn large_layout(size: usize) -> Layout {
-    Layout::from_size_align(size, 16)
+    Layout::from_size_align(crate::memory::large_capacity(size), 16)
         .unwrap_or_else(|_| crate::failure::zirk_rt_allocation_failed())
 }
 

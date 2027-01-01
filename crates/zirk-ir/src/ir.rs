@@ -2913,17 +2913,6 @@ pub enum InstKind {
         enum_id: u32,
         data_class_id: u32,
     },
-    /// Reads a bounded range from a task-owned multipart upload file.
-    HttpUploadRead {
-        handle: Operand,
-        offset: Operand,
-        max_bytes: Operand,
-        enum_id: u32,
-    },
-    /// Closes and removes a task-owned multipart upload file.
-    HttpUploadClose {
-        handle: Operand,
-    },
     /// Allocates an executor-scoped, shareable HTTP server shutdown signal.
     HttpServerControlCreate,
     /// Requests idempotent shutdown through a previously created control.
@@ -4102,8 +4091,6 @@ impl InstKind {
             | InstKind::HttpRouteMatch { .. }
             | InstKind::HttpFormParse { .. }
             | InstKind::HttpMultipartParse { .. }
-            | InstKind::HttpUploadRead { .. }
-            | InstKind::HttpUploadClose { .. }
             | InstKind::HttpServerControlCreate
             | InstKind::HttpServerControlRequestShutdown { .. }
             | InstKind::HttpServerApplyLimits { .. }
@@ -4865,13 +4852,6 @@ impl InstKind {
             InstKind::HttpMultipartParse {
                 body, content_type, ..
             } => vec![body, content_type],
-            InstKind::HttpUploadRead {
-                handle,
-                offset,
-                max_bytes,
-                ..
-            } => vec![handle, offset, max_bytes],
-            InstKind::HttpUploadClose { handle } => vec![handle],
             InstKind::HttpServerControlCreate => vec![],
             InstKind::HttpServerControlRequestShutdown { handle } => vec![handle],
             InstKind::HttpServerServeOnce {

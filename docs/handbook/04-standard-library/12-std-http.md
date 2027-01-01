@@ -973,15 +973,18 @@ The whole body is as large as the server accepts (`max_body_bytes`). The parser
 caps the part count at 256, each part's
 header block at 16 KiB, and the boundary at 70 bytes. Header framing,
 per-part media types, and disposition parameters are validated strictly. A
-filename is untrusted metadata; Zirk does not interpret it as a path. Parts with a
-filename also receive an opaque task-owned temporary upload resource. Use
-`has_temporary_upload()`, `read_temporary_upload(offset, max_bytes)` (up to
-64 KiB per read), and `close_temporary_upload()`. A read size outside
+filename is untrusted metadata; Zirk does not interpret it as a path. Text before
+the first boundary is ignored, as the format asks.
+
+Nothing is written to the disk: the parts stay in memory, as the body does.
+`bytes()` gives a whole part. To read a file little by little, a part with a
+filename has `read_temporary_upload(offset, max_bytes)`, of 64 KiB at most per
+read; `has_temporary_upload()` says whether the part has one. A read size outside
 1..65,536 bytes or an offset past the part end returns
-`HTTPStreamChunk.Error(HTTPError.InvalidArgument)`. The client filename never
-selects the temporary path. Closing is idempotent, and any remaining files are
-removed when the owning task exits. One task can hold 64 temporary uploads at a
-time, so a form with more files than that is refused with an `HTTPError`.
+`HTTPStreamChunk.Error(HTTPError.InvalidArgument)`. After
+`close_temporary_upload()`, which can be repeated, those reads return
+`HTTPError.BodyConsumed`.
+
 Streaming
 request producers are available through the bounded `HTTP.request_stream`,
 `HTTP.request_stream_named`, `HTTP.request_stream_result`,
@@ -1000,7 +1003,7 @@ boundary)` to send them with the matching content type. The boundary and part
 metadata are validated and quoted safely, and a boundary that collides with
 part framing is rejected; each part header is limited to 16 KiB and the final
 encoded body to 1 MiB. This builder retains payloads in managed memory and
-does not create files or temporary upload resources.
+does not create files.
 
 ```zirk
 inmut multipart = HTTPMultipartBuilder.create();
@@ -1333,7 +1336,8 @@ decodes stacked `Content-Encoding` layers on incoming requests before
 dispatching them, over HTTP/1.1, HTTP/2 and HTTP/3, with the same compressed,
 expanded, ratio, time and queue bounds; receiving and decoding a request body
 share one 60-second deadline.
-Invalid or truncated coding data fails with a typed protocol error; byte-limit
+Invalid or truncated coding data fails with a typed protocol error, and a server
+answers `400` to it, or `415` to a coding it does not know; byte-limit
 and expansion-ratio violations fail with a typed body-limit error.
 
 ## Proxies, caches, and retries
@@ -1822,17 +1826,18 @@ up to one hour, after which a stuck handler still frees its place.
 #### Refused bodies
 
 When a router has `on_rejection`, the server gives it the requests whose body is
-over `max_body_bytes` or has more parts than `max_multipart_parts`. The
+over `max_body_bytes`, has more parts than `max_multipart_parts`, or has a
+`Content-Encoding` other than `gzip`, `br`, `deflate` and `identity`. The
 middleware of the router runs, and so do the steps of `add_step`. Then the
 function of `on_rejection` answers, in place of the handler. Its `HTTPRejection`
-has the status 413, the source `Body` and no name, and `request.route()` is the
+has the status 413, or 415 for the encoding, the source `Body` and no name, and `request.route()` is the
 route that the client asked for. A path without a route still gets `404`.
 
 The body of such a request is not kept: `request.body()` is empty, and
 `request.body_refused()` is true. A middleware that reads the body, for example
 to check its signature, looks at `body_refused()` first.
 
-Without `on_rejection`, the server answers `413` with a short text, and no code
+Without `on_rejection`, the server answers `413` or `415` with a short text, and no code
 of the program sees the request. The same is true for what a router does not
 serve, and for a request with too many headers.
 

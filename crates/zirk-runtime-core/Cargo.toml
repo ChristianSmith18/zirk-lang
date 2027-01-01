@@ -7,7 +7,7 @@ license.workspace = true
 
 [features]
 default = ["native-http", "http-values", "regex-perf"]
-native-http = ["http-values", "dep:httpdate", "dep:psl2"]
+native-http = ["http-values", "dep:memchr", "dep:httpdate", "dep:psl2"]
 http-values = ["dep:http", "dep:mime", "dep:sfv", "dep:percent-encoding", "dep:js-sys", "dep:wasm-bindgen"]
 regex-perf = ["regex/perf"]
 
@@ -31,6 +31,7 @@ http = { workspace = true, optional = true }
 httpdate = { workspace = true, optional = true }
 psl2 = { version = "0.1.32", default-features = false, optional = true }
 mime = { workspace = true, optional = true }
+memchr = { version = "2", optional = true }
 sfv = { workspace = true, optional = true }
 percent-encoding = { workspace = true, optional = true }
 url.workspace = true

@@ -17203,32 +17203,6 @@ impl<'a> FunctionLowering<'a> {
                                 span,
                             )
                         }
-                        "std.http.upload_read" => {
-                            let IrType::Enum(enum_id) = returns else {
-                                unreachable!("HTTP upload reads return HTTPStreamChunk")
-                            };
-                            let handle =
-                                self.lower_expr_as(&e.args[0].value, IrType::Int(IntWidth::U64));
-                            let offset =
-                                self.lower_expr_as(&e.args[1].value, IrType::Int(IntWidth::U64));
-                            let max_bytes =
-                                self.lower_expr_as(&e.args[2].value, IrType::Int(IntWidth::U64));
-                            self.emit(
-                                InstKind::HttpUploadRead {
-                                    handle,
-                                    offset,
-                                    max_bytes,
-                                    enum_id,
-                                },
-                                returns,
-                                span,
-                            )
-                        }
-                        "std.http.upload_close" => {
-                            let handle =
-                                self.lower_expr_as(&e.args[0].value, IrType::Int(IntWidth::U64));
-                            self.emit(InstKind::HttpUploadClose { handle }, returns, span)
-                        }
                         "std.http.server.control_create" => {
                             self.emit(InstKind::HttpServerControlCreate, returns, span)
                         }
