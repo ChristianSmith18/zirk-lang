@@ -14,7 +14,9 @@ use crate::ide::{
     ReferenceRole, SemanticIndex, SemanticSymbolData, SemanticSymbolKind, SemanticVisibility,
     UnresolvedSemanticReference,
 };
-use crate::scope::{Binding, OpenTemplatePattern, ParamInfo, Scopes, Signature};
+use crate::scope::{
+    Binding, MoveSnapshot, OpenTemplatePattern, ParamInfo, Scopes, Signature, field_name,
+};
 use crate::types::{
     AssociatedFieldInfo, Base, ClassType, ContractMethod, ContractProperty, ContractType, EnumType,
     EnumVariantInfo, FieldInfo, FloatWidth, FnType, GenericContractInstance, GenericEnumInstance,
@@ -3909,6 +3911,8 @@ struct Checker<'a> {
     /// Whether the body being checked is a constructor, which is the one place
     /// an `inmut` field may be written.
     in_constructor: bool,
+    /// The fields that some way out of the constructor leaves without a value.
+    empty_fields: HashSet<String>,
     /// How many loops enclose the statement being checked.
     ///
     /// Zero means `break` and `continue` have nothing to jump out of.
@@ -5215,6 +5219,7 @@ impl<'a> Checker<'a> {
             this_type: None,
             current_class_body: None,
             in_constructor: false,
+            empty_fields: HashSet::new(),
             loop_depth: 0,
             loops: Vec::new(),
             tries: Vec::new(),
@@ -16481,6 +16486,7 @@ impl<'a> Checker<'a> {
 
         for (constructor_index, constructor) in decl.constructors.iter().enumerate() {
             self.in_constructor = true;
+            let outer_fields = std::mem::take(&mut self.empty_fields);
             self.constructor_spans
                 .entry(id as u32)
                 .or_default()
@@ -16499,13 +16505,17 @@ impl<'a> Checker<'a> {
                 true,
                 constructor.span,
                 |checker| {
-                    checker.check_block(&constructor.body);
+                    checker.follow_fields(id as u32, constructor);
+                    if !checker.check_block(&constructor.body) {
+                        checker.record_empty_fields();
+                    }
                 },
             );
             self.report_uncaught_throws(ctor_span, "construct");
             self.pending_throws = outer_pending;
             self.in_constructor = false;
             self.require_fields_initialized(decl, constructor);
+            self.empty_fields = outer_fields;
         }
 
         for method in &decl.methods {
@@ -16906,25 +16916,8 @@ impl<'a> Checker<'a> {
         // attribute receives its default before any initializer or constructor
         // runs (`ZIRK_LANGUAGE_SPEC.md` section 7), so leaving one out is not
         // leaving it undefined.
-        // A `super(...)` runs the base's constructor, so everything the base
-        // declares is its responsibility rather than this one's.
-        let delegates = calls_super(&constructor.body);
-        let base = self.classes[id as usize].base;
-
-        let unset: Vec<FieldInfo> = self.classes[id as usize]
-            .fields
-            .iter()
-            .filter(|f| {
-                !f.is_static
-                    && !f.ty.has_default()
-                    && f.default.is_none()
-                    && !assigned.contains(&f.name)
-            })
-            // The hidden `outer` of an `inner class` is supplied by the
-            // construction itself, never written by a `construct` body.
-            .filter(|f| !(f.name == "outer" && self.classes[f.owner as usize].enclosing.is_some()))
-            .filter(|f| !(delegates && base.is_some() && f.owner != id))
-            .cloned()
+        let unset: Vec<FieldInfo> = (self.required_fields(id, constructor).into_iter())
+            .filter(|f| self.empty_fields.contains(&f.name))
             .collect();
 
         if unset.is_empty() {
@@ -16961,14 +16954,79 @@ impl<'a> Checker<'a> {
                 .map(|f| f.name.as_str())
                 .collect::<Vec<_>>()
                 .join("`, `");
+            let on_a_path = reachable.iter().any(|f| assigned.contains(&f.name));
             self.error(
                 codes::UNINITIALIZED_FIELD,
                 constructor.span,
                 format!("`{names}` is not initialized by this constructor"),
-                "every field must hold a value once the constructor returns",
+                if on_a_path {
+                    "every field must hold a value once the constructor returns, and a path through it leaves this one without any"
+                } else {
+                    "every field must hold a value once the constructor returns"
+                },
                 Some(format!("assign it with `this.{} = ...`", first.name)),
             );
         }
+    }
+
+    /// The fields that `constructor` has to write, besides its promoted ones.
+    fn required_fields(&self, id: u32, constructor: &ConstructDecl) -> Vec<FieldInfo> {
+        // A `super(...)` runs the base's constructor, so everything the base
+        // declares is its responsibility rather than this one's.
+        let delegates = calls_super(&constructor.body);
+        let base = self.classes[id as usize].base;
+        let promoted = |name: &str| {
+            (constructor.params.iter())
+                .any(|param| param.promoted.is_some() && param.name.name == name)
+        };
+        self.classes[id as usize]
+            .fields
+            .iter()
+            .filter(|f| {
+                !f.is_static && !f.ty.has_default() && f.default.is_none() && !promoted(&f.name)
+            })
+            // The hidden `outer` of an `inner class` is supplied by the
+            // construction itself, never written by a `construct` body.
+            .filter(|f| !(f.name == "outer" && self.classes[f.owner as usize].enclosing.is_some()))
+            .filter(|f| !(delegates && base.is_some() && f.owner != id))
+            .cloned()
+            .collect()
+    }
+
+    /// Follows which of those have a value while the body is checked.
+    fn follow_fields(&mut self, id: u32, constructor: &ConstructDecl) {
+        if self.is_implicit_constructor(constructor) {
+            return;
+        }
+        for field in self.required_fields(id, constructor) {
+            self.scopes.declare(Binding {
+                name: field_name(&field.name),
+                ty: field.ty,
+                mutability: Mutability::Mutable,
+                span: field.span,
+                initialized: false,
+                moved: false,
+                pinned: false,
+            });
+        }
+    }
+
+    fn record_empty_fields(&mut self) {
+        let empty = self.scopes.empty_fields();
+        self.empty_fields.extend(empty);
+    }
+
+    fn read_without_value(&mut self, name: &Ident, declared: Span) {
+        let line = self.sources.location(declared).line;
+        self.error(
+            codes::USE_BEFORE_INITIALIZATION,
+            name.span,
+            format!("`{}` is read before it holds a value", name.name),
+            format!(
+                "it was declared without an initializer on line {line}, and a path gets here without giving it one"
+            ),
+            Some("assign a value to it on every path before reading it".into()),
+        );
     }
 
     /// Registers every `type` alias's target, unresolved.
@@ -23063,6 +23121,9 @@ impl<'a> Checker<'a> {
             }
             Stmt::Return(s) => {
                 self.check_return(s);
+                if self.in_constructor {
+                    self.record_empty_fields();
+                }
                 true
             }
             Stmt::Yield(s) => {
@@ -26173,6 +26234,12 @@ impl<'a> Checker<'a> {
                 }
             }
             AssignTarget::Field(field) => {
+                if self.in_constructor && matches!(&*field.object, Expr::This(_)) {
+                    let name = field_name(&field.name.name);
+                    if (self.scopes.resolve(&name)).is_some_and(|field| !field.captured) {
+                        self.scopes.mark_initialized(&name);
+                    }
+                }
                 if let Some(path) = self.flow_path_for_expr(&field.object) {
                     self.record_loop_write(&path.project(field.name.name.clone()), Some(value));
                     let object_type = self.flow_state.current(&path);
@@ -26975,9 +27042,14 @@ impl<'a> Checker<'a> {
         self.join_flow_states(base, &flows, span);
     }
 
+    fn before_skippable(&self) -> (FlowState, MoveSnapshot) {
+        (self.flow_state.checkpoint(), self.scopes.move_snapshot())
+    }
+
     /// Joins what holds now with what held before something that may not have
     /// run.
-    fn join_skipped_flow(&mut self, skipped: FlowState, span: Span) {
+    fn join_skipped_flow(&mut self, (skipped, values): (FlowState, MoveSnapshot), span: Span) {
+        self.scopes.restore_values(&values);
         let ran = self.flow_state.checkpoint();
         self.join_flow_states(&skipped, &[skipped.clone(), ran], span);
     }
@@ -27268,7 +27340,12 @@ impl<'a> Checker<'a> {
         // Conditions are re-evaluated on every iteration, just like the body
         // and the step clause. They therefore share the loop transfer gate.
         self.loop_depth += 1;
-        let ((body_returns, body_flow), breaks) = self.check_turns(stmt.span, |checker| {
+        let turns = match &stmt.condition {
+            None | Some(Expr::Bool(BoolLit { value: true, .. })) => loop_flow::Turns::Endless,
+            Some(_) if stmt.kind == LoopKind::DoWhile => loop_flow::Turns::AtLeastOne,
+            Some(_) => loop_flow::Turns::Any,
+        };
+        let ((body_returns, body_flow), breaks) = self.check_turns(stmt.span, turns, |checker| {
             if let Some(condition) = &stmt.condition {
                 let entry = checker.flow_state.checkpoint();
                 let ty = checker.check_expr(condition);
@@ -27423,7 +27500,8 @@ impl<'a> Checker<'a> {
 
         let entry = self.flow_state.checkpoint();
         self.loop_depth += 1;
-        let (end, breaks) = self.check_turns(stmt.span, |checker| {
+        let turns = loop_flow::Turns::Any;
+        let (end, breaks) = self.check_turns(stmt.span, turns, |checker| {
             let body_returns = checker.check_block(&stmt.body);
             checker.end_loop_body(body_returns, stmt.span);
             checker.flow_state.checkpoint()
@@ -27880,7 +27958,7 @@ impl<'a> Checker<'a> {
         if let Some(finally) = &stmt.finally {
             // It also follows the paths that left.
             let before = self.scopes.move_snapshot();
-            let mut entries = vec![before.clone()];
+            let mut entries = vec![before.clone(), incoming_moves.clone()];
             entries.extend_from_slice(left_early.left_moves());
             self.scopes.join_moves(&entries);
             let entry = self.scopes.move_snapshot();
@@ -29406,14 +29484,7 @@ impl<'a> Checker<'a> {
         }
 
         if !resolved.binding.initialized {
-            let line = self.sources.location(resolved.binding.span).line;
-            self.error(
-                codes::USE_BEFORE_INITIALIZATION,
-                ident.span,
-                format!("`{}` is read before it holds a value", ident.name),
-                format!("it was declared without an initializer on line {line}"),
-                Some("assign a value to it before reading it".into()),
-            );
+            self.read_without_value(ident, resolved.binding.span);
         }
 
         // Reading a name from outside this lambda is what makes it a capture.
@@ -29785,7 +29856,7 @@ impl<'a> Checker<'a> {
         }
         // The right side of these may not run.
         let skipped = matches!(expr.op, BinaryOp::And | BinaryOp::Or | BinaryOp::Coalesce)
-            .then(|| self.flow_state.checkpoint());
+            .then(|| self.before_skippable());
         if matches!(expr.op, BinaryOp::And | BinaryOp::Or) {
             self.apply_condition_refinement(&expr.left, expr.op == BinaryOp::And);
         }
@@ -32194,6 +32265,11 @@ impl<'a> Checker<'a> {
         let Some(ty) = self.require_writable(name) else {
             return Type::UNKNOWN;
         };
+        if let Some(resolved) = self.scopes.resolve(&name.name)
+            && !resolved.binding.initialized
+        {
+            self.read_without_value(name, resolved.binding.span);
+        }
 
         if !ty.is_unknown() && !matches!(ty.base, Base::Int(_) | Base::Float(_)) {
             let found = self.name(ty);
@@ -32350,6 +32426,7 @@ impl<'a> Checker<'a> {
     }
 
     fn check_grouped_match(&mut self, expr: &MatchExpr, _as_value: bool) -> Type {
+        let incoming_values = self.scopes.move_snapshot();
         let mut acquired: Vec<(Type, Type)> = Vec::new();
         let mut error_type = Type::UNKNOWN;
         let mut first_error = true;
@@ -32416,6 +32493,9 @@ impl<'a> Checker<'a> {
             Some(ArmBody::Block(b)) => self.check_block(b),
             None => false,
         };
+        let body_exit = self.branch_exit(body_returns);
+        let body_moves = self.scopes.move_snapshot();
+        self.scopes.restore_values(&incoming_values);
         let body_flow = self.flow_state.checkpoint();
         let ran = self.tries.pop().expect("the frame pushed above");
         failed_flows.push(body_flow.clone());
@@ -32456,6 +32536,9 @@ impl<'a> Checker<'a> {
                 ArmBody::Block(b) => self.check_block(b),
             };
         }
+        let error_exit = self.branch_exit(error_returns);
+        let error_moves = self.scopes.move_snapshot();
+        self.join_branch_moves(&[(body_moves, body_exit), (error_moves, error_exit)]);
         let error_flow = self.flow_state.checkpoint();
         let flows = [(body_flow, body_returns), (error_flow, error_returns)];
         self.join_value_flows(&incoming_flow, flows, expr.span);
@@ -32482,10 +32565,6 @@ impl<'a> Checker<'a> {
         let scrutinee_path = self.flow_path_for_expr(&expr.scrutinee);
         let incoming_moves = self.scopes.move_snapshot();
         let mut arm_moves = Vec::with_capacity(expr.arms.len() + 1);
-        // If exhaustiveness is not proven below, the unmatched path retains
-        // the incoming state. Including it unconditionally is conservative
-        // and also handles unknown/open scrutinee types safely.
-        arm_moves.push((incoming_moves.clone(), loop_flow::Exit::Falls));
 
         if let Some(with_binding) = &expr.with_binding {
             self.check_resource_match_scrutinee(with_binding, scrutinee);
@@ -32665,8 +32744,6 @@ impl<'a> Checker<'a> {
             arm_types.push((ty, arm.body.span()));
         }
 
-        self.join_branch_moves(&arm_moves);
-
         let exhaustive = if tuple_shaped {
             let exhaustive = self.check_tuple_match(expr, scrutinee);
             if exhaustive {
@@ -32679,9 +32756,13 @@ impl<'a> Checker<'a> {
                     .finite_match_cases(scrutinee)
                     .is_some_and(|cases| cases.iter().all(|(key, _)| covered.contains(key)))
         };
+        // If exhaustiveness is not proven, the unmatched path retains the
+        // incoming state.
         if !exhaustive {
             arm_flows.push(incoming_flow.clone());
+            arm_moves.push((incoming_moves, loop_flow::Exit::Falls));
         }
+        self.join_branch_moves(&arm_moves);
         if exhaustive && every_arm_returns {
             self.returning_matches.insert(expr.span);
         }
@@ -34186,6 +34267,14 @@ impl<'a> Checker<'a> {
         // object-field lookup, preserving the declaration's actual type.
         if let Some(qualified) = self.imported_module_member(expr) {
             return self.check_path(&qualified);
+        }
+        if self.in_constructor
+            && matches!(&*expr.object, Expr::This(_))
+            && let Some(field) = self.scopes.resolve(&field_name(&expr.name.name))
+            && !field.captured
+            && !field.binding.initialized
+        {
+            self.read_without_value(&expr.name, field.binding.span);
         }
 
         if let Expr::Path(base) = &*expr.object
@@ -42012,7 +42101,7 @@ impl<'a> Checker<'a> {
             .then(|| (expr.span, expr.callee.span()));
         let enclosing = std::mem::replace(&mut self.piped_call, piped);
         // The arguments of `a?.b(...)` may not run.
-        let skipped = is_reached_safely(&expr.callee).then(|| self.flow_state.checkpoint());
+        let skipped = is_reached_safely(&expr.callee).then(|| self.before_skippable());
         let ty = self.check_written_call(expr, expected);
         if let Some(skipped) = skipped {
             self.join_skipped_flow(skipped, expr.span);
