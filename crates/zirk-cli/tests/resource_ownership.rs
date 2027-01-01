@@ -323,3 +323,33 @@ println("{pass()}");
         "`hatch` could not be closed: it is jammed\n`gate` could not be closed: it is jammed\n";
     assert!(outcome.stderr.contains(lines), "{}", outcome.stderr);
 }
+
+#[test]
+fn a_block_does_not_close_what_a_resource_borrowed() {
+    let main = format!(
+        "{DOOR}\
+         class Visit implements Resource<DoorError> {{\n\
+             private mut inner: Door?;\n\
+             construct(door: Door?) {{ this.inner = door; }}\n\
+             keep(door: Door): Void {{ this.inner = door; }}\n\
+             look(): Int32 {{ return 1; }}\n\
+             close(): Result<Void, DoorError> {{ this.inner?.close(); return Ok(); }}\n\
+             is_closed(): Boolean {{ return false; }}\n\
+         }}\n\
+         fn visited(door: Door): Visit {{ return Visit(door); }}\n\
+         fn peek(door: Door): Int32 {{ inmut visit = Visit(door); return visit.look(); }}\n\
+         fn ask(door: Door): Int32 {{ inmut visit = visited(door); return visit.look(); }}\n\
+         fn set(door: Door): Int32 {{ inmut visit = Visit(null); visit.keep(door); return visit.look(); }}\n\
+         inmut door = Door(\"A\");\n\
+         println(\"{{peek(door) + ask(door) + set(door)}} {{door.is_closed()}}\");\n\
+         door.close();\n"
+    );
+    let outcome = zirk("resource_borrowed", "run", &[("main.zrk", &main)], &[]);
+    assert!(
+        outcome.stdout.contains("3 false\n"),
+        "{}{}",
+        outcome.stdout,
+        outcome.stderr
+    );
+    assert!(!outcome.stderr.contains("W0499"), "{}", outcome.stderr);
+}

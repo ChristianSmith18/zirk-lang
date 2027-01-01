@@ -196,8 +196,10 @@ impl Checker<'_> {
         }
         let mut any = |types: &[Type]| types.iter().any(|&ty| self.can_hold_resource(ty, seen));
         let of_class = |id: u32| -> Vec<Type> {
-            let fields = self.classes[id as usize].fields.iter();
-            fields.map(|field| field.ty).collect()
+            lineage(&self.classes, id)
+                .flat_map(|id| &self.classes[id as usize].fields)
+                .map(|field| field.ty)
+                .collect()
         };
         let of_enum = |id: u32| -> Vec<Type> {
             let variants = self.enums[id as usize].variants.iter();

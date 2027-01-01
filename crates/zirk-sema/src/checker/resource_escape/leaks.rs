@@ -3,7 +3,8 @@
 //!
 //! Only what is certain counts: the value is new, and every use of its name
 //! until the end of its block is a method that does nothing that `close` does.
-//! Passing it, storing it or returning it makes it someone else's. So closing
+//! Passing it, storing it or returning it makes it someone else's, and one that
+//! can hold another resource may have borrowed it. So closing
 //! it at the end of that block cannot take it from anyone, and the program
 //! does that on its own.
 
@@ -218,14 +219,6 @@ impl Flows<'_, '_> {
                 }
                 if let Some(held) = receiver.and_then(field_of_this) {
                     found.done.insert(format!("{held}.{name}()"));
-                    let field = self.checker.classes[class as usize].field(held);
-                    let inner = field.and_then(|field| self.resource_class(field.ty));
-                    if is_released(held)
-                        && inner
-                            .is_some_and(|inner| inner != class && self.leaves_open(inner, name))
-                    {
-                        lent += 1;
-                    }
                     found.handles.insert(held.to_owned());
                 }
                 for argument in &call.args {
@@ -268,6 +261,18 @@ impl Flows<'_, '_> {
         followed && uses == expected && handles == lent
     }
 
+    /// Whether a resource of `class` can hold one that belongs to someone else,
+    /// which its `close` could close too.
+    fn wraps_another(&self, class: u32) -> bool {
+        let classes = &self.checker.classes;
+        lineage(classes, class)
+            .flat_map(|class| &classes[class as usize].fields)
+            .any(|field| {
+                self.checker
+                    .can_hold_resource(field.ty, &mut HashSet::new())
+            })
+    }
+
     /// The class of the resource that `expr` creates, alone or inside `Ok`.
     fn fresh(&self, expr: &Expr, open: &mut Vec<Span>) -> Option<u32> {
         let Expr::Call(call) = unwrapped(expr) else {
@@ -279,6 +284,9 @@ impl Flows<'_, '_> {
                 None => {
                     let class = self.built(path, call.span)?;
                     self.resource_class(Type::of(Base::Class(class)))?;
+                    if self.wraps_another(class) {
+                        return None;
+                    }
                     let declared = self.checker.class_decl(self.declarations, class)?;
                     if declared.constructors.is_empty() {
                         // Without one in a base either, nothing runs.
