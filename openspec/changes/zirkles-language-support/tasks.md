@@ -85,4 +85,4 @@
 - [x] 13.1 Let a class named like something the language provides hide it only in the files that can name the class; verify `App`, `Concurrent` and `Parallel`.
 - [x] 13.2 Forward SIGTERM and SIGHUP from `zirk run` to the program, and end with its status.
 - [x] 13.3 Protect from threads only what a function value receives; verify a route with `.parallel` beside a service that keeps state.
-- [ ] 13.4 Run the full suite and `openspec validate --strict`.
+- [x] 13.4 Run the full suite and `openspec validate --strict`.
