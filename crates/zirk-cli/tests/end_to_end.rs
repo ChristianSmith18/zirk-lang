@@ -3682,7 +3682,7 @@ fn protected_operation_prompt_uses_the_active_dependency_identity_and_path() {
     );
     let stderr = String::from_utf8_lossy(&run.stderr);
     assert!(
-        stderr.contains("requested by acme.permissions 1.0.0 [sha256:")
+        stderr.contains("requested by acme.permissions 1.0.0 [sha256-v2:")
             && stderr.contains("via permission.consumer -> acme.permissions"),
         "dependency identity and active dependency path are missing: {stderr}"
     );
