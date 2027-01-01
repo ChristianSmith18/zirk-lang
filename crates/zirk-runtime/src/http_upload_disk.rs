@@ -3,11 +3,14 @@
 //! They are in a directory of this process, inside one of the current user
 //! below the temporary directory of the system. What a process leaves behind
 //! when it ends abruptly is removed by the next one that receives a file.
+//!
+//! A program can also choose the folder. There, a file that it keeps stays.
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// The directory of this process, and the lock that says it is in use.
 struct Place {
@@ -17,31 +20,47 @@ struct Place {
 
 static PLACE: Mutex<Option<Place>> = Mutex::new(None);
 
-/// A file that is removed when this is dropped, unless the program moved it.
+/// A file that is removed when this is dropped, unless the program moved or
+/// kept it.
 pub(crate) struct StoredFile {
     path: PathBuf,
     spelling: String,
     /// Kept open, so that it is read even after the program moved it.
     file: Mutex<File>,
     size: u64,
+    /// Whether the program chose its folder.
+    in_folder: bool,
+    kept: AtomicBool,
 }
 
 impl StoredFile {
-    pub(crate) fn create() -> io::Result<Self> {
-        let directory = directory()?;
+    /// In `folder`, or in the temporary directory of this process.
+    pub(crate) fn create(folder: Option<&Path>) -> io::Result<Self> {
+        let directory = match folder {
+            Some(folder) => folder.to_owned(),
+            None => directory()?,
+        };
         let path = directory.join(random_name()?);
         let file = private_file(&path)?;
         let spelling = path
             .to_str()
             .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidFilename))?
             .to_owned();
-        crate::filesystem::own_file(&spelling);
+        crate::filesystem::own_file(&spelling, &file.metadata()?);
         Ok(Self {
             path,
             spelling,
             file: Mutex::new(file),
             size: 0,
+            in_folder: folder.is_some(),
+            kept: AtomicBool::new(false),
         })
+    }
+
+    /// Leaves the file in the folder that the program chose. A temporary one
+    /// still goes away.
+    pub(crate) fn keep(&self) {
+        self.kept.store(self.in_folder, Ordering::Relaxed);
     }
 
     pub(crate) fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
@@ -74,9 +93,10 @@ impl StoredFile {
 
 impl Drop for StoredFile {
     fn drop(&mut self) {
-        // Its name is random and its directory private, so nobody else has put
-        // another file there.
-        let _ = std::fs::remove_file(&self.path);
+        // Its name is random, so nobody else has put another file there.
+        if !self.kept.load(Ordering::Relaxed) {
+            let _ = std::fs::remove_file(&self.path);
+        }
         crate::filesystem::disown_file(&self.spelling);
     }
 }
@@ -204,7 +224,7 @@ mod tests {
 
     #[test]
     fn a_stored_file_is_read_by_parts_and_goes_away() {
-        let mut stored = StoredFile::create().unwrap();
+        let mut stored = StoredFile::create(None).unwrap();
         stored.write(b"hello ").unwrap();
         stored.write(b"world").unwrap();
         assert_eq!(stored.size(), 11);
@@ -221,6 +241,27 @@ mod tests {
         }
         drop(stored);
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn only_a_kept_file_of_a_chosen_folder_stays() {
+        let folder = folder("kept");
+        std::fs::create_dir_all(&folder).unwrap();
+        let paths = [true, false].map(|keep| {
+            let file = StoredFile::create(Some(&folder)).unwrap();
+            if keep {
+                file.keep();
+            }
+            file.path().to_owned()
+        });
+        assert!(Path::new(&paths[0]).exists());
+        assert!(!Path::new(&paths[1]).exists());
+        let temporary = StoredFile::create(None).unwrap();
+        temporary.keep();
+        let path = temporary.path().to_owned();
+        drop(temporary);
+        assert!(!Path::new(&path).exists());
+        std::fs::remove_dir_all(folder).unwrap();
     }
 
     #[test]

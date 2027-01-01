@@ -28,8 +28,9 @@ behavior belong in packages built on this module.
 > for extension methods; `HTTP.post_stream` is the POST convenience wrapper.
 > Their producer has type `Fn(UInt64) => Array<Byte>` and receives a zero-based chunk index,
 > returns an empty array at EOF, and each non-empty fragment is copied under a
-> 64 KiB per-fragment and 16 MiB total limit. On HTTP/1.1 the runtime uses
-> chunked transfer coding. The producer runs on its owning Zirk task and a
+> 64 KiB per-fragment limit, without a limit for the whole body. On HTTP/1.1 the
+> runtime uses chunked transfer coding, or `Content-Length` after
+> `headers.declare_body_size(size)`. The producer runs on its owning Zirk task and a
 > single-slot queue applies backpressure. `request_stream_result` and
 > `request_stream_named_result` accept `Result<Array<Byte>,
 > HTTPStreamProducerError>`: `Cancelled` returns `HTTPError.Cancelled`, while
@@ -657,6 +658,20 @@ a stream for an explicitly enabled safe-method retry; it starts the callback
 again at index zero, so each index must produce the same bytes on every
 attempt. The one-shot `HTTP.request_body` APIs do not retry uploads.
 
+A stream can be larger than the memory: only the fragment on its way is kept.
+The producer can wait, such as for a file that another client is sending, and
+its time does not count. The other side has the idle limit of the client to take
+each fragment, and its time to answer starts when the body ends. Some services
+need to know the size before, here the one of a stored file:
+
+```zirk
+mut headers = HTTPHeaders.create();
+headers.declare_body_size(file.size());
+```
+
+A producer that gives more or less than that size ends the request with
+`HTTPError.Protocol`.
+
 `HTTPBody` is the closed request representation shared by one-shot and reusable
 clients. Its six variants make the encoding choice explicit; text, JSON, bytes,
 form, multipart, and stream bodies cannot be combined on these APIs. Convenience
@@ -1281,9 +1296,15 @@ match part.store() {
 - It is in a folder of the temporary directory of the system, which `TMPDIR`
   changes, that only the user of the program can use. Reading and moving it needs
   no permission; the destination needs `filesystem.write`.
+- `part.store("videos/")` writes it in that folder instead, with a name that
+  nobody else has. It needs `filesystem.write` there, and creates the folder if it
+  is missing. `stored.keep()` leaves the file there when the request ends; without
+  it, it goes away too. What such a file has of a process that ended abruptly is
+  not removed.
 - A full disk gives `HTTPError.Storage`, which is answered with 507.
-- In a container the temporary directory can be memory. There, read the part and
-  send it on instead.
+- In a container the temporary directory can be memory, as in Cloud Run, and then
+  a file takes as much memory as its size. There, read a large part and send it on
+  instead.
 
 ## Response construction
 

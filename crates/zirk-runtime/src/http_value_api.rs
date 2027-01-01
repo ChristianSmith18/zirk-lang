@@ -334,6 +334,39 @@ fn next_upload_part(handle: u64) -> Result<String, i32> {
     }))
 }
 
+/// The folder that the program chose for a file, or none for a temporary one.
+fn chosen_folder(path: &str) -> Result<Option<std::path::PathBuf>, i32> {
+    if path.is_empty() {
+        return Ok(None);
+    }
+    let prepared = prepared_folders().get(path).cloned();
+    match prepared.unwrap_or_else(|| open_folder(path)) {
+        Ok(folder) if !folder.is_dir() => open_folder(path).map(Some),
+        found => found.map(Some),
+    }
+}
+
+/// What the program may do with the folders of its routes, asked before it
+/// serves: a request does not wait for the answer of a person.
+type Folders = std::collections::HashMap<String, Result<std::path::PathBuf, i32>>;
+
+static PREPARED: std::sync::OnceLock<std::sync::Mutex<Folders>> = std::sync::OnceLock::new();
+
+fn prepared_folders() -> std::sync::MutexGuard<'static, Folders> {
+    (PREPARED.get_or_init(Default::default).lock())
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn open_folder(path: &str) -> Result<std::path::PathBuf, i32> {
+    match crate::filesystem::upload_directory(path) {
+        Ok(folder) => Ok(folder),
+        Err(crate::filesystem::FsError::PermissionDenied) => Err(1),
+        Err(_) => Err(upload_error(crate::http_upload::ReadFailure::Upload(
+            crate::http_upload::UploadError::Storage,
+        ))),
+    }
+}
+
 /// A file on disk: its handle, its size and its path.
 fn described(number: u64, file: &crate::http_upload_disk::StoredFile) -> String {
     let handle = number | crate::http_api::UPLOAD_HANDLE | crate::http_api::STORED_HANDLE;
@@ -343,7 +376,7 @@ fn described(number: u64, file: &crate::http_upload_disk::StoredFile) -> String 
 /// The error for a text that cannot be read, in the enum `op` reports.
 fn unreadable_text(op: i32) -> i32 {
     match op {
-        20 | 22..=30 => HTTP_INVALID_TEXT,
+        20 | 22..=32 => HTTP_INVALID_TEXT,
         21 => INVALID_ORIGIN,
         8 => INVALID_DOCUMENT,
         _ => INVALID_NAME_OR_VALUE,
@@ -422,20 +455,32 @@ pub unsafe extern "C" fn zirk_http_value_operation(
                 .map(|number| (number | crate::http_api::UPLOAD_HANDLE).to_string())
                 .unwrap_or_default()),
             27 => next_upload_part(handle),
-            28 => crate::http_upload::store_part(handle & !crate::http_api::UPLOAD_HANDLE)
-                .map(|(number, file)| described(number, &file))
-                .map_err(upload_error),
+            28 => chosen_folder(&text).and_then(|folder| {
+                crate::http_upload::store_part(handle & !crate::http_api::UPLOAD_HANDLE, folder)
+                    .map(|(number, file)| described(number, &file))
+                    .map_err(upload_error)
+            }),
             // The part of a request that no client sent.
             29 => {
                 let data = unsafe { crate::array::copy_byte_array(data, MAX_STORED_BYTES) }
                     .ok_or(HTTP_BODY_TOO_LARGE)?;
-                crate::http_upload::store_bytes(data)
+                crate::http_upload::store_bytes(data, chosen_folder(&text)?)
                     .map(|(number, file)| described(number, &file))
                     .map_err(upload_error)
             }
             // Where the next read of a stored file starts.
             30 => {
                 crate::http_upload::read_from(text.parse().unwrap_or(u64::MAX));
+                Ok(String::new())
+            }
+            32 => {
+                let folder = open_folder(&text);
+                prepared_folders().insert(text.to_string(), folder);
+                Ok(String::new())
+            }
+            31 => {
+                let handles = crate::http_api::UPLOAD_HANDLE | crate::http_api::STORED_HANDLE;
+                crate::http_upload::keep_stored(handle & !handles);
                 Ok(String::new())
             }
             // Empty when the field is absent or unreadable.

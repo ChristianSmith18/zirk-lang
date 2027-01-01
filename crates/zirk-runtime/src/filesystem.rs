@@ -3,7 +3,7 @@
 //! capability directory, uses a canonical exact-resource permission, and
 //! validates an opened file handle before reading or changing its contents.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::c_void;
 #[cfg(test)]
 use std::io::Seek;
@@ -3568,15 +3568,30 @@ fn verify_opened_identity(
 /// The files of this process that the runtime created for the program to use,
 /// in a private directory and with a random name: the ones of an upload. The
 /// program needs no permission for them, as it chose neither place nor name.
-static OWN_FILES: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+/// Each one has the identity of its file, so that another one in its place is not
+/// taken for it.
+static OWN_FILES: Mutex<BTreeMap<String, FileIdentity>> = Mutex::new(BTreeMap::new());
 
-fn own_files() -> std::sync::MutexGuard<'static, BTreeSet<String>> {
+#[cfg(unix)]
+type FileIdentity = (u64, u64);
+#[cfg(not(unix))]
+type FileIdentity = ();
+
+#[cfg(unix)]
+fn file_identity(metadata: &std::fs::Metadata) -> FileIdentity {
+    use std::os::unix::fs::MetadataExt;
+    (metadata.dev(), metadata.ino())
+}
+#[cfg(not(unix))]
+fn file_identity(_: &std::fs::Metadata) -> FileIdentity {}
+
+fn own_files() -> std::sync::MutexGuard<'static, BTreeMap<String, FileIdentity>> {
     (OWN_FILES.lock()).unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// `path` has no link in it, so that it names the file and nothing else.
-pub(crate) fn own_file(path: &str) {
-    own_files().insert(path.to_owned());
+pub(crate) fn own_file(path: &str, metadata: &std::fs::Metadata) {
+    own_files().insert(path.to_owned(), file_identity(metadata));
 }
 
 pub(crate) fn disown_file(path: &str) {
@@ -3584,7 +3599,13 @@ pub(crate) fn disown_file(path: &str) {
 }
 
 fn is_own_file(capability: &str, path: &str) -> bool {
-    matches!(capability, "filesystem.read" | "filesystem.write") && own_files().contains(path)
+    matches!(
+        capability,
+        "filesystem.read" | "filesystem.write" | "filesystem.metadata"
+    ) && own_files().get(path).is_some_and(|own| {
+        std::fs::symlink_metadata(path)
+            .is_ok_and(|found| found.is_file() && file_identity(&found) == *own)
+    })
 }
 
 fn authorize(capability: &str, path: &str) -> Result<(), FsError> {
@@ -3809,6 +3830,45 @@ fn create_directories(path: &str) -> Result<(), FsError> {
         current = current.open_dir_nofollow(name).map_err(map_io)?;
     }
     Ok(())
+}
+
+/// The folder where a program keeps the files of its uploads, without links in
+/// its path. It is created if it is missing, and it needs the permission to
+/// write in it.
+pub(crate) fn upload_directory(path: &str) -> Result<PathBuf, FsError> {
+    const OPERATION: &str = "directory.create_all";
+    let requested = requested_path(path)?;
+    let conceal = |error| {
+        conceal_failure(
+            path,
+            error,
+            "filesystem.write",
+            OPERATION,
+            FilesystemScopeExtent::Descendants,
+        )
+    };
+    let (root, relative) = existing_directory(&requested).map_err(conceal)?;
+    let directory = root.join(&relative);
+    authorize_operation(
+        "filesystem.write",
+        &path_scope(&directory)?,
+        OPERATION,
+        FilesystemScopeExtent::Descendants,
+    )?;
+    let mut current = open_directory_chain(&root)?;
+    for component in relative.components() {
+        let Component::Normal(name) = component else {
+            return Err(FsError::InvalidPath);
+        };
+        match current.create_dir(name) {
+            Err(error) if error.kind() != io::ErrorKind::AlreadyExists => {
+                return Err(map_io(error));
+            }
+            _ => {}
+        }
+        current = current.open_dir_nofollow(name).map_err(map_io)?;
+    }
+    Ok(directory)
 }
 
 fn open_authorized_directory(

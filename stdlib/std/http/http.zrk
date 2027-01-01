@@ -130,6 +130,18 @@ share class HTTPHeaders {
         };
     }
 
+    // The size of a body that the program produces, for `HTTPBody.Stream`. It is
+    // sent as `Content-Length`, which some services require; without it HTTP/1.1
+    // sends chunks. A producer that gives more or less than `size` ends the
+    // request with `HTTPError.Protocol`.
+    declare_body_size(size: UInt64): Void {
+        mut others = this.fields.filter(
+            (field: HTTPHeaderField): Boolean => field.name() != "content-length",
+        );
+        others.add(HTTPHeaderField("content-length", size.to_string()));
+        this.fields = others;
+    }
+
     get(name: String): String? {
         mut values = this.get_all(name);
         if values.length == 0 { return null; }
@@ -167,6 +179,11 @@ share class HTTPHeaders {
             mut content_metadata = name == "content-type" || name == "content-encoding"
             || name == "content-language" || name == "content-location"
             || name == "content-digest" || name == "repr-digest" || name == "digest";
+            if name == "content-length" {
+                // `add` does not accept it: only `declare_body_size` writes it.
+                if preserve_body { copy.fields.add(field); }
+                continue;
+            }
             if (same_origin || ! credentials) &&(preserve_body || ! content_metadata) {
                 if is_sensitive { _ = copy.add_sensitive(name, field.value()); }
                 else { _ = copy.add(name, field.value()); }
@@ -3820,6 +3837,13 @@ share class HTTPUpload {
         _ = HTTPValueNative.client_operation_native(25, 0, routes, data);
     }
 
+    // For the router, before it serves: asks for the permission to write in the
+    // folder, so that no request waits for an answer, and creates it.
+    static _prepare(folder: String): Void {
+        mut data: Array<Byte> = Array(0);
+        _ = HTTPValueNative.client_operation_native(32, 0, folder, data);
+    }
+
     // Waits for the next part, past what was not read of the current one. Null
     // after the last one.
     next_part(): Result<HTTPUploadPart?, HTTPError> {
@@ -3873,10 +3897,10 @@ share class HTTPUpload {
     _read_whole(most: UInt64): HTTPStreamChunk {
         return HTTPResponse._read_body(this.handle + 2305843009213693952, most);
     }
-    _store(): Result<HTTPStoredFile, HTTPError> {
+    _store(folder: String): Result<HTTPStoredFile, HTTPError> {
         mut data: Array<Byte> = Array(0);
         return HTTPStoredFile._described(
-            HTTPValueNative.client_operation_native(28, this.handle, "", data),
+            HTTPValueNative.client_operation_native(28, this.handle, folder, data),
         );
     }
 
@@ -3951,17 +3975,18 @@ share class HTTPUploadPart {
     filename(): String? { return this.filename_value; }
     content_type(): String? { return this.content_type_value; }
 
-    // Writes the part to a file that lasts as long as the request. Nothing of it
-    // can have been read before.
-    store(): Result<HTTPStoredFile, HTTPError> {
+    // Writes the part to a file that lasts as long as the request: a temporary
+    // one, or one of `folder` with a name that nobody else has. Nothing of it can
+    // have been read before.
+    store(folder: String = ""): Result<HTTPStoredFile, HTTPError> {
         inmut stored = this.stored;
         if stored != null { return Ok(stored); }
         inmut upload = this.upload;
         if this.offset > 0 { return Error(HTTPError.BodyConsumed); }
-        if upload == null { return HTTPStoredFile._of_bytes(this.body); }
+        if upload == null { return HTTPStoredFile._of_bytes(this.body, folder); }
         if !upload._is_current(this.asked) { return Error(HTTPError.BodyConsumed); }
-        if upload._is_buffered() { return HTTPStoredFile._of_bytes(this.body); }
-        return upload._store();
+        if upload._is_buffered() { return HTTPStoredFile._of_bytes(this.body, folder); }
+        return upload._store(folder);
     }
 
     // For the form of a request.
@@ -4023,9 +4048,9 @@ share class HTTPStoredFile {
         this.path_value = path;
     }
 
-    static _of_bytes(body: Array<Byte>): Result<HTTPStoredFile, HTTPError> {
+    static _of_bytes(body: Array<Byte>, folder: String): Result<HTTPStoredFile, HTTPError> {
         return HTTPStoredFile._described(
-            HTTPValueNative.client_operation_native(29, 0, "", body),
+            HTTPValueNative.client_operation_native(29, 0, folder, body),
         );
     }
 
@@ -4049,6 +4074,16 @@ share class HTTPStoredFile {
 
     path(): String { return this.path_value; }
     size(): UInt64 { return this.size_value; }
+
+    // Leaves the file where it is when the request ends, if the program chose its
+    // folder. A temporary one still goes away.
+    keep(): Void { HTTPStoredFile._keep(this.handle); }
+
+    // With 0, every file that the current request has.
+    static _keep(handle: UInt64): Void {
+        mut data: Array<Byte> = Array(0);
+        _ = HTTPValueNative.client_operation_native(31, handle, "", data);
+    }
 
     _bytes(): Array<Byte> {
         mut none: Array<Byte> = Array(0);
@@ -4082,7 +4117,11 @@ class HTTPForm {
         inmut route = request.route();
         mut on_disk: List<String> = List();
         mut live: List<String> = List();
+        // The name of a file, and the folder that the program chose for it.
+        mut folders: List<String> = List();
         if route != null {
+            inmut chosen = route.metadata(HTTPRouteHandler._folders());
+            if chosen != null { folders = chosen; }
             inmut found = route.metadata(HTTPRouteHandler._on_disk());
             if found != null { on_disk = found; }
             inmut read = route.metadata(HTTPRouteHandler._live());
@@ -4105,7 +4144,7 @@ class HTTPForm {
         }
         return match HTTPUpload._of(request, 16777216) {
             Error(error) => Error<HTTPForm, HTTPError>(error);
-            Ok(upload) => HTTPForm.receive(upload, on_disk, live);
+            Ok(upload) => HTTPForm.receive(upload, on_disk, live, folders);
         };
     }
 
@@ -4113,6 +4152,7 @@ class HTTPForm {
         upload: HTTPUpload,
         on_disk: List<String>,
         live: List<String>,
+        folders: List<String>,
     ): Result<HTTPForm, HTTPError> {
         mut parts: List<HTTPMultipartPart> = List();
         inmut none: Array<Byte> = Array(0);
@@ -4131,7 +4171,13 @@ class HTTPForm {
                         return Ok(HTTPForm(parts));
                     }
                     if is_file && on_disk.contains(part.name()) {
-                        match part.store() {
+                        mut folder = "";
+                        mut index: UInt64 = 0;
+                        while index + 1 < folders.length {
+                            if folders[index] == part.name() { folder = folders[index + 1]; }
+                            index += 2;
+                        }
+                        match part.store(folder) {
                             Ok(stored) => {
                                 parts.add(HTTPMultipartPart._of(part, none, stored, null));
                             }
@@ -5533,6 +5579,12 @@ share class HTTPRouteHandler {
     static _body_limit(): String { return "http.body_limit"; }
     static _on_disk(): String { return "http.files_on_disk"; }
     static _live(): String { return "http.live_files"; }
+    // The name of each file on disk that is not temporary, followed by its folder.
+    static _folders(): String { return "http.file_folders"; }
+
+    _keeps_files(): Boolean {
+        return this.has_own_body && this.info_value.metadata(HTTPRouteHandler._folders()) != null;
+    }
 
     _has_own_body(): Boolean { return this.has_own_body; }
     _announce_bodies(routes: List<HTTPRouteHandler>, usual: UInt64): Void {
@@ -5565,6 +5617,14 @@ share class HTTPRouteHandler {
             inmut by_parts = info.metadata(HTTPRouteHandler._on_disk()) != null
                 || info.metadata(HTTPRouteHandler._live()) != null;
             inmut limit = info.metadata(HTTPRouteHandler._body_limit());
+            inmut folders = info.metadata(HTTPRouteHandler._folders());
+            if folders != null {
+                mut index: UInt64 = 1;
+                while index < folders.length {
+                    HTTPUpload._prepare(folders[index]);
+                    index += 2;
+                }
+            }
             mut most = by_parts ? usual.to_string() : "0";
             if limit != null && limit.length == 1 { most = limit[0]; }
             lines += route.method_name() + " " + most + (by_parts ? " parts " : " whole ")
@@ -6325,6 +6385,17 @@ share class HTTPRouter {
             return HTTPRouter.not_found();
         }
         mut selected: HTTPRouteHandler = this.routes[selected_index as UInt64];
+        inmut answer = this.answer_of(selected, selected_values, request);
+        // The files of a request that fails go away, also from a chosen folder.
+        if selected._keeps_files() && answer.status_code() < 400 { HTTPStoredFile._keep(0); }
+        return answer;
+    }
+
+    private answer_of(
+        selected: HTTPRouteHandler,
+        selected_values: List<String>,
+        request: HTTPRequest,
+    ): HTTPResponse {
         if this.has_rejection_writer { request._answer_rejections(this.rejection_writer); }
         request._enter_route(selected._info_source());
         inmut refusal = request._refusal();

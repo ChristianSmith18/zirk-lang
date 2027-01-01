@@ -375,7 +375,9 @@ in memory has the limit of 16 MB. The `route_metadata` with the name
 `http.body_limit` and one value, a number of bytes, is the largest body of the
 route in place of the one of the server; it can be above 16 MB only with files
 on disk or a live one. A route has one live file at most, and what the form has
-after it is not read. The type says how many files there can be:
+after it is not read. The `route_metadata` `http.file_folders` has pairs of a file
+on disk and the folder where it goes instead of the temporary directory; it stays
+there when the answer has a status below 400. The type says how many files there can be:
 
 | Type | Files with that name |
 |---|---|

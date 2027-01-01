@@ -207,7 +207,7 @@ impl HttpUploadWriter {
         let left = match self.left {
             Some(left) => Some(
                 left.checked_sub(bytes.len() as u64)
-                    .ok_or(HttpRuntimeError::InvalidRequest)?,
+                    .ok_or(HttpRuntimeError::Protocol)?,
             ),
             None => None,
         };
@@ -221,11 +221,11 @@ impl HttpUploadWriter {
 
     /// The body is whole, and has the size that it declared.
     pub(crate) fn finish(&mut self) -> Result<(), HttpRuntimeError> {
-        if crate::executor::current_task() != self.owner
-            || self.sender.is_none()
-            || self.left.is_some_and(|left| left != 0)
-        {
+        if crate::executor::current_task() != self.owner || self.sender.is_none() {
             return Err(HttpRuntimeError::InvalidRequest);
+        }
+        if self.left.is_some_and(|left| left != 0) {
+            return Err(HttpRuntimeError::Protocol);
         }
         self.sent.end(true);
         self.sender = None;

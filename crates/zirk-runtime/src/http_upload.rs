@@ -6,6 +6,7 @@
 
 use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -571,9 +572,9 @@ impl PendingUpload {
 
     /// Writes what is left of the current part in a file, which lasts as long
     /// as the request.
-    fn store_part(&self) -> Result<(u64, Arc<StoredFile>), ReadFailure> {
+    fn store_part(&self, folder: Option<PathBuf>) -> Result<(u64, Arc<StoredFile>), ReadFailure> {
         let file = self.read(async |reading| {
-            let mut file = on_disk(StoredFile::create).await?;
+            let mut file = on_disk(move || StoredFile::create(folder.as_deref())).await?;
             let mut waiting = Vec::new();
             loop {
                 reading.fill().await?;
@@ -700,14 +701,42 @@ async fn on_disk<T: Send + 'static>(
     }
 }
 
-pub(crate) fn store_part(number: u64) -> Result<(u64, Arc<StoredFile>), ReadFailure> {
-    opened(number)?.store_part()
+/// In `folder`, or in a temporary directory.
+pub(crate) fn store_part(
+    number: u64,
+    folder: Option<PathBuf>,
+) -> Result<(u64, Arc<StoredFile>), ReadFailure> {
+    opened(number)?.store_part(folder)
+}
+
+/// Leaves a file in the folder that the program chose, or with 0 every one that
+/// the current request has.
+pub(crate) fn keep_stored(number: u64) {
+    if number != 0 {
+        if let Some((_, file)) = stored().get(&number) {
+            file.keep();
+        }
+        return;
+    }
+    let received = of_current_task()
+        .and_then(|number| opened(number).ok())
+        .map(|upload| lock(&upload.stored).clone())
+        .unwrap_or_default();
+    let owner = current_owner();
+    for (number, (of, file)) in stored().iter() {
+        if *of == Some(owner) || received.contains(number) {
+            file.keep();
+        }
+    }
 }
 
 /// Keeps on disk a part of a request that no client sent, until the task ends.
-pub(crate) fn store_bytes(bytes: Vec<u8>) -> Result<(u64, Arc<StoredFile>), ReadFailure> {
+pub(crate) fn store_bytes(
+    bytes: Vec<u8>,
+    folder: Option<PathBuf>,
+) -> Result<(u64, Arc<StoredFile>), ReadFailure> {
     let store = on_disk(move || {
-        let mut file = StoredFile::create()?;
+        let mut file = StoredFile::create(folder.as_deref())?;
         file.write(&bytes)?;
         Ok(file)
     });

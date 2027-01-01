@@ -33,7 +33,7 @@ fn receive(request: HTTPRequest, parameters: HTTPRouteParameters, upload: HTTPUp
                 if part == null { return Ok(HTTPResponse.from_text(201, shown)); }
                 if before != null {
                     match before.read() {
-                        HTTPStreamChunk.Error(HTTPError.BodyConsumed) => {}
+                        HTTPStreamChunk.Error(error) => { if error != HTTPError.BodyConsumed { shown += " " + error.to_string(); } }
                         _ => { shown += " a part was read after the next one"; }
                     }
                 }
@@ -59,7 +59,7 @@ fn main(): Void {
         return next.proceed(request);
     });
     match router.route_upload(HTTPMethod.Post, "/none", 0, receive) {
-        Error(HTTPRouteError.InvalidUploadLimit) => stdout.println("no limit");
+        Error(error) => stdout.println(error == HTTPRouteError.InvalidUploadLimit ? "no limit" : "another error");
         _ => stdout.println("accepted");
     }
     _ = router.route_upload(HTTPMethod.Post, "/files/:id", 5000000, receive);
@@ -132,14 +132,11 @@ fn a_route_receives_a_form_by_parts() {
 
 /// Routes declared with decorators, with files on disk and a live one.
 const DECLARED: &str = r#"
-import { App, Controlled, Controller, From, Get, Guard, Guards, Injectable, Module, Refused } from "./framework";
+import { App, Controlled, Controller, From, Get, Guard, Guards, Injectable, Largest, Module, Refused } from "./framework";
 import { File } from std.fs;
 import { HTTPFormData, HTTPMultipartPart, HTTPRequest, HTTPStreamChunk } from std.http;
 import { stdout } from std.io;
 import { Path } from std.path;
-
-class RouteMetadataDescriptor { construct(public handler: String, public name: String, public values: Array<String>) {} }
-fn dec Largest(bytes: String) { method(target) { match target.transform { Augment(builder) => { builder.emit_metadata("route_metadata", RouteMetadataDescriptor(target.name, "http.body_limit", [bytes])); } _ => {} } } }
 
 @Injectable() share class Nobody implements Guard {
     construct() {}
@@ -162,9 +159,6 @@ fn in_memory(part: HTTPMultipartPart?): String {
     if part == null { return "-"; }
     return part.bytes().length.to_string() + (part.temporary_path() ?? "-");
 }
-fn on_disk(path: String): String {
-    return match File.exists(Path.of(path)) { Ok(found) => found.to_string(); Error(error) => error.to_string(); };
-}
 
 @Controller("/a") share class Files implements Controlled {
     construct(private last: Last) {}
@@ -179,7 +173,7 @@ fn on_disk(path: String): String {
         return (data.get("title") ?? "-") + " " + (video.size() ?? 0).to_string() + " " + read + " " + video.bytes().length.to_string()
             + " " + length_of(video) + " " + in_memory(cover);
     }
-    @Get("/left") left(): String { return on_disk(this.last.path); }
+    @Get("/left") left(): String { return this.last.path; }
     @Largest("5000000") @Get("/live") live(
         @From("form_body", "", "required") data: HTTPFormData,
         @From("form_file_live", "video", "required") video: HTTPMultipartPart,
@@ -232,5 +226,24 @@ fn a_declared_route_keeps_files_on_disk_or_reads_one_while_it_arrives() {
     let shown: Vec<_> = (answers.iter())
         .map(|(status, body)| format!("{status} {body}"))
         .collect();
-    assert_eq!(shown, [""; 12], "{printed}");
+    // Where the first file was, until its request ended.
+    let left = format!("200 {}", answers[1].1);
+    assert!(answers[1].1.contains("zirk-uploads"), "{left}");
+    assert!(!std::path::Path::new(&answers[1].1).exists(), "{left}");
+    let expected = [
+        "200 hola 4000000 4000000 4000000 4000000 7-",
+        &left,
+        "400 Missing file: video",
+        "413 request body too large",
+        "400 Invalid form",
+        // What comes after the file that it reads is not there.
+        "200 hola true 4000000",
+        "200 - true 4000000",
+        "403 refused",
+        "200 2",
+        "400 Invalid form",
+        "200 twenty is the most..",
+        "413 request body too large",
+    ];
+    assert_eq!(shown, expected, "{printed}");
 }

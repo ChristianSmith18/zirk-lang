@@ -109,6 +109,34 @@ The server methods that keep connections SHALL answer simultaneous requests over
 - **WHEN** the client sends nothing for 30 seconds
 - **THEN** the handler gets `HTTPError.Timeout` and the answer is 408
 
+### Requirement: A file of a form can go to a chosen folder
+
+A file on disk SHALL go to the temporary directory of the system, without a permission, unless the program chooses its folder. In a chosen folder it MUST need `filesystem.write` there, and its name MUST NOT come from the client. It SHALL stay there only when the program keeps it, and a declared route SHALL keep it when its answer has a status below 400.
+
+#### Scenario: The request ends well
+
+- **WHEN** a route with a folder answers 200
+- **THEN** the file is in that folder
+
+#### Scenario: The request fails
+
+- **WHEN** the same route answers 400, or the client leaves before the end
+- **THEN** nothing of the file is in that folder
+
+### Requirement: The client sends a body of any size
+
+A body that a producer gives SHALL NOT have a limit for its whole size, and the client MUST keep no more than the fragments on their way. `HTTPHeaders.declare_body_size` SHALL send its size as `Content-Length`. The time of the producer MUST NOT count, and the time to answer SHALL start when the body ends.
+
+#### Scenario: A file that goes on to another service
+
+- **WHEN** a handler gives to the client the file that it is receiving
+- **THEN** the other service receives it whole, and the memory of the program stays bounded
+
+#### Scenario: Another size
+
+- **WHEN** the producer gives more or less than the size that it declared
+- **THEN** the request ends with `HTTPError.Protocol`, and the service does not get a complete body
+
 ### Requirement: A file of a form can be on disk while its request lasts
 
 `HTTPUploadPart.store` SHALL write a part to a file with a random name, in a directory that only the user of the program can use. The program SHALL read and move that file without a permission for its path, and MUST have `filesystem.write` for the place where it moves it. What was not moved MUST go away when the request ends, also if it fails or is cut, and what a process left when it ended abruptly SHALL be removed by the next one.
