@@ -215,7 +215,11 @@ fn a_declared_route_keeps_files_on_disk_or_reads_one_while_it_arrives() {
         ("/a/closed", FORM, &large),
         ("/a/usual", FORM, &two),
         ("/a/usual", FORM, &large),
-        ("/a/short", "Content-Type: text/plain\r\n", "twenty is the most.."),
+        (
+            "/a/short",
+            "Content-Type: text/plain\r\n",
+            "twenty is the most..",
+        ),
         (
             "/a/short",
             "Content-Type: text/plain\r\n",

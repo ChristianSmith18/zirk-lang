@@ -480,8 +480,13 @@ pub unsafe extern "C" fn zirk_http_value_operation(
                 Ok(String::new())
             }
             32 => {
-                let folder = open_folder(&text);
-                prepared_folders().insert(folder_key(&text), folder);
+                // A framework starts the server, but the routes store for the
+                // application: the answer is for it, and the framework gets none.
+                let application = crate::permissions::Requester::APPLICATION;
+                crate::permissions::with_active_requester(application, || {
+                    let folder = open_folder(&text);
+                    prepared_folders().insert(folder_key(&text), folder);
+                });
                 Ok(String::new())
             }
             31 => {

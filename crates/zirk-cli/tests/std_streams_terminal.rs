@@ -1116,6 +1116,95 @@ fn the_named_resources_are_asked_for_once_at_the_start() {
     assert!(text.contains("ZIRK_NAMED_A denied"), "{text}");
 }
 
+/// Keeps the file of a form in `FOLDER`, and says whether it is there.
+const KEEPS: &str = r#"
+import { HTTPError, HTTPHeaders, HTTPMethod, HTTPRequest, HTTPResponse, HTTPRouteParameters, HTTPRouter, HTTPUpload } from std.http;
+import { stdout } from std.io;
+
+fn keep(request: HTTPRequest, parameters: HTTPRouteParameters, upload: HTTPUpload): Result<HTTPResponse, HTTPError> {
+    match upload.next_part() {
+        Error(error) => { return Error(error); }
+        Ok(part) => {
+            if part == null { return Ok(HTTPResponse.from_text(400, "no part")); }
+            match part.store("FOLDER") {
+                Error(error) => { return Error(error); }
+                Ok(stored) => { stored.keep(); return Ok(HTTPResponse.from_text(201, "kept " + stored.path())); }
+            }
+        }
+    }
+    return Ok(HTTPResponse.from_text(500, "-"));
+}
+fn main(): Void {
+    inmut router = HTTPRouter();
+    _ = router.route_upload(HTTPMethod.Post, "/files", 1000, keep);
+    mut headers = HTTPHeaders.create();
+    _ = headers.add("content-type", "multipart/form-data; boundary=XX");
+    inmut body = [..."--XX\r\ncontent-disposition: form-data; name=\"a\"; filename=\"b\"\r\n\r\nhello\r\n--XX--\r\n".bytes()];
+    for turn in [1, 2] {
+        match HTTPRequest.create(HTTPMethod.Post, "/files", headers, body) {
+            Error(error) => stdout.println(error.to_string());
+            Ok(request) => stdout.println(router.dispatch(request).status_code().to_string() + " answer");
+        }
+    }
+    stdout.println("done");
+}
+main();
+"#;
+
+/// One approval covers the folder that a program keeps its files in, until the
+/// program names another one.
+#[test]
+fn the_folder_of_the_files_is_asked_for_once_until_it_changes() {
+    let shop = Shop::new("streams_folder");
+    let root = shop.root.canonicalize().unwrap();
+    std::fs::write(
+        root.join(".zkinit"),
+        "project { name: \"shop\"; version: \"0.1.0\"; type: application; }\n",
+    )
+    .unwrap();
+    std::fs::remove_file(root.join("zirk.lock")).unwrap();
+    let stores_in = |folder: &str| {
+        let source = KEEPS.replace("FOLDER", folder);
+        std::fs::write(root.join("src/main.zrk"), source).unwrap();
+    };
+    let run = |answers: &[&[u8]]| {
+        let (text, succeeded) = answered(shop.zirk(&["run", "."]), answers, "done");
+        assert!(succeeded, "{text}");
+        assert_eq!(text.matches("[y/N]").count(), answers.len(), "{text}");
+        text
+    };
+    let kept = |folder: &str| std::fs::read_dir(root.join(folder)).map_or(0, Iterator::count);
+
+    stores_in("kept");
+    let text = run(&[b"y\n"]);
+    let resource = format!("Resource: {}", root.join("kept").display());
+    assert!(text.contains(&resource), "{text}");
+    assert_eq!(text.matches("201 answer").count(), 2, "{text}");
+    assert_eq!(kept("kept"), 2);
+    // The same path, also after the code changes.
+    let text = run(&[]);
+    assert_eq!(text.matches("201 answer").count(), 2, "{text}");
+    stores_in("kept/");
+    run(&[]);
+    assert_eq!(kept("kept"), 6);
+
+    // Another path, and one that goes through a link.
+    stores_in("other");
+    // A "no" is not saved.
+    let text = run(&[b"n\n", b"n\n"]);
+    assert!(!text.contains("201 answer"), "{text}");
+    assert!(!root.join("other").exists());
+    std::fs::create_dir(root.join("elsewhere")).unwrap();
+    std::fs::rename(root.join("kept"), root.join("before")).unwrap();
+    std::os::unix::fs::symlink(root.join("elsewhere"), root.join("kept")).unwrap();
+    stores_in("kept");
+    let text = run(&[b"n\n", b"n\n"]);
+    let resource = format!("Resource: {}", root.join("elsewhere").display());
+    assert!(text.contains(&resource), "{text}");
+    assert!(!text.contains("201 answer"), "{text}");
+    assert_eq!(kept("elsewhere"), 0);
+}
+
 /// Christian's rule: what was approved stays approved until something that it
 /// depends on changes, and then only that is asked again.
 #[test]

@@ -3892,7 +3892,12 @@ pub(crate) fn upload_directory(path: &str) -> Result<UploadFolder, FsError> {
         )
     };
     let (root, relative) = existing_directory(&requested).map_err(conceal)?;
-    let directory = root.join(&relative);
+    // Joining nothing would leave a separator at the end.
+    let directory = if relative.as_os_str().is_empty() {
+        root.clone()
+    } else {
+        root.join(&relative)
+    };
     authorize_operation(
         "filesystem.write",
         &path_scope(&directory)?,
