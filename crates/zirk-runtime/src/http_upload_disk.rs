@@ -109,7 +109,7 @@ impl Drop for StoredFile {
     }
 }
 
-fn random_name() -> io::Result<String> {
+pub(crate) fn random_name() -> io::Result<String> {
     let mut entropy = [0u8; 16];
     getrandom::getrandom(&mut entropy).map_err(|_| io::Error::other("no random numbers"))?;
     Ok(entropy.iter().map(|byte| format!("{byte:02x}")).collect())

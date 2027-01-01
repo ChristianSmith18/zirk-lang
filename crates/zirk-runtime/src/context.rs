@@ -81,8 +81,6 @@ pub(crate) mod requester {
     unsafe impl Send for Requester {}
 
     impl Requester {
-        pub(crate) const APPLICATION: Self = Self(std::ptr::null());
-
         pub(crate) fn as_ptr(self) -> *const c_char {
             self.0
         }

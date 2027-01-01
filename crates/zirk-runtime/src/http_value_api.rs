@@ -359,6 +359,36 @@ fn prepared_folders() -> std::sync::MutexGuard<'static, Folders> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// Who declared each route with a folder, by a name that nobody can guess: a
+/// package cannot ask in the name of another one.
+type Owners = std::collections::HashMap<String, crate::permissions::Requester>;
+
+static OWNERS: std::sync::OnceLock<std::sync::Mutex<Owners>> = std::sync::OnceLock::new();
+
+fn route_owners() -> std::sync::MutexGuard<'static, Owners> {
+    (OWNERS.get_or_init(Default::default).lock()).unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The name of the one that is declaring a route.
+fn own_route() -> Result<String, i32> {
+    let name = crate::http_upload_disk::random_name().map_err(|_| HTTP_TRANSPORT)?;
+    let owner = crate::permissions::capture_active_requester();
+    route_owners().insert(name.clone(), owner);
+    Ok(name)
+}
+
+/// Asks for the folder of a route before the server starts. A framework starts
+/// it, but what the route stores is for whoever declared it: so is the answer.
+fn prepare_folder(text: &str) -> Result<String, i32> {
+    let (owner, path) = text.split_once('\u{1f}').ok_or(HTTP_INVALID_TEXT)?;
+    let owner = route_owners().get(owner).copied();
+    crate::permissions::with_active_requester(owner.ok_or(HTTP_INVALID_TEXT)?, || {
+        let folder = open_folder(path);
+        prepared_folders().insert(folder_key(path), folder);
+    });
+    Ok(String::new())
+}
+
 fn folder_key(path: &str) -> (String, String) {
     (crate::permissions::active_requester(), path.to_owned())
 }
@@ -382,7 +412,7 @@ fn described(number: u64, file: &crate::http_upload_disk::StoredFile) -> String 
 /// The error for a text that cannot be read, in the enum `op` reports.
 fn unreadable_text(op: i32) -> i32 {
     match op {
-        20 | 22..=32 => HTTP_INVALID_TEXT,
+        20 | 22..=33 => HTTP_INVALID_TEXT,
         21 => INVALID_ORIGIN,
         8 => INVALID_DOCUMENT,
         _ => INVALID_NAME_OR_VALUE,
@@ -479,16 +509,8 @@ pub unsafe extern "C" fn zirk_http_value_operation(
                 crate::http_upload::read_from(text.parse().unwrap_or(u64::MAX));
                 Ok(String::new())
             }
-            32 => {
-                // A framework starts the server, but the routes store for the
-                // application: the answer is for it, and the framework gets none.
-                let application = crate::permissions::Requester::APPLICATION;
-                crate::permissions::with_active_requester(application, || {
-                    let folder = open_folder(&text);
-                    prepared_folders().insert(folder_key(&text), folder);
-                });
-                Ok(String::new())
-            }
+            32 => prepare_folder(&text),
+            33 => own_route(),
             31 => {
                 let handles = crate::http_api::UPLOAD_HANDLE | crate::http_api::STORED_HANDLE;
                 crate::http_upload::keep_stored(handle & !handles);
@@ -517,6 +539,30 @@ pub unsafe extern "C" fn zirk_http_value_operation(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_folder_is_asked_for_in_the_name_of_who_declared_the_route() {
+        let path = "/folder-of-a-route-of-acme";
+        let asked_by = |requester: &str| {
+            prepared_folders().contains_key(&(requester.to_owned(), path.to_owned()))
+        };
+        let application = crate::permissions::active_requester();
+        crate::permissions::set_active_requester(c"acme.routes");
+        let owner = own_route().unwrap();
+        // Another package starts the server.
+        crate::permissions::set_active_requester(c"acme.framework");
+        assert_eq!(
+            prepare_folder(&format!("{owner}\u{1f}{path}")),
+            Ok(String::new())
+        );
+        for unknown in ["", "0", "acme.routes"] {
+            let asked = prepare_folder(&format!("{unknown}\u{1f}{path}"));
+            assert_eq!(asked, Err(HTTP_INVALID_TEXT));
+        }
+        assert_eq!(crate::permissions::active_requester(), "acme.framework");
+        assert!(asked_by("acme.routes"));
+        assert!(!asked_by("acme.framework") && !asked_by(&application));
+    }
 
     #[test]
     fn text_errors_belong_to_the_enum_of_the_operation() {

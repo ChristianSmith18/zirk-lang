@@ -3839,9 +3839,18 @@ share class HTTPUpload {
 
     // For the router, before it serves: asks for the permission to write in the
     // folder, so that no request waits for an answer, and creates it.
-    static _prepare(folder: String): Void {
+    static _prepare(owner: String, folder: String): Void {
         mut data: Array<Byte> = Array(0);
-        _ = HTTPValueNative.client_operation_native(32, 0, folder, data);
+        inmut asked = owner + HTTPValueNative.separator(31) + folder;
+        _ = HTTPValueNative.client_operation_native(32, 0, asked, data);
+    }
+    // A name for the one that is declaring a route.
+    static _owner(): String {
+        mut data: Array<Byte> = Array(0);
+        return match HTTPValueNative.client_operation_native(33, 0, "", data) {
+            Ok(name) => name;
+            Error(_) => "";
+        };
     }
 
     // Waits for the next part, past what was not read of the current one. Null
@@ -5558,6 +5567,9 @@ share class HTTPRouteHandler {
     // receives them.
     private inmut has_own_body: Boolean;
     private inmut announce_bodies: Fn(List<HTTPRouteHandler>, UInt64) => Void;
+    // For a route with folders, who declared it: the folders are asked for in
+    // that name, also when another package starts the server.
+    private inmut folder_owner: String;
 
     private construct(
         method: String,
@@ -5569,6 +5581,7 @@ share class HTTPRouteHandler {
         runs_steps: Boolean,
         has_own_body: Boolean,
         announce_bodies: Fn(List<HTTPRouteHandler>, UInt64) => Void,
+        folder_owner: String,
     ) {
         this.method_value = method;
         this.pattern_value = pattern;
@@ -5580,6 +5593,7 @@ share class HTTPRouteHandler {
         this.runs_steps_value = runs_steps;
         this.has_own_body = has_own_body;
         this.announce_bodies = announce_bodies;
+        this.folder_owner = folder_owner;
     }
 
     // The names under which a route says, in `HTTPRouteInfo.metadata`, its
@@ -5614,6 +5628,7 @@ share class HTTPRouteHandler {
             true,
             (routes: List<HTTPRouteHandler>, usual: UInt64): Void =>
                 HTTPRouteHandler._announce(routes, usual),
+            this.info_value.metadata(HTTPRouteHandler._folders()) == null ? "" : HTTPUpload._owner(),
         );
     }
 
@@ -5640,6 +5655,7 @@ share class HTTPRouteHandler {
             this.runs_steps_value,
             this.has_own_body,
             this.announce_bodies,
+            this.folder_owner,
         );
     }
 
@@ -5656,7 +5672,7 @@ share class HTTPRouteHandler {
             if folders != null {
                 mut index: UInt64 = 1;
                 while index < folders.length {
-                    HTTPUpload._prepare(folders[index]);
+                    HTTPUpload._prepare(route.folder_owner, folders[index]);
                     index += 2;
                 }
             }
@@ -5688,6 +5704,7 @@ share class HTTPRouteHandler {
             runs_steps,
             this.has_own_body,
             this.announce_bodies,
+            this.folder_owner,
         );
     }
 
@@ -5720,6 +5737,7 @@ share class HTTPRouteHandler {
             this.runs_steps_value,
             this.has_own_body,
             this.announce_bodies,
+            this.folder_owner,
         );
     }
 
@@ -5755,6 +5773,7 @@ share class HTTPRouteHandler {
             false,
             false,
             (routes: List<HTTPRouteHandler>, usual: UInt64): Void => {},
+            "",
         );
     }
 }
