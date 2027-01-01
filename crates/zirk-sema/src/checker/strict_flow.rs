@@ -23,6 +23,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 mod routes;
+use routes::Routes;
 pub use routes::{HttpRoute, RouteObstacle};
 
 /// Methods of built-in types that change their receiver.
@@ -210,6 +211,144 @@ struct Flow {
     obstacles: HashMap<Body, Vec<(Span, String)>>,
 }
 
+impl Flow {
+    /// Whether `body` is `outer` or is written inside it. The file body, as a
+    /// task, stands for code nobody can name, so only its own variables are
+    /// inside it.
+    fn written_inside(&self, mut body: Body, outer: Body) -> bool {
+        if outer.is_none() {
+            return body.is_none();
+        }
+        while let Some(span) = body {
+            if body == outer {
+                return true;
+            }
+            body = self.parents.get(&span).copied().flatten();
+        }
+        false
+    }
+}
+
+/// A captured value, and the body that declares its variable with its number.
+type Use = (usize, Option<(Body, Option<u32>)>);
+
+/// Which bodies each body may run. Most roots reach the same large part of the
+/// library, so this is asked many times about few bodies: they are numbered
+/// once and nothing is looked up by its span after that.
+struct Runs<'f> {
+    flow: &'f Flow,
+    numbers: HashMap<Body, u32>,
+    bodies: Vec<Body>,
+    callees: Vec<Vec<u32>>,
+    uses: Vec<Vec<Use>>,
+    /// The last time each body was reached, to know which ones this time.
+    reached: Vec<u32>,
+    time: u32,
+}
+
+impl<'f> Runs<'f> {
+    fn of(flow: &'f Flow) -> Self {
+        let mut numbers: HashMap<Body, u32> = HashMap::new();
+        let mut bodies = Vec::new();
+        let calls = flow.calls.iter();
+        for body in calls
+            .flat_map(|(caller, callees)| std::iter::once(caller).chain(callees))
+            .copied()
+            .chain(flow.roots.iter().map(|root| root.1))
+            .chain(flow.routes.iter().map(|route| route.body))
+            .chain([None])
+        {
+            numbers.entry(body).or_insert_with(|| {
+                bodies.push(body);
+                bodies.len() as u32 - 1
+            });
+        }
+        let callees = bodies
+            .iter()
+            .map(|body| {
+                let callees = flow.calls.get(body).into_iter().flatten();
+                callees.map(|callee| numbers[callee]).collect()
+            })
+            .collect();
+        let uses = bodies
+            .iter()
+            .map(|body| {
+                let uses = flow.uses.get(body).into_iter().flatten();
+                uses.map(|&(node, _)| {
+                    let declared = flow.declared_by.get(&node);
+                    (
+                        node,
+                        declared.map(|body| (*body, numbers.get(body).copied())),
+                    )
+                })
+                .collect()
+            })
+            .collect();
+        Self {
+            flow,
+            reached: vec![0; bodies.len()],
+            time: 0,
+            numbers,
+            bodies,
+            callees,
+            uses,
+        }
+    }
+
+    /// `body` and every body it may run, nearest first. Without `unknown`, a
+    /// call of a function value leads nowhere. `body` is a root, or runs or is
+    /// run by another.
+    fn from(&mut self, body: Body, unknown: bool) -> Vec<u32> {
+        self.time += 1;
+        let start = self.numbers[&body];
+        self.reached[start as usize] = self.time;
+        let mut found = vec![start];
+        let mut next = 0;
+        while let Some(&body) = found.get(next) {
+            for &callee in &self.callees[body as usize] {
+                if self.reached[callee as usize] != self.time
+                    && (unknown || self.bodies[callee as usize].is_some())
+                {
+                    self.reached[callee as usize] = self.time;
+                    found.push(callee);
+                }
+            }
+            next += 1;
+        }
+        found
+    }
+
+    fn named(&self, found: &[u32]) -> Vec<Body> {
+        found
+            .iter()
+            .map(|&body| self.bodies[body as usize])
+            .collect()
+    }
+
+    /// The values that `found` read from outside.
+    fn captures(&self, found: &[u32]) -> Captured {
+        found
+            .iter()
+            .filter_map(|&body| self.flow.uses.get(&self.bodies[body as usize]))
+            .flatten()
+            .cloned()
+            .collect()
+    }
+
+    /// Whether a variable is one that `root` declares itself, or one of a
+    /// function that the last call of [`Runs::from`] reached, which each call
+    /// makes anew. Code around the root is never such a function, even when
+    /// the root runs it again.
+    fn is_own(&self, declared: Option<(Body, Option<u32>)>, root: Body) -> bool {
+        declared.is_some_and(|(declared, number)| {
+            self.flow.written_inside(declared, root)
+                || (number.is_some_and(|number| self.reached[number as usize] == self.time)
+                    && declared.is_some()
+                    && !self.flow.written_inside(root, declared))
+        })
+    }
+}
+
 #[derive(Clone)]
 struct Written {
     at: Span,
@@ -230,7 +369,7 @@ struct Node {
     /// A task writes it.
     task_written: Option<Written>,
     /// The HTTP routes that share it.
-    routes: Vec<u32>,
+    routes: Routes,
 }
 
 #[derive(Default)]
@@ -309,11 +448,8 @@ impl Graph {
             let reader = self.nodes[right].read_on_thread.take();
             let task_written = self.nodes[right].task_written.take();
             self.nodes[left].in_task |= self.nodes[right].in_task;
-            for route in std::mem::take(&mut self.nodes[right].routes) {
-                if !self.nodes[left].routes.contains(&route) {
-                    self.nodes[left].routes.push(route);
-                }
-            }
+            let routes = std::mem::take(&mut self.nodes[right].routes);
+            self.nodes[left].routes.add_all(&routes);
             self.nodes[right].parent = left;
             if self.nodes[left].read_on_thread.is_none() {
                 self.nodes[left].read_on_thread = reader;
@@ -385,6 +521,16 @@ impl Graph {
         }
     }
 
+    /// Whether [`Graph::reach_from_task`] has nothing left to do.
+    fn is_in_task(&mut self, id: usize) -> bool {
+        let id = self.find(id);
+        let Some(inner) = self.nodes[id].inner else {
+            return false;
+        };
+        let inner = self.find(inner);
+        self.nodes[id].in_task && self.nodes[inner].in_task
+    }
+
     fn write_from_task(&mut self, id: usize, written: &Written) {
         let id = self.find(id);
         if self.improves(written, self.nodes[id].task_written.as_ref()) {
@@ -405,8 +551,9 @@ impl Graph {
         if let Some(written) = self.nodes[from].task_written.clone() {
             self.write_from_task(to, &written);
         }
-        for route in self.nodes[from].routes.clone() {
-            self.share_with_route(to, route);
+        if !self.nodes[from].routes.is_empty() {
+            let routes = self.nodes[from].routes.clone();
+            self.share_with_routes(to, &routes);
         }
     }
 
@@ -1066,22 +1213,6 @@ impl<'a, 'p> Walk<'a, 'p> {
         }
         self.runs(Some(at));
         self.enter(at, inside);
-    }
-
-    /// Whether `body` is `outer` or is written inside it. The file body, as a
-    /// task, stands for code nobody can name, so only its own variables are
-    /// inside it.
-    fn written_inside(&self, mut body: Body, outer: Body) -> bool {
-        if outer.is_none() {
-            return body.is_none();
-        }
-        while let Some(span) = body {
-            if body == outer {
-                return true;
-            }
-            body = self.flow.parents.get(&span).copied().flatten();
-        }
-        false
     }
 
     fn task_source(&mut self, body: Body, at: Span, outlives: bool) {
@@ -2406,31 +2537,6 @@ impl<'a, 'p> Walk<'a, 'p> {
         self.body = outer_body;
     }
 
-    /// `body` and every body it may run.
-    fn reachable(&self, body: Body) -> Vec<Body> {
-        let mut found = vec![body];
-        let mut seen: HashSet<Body> = found.iter().copied().collect();
-        let mut next = 0;
-        while next < found.len() {
-            for &callee in self.flow.calls.get(&found[next]).into_iter().flatten() {
-                if seen.insert(callee) {
-                    found.push(callee);
-                }
-            }
-            next += 1;
-        }
-        found
-    }
-
-    /// The values `body` reads from outside, its callees' included.
-    fn captures(&self, body: &[Body]) -> Vec<(usize, Arc<str>)> {
-        body.iter()
-            .filter_map(|body| self.flow.uses.get(body))
-            .flatten()
-            .cloned()
-            .collect()
-    }
-
     /// Marks what tasks reach and write, and what threads read. Calls carry
     /// the marks to the caller's values in the next round.
     fn mark_sharing(&mut self) {
@@ -2453,30 +2559,32 @@ impl<'a, 'p> Walk<'a, 'p> {
         if !outliving.is_empty() {
             outliving.push(None);
         }
+        let flow = std::mem::take(&mut self.flow);
+        let mut runs = Runs::of(&flow);
+        // What no task has reached yet.
+        let mut waiting = runs.uses.clone();
         let mut in_tasks = Vec::new();
         let mut seen = HashSet::new();
         for task in tasks {
-            let bodies = self.reachable(task);
-            // A task reaches every variable it reads that is not its own: one
-            // it declares itself, or one of a function it calls, which each
-            // call makes anew. Code around the task is never such a function,
-            // even when the task runs it again.
-            let reached: HashSet<Body> = bodies.iter().copied().collect();
+            let bodies = runs.from(task, true);
+            // A task reaches every variable it reads that is not its own.
             for &body in &bodies {
-                for (node, _) in self.captures(&[body]) {
-                    let own = self.flow.declared_by.get(&node).is_some_and(|&declared| {
-                        self.written_inside(declared, task)
-                            || (body != task
-                                && reached.contains(&declared)
-                                && declared.is_some()
-                                && !self.written_inside(task, declared))
-                    });
+                let number = body as usize;
+                waiting[number].retain(|&(node, declared)| {
+                    if self.graph.is_in_task(node) {
+                        return false;
+                    }
+                    let own = match runs.bodies[number] == task {
+                        true => declared.is_some_and(|(body, _)| flow.written_inside(body, task)),
+                        false => runs.is_own(declared, task),
+                    };
                     if !own {
                         self.graph.reach_from_task(node);
                     }
-                }
+                    own
+                });
             }
-            for body in bodies {
+            for body in runs.named(&bodies) {
                 if seen.insert(body) {
                     in_tasks.push(body);
                 }
@@ -2486,16 +2594,18 @@ impl<'a, 'p> Walk<'a, 'p> {
         // launcher and everything after it: every write counts.
         let beside: HashSet<Body> = outliving
             .into_iter()
-            .flat_map(|task| self.reachable(task))
+            .flat_map(|task| {
+                let bodies = runs.from(task, true);
+                runs.named(&bodies)
+            })
             .collect();
         let beside_launcher = !beside.is_empty()
-            && self.flow.roots.iter().any(|root| {
+            && flow.roots.iter().any(|root| {
                 matches!(root.0, Root::Region(_)) && (root.1.is_none() || beside.contains(&root.1))
             });
         let mut writing = in_tasks;
         if beside_launcher {
-            let mut rest: Vec<Body> = self
-                .flow
+            let mut rest: Vec<Body> = flow
                 .writes
                 .keys()
                 .copied()
@@ -2505,26 +2615,27 @@ impl<'a, 'p> Walk<'a, 'p> {
             writing.extend(rest);
         }
         for body in &writing {
-            for (node, written) in self.flow.writes.get(body).cloned().unwrap_or_default() {
-                self.graph.write_from_task(node, &written);
+            for (node, written) in flow.writes.get(body).into_iter().flatten() {
+                self.graph.write_from_task(*node, written);
             }
         }
         let skipped: HashSet<usize> = {
-            let nodes = self.flow.transferred.clone();
-            nodes.into_iter().map(|n| self.graph.find(n)).collect()
+            let nodes = flow.transferred.iter();
+            nodes.map(|&n| self.graph.find(n)).collect()
         };
-        for (root, body, inputs, at) in self.flow.roots.clone() {
+        for (root, body, inputs, at) in flow.roots.iter().cloned() {
             let Root::Region(region) = root else {
                 continue;
             };
-            let bodies = self.reachable(body);
-            for (node, name) in self.captures(&bodies).into_iter().chain(inputs) {
+            let bodies = runs.from(body, true);
+            for (node, name) in runs.captures(&bodies).into_iter().chain(inputs) {
                 if !skipped.contains(&self.graph.find(node)) {
                     self.graph
                         .read_on_thread(node, &Reader { name, region, at });
                 }
             }
         }
+        self.flow = flow;
         if seen.contains(&None) && self.thread_in_function_value.is_none() {
             self.thread_in_function_value = self.thread_on_received();
             // The calls already walked in this round did not know it.
@@ -2553,28 +2664,31 @@ impl<'a, 'p> Walk<'a, 'p> {
     /// Writes made inside a region to what it captures.
     fn writes_in_regions(&mut self) -> Vec<(Written, Reader)> {
         let mut found = Vec::new();
-        for (root, body, inputs, at) in self.flow.roots.clone() {
+        let flow = std::mem::take(&mut self.flow);
+        let mut runs = Runs::of(&flow);
+        for (root, body, inputs, at) in flow.roots.iter().cloned() {
             let Root::Region(region) = root else {
                 continue;
             };
-            let bodies = self.reachable(body);
+            let bodies = runs.from(body, true);
             let mut reach = HashMap::new();
-            for (node, name) in self.captures(&bodies).into_iter().chain(inputs) {
+            for (node, name) in runs.captures(&bodies).into_iter().chain(inputs) {
                 let inner = self.graph.inner(node);
                 for class in [self.graph.find(node), self.graph.find(inner)] {
                     reach.entry(class).or_insert_with(|| name.clone());
                 }
             }
-            for body in bodies {
-                for (node, written) in self.flow.writes.get(&body).cloned().unwrap_or_default() {
-                    let class = self.graph.find(node);
+            for body in runs.named(&bodies) {
+                for (node, written) in flow.writes.get(&body).into_iter().flatten() {
+                    let class = self.graph.find(*node);
                     if let Some(name) = reach.get(&class) {
                         let name = name.clone();
-                        found.push((written, Reader { name, region, at }));
+                        found.push((written.clone(), Reader { name, region, at }));
                     }
                 }
             }
         }
+        self.flow = flow;
         found
     }
 }
