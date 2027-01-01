@@ -1,0 +1,67 @@
+import { stdout } from std.io;
+
+// An explicit conversion to an integer type that cannot hold the value throws
+// `ArithmeticOverflowError`; it never keeps only the low bits.
+fn to_int8(value: Int32): String {
+    try {
+        return Int8(value).to_string();
+    } catch ArithmeticOverflowError(e) {
+        return e.message();
+    }
+}
+
+fn to_uint8(value: Int32): String {
+    try {
+        return (value as UInt8).to_string();
+    } catch ArithmeticOverflowError(e) {
+        return e.message();
+    }
+}
+
+fn to_int32(value: Int64): String {
+    try {
+        return Int32(value).to_string();
+    } catch ArithmeticOverflowError(e) {
+        return e.message();
+    }
+}
+
+fn to_int64(value: UInt64): String {
+    try {
+        return Int64(value).to_string();
+    } catch ArithmeticOverflowError(e) {
+        return e.message();
+    }
+}
+
+fn to_uint128(value: Int128): String {
+    try {
+        return UInt128(value).to_string();
+    } catch ArithmeticOverflowError(e) {
+        return e.message();
+    }
+}
+
+fn main(): Void {
+    for value in [-129, -128, -1, 127, 128, 300] { stdout.println(value, to_int8(value)); }
+    for value in [-1, 0, 255, 256] { stdout.println(value, to_uint8(value)); }
+    stdout.println(to_int32(5000000000), to_int32(-2147483648));
+    stdout.println(to_int32(2147483648), to_int32(-2147483649));
+    stdout.println(to_int64(9223372036854775807));
+    stdout.println(to_int64(9223372036854775808));
+    stdout.println(to_uint128(-1), to_uint128(7));
+    try {
+        stdout.println(Int8(300));
+    } catch ArithmeticOverflowError(e) {
+        stdout.println(e.message());
+    }
+    try {
+        stdout.println(UInt8(-1));
+    } catch ArithmeticOverflowError(e) {
+        stdout.println(e.message());
+    }
+    // Wider types hold every value.
+    stdout.println(Int64(Int8(-5)), Int16(UInt8(200)), UInt64(UInt32(7)));
+}
+
+main();
