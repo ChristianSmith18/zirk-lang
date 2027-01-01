@@ -485,9 +485,14 @@ fn unique_publish_directory() -> Result<PathBuf, ProjectError> {
         .as_nanos();
     let path = std::env::temp_dir().join(format!("zirk-publish-{}-{nonce}", std::process::id()));
     // It will hold unpublished sources and a copy of the registry.
-    let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    let builder = {
+        let mut builder = fs::DirBuilder::new();
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        builder
+    };
+    #[cfg(not(unix))]
+    let builder = fs::DirBuilder::new();
     builder.create(&path).map_err(|error| {
         ProjectError(format!("could not create publication workspace: {error}"))
     })?;

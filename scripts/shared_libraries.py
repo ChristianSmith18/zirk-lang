@@ -9,7 +9,11 @@ On a file system that clones files (APFS, Btrfs, XFS) the copies take no space
 and no time. Cargo still checks every one of them and compiles again any that
 does not fit, so a stale store costs time and never a wrong result.
 
-The crates of this repository are never kept. The stores together stay under
+Two builds of a library do not fit each other's dependents, even under the same
+name, and Cargo does not notice. So a store holds libraries of one origin: only
+a target directory whose libraries are those of the store adds to it.
+
+The crates of this repository, vendored ones included, are never kept. The stores together stay under
 ZIRK_LIBRARIES_LIMIT_GB (default 4; 0 turns this off): the ones unused for
 longest go first.
 """
@@ -26,6 +30,7 @@ from pathlib import Path
 
 PROFILE = "debug"  # Release builds are rare, and theirs are several times larger.
 PARTS = ("deps", "build", ".fingerprint")
+COMPILED = {".rlib", ".rmeta", ".dylib", ".so", ".dll"}
 UNIT = re.compile(r"^(?P<name>.+)-(?P<hash>[0-9a-f]{16})(\..*)?$")
 
 
@@ -45,7 +50,8 @@ def store_of(state, worktree):
         ["rustc", "-vV"], cwd=worktree, check=True, capture_output=True, text=True
     ).stdout
     key = hashlib.sha256((worktree / "Cargo.lock").read_bytes())
-    key.update("\0".join([rustc, *profiles]).encode())
+    # The first word changes when the older stores must not be used any more.
+    key.update("\0".join(["one origin", rustc, *profiles]).encode())
     return state / f"libraries-{key.hexdigest()[:16]}"
 
 
@@ -55,7 +61,8 @@ def own_names(worktree):
         ["cargo", "metadata", "--no-deps", "--format-version", "1"],
         cwd=worktree, check=True, capture_output=True, text=True,
     ).stdout
-    names = set()
+    # Cargo takes their sources as changed in every worktree.
+    names = {path.parent.name for path in worktree.glob("vendor/*/Cargo.toml")}
     for package in json.loads(metadata)["packages"]:
         names |= {package["name"], *(target["name"] for target in package["targets"])}
     return names | {name.replace("-", "_") for name in names}
@@ -92,6 +99,17 @@ def provide(state, worktree, target):
     return sum(1 for _ in (store / ".fingerprint").iterdir())
 
 
+def same_origin(store, built):
+    """Whether the compiled libraries that both have are the same files."""
+    for kept in (store / "deps").iterdir():
+        other = built / "deps" / kept.name
+        if kept.suffix in COMPILED and other.exists():
+            ours, theirs = kept.stat(), other.stat()
+            if (ours.st_mtime_ns, ours.st_size) != (theirs.st_mtime_ns, theirs.st_size):
+                return False
+    return True
+
+
 def collect(state, worktree, target):
     """Adds the libraries the store lacks, after a successful build."""
     built = target / PROFILE
@@ -106,7 +124,7 @@ def collect(state, worktree, target):
         match = UNIT.match(path.name)
         if match and match["name"] not in own and path.name not in have:
             new.add(match["hash"])
-    if not new:
+    if not new or (have and not same_origin(store, built)):
         return 0
     # The fingerprints go last: without one, Cargo takes no notice of a file.
     for part in PARTS:
