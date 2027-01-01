@@ -9916,6 +9916,33 @@ fn valid_match_with_closes_on_early_return() {
 }
 
 #[test]
+fn what_the_body_of_a_grouped_match_learns_does_not_hold_in_its_error() {
+    let source = |body: &str, error: &str, after: &str| {
+        format!(
+            "{OPEN_ERROR}
+             {FAKE_FILE}
+             class P {{ construct() {{}} hi(): Void {{}} }}
+             fn f(x: P?): Void {{
+                 loop {{
+                     match open(\"a.txt\") with one, open(\"b.txt\") with two {{ {body} }}
+                     error {{ problem => {{ {error} }} }}
+                     {after}
+                 }}
+             }}
+             fn main(): Void {{ }}"
+        )
+    };
+    let guard = "if x == null { break; }";
+    accepted(&source(&format!("{guard} x.hi();"), "", ""));
+    accepted(&source(guard, "break;", "x.hi();"));
+    accepted(&source(guard, guard, "x.hi();"));
+    for (body, error, after) in [(guard, "x.hi();", ""), (guard, "", "x.hi();")] {
+        let output = rejected(&source(body, error, after));
+        assert!(output.contains("may be absent"), "{output}");
+    }
+}
+
+#[test]
 fn invalid_class_does_not_implement_resource() {
     let output = rejected(
         "class OpenError implements Error {

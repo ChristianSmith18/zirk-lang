@@ -384,7 +384,7 @@ fn finish(
     }
     // A program that changes while it runs is never approved as a file, and its
     // start must not change with its code.
-    let hashed = (product != Product::Objects).then_some(inputs.as_slice());
+    let hashed = (product != Product::Objects).then_some((inputs.as_slice(), sources));
     let list = declared_permissions(module_roots, project.as_ref(), hashed);
     let encoded = list.and_then(|list| {
         let encoded = list.as_ref().map(crate::program_approvals::embedded);
@@ -679,7 +679,7 @@ fn finish(
 fn declared_permissions(
     roots: &crate::modules::ModuleRoots,
     project: Option<&crate::modules::ProjectContext>,
-    inputs: Option<&[crate::reuse::Input]>,
+    inputs: Option<(&[crate::reuse::Input], &zirk_diagnostics::SourceMap)>,
 ) -> Result<Option<zirk_runtime_core::program_permissions::ProgramList>, String> {
     use crate::project::{discover, read_manifest};
     use zirk_runtime_core::permission_grant::{APPLICATION_REQUESTER, DeclaredPermission};
@@ -772,12 +772,18 @@ fn application_hash(
     project: &crate::modules::ProjectContext,
     roots: &crate::modules::ModuleRoots,
     manifests: &[(String, crate::project::ProjectManifest)],
-    inputs: &[crate::reuse::Input],
+    (inputs, sources): (&[crate::reuse::Input], &zirk_diagnostics::SourceMap),
 ) -> String {
     use crate::project::ProjectManifest;
 
     let real = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
     let root = real(&project.root);
+    // What runs as the application, wherever it is.
+    let own: std::collections::BTreeSet<PathBuf> = (sources.files())
+        .filter_map(|(_, file)| file.identity())
+        .filter(|identity| identity.package == "local")
+        .map(|identity| real(Path::new(&identity.written_path)))
+        .collect();
     // What `package_integrity_hash` reads.
     let covers = |root: &Path, manifest: &ProjectManifest, path: &Path| {
         path == root.join(".zkinit")
@@ -796,7 +802,8 @@ fn application_hash(
         .collect();
     let of_a_package = |path: &Path| {
         // What both could call theirs counts for both.
-        !covers(&root, &project.manifest, path)
+        !own.contains(path)
+            && !covers(&root, &project.manifest, path)
             && packages.iter().any(|(root, manifest, verified)| {
                 *verified && path.starts_with(root) || covers(root, manifest, path)
             })

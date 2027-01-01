@@ -1293,3 +1293,71 @@ fn everything_is_allowed_only_in_the_run_that_says_so() {
     let text = output(shop.zirk(&["build", ".", "--allow-all"]));
     assert!(text.contains("only for `zirk run`"), "{text}");
 }
+
+/// A file that runs as the application is in its hash, also when it is between
+/// the files of a package.
+#[test]
+fn what_runs_as_the_application_is_in_its_hash() {
+    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("streams_parts");
+    let _ = std::fs::remove_dir_all(&root);
+    let tool = root.join("vendor/tool");
+    for folder in [&root.join("src"), &tool.join("src/inner")] {
+        std::fs::create_dir_all(folder).unwrap();
+    }
+    let beside = tool.join("src/beside.zrk");
+    for (path, text) in [
+        (
+            root.join(".zkinit"),
+            "project { name: \"parts\"; version: \"0.1.0\"; type: application; }\n\
+             dependencies { tool: { from: \"path:vendor/tool\"; } }\n\
+             requires { environment.read: \"ZIRK_NAMED_A\"; }\n",
+        ),
+        (
+            root.join("src/main.zrk"),
+            "import { two } from tool;\nimport { one } from \"../vendor/tool/src/beside\";\n\
+             import { stdout } from std.io;\n\
+             fn main(): Void { stdout.println(one() + two()); }\n",
+        ),
+        (
+            tool.join(".zkinit"),
+            "project { name: \"tool\"; version: \"0.1.0\"; type: package; \
+             entry: \"src/inner/package.zrk\"; }\n",
+        ),
+        (
+            tool.join("src/inner/package.zrk"),
+            "share fn two(): Int32 { return 2; }\n",
+        ),
+        (beside.clone(), "share fn one(): Int32 { return 1; }\n"),
+    ] {
+        std::fs::write(path, text).unwrap();
+    }
+    let zirk = |command: &str| {
+        let output = Command::new(env!("CARGO_BIN_EXE_zirk"))
+            .arg(command)
+            .current_dir(&root)
+            .env("HOME", root.join("home"))
+            .output()
+            .unwrap();
+        let errors = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert!(output.status.success(), "{errors}");
+    };
+    let parts = || {
+        zirk("install");
+        zirk("build");
+        let program = std::fs::read(root.join("build/parts")).unwrap();
+        let text = String::from_utf8_lossy(&program).into_owned();
+        let list = text.split("zirk-permission-list-v1:").nth(1).unwrap();
+        let (_, parts) = list.split_once("\"parts\"").unwrap();
+        let (local, tool) = parts.split_once("\"tool\"").unwrap();
+        let hash = |part: &str| {
+            let (_, hash) = part.split_once("sha256:").unwrap();
+            hash[..64].to_owned()
+        };
+        (hash(local), hash(tool))
+    };
+    let before = parts();
+    std::fs::write(&beside, "share fn one(): Int32 { return 3; }\n").unwrap();
+    let after = parts();
+    assert_ne!(before.0, after.0, "the application");
+    assert_ne!(before.1, after.1, "the package");
+}
