@@ -324,7 +324,8 @@ fn load_standalone(
 /// Loads one bundled package and what it imports, without a program of the
 /// user's: `zirk api std.path`.
 pub fn load_bundled_package(package: &str, sink: &mut DiagnosticSink) -> Option<Crate> {
-    let relative = format!("{}/package.zrk", package.strip_prefix("std.")?);
+    let package = package.strip_prefix("std.")?;
+    let relative = format!("{package}/package.zrk");
     bundled::source(&relative)?;
     let overlay = HashMap::new();
     let local_root = absolute_normalize(Path::new("."));
@@ -342,6 +343,9 @@ pub fn load_bundled_package(package: &str, sink: &mut DiagnosticSink) -> Option<
         sink,
     };
     loader.load_bundled(&relative, None)?;
+    for separate in bundled::separate_modules(package) {
+        loader.load_bundled(separate, None)?;
+    }
     loader.load_collection_pipeline()?;
     Some(Crate {
         sources: loader.sources,
