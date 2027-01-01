@@ -137,12 +137,14 @@ share class NewItem implements JSONCodec<NewItem> {
     @Length(2) public mut tag: String = "none";
     construct(name: String) { this.name = name; }
 }
+share class Draft { @Length(3) name: String; amount: Int32 = 1; note: String?; }
 @Controller("/items") share class Items implements Controlled {
     construct() {}
     @Guards(KeyGuard) @Get("/guarded/:id") guarded(@Path("id") id: Int32): String { return "item " + id.to_string(); }
     @Wrap(Marker) @Guards(KeyGuard) @Get("/marked") marked(): String { return "plain"; }
     @Wrap(Marker) @Get("/number/:id") number(@Path("id") id: Int32): String { return id.to_string(); }
     @Get("/new") create(@Body() item: NewItem): String { return item.name + " " + item.tag; }
+    @Get("/draft") draft(@Body() item: Draft): String { return item.name + " " + item.amount.to_string() + " " + (item.note ?? "-"); }
 }
 @Controller("/hidden") share class Hidden implements Controlled { construct() {} @Get("/") show(): String { return "hidden"; } }
 @Module([], [], [Keys, KeyGuard], [KeyGuard]) share class KeysModule implements Controlled { construct() {} }
@@ -300,6 +302,15 @@ fn a_module_serves_guarded_routes_and_checks_the_body() {
         ("/items/new", "", r#"{"name":"a"}"#),
         // A field with a default obeys its rule too.
         ("/items/new", "", r#"{"name":"lamp","tag":"x"}"#),
+        // A class with fields alone is enough to read a body.
+        ("/items/draft", "", r#"{"name":"lamp"}"#),
+        (
+            "/items/draft",
+            "",
+            r#"{"name":"lamp","amount":4,"note":"new"}"#,
+        ),
+        ("/items/draft", "", r#"{"name":"a"}"#),
+        ("/items/draft", "", r#"{"amount":4}"#),
         ("/hidden/", "", ""),
     ];
     let (printed, answers) = serve("guards", APPLICATION, &requests);
@@ -329,11 +340,15 @@ fn a_module_serves_guarded_routes_and_checks_the_body() {
         (200, "lamp none"),
         (400, "Invalid JSON request body"),
         (400, "Invalid JSON request body"),
+        (200, "lamp 1 -"),
+        (200, "lamp 4 new"),
+        (400, "Invalid JSON request body"),
+        (400, "Invalid JSON request body"),
     ];
     for ((answer, expected), request) in answers.iter().zip(expected).zip(requests) {
         assert_eq!((answer.0, answer.1.as_str()), expected, "{request:?}");
     }
-    assert_eq!(answers[11].0, 404, "no module reaches `Hidden`");
+    assert_eq!(answers[15].0, 404, "no module reaches `Hidden`");
 }
 
 #[test]

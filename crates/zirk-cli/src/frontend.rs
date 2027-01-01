@@ -1208,6 +1208,8 @@ fn check_generated_component_templates(
     }
     program.imports.extend(generated.imports);
     program.functions.extend(generated.functions);
+    program.json_requests.extend(generated.json_requests);
+    program.named_calls.extend(generated.named_calls);
     let mut generated_diagnostics = DiagnosticSink::new();
     let checked = match cancellation {
         Some(cancellation) => zirk_sema::check_with_globals_cancellable(
@@ -1239,7 +1241,7 @@ fn check_generated_component_templates(
         }
         sink.emit(diagnostic);
     }
-    (!sink.has_errors()).then_some((checked, template_maps))
+    (!sink.has_errors()).then(|| (adopt_expansion(program, checked), template_maps))
 }
 
 fn normalize_component_path(path: &Path) -> Result<String, ()> {
@@ -1841,6 +1843,8 @@ fn check_generated_persistence_mappings(
     program.imports.extend(generated.imports);
     program.classes.extend(generated.classes);
     program.functions.extend(generated.functions);
+    program.json_requests.extend(generated.json_requests);
+    program.named_calls.extend(generated.named_calls);
     let mut generated_diagnostics = DiagnosticSink::new();
     let checked = match cancellation {
         Some(cancellation) => zirk_sema::check_with_globals_cancellable(
@@ -1877,7 +1881,7 @@ fn check_generated_persistence_mappings(
         }
         sink.emit(diagnostic);
     }
-    (!sink.has_errors()).then_some((checked, maps))
+    (!sink.has_errors()).then(|| (adopt_expansion(program, checked), maps))
 }
 
 fn persistence_codec_type(codec: &str) -> Option<&'static str> {
@@ -2233,6 +2237,8 @@ fn check_generated_provider_factories(
     }
     program.imports.extend(generated.imports);
     program.classes.extend(generated.classes);
+    program.json_requests.extend(generated.json_requests);
+    program.named_calls.extend(generated.named_calls);
     let module_routes = module_routes_placeholder(program, sources).map(|function| function.span);
     for mut generated_function in generated.functions {
         if let Some(index) = program.functions.iter().position(|function| {
@@ -2294,7 +2300,7 @@ fn check_generated_provider_factories(
         }
         sink.emit(diagnostic);
     }
-    (!sink.has_errors()).then_some(checked)
+    (!sink.has_errors()).then(|| adopt_expansion(program, checked))
 }
 
 /// Writes the statement that builds one provider of a scope. When it can fail,
@@ -3183,7 +3189,21 @@ fn install_framework_route_factory_placeholder(
     }
     program.imports.extend(generated.imports);
     program.functions.extend(generated.functions);
+    program.json_requests.extend(generated.json_requests);
+    program.named_calls.extend(generated.named_calls);
     true
+}
+
+/// Keeps what the check added for the generated code, such as the function that
+/// reads a data class which only that code asks for.
+fn adopt_expansion(
+    program: &mut zirk_ast::Program,
+    mut checked: zirk_sema::CheckedProgram,
+) -> zirk_sema::CheckedProgram {
+    if let Some(expanded) = checked.expanded_program.take() {
+        *program = expanded;
+    }
+    checked
 }
 
 pub(crate) fn is_framework_route_placeholder(
@@ -3354,6 +3374,8 @@ fn merge(loaded: &mut crate::modules::Crate, sink: &mut DiagnosticSink) -> zirk_
         functions: Vec::new(),
         decorator_declarations: Vec::new(),
         decorator_syntax_spans: Vec::new(),
+        json_requests: Vec::new(),
+        named_calls: Vec::new(),
         type_aliases: Vec::new(),
         externs: Vec::new(),
         body: Vec::new(),
@@ -3385,6 +3407,12 @@ fn merge(loaded: &mut crate::modules::Crate, sink: &mut DiagnosticSink) -> zirk_
         program
             .decorator_syntax_spans
             .extend(unit.program.decorator_syntax_spans.iter().copied());
+        program
+            .json_requests
+            .extend(unit.program.json_requests.iter().cloned());
+        program
+            .named_calls
+            .extend(unit.program.named_calls.iter().cloned());
         program
             .type_aliases
             .extend(unit.program.type_aliases.iter().cloned());

@@ -1,0 +1,10 @@
+lamp 2.5 Arica 7 0 - 1
+lamp 2.5 Iquique 8 1 new 9
+JSON value does not match the declared `Item` fields
+@Min requires `name` to have at least 3 graphemes
+lamp 2
+@Min requires `name` to have at least 3 graphemes
+desk
+{"item":{"name":"desk","price":1.5,"city":{"name":"Arica","code":7},"others":[],"note":null,"amount":1}}
+[] 4
+{"name":"full","amount":4}

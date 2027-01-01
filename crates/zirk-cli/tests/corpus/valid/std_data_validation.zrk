@@ -1,0 +1,125 @@
+import { ValidationError, ValidationIssue } from std.data;
+import { JSON, JSONCodec, JsonConversionError } from std.json;
+import { stdout } from std.io;
+
+fn dec Length(minimum: Int32, maximum: Int32) {
+    attribute(target) {
+        match target.transform {
+            Augment(builder) => {
+                builder.require_min_length(minimum);
+                builder.require_max_length(maximum);
+            }
+            _ => { }
+        }
+    }
+}
+
+fn dec Min(minimum: Int32) {
+    attribute(target) {
+        match target.transform {
+            Augment(builder) => { builder.require_at_least(minimum); }
+            _ => { }
+        }
+    }
+}
+
+class City {
+    @Length(2, 20)
+    name: String;
+}
+
+class Account {
+    @Length(3, 10)
+    name: String;
+    @Length(12, 40)
+    password: String;
+    city: City;
+    cities: List<City> = [];
+    byCode: Map<String, City> = Map();
+    @Min(1)
+    level: Int32 = 1;
+}
+
+class Product {
+    construct(
+        @Length(3, 10) public mut name: String,
+        @Min(1) public mut count: Int32,
+        public city: City? = null,
+    ) { }
+}
+
+// A constructor that does more: without its object, only what was read before
+// it is known.
+class Checked implements JSONCodec<Checked> {
+    @Length(3, 10)
+    name: String;
+    construct(name: String) { this.name = name; }
+}
+
+class Holder {
+    first: City;
+    second: Checked;
+    third: City;
+}
+
+fn show(issues: List<ValidationIssue>): Void {
+    for issue in issues {
+        stdout.println("  " + issue.path + " | " + issue.rule + " | " + issue.message);
+    }
+}
+
+fn create(name: String, count: Int32): Void {
+    try { stdout.println(Product(name, count).name); }
+    catch ValidationError(error) { show(error.issues()); }
+}
+
+fn account(text: String): Void {
+    try { stdout.println(Account.decode_json(JSON.parse(text)).name); }
+    catch JsonConversionError(error) { stdout.println(error.message()); }
+}
+
+fn product(text: String): Void {
+    try { stdout.println(Product.decode_json(JSON.parse(text)).name); }
+    catch JsonConversionError(error) { stdout.println(error.message()); }
+}
+
+fn holder(text: String): Void {
+    try { stdout.println(Holder.decode_json(JSON.parse(text)).second.name); }
+    catch JsonConversionError(error) { stdout.println(error.message()); }
+}
+
+fn rename(name: String): Void {
+    try {
+        mut product: Product = Product("lamp", 1);
+        try { product.name = name; }
+        catch ValidationError(error) { show(error.issues()); }
+        stdout.println(product.name);
+    }
+    catch ValidationError(error) { stdout.println("not created"); }
+}
+
+fn main(): Void {
+    create("lamp", 1);
+    create("la", 0);
+    // The error that rules had before still receives them.
+    try { _ = Product("la", 0); }
+    catch InvalidArgumentError(error) { stdout.println(error.message()); }
+
+    rename("desk");
+    rename("a");
+
+    account(
+        "\{\"name\":\"Ana Maria\",\"password\":\"long enough!\",\"city\":\{\"name\":\"Lota\"\}\}",
+    );
+    account(
+        "\{\"name\":\"A\",\"password\":\"secret\",\"city\":\{\"name\":\"L\"\},\"cities\":[\{\"name\":\"Lota\"\},\{\"name\":\"T\"\}],\"byCode\":[[\"x\",\{\"name\":\"U\"\}]],\"level\":0\}",
+    );
+    account("\{\"name\":\"Ana Maria\"\}");
+    product("\{\"name\":\"lamp\",\"count\":2\}");
+    product("\{\"name\":\"la\",\"count\":0,\"city\":\{\"name\":\"L\"\}\}");
+    holder(
+        "\{\"first\":\{\"name\":\"L\"\},\"second\":\{\"name\":\"la\"\},\"third\":\{\"name\":\"L\"\}\}",
+    );
+}
+
+main();

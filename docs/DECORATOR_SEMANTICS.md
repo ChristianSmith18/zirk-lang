@@ -122,6 +122,13 @@ Zirk 1.x has exactly five decorator targets:
 | `method` | Concrete methods and bodyless abstract-class/contract/trait signatures | A bodyless signature can be inspected but not wrapped. |
 | `parameter` | Function, method, lambda, and initialization parameters | This expresses initialization injection and parameter binding. |
 
+A `construct` parameter that declares a field, such as `public name: String`,
+is both a `parameter` and an `attribute`. A decorator applied to it runs its
+`parameter` target and its `attribute` target, in that order, or the only one
+it has. A rule from the `attribute` target, such as
+`builder.require_min_length`, guards the field at the end of the constructor
+and at later assignments.
+
 There are no `module`, `abstract_class`, `contract`, `trait`, `enum`, `enum_case`, `property`, `accessor`, or `construct` targets. The removed `record` and `interface` declarations are not decorator targets either. Meaningful member behavior uses the five targets. Class decorators may generate typed factories.
 
 ## 4. Expansion phases

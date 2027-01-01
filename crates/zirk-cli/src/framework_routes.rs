@@ -2087,7 +2087,7 @@ fn push_json_class(
             return Err((
                 format!("has type `{type_name}`, {cause}"),
                 format!(
-                    "declare `share class {type_name} implements JSONCodec<{type_name}>`, or one codec class without constructor parameters"
+                    "declare `share class {type_name}` with public fields and no constructor, or write its `JSONCodec<{type_name}>`"
                 ),
             ));
         }
@@ -2115,7 +2115,7 @@ fn push_json_class(
 
 /// How a JSON body becomes a value of a class.
 pub(crate) enum BodyCodec<'a> {
-    /// The class asked for a generated codec.
+    /// The class asked for a generated codec, or is only data.
     Generated,
     /// Another class implements `JSONCodec` for it by hand.
     Declared(&'a zirk_sema::ClassType),
@@ -2156,6 +2156,9 @@ pub(crate) fn body_codec<'a>(
         return Err("which is neither `Int32` nor a class of the program");
     };
     let implementing = json_codecs(checked, sources, type_name);
+    if implementing.is_empty() && checked.data_classes.contains(type_name) {
+        return Ok(BodyCodec::Generated);
+    }
     if own.method("decode_json").is_some()
         && implementing.iter().any(|class| class.name == own.name)
     {

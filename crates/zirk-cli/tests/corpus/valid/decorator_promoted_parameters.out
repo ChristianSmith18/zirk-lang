@@ -1,0 +1,9 @@
+lamp 5
+@Length requires `name` to have at least 3 graphemes
+@Length requires `name` to have at most 10 graphemes
+@Positive requires `count` to be at least 1
+@AtMost requires `count` to be at most 99
+lamp
+@Length requires `name` to have at least 3 graphemes
+desk
+@Length requires `name` to have at least 3 graphemes

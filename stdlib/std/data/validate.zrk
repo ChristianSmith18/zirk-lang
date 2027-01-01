@@ -1,0 +1,65 @@
+// One rule that a value does not follow. It never holds the value, which may
+// be a password.
+share class ValidationIssue {
+    construct(
+        // Where the value is, such as `address.city`.
+        public inmut path: String,
+        // The decorator that asks for it, such as `Length`.
+        public inmut rule: String,
+        // What the value has to be, such as `must have at least 2 characters`.
+        public inmut message: String
+    ) { }
+
+    // Puts `path` before the path of each issue from the position `first`: the
+    // field, or the place in a list, of the object that they are about.
+    static __within(issues: List<ValidationIssue>, first: UInt64, path: String): Void {
+        mut at: UInt64 = first;
+        while at < issues.length {
+            inmut issue = issues[at];
+            inmut separator: String = issue.path.starts_with("[") ? "" : ".";
+            issues[at] = ValidationIssue(path + separator + issue.path, issue.rule, issue.message);
+            at += 1;
+        }
+    }
+}
+
+fn describe_issues(issues: List<ValidationIssue>): String {
+    mut text: String = "";
+    for issue in issues {
+        if text.length > 0 { text = text + "; "; }
+        text = text + issue.path + " " + issue.message;
+    }
+    return text;
+}
+
+// An object does not follow the rules of its class. It has every failure, in
+// the order of the fields. A `catch InvalidArgumentError` receives it too.
+share class ValidationError extends InvalidArgumentError {
+    private inmut found: List<ValidationIssue>;
+
+    construct(found: List<ValidationIssue>) { this.found = found; }
+
+    issues(): List<ValidationIssue> { return this.found; }
+
+    #override
+    message(): String { return describe_issues(this.found); }
+
+    #override
+    code(): String { return "E_VALIDATION"; }
+}
+
+// A JSON document has the fields of a class, and their values do not follow
+// its rules. A `catch JsonConversionError` receives it too.
+share class JsonValidationError extends JsonConversionError {
+    private inmut found: List<ValidationIssue>;
+
+    construct(found: List<ValidationIssue>) { this.found = found; }
+
+    issues(): List<ValidationIssue> { return this.found; }
+
+    #override
+    message(): String { return describe_issues(this.found); }
+
+    #override
+    code(): String { return "E_VALIDATION"; }
+}

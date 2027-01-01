@@ -89,6 +89,8 @@ struct Parser<'a> {
     pos: usize,
     renames: Option<&'a Renames>,
     decorator_syntax_spans: Vec<Span>,
+    json_requests: Vec<Ident>,
+    named_calls: Vec<Ident>,
     /// How many expressions and blocks enclose the one being parsed.
     depth: u32,
     /// What is left of a `>>`, `>>=` or `>=` token after [`Self::eat_gt`] has
@@ -140,6 +142,8 @@ impl<'a> Parser<'a> {
             pos: 0,
             renames: None,
             decorator_syntax_spans: Vec::new(),
+            json_requests: Vec::new(),
+            named_calls: Vec::new(),
             depth: 0,
             pending_gt: None,
             block_follows: 0,
@@ -893,6 +897,8 @@ impl<'a> Parser<'a> {
             functions,
             decorator_declarations,
             decorator_syntax_spans: self.decorator_syntax_spans,
+            json_requests: self.json_requests,
+            named_calls: self.named_calls,
             type_aliases,
             externs,
             body,
@@ -1258,6 +1264,9 @@ impl<'a> Parser<'a> {
         let body = Parser::new(self.source, &body_tokens, self.sink).parse_program();
         self.decorator_syntax_spans
             .extend(body.decorator_syntax_spans.iter().copied());
+        self.json_requests
+            .extend(body.json_requests.iter().cloned());
+        self.named_calls.extend(body.named_calls.iter().cloned());
         Some(ModuleDecl {
             name,
             shared,
@@ -6118,6 +6127,8 @@ impl<'a> Parser<'a> {
                     let mut sub = Parser::new(self.source, &sub_tokens, self.sink);
                     sub.renames = self.renames;
                     let expr = sub.parse_expr()?;
+                    self.json_requests.append(&mut sub.json_requests);
+                    self.named_calls.append(&mut sub.named_calls);
                     if !sub.at_eof() {
                         let extra = sub.peek_span();
                         self.error(
@@ -6376,6 +6387,9 @@ impl<'a> Parser<'a> {
 
         if matches!(self.peek(), TokenKind::LParen) {
             let args = self.parse_args(Some(&ident.name))?;
+            if args.iter().any(|arg| arg.name.is_some()) {
+                self.named_calls.push(ident.clone());
+            }
             let end = self.peek_span();
             self.expect(&TokenKind::RParen, "to close the argument list");
 
@@ -6479,6 +6493,11 @@ impl<'a> Parser<'a> {
                     } else {
                         self.expect_identifier("after the access operator")?
                     };
+                    if let Expr::Path(class) = &object
+                        && matches!(name.name.as_str(), "decode_json" | "encode_json")
+                    {
+                        self.json_requests.push(class.clone());
+                    }
                     object = Expr::Field(FieldExpr {
                         span: object.span().to(name.span),
                         object: Box::new(object),
@@ -6647,6 +6666,8 @@ impl<'a> Parser<'a> {
             pos: self.pos,
             renames: self.renames,
             decorator_syntax_spans: Vec::new(),
+            json_requests: Vec::new(),
+            named_calls: Vec::new(),
             depth: self.depth,
             pending_gt: None,
             block_follows: self.block_follows,

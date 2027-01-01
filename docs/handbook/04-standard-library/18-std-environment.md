@@ -293,4 +293,4 @@ changes.
 
 ---
 
-**Previous:** [← `std.system`](17-std-system.md) · **Next:** [Standard Library Indexes →](19-standard-library-indexes.md)
+**Previous:** [← `std.system`](17-std-system.md) · **Next:** [`std.data` →](18a-std-data.md)

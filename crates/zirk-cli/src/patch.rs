@@ -168,6 +168,22 @@ pub(crate) fn replace_body(program: &mut FrontendResult, path: &Path, text: &str
         return None;
     }
 
+    // A class gets a function to read it, or a constructor by name, when
+    // something asks for it. The program has the ones it was built with.
+    let names = |asked: &[zirk_ast::Ident]| {
+        (asked.iter().map(|name| name.name.clone())).collect::<std::collections::BTreeSet<_>>()
+    };
+    if names(&unit.program.json_requests) != names(&now.program.json_requests)
+        || names(&unit.program.named_calls) != names(&now.program.named_calls)
+    {
+        return None;
+    }
+    // Their places go with the body, so they are no difference.
+    let mut requests = unit.program.json_requests.clone();
+    std::mem::swap(&mut requests, &mut now.program.json_requests);
+    let mut calls = unit.program.named_calls.clone();
+    std::mem::swap(&mut calls, &mut now.program.named_calls);
+
     let nothing = || Block {
         statements: Vec::new(),
         span: place.body,
@@ -198,6 +214,15 @@ pub(crate) fn replace_body(program: &mut FrontendResult, path: &Path, text: &str
         }
     });
     trade(&mut unit.program, &place, new);
+    for (names, now) in [
+        (&mut program.program.json_requests, &requests),
+        (&mut program.program.named_calls, &calls),
+    ] {
+        names.retain(|name| name.span.file != id);
+        names.extend(now.iter().cloned());
+    }
+    unit.program.json_requests = requests;
+    unit.program.named_calls = calls;
     program.sources.replace(id, file);
     Some(())
 }
@@ -658,6 +683,28 @@ mod tests {
             replace_body(&mut program, &copy.entry, &right).expect("a change inside");
             assert!(checks(&mut program), "the corrected program");
             std::fs::write(&copy.entry, &right).expect("write");
+            let fresh = copy.build().expect("a build from the start");
+            assert_eq!(lowered(&program), lowered(&fresh));
+        });
+    }
+
+    #[test]
+    fn a_body_that_gives_fields_by_name_can_change() {
+        crate::on_compiler_stack(|| {
+            let without = format!("class Point {{ x: Int32 = 0; y: Int32 = 0; }}\n{PROGRAM}");
+            let named = without.replace("this.count += 1;", "this.count += Point(x: 2).x;");
+            let other = without.replace("this.count += 1;", "\nthis.count += Point(y: 2, x: 3).x;");
+            let copy = Copy::written("by_name", &without);
+            let mut program = copy.build().expect("the program");
+            assert!(
+                replace_body(&mut program, &copy.entry, &named).is_none(),
+                "the class has no constructor by name"
+            );
+            std::fs::write(&copy.entry, &named).expect("write");
+            let mut program = copy.build().expect("the program");
+            replace_body(&mut program, &copy.entry, &other).expect("a change inside");
+            assert!(checks(&mut program), "the changed program");
+            std::fs::write(&copy.entry, &other).expect("write");
             let fresh = copy.build().expect("a build from the start");
             assert_eq!(lowered(&program), lowered(&fresh));
         });

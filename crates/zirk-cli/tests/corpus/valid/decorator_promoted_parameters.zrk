@@ -1,0 +1,78 @@
+import { JSON, JSONCodec, JsonConversionError } from std.json;
+import { stdout } from std.io;
+
+// Like the rules of a framework: they accept a parameter, for the handlers,
+// and a field, for the bodies.
+fn dec Length(minimum: Int32, maximum: Int32) {
+    parameter(target) { }
+    attribute(target) {
+        match target.transform {
+            Augment(builder) => {
+                builder.require_min_length(minimum);
+                builder.require_max_length(maximum);
+            }
+            _ => { }
+        }
+    }
+}
+
+fn dec Positive() {
+    attribute(target) {
+        match target.transform {
+            Augment(builder) => { builder.require_at_least(1); }
+            _ => { }
+        }
+    }
+}
+
+fn dec AtMost(maximum: Int32) {
+    parameter(target) {
+        match target.transform {
+            Augment(builder) => { builder.require_at_most(maximum); }
+            _ => { }
+        }
+    }
+}
+
+class Product implements JSONCodec<Product> {
+    construct(
+        @Length(3, 10) public mut name: String,
+        @Positive() @AtMost(99) public mut count: Int32,
+    ) { }
+}
+
+fn build(name: String, count: Int32): String {
+    try {
+        inmut product: Product = Product(name, count);
+        return product.name + " " + product.count.to_string();
+    }
+    catch InvalidArgumentError(error) { return error.message(); }
+}
+
+fn read(text: String): String {
+    try { return Product.decode_json(JSON.parse(text)).name; }
+    catch JsonConversionError(error) { return error.message(); }
+}
+
+fn rename(name: String): String {
+    try {
+        mut product: Product = Product("lamp", 1);
+        product.name = name;
+        return product.name;
+    }
+    catch InvalidArgumentError(error) { return error.message(); }
+}
+
+fn main(): Void {
+    stdout.println(build("lamp", 5));
+    stdout.println(build("la", 5));
+    stdout.println(build("a very long name", 5));
+    stdout.println(build("lamp", 0));
+    stdout.println(build("lamp", 100));
+    stdout.println(read("\{\"name\":\"lamp\",\"count\":5\}"));
+    stdout.println(read("\{\"name\":\"la\",\"count\":5\}"));
+    stdout.println(rename("desk"));
+    stdout.println(rename("la"));
+}
+
+main();
