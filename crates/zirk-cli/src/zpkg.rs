@@ -188,19 +188,6 @@ pub struct PortableFrameworkMetadata {
     pub schema_version: u16,
     pub package: String,
     pub records: Vec<PortableFrameworkRecord>,
-    #[serde(default)]
-    pub persistence_mappings: Vec<PortablePersistenceMappingMap>,
-}
-
-/// Source mapping for a checked persistence row adapter in a portable package.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PortablePersistenceMappingMap {
-    pub entity_reference: String,
-    pub generated_file: String,
-    pub generated_line: u32,
-    pub field: String,
-    pub source: PortableSourceRange,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -524,26 +511,6 @@ pub fn build_portable_api(
         &[],
         &mut declarations,
     );
-    let generated_framework_files = frontend
-        .persistence_mapping_maps
-        .iter()
-        .map(|mapping| mapping.generated_file.as_str())
-        .collect::<std::collections::BTreeSet<_>>();
-    for declaration in &mut declarations {
-        let Some(relative) = declaration.source.file.strip_prefix(&format!("{package}/")) else {
-            continue;
-        };
-        if !generated_framework_files.contains(relative) {
-            continue;
-        }
-        let Some(module) = relative
-            .strip_prefix("src/")
-            .and_then(|path| path.strip_suffix(".zrk"))
-        else {
-            continue;
-        };
-        declaration.module_path = module.split('/').map(str::to_owned).collect();
-    }
     let module_imports = frontend
         .program
         .imports
@@ -610,39 +577,6 @@ pub fn build_portable_api(
             })
         })
         .collect::<Result<Vec<_>, ProjectError>>()?;
-    for generated_file in frontend
-        .persistence_mapping_maps
-        .iter()
-        .map(|mapping| mapping.generated_file.as_str())
-        .collect::<std::collections::BTreeSet<_>>()
-    {
-        let Some(mapping) = frontend
-            .persistence_mapping_maps
-            .iter()
-            .find(|mapping| mapping.generated_file == generated_file)
-        else {
-            continue;
-        };
-        let Some(record) = frontend
-            .framework_metadata_graph
-            .iter()
-            .find(|record| record.target.id == mapping.entity_reference)
-        else {
-            return Err(ProjectError(
-                "persistence mapping module has no decorated declaration".into(),
-            ));
-        };
-        let module_name = Path::new(generated_file)
-            .file_stem()
-            .and_then(std::ffi::OsStr::to_str)
-            .ok_or_else(|| ProjectError("persistence mapping module name is invalid".into()))?
-            .to_owned();
-        module_reexports.push(PortableModuleReexport {
-            name: module_name.clone(),
-            source_path: format!("./{module_name}"),
-            source_file: package_relative_api_path(&record.target_source.file, package)?,
-        });
-    }
     module_reexports.sort_by(|left, right| {
         (&left.name, &left.source_file, &left.source_path).cmp(&(
             &right.name,
@@ -1236,24 +1170,6 @@ fn build_portable_framework_metadata(
             project_root,
             package,
         )?,
-        persistence_mappings: {
-            let mut maps = frontend.persistence_mapping_maps.clone();
-            maps.sort_by(|left, right| {
-                (
-                    &left.generated_file,
-                    left.generated_line,
-                    &left.entity_reference,
-                    &left.field,
-                )
-                    .cmp(&(
-                        &right.generated_file,
-                        right.generated_line,
-                        &right.entity_reference,
-                        &right.field,
-                    ))
-            });
-            maps
-        },
     };
     validate_portable_framework_metadata(&metadata, package, None)?;
     Ok(metadata)
@@ -1514,34 +1430,6 @@ pub fn create_from_project(root: &Path, output: &Path) -> Result<VerifiedArtifac
             sha256: format!("sha256:{:x}", Sha256::digest(contents)),
         });
         package_paths.insert(file_id.0, package_path);
-    }
-    for generated_path in frontend
-        .persistence_mapping_maps
-        .iter()
-        .map(|mapping| mapping.generated_file.as_str())
-        .collect::<std::collections::BTreeSet<_>>()
-    {
-        let module_path = Path::new(generated_path)
-            .with_extension("")
-            .to_string_lossy()
-            .replace(['/', '\\'], ".");
-        let Some((_, generated_source)) = frontend.sources.files().find(|(_, source)| {
-            source.identity().is_some_and(|identity| {
-                identity.package == manifest.name && identity.canonical_module_path == module_path
-            })
-        }) else {
-            return Err(ProjectError(format!(
-                "generated framework provenance for `{generated_path}` (module `{module_path}`) has no generated source"
-            )));
-        };
-        source_files.push(PortableSourceFile {
-            path: generated_path.to_owned(),
-            length: generated_source.text().len() as u64,
-            sha256: format!(
-                "sha256:{:x}",
-                Sha256::digest(generated_source.text().as_bytes())
-            ),
-        });
     }
     if source_files.is_empty() {
         return Err(ProjectError(
@@ -2671,49 +2559,6 @@ fn validate_portable_framework_metadata(
         }
         previous = Some(key);
     }
-    let persistence_references = metadata
-        .records
-        .iter()
-        .filter(|record| record.schema == "persistence")
-        .map(|record| record.target.id.as_str())
-        .collect::<std::collections::BTreeSet<_>>();
-    let mut previous_persistence_map = None;
-    for mapping in &metadata.persistence_mappings {
-        validate_entry_path(&mapping.generated_file)?;
-        let source_file = mapping
-            .source
-            .file
-            .strip_prefix(&format!("{package}/"))
-            .ok_or_else(|| {
-                ProjectError("`.zpkg` persistence mapping source is outside its package".into())
-            })?;
-        validate_entry_path(source_file)?;
-        if !persistence_references.contains(mapping.entity_reference.as_str())
-            || !mapping.generated_file.ends_with(".zrk")
-            || mapping.generated_line == 0
-            || !valid_zirk_identifier(&mapping.field)
-            || mapping.source.start > mapping.source.end
-            || source_paths.is_some_and(|paths| {
-                !paths.contains(source_file) || !paths.contains(mapping.generated_file.as_str())
-            })
-        {
-            return Err(ProjectError(
-                "`.zpkg` persistence mapping provenance is invalid".into(),
-            ));
-        }
-        let key = (
-            mapping.generated_file.as_str(),
-            mapping.generated_line,
-            mapping.entity_reference.as_str(),
-            mapping.field.as_str(),
-        );
-        if previous_persistence_map.is_some_and(|previous| previous >= key) {
-            return Err(ProjectError(
-                "`.zpkg` persistence mapping provenance is not uniquely sorted".into(),
-            ));
-        }
-        previous_persistence_map = Some(key);
-    }
     Ok(())
 }
 
@@ -3022,7 +2867,6 @@ pub(crate) fn validate_framework_metadata_graph(
                 )
             }),
             "route_group" => Some(format!("route group {}", record.target.id)),
-            "persistence" => field("table").map(|table| format!("persistence table {table}")),
             _ => None,
         };
         let Some(key) = key else {

@@ -308,41 +308,78 @@ fn write_entry(path: impl AsRef<Path>, source: impl AsRef<str>) -> std::io::Resu
 fn seed_exact_test_consent(project: &Path, home: &Path) {
     let manifest_path = project.join(".zkinit");
     let source = std::fs::read_to_string(&manifest_path).expect("permission fixture manifest");
-    let manifest = match zirk_cli::project::parse_manifest(&source) {
-        Ok(manifest) => manifest,
-        Err(_) => {
-            let legacy = zirk_cli::project::parse_legacy_manifest(&source)
-                .expect("legacy permission fixture manifest");
-            let canonical = zirk_cli::project::format_manifest(&legacy);
-            std::fs::write(&manifest_path, canonical).expect("migrate permission fixture");
-            legacy
-        }
+    let resources = if zirk_cli::project::parse_manifest(&source).is_ok() {
+        Default::default()
+    } else {
+        let (manifest, resources) = short_fixture(&source);
+        zirk_cli::project::parse_manifest(&manifest).expect("permission fixture manifest");
+        std::fs::write(&manifest_path, manifest).expect("write permission fixture");
+        resources
     };
-    let scopes = test_permission_scopes(&manifest);
-    seed_exact_test_consent_with_scopes(project, home, scopes);
+    seed_exact_test_consent_with_scopes(project, home, application_scopes(resources));
 }
 
-fn test_permission_scopes(
-    manifest: &zirk_cli::project::ProjectManifest,
-) -> zirk_runtime_core::permission_grant::PermissionScopes {
-    application_scopes(zirk_runtime_core::permission_grant::ResourceScopes {
-        environment_read: manifest.environment_permissions.read_names.clone(),
-        environment_secrets: manifest.environment_permissions.secret_names.clone(),
-        environment_list_names: manifest.environment_permissions.list_names,
-        network_connect: manifest.network_permissions.connect_origins.clone(),
-        network_listen: manifest.network_permissions.listen_addresses.clone(),
-        network_udp_destinations: manifest.network_permissions.udp_destinations.clone(),
-        network_udp_listen: manifest.network_permissions.udp_listen_addresses.clone(),
-        network_udp_broadcast_destinations: manifest
-            .network_permissions
-            .udp_broadcast_destinations
-            .clone(),
-        network_udp_multicast_groups: manifest.network_permissions.udp_multicast_groups.clone(),
-        network_local_connect: manifest.network_permissions.local_connect_endpoints.clone(),
-        network_local_listen: manifest.network_permissions.local_listen_endpoints.clone(),
-        network_inspect_interfaces: manifest.network_permissions.inspect_interfaces,
+/// Reads the short form in which these tests write a manifest together with
+/// the resources that the person already accepted: the manifest alone, and
+/// those resources.
+fn short_fixture(source: &str) -> (String, zirk_runtime_core::permission_grant::ResourceScopes) {
+    let text_after = |key: &str| {
+        source.lines().find_map(|line| {
+            let value = line.trim().strip_prefix(key)?;
+            value.split('"').nth(1).map(str::to_owned)
+        })
+    };
+    let declared = |key: &str| {
+        source
+            .lines()
+            .any(|line| line.trim().starts_with(&format!("{key}: {{")))
+    };
+    let listed = |key: &str| {
+        source
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix(&format!("{key}: {{")))
+            .filter_map(|body| body.split_once('[')?.1.split_once(']'))
+            .flat_map(|(list, _)| list.split('"').skip(1).step_by(2))
+            .map(str::to_owned)
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let requires: String = [
+        ("read", "environment.read"),
+        ("secrets", "secrets.read"),
+        ("connect", "network.connect"),
+        ("listen", "network.listen"),
+        ("udp_send", "network.udp.send"),
+        ("udp_listen", "network.udp.listen"),
+        ("local_connect", "network.local.connect"),
+        ("local_listen", "network.local.listen"),
+        ("inspect_interfaces", "network.inspect_interfaces"),
+    ]
+    .iter()
+    .filter(|(key, _)| declared(key))
+    .map(|(_, capability)| format!("    {capability};\n"))
+    .collect();
+    let name = text_after("project ")
+        .or_else(|| text_after("name: "))
+        .expect("name of the fixture");
+    let entry = text_after("entry ")
+        .or_else(|| text_after("entry: "))
+        .unwrap_or_else(|| "src/main.zrk".into());
+    let manifest = format!(
+        "project {{ name: \"{name}\"; version: \"0.1.0\"; type: application; entry: \"{entry}\"; }}\nrequires {{\n{requires}}}\n"
+    );
+    let resources = zirk_runtime_core::permission_grant::ResourceScopes {
+        environment_read: listed("read"),
+        environment_secrets: listed("secrets"),
+        network_connect: listed("connect"),
+        network_listen: listed("listen"),
+        network_udp_destinations: listed("udp_send"),
+        network_udp_listen: listed("udp_listen"),
+        network_local_connect: listed("local_connect"),
+        network_local_listen: listed("local_listen"),
+        network_inspect_interfaces: declared("inspect_interfaces"),
         ..Default::default()
-    })
+    };
+    (manifest, resources)
 }
 
 fn seed_exact_test_consent_with_scopes(
@@ -8988,11 +9025,7 @@ fn fastapi_like_demo_serves_its_typed_route_over_loopback() {
     let main = include_str!("../../../demo/62-fastapi-service/src/main.zrk")
         .replace("127.0.0.1:18762", &address.to_string());
     std::fs::write(project.join("src/main.zrk"), main).unwrap();
-    let manifest = zirk_cli::project::parse_manifest(
-        &std::fs::read_to_string(project.join(".zkinit")).unwrap(),
-    )
-    .unwrap();
-    let mut scopes = test_permission_scopes(&manifest);
+    let mut scopes = application_scopes(Default::default());
     scopes.of_mut("local").network_listen = [address.to_string()].into();
     seed_exact_test_consent_with_scopes(&project, &home, scopes);
 
@@ -9107,11 +9140,7 @@ fn nestjs_like_modules_run_guard_interceptor_and_scoped_lifecycle() {
         .unwrap()
         .replace("127.0.0.1:18763", &address.to_string());
     std::fs::write(project.join("src/main.zrk"), main).unwrap();
-    let manifest = zirk_cli::project::parse_manifest(
-        &std::fs::read_to_string(project.join(".zkinit")).unwrap(),
-    )
-    .unwrap();
-    let mut scopes = test_permission_scopes(&manifest);
+    let mut scopes = application_scopes(Default::default());
     scopes.of_mut("local").network_listen = [address.to_string()].into();
     seed_exact_test_consent_with_scopes(&project, &home, scopes);
 
@@ -9390,11 +9419,7 @@ fn check_controller_demo(name: &str, artifact: bool) {
         );
     std::fs::write(project.join("src/main.zrk"), main).unwrap();
     relock(&project, &home);
-    let manifest = zirk_cli::project::parse_manifest(
-        &std::fs::read_to_string(project.join(".zkinit")).unwrap(),
-    )
-    .unwrap();
-    let mut scopes = test_permission_scopes(&manifest);
+    let mut scopes = application_scopes(Default::default());
     scopes.of_mut("local").network_listen = [address.to_string()].into();
     seed_exact_test_consent_with_scopes(&project, &home, scopes);
 
@@ -9491,12 +9516,7 @@ fn spring_like_demo_commits_rolls_back_and_closes_transactions() {
     std::fs::create_dir_all(&home).unwrap();
     let demo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../demo/64-spring-service");
     std::fs::copy(demo.join(".zkinit"), project.join(".zkinit")).unwrap();
-    for file in [
-        "entity.zrk",
-        "transaction.zrk",
-        "repository.zrk",
-        "main.zrk",
-    ] {
+    for file in ["transaction.zrk", "repository.zrk", "main.zrk"] {
         std::fs::copy(demo.join("src").join(file), project.join("src").join(file)).unwrap();
     }
 
