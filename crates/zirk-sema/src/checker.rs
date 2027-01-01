@@ -5531,12 +5531,6 @@ impl<'a> Checker<'a> {
     /// Registers the compiler-known `RegexMatch` record class used by
     /// `Regex.find` and its `group` methods.
     fn register_regex_match_class(&mut self) {
-        // `Pointer<Regex>` is an implementation detail: it stores the regex
-        // handle needed to re-run captures in `group`, without being traced by
-        // the GC (it points at a leaked, process-wide cache entry).
-        let regex_pointer_id = self.pointer_types.len() as u32;
-        self.pointer_types.push(Type::REGEX);
-
         let span = Span::empty(0);
         let class_id = self.classes.len() as u32;
         let class = ClassType {
@@ -5598,7 +5592,8 @@ impl<'a> Checker<'a> {
                 },
                 FieldInfo {
                     name: "regex".to_string(),
-                    ty: Type::of(Base::Pointer(regex_pointer_id)),
+                    // What `group` looks the captures up with.
+                    ty: Type::REGEX,
                     visibility: zirk_ast::Visibility::Private,
                     mutability: zirk_ast::Mutability::Immutable,
                     span,
