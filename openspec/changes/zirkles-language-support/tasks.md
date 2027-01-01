@@ -57,4 +57,4 @@
 - [x] 10.3 Add `target.owner_decorators` to a method.
 - [x] 10.4 Add `replacements` to `HTTPModule.create`; verify a class that extends the one it replaces, and an object that replaces nothing.
 - [x] 10.5 Run the rules of the parameters before the `"around"` steps.
-- [ ] 10.6 Run the full suite and `openspec validate --strict`.
+- [x] 10.6 Run the full suite and `openspec validate --strict`.
