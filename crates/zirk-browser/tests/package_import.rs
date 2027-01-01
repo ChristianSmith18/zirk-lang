@@ -346,7 +346,7 @@ fn browser_check_imports_verified_source_free_decorator_api() {
 
     let run_response = zirk_browser::run(Request {
         api_version: zirk_browser::API_VERSION,
-        source: "import { stdout } from std.io; import { User, echo } from acme.browser::api; fn main(): Void { inmut user: User = User(); stdout.println(user.id); stdout.println(echo(42)); stdout.println(user.echo(43)); }".into(),
+        source: "import { stdout } from std.io; import { User, echo } from acme.browser::api; fn main(): Void { inmut user: User = User(id: 5); stdout.println(user.id); stdout.println(echo(42)); stdout.println(user.echo(43)); }".into(),
         virtual_name: "client-run.zrk".into(),
         limits: None,
         trace: None,
@@ -360,7 +360,7 @@ fn browser_check_imports_verified_source_free_decorator_api() {
             .iter()
             .map(|event| event.text.as_str())
             .collect::<String>(),
-        "0\n42\n43\n"
+        "5\n42\n43\n"
     );
 
     let math = root.join("math");
@@ -512,7 +512,7 @@ fn browser_check_imports_verified_source_free_decorator_api() {
     let invalid_response = zirk_browser::check(Request {
         api_version: zirk_browser::API_VERSION,
         source:
-            "import { User } from acme.browser::api; fn main(): Void { inmut user: User = User(); }"
+            "import { User } from acme.browser::api; fn main(): Void { inmut user: User = User(id: 1); }"
                 .into(),
         virtual_name: "invalid-client.zrk".into(),
         limits: None,
