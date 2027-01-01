@@ -157,6 +157,12 @@ fn http2_header_list_size(limits: &ServerLimits) -> Option<u32> {
 /// executor then never takes a handler that waits forever for a deadlock.
 fn join_handler_task(task: crate::task::TaskId, finished: tokio::sync::oneshot::Receiver<()>) {
     let _ = crate::network_future::block_on_current(finished);
+    end_handler_task(task);
+}
+
+/// As [`join_handler_task`], for a task that a dispatcher does not wait for
+/// through the network.
+fn end_handler_task(task: crate::task::TaskId) {
     while !crate::executor::task_is_terminal(task) {
         if crate::executor::current_task_cancel_requested() {
             crate::executor::cancel_current(task);
@@ -6126,8 +6132,8 @@ pub(crate) fn serve_connection(
 }
 
 /// Serves the requests of an accepted connection one after another, for as long
-/// as `reuse` and the framing of what arrives allow. A connection that
-/// negotiated HTTP/2 serves one request.
+/// as `reuse` and the framing of what arrives allow. Over HTTP/2, which a client
+/// negotiates with TLS or begins without asking, several at the same time.
 pub(crate) fn serve_kept_connection(
     stream: HttpServerIo,
     secure: bool,
@@ -6136,20 +6142,41 @@ pub(crate) fn serve_kept_connection(
     reuse: crate::http_reuse::Reuse,
     handler: impl Fn(HttpRequestValues) -> HttpResponseValues + Clone + Send + 'static,
 ) -> Result<(), HttpRuntimeError> {
-    if stream.negotiated_http2() {
-        return serve_connection(stream, secure, header_timeout, limits, handler);
-    }
-    serve_kept_http1(
+    let stream = if stream.negotiated_http2() {
+        stream
+    } else {
+        let http2 = serve_kept_http1(
+            stream,
+            secure,
+            header_timeout,
+            HTTP_SERVER_TRANSFER_TIMEOUT,
+            limits,
+            reuse.clone(),
+            handler.clone(),
+        )?;
+        match http2 {
+            Some(stream) => stream,
+            None => return Ok(()),
+        }
+    };
+    serve_http2_many_offloaded(
         stream,
         secure,
-        header_timeout,
+        crate::http_reuse::MAX_REQUESTS,
+        HttpTimeouts {
+            response_headers: header_timeout,
+            // As long as HTTP/1.1 waits for the next request.
+            response_idle: header_timeout,
+            ..DEFAULT_HTTP_SERVER_TIMEOUTS
+        },
         HTTP_SERVER_TRANSFER_TIMEOUT,
         limits,
-        reuse,
+        Some(reuse),
         handler,
     )
 }
 
+/// Gives the stream back, untouched, when the client speaks HTTP/2.
 fn serve_kept_http1(
     stream: HttpServerIo,
     secure: bool,
@@ -6158,7 +6185,8 @@ fn serve_kept_http1(
     limits: ServerLimits,
     reuse: crate::http_reuse::Reuse,
     handler: impl Fn(HttpRequestValues) -> HttpResponseValues + Clone + Send + 'static,
-) -> Result<(), HttpRuntimeError> {
+) -> Result<Option<HttpServerIo>, HttpRuntimeError> {
+    let http2 = Arc::new(std::sync::Mutex::new(None));
     let place = match stream {
         HttpServerIo::Plain(_) => ConnectionPlace::moving(),
         // Its handshake is over, so it is left where it began.
@@ -6179,8 +6207,14 @@ fn serve_kept_http1(
             header_timeout,
             transfer_timeout,
         )),
+        &http2,
         move || handler.clone(),
-    )
+    )?;
+    let stream = http2
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    Ok(stream)
 }
 
 /// Accepts one HTTP/1.1 WebSocket upgrade at an exact path and dispatches
@@ -6915,6 +6949,7 @@ pub(crate) fn serve_http2_requests_with_limits(
         DEFAULT_HTTP_SERVER_TIMEOUTS,
         HTTP_SERVER_TRANSFER_TIMEOUT,
         limits,
+        None,
         handler,
     )
 }
@@ -6953,6 +6988,7 @@ fn signal_http2_shutdown_after_final_request(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn serve_http2_many_offloaded(
     stream: HttpServerIo,
     secure: bool,
@@ -6960,10 +6996,14 @@ fn serve_http2_many_offloaded(
     timeouts: HttpTimeouts,
     transfer_timeout: Duration,
     limits: ServerLimits,
+    reuse: Option<crate::http_reuse::Reuse>,
     handler: impl Fn(HttpRequestValues) -> HttpResponseValues + Clone + Send + 'static,
 ) -> Result<(), HttpRuntimeError> {
-    const MAX_CONCURRENT_SERVER_STREAMS: u32 = 8;
-
+    let most_streams: u32 = if reuse.is_some() {
+        HTTP2_KEPT_STREAMS
+    } else {
+        8
+    };
     let owner_executor = crate::executor::current_executor_id();
     let (request_tx, mut request_rx) = tokio::sync::mpsc::channel(1);
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel();
@@ -6975,6 +7015,8 @@ fn serve_http2_many_offloaded(
     let activity = Activity::new();
     let admissions = Arc::clone(&activity);
     let last_server = Arc::new(LastServer::default());
+    let bodies = Arc::new(Http2Bodies::default());
+    let reuse_for_service = reuse.clone();
     let server = crate::network_future::spawn_on_reactor(async move {
         let service = hyper::service::service_fn(move |request: Request<hyper::body::Incoming>| {
             let request_tx = request_tx.clone();
@@ -6982,15 +7024,33 @@ fn serve_http2_many_offloaded(
             let admitted = Arc::clone(&admitted);
             let last_server = Arc::clone(&last_server);
             let headers_tx = Arc::clone(&headers_tx);
+            let bodies = Arc::clone(&bodies);
+            let reuse = reuse_for_service.clone();
             let stream = admissions.admit();
             let tracked = |response: Response<_>| {
                 response.map(|body| TrackedBody::new(body, stream).boxed_unsync())
             };
             async move {
+                signal_http2_shutdown_after_final_request(&headers_tx, 0, 1);
+                let sequence = admitted.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                if let Some(reuse) = &reuse {
+                    let taken = sequence == 0 || reuse.admit();
+                    if reuse.is_over(sequence + 1) {
+                        signal_http2_shutdown_after_final_request(&shutdown_tx, 0, 1);
+                    }
+                    if !taken {
+                        // Tells the client that nothing was done with it, so
+                        // that it can send it again over another connection.
+                        return Err(h2::Error::from(h2::Reason::REFUSED_STREAM));
+                    }
+                }
+                // Held until the handler has answered.
+                let Some(_share) = bodies.hold(&request, &limits, transfer_timeout).await else {
+                    signal_http2_shutdown_after_final_request(&shutdown_tx, sequence, max_requests);
+                    return Err(h2::Error::from(h2::Reason::REFUSED_STREAM));
+                };
                 let response = async {
-                    signal_http2_shutdown_after_final_request(&headers_tx, 0, 1);
-                    let sequence = admitted.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-                    if sequence >= max_requests {
+                    if reuse.is_none() && sequence >= max_requests {
                         return to_hyper_response(simple_response(
                             503,
                             b"HTTP/2 request limit reached",
@@ -7030,6 +7090,17 @@ fn serve_http2_many_offloaded(
                             ));
                         }
                     };
+                    // Waiting for a place is part of the handler's time.
+                    let place = match &reuse {
+                        None => None,
+                        Some(reuse) => {
+                            let place = Arc::clone(&reuse.streams).acquire_owned();
+                            match tokio::time::timeout(limits.handler_timeout, place).await {
+                                Ok(Ok(place)) => Some(place),
+                                _ => return to_hyper_response(handler_expired()),
+                            }
+                        }
+                    };
                     let (response_tx, response_rx) = tokio::sync::oneshot::channel();
                     let request_cancellation = Arc::new(RequestTaskCancellation::default());
                     let expired = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -7039,6 +7110,7 @@ fn serve_http2_many_offloaded(
                             response_tx,
                             Arc::clone(&request_cancellation),
                             Arc::clone(&expired),
+                            place,
                         ))
                         .await
                         .is_err()
@@ -7068,7 +7140,7 @@ fn serve_http2_many_offloaded(
                             .unwrap_or_else(|_| simple_response(500, b"response encoding failed")),
                     )
                 };
-                Ok::<_, std::convert::Infallible>(tracked(response.await))
+                Ok(tracked(response.await))
             }
         });
         let mut builder =
@@ -7078,14 +7150,37 @@ fn serve_http2_many_offloaded(
         }
         let mut connection = Box::pin(
             builder
-                .max_concurrent_streams(Some(MAX_CONCURRENT_SERVER_STREAMS))
+                .max_concurrent_streams(Some(most_streams))
+                // The bodies that wait for room never use up the window of the
+                // ones that have it.
+                .initial_stream_window_size(HTTP2_STREAM_WINDOW_BYTES)
+                .initial_connection_window_size(
+                    HTTP2_STREAM_WINDOW_BYTES * (HTTP2_WAITING_BODIES as u32 + 2),
+                )
                 .serve_connection(TokioIo::new(stream), service),
         );
+        let unwanted = async {
+            match &reuse {
+                Some(reuse) => {
+                    reuse
+                        .unwanted(|time| activity.is_quiet_for(time), || activity.admitted())
+                        .await;
+                }
+                None => std::future::pending().await,
+            }
+        };
         tokio::select! {
             result = &mut connection => result.map_err(|_| HttpRuntimeError::Protocol),
+            () = unwanted => {
+                connection.as_mut().graceful_shutdown();
+                finish_http2_streams(connection, &activity, transfer_timeout).await
+            }
             signal = &mut shutdown_rx => {
                 if signal.is_ok() {
                     connection.as_mut().graceful_shutdown();
+                }
+                if reuse.is_some() {
+                    return finish_http2_streams(connection, &activity, transfer_timeout).await;
                 }
                 await_http2_graceful_drain(connection, DEFAULT_HTTP_SERVER_DRAIN_TIMEOUT).await
             }
@@ -7124,21 +7219,12 @@ fn serve_http2_many_offloaded(
     // Dropping the reactor task closes the connection.
     let _ = within_limit(timeouts.response_headers, headers_rx)?;
 
-    let mut active_tasks = std::collections::VecDeque::new();
+    let mut active_tasks = ServerHandlerTasks::default();
     let handler_failure = Arc::new(std::sync::Mutex::new(None));
-    while let Some((request, response_tx, cancellation, expired)) =
-        crate::network_future::block_on_current(request_rx.recv()).map_err(|error| match error {
-            crate::network_future::NetworkFutureError::Cancelled => HttpRuntimeError::Cancelled,
-            crate::network_future::NetworkFutureError::CapacityExceeded => {
-                HttpRuntimeError::Transport
-            }
-        })?
+    while let Some((request, response_tx, cancellation, expired, place)) =
+        crate::network_future::block_on_current(request_rx.recv()).map_err(map_network_future)?
     {
-        if active_tasks.len() >= MAX_CONCURRENT_SERVER_STREAMS as usize
-            && let Some(task) = active_tasks.pop_front()
-        {
-            await_server_handler_task(task);
-        }
+        active_tasks.make_room(most_streams as usize)?;
         let handler = handler.clone();
         let task_failure = Arc::clone(&handler_failure);
         let task_cancellation = Arc::clone(&cancellation);
@@ -7150,7 +7236,9 @@ fn serve_http2_many_offloaded(
             accepted: None,
             transfer_timeout,
         };
-        let task = crate::executor::spawn(move || {
+        // Without room for another task, the request is answered with a 500.
+        let Ok(task) = crate::executor::try_spawn(move || {
+            let _place = place;
             let outcome = dispatch.respond(request, handler, HandlerDeadline::Watchdog);
             let error = if expired.load(std::sync::atomic::Ordering::Acquire) {
                 Some(HttpRuntimeError::Timeout)
@@ -7167,18 +7255,18 @@ fn serve_http2_many_offloaded(
                 return 0;
             }
             1
-        });
+        }) else {
+            continue;
+        };
         cancellation.register(owner_executor, task);
-        active_tasks.push_back(task);
+        active_tasks.0.push(task);
         // Let the newly admitted handler reach its first cooperative wait
         // before the dispatcher goes back to polling the network future. This
         // keeps the single-threaded Zirk executor fair when the reactor
         // publishes several readiness events at once.
         crate::executor::yield_now();
     }
-    while let Some(task) = active_tasks.pop_front() {
-        await_server_handler_task(task);
-    }
+    active_tasks.join();
     drop(request_rx);
     crate::network_future::block_on_current(server)
         .map_err(|error| match error {
@@ -7196,6 +7284,121 @@ fn serve_http2_many_offloaded(
         return Err(error);
     }
     Ok(())
+}
+
+/// The handlers of one connection. However its dispatcher ends, a cancellation
+/// included, they end first, so what they captured stays rooted.
+#[derive(Default)]
+struct ServerHandlerTasks(Vec<crate::task::TaskId>);
+
+impl ServerHandlerTasks {
+    /// Waits until fewer than `most` are running, whichever ends first.
+    fn make_room(&mut self, most: usize) -> Result<(), HttpRuntimeError> {
+        loop {
+            self.0.retain(|&task| {
+                let ended = crate::executor::task_is_terminal(task);
+                if ended {
+                    end_handler_task(task);
+                }
+                !ended
+            });
+            if self.0.len() < most {
+                return Ok(());
+            }
+            if crate::executor::current_task_cancel_requested() {
+                return Err(HttpRuntimeError::Cancelled);
+            }
+            crate::executor::wait_any_current(&self.0);
+        }
+    }
+
+    fn join(&mut self) {
+        while let Some(task) = self.0.pop() {
+            end_handler_task(task);
+        }
+    }
+}
+
+impl Drop for ServerHandlerTasks {
+    fn drop(&mut self) {
+        for &task in &self.0 {
+            crate::executor::cancel_current(task);
+        }
+        self.join();
+    }
+}
+
+/// Waits for what is left of a connection that admits no more streams, for as
+/// long as its handlers work and its peer takes the responses.
+async fn finish_http2_streams<F>(
+    connection: F,
+    activity: &Activity,
+    transfer_timeout: Duration,
+) -> Result<(), HttpRuntimeError>
+where
+    F: std::future::Future<Output = Result<(), hyper::Error>>,
+{
+    tokio::select! {
+        _ = connection => Ok(()),
+        () = activity.finished(transfer_timeout, DEFAULT_HTTP_SERVER_DRAIN_TIMEOUT) => {
+            Err(HttpRuntimeError::Timeout)
+        }
+    }
+}
+
+/// Simultaneous requests of a connection that may carry any number. Clients
+/// count on this many before the server tells them.
+const HTTP2_KEPT_STREAMS: u32 = 100;
+const HTTP2_STREAM_WINDOW_BYTES: u32 = 1024 * 1024;
+/// What the request bodies of one HTTP/2 connection may hold at the same time.
+const HTTP2_CONNECTION_BODY_BYTES: usize = 2 * MAX_HTTP_BUFFERED_BODY_BYTES;
+/// Bodies of one connection that may wait for room.
+const HTTP2_WAITING_BODIES: usize = 14;
+
+/// The room for the request bodies of one HTTP/2 connection.
+struct Http2Bodies {
+    bytes: Arc<tokio::sync::Semaphore>,
+    waiting: tokio::sync::Semaphore,
+}
+
+impl Default for Http2Bodies {
+    fn default() -> Self {
+        Self {
+            bytes: Arc::new(tokio::sync::Semaphore::new(HTTP2_CONNECTION_BODY_BYTES)),
+            waiting: tokio::sync::Semaphore::new(HTTP2_WAITING_BODIES),
+        }
+    }
+}
+
+impl Http2Bodies {
+    /// Takes room for the whole body of a request, decoded, before any of it is
+    /// read: two that had read a part could wait for each other. `None` when
+    /// there is none and too many wait, or for too long.
+    async fn hold(
+        &self,
+        request: &Request<hyper::body::Incoming>,
+        limits: &ServerLimits,
+        patience: Duration,
+    ) -> Option<Option<tokio::sync::OwnedSemaphorePermit>> {
+        if request.body().is_end_stream() {
+            return Some(None);
+        }
+        let coded = (request.headers()).contains_key(hyper::header::CONTENT_ENCODING);
+        let length = (request.body().size_hint().exact())
+            .filter(|_| !coded)
+            .and_then(|length| usize::try_from(length).ok())
+            .unwrap_or(limits.body_bytes);
+        let bytes = length
+            .min(limits.body_bytes)
+            .min(HTTP2_CONNECTION_BODY_BYTES) as u32;
+        if let Ok(held) = Arc::clone(&self.bytes).try_acquire_many_owned(bytes) {
+            return Some(Some(held));
+        }
+        let _waiting = self.waiting.try_acquire().ok()?;
+        let held = Arc::clone(&self.bytes).acquire_many_owned(bytes);
+        let held = tokio::time::timeout(patience, held).await.ok()?.ok()?;
+        Some(Some(held))
+    }
 }
 
 /// A peer reset cancels only the Zirk task serving that HTTP/2 stream. Joining
@@ -7313,6 +7516,7 @@ fn serve_http1_request(
         transfer_timeout,
         limits,
         None,
+        &Arc::default(),
         move || {
             handler
                 .take()
@@ -7322,7 +7526,8 @@ fn serve_http1_request(
 }
 
 /// Serves one request, or several when the connection is `kept`. `next_handler`
-/// is called once for each.
+/// is called once for each. A kept connection without TLS whose client begins
+/// with HTTP/2 is left in `http2` instead.
 #[allow(clippy::too_many_arguments)]
 fn serve_http1_requests<H>(
     place: &ConnectionPlace,
@@ -7332,6 +7537,7 @@ fn serve_http1_requests<H>(
     transfer_timeout: Duration,
     limits: ServerLimits,
     kept: Option<Arc<crate::http_reuse::KeptConnection>>,
+    http2: &Arc<std::sync::Mutex<Option<HttpServerIo>>>,
     mut next_handler: impl FnMut() -> H + Send + 'static,
 ) -> Result<(), HttpRuntimeError>
 where
@@ -7426,16 +7632,32 @@ where
         .keep_alive(kept.is_some())
         .max_headers(256)
         .max_buf_size(HTTP1_SERVER_BUFFER_BYTES);
-    let connection = builder.serve_connection(
-        TokioIo::new(
-            FramingGuardIo::new(stream, Arc::clone(&rejected))
-                .reporting_oversized(oversized)
-                .keeping(kept.clone()),
-        ),
-        service,
-    );
     let clock = kept.clone();
+    let refused = Arc::clone(&rejected);
+    let http2 = Arc::clone(http2);
     let connection_task = place.spawn(async move {
+        let mut stream = stream;
+        if let (Some(clock), HttpServerIo::Plain(plain)) = (&clock, &mut stream) {
+            let begins_http2 = tokio::select! {
+                begins = plain.begins_http2() => begins.map_err(|_| HttpRuntimeError::Transport)?,
+                () = clock.overdue() => return Err(HttpRuntimeError::Timeout),
+                () = clock.unwanted() => false,
+            };
+            if begins_http2 {
+                *http2
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(stream);
+                return Ok(());
+            }
+        }
+        let connection = builder.serve_connection(
+            TokioIo::new(
+                FramingGuardIo::new(stream, refused)
+                    .reporting_oversized(oversized)
+                    .keeping(clock.clone()),
+            ),
+            service,
+        );
         let mut connection = std::pin::pin!(connection);
         let Some(clock) = clock else {
             return connection.await.map_err(|_| HttpRuntimeError::Protocol);
@@ -8171,6 +8393,10 @@ impl Drop for AbortOnDrop {
 mod hostile_peer_tests;
 
 #[cfg(test)]
+#[path = "http2_kept_tests.rs"]
+mod http2_kept_tests;
+
+#[cfg(test)]
 #[path = "http_reuse_tests.rs"]
 mod http_reuse_tests;
 #[cfg(test)]
@@ -8503,6 +8729,7 @@ mod tests {
                         DEFAULT_HTTP_SERVER_TIMEOUTS,
                         HTTP_SERVER_TRANSFER_TIMEOUT,
                         Default::default(),
+                        None,
                         move |_| {
                             handler_entered.store(true, Ordering::Release);
                             crate::executor::sleep(10_000_000_000);

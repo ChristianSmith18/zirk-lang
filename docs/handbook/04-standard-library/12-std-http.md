@@ -1106,7 +1106,8 @@ while no handler is running. With more connections a native thread takes it
 over, and on a machine with four processors or more a second one shares the
 kept HTTP/1.1 connections without TLS. This needs no configuration.
 HTTP/2 route handlers run in independently cancelable child tasks, bounded to
-eight per connection. Disconnect and drain cancellation propagate to those
+eight per connection in `serve_tls_many` and 100 in the methods that keep
+connections. Disconnect and drain cancellation propagate to those
 tasks at cooperative safe points. An uncaught `Throwable` from a route or
 middleware becomes a generic `500 Internal Server Error` response; exception
 messages and stack traces are not sent to the client. The request is cleaned
@@ -1633,7 +1634,8 @@ and known cleanup limitations are tracked in the
 
 ## Protocol versions
 
-The server supports HTTP/1.1, TLS ALPN negotiation of HTTP/2,
+The server supports HTTP/1.1, HTTP/2 chosen with TLS ALPN or, without TLS, by
+prior knowledge in the methods that [keep connections](#kept-connections),
 and opt-in bounded HTTP/3 listeners.
 `serve_tls_many` handles a caller-bounded number of multiplexed streams on one
 accepted HTTP/2 TLS connection and gracefully shuts it down after the final
@@ -1738,10 +1740,22 @@ streams in their `max_requests` arguments.
 `serve_forever`, `serve_tls_forever`, `serve_until_shutdown` and
 `serve_tls_until_shutdown` answer the requests of an HTTP/1.1 connection one
 after another, in the order they arrive. The handler needs no change. Every
-request passes the same checks and limits as the first one. A TLS connection
-that negotiated HTTP/2 through these methods still carries one request.
+request passes the same checks and limits as the first one.
 
-A connection closes after a response when:
+An HTTP/2 connection to these methods carries up to 100 requests at the same
+time, each with its own handler, so a browser that loads a page or a proxy that
+shares one connection among its users needs only one. `max_handler_tasks` bounds
+the handlers that run at once, and the other requests wait for their turn. With
+TLS, `HTTPServer.bind_tls` lets the client choose HTTP/2. Without it, the client
+has to begin with HTTP/2 by itself, which is called prior knowledge: it is how
+Google Cloud Run sends requests to a container that asks for HTTP/2. The
+`Upgrade: h2c` header of HTTP/1.1 is ignored.
+
+The bodies that one HTTP/2 connection is sending hold at most 32 MiB together.
+The next ones wait for room, and past 14 waiting, the server refuses the request
+with `REFUSED_STREAM`, which tells the client that it may send it again.
+
+An HTTP/1.1 connection closes after a response when:
 
 - the client asked for it with `Connection: close`, or uses HTTP/1.0 without
   asking to keep it;
@@ -1752,6 +1766,11 @@ A connection closes after a response when:
 - it has carried 1000 requests;
 - `max_requests` has no requests left for it. Requests are counted, not
   connections, and a peer that leaves an admitted request unused gives it back.
+
+Over HTTP/2, a refused request, a handler that ran past its time or a cancelled
+request ends only its own stream. The connection stops taking requests after
+1000, when `max_requests` has none left and at a shutdown, and closes once the
+ones in flight are answered.
 
 An idle connection closes when the next request's headers have not arrived
 within the header time (`header_timeout_ms`, 10 seconds by default). A shutdown
@@ -1852,7 +1871,8 @@ No wait that depends on the peer is left open, with or without
   seconds.
 - An HTTP/2 connection that serves several requests has 10 seconds to send the
   headers of the first one. It is then closed after 30 seconds with no request
-  in flight. A request is in flight until its response has been written;
+  in flight, or after the header time in the methods that keep connections. A
+  request is in flight until its response has been written;
   `PING`, `SETTINGS` and other control frames do not count. The peer has 60
   seconds to take each piece of a response, of at most 16 KiB, so a large body
   can be downloaded slowly but steadily. When a piece is left untaken, the
