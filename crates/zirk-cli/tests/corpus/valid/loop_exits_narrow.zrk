@@ -5,11 +5,15 @@ fn first(n: Int32): String? {
     return if n % 2 == 0 { null } else { "item " + n.to_string() };
 }
 
-fn number(n: Int32): Int32 | String {
+class Number {
+    value: Int32;
+}
+
+fn number(n: Int32): Number | String {
     if n == 3 {
         return "three";
     }
-    return n;
+    return Number(value: n);
 }
 
 fn main(): Void {
@@ -39,7 +43,7 @@ fn main(): Void {
             stdout.println(value.length);
             continue;
         }
-        total += value;
+        total += value.value;
     }
     stdout.println(total);
 }
