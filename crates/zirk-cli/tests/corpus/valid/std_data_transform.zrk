@@ -88,6 +88,8 @@ fn read(text: String): Void {
         inmut user = transform.from_json<User>(text);
         stdout.println(transform.to_json(user));
         stdout.println(user.to_string());
+        inmut opened: Object = user;
+        try { stdout.println(JSON.stringify(opened)); } catch JsonConversionError(error) { stdout.println(error.message()); }
     } catch ValidationError(error) { show(error); }
 }
 

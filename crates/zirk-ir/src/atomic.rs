@@ -530,11 +530,13 @@ mod tests {
                     name: "left".into(),
                     ty: IrType::Int(IntWidth::I32),
                     unlisted: false,
+                    json_name: None,
                 },
                 crate::ObjectField {
                     name: "right".into(),
                     ty: IrType::Int(IntWidth::I32),
                     unlisted: false,
+                    json_name: None,
                 },
             ],
         });

@@ -139,6 +139,14 @@ Every rule accepts `message: "..."`, which replaces its message, and
 position, such as `tags[2]`. A null value follows every rule. Using a rule on a
 type that it does not accept is a compile error.
 
+On a parameter of a function, a rule throws a `ParameterError`, which is a
+`ValidationError`. When the function is the handler of a route declared with
+decorators, the request is rejected with status 400 and never runs the handler.
+
+A decorator of your own can have a rule too, with `builder.require_that` or
+`builder.validate_with`. Its file has to import `ValidationError` from
+`std.data::validate`.
+
 ### Your own rules
 
 A rule is a class that implements `Validator`. `check` returns what is wrong,
@@ -209,6 +217,10 @@ printing a user does not print the password. `to_string` of your own is used as
 you wrote it.
 
 The decorators apply to `decode_json`, `encode_json` and `JSONCodec` too.
+They also apply to the body that a route declared with decorators reads, and to
+the class that it returns. `JSON.stringify`, and so `HTTPResponse.from_json`,
+follow `@Name`, `@InputOnly` and `@Ignore`, but do not write the result of a
+method: use `transform.to_json` for that.
 
 ---
 

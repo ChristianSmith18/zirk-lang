@@ -1514,11 +1514,13 @@ mod tests {
                         name: "name".into(),
                         ty: IrType::String,
                         unlisted: false,
+                        json_name: None,
                     },
                     ObjectField {
                         name: "public".into(),
                         ty: IrType::Boolean,
                         unlisted: false,
+                        json_name: None,
                     },
                 ],
                 contracts: Vec::new(),

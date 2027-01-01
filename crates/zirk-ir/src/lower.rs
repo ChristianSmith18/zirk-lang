@@ -406,7 +406,10 @@ fn lower_reporting(program: &ast::Program, checked: &CheckedProgram, report: boo
                     .map(|field| ObjectField {
                         name: field.name.clone(),
                         ty: ir_type(field.ty, instance_base, enum_instance_base, checked),
-                        unlisted: field.visibility != ast::Visibility::Public || field.input_only,
+                        unlisted: field.visibility != ast::Visibility::Public
+                            || field.input_only
+                            || field.unwritten,
+                        json_name: field.json_name.clone(),
                     })
                     .collect(),
                 // Ordered by index, which is what makes the table of a
@@ -503,6 +506,7 @@ fn lower_reporting(program: &ast::Program, checked: &CheckedProgram, report: boo
                 name: "text".into(),
                 ty: IrType::String,
                 unlisted: false,
+                json_name: None,
             }],
             methods: Vec::new(),
             contracts: vec![ContractTable {
@@ -532,6 +536,7 @@ fn lower_reporting(program: &ast::Program, checked: &CheckedProgram, report: boo
                     name: format!("_{index}"),
                     ty: ir_type(ty, instance_base, enum_instance_base, checked),
                     unlisted: false,
+                    json_name: None,
                 })
                 .collect(),
         });
@@ -583,6 +588,7 @@ fn lower_reporting(program: &ast::Program, checked: &CheckedProgram, report: boo
                         name: field.name.clone(),
                         ty: ir_type(field.ty, instance_base, enum_instance_base, checked),
                         unlisted: false,
+                        json_name: None,
                     });
                 }
                 variants.push(indices);

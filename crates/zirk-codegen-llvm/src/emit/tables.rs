@@ -396,7 +396,10 @@ impl<'ctx, 'a> Tables<'ctx, 'a> {
         fields.push(word.const_int(layout.fields.len() as u64, false).into());
         let mut union_fields = Vec::new();
         for (field_index, field) in layout.fields.iter().enumerate() {
-            let key_bytes = context.const_string(field.name.as_bytes(), false);
+            // The name in JSON, when it is another one, follows the field's.
+            let json_name = field.json_name.as_deref().unwrap_or_default();
+            let key = [field.name.as_str(), json_name].concat();
+            let key_bytes = context.const_string(key.as_bytes(), false);
             let key_global = llvm.add_global(
                 key_bytes.get_type(),
                 None,
@@ -436,7 +439,14 @@ impl<'ctx, 'a> Tables<'ctx, 'a> {
             };
 
             fields.push(key_global.as_pointer_value().into());
-            fields.push(word.const_int(field.name.len() as u64, false).into());
+            fields.push(
+                word.const_int(
+                    field.name.len() as u64
+                        | (json_name.len() as u64) << zirk_runtime_core::display::JSON_NAME_SHIFT,
+                    false,
+                )
+                .into(),
+            );
             fields.push(field_offset.into());
             fields.push(
                 field_type

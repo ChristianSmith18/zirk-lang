@@ -212,6 +212,11 @@ impl GeneratedValidationRule {
     }
 }
 
+/// How a `ParameterError` names the parameter that it is about.
+pub fn parameter_place(name: &str, start: u32) -> String {
+    format!("{name}@{start}")
+}
+
 #[derive(Debug, Clone)]
 struct StagedGeneratedValidator {
     target_span: Span,
@@ -231,7 +236,13 @@ impl StagedGeneratedValidator {
     fn error(&self) -> &str {
         self.issues
             .as_ref()
-            .map_or("InvalidArgumentError", |issues| issues.error.as_str())
+            .map_or("InvalidArgumentError", |issues| {
+                if self.is_on_parameter() {
+                    issues.parameter_error.as_str()
+                } else {
+                    issues.error.as_str()
+                }
+            })
     }
 
     /// Whether the rule guards a field, which is checked at the end of the
@@ -2651,9 +2662,10 @@ fn with_values_last(parameters: &[Param], values: usize, given: Vec<Arg>) -> Vec
                 .unwrap_or(values),
             None if argument.is_spread => values,
             None => {
-                let index = next.min(values);
-                next += 1;
-                index
+                while next < values && fixed[next].is_some() {
+                    next += 1;
+                }
+                next
             }
         };
         if index == values {
@@ -2667,7 +2679,15 @@ fn with_values_last(parameters: &[Param], values: usize, given: Vec<Arg>) -> Vec
         .zip(fixed)
         .filter(|(parameter, _)| !parameter.variadic)
         .filter_map(|(parameter, argument)| {
-            argument.or_else(|| parameter.default.clone().map(Arg::positional))
+            argument
+                .or_else(|| parameter.default.clone().map(Arg::positional))
+                .or_else(|| {
+                    parameter.optional.then(|| {
+                        Arg::positional(Expr::Null(zirk_ast::NullLit {
+                            span: parameter.span,
+                        }))
+                    })
+                })
         })
         .chain(listed)
         .collect()
@@ -9919,6 +9939,23 @@ fn apply_staged_generated_validators(
     }
 
     let issues = IssueClasses::of(sources, program).map(Arc::new);
+    if issues.is_none()
+        && let Some(validator) = (validators.iter())
+            .find(|validator| matches!(validator.rule, GeneratedValidationRule::That(_)))
+    {
+        sink.emit(source_error(
+            sources,
+            Code::new("E0497"),
+            format!(
+                "decorator `@{}` needs `std.data` to report its rule",
+                validator.decorator_name
+            ),
+            validator.application_span,
+            "`builder.require_that` and `builder.validate_with` throw a `ValidationError`",
+            Some("write `import { ValidationError } from std.data::validate;` in the file of the decorator"),
+        ));
+        return false;
+    }
     for validator in &mut validators {
         validator.issues.clone_from(&issues);
     }
@@ -9940,7 +9977,9 @@ fn apply_staged_generated_validators(
                 let Some(check) = rule.check(sources, validator, issues, name, name, ty) else {
                     return false;
                 };
-                let statement = issues.report_all(vec![check], validator.application_span);
+                let at = validator.application_span;
+                let thrown = issues.throw_of_parameter(issues.found(at), validator);
+                let statement = issues.report_with(vec![check], thrown, at);
                 if !insert_parameter_validation(
                     program,
                     validator.target_span,
@@ -10153,6 +10192,7 @@ fn apply_constructor_field_validators(
 #[derive(Debug)]
 struct IssueClasses {
     error: String,
+    parameter_error: String,
     issue: String,
     /// A file without text, whose places the generated expressions take.
     file: FileId,
@@ -10178,6 +10218,7 @@ impl IssueClasses {
         let (error, issue) = (named("ValidationError")?, named("ValidationIssue")?);
         Some(Self {
             error,
+            parameter_error: named("ParameterError")?,
             issue,
             file: sources.add(SourceFile::new("<rules>", String::new())),
             places: std::sync::atomic::AtomicU32::new(0),
@@ -10265,14 +10306,25 @@ impl IssueClasses {
         })
     }
 
-    /// Makes a check throw a `ValidationError` with its failure.
+    /// Throws the failures of a parameter, with the place of it.
+    fn throw_of_parameter(&self, issues: Expr, validator: &StagedGeneratedValidator) -> Stmt {
+        let at = validator.application_span;
+        let place = parameter_place(&validator.target_name, validator.target_span.start);
+        let arguments = vec![issues, self.text(&place, at)];
+        Stmt::Throw(ThrowStmt {
+            value: Some(self.call(self.path(&self.parameter_error, at), arguments, at)),
+            span: at,
+        })
+    }
+
+    /// Makes a check of a parameter throw its failure.
     fn report_one(&self, check: &mut Stmt, validator: &StagedGeneratedValidator, path: &str) {
         let at = validator.application_span;
         let issues = Expr::Collection(CollectionLiteralExpr {
             elements: vec![CollectionElement::Scalar(self.issue(validator, path))],
             span: self.place(at),
         });
-        replace_throw(check, &self.throw(issues, at));
+        replace_throw(check, &self.throw_of_parameter(issues, validator));
     }
 
     /// Makes a check add its failure to the list of [`Self::report_all`].
@@ -10295,6 +10347,11 @@ impl IssueClasses {
 
     /// Runs every check and throws once, with what they found.
     fn report_all(&self, checks: Vec<Stmt>, at: Span) -> Stmt {
+        let thrown = self.throw(self.found(at), at);
+        self.report_with(checks, thrown, at)
+    }
+
+    fn report_with(&self, checks: Vec<Stmt>, thrown: Stmt, at: Span) -> Stmt {
         let mut list = TypeRef::new("List", at);
         list.arguments.push(TypeRef::new(&self.issue, at));
         let mut statements = vec![Stmt::Let(LetStmt {
@@ -10317,7 +10374,7 @@ impl IssueClasses {
                 span: self.place(at),
             }),
             then_branch: Block {
-                statements: vec![self.throw(self.found(at), at)],
+                statements: vec![thrown],
                 span: at,
             },
             else_branch: None,

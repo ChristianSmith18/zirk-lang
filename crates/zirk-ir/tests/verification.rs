@@ -84,6 +84,7 @@ fn verifier_rejects_union_injection_with_mismatched_payload_type() {
         .enumerate()
         .map(|(index, ty)| ObjectField {
             unlisted: false,
+            json_name: None,
             name: format!("member{index}"),
             ty: *ty,
         })
@@ -141,6 +142,7 @@ fn verifier_rejects_union_bridge_with_wrong_payload_width() {
         name: "$Union0".into(),
         fields: vec![ObjectField {
             unlisted: false,
+            json_name: None,
             name: "payload".into(),
             ty: IrType::Boolean,
         }],
@@ -179,6 +181,7 @@ fn verifier_rejects_union_projection_from_a_different_union_type() {
             .enumerate()
             .map(|(index, ty)| ObjectField {
                 unlisted: false,
+                json_name: None,
                 name: format!("payload{index}"),
                 ty: *ty,
             })
@@ -236,6 +239,7 @@ fn verifier_rejects_union_dispatch_with_missing_alternative_target() {
         .enumerate()
         .map(|(index, ty)| ObjectField {
             unlisted: false,
+            json_name: None,
             name: format!("payload{index}"),
             ty: *ty,
         })
@@ -289,6 +293,7 @@ fn verifier_accepts_nested_union_alternatives_with_consistent_bridge_layouts() {
         .enumerate()
         .map(|(index, ty)| ObjectField {
             unlisted: false,
+            json_name: None,
             name: format!("payload{index}"),
             ty: *ty,
         })
@@ -299,6 +304,7 @@ fn verifier_accepts_nested_union_alternatives_with_consistent_bridge_layouts() {
         .enumerate()
         .map(|(index, ty)| ObjectField {
             unlisted: false,
+            json_name: None,
             name: format!("payload{index}"),
             ty: *ty,
         })
@@ -339,6 +345,7 @@ fn verifier_rejects_union_bridge_with_forged_physical_layout_metadata() {
             .enumerate()
             .map(|(index, ty)| ObjectField {
                 unlisted: false,
+                json_name: None,
                 name: format!("payload{index}"),
                 ty: *ty,
             })
@@ -384,6 +391,7 @@ fn verifier_accepts_a_null_capable_nullable_union_alternative() {
         .enumerate()
         .map(|(index, ty)| ObjectField {
             unlisted: false,
+            json_name: None,
             name: format!("payload{index}"),
             ty: *ty,
         })
@@ -421,6 +429,7 @@ fn verifier_accepts_nullable_nested_union_alternatives() {
             .enumerate()
             .map(|(index, ty)| ObjectField {
                 unlisted: false,
+                json_name: None,
                 name: format!("payload{index}"),
                 ty: *ty,
             })
@@ -917,6 +926,7 @@ fn borrowed_value_field_paths_are_typed_and_enum_paths_are_rejected() {
         name: "Payload".into(),
         fields: vec![zirk_ir::ObjectField {
             unlisted: false,
+            json_name: None,
             name: "count".into(),
             ty: IrType::Int(IntWidth::I32),
         }],
@@ -927,6 +937,7 @@ fn borrowed_value_field_paths_are_typed_and_enum_paths_are_rejected() {
         name: "Choice".into(),
         fields: vec![zirk_ir::ObjectField {
             unlisted: false,
+            json_name: None,
             name: "value".into(),
             ty: IrType::Int(IntWidth::I32),
         }],
@@ -1539,6 +1550,7 @@ fn borrowed_view_cannot_escape_through_slots_returns_or_instructions() {
         name: "Escaping".into(),
         fields: vec![ObjectField {
             unlisted: false,
+            json_name: None,
             name: "view".into(),
             ty: IrType::BorrowedView {
                 region: 7,
@@ -2559,6 +2571,7 @@ fn job_outcome_wait_take_rejects_unmanaged_and_aggregate_outputs() {
         name: "ContainsString".into(),
         fields: vec![ObjectField {
             unlisted: false,
+            json_name: None,
             name: "text".into(),
             ty: IrType::String,
         }],
@@ -2702,6 +2715,7 @@ fn an_enum_with_an_invalid_flattened_reference_path_is_rejected() {
         name: "Broken".into(),
         fields: vec![ObjectField {
             unlisted: false,
+            json_name: None,
             name: "payload".into(),
             ty: IrType::String,
         }],
@@ -2732,6 +2746,7 @@ fn an_infinitely_recursive_inline_layout_is_rejected_before_codegen() {
         name: "Recursive".into(),
         fields: vec![ObjectField {
             unlisted: false,
+            json_name: None,
             name: "self_value".into(),
             ty: IrType::Value(0),
         }],
@@ -3353,6 +3368,7 @@ fn abstract_class_tables_are_checked_against_both_layouts() {
         name: name.into(),
         ty,
         unlisted: false,
+        json_name: None,
     };
     let whole = IrType::Int(IntWidth::I64);
     let table = |class: u32, method: &str, fields: Vec<u32>| AbstractTable {

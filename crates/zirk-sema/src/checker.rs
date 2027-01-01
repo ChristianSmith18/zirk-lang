@@ -233,10 +233,10 @@ fn json_codec_declared_fields(class: &ClassDecl) -> (Vec<FieldDecl>, bool) {
 const JSON_CODEC_FILE: &str = "<generated-json-codec>";
 
 /// The parameter that starts the constructor a generated codec adds.
-const JSON_CODEC_PARAMETER: &str = "__json_document";
+pub(crate) const JSON_CODEC_PARAMETER: &str = "__json_document";
 
 /// The methods of a generated codec that a class can have on its own.
-const JSON_CODEC_METHODS: [&str; 4] = ["decode", "encode", "decode_json", "encode_json"];
+pub(crate) const JSON_CODEC_METHODS: [&str; 4] = ["decode", "encode", "decode_json", "encode_json"];
 
 /// Whether the class has no `construct` of its own. Decorators add an empty
 /// one to hold their rules, which starts and ends where they do.
@@ -3711,6 +3711,9 @@ struct Checker<'a> {
     added_fields: HashSet<Span>,
     /// The fields with `@InputOnly`.
     input_only: HashSet<Span>,
+    /// The fields that `@Name` and `@Ignore` are about.
+    json_names: HashMap<Span, String>,
+    unwritten: HashSet<Span>,
     /// The position of the constructor that receives the fields by name, in
     /// the classes that have one.
     named_constructors: HashMap<u32, usize>,
@@ -5078,6 +5081,8 @@ impl<'a> Checker<'a> {
             implicit_constructors: HashMap::new(),
             added_fields: HashSet::new(),
             input_only: HashSet::new(),
+            json_names: HashMap::new(),
+            unwritten: HashSet::new(),
             named_constructors: HashMap::new(),
             fn_types: Vec::new(),
             job_types: Vec::new(),
@@ -5467,6 +5472,8 @@ impl<'a> Checker<'a> {
                     is_static: false,
                     owner: class_id,
                     input_only: false,
+                    json_name: None,
+                    unwritten: false,
                 },
                 FieldInfo {
                     name: "haystack".to_string(),
@@ -5478,6 +5485,8 @@ impl<'a> Checker<'a> {
                     is_static: false,
                     owner: class_id,
                     input_only: false,
+                    json_name: None,
+                    unwritten: false,
                 },
                 FieldInfo {
                     name: "start".to_string(),
@@ -5489,6 +5498,8 @@ impl<'a> Checker<'a> {
                     is_static: false,
                     owner: class_id,
                     input_only: false,
+                    json_name: None,
+                    unwritten: false,
                 },
                 FieldInfo {
                     name: "end".to_string(),
@@ -5500,6 +5511,8 @@ impl<'a> Checker<'a> {
                     is_static: false,
                     owner: class_id,
                     input_only: false,
+                    json_name: None,
+                    unwritten: false,
                 },
                 FieldInfo {
                     name: "regex".to_string(),
@@ -5511,6 +5524,8 @@ impl<'a> Checker<'a> {
                     is_static: false,
                     owner: class_id,
                     input_only: false,
+                    json_name: None,
+                    unwritten: false,
                 },
             ],
             constructors: Vec::new(),
@@ -7389,11 +7404,20 @@ impl<'a> Checker<'a> {
     /// before declaration and conformance checks. The methods then use the
     /// same checker, IR, interpreter, and native paths as handwritten code.
     fn expand_json_codec_classes(&mut self, program: &mut Cow<'_, Program>) {
-        self.input_only.extend(
-            (program.data_options.iter())
-                .filter(|option| option.kind == zirk_ast::DataOptionKind::InputOnly)
-                .map(|option| option.target),
-        );
+        for option in &program.data_options {
+            match &option.kind {
+                zirk_ast::DataOptionKind::InputOnly => {
+                    self.input_only.insert(option.target);
+                }
+                zirk_ast::DataOptionKind::Ignore => {
+                    self.unwritten.insert(option.target);
+                }
+                zirk_ast::DataOptionKind::Name(name) => {
+                    self.json_names.insert(option.target, name.clone());
+                }
+                _ => {}
+            }
+        }
         let Some(json_codec_contract) = self.contracts.iter().position(|contract| {
             self.is_declared_by(&contract.name, contract.span, "std.json", "JSONCodec")
         }) else {
@@ -11018,6 +11042,8 @@ impl<'a> Checker<'a> {
                     is_static: false,
                     owner: id,
                     input_only: false,
+                    json_name: None,
+                    unwritten: false,
                 }],
                 // `construct(reason: String)`: one parameter, no user-visible
                 // body — `zirk-ir::lower_construction`'s own special case for
@@ -14425,6 +14451,8 @@ impl<'a> Checker<'a> {
                 is_static: false,
                 owner: id,
                 input_only: false,
+                json_name: None,
+                unwritten: false,
             });
         }
 
@@ -14513,6 +14541,8 @@ impl<'a> Checker<'a> {
                 default: field.default.clone(),
                 is_static: field.is_static,
                 input_only: self.input_only.contains(&field.span),
+                json_name: self.json_names.get(&field.span).cloned(),
+                unwritten: self.unwritten.contains(&field.span),
             });
         }
 
@@ -14602,6 +14632,8 @@ impl<'a> Checker<'a> {
                 default: None,
                 is_static: false,
                 input_only: self.input_only.contains(&param.span),
+                json_name: self.json_names.get(&param.span).cloned(),
+                unwritten: self.unwritten.contains(&param.span),
             });
         }
 
@@ -48348,6 +48380,8 @@ mod borrowed_view_checker_tests {
                 default: None,
                 is_static: false,
                 input_only: false,
+                json_name: None,
+                unwritten: false,
             }],
         );
         let named_id = checker.classes.len() as u32;
@@ -48381,6 +48415,8 @@ mod borrowed_view_checker_tests {
                 default: None,
                 is_static: false,
                 input_only: false,
+                json_name: None,
+                unwritten: false,
             }],
         );
         let generic_id = checker.classes.len() as u32;
@@ -48639,6 +48675,8 @@ mod borrowed_view_checker_tests {
                     default: None,
                     is_static: false,
                     input_only: false,
+                    json_name: None,
+                    unwritten: false,
                 }],
             ));
             checker.classes.push(minimal_class(
@@ -48653,6 +48691,8 @@ mod borrowed_view_checker_tests {
                     default: None,
                     is_static: false,
                     input_only: false,
+                    json_name: None,
+                    unwritten: false,
                 }],
             ));
             Base::Class(0)
@@ -48676,6 +48716,8 @@ mod borrowed_view_checker_tests {
                     default: None,
                     is_static: false,
                     input_only: false,
+                    json_name: None,
+                    unwritten: false,
                 }],
             ));
             checker.classes.push(minimal_class("Child", Vec::new()));

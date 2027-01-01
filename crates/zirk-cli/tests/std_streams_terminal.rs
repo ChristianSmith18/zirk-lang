@@ -976,8 +976,8 @@ fn the_named_resources_are_asked_for_once_at_the_start() {
     };
     let file = root.canonicalize().unwrap().join("config.txt");
     let question = format!(
-        "    environment.read: ZIRK_NAMED_A\n    environment.read: ZIRK_NAMED_B\n    \
-         filesystem.read: {}\n",
+        "    filesystem.read: {}\n    environment.read: ZIRK_NAMED_A\n    \
+         environment.read: ZIRK_NAMED_B\n",
         file.display()
     );
 

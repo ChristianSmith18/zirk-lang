@@ -1,7 +1,9 @@
 {"id":7,"name":"Ana","email":"ana@example.com","birth_year":1990,"slug":"a-b","code":"X","addresses":[{"city_name":"Lima"}],"shown_as":"Ana <ana@example.com>"}
 User(id: 7, name: Ana, email: ana@example.com, year: 1990, cache: internal, slug: a-b, code: X, addresses: [Address(city: Lima)])
+{"id":7,"name":"Ana","email":"ana@example.com","birth_year":1990,"slug":"a-b","code":"X","addresses":[{"city_name":"Lima"}]}
 {"id":7,"name":"Ana","email":"ana@example.com","birth_year":null,"slug":null,"code":"none","addresses":[],"shown_as":"Ana <ana@example.com>"}
 User(id: 7, name: Ana, email: ana@example.com, year: <Null>, cache: internal, slug: <Null>, code: none, addresses: [])
+{"id":7,"name":"Ana","email":"ana@example.com","birth_year":null,"slug":null,"code":"none","addresses":[]}
 name [Length] must have a length between 2 and 40
 email [Email] write a valid email
 password [Length] must have a length of at least 5

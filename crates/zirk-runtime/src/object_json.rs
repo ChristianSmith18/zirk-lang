@@ -308,12 +308,18 @@ impl Shape {
             fields: Vec::new(),
         };
         let fields = declared_fields(descriptor);
-        for (index, (name, field)) in fields.clone().enumerate() {
+        for (index, (_, field)) in fields.clone().enumerate() {
+            let name = field.json_name;
             shape.concealed |= field.tag == CONCEALED_FIELD_TAG;
             shape.declared += 1;
             shape.longest_name = shape.longest_name.max(name.len());
             // A name has one value: that of the first field that bears it.
-            if field.listed && !fields.clone().take(index).any(|(other, _)| other == name) {
+            if field.listed
+                && !fields
+                    .clone()
+                    .take(index)
+                    .any(|(_, other)| other.json_name == name)
+            {
                 let mut quoted = Text::default();
                 quoted.key(name);
                 shape.fields.push(ShapeField {

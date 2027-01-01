@@ -102,6 +102,33 @@ share class ValidationError extends InvalidArgumentError {
     code(): String { return "E_VALIDATION"; }
 }
 
+// A parameter does not follow its rules. The route of a server whose handler
+// has that parameter rejects the request with it.
+share class ParameterError extends ValidationError {
+    private inmut place: String;
+
+    construct(found: List<ValidationIssue>, place: String) {
+        super(found);
+        this.place = place;
+    }
+
+    // Which parameter it is, for the generated routes.
+    __place(): String { return this.place; }
+
+    // Each issue as `_reject` of a request takes them: its path in the value,
+    // its rule and its message.
+    __texts(name: String): List<String> {
+        mut texts: List<String> = List();
+        for issue in this.issues() {
+            inmut path = issue.path;
+            texts.add(path.starts_with(name) ? path.substring(name.length, path.length) : path);
+            texts.add(issue.rule);
+            texts.add(issue.message);
+        }
+        return texts;
+    }
+}
+
 // A JSON document has the fields of a class, and their values do not follow
 // its rules. A `catch JsonConversionError` receives it too.
 share class JsonValidationError extends JsonIssuesError {

@@ -874,3 +874,102 @@ fn a_test_file_uses_a_body_class_and_an_error_of_the_language() {
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+/// A class whose decorators of `std.data` say how it is read and written, and
+/// a parameter with one of its rules.
+const DATA: &str = r#"
+import { App, Body, Controlled, Controller, Get, Injectable, Module, Path, Wrap } from "./framework";
+import { HTTPHeaders, HTTPMethod, HTTPNext, HTTPRequest, HTTPResponse, HTTPRouteStep } from std.http;
+import { transform } from std.data;
+import { Ignore, InputOnly, Name, OutputOnly, Strict, Trim } from std.data::transform;
+import { Email, Min, ValidationError } from std.data::validate;
+import { stdout } from std.io;
+
+@Strict share class NewUser {
+    @Trim name: String;
+    @Name("e_mail") @Email email: String;
+    @InputOnly password: String;
+    @OutputOnly id: Int32 = 9;
+    @Ignore cache: String = "internal";
+    @OutputOnly @Name("shown_as") label(): String { return this.name + "!"; }
+}
+fn example(): NewUser throws ValidationError { return NewUser(name: "Ana", email: "a@b.cl", password: "secret"); }
+fn twice(@Min(2) id: Int32): Int32 { return id * 2; }
+
+@Injectable() share class Marker implements HTTPRouteStep {
+    construct() {}
+    run(request: HTTPRequest, next: HTTPNext): HTTPResponse { return next.proceed(request); }
+}
+@Controller("/users") share class Users implements Controlled {
+    construct() {}
+    @Get("/new") create(@Body() user: NewUser): NewUser { return user; }
+    @Get("/all") all(): List<NewUser> throws ValidationError { return [example()]; }
+    @Get("/any") any(): HTTPResponse {
+        try { return HTTPResponse.from_json(200, example()); } catch Throwable(_) { return HTTPResponse.from_text(500, "no"); }
+    }
+    @Get("/own") own(): String throws ValidationError { return twice(1).to_string(); }
+    @Get("/:id") one(@Path("id") @Min(2) id: Int32): String { return id.to_string(); }
+    @Wrap(Marker) @Get("/wrapped/:id") wrapped(@Path("id") @Min(2) id: Int32): String { return id.to_string(); }
+}
+@Module([Users], [], [Marker], []) share class AppModule implements Controlled { construct() {} }
+
+fn bytes(text: String): Array<Byte> {
+    inmut read = text.bytes();
+    mut all: Array<Byte> = Array(read.length);
+    mut at: UInt64 = 0;
+    while at < read.length { all[at] = read[at]; at += 1; }
+    return all;
+}
+fn show(app: App, target: String, body: String): Void {
+    mut headers = HTTPHeaders.create();
+    _ = headers.add("Content-Type", "application/json");
+    match HTTPRequest.create(HTTPMethod.Post, target, headers, bytes(body)) {
+        Error(_) => { stdout.println("refused"); }
+        Ok(request) => {
+            inmut answer = app.answer(request);
+            inmut shown = match answer.text() { Ok(text) => text; Error(_) => "-"; };
+            stdout.println(answer.status_code().to_string() + " " + shown);
+        }
+    }
+}
+fn main(): Void {
+    try {
+        inmut app: App = App.create(AppModule);
+        show(app, "/users/new", "\{\"name\":\" Ana \",\"e_mail\":\"a@b.cl\",\"password\":\"secret\"}");
+        show(app, "/users/new", "\{\"name\":\"Ana\",\"e_mail\":\"a\",\"password\":\"secret\"}");
+        show(app, "/users/new", "\{\"name\":\"Ana\",\"e_mail\":\"a@b.cl\",\"password\":\"secret\",\"x\":1}");
+        show(app, "/users/all", "");
+        show(app, "/users/any", "");
+        show(app, "/users/3", "");
+        // The rule of the handler rejects the request, and the one of another
+        // function is a failure of the program.
+        show(app, "/users/1", "");
+        show(app, "/users/wrapped/1", "");
+        show(app, "/users/wrapped/2", "");
+        show(app, "/users/own", "");
+        stdout.println(transform.to_json(example()));
+    } catch Throwable(error) { stdout.println("failed " + error.message()); }
+}
+main();
+"#;
+
+#[test]
+fn the_decorators_of_std_data_work_in_the_routes() {
+    let project = write_quiet_project("data_rules", DATA);
+    let output = TestCommand::new(compiler())
+        .args(["run", "."])
+        .current_dir(&project)
+        .output()
+        .unwrap();
+    let user = r#"{"name":"Ana","e_mail":"a@b.cl","id":9,"shown_as":"Ana!"}"#;
+    assert_eq!(
+        normalize(&String::from_utf8_lossy(&output.stdout)),
+        format!(
+            "200 {user}\n400 Invalid JSON request body\n400 Invalid JSON request body\n200 [{user}]\n\
+             200 {{\"name\":\"Ana\",\"e_mail\":\"a@b.cl\",\"id\":9}}\n\
+             200 3\n400 Invalid route parameter\n400 Invalid route parameter\n200 2\n500 Internal Server Error\n{user}\n"
+        ),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}

@@ -1053,10 +1053,13 @@ pub struct ContractLayout {
 pub struct ObjectField {
     pub name: String,
     pub ty: IrType,
-    /// Not `public` in the source, or `@InputOnly`: left out of the JSON of the
-    /// object.
+    /// Not `public` in the source, `@InputOnly` or `@Ignore`: left out of the
+    /// JSON of the object.
     #[serde(default)]
     pub unlisted: bool,
+    /// The name that `@Name` gives the field in that JSON.
+    #[serde(default)]
+    pub json_name: Option<String>,
 }
 
 impl ObjectField {
