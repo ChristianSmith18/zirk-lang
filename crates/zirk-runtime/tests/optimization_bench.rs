@@ -52,10 +52,10 @@ mod ordered;
 mod priority_queue;
 // Nothing registers in it here: none of the measured tasks owns a resource of
 // the network.
-#[path = "../src/network_hooks.rs"]
-mod network_hooks;
 #[path = "../src/native_slice.rs"]
 mod native_slice;
+#[path = "../src/network_hooks.rs"]
+mod network_hooks;
 #[path = "../src/object.rs"]
 mod object;
 #[path = "../src/pool.rs"]
