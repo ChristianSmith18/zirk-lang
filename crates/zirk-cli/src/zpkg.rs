@@ -5934,6 +5934,8 @@ mod tests {
             let mut source = include_str!("../../../demo/50-decorador-clase.zrk")
                 .replace("\r\n", "\n")
                 .replace("@WithId\nclass User", "@WithId\nshare class User");
+            // A package cannot run what is outside of every function.
+            source.truncate(source.rfind("main();").unwrap());
             source.push_str(
                 r#"
                 class ProviderDescriptor { construct(public token: String, public qualifier: String, public implementation: String, public factory: String, public scope: String, public dependencies: Array<String>) {} }
