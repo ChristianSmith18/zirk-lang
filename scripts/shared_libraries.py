@@ -10,7 +10,7 @@ and no time. Cargo still checks every one of them and compiles again any that
 does not fit, so a stale store costs time and never a wrong result.
 
 The crates of this repository are never kept. The stores together stay under
-ZIRK_LIBRARIES_LIMIT_GB (default 0, which turns this off): the ones unused for
+ZIRK_LIBRARIES_LIMIT_GB (default 4; 0 turns this off): the ones unused for
 longest go first.
 """
 
@@ -30,7 +30,7 @@ UNIT = re.compile(r"^(?P<name>.+)-(?P<hash>[0-9a-f]{16})(\..*)?$")
 
 
 def limit():
-    return float(os.environ.get("ZIRK_LIBRARIES_LIMIT_GB", "0")) * 1e9
+    return float(os.environ.get("ZIRK_LIBRARIES_LIMIT_GB", "4")) * 1e9
 
 
 def stores(state):

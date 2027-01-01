@@ -537,6 +537,17 @@ pub struct DeclaredPermission {
     pub requester: String,
     pub capability: String,
     pub resource: String,
+    /// The application named it, and its approval is also for this package.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shared: bool,
+}
+
+impl DeclaredPermission {
+    /// Whether an approval of one is an approval of the other.
+    pub fn is_same(&self, other: &Self) -> bool {
+        (&self.requester, &self.capability, &self.resource)
+            == (&other.requester, &other.capability, &other.resource)
+    }
 }
 
 #[cfg(test)]

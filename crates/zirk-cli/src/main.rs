@@ -1577,12 +1577,21 @@ fn permissions(args: &[String]) -> i32 {
                 }
             }
         }
+        [command, project, option, name] if command == "revoke" && option == "--only" => {
+            match zirk_cli::approvals::revoke_only(std::path::Path::new(project), name) {
+                Ok(()) => 0,
+                Err(error) => {
+                    eprintln!("ERROR: {error}");
+                    1
+                }
+            }
+        }
         _ => fail(
             codes::INVALID_USAGE,
             "invalid permissions command",
             "requirements and exact consent can be inspected or diffed; approval is requested at protected operations and recorded in history",
             Some(
-                "write `zirk permissions inspect|diff|history|revoke <project-directory, .zkinit, or script.zrk>`; exact consent is requested by `zirk run` at the protected operation",
+                "write `zirk permissions inspect|diff|history|revoke <project-directory, .zkinit, or script.zrk>`; `revoke <project> --only <name>` is for the project alone or one of its packages",
             ),
         ),
     }

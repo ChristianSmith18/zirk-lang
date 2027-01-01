@@ -18,8 +18,8 @@ Allow these 3 exact operations? [y/N]
 
 - **Which packages.** The direct dependencies of the application that declare the capability in their own `requires`. A package of a package is not included: it asks under its own name, as today.
 - **Which resources.** Only the ones that the manifest of the application names. There are no patterns.
-- **What is saved.** One record for the application and one for each package shown, the same as if the person had approved each question. Any of them can be revoked alone.
-- **What is not shared.** `secrets.read`. Its value is a secret by declaration, and a package that needs one asks for it under its own name.
+- **What is saved.** One record for the application and one for each package shown, the same as if the person had approved each question. Any of them can be revoked alone, with `zirk permissions revoke <project> --only <name>`.
+- **What is not shared.** `secrets.read`: its value is a secret by declaration. `native.call` is not shared either, because native code could read a secret. A package that needs one of them asks for it under its own name.
 - **`n`** denies the list for this run, to the application and to the packages shown.
 - **Later changes.** When an update makes a package declare another capability, or the application adds a dependency, the start asks again, only for what is missing.
 - **Without a terminal** nothing is approved, as today.
@@ -35,4 +35,4 @@ Allow these 3 exact operations? [y/N]
 - **The application says who uses it**, as in `network.listen: "127.0.0.1:3000" for zirkles;`. It is the most exact one and shares nothing by itself, but every application of a framework has to write it.
 - **Keep the questions apart.** Nothing changes: one question of the application and one for each resource that a package uses.
 
-The proposal is recommended for frameworks. The first alternative can be added later for who wants to limit a package.
+The proposal was chosen. The first alternative can be added later for who wants to limit a package.
