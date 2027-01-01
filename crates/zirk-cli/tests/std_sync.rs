@@ -528,7 +528,7 @@ fn a_read_view_lends_nothing_to_write() {
         ("call", "v.add(Item(2));", "E0457"),
         ("looped", "for x in v { x.n = 3; }", "E0430"),
         ("local", "inmut x = v[0]; x.n = 3;", "E0430"),
-        ("method", "v[0].up();", "E0457"),
+        ("method", "v[0].up();", "E0430"),
     ] {
         let source = format!(
             "import {{ RwLock }} from std.sync;\n{PROTECTED_CLASSES}\n\
