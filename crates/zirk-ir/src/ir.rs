@@ -1053,7 +1053,8 @@ pub struct ContractLayout {
 pub struct ObjectField {
     pub name: String,
     pub ty: IrType,
-    /// Not `public` in the source: left out of the JSON of the object.
+    /// Not `public` in the source, or `@InputOnly`: left out of the JSON of the
+    /// object.
     #[serde(default)]
     pub unlisted: bool,
 }

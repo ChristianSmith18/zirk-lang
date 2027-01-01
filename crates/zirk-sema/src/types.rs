@@ -1405,6 +1405,8 @@ pub struct FieldInfo {
     pub default: Option<zirk_ast::Expr>,
     /// `static` fields live outside object instances.
     pub is_static: bool,
+    /// `@InputOnly`: no text or JSON of the object shows it.
+    pub input_only: bool,
 }
 
 /// A generic type parameter, as the checker sees it.

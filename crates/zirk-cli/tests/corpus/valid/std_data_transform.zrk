@@ -1,4 +1,5 @@
 import { stdout } from std.io;
+import { JSON } from std.json;
 import { transform, validate } from std.data;
 import { Email, Length, Min, ValidationError } from std.data::validate;
 import {
@@ -69,6 +70,15 @@ class Promoted {
     ) { }
 }
 
+// A password stays out of every text of its object.
+class Login {
+    user: String;
+    @InputOnly password: String;
+    private attempts: Int32 = 3;
+
+    tries(): Int32 { return this.attempts; }
+}
+
 fn show(error: ValidationError): Void {
     for issue in error.issues() { stdout.println("{issue.path} [{issue.rule}] {issue.message}"); }
 }
@@ -99,3 +109,9 @@ try {
     inmut promoted = transform.from_object<Promoted>(data);
     stdout.println(transform.to_json(promoted), promoted);
 } catch ValidationError(error) { show(error); }
+
+inmut login = Login(user: "ana", password: "secret");
+inmut opened: Object = login;
+stdout.println(login, login.to_string(), opened, login.tries());
+stdout.println(JSON.stringify(opened));
+stdout.println([login], login.password.length);

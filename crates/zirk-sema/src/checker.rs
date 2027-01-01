@@ -3696,6 +3696,8 @@ struct Checker<'a> {
     /// The fields that a decorator added to a class. They start at zero, since
     /// who creates the object did not write them.
     added_fields: HashSet<Span>,
+    /// The fields with `@InputOnly`.
+    input_only: HashSet<Span>,
     /// The position of the constructor that receives the fields by name, in
     /// the classes that have one.
     named_constructors: HashMap<u32, usize>,
@@ -5062,6 +5064,7 @@ impl<'a> Checker<'a> {
             data_classes: HashSet::new(),
             implicit_constructors: HashMap::new(),
             added_fields: HashSet::new(),
+            input_only: HashSet::new(),
             named_constructors: HashMap::new(),
             fn_types: Vec::new(),
             job_types: Vec::new(),
@@ -5450,6 +5453,7 @@ impl<'a> Checker<'a> {
                     default: None,
                     is_static: false,
                     owner: class_id,
+                    input_only: false,
                 },
                 FieldInfo {
                     name: "haystack".to_string(),
@@ -5460,6 +5464,7 @@ impl<'a> Checker<'a> {
                     default: None,
                     is_static: false,
                     owner: class_id,
+                    input_only: false,
                 },
                 FieldInfo {
                     name: "start".to_string(),
@@ -5470,6 +5475,7 @@ impl<'a> Checker<'a> {
                     default: None,
                     is_static: false,
                     owner: class_id,
+                    input_only: false,
                 },
                 FieldInfo {
                     name: "end".to_string(),
@@ -5480,6 +5486,7 @@ impl<'a> Checker<'a> {
                     default: None,
                     is_static: false,
                     owner: class_id,
+                    input_only: false,
                 },
                 FieldInfo {
                     name: "regex".to_string(),
@@ -5490,6 +5497,7 @@ impl<'a> Checker<'a> {
                     default: None,
                     is_static: false,
                     owner: class_id,
+                    input_only: false,
                 },
             ],
             constructors: Vec::new(),
@@ -7359,7 +7367,11 @@ impl<'a> Checker<'a> {
     /// before declaration and conformance checks. The methods then use the
     /// same checker, IR, interpreter, and native paths as handwritten code.
     fn expand_json_codec_classes(&mut self, program: &mut Cow<'_, Program>) {
-        self.hide_input_only_fields(program);
+        self.input_only.extend(
+            (program.data_options.iter())
+                .filter(|option| option.kind == zirk_ast::DataOptionKind::InputOnly)
+                .map(|option| option.target),
+        );
         let Some(json_codec_contract) = self.contracts.iter().position(|contract| {
             self.is_declared_by(&contract.name, contract.span, "std.json", "JSONCodec")
         }) else {
@@ -10961,6 +10973,7 @@ impl<'a> Checker<'a> {
                     default: None,
                     is_static: false,
                     owner: id,
+                    input_only: false,
                 }],
                 // `construct(reason: String)`: one parameter, no user-visible
                 // body — `zirk-ir::lower_construction`'s own special case for
@@ -14367,6 +14380,7 @@ impl<'a> Checker<'a> {
                 default: None,
                 is_static: false,
                 owner: id,
+                input_only: false,
             });
         }
 
@@ -14454,6 +14468,7 @@ impl<'a> Checker<'a> {
                 owner: id,
                 default: field.default.clone(),
                 is_static: field.is_static,
+                input_only: self.input_only.contains(&field.span),
             });
         }
 
@@ -14542,6 +14557,7 @@ impl<'a> Checker<'a> {
                 owner: id,
                 default: None,
                 is_static: false,
+                input_only: self.input_only.contains(&param.span),
             });
         }
 
@@ -48270,6 +48286,7 @@ mod borrowed_view_checker_tests {
                 owner: 0,
                 default: None,
                 is_static: false,
+                input_only: false,
             }],
         );
         let named_id = checker.classes.len() as u32;
@@ -48302,6 +48319,7 @@ mod borrowed_view_checker_tests {
                 owner: 1,
                 default: None,
                 is_static: false,
+                input_only: false,
             }],
         );
         let generic_id = checker.classes.len() as u32;
@@ -48559,6 +48577,7 @@ mod borrowed_view_checker_tests {
                     owner: 0,
                     default: None,
                     is_static: false,
+                    input_only: false,
                 }],
             ));
             checker.classes.push(minimal_class(
@@ -48572,6 +48591,7 @@ mod borrowed_view_checker_tests {
                     owner: 1,
                     default: None,
                     is_static: false,
+                    input_only: false,
                 }],
             ));
             Base::Class(0)
@@ -48594,6 +48614,7 @@ mod borrowed_view_checker_tests {
                     owner: 0,
                     default: None,
                     is_static: false,
+                    input_only: false,
                 }],
             ));
             checker.classes.push(minimal_class("Child", Vec::new()));
