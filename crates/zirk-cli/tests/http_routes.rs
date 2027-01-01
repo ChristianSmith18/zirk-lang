@@ -98,6 +98,48 @@ fn first_of(items: List<String>): String { return items[0]; }
 fn same(items: List<String>): List<String> { return items; }
 fn call_it(work: Fn() => Int32): Int32 { return work(); }
 
+class App {
+    inmut title: String = "app";
+    mut answered: Int32 = 0;
+    mut hook: Fn() => Int32 = (): Int32 => 1;
+    mut last: Scope? = null;
+}
+class Scope {
+    inmut app: App;
+    mut seen: Int32 = 0;
+    inmut notes: List<String> = [];
+    construct(app: App) { this.app = app; }
+    note(value: String): Void { this.seen += 1; this.notes.add(value); }
+}
+class Shop {
+    inmut title: String = "shop";
+    mut answered: Int32 = 0;
+    inmut steps: List<Fn(Visit) => Int32> = [];
+    inmut closers: List<Fn(List<String>) => Void> = [];
+}
+class Visit {
+    inmut app: Shop;
+    mut seen: Int32 = 0;
+    inmut notes: List<String> = [];
+    construct(app: Shop) { this.app = app; }
+    note(value: String): Void { this.seen += 1; this.notes.add(value); }
+}
+class Tally { static inmut limit: Int32 = 9; }
+class Base { mut level: Int32; construct() { this.level = 0; } }
+class Derived extends Base { construct() { super(); } }
+class Either { mut value: Counter | Deep; construct(value: Counter | Deep) { this.value = value; } }
+class Anything { mut value: Object; construct(value: Object) { this.value = value; } }
+class Steps { inmut step: Step; construct(step: Step) { this.step = step; } }
+class Kept { inmut run: Fn(List<String>) => Int32; construct(run: Fn(List<String>) => Int32) { this.run = run; } }
+class Chosen { inmut run: Fn(List<String>) => Int32; construct(run: Fn(List<String>) => Int32) { this.run = run; } }
+class Swapped { mut run: Fn(List<String>) => Int32; construct(run: Fn(List<String>) => Int32) { this.run = run; } }
+class Onward { inmut go: Fn(Int32) => Int32; construct(go: Fn(Int32) => Int32) { this.go = go; } }
+fn pick(list: List<Fn(List<String>) => Int32>): Fn(List<String>) => Int32 { return list[0]; }
+fn call_with(work: Fn(List<String>) => Int32): Int32 { mut own: List<String> = ["a"]; return work(own); }
+fn raise(base: Base): Void { base.level += 1; }
+fn counting(): Fn() => Int32 { inmut own = Counter(); return (): Int32 => own.next(); }
+fn run_visits(app: Shop, scope: Visit): Int32 { mut sum: Int32 = 0; for step in app.steps { sum += step(scope); } return sum; }
+
 fn users_json(): String throws JsonConversionError {
     mut list: List<User> = [];
     mut id: Int32 = 1;
@@ -261,8 +303,164 @@ fn what_needs_its_thread_or_an_order_is_not_independent() {
         &route("/no-channel", "{ _ = channel.try_send(1); return text(\"ok\"); }"),
         &route("/no-spawn", "{ concurrent { _ = spawn { 1 }; } return text(\"ok\"); }"),
         &route("/no-parallel", "text(numbers.parallel.map((value: Int32): Int32 => value + 1).to_list().length.to_string())"),
-        &route("/no-function-value", "text(call_it(changing).to_string())"),
+        &route("/ok-function-value", "text(call_it(changing).to_string())"),
     ]
     .concat();
     check("thread", &main);
+}
+
+/// An application that every request reaches, and a scope that each one makes
+/// and that keeps the application.
+#[test]
+fn what_a_request_makes_is_apart_from_what_it_keeps() {
+    let main = [
+        "    inmut app = Shop();\n    app.steps.add((scope: Visit): Int32 => { scope.note(\"a\"); return scope.seen; });\n    app.steps.add((scope: Visit): Int32 => scope.app.title.length);\n",
+        &route("/ok-title", "text(app.title)"),
+        &route("/ok-scope", "{ inmut scope = Visit(app); scope.note(\"x\"); return text(scope.seen.to_string() + scope.app.title); }"),
+        &route("/ok-steps", "text(run_visits(app, Visit(app)).to_string())"),
+        &route("/no-answered", "{ app.answered += 1; return text(\"ok\"); }"),
+        &route("/no-answered-read", "text(app.answered.to_string())"),
+        &route("/no-answered-through", "{ inmut scope = Visit(app); scope.app.answered += 1; return text(\"ok\"); }"),
+    ]
+    .concat();
+    check("apart", &main);
+}
+
+/// Once a scope is kept in the application, what is written in a scope may be
+/// in the one that another request reads.
+#[test]
+fn what_a_request_leaves_behind_is_shared() {
+    let main = [
+        "    inmut app = App();\n",
+        &route("/no-leave", "{ inmut scope = Scope(app); app.last = scope; scope.note(\"x\"); return text(\"ok\"); }"),
+        &route("/no-left", "{ inmut last = app.last; if last != null { return text(last.seen.to_string()); } return text(\"none\"); }"),
+        &route("/ok-beside", "text(app.title)"),
+    ]
+    .concat();
+    check("leaves", &main);
+}
+
+#[test]
+fn a_stored_function_is_judged_by_those_it_can_be() {
+    let main = [
+        "    inmut app = Shop();\n    inmut log = Counter();\n    inmut closing: List<Fn(String) => Void> = [];\n    closing.add((name: String): Void => { if name != \"\" { _ = log.next(); } });\n    app.closers.add((items: List<String>): Void => { items.add(\"x\"); });\n    mut shared: List<String> = [];\n",
+        &route("/no-writes", "{ for work in closing { work(\"x\"); } return text(\"ok\"); }"),
+        &route("/no-written", "text(log.count.to_string())"),
+        &route("/no-gives-shared", "{ for work in app.closers { work(shared); } return text(\"ok\"); }"),
+        &route("/no-given", "text(shared.length.to_string())"),
+        &route("/ok-gives-own", "{ mut own: List<String> = []; for work in app.closers { work(own); } return text(own.length.to_string()); }"),
+    ]
+    .concat();
+    check("stored", &main);
+}
+
+/// Functions of one type are told apart by the field that keeps them, and by
+/// who made the object that has it.
+#[test]
+fn a_function_is_followed_to_where_it_is_kept() {
+    let call = |from: &str| {
+        format!(
+            "{{ mut own: List<String> = [\"a\"]; inmut work = {from}; return text(work(own).to_string()); }}"
+        )
+    };
+    let main = [
+        "    inmut log = Counter();\n    inmut logs: List<Fn(List<String>) => Int32> = [];\n    logs.add((items: List<String>): Int32 => log.next());\n    inmut kept = Kept((items: List<String>): Int32 => 1);\n    inmut chosen = Chosen(pick(logs));\n    inmut swapped = Swapped((items: List<String>): Int32 => 1);\n    swapped.run = logs[0];\n    inmut theirs = Onward((value: Int32): Int32 => value + log.next());\n    inmut logged = (items: List<String>): Int32 => log.next();\n    inmut passed = kept.run;\n",
+        &route("/ok-kept", &call("kept.run")),
+        &route("/ok-passed", "text(passed([\"a\"]).to_string())"),
+        &route("/no-listed", &call("logs[0]")),
+        &route("/no-chosen", &call("chosen.run")),
+        &route("/no-swapped", &call("swapped.run")),
+        &route("/no-either", &call("log.count > 3 ? kept.run : logged")),
+        &route("/no-argument", "text(call_with(logged).to_string())"),
+        &route("/ok-own-onward", "{ inmut mine = Onward((value: Int32): Int32 => value + 1); inmut go = mine.go; return text(go(1).to_string()); }"),
+        &route("/no-their-onward", "{ inmut go = theirs.go; return text(go(1).to_string()); }"),
+    ]
+    .concat();
+    check("kept", &main);
+}
+
+/// Each call of `counting` makes a counter, and the function made before any
+/// request keeps one that all of them share.
+#[test]
+fn a_function_made_before_keeps_what_it_captured() {
+    let main = [
+        "    inmut count = counting();\n",
+        &route("/no-count", "text(count().to_string())"),
+        &route(
+            "/no-both",
+            "{ inmut own = counting(); return text((own() + count()).to_string()); }",
+        ),
+    ]
+    .concat();
+    check("made_before", &main);
+}
+
+/// A function that one request leaves is run by another.
+#[test]
+fn a_function_that_a_request_stores_is_shared() {
+    let main = [
+        "    inmut app = App();\n    inmut log = Counter();\n",
+        &route(
+            "/no-store",
+            "{ app.hook = (): Int32 => log.next(); return text(\"ok\"); }",
+        ),
+        &route(
+            "/no-stored",
+            "{ inmut hook = app.hook; return text(hook().to_string()); }",
+        ),
+    ]
+    .concat();
+    check("hooks", &main);
+}
+
+/// The same memory seen through different types.
+#[test]
+fn a_place_has_more_than_one_type() {
+    let main = [
+        "    inmut derived = Derived();\n    inmut counted = Counter();\n    inmut either = Either(counted);\n    inmut other = Counter();\n    inmut anything = Anything(other);\n    inmut writing = WritingStep();\n    inmut steps = Steps(writing);\n    inmut boxes: List<Box<Int32>> = [Box<Int32>(1)];\n    inmut words: List<String> = [];\n    inmut objects: List<Object> = [];\n",
+        &route("/no-as-base", "{ raise(derived); return text(\"ok\"); }"),
+        &route("/no-as-derived", "text(derived.level.to_string())"),
+        &route("/no-union", "{ mut value = either.value; if value is Counter { value.count = 3; } return text(\"ok\"); }"),
+        &route("/no-union-read", "text(counted.count.to_string())"),
+        &route("/no-object-replace", "{ anything.value = Counter(); return text(\"ok\"); }"),
+        &route("/no-contract-step", "text(steps.step.step().to_string())"),
+        &route("/no-contract-read", "text(writing.steps.to_string())"),
+        &route("/no-generic-write", "{ boxes[0].value = 2; return text(\"ok\"); }"),
+        &route("/no-generic-read", "text(boxes[0].value.to_string())"),
+        &route("/no-list-write", "{ words.add(\"x\"); return text(\"ok\"); }"),
+        &route("/no-list-generic", "text(identity<List<String>>(words).length.to_string())"),
+        &route("/ok-list-other", "text(objects.length.to_string())"),
+        &route("/ok-static-fixed", "text(Tally.limit.to_string())"),
+    ]
+    .concat();
+    check("types", &main);
+}
+
+/// Reading a whole value reads everything in it.
+#[test]
+fn a_whole_value_is_read_with_what_it_holds() {
+    let main = [
+        "    inmut holders: List<Counter> = [Counter()];\n    inmut pair = (Counter(), 1);\n    inmut named: Map<String, Counter> = Map((\"a\", Counter()));\n",
+        &route("/no-grow-inside", "{ holders[0].count += 1; return text(\"ok\"); }"),
+        &route("/no-clone", "{ inmut copy = holders.clone(); return text(copy.length.to_string()); }"),
+        &route("/no-map-inside", "{ named[\"a\"].count += 1; return text(\"ok\"); }"),
+        &route("/no-map-values", "{ mut sum: Int32 = 0; for entry in named { sum += entry[1].count; } return text(sum.to_string()); }"),
+        &route("/no-pair", "{ pair[0].count += 1; return text(\"ok\"); }"),
+        &route("/no-pair-read", "text(pair[0].count.to_string())"),
+    ]
+    .concat();
+    check("whole", &main);
+}
+
+/// What the program changes before it serves is settled when requests arrive.
+#[test]
+fn what_changes_before_serving_is_fixed() {
+    let main = [
+        "    mut names: List<String> = [];\n    names.add(\"a\");\n    push_through(names);\n    mut late: List<String> = [];\n    inmut filling: Fn() => Void = (): Void => { late.add(\"x\"); };\n    filling();\n",
+        &route("/ok-names", "text(names[0])"),
+        &route("/no-late", "text(late.length.to_string())"),
+        &route("/no-fills", "{ filling(); return text(\"ok\"); }"),
+    ]
+    .concat();
+    check("before", &main);
 }
