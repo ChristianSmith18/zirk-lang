@@ -169,36 +169,37 @@ fn repeated_sigint_runs_cleanup_and_releases_each_cli_process() {
     }
 }
 
+/// The requests to end that are not Ctrl-C: the one of a supervisor, and the
+/// one that closing the terminal sends.
 #[test]
-fn real_sigterm_runs_cooperative_cleanup_and_exits_143() {
-    if std::env::var_os(CHILD_MODE).as_deref() == Some(std::ffi::OsStr::new("term")) {
+fn other_requests_to_end_run_cooperative_cleanup_and_keep_their_status() {
+    if std::env::var_os(CHILD_MODE).as_deref() == Some(std::ffi::OsStr::new("end")) {
         unsafe { zirk_rt_init() };
         unsafe { zirk_rt_run_main_cli(graceful_root) };
-        panic!("CLI runner returned after handling SIGTERM");
+        panic!("CLI runner returned after handling the signal");
     }
 
-    let (ready, done) = test_paths("term");
-    let _ = fs::remove_file(&ready);
-    let _ = fs::remove_file(&done);
-    let mut child = spawn_child(
-        "real_sigterm_runs_cooperative_cleanup_and_exits_143",
-        "term",
-        &ready,
-        &done,
-    );
-    wait_for_file(&ready);
-    assert_eq!(
-        unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) },
-        0
-    );
-    let (status, stderr) = wait_for_child(&mut child);
-    assert_eq!(status, 143, "stderr: {stderr}");
-    assert!(
-        done.exists(),
-        "cooperative cleanup did not run; stderr: {stderr}"
-    );
-    let _ = fs::remove_file(ready);
-    let _ = fs::remove_file(done);
+    for (signal, expected) in [(libc::SIGTERM, 143), (libc::SIGHUP, 129)] {
+        let (ready, done) = test_paths(&format!("end-{signal}"));
+        let _ = fs::remove_file(&ready);
+        let _ = fs::remove_file(&done);
+        let mut child = spawn_child(
+            "other_requests_to_end_run_cooperative_cleanup_and_keep_their_status",
+            "end",
+            &ready,
+            &done,
+        );
+        wait_for_file(&ready);
+        assert_eq!(unsafe { libc::kill(child.id() as libc::pid_t, signal) }, 0);
+        let (status, stderr) = wait_for_child(&mut child);
+        assert_eq!(status, expected, "stderr: {stderr}");
+        assert!(
+            done.exists(),
+            "cooperative cleanup did not run; stderr: {stderr}"
+        );
+        let _ = fs::remove_file(ready);
+        let _ = fs::remove_file(done);
+    }
 }
 
 #[test]

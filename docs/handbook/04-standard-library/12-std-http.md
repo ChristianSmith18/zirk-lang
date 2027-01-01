@@ -1135,7 +1135,8 @@ that runs in a browser, so do all handlers.
 
 ### Ending a server
 
-When the program receives `SIGINT` or `SIGTERM`, each of its servers stops
+When the program receives `SIGINT`, `SIGTERM`, or the `SIGHUP` that closing its
+terminal sends, each of its servers stops
 accepting, closes the connections that are waiting for a request, and finishes
 the requests in progress. Only after the last server has ended are the tasks of
 the program cancelled, so a request can still use them. That includes the task

@@ -383,7 +383,7 @@ closed/transferred misuse is a typed runtime failure.
 
 ## 11. Signals and ordered shutdown
 
-The stdlib translates supported signals (`SIGINT`, `SIGTERM` or equivalents)
+The stdlib translates supported signals (`SIGINT`, `SIGTERM`, `SIGHUP` or equivalents)
 into shutdown events. The root supervisor:
 
 1. marks the shutdown state;
