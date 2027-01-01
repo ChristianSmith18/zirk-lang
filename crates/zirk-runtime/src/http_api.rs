@@ -1352,7 +1352,8 @@ fn http_server_error_code(error: crate::http_runtime::HttpRuntimeError) -> i32 {
         crate::http_runtime::HttpRuntimeError::InvalidRequest => 0,
         crate::http_runtime::HttpRuntimeError::UnsupportedMethod => 14,
         crate::http_runtime::HttpRuntimeError::PermissionDenied => 1,
-        crate::http_runtime::HttpRuntimeError::Transport => 2,
+        crate::http_runtime::HttpRuntimeError::Transport
+        | crate::http_runtime::HttpRuntimeError::Overloaded => 2,
         crate::http_runtime::HttpRuntimeError::Protocol
         | crate::http_runtime::HttpRuntimeError::UnsupportedCoding => 3,
         crate::http_runtime::HttpRuntimeError::BodyTooLarge
@@ -2266,7 +2267,7 @@ fn error_code(error: crate::http_runtime::HttpRuntimeError) -> i32 {
     match error {
         E::InvalidRequest => 0,
         E::PermissionDenied => 1,
-        E::Transport => 2,
+        E::Transport | E::Overloaded => 2,
         E::Protocol | E::UnsupportedCoding => 3,
         E::BodyTooLarge | E::HeadersTooLarge | E::TooManyParts => 4,
         E::InvalidText => 5,
