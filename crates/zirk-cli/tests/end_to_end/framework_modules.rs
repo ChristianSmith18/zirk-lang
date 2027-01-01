@@ -529,7 +529,8 @@ import { App, Controlled, Controller, Documented, From, Get, Module } from "./fr
 import { Ignore, InputOnly, Name, OutputOnly, Strict } from std.data::transform;
 import { stdout } from std.io;
 
-share class Item { id: Int32; name: String; }
+share enum Color { Red, Green }
+share class Item { id: Int32; name: String; color: Color = Color.Red; }
 @Strict share class Account {
     @Name("user_name") user: String;
     @InputOnly password: String = "";
@@ -541,6 +542,7 @@ share class Item { id: Int32; name: String; }
 @Controller("/items") share class Items implements Controlled {
     construct() {}
     @Get("/save") save(@From("json_body", "", "required") sent: Account): List<Account> { return [sent]; }
+    @Get("/all") all(@From("json_body", "", "required") sent: List<Item>?): Void { }
     @Get("/:id") show(@From("path", "id", "required") id: Int32): Item { return Item(id: id, name: "one"); }
 }
 @Controller("/other") share class Others implements Controlled { construct() {} @Get("/one") one(): String { return "one"; } }
@@ -569,7 +571,7 @@ fn a_module_that_asks_for_it_has_the_document_of_its_routes() {
     let paths = document["paths"].as_object().unwrap();
     assert_eq!(
         paths.keys().collect::<Vec<_>>(),
-        ["/items/save", "/items/{id}"]
+        ["/items/all", "/items/save", "/items/{id}"]
     );
     // The names, and only the fields, that each direction has.
     let schemas = &document["components"]["schemas"];
@@ -582,7 +584,11 @@ fn a_module_that_asks_for_it_has_the_document_of_its_routes() {
     };
     assert_eq!(fields("AccountInput"), ["item", "password", "user_name"]);
     assert_eq!(fields("Account"), ["id", "item", "shown_as", "user_name"]);
-    assert_eq!(fields("Item"), ["id", "name"]);
+    assert_eq!(fields("Item"), ["color", "id", "name"]);
+    assert_eq!(
+        schemas["Item"]["properties"]["color"],
+        serde_json::json!({ "type": "string", "enum": ["Red", "Green"] })
+    );
     assert_eq!(schemas["AccountInput"]["additionalProperties"], false);
     assert!(!lines[0].contains("visits"), "{printed}");
     let save = &paths["/items/save"]["post"];
@@ -590,6 +596,12 @@ fn a_module_that_asks_for_it_has_the_document_of_its_routes() {
         save["requestBody"]["content"]["application/json"]["schema"]["$ref"],
         "#/components/schemas/AccountInput"
     );
+    // A body that can be absent is not required.
+    let all = &paths["/items/all"]["post"]["requestBody"];
+    assert_eq!(all["required"], false);
+    let sent = &all["content"]["application/json"]["schema"]["anyOf"][0];
+    assert_eq!(sent["type"], "array");
+    assert_eq!(sent["items"]["$ref"], "#/components/schemas/Item");
 
     let error = refused(
         "document_path",
@@ -1292,8 +1304,9 @@ share class Manual { public mut text: String; construct(text: String) { this.tex
 share class ManualCodec implements JSONCodec<Manual> {
     construct() {}
     decode(value: Dynamic): Manual throws JsonConversionError {
-        if value is String { return Manual(value); }
-        throw JsonConversionError("private detail");
+        inmut text = JSON.stringify(value);
+        if text == "1" { throw JsonConversionError("private detail"); }
+        return Manual(text);
     }
     encode(value: Manual): Dynamic { return value.text; }
 }
@@ -1425,7 +1438,7 @@ fn a_route_reads_lists_and_optional_bodies_and_names_what_is_wrong() {
             r#"[{"name":"lamp"},{"name":"x"},{"name":7},{"name":"desk","place":{"city":"x"}},3]"#,
             json,
             "422 /a/many|body|data|Invalid JSON request body\
-             |[1].name Length must have a length of at least 2\
+             |[1].name Length must have at least 2 characters\
              |[2].name Type must be text\
              |[3].place.zip Required is required\
              |[4] Type must be an object",
@@ -1449,7 +1462,7 @@ fn a_route_reads_lists_and_optional_bodies_and_names_what_is_wrong() {
             "415 /a/many|body|data|Unsupported media type",
         ),
         ("/plains", r#"[{"name":"a"},{"name":"b"}]"#, json, "200 2"),
-        ("/manuals", r#"["a","b"]"#, json, "200 ab"),
+        ("/manuals", r#"["a","b"]"#, json, r#"200 "a""b""#),
         // What the program wrote in its own error stays in the server.
         (
             "/manuals",
@@ -1550,9 +1563,10 @@ fn a_route_reads_lists_and_optional_bodies_and_names_what_is_wrong() {
     let errors = String::from_utf8_lossy(&output.stderr);
     let printed = normalize(&String::from_utf8_lossy(&output.stdout));
     assert_eq!(printed.lines().count(), calls.len(), "{printed}{errors}");
-    for (line, (target, body, _, expected)) in printed.lines().zip(calls) {
-        assert_eq!(line, expected, "{target} {body}");
-    }
+    let wrong: Vec<_> = (printed.lines().zip(calls))
+        .filter(|(line, call)| *line != call.3)
+        .collect();
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 /// Bodies over 1 MiB: only the server limits their size.

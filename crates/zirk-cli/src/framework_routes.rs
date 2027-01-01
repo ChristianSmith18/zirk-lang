@@ -135,9 +135,6 @@ pub(crate) fn routes_without_a_handler(records: &[PortableFrameworkRecord]) -> V
 const MAX_QUERY_BYTES: usize = 16 * 1024;
 const MAX_FIELDS: usize = 128;
 const MAX_SCALAR_BYTES: usize = 8 * 1024;
-/// A list with this many texts about its failures, three for each, is not read
-/// further.
-const MAX_ISSUE_TEXTS: usize = 300;
 
 /// What the client receives when the handler throws `type_name`.
 struct ErrorMapping {
@@ -278,7 +275,9 @@ fn resolve_answer(
 
 /// The class of a route's answer, when its fields hold only text, numbers and
 /// other such classes. Its codec writes the same text as `JSON.stringify`, and
-/// faster: that one asks each object for its fields while it runs.
+/// faster: that one asks each object for its fields while it runs. The codec
+/// also gives the name of a case of an enum, as a body has it, and not its
+/// number.
 fn plain_class<'a>(
     context: &RouteContext<'a>,
     answer: zirk_sema::Type,
@@ -311,11 +310,18 @@ fn plain_class<'a>(
                     zirk_sema::Base::String
                     | zirk_sema::Base::Boolean
                     | zirk_sema::Base::Int(
-                        zirk_sema::IntWidth::I32
+                        zirk_sema::IntWidth::I8
+                        | zirk_sema::IntWidth::I16
+                        | zirk_sema::IntWidth::I32
                         | zirk_sema::IntWidth::I64
+                        | zirk_sema::IntWidth::U8
+                        | zirk_sema::IntWidth::U16
+                        | zirk_sema::IntWidth::U32
                         | zirk_sema::IntWidth::U64,
                     )
                     | zirk_sema::Base::Float(zirk_sema::FloatWidth::F64) => true,
+                    zirk_sema::Base::Enum(id) => (checked.enums[id as usize].variants.iter())
+                        .all(|variant| variant.associated.is_empty()),
                     _ => plain_class(context, ty, depth + 1).is_some(),
                 }
         });
@@ -2770,11 +2776,11 @@ fn push_json_class(
                 class.method("decode_json").is_some() && class.method("__decode_node").is_none()
             });
             read_item = Some(if by_hand {
-                format!(
-                    "{type_name}.decode_json(JSON.__codec_value({parameter}_document, {parameter}_node))"
-                )
+                format!("{type_name}.decode_json({parameter}_items._value())")
             } else {
-                format!("{type_name}.__decode_node({parameter}_document, {parameter}_node)")
+                format!(
+                    "{type_name}.__decode_node({parameter}_items._document(), {parameter}_items._node())"
+                )
             });
             String::new()
         }
@@ -2833,16 +2839,13 @@ fn push_json_class(
         return Ok(());
     };
     // Each item says what it has wrong, so that the client can correct all.
-    imports.insert("import { JsonIssuesError } from std.json;".to_owned());
+    imports.insert("import { JsonIssuesError, JsonItems } from std.json;".to_owned());
     prelude.push(format!(
         "mut {parameter}: {list} = List(); mut {parameter}_found: List<String> = List(); \
-         try {{ inmut {parameter}_document: Dynamic = JSON.__codec_read({parameter}_text); \
-         if JSON.__codec_kind({parameter}_document, 0) != 5 {{ JSON.__codec_refuse({parameter}_document, 0, \"=must be a list\", \"\"); }} \
-         mut {parameter}_node: UInt64 = JSON.__codec_child({parameter}_document, 0); mut {parameter}_at: UInt64 = 0; \
-         while {parameter}_node != 0 && {parameter}_found.length < {MAX_ISSUE_TEXTS} {{ \
-         try {{ {parameter}.add({read_item}); }} catch JsonIssuesError(failed) {{ \
-         for text in HTTPRequest._issues_of(failed, \"[\" + {parameter}_at.to_string() + \"]\") {{ {parameter}_found.add(text); }} }} \
-         {parameter}_at += 1; {parameter}_node = JSON.__codec_next({parameter}_document, {parameter}_node); }} }} {failures} \
+         try {{ inmut {parameter}_items = JsonItems._read({parameter}_text); \
+         while {parameter}_items._has_item() {{ \
+         try {{ {parameter}.add({read_item}); }} catch JsonIssuesError(failed) {{ {parameter}_items._fail(failed); }} \
+         {parameter}_items._advance(); }} {parameter}_found = {parameter}_items._issues(); }} {failures} \
          if {parameter}_found.length > 0 {{ return {found}; }}",
         list = binding.type_name,
         found = rejection.with(&format!("{parameter}_found")),

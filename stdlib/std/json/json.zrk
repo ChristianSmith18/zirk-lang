@@ -59,6 +59,46 @@ share class JsonIssuesError extends JsonConversionError {
     }
 }
 
+// The items of a JSON list, for the code of a route: it reads each one with the
+// codec of its class, and keeps what every item has wrong.
+share class JsonItems {
+    private inmut document: Dynamic;
+    private mut node: UInt64;
+    private mut position: UInt64;
+    private mut found: List<String>;
+
+    private construct(document: Dynamic) {
+        this.document = document;
+        this.node = JSON.__codec_child(document, 0);
+        this.position = 0;
+        this.found = List();
+    }
+
+    static _read(text: String): JsonItems throws JsonConversionError {
+        inmut document = JSON.__codec_read(text);
+        if JSON.__codec_kind(document, 0) != 5 {
+            JSON.__codec_refuse(document, 0, "=must be a list", "JSON document is not an array");
+        }
+        return JsonItems(document);
+    }
+
+    // One hundred failures are enough to answer, with three texts for each.
+    _has_item(): Boolean { return this.node != 0 && this.found.length < 300; }
+    _document(): Dynamic { return this.document; }
+    _node(): UInt64 { return this.node; }
+    _value(): Dynamic { return JSON.__codec_value(this.document, this.node); }
+
+    _advance(): Void {
+        this.node = JSON.__codec_next(this.document, this.node);
+        this.position += 1;
+    }
+
+    _fail(error: JsonIssuesError): Void {
+        for text in error._issues_at("[" + this.position.to_string() + "]") { this.found.add(text); }
+    }
+    _issues(): List<String> { return this.found; }
+}
+
 // A document does not have the fields of a class, or they have other types.
 class JsonShapeError extends JsonIssuesError {
     private inmut found: List<String>;

@@ -370,6 +370,18 @@ impl Schemas<'_> {
     /// by hand can use any form, so its class has no schema.
     fn class_schema(&mut self, name: &str, direction: Direction) -> Option<serde_json::Value> {
         let (program, checked, sources) = self.program?;
+        // A case of an enum is its name.
+        if let Some(choice) = checked.enums.iter().find(|choice| choice.name == name) {
+            if (choice.variants.iter()).any(|variant| !variant.associated.is_empty()) {
+                return None;
+            }
+            let names: Vec<_> = choice
+                .variants
+                .iter()
+                .map(|variant| &variant.name)
+                .collect();
+            return Some(serde_json::json!({ "type": "string", "enum": names }));
+        }
         let class = checked.classes.iter().find(|class| class.name == name)?;
         if !json_codecs(checked, sources, name).is_empty()
             && !matches!(body_codec(checked, sources, name), Ok(BodyCodec::Generated))
