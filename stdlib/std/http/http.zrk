@@ -5508,12 +5508,85 @@ share class HTTPMiddleware {
     }
 }
 
+// Finds the few routes that can answer a path, so that a server with many of them
+// is as fast as one with a single route. `HTTPRouteMatcher` still decides: a
+// route that matches is always among the ones found.
+class HTTPRouteIndex {
+    private inmut ends: List<UInt64>;
+    private inmut texts: Map<String, HTTPRouteIndex>;
+    private mut any: HTTPRouteIndex?;
+
+    construct() {
+        this.ends = List();
+        this.texts = Map();
+        this.any = null;
+    }
+
+    add(pattern: String, route: UInt64): Void {
+        mut node: HTTPRouteIndex = this;
+        for segment in HTTPRouteIndex.segments(pattern) {
+            node = segment.starts_with(":") ? node.any_child() : node.text_child(segment);
+        }
+        node.ends.add(route);
+    }
+
+    find(path: String): List<UInt64> {
+        inmut found: List<UInt64> = List();
+        this.collect(HTTPRouteIndex.segments(path), 0, found);
+        return found;
+    }
+
+    // A segment with `%` can be another spelling of the text of a route.
+    static has_encoding(text: String): Boolean { return text.contains("%"); }
+
+    private collect(segments: List<String>, index: UInt64, found: List<UInt64>): Void {
+        if index >= segments.length {
+            for route in this.ends { found.add(route); }
+            return;
+        }
+        inmut same = this.texts.get(segments[index]);
+        if same != null { same.collect(segments, index + 1, found); }
+        inmut any = this.any;
+        if any != null { any.collect(segments, index + 1, found); }
+    }
+
+    private any_child(): HTTPRouteIndex {
+        inmut known = this.any;
+        if known != null { return known; }
+        inmut made = HTTPRouteIndex();
+        this.any = made;
+        return made;
+    }
+
+    private text_child(text: String): HTTPRouteIndex {
+        inmut known = this.texts.get(text);
+        if known != null { return known; }
+        inmut made = HTTPRouteIndex();
+        this.texts.set(text, made);
+        return made;
+    }
+
+    // `/` has none, and `/a/b` has `a` and `b`.
+    private static segments(path: String): List<String> {
+        mut found: List<String> = List();
+        if path.length <= 1 { return found; }
+        mut first = true;
+        for segment in path.split("/") {
+            if first { first = false; } else { found.add(segment); }
+        }
+        return found;
+    }
+}
+
 // Route declarations and their captured handlers remain managed Zirk values;
 // the native matcher supplies only validated conflicts and decoded segments.
 share class HTTPRouter {
     private inmut routes: List<HTTPRouteHandler>;
     private inmut route_patterns: List<String>;
     private inmut route_methods: List<String>;
+    private inmut index: HTTPRouteIndex;
+    // The routes that a plain path can reach with another spelling.
+    private inmut encoded_routes: List<UInt64>;
     private inmut middleware: List<HTTPMiddleware>;
     private inmut steps_before: List<HTTPModuleStep>;
     private inmut steps_around: List<HTTPModuleStep>;
@@ -5529,6 +5602,8 @@ share class HTTPRouter {
         this.routes = empty;
         this.route_patterns = patterns;
         this.route_methods = methods;
+        this.index = HTTPRouteIndex();
+        this.encoded_routes = List();
         this.middleware = middleware;
         this.steps_before = List();
         inmut around: List<HTTPModuleStep> = List();
@@ -5581,8 +5656,7 @@ share class HTTPRouter {
             handler,
         ),
         );
-        this.route_patterns.add(pattern);
-        this.route_methods.add(method_name);
+        this.keep_pattern(pattern, method_name);
         return HTTPRouter.route_ok();
     }
 
@@ -5647,8 +5721,7 @@ share class HTTPRouter {
             mut pattern: String = handler.pattern();
             mut method_name: String = handler.method_name();
             this.routes.add(handler.with_specificity(HTTPRouter.static_specificity(pattern)));
-            this.route_patterns.add(pattern);
-            this.route_methods.add(method_name);
+            this.keep_pattern(pattern, method_name);
             index += 1;
         }
         return HTTPRouter.route_ok();
@@ -5710,6 +5783,33 @@ share class HTTPRouter {
         );
     }
 
+    private keep_pattern(pattern: String, method_name: String): Void {
+        inmut route = this.route_patterns.length;
+        if HTTPRouteIndex.has_encoding(pattern) {
+            this.encoded_routes.add(route);
+        } else {
+            this.index.add(pattern, route);
+        }
+        this.route_patterns.add(pattern);
+        this.route_methods.add(method_name);
+    }
+
+    // The routes that can answer a path. Only `route.matches` tells if they do.
+    private possible_routes(path: String): List<UInt64> {
+        if !HTTPRouteIndex.has_encoding(path) {
+            inmut found = this.index.find(path);
+            for route in this.encoded_routes { found.add(route); }
+            return found;
+        }
+        inmut every: List<UInt64> = List();
+        mut route: UInt64 = 0;
+        while route < this.routes.length {
+            every.add(route);
+            route += 1;
+        }
+        return every;
+    }
+
     private dispatch_route(request: HTTPRequest): HTTPResponse {
         mut selected_index: Int32 = -1;
         mut selected_specificity: Int32 = -1;
@@ -5717,8 +5817,7 @@ share class HTTPRouter {
         mut path_matched: Boolean = false;
         mut request_path: String = request.path();
         mut request_method: String = request.method();
-        mut index: UInt64 = 0;
-        while index < this.routes.length {
+        for index in this.possible_routes(request_path) {
             mut route: HTTPRouteHandler = this.routes[index];
             mut values: List<String> = route.matches(request_path);
             if values.length > 0 {
@@ -5730,7 +5829,6 @@ share class HTTPRouter {
                     selected_values = values;
                 }
             }
-            index += 1;
         }
 
         if selected_index < 0 {

@@ -1,0 +1,66 @@
+import { stdout } from std.io;
+import { HTTPMethod, HTTPRequest, HTTPResponse, HTTPRouteParameters, HTTPRouter } from std.http;
+
+// The router finds the same route whatever the number of them is.
+fn add(router: HTTPRouter, method: HTTPMethod, pattern: String): Void {
+    match router.route(
+        method,
+        pattern,
+        (request: HTTPRequest, parameters: HTTPRouteParameters): HTTPResponse =>
+        HTTPResponse.from_text(200, pattern + " " + (parameters.get("id") ?? "-")),
+    ) {
+        Ok(_) => { }
+        Error(_) => stdout.println("refused " + pattern);
+    }
+}
+
+fn ask(router: HTTPRouter, path: String, method: HTTPMethod = HTTPMethod.Get): Void {
+    match HTTPRequest.create(method, path) {
+        Ok(request) => {
+            inmut answer = router.dispatch(request);
+            stdout.println("{path} {answer.status_code()} {answer.text()}");
+        }
+        Error(_) => stdout.println(path + " is not valid");
+    }
+}
+
+fn main(): Void {
+    inmut router = HTTPRouter();
+    for index in 0..300 { add(router, HTTPMethod.Get, "/many/r" + index.to_string() + "/:id"); }
+    add(router, HTTPMethod.Get, "/");
+    add(router, HTTPMethod.Get, "/items");
+    add(router, HTTPMethod.Get, "/items/:id");
+    add(router, HTTPMethod.Get, "/items/new");
+    add(router, HTTPMethod.Delete, "/items/:id");
+    add(router, HTTPMethod.Get, "/:kind/:id/last");
+    add(router, HTTPMethod.Get, "/items/:id/:part");
+    add(router, HTTPMethod.Get, "/a%20b/:id");
+    add(router, HTTPMethod.Get, "/%63oded");
+    add(router, HTTPMethod.Get, "/items/:other");
+
+    ask(router, "/many/r0/7");
+    ask(router, "/many/r299/7");
+    ask(router, "/many/r300/7");
+    ask(router, "/");
+    ask(router, "/items");
+    ask(router, "/items?page=2");
+    ask(router, "/items/new");
+    ask(router, "/items/%6Eew");
+    ask(router, "/items/9");
+    ask(router, "/items/9", HTTPMethod.Delete);
+    ask(router, "/items/9", HTTPMethod.Post);
+    ask(router, "/items/9%2F8");
+    ask(router, "/items/9/last");
+    ask(router, "/boxes/9/last");
+    ask(router, "/items/9/price");
+    ask(router, "/items/");
+    ask(router, "/items/9/");
+    ask(router, "/a%20b/1");
+    ask(router, "/coded");
+    ask(router, "/c%6Fded");
+    ask(router, "/Items");
+    ask(router, "//items");
+    ask(router, "/none/of/them/at/all");
+}
+
+main();
