@@ -679,8 +679,17 @@ struct ResolvedRoute<'a> {
     around: Vec<ResolvedStep>,
     /// What its steps can read about it: each name with its values.
     metadata: Vec<(String, Vec<String>)>,
+    /// Its files that are not in memory, if it says how it receives its body.
+    receives: Option<FilesElsewhere>,
     /// Where the name of the class that declares the route is written.
     controller: Option<Span>,
+}
+
+/// The names of the files of a form that a route does not have in memory.
+#[derive(Default)]
+struct FilesElsewhere {
+    on_disk: Vec<String>,
+    live: Option<String>,
 }
 
 /// An object created for the request that implements `HTTPResponseEditor`.
@@ -1750,7 +1759,7 @@ fn resolve_route<'a>(
         (bindings.iter()).find(|binding| kinds.contains(&binding.binding))
     };
     if let (Some(file), Some(body)) = (
-        of_kind(&[RouteParameterBinding::FormFile]),
+        (bindings.iter()).find(|binding| binding.binding.is_file()),
         of_kind(&[RouteParameterBinding::JsonBody, RouteParameterBinding::Body]),
     ) {
         return Err(fail(
@@ -1771,6 +1780,9 @@ fn resolve_route<'a>(
     let around = resolve_steps(context, record, "around", &mut imports)
         .map_err(|(cause, help)| fail(cause, &help))?;
     let metadata = resolve_metadata(context, record).map_err(|(cause, help)| fail(cause, &help))?;
+
+    let receives =
+        received_body(&bindings, &metadata).map_err(|(cause, help)| fail(cause, &help))?;
 
     Ok(ResolvedRoute {
         method,
@@ -1794,8 +1806,63 @@ fn resolve_route<'a>(
         before,
         around,
         metadata,
+        receives,
         controller: find_method(context, record).map(|(class, _)| class.name.span),
     })
+}
+
+/// The name of the metadata that says the largest body of a route, in bytes.
+const BODY_LIMIT: &str = "http.body_limit";
+/// The largest body that a route can have in memory.
+const MOST_IN_MEMORY: u64 = 16 * 1024 * 1024;
+
+/// How a route receives its body, when it is not as the server says for all.
+fn received_body(
+    bindings: &[&PortableRouteParameterBinding],
+    metadata: &[(String, Vec<String>)],
+) -> Result<Option<FilesElsewhere>, ArgumentFailure> {
+    let mut files = FilesElsewhere::default();
+    for binding in bindings {
+        let key = binding.key.as_deref().unwrap_or(&binding.label).to_owned();
+        match binding.binding {
+            RouteParameterBinding::FormFileOnDisk => files.on_disk.push(key),
+            RouteParameterBinding::FormFileLive => {
+                if binding.type_name.starts_with("List<") || files.live.replace(key).is_some() {
+                    return Err((
+                        format!(
+                            "`{}` is not the only file that it reads while it arrives",
+                            binding.label
+                        ),
+                        "read one file while it arrives, and keep the others on disk or in memory"
+                            .to_owned(),
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+    let limit = metadata.iter().find(|(name, _)| name == BODY_LIMIT);
+    let in_memory = files.on_disk.is_empty() && files.live.is_none();
+    if let Some((_, values)) = limit {
+        let most = match values.as_slice() {
+            [only] => only.parse::<u64>().ok().filter(|most| *most > 0),
+            _ => None,
+        };
+        let Some(most) = most else {
+            return Err((
+                format!("its metadata `{BODY_LIMIT}` is not a number of bytes"),
+                "give one whole number above 0".to_owned(),
+            ));
+        };
+        if in_memory && most > MOST_IN_MEMORY {
+            return Err((
+                "its body can have more than 16 MB, and it has all of it in memory".to_owned(),
+                "keep its files on disk, read the file while it arrives, or lower the limit"
+                    .to_owned(),
+            ));
+        }
+    }
+    Ok((limit.is_some() || !in_memory).then_some(files))
 }
 
 /// The clause that catches the failed rule of a parameter of the handler and
@@ -1821,14 +1888,14 @@ fn reject_parameters(
             let text = match binding.binding {
                 RouteParameterBinding::JsonBody => "JSON body validation failed",
                 RouteParameterBinding::FormBody => "Form validation failed",
-                RouteParameterBinding::FormFile => "File validation failed",
+                kind if kind.is_file() => "File validation failed",
                 RouteParameterBinding::Body => "Request body validation failed",
                 _ => "Invalid route parameter",
             };
             let label = zirk_string_literal(&binding.label);
             // A file is one of the fields of the form.
             let texts = match binding.binding {
-                RouteParameterBinding::FormFile => {
+                kind if kind.is_file() => {
                     format!("failed.__texts_in({label}, {})", binding_key(binding))
                 }
                 _ => format!("failed.__texts({label})"),
@@ -2486,7 +2553,9 @@ fn resolve_argument(
             prelude.extend(body.value);
             Ok(parameter)
         }
-        RouteParameterBinding::FormFile => {
+        RouteParameterBinding::FormFile
+        | RouteParameterBinding::FormFileOnDisk
+        | RouteParameterBinding::FormFileLive => {
             push_files(context, binding, &parameter, prelude, imports)?;
             Ok(parameter)
         }
@@ -2971,7 +3040,8 @@ fn push_form(
         format!("{parameter}_form")
     };
     let read = format!(
-        "inmut {parameter}_media = request._media_type(); if {parameter}_media != \"application/x-www-form-urlencoded\" && {parameter}_media != \"multipart/form-data\" {{ return {bad_media}; }} mut {form}: HTTPFormData = HTTPFormData.create(); match request._form_fields() {{ Ok(fields) => {{ {form} = fields; }} Error(_) => {{ return {bad_form}; }} }}"
+        "inmut {parameter}_media = request._media_type(); if {parameter}_media != \"application/x-www-form-urlencoded\" && {parameter}_media != \"multipart/form-data\" {{ return {bad_media}; }} mut {form}: HTTPFormData = HTTPFormData.create(); match request._form_fields() {{ Ok(fields) => {{ {form} = fields; }} Error(failed) => {{ return request._refuse_form(failed, {}); }} }}",
+        binding_key(binding)
     );
     if type_name == "HTTPFormData" {
         prelude.push(read);
@@ -3079,11 +3149,11 @@ fn push_files(
     push_validators(binding, parameter, &bad_form, prelude)?;
     let files = format!("{parameter}_files");
     let mut read = format!(
-        "if request._media_type() != \"multipart/form-data\" {{ return {bad_media}; }} match request._form_files({key}) {{ Ok(found) => {{ {files} = found; }} Error(_) => {{ return {bad_form}; }} }}"
+        "if request._media_type() != \"multipart/form-data\" {{ return {bad_media}; }} match request._form_files({key}) {{ Ok(found) => {{ {files} = found; }} Error(failed) => {{ return request._refuse_form(failed, {key}); }} }}"
     );
     // Without a body there are no files either.
     if is_optional || element.is_some() {
-        read = format!("if request.body().length != 0 {{ {read} }}");
+        read = format!("if request._has_body() {{ {read} }}");
     }
     prelude.push(format!("mut {files}: List<{PART}> = List(); {read}"));
     if element.is_some() {
@@ -3678,6 +3748,26 @@ fn route_handler(context: &RouteContext<'_>, route: &ResolvedRoute<'_>) -> Strin
         } else {
             String::new()
         };
+    let described = match &route.receives {
+        Some(files) => format!(
+            "{described}._receiving([{}], [{}])",
+            [
+                (!files.on_disk.is_empty()).then_some("HTTPRouteHandler._on_disk()"),
+                files.live.as_ref().map(|_| "HTTPRouteHandler._live()"),
+            ]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(", "),
+            [&files.on_disk[..], files.live.as_slice()]
+                .into_iter()
+                .filter(|names| !names.is_empty())
+                .map(|names| list(&mut names.iter().map(|name| zirk_string_literal(name))))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        None => described,
+    };
     if context
         .application
         .as_ref()

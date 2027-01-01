@@ -3,7 +3,7 @@
 //! capability directory, uses a canonical exact-resource permission, and
 //! validates an opened file handle before reading or changing its contents.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::c_void;
 #[cfg(test)]
 use std::io::Seek;
@@ -3565,7 +3565,32 @@ fn verify_opened_identity(
     Ok(())
 }
 
+/// The files of this process that the runtime created for the program to use,
+/// in a private directory and with a random name: the ones of an upload. The
+/// program needs no permission for them, as it chose neither place nor name.
+static OWN_FILES: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
+fn own_files() -> std::sync::MutexGuard<'static, BTreeSet<String>> {
+    (OWN_FILES.lock()).unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// `path` has no link in it, so that it names the file and nothing else.
+pub(crate) fn own_file(path: &str) {
+    own_files().insert(path.to_owned());
+}
+
+pub(crate) fn disown_file(path: &str) {
+    own_files().remove(path);
+}
+
+fn is_own_file(capability: &str, path: &str) -> bool {
+    matches!(capability, "filesystem.read" | "filesystem.write") && own_files().contains(path)
+}
+
 fn authorize(capability: &str, path: &str) -> Result<(), FsError> {
+    if is_own_file(capability, path) {
+        return Ok(());
+    }
     if crate::permissions::request_resource(capability, path) {
         Ok(())
     } else {
@@ -3579,6 +3604,9 @@ fn authorize_operation(
     operation: &str,
     extent: FilesystemScopeExtent,
 ) -> Result<(), FsError> {
+    if extent == FilesystemScopeExtent::Exact && is_own_file(capability, path) {
+        return Ok(());
+    }
     if crate::permissions::request_filesystem_operation(capability, path, operation, extent) {
         Ok(())
     } else {

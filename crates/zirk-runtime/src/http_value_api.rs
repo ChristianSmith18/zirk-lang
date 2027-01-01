@@ -24,6 +24,8 @@ const MAX_COOKIE_JARS: usize = 256;
 const MAX_IDENTITY_ORIGINS: usize = 32;
 const MAX_TEXT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_DATA_BYTES: usize = 2 * 1024 * 1024;
+/// The largest body that a request has in memory.
+const MAX_STORED_BYTES: usize = 16 * 1024 * 1024;
 /// Separates the fields of one cookie, which cannot contain control text.
 const FIELD: char = '\u{1f}';
 const RECORD: char = '\u{1e}';
@@ -310,6 +312,7 @@ pub(crate) fn upload_error(failure: crate::http_upload::ReadFailure) -> i32 {
         ReadFailure::Cancelled => HTTP_CANCELLED,
         ReadFailure::Closed => 8,
         ReadFailure::Upload(UploadError::TooManyParts) => 13,
+        ReadFailure::Upload(UploadError::Storage) => 20,
         ReadFailure::Busy => 15,
     }
 }
@@ -331,10 +334,16 @@ fn next_upload_part(handle: u64) -> Result<String, i32> {
     }))
 }
 
+/// A file on disk: its handle, its size and its path.
+fn described(number: u64, file: &crate::http_upload_disk::StoredFile) -> String {
+    let handle = number | crate::http_api::UPLOAD_HANDLE | crate::http_api::STORED_HANDLE;
+    format!("{handle}\u{1f}{}\u{1f}{}", file.size(), file.path())
+}
+
 /// The error for a text that cannot be read, in the enum `op` reports.
 fn unreadable_text(op: i32) -> i32 {
     match op {
-        20 | 22..=27 => HTTP_INVALID_TEXT,
+        20 | 22..=30 => HTTP_INVALID_TEXT,
         21 => INVALID_ORIGIN,
         8 => INVALID_DOCUMENT,
         _ => INVALID_NAME_OR_VALUE,
@@ -347,7 +356,7 @@ fn check_text_length(op: i32, text: &str) -> Result<(), i32> {
         return Ok(());
     }
     Err(match op {
-        20 | 22..=27 => HTTP_BODY_TOO_LARGE,
+        20 | 22..=30 => HTTP_BODY_TOO_LARGE,
         21 => IDENTITY_TOO_LARGE,
         _ => TOO_LARGE,
     })
@@ -355,7 +364,8 @@ fn check_text_length(op: i32, text: &str) -> Result<(), i32> {
 
 /// Runs one jar or client operation. Operations 1–9 use jars and report
 /// `HTTPCookieError`; 20 attaches a jar and 22 opens a WebSocket, reporting
-/// `HTTPError`; 25 to 27 receive a request body by parts; 23 reads a `Retry-After` value; 21 sets a client identity and
+/// `HTTPError`; 25 to 30 receive a request body by parts and keep its files on
+/// disk; 23 reads a `Retry-After` value; 21 sets a client identity and
 /// reports `HTTPIdentityError`.
 ///
 /// # Safety
@@ -412,6 +422,22 @@ pub unsafe extern "C" fn zirk_http_value_operation(
                 .map(|number| (number | crate::http_api::UPLOAD_HANDLE).to_string())
                 .unwrap_or_default()),
             27 => next_upload_part(handle),
+            28 => crate::http_upload::store_part(handle & !crate::http_api::UPLOAD_HANDLE)
+                .map(|(number, file)| described(number, &file))
+                .map_err(upload_error),
+            // The part of a request that no client sent.
+            29 => {
+                let data = unsafe { crate::array::copy_byte_array(data, MAX_STORED_BYTES) }
+                    .ok_or(HTTP_BODY_TOO_LARGE)?;
+                crate::http_upload::store_bytes(data)
+                    .map(|(number, file)| described(number, &file))
+                    .map_err(upload_error)
+            }
+            // Where the next read of a stored file starts.
+            30 => {
+                crate::http_upload::read_from(text.parse().unwrap_or(u64::MAX));
+                Ok(String::new())
+            }
             // Empty when the field is absent or unreadable.
             23 => Ok(zirk_runtime_core::http_values::retry_after_delay(
                 &text,

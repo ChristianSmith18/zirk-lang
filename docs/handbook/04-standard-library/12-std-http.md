@@ -1216,17 +1216,18 @@ fn receive_video(
 ): Result<HTTPResponse, HTTPError> {
     mut size: UInt64 = 0;
     while true {
-        inmut part = match upload.next_part() {
-            Ok(value) => value;
+        match upload.next_part() {
             Error(error) => { return Error(error); }
-        };
-        if part == null { break; }
-        mut more = true;
-        while more {
-            match part.read() {
-                HTTPStreamChunk.Bytes(bytes) => { size += bytes.length; }
-                HTTPStreamChunk.End => { more = false; }
-                HTTPStreamChunk.Error(error) => { return Error(error); }
+            Ok(part) => {
+                if part == null { return Ok(HTTPResponse.from_text(201, size.to_string())); }
+                mut more = true;
+                while more {
+                    match part.read() {
+                        HTTPStreamChunk.Bytes(bytes) => { size += bytes.length; }
+                        HTTPStreamChunk.End => { more = false; }
+                        HTTPStreamChunk.Error(error) => { return Error(error); }
+                    }
+                }
             }
         }
     }
@@ -1261,6 +1262,28 @@ fn main(): Void {
   with 503. A body with a `Content-Encoding` is answered with 415.
 - In a request of `HTTPRequest.create`, the body is already in memory and the
   handler reads it in the same way.
+
+`part.store()` writes a part to a temporary file, and gives an `HTTPStoredFile`
+with `path()`, `size()` and `read(offset, max_bytes)`:
+
+```zirk
+match part.store() {
+    Ok(stored) => {
+        _ = File.move(Path.of(stored.path()), Path.of("videos/1.mp4"), replace: false);
+    }
+    Error(error) => { return Error(error); }
+}
+```
+
+- The file lasts as long as the request. What you do not move goes away with it,
+  also when the client leaves. If the process ends abruptly, the next one that
+  stores a file removes what it left.
+- It is in a folder of the temporary directory of the system, which `TMPDIR`
+  changes, that only the user of the program can use. Reading and moving it needs
+  no permission; the destination needs `filesystem.write`.
+- A full disk gives `HTTPError.Storage`, which is answered with 507.
+- In a container the temporary directory can be memory. There, read the part and
+  send it on instead.
 
 ## Response construction
 

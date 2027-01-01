@@ -4,6 +4,7 @@
 //! Nothing is read from the peer until the program asks, and what it has not
 //! taken yet is at most one frame: a slow program slows the peer down.
 
+use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -19,16 +20,22 @@ use zirk_runtime_core::http_multipart_reader::{MultipartEvent, MultipartReader};
 use zirk_runtime_core::http_router::HttpRouteTable;
 use zirk_runtime_core::http_values::{Headers, HttpMethod, HttpRequestValues, PendingBody};
 
+use crate::http_upload_disk::StoredFile;
+
 /// How long the peer of an upload may send nothing.
 const IDLE: Duration = Duration::from_secs(30);
 /// The least average speed of an upload.
 const BYTES_PER_SECOND: u64 = 1024;
 /// Uploads that a server receives at the same time.
 pub(crate) const MOST_UPLOADS: usize = 16;
+/// The largest body that a route can have whole.
+const MOST_IN_MEMORY: usize = 16 * 1024 * 1024;
 /// What is still read of a body that the program did not want, so that the
 /// peer, which may be sending it, gets the answer.
 const DISCARDED_BYTES: usize = 16 * 1024 * 1024;
 const DISCARD_TIME: Duration = Duration::from_secs(5);
+/// How much is joined before it is written to disk.
+const WRITTEN_BYTES: usize = 256 * 1024;
 
 /// What a body may take. Times count only while the program waits for the peer.
 #[derive(Debug, Clone, Copy)]
@@ -51,6 +58,8 @@ pub(crate) enum UploadError {
     Timeout,
     /// The connection ended before the body.
     Disconnected,
+    /// A file could not be kept on disk.
+    Storage,
 }
 
 impl From<MultipartError> for UploadError {
@@ -177,12 +186,23 @@ impl<B: Body<Data = Bytes> + Unpin> Upload<B> {
     }
 }
 
-/// The routes of a router that has some which receive their body by parts.
+/// The body that a route receives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RouteBody {
+    /// Whole, with the limit of the server.
+    Usual,
+    /// Whole, with its own limit.
+    Whole(usize),
+    /// By parts, with its own limit.
+    Parts(u64),
+}
+
+/// The routes of a router that has some which receive their body by parts, or
+/// with a limit of their own.
 pub(crate) struct UploadRoutes {
     /// All of them, because the most specific one answers.
     table: HttpRouteTable,
-    /// The largest body of each one, or 0 for a route that gets it whole.
-    most: Vec<u64>,
+    bodies: Vec<RouteBody>,
     places: Arc<Semaphore>,
 }
 
@@ -212,8 +232,8 @@ impl PartialEq for UploadRoutes {
 impl Eq for UploadRoutes {}
 
 impl UploadRoutes {
-    /// Reads one line for each route: its method, its largest body and its
-    /// pattern.
+    /// Reads one line for each route: its method, its largest body, 0 for the
+    /// one of the server, `parts` or `whole`, and its pattern.
     pub(crate) fn of(text: &str) -> Option<&'static Self> {
         let mut known = lock(&ROUTES);
         if let Some((_, routes)) = known.iter().find(|(of, _)| of == text) {
@@ -221,13 +241,22 @@ impl UploadRoutes {
         }
         let mut routes = Self {
             table: HttpRouteTable::new(),
-            most: Vec::new(),
+            bodies: Vec::new(),
             places: Arc::new(Semaphore::new(MOST_UPLOADS)),
         };
         for line in text.lines() {
-            let mut fields = line.splitn(3, ' ');
+            let mut fields = line.splitn(4, ' ');
             let method = method_named(fields.next()?)?;
-            routes.most.push(fields.next()?.parse().ok()?);
+            let most = fields.next()?.parse().ok()?;
+            routes.bodies.push(match (fields.next()?, most) {
+                ("whole", 0) => RouteBody::Usual,
+                ("whole", most) => {
+                    let most = usize::try_from(most).ok()?;
+                    RouteBody::Whole(Some(most).filter(|most| *most <= MOST_IN_MEMORY)?)
+                }
+                ("parts", 1..) => RouteBody::Parts(most),
+                _ => return None,
+            });
             routes.table.register(method, fields.next()?).ok()?;
         }
         let routes: &'static Self = Box::leak(Box::new(routes));
@@ -235,13 +264,21 @@ impl UploadRoutes {
         Some(routes)
     }
 
-    /// The largest body of the route that answers, if it receives it by parts.
-    fn most(&self, request: &HttpRequestValues) -> Option<u64> {
-        let route = self
-            .table
-            .resolve(request.method, request.url.path())
-            .ok()??;
-        Some(self.most[route.route_index]).filter(|most| *most > 0)
+    /// What the route that answers receives.
+    fn body(&self, request: &HttpRequestValues) -> RouteBody {
+        (self.table.resolve(request.method, request.url.path()))
+            .ok()
+            .flatten()
+            .map_or(RouteBody::Usual, |route| self.bodies[route.route_index])
+    }
+
+    /// The largest body of the route that answers, if it receives it whole and
+    /// has its own limit.
+    pub(crate) fn whole(&self, request: &HttpRequestValues) -> Option<usize> {
+        match self.body(request) {
+            RouteBody::Whole(most) => Some(most),
+            RouteBody::Usual | RouteBody::Parts(_) => None,
+        }
     }
 }
 
@@ -271,9 +308,12 @@ pub(crate) fn leave_pending(
     parts: usize,
     routes: &'static UploadRoutes,
 ) -> Result<Option<Incoming>, NotReceived> {
-    let Some(most) = routes.most(request) else {
+    let RouteBody::Parts(most) = routes.body(request) else {
         return Ok(Some(body));
     };
+    if body.is_end_stream() {
+        return Ok(Some(body));
+    }
     let bounds = UploadBounds {
         body_bytes: most,
         parts,
@@ -312,6 +352,7 @@ pub(crate) fn leave_pending(
             program,
             progress,
             http2,
+            stored: Mutex::default(),
             _place: place,
         })));
         return Ok(None);
@@ -400,6 +441,20 @@ struct Reading {
     coming: Option<UploadPart>,
 }
 
+impl Reading {
+    /// Makes `rest` the next bytes of the current part; it is empty at its end.
+    async fn fill(&mut self) -> Result<(), UploadError> {
+        if self.rest.is_empty() && self.coming.is_none() {
+            match self.upload.next().await? {
+                Some(UploadEvent::Data(data)) => self.rest = data,
+                Some(UploadEvent::Part(part)) => self.coming = Some(part),
+                None => {}
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct UploadPart {
     pub name: String,
@@ -427,6 +482,8 @@ struct PendingUpload {
     program: watch::Sender<Option<Instant>>,
     progress: Arc<Progress>,
     http2: bool,
+    /// Its files on disk.
+    stored: Mutex<Vec<u64>>,
     _place: OwnedSemaphorePermit,
 }
 
@@ -438,6 +495,10 @@ impl Drop for PendingUpload {
             && !self.progress.is_complete()
         {
             discard(reading.upload.body, self.http2);
+        }
+        for number in lock(&self.stored).drain(..) {
+            let file = stored().remove(&number);
+            drop(file);
         }
     }
 }
@@ -484,16 +545,56 @@ impl PendingUpload {
     /// end.
     fn next_bytes(&self, most: usize) -> Result<Option<Bytes>, ReadFailure> {
         self.read(async |reading| {
-            if reading.rest.is_empty() && reading.coming.is_none() {
-                match reading.upload.next().await? {
-                    Some(UploadEvent::Data(data)) => reading.rest = data,
-                    Some(UploadEvent::Part(part)) => reading.coming = Some(part),
-                    None => {}
-                }
-            }
+            reading.fill().await?;
             let length = reading.rest.len().min(most);
             Ok((length > 0).then(|| reading.rest.split_to(length)))
         })
+    }
+
+    /// What is left of the current part, if it has `most` bytes at the most.
+    fn whole_part(&self, most: usize) -> Result<Bytes, ReadFailure> {
+        self.read(async |reading| {
+            let mut whole = Vec::new();
+            loop {
+                reading.fill().await?;
+                let bytes = std::mem::take(&mut reading.rest);
+                if bytes.is_empty() {
+                    return Ok(whole.into());
+                }
+                if whole.len() + bytes.len() > most {
+                    return Err(UploadError::TooLarge);
+                }
+                whole.extend_from_slice(&bytes);
+            }
+        })
+    }
+
+    /// Writes what is left of the current part in a file, which lasts as long
+    /// as the request.
+    fn store_part(&self) -> Result<(u64, Arc<StoredFile>), ReadFailure> {
+        let file = self.read(async |reading| {
+            let mut file = on_disk(StoredFile::create).await?;
+            let mut waiting = Vec::new();
+            loop {
+                reading.fill().await?;
+                let ended = reading.rest.is_empty();
+                waiting.extend_from_slice(&std::mem::take(&mut reading.rest));
+                if !waiting.is_empty() && (ended || waiting.len() >= WRITTEN_BYTES) {
+                    (file, waiting) = on_disk(move || {
+                        file.write(&waiting)?;
+                        waiting.clear();
+                        Ok((file, waiting))
+                    })
+                    .await?;
+                }
+                if ended {
+                    return Ok(file);
+                }
+            }
+        })?;
+        let (number, file) = keep(file, None);
+        lock(&self.stored).push(number);
+        Ok((number, file))
     }
 }
 
@@ -561,6 +662,87 @@ pub(crate) fn next_part(number: u64) -> Result<Option<UploadPart>, ReadFailure> 
 
 pub(crate) fn next_bytes(number: u64, most: usize) -> Result<Option<Bytes>, ReadFailure> {
     opened(number)?.next_bytes(most)
+}
+
+pub(crate) fn whole_part(number: u64, most: usize) -> Result<Bytes, ReadFailure> {
+    opened(number)?.whole_part(most)
+}
+
+/// A file of a form, and the task that it belongs to if no server received it.
+type Stored = (Option<Owner>, Arc<StoredFile>);
+
+static STORED: OnceLock<Mutex<HashMap<u64, Stored>>> = OnceLock::new();
+
+thread_local! {
+    /// Where the next read of a stored file starts. The program reads right
+    /// after it says so, without letting another task run.
+    static FROM: Cell<u64> = const { Cell::new(0) };
+}
+
+fn stored() -> std::sync::MutexGuard<'static, HashMap<u64, Stored>> {
+    lock(STORED.get_or_init(Mutex::default))
+}
+
+fn keep(file: StoredFile, owner: Option<Owner>) -> (u64, Arc<StoredFile>) {
+    let number = NEXT.fetch_add(1, Ordering::Relaxed);
+    let file = Arc::new(file);
+    stored().insert(number, (owner, Arc::clone(&file)));
+    (number, file)
+}
+
+/// Runs work of the disk where it does not stop the other requests.
+async fn on_disk<T: Send + 'static>(
+    work: impl FnOnce() -> std::io::Result<T> + Send + 'static,
+) -> Result<T, UploadError> {
+    match crate::network_future::runtime().spawn_blocking(work).await {
+        Ok(Ok(value)) => Ok(value),
+        _ => Err(UploadError::Storage),
+    }
+}
+
+pub(crate) fn store_part(number: u64) -> Result<(u64, Arc<StoredFile>), ReadFailure> {
+    opened(number)?.store_part()
+}
+
+/// Keeps on disk a part of a request that no client sent, until the task ends.
+pub(crate) fn store_bytes(bytes: Vec<u8>) -> Result<(u64, Arc<StoredFile>), ReadFailure> {
+    let store = on_disk(move || {
+        let mut file = StoredFile::create()?;
+        file.write(&bytes)?;
+        Ok(file)
+    });
+    let file = crate::network_future::block_on_current(store)
+        .map_err(|_| ReadFailure::Cancelled)?
+        .map_err(ReadFailure::Upload)?;
+    Ok(keep(file, Some(current_owner())))
+}
+
+pub(crate) fn read_from(offset: u64) {
+    FROM.set(offset);
+}
+
+pub(crate) fn stored_bytes(number: u64, most: usize) -> Result<Option<Bytes>, ReadFailure> {
+    let offset = FROM.take();
+    let found = (stored().get(&number)).map(|(_, file)| Arc::clone(file));
+    let file = found.ok_or(ReadFailure::Closed)?;
+    let read = on_disk(move || file.read(offset, most));
+    let bytes = crate::network_future::block_on_current(read)
+        .map_err(|_| ReadFailure::Cancelled)?
+        .map_err(ReadFailure::Upload)?;
+    Ok((!bytes.is_empty()).then(|| bytes.into()))
+}
+
+/// The task ended, so what it kept of requests without a server goes away.
+pub(crate) fn close_task_files(task: crate::task::TaskId) {
+    let Some(files) = STORED.get() else {
+        return;
+    };
+    let owner = Some((crate::executor::current_executor_id(), task));
+    let ended: Vec<Stored> = lock(files)
+        .extract_if(|_, (of, _)| *of == owner)
+        .map(|(_, file)| file)
+        .collect();
+    drop(ended);
 }
 
 #[cfg(test)]
@@ -748,16 +930,35 @@ mod tests {
 
     #[test]
     fn the_most_specific_route_decides_how_a_body_is_received() {
-        let routes = UploadRoutes::of("POST 500 /files/:id\nPOST 0 /files/whole\n").unwrap();
-        let again = UploadRoutes::of("POST 500 /files/:id\nPOST 0 /files/whole\n").unwrap();
+        const ROUTES: &str =
+            "POST 500 parts /files/:id\nPOST 0 whole /files/whole\nPOST 90 whole /files/short\n";
+        let routes = UploadRoutes::of(ROUTES).unwrap();
+        let again = UploadRoutes::of(ROUTES).unwrap();
         assert!(std::ptr::eq(routes, again));
-        let most = |method, path: &str| {
+        let body = |method, path: &str| {
             let route = routes.table.resolve(method, path).unwrap();
-            route.map(|route| routes.most[route.route_index])
+            route.map(|route| routes.bodies[route.route_index])
         };
-        assert_eq!(most(HttpMethod::Post, "/files/7"), Some(500));
-        assert_eq!(most(HttpMethod::Post, "/files/whole"), Some(0));
-        assert_eq!(most(HttpMethod::Post, "/other"), None);
-        assert!(UploadRoutes::of("POST x /files").is_none());
+        assert_eq!(
+            body(HttpMethod::Post, "/files/7"),
+            Some(RouteBody::Parts(500))
+        );
+        assert_eq!(
+            body(HttpMethod::Post, "/files/whole"),
+            Some(RouteBody::Usual)
+        );
+        assert_eq!(
+            body(HttpMethod::Post, "/files/short"),
+            Some(RouteBody::Whole(90))
+        );
+        assert_eq!(body(HttpMethod::Post, "/other"), None);
+        for wrong in [
+            "POST x parts /files",
+            "POST 0 parts /files",
+            "POST 16777217 whole /files",
+            "POST 5 /files",
+        ] {
+            assert!(UploadRoutes::of(wrong).is_none(), "{wrong}");
+        }
     }
 }

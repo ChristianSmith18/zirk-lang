@@ -95,6 +95,34 @@ The server methods that keep connections SHALL answer simultaneous requests over
 - **WHEN** the server is asked to stop while a connection has requests in flight
 - **THEN** it takes no more, answers those and closes the connection
 
+### Requirement: A route can receive a form while it arrives
+
+`HTTPRouter.route_upload` SHALL give its handler the parts of a `multipart/form-data` body one after the other, with a limit of its own, and ask the client for no more than the handler reads. Middleware and steps MUST run before any of the body is received. The client SHALL have 30 seconds to send something and a least average of 1 KiB per second, and the time of the handler MUST NOT count while it waits for the client.
+
+#### Scenario: A body larger than the memory
+
+- **WHEN** a client sends 2 GiB to such a route
+- **THEN** the handler reads all of it and the memory of the server stays bounded
+
+#### Scenario: A client that stops
+
+- **WHEN** the client sends nothing for 30 seconds
+- **THEN** the handler gets `HTTPError.Timeout` and the answer is 408
+
+### Requirement: A file of a form can be on disk while its request lasts
+
+`HTTPUploadPart.store` SHALL write a part to a file with a random name, in a directory that only the user of the program can use. The program SHALL read and move that file without a permission for its path, and MUST have `filesystem.write` for the place where it moves it. What was not moved MUST go away when the request ends, also if it fails or is cut, and what a process left when it ended abruptly SHALL be removed by the next one.
+
+#### Scenario: A file that is not kept
+
+- **WHEN** a handler stores a part and answers
+- **THEN** its path does not exist any more
+
+#### Scenario: A destination without permission
+
+- **WHEN** a handler moves the file to a path that the program may not write
+- **THEN** it gets `FileError.PermissionDenied`, and the file goes away with the request
+
 ## MODIFIED Requirements
 
 ### Requirement: Multipart form parsing is bounded and binary safe
