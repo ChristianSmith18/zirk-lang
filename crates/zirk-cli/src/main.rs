@@ -1330,14 +1330,16 @@ fn watch(args: &[String]) -> i32 {
     for argument in args {
         if !argument.starts_with("--") {
             files.push(argument);
-        } else if argument != "--json" && !argument.starts_with("--color=") {
+        } else if !["--json", "--restart"].contains(&argument.as_str())
+            && !argument.starts_with("--color=")
+        {
             return fail(
                 codes::INVALID_USAGE,
                 &format!(
                     "unknown option for `zirk watch`: `{}`",
                     escape_display(argument)
                 ),
-                "it takes the project or a source file, `--json` and `--color=<choice>`",
+                "it takes the project or a source file, `--restart`, `--json` and `--color=<choice>`",
                 Some("use `zirk run` for a release build or one with debug information"),
             );
         }
@@ -1346,8 +1348,13 @@ fn watch(args: &[String]) -> i32 {
         Ok(path) => path,
         Err(code) => return code,
     };
-    let json = args.iter().any(|argument| argument == "--json");
-    zirk_cli::watch::run(&path, std::path::Path::new(OUTPUT_DIR), json, color)
+    let has = |option: &str| args.iter().any(|argument| argument == option);
+    let options = zirk_cli::watch::Options {
+        json: has("--json"),
+        restart: has("--restart"),
+        color,
+    };
+    zirk_cli::watch::run(&path, std::path::Path::new(OUTPUT_DIR), options)
 }
 
 /// A program is replaced with Unix signals.
@@ -1734,7 +1741,7 @@ fn help() {
         println!("      --release      optimize the generated code");
         println!("  run [file]         compile and run");
         println!("      --release      optimize the generated code");
-        println!("  watch [file]       run, and start again on every change");
+        println!("  watch [file]       run, and apply every change");
     }
     println!("  new <name>         create an application with a test");
     println!("  add <package>      add a dependency and lock it (--dev)");

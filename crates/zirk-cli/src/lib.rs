@@ -43,6 +43,8 @@ pub mod project;
 pub mod query;
 pub mod registry;
 mod registry_http;
+#[cfg(all(feature = "backend", unix))]
+mod replace;
 pub mod scaffold;
 pub mod zpkg;
 
