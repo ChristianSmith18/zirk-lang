@@ -368,6 +368,13 @@ impl Checker<'_> {
         }
     }
 
+    /// Drops what is known of every place reached through an object, after
+    /// other code ran. It cannot rebind a local, so those stay.
+    pub(super) fn forget_projected_facts(&mut self) {
+        self.flow_state.clear_projections();
+        self.record_loss(FlowPath::is_projection);
+    }
+
     /// Drops every narrowing, after something that may have changed any.
     pub(super) fn forget_facts(&mut self) {
         self.flow_state.clear_refinements();

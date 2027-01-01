@@ -28,9 +28,7 @@ use zirk_ast::{Ident, ImportDecl, ImportName, ImportSource, Program};
 use zirk_diagnostics::{Diagnostic, DiagnosticSink, FileId, SourceFile, SourceMap, Span};
 use zirk_parser::Renames;
 use zirk_sema::bundled;
-use zirk_sema::isolation::{
-    IsolatedNames, colliding_library_names, renames_for, settle_private_imports,
-};
+use zirk_sema::isolation::{IsolatedNames, colliding_library_names, renames_for, settle_imports};
 
 /// The parsed files of one crate.
 pub struct Crate {
@@ -82,13 +80,14 @@ pub(crate) fn parse_file(
 ) -> Unit {
     let tokens = zirk_parser::expand_std_net_namespace(tokens);
     let mut program = zirk_parser::parse(source, &tokens, sink);
-    let renames = renames(&program.imports);
+    let written = program.imports.clone();
+    let renames = renames(&written);
     if !renames.is_empty() {
         // The first parse already reported this file's diagnostics.
         program =
             zirk_parser::parse_renaming(source, &tokens, &mut DiagnosticSink::new(), &renames);
     }
-    settle_private_imports(&mut program.imports);
+    settle_imports(&mut program.imports, &written, &renames);
     let derives_json_codec = zirk_sema::isolation::derives_json_codec(&program);
     let has_json_binding = program.imports.iter().any(|import| {
         import

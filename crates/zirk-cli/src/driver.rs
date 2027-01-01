@@ -329,7 +329,6 @@ fn finish(
     } = program;
     checked.share_independent_routes();
 
-    let mut ir = zirk_ir::lower(program, checked);
     let mut portable_packages = match load_portable_package_links(module_roots) {
         Ok(packages) => packages,
         Err(error) => {
@@ -343,6 +342,11 @@ fn finish(
             );
             return Compilation::failed(sink);
         }
+    };
+    let mut ir = if portable_packages.is_empty() {
+        zirk_ir::lower(program, checked)
+    } else {
+        zirk_ir::lower_with_packages(program, checked)
     };
     if let Err(error) = wire_portable_package_dependencies(&mut portable_packages) {
         sink.emit(

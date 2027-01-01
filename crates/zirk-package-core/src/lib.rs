@@ -16,7 +16,7 @@ const MAGIC: &[u8; 4] = b"ZPKG";
 const FORMAT_VERSION: u16 = 1;
 /// The version of `portable.ir.json`. It rises when an earlier compiler could
 /// not read the instructions, or would read them with another meaning.
-pub const PORTABLE_IR_SCHEMA_VERSION: u16 = 2;
+pub const PORTABLE_IR_SCHEMA_VERSION: u16 = 3;
 const HEADER_BYTES: usize = 4 + 2 + 2 + 8 + 32;
 const ROOT_DOMAIN: &[u8] = b"zirk-zpkg-integrity-v1\0";
 const SIGNING_DOMAIN: &[u8] = b"ZIRK-ZPKG-SIGNATURE\0v1\0";

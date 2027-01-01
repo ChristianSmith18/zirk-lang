@@ -14,8 +14,8 @@ use zirk_parser::Renames;
 /// package-qualified name.
 pub type IsolatedNames = HashMap<String, HashSet<String>>;
 
-fn import_package(import: &ImportDecl) -> Option<&str> {
-    match &import.source {
+fn import_package(source: &ImportSource) -> Option<&str> {
+    match source {
         ImportSource::Package { path, .. } => path.split("::").next(),
         ImportSource::Local { .. } => None,
     }
@@ -36,15 +36,29 @@ fn is_private(imported: &ImportName) -> bool {
         .is_some_and(|alias| alias.name.contains('$') || alias.name == imported.name.name)
 }
 
-/// After a file was read with [`renames_for`], imports each privately bound
-/// declaration under the name the file's uses of it now carry. Its alias stays,
-/// equal to the name, so the import still reads as private.
-pub fn settle_private_imports(imports: &mut [ImportDecl]) {
-    for imported in imports.iter_mut().flat_map(|import| &mut import.names) {
-        if let Some(alias) = &imported.alias
-            && alias.name.contains('$')
-        {
-            imported.name = alias.clone();
+/// The entry of the renames of a file for the declaration `name` that it
+/// imports from `package` under another name. It is not an identifier, so it
+/// renames nothing else.
+fn aliased_import(package: Option<&str>, name: &str) -> String {
+    format!("{} {name}", package.unwrap_or("import"))
+}
+
+/// After a file was read with [`renames_for`], gives its imports the names of
+/// the declarations they bring. `written` are the same imports as the source
+/// has them. A privately bound one takes the name the file's uses of it now
+/// carry; its alias stays, equal to the name, so the import still reads as
+/// private.
+pub fn settle_imports(imports: &mut [ImportDecl], written: &[ImportDecl], renames: &Renames) {
+    for (import, written) in imports.iter_mut().zip(written) {
+        for (imported, written) in import.names.iter_mut().zip(&written.names) {
+            let aliased = aliased_import(import_package(&import.source), &written.name.name);
+            if let Some(alias) = &imported.alias
+                && alias.name.contains('$')
+            {
+                imported.name = alias.clone();
+            } else if let Some(name) = renames.get(&aliased) {
+                imported.name.name = name.clone();
+            }
         }
     }
 }
@@ -88,6 +102,21 @@ pub fn colliding_library_names(sources: &SourceMap, programs: &[&Program]) -> Is
         if packages.len() < 2 || reserved || crate::Type::from_name(name).is_some() {
             continue;
         }
+        // Two declarations that a file has under the same name are a real
+        // conflict, which semantic analysis reports.
+        let mut in_conflict = HashSet::new();
+        for (&package, &is_function) in packages {
+            for program in programs {
+                let user = package_of(sources, program);
+                if user != package
+                    && packages.contains_key(user)
+                    && has_of_its_package(program, name)
+                    && imports_from(sources, programs, program, package, name, is_function)
+                {
+                    in_conflict.extend([package, user]);
+                }
+            }
+        }
         for (&package, &is_function) in packages {
             let keeps_its_name = if is_function {
                 package.starts_with("std.")
@@ -95,32 +124,7 @@ pub fn colliding_library_names(sources: &SourceMap, programs: &[&Program]) -> Is
             } else {
                 package == "local"
             };
-            // A package that declares the name and imports this one has a real
-            // conflict, which semantic analysis reports.
-            let imported_beside_its_own = programs.iter().any(|program| {
-                let user = package_of(sources, program);
-                user != package
-                    && packages.contains_key(user)
-                    && program.imports.iter().any(|import| {
-                        import_package(import) == Some(package)
-                            && import
-                                .names
-                                .iter()
-                                .filter(|i| !is_private(i))
-                                .any(|imported| {
-                                    imported.name.name == *name
-                                        || (is_function
-                                            && is_module_member(
-                                                sources,
-                                                programs,
-                                                package,
-                                                &imported.name.name,
-                                                name,
-                                            ))
-                                })
-                    })
-            });
-            if !keeps_its_name && !imported_beside_its_own {
+            if !keeps_its_name && !in_conflict.contains(package) {
                 isolated
                     .entry(package.to_owned())
                     .or_default()
@@ -129,6 +133,43 @@ pub fn colliding_library_names(sources: &SourceMap, programs: &[&Program]) -> Is
         }
     }
     isolated
+}
+
+/// Whether a file has the declaration `name` of its own package: it declares it,
+/// or imports it from another file under that name.
+fn has_of_its_package(program: &Program, name: &str) -> bool {
+    let types = (program.classes.iter().map(|class| &class.name))
+        .chain(program.enums.iter().map(|decl| &decl.name))
+        .chain(program.contracts.iter().map(|decl| &decl.name))
+        .chain(program.decorator_declarations.iter().map(|decl| &decl.name))
+        .chain(program.type_aliases.iter().map(|decl| &decl.name))
+        .chain(program.functions.iter().map(|decl| &decl.name));
+    let imported = (program.imports.iter())
+        .filter(|import| import_package(&import.source).is_none())
+        .flat_map(|import| &import.names)
+        .map(ImportName::bound_name);
+    types.chain(imported).any(|found| found.name == name)
+}
+
+/// Whether `program` imports the declaration `name` of `package` under its own
+/// name, or the module that brings that function.
+fn imports_from(
+    sources: &SourceMap,
+    programs: &[&Program],
+    program: &Program,
+    package: &str,
+    name: &str,
+    is_function: bool,
+) -> bool {
+    (program.imports.iter())
+        .filter(|import| import_package(&import.source) == Some(package))
+        .flat_map(|import| &import.names)
+        .filter(|imported| !is_private(imported))
+        .any(|imported| {
+            (imported.name.name == name && imported.alias.is_none())
+                || (is_function
+                    && is_module_member(sources, programs, package, &imported.name.name, name))
+        })
 }
 
 /// Whether `package` declares `function` in its module `module`, which makes
@@ -235,24 +276,40 @@ pub fn renames_for(isolated: &IsolatedNames, package: &str, imports: &[ImportDec
     for name in isolated.get(package).into_iter().flatten() {
         renames.insert(name.to_owned(), qualified_name(package, name));
     }
+    let of = |from: &str, name: &str| {
+        let isolated = isolated.get(from).is_some_and(|names| names.contains(name));
+        isolated.then(|| qualified_name(from, name))
+    };
     for import in imports {
-        let Some(from) = import_package(import) else {
+        let Some(from) = import_package(&import.source) else {
             continue;
         };
         for imported in &import.names {
             let name = &imported.name.name;
-            let isolated_name = isolated.get(from).is_some_and(|names| names.contains(name));
+            let target = of(from, name);
             // A privately bound import leaves the file's own uses of the name
             // alone: only its alias is read as the library's declaration.
             if let Some(alias) = imported.alias.as_ref().filter(|_| is_private(imported)) {
-                let target = if isolated_name {
-                    qualified_name(from, name)
-                } else {
-                    name.clone()
+                renames.insert(alias.name.clone(), target.unwrap_or_else(|| name.clone()));
+            } else if imported.alias.is_none() {
+                // The file means the declaration it imports, not the one that
+                // its package has in another file.
+                match target {
+                    Some(target) => renames.insert(name.clone(), target),
+                    None => renames.remove(name),
                 };
-                renames.insert(alias.name.clone(), target);
-            } else if isolated_name {
-                renames.insert(name.to_owned(), qualified_name(from, name));
+            }
+        }
+    }
+    // The name of an import is read like any other use of it, which is wrong
+    // when the file has another declaration under that name.
+    for import in imports {
+        let from = import_package(&import.source);
+        for imported in import.names.iter().filter(|name| !is_private(name)) {
+            let name = &imported.name.name;
+            let target = of(from.unwrap_or(package), name).unwrap_or_else(|| name.clone());
+            if renames.get(name).unwrap_or(name) != &target {
+                renames.insert(aliased_import(from, name), target);
             }
         }
     }

@@ -231,11 +231,13 @@ pub fn parameter_rules_name<'a>(
     format!("__zirk_internal_rules_{handler}_{before}")
 }
 
-/// The handlers of the routes, in a program with steps around a call.
+/// The handlers of the routes, in a program with steps around a call. The
+/// application of a module can add them while it runs.
 fn handlers_with_steps(emissions: &[TargetMetadataEmission]) -> Vec<Span> {
     let has_steps = emissions.iter().any(|emission| {
-        emission.schema == "route_step"
-            && metadata_string_field(emission, "stage") == Some("around")
+        emission.schema == "route_group"
+            || emission.schema == "route_step"
+                && metadata_string_field(emission, "stage") == Some("around")
     });
     (emissions.iter())
         .filter(|emission| has_steps && emission.schema == "route")
@@ -1768,6 +1770,7 @@ fn synthesize_decorator_callable(
         shared: false,
         is_unsafe: false,
         is_const: false,
+        is_generator: false,
         span: target.span,
     });
     functions.extend(intrinsic_functions);
@@ -1892,6 +1895,7 @@ fn synthesize_decorator_callable(
             shared: false,
             is_unsafe: false,
             is_const: false,
+            is_generator: false,
             span: group.target_span,
         });
     } else if let Some(application) = application {
@@ -1955,6 +1959,7 @@ fn synthesize_decorator_callable(
             shared: false,
             is_unsafe: false,
             is_const: false,
+            is_generator: false,
             span: call_span,
         });
     }
@@ -2093,6 +2098,14 @@ fn rewrite_compile_time_diagnostics(
                     intrinsics,
                 )?;
                 visit_block(&mut value.body, target_binding, payload_binding, intrinsics)?;
+            }
+            Stmt::Yield(value) => {
+                visit_expression(
+                    &mut value.value,
+                    target_binding,
+                    payload_binding,
+                    intrinsics,
+                )?;
             }
             Stmt::Return(value) => {
                 if let Some(expression) = &mut value.value {
@@ -2408,6 +2421,7 @@ fn rewrite_compile_time_diagnostics(
                         shared: false,
                         is_unsafe: false,
                         is_const: false,
+                        is_generator: false,
                         span: call.span,
                     });
                 } else {
@@ -2917,6 +2931,7 @@ fn decorator_target_metadata_classes(name: &str, span: Span) -> Vec<ClassDecl> {
                 list_field("contracts", "String"),
                 // Last, because packages read the others by position.
                 list_field("owner_decorators", &decorator_name),
+                list_field("decorators", &decorator_name),
             ])
             .collect(),
         ),
@@ -3117,6 +3132,7 @@ fn decorator_target_metadata_input(
                 .collect(),
         ),
         member_decorators::of_owner(program, application),
+        member_decorators::of_target(application),
     ])
 }
 
@@ -4290,6 +4306,13 @@ fn rewrite_decorator_context_accessors(
                     applications_binding,
                     repeatable,
                 )?,
+                Stmt::Yield(statement) => expression(
+                    &mut statement.value,
+                    target_binding,
+                    context_binding,
+                    applications_binding,
+                    repeatable,
+                )?,
                 Stmt::Return(statement) => {
                     if let Some(value) = &mut statement.value {
                         expression(
@@ -4490,6 +4513,9 @@ fn rewrite_decorator_type_accessors(
                     }
                 }
                 Stmt::If(value) => if_statement(value, binding, implemented_contracts),
+                Stmt::Yield(value) => {
+                    expression(&mut value.value, binding, implemented_contracts);
+                }
                 Stmt::Return(value) => {
                     if let Some(result) = &mut value.value {
                         expression(result, binding, implemented_contracts);
@@ -6118,6 +6144,7 @@ fn target_block_uses_builder(target: &DecoratorTargetBlock) -> bool {
                 .as_ref()
                 .is_some_and(expression_uses_builder),
             Stmt::Expr(statement) => expression_uses_builder(&statement.expr),
+            Stmt::Yield(statement) => expression_uses_builder(&statement.value),
             Stmt::Block(block) => block_uses_builder(block),
             Stmt::Concurrent(statement) => block_uses_builder(&statement.body),
             Stmt::Parallel(statement) => {
@@ -6397,6 +6424,7 @@ fn erase_target_wrapper_payload_matches(block: &mut Block, target_binding: &str)
                 | Stmt::Break(_)
                 | Stmt::Continue(_)
                 | Stmt::Return(_)
+                | Stmt::Yield(_)
                 | Stmt::Throw(_)
                 | Stmt::LocalClass(_) => {}
             }
@@ -7701,7 +7729,7 @@ fn decode_framework_metadata_emission(
         ));
     }
     let misplaced = match schema.as_str() {
-        "route_step"
+        "route_step" | "route_metadata"
             if !matches!(
                 target_kind,
                 DecoratorTargetKind::Function
@@ -7710,11 +7738,11 @@ fn decode_framework_metadata_emission(
             ) =>
         {
             Some((
-                "a step runs around the routes of a function, a method or a class",
+                "it belongs to the routes of a function, a method or a class",
                 "apply the decorator to a route handler or to the class that declares the routes",
             ))
         }
-        "route_group" if target_kind != DecoratorTargetKind::Class => Some((
+        "route_group" | "route_document" if target_kind != DecoratorTargetKind::Class => Some((
             "a group of routes is named by the class that declares it",
             "apply the decorator to a class",
         )),
@@ -7784,7 +7812,7 @@ fn decode_framework_metadata_emission(
                 intrinsic.span,
                 "route bindings require a supported source, a non-negative parameter position, and closed validators",
                 Some(
-                    "use path, query, header, cookie, json_body, form_body, dependency, request, client_address, or created with required, non_empty, min, max, min_length, or max_length validators",
+                    "use path, query, header, cookie, json_body, form_body, body, dependency, request, client_address, or created with required, non_empty, min, max, min_length, or max_length validators",
                 ),
             ));
         }
@@ -11288,6 +11316,15 @@ fn apply_field_assignment_validators(
                         sink,
                     )?
                 }
+                Stmt::Yield(value) => {
+                    changed |= rewrite_expression_blocks(
+                        &mut value.value,
+                        checked,
+                        validators,
+                        sources,
+                        sink,
+                    )?;
+                }
                 Stmt::Return(value) => {
                     if let Some(item) = &mut value.value {
                         changed |=
@@ -11715,6 +11752,7 @@ fn visit_program_lambdas_mut(
                 .as_mut()
                 .is_some_and(|item| expression(item, visitor)),
             Stmt::Expr(value) => expression(&mut value.expr, visitor),
+            Stmt::Yield(value) => expression(&mut value.value, visitor),
             Stmt::Block(value) => block(value, visitor),
             Stmt::Concurrent(value) => block(&mut value.body, visitor),
             Stmt::Parallel(value) => {
@@ -14206,6 +14244,7 @@ fn decorator_variant_arms(target: &DecoratorTargetBlock, enum_name: &str) -> Vec
                 scan_expression(&loop_statement.iterable, enum_name, found);
                 scan_block(&loop_statement.body, enum_name, found);
             }
+            Stmt::Yield(statement) => scan_expression(&statement.value, enum_name, found),
             Stmt::Return(statement) => {
                 if let Some(value) = &statement.value {
                     scan_expression(value, enum_name, found);
@@ -14502,6 +14541,9 @@ fn one_shot_transform_usage(body: &ArmBody, name: &str) -> TransformUsage {
                     usage,
                 );
                 scan_block(&loop_statement.body, name, deferred, true, usage);
+            }
+            Stmt::Yield(statement) => {
+                scan_expression(&statement.value, name, false, deferred, repeated, usage)
             }
             Stmt::Return(statement) => {
                 if let Some(value) = &statement.value {
@@ -14987,6 +15029,7 @@ fn erase_statement(statement: &mut Stmt) {
             }
         }
         Stmt::Expr(value) => erase_expr(&mut value.expr),
+        Stmt::Yield(value) => erase_expr(&mut value.value),
         Stmt::Block(value) => erase_block(value),
         Stmt::Concurrent(value) => erase_block(&mut value.body),
         Stmt::Parallel(value) => {

@@ -387,6 +387,220 @@ fn steps_of_the_application_share_the_objects_of_the_request() {
     );
 }
 
+/// Steps of the application that know the route: a guard reads `@Roles`, and a
+/// step around every handler runs only for valid requests.
+const KNOWN_ROUTES: &str = r#"
+import { App, Controlled, Controller, From, Get, Guard, Guards, Injectable, Marker, Module, Refused, Wrap } from "./framework";
+import { HTTPHeaders, HTTPMethod, HTTPNext, HTTPRequest, HTTPResponse, HTTPRouteStage, HTTPRouteStep } from std.http;
+import { Min } from std.data::validate;
+import { stdout } from std.io;
+
+enum Role { Reader, Admin -> "boss" }
+share fn dec Roles(...roles: Role) implements Marker { method(target) { } }
+
+fn role_of(request: HTTPRequest): String {
+    return match request.header_values("x-role") { Ok(values) => values.length == 1 ? values[0] : ""; Error(_) => ""; };
+}
+fn text_of(response: HTTPResponse): String {
+    return match response.text() { Ok(text) => text; Error(_) => "?"; };
+}
+fn listed(names: List<String>): String {
+    mut text = "";
+    for name in names { text += (text == "" ? "" : ",") + name; }
+    return text;
+}
+fn describe(request: HTTPRequest): String {
+    inmut route = request.route();
+    if route == null { return "none"; }
+    return route.method() + " " + route.path();
+}
+
+@Injectable() share class RolesGuard implements Guard {
+    construct() {}
+    allows(request: HTTPRequest): Boolean throws Refused {
+        inmut roles = request.route()?.metadata("Roles");
+        if roles == null { return true; }
+        stdout.println("needs " + listed(roles));
+        for role in roles { if role_of(request) == role { return true; } }
+        return false;
+    }
+}
+// Passes on another request, which is still of the same route.
+@Injectable() share class Renewed implements Guard {
+    construct() {}
+    allows(request: HTTPRequest): Boolean throws Refused { return true; }
+    #override run(request: HTTPRequest, next: HTTPNext): HTTPResponse throws Refused {
+        mut headers = HTTPHeaders.create();
+        _ = headers.add("x-role", role_of(request));
+        return match HTTPRequest.create(HTTPMethod.Post, request.target(), headers) {
+            Ok(renewed) => next.proceed(renewed);
+            Error(_) => HTTPResponse.from_text(500, "no request");
+        };
+    }
+}
+@Injectable() share class Outside implements HTTPRouteStep {
+    construct() {}
+    run(request: HTTPRequest, next: HTTPNext): HTTPResponse {
+        inmut first = describe(request);
+        inmut response = next.proceed(request);
+        stdout.println(first + ", then " + describe(request));
+        return response;
+    }
+}
+@Injectable() share class Timing implements HTTPRouteStep {
+    construct() {}
+    run(request: HTTPRequest, next: HTTPNext): HTTPResponse {
+        stdout.println("around " + describe(request));
+        inmut response = next.proceed(request);
+        return HTTPResponse.from_text(response.status_code(), "<" + (text_of(response)) + ">");
+    }
+}
+@Injectable() share class Inner implements HTTPRouteStep {
+    construct() {}
+    run(request: HTTPRequest, next: HTTPNext): HTTPResponse {
+        inmut response = next.proceed(request);
+        return HTTPResponse.from_text(response.status_code(), "(" + (text_of(response)) + ")");
+    }
+}
+
+@Controller("/items") share class Items implements Controlled {
+    construct() {}
+    @Get("/open") open(): String { return "open"; }
+    @Roles(Role.Reader, Role.Admin) @Get("/read") read(): String { return "read"; }
+    @Guards(Renewed) @Roles(Role.Admin) @Wrap(Inner) @Get("/:id") show(@From("path", "id", "required") @Min(5) id: Int32): String throws Refused {
+        if id == 9 { throw Refused(); }
+        return "item " + id.to_string();
+    }
+}
+@Module([Items], [], [RolesGuard, Renewed, Outside, Timing, Inner], []) share class AppModule implements Controlled { construct() {} }
+
+fn main(): Void {
+    try {
+        App.create(AppModule).everywhere(Outside).in_routes(RolesGuard, HTTPRouteStage.Before).in_routes(Timing, HTTPRouteStage.Around).by_hand().listen("ADDRESS", REQUESTS);
+    } catch Throwable(error) { stdout.println(error.message()); }
+}
+main();
+"#;
+
+#[test]
+fn a_step_of_the_application_reads_the_route_and_runs_around_every_handler() {
+    let requests = [
+        ("/items/open", "", ""),
+        ("/items/read", "", ""),
+        ("/items/read", "X-Role: Reader\r\n", ""),
+        ("/items/7", "X-Role: Reader\r\n", ""),
+        ("/items/7", "X-Role: boss\r\n", ""),
+        ("/items/9", "X-Role: boss\r\n", ""),
+        ("/items/2", "X-Role: boss\r\n", ""),
+        ("/by/hand", "", ""),
+        ("/nothing", "", ""),
+    ];
+    let (printed, answers) = serve("known_routes", KNOWN_ROUTES, &requests);
+    let expected = [
+        (200, "<open>"),
+        (403, "refused"),
+        (200, "<read>"),
+        (403, "refused"),
+        (200, "<(item 7)>"),
+        (403, "<(refused)>"),
+        (400, "Invalid route parameter"),
+        (200, "<by hand>"),
+        (404, "not found"),
+    ];
+    for ((answer, expected), request) in answers.iter().zip(expected).zip(requests) {
+        assert_eq!((answer.0, answer.1.as_str()), expected, "{request:?}");
+    }
+    assert_eq!(
+        printed,
+        "around POST /items/open\nnone, then POST /items/open\n\
+         needs Reader,boss\nnone, then POST /items/read\n\
+         needs Reader,boss\naround POST /items/read\nnone, then POST /items/read\n\
+         needs boss\nnone, then POST /items/:id\n\
+         needs boss\naround POST /items/:id\nnone, then POST /items/:id\n\
+         needs boss\naround POST /items/:id\nnone, then POST /items/:id\n\
+         needs boss\nnone, then POST /items/:id\n\
+         around POST /by/hand\nnone, then POST /by/hand\n\
+         none, then none\n"
+    );
+}
+
+const DOCUMENTED: &str = r#"
+import { App, Controlled, Controller, Documented, From, Get, Module } from "./framework";
+import { Ignore, InputOnly, Name, OutputOnly, Strict } from std.data::transform;
+import { stdout } from std.io;
+
+share class Item { id: Int32; name: String; }
+@Strict share class Account {
+    @Name("user_name") user: String;
+    @InputOnly password: String = "";
+    @OutputOnly id: Int32 = 0;
+    @Ignore visits: Int32 = 0;
+    item: Item?;
+    @OutputOnly @Name("shown_as") label(): String { return this.user; }
+}
+@Controller("/items") share class Items implements Controlled {
+    construct() {}
+    @Get("/save") save(@From("json_body", "", "required") sent: Account): List<Account> { return [sent]; }
+    @Get("/:id") show(@From("path", "id", "required") id: Int32): Item { return Item(id: id, name: "one"); }
+}
+@Controller("/other") share class Others implements Controlled { construct() {} @Get("/one") one(): String { return "one"; } }
+@Documented("/docs", "Items \"and\" more") @Module([Items], [], [], []) share class ItemsModule implements Controlled { construct() {} }
+@Module([Others], [ItemsModule], [], []) share class AppModule implements Controlled { construct() {} }
+
+fn main(): Void {
+    try {
+        stdout.println(App.create(ItemsModule).document());
+        stdout.println(App.create(AppModule).document());
+    } catch Throwable(error) { stdout.println(error.message()); }
+}
+main();
+"#;
+
+#[test]
+fn a_module_that_asks_for_it_has_the_document_of_its_routes() {
+    let (printed, _) = serve("documented", DOCUMENTED, &[]);
+    let lines = printed.lines().collect::<Vec<_>>();
+    assert_eq!(lines.len(), 2, "{printed}");
+    assert_eq!(lines[1], "none");
+    let document: serde_json::Value =
+        serde_json::from_str(lines[0].strip_prefix("/docs ").expect("the path")).unwrap();
+    assert_eq!(document["info"]["title"], "Items \"and\" more");
+    assert_eq!(document["info"]["version"], "0.1.0");
+    let paths = document["paths"].as_object().unwrap();
+    assert_eq!(
+        paths.keys().collect::<Vec<_>>(),
+        ["/items/save", "/items/{id}"]
+    );
+    // The names, and only the fields, that each direction has.
+    let schemas = &document["components"]["schemas"];
+    let fields = |class: &str| {
+        let mut names = (schemas[class]["properties"].as_object().unwrap().keys())
+            .cloned()
+            .collect::<Vec<_>>();
+        names.sort();
+        names
+    };
+    assert_eq!(fields("AccountInput"), ["item", "password", "user_name"]);
+    assert_eq!(fields("Account"), ["id", "item", "shown_as", "user_name"]);
+    assert_eq!(fields("Item"), ["id", "name"]);
+    assert_eq!(schemas["AccountInput"]["additionalProperties"], false);
+    assert!(!lines[0].contains("visits"), "{printed}");
+    let save = &paths["/items/save"]["post"];
+    assert_eq!(
+        save["requestBody"]["content"]["application/json"]["schema"]["$ref"],
+        "#/components/schemas/AccountInput"
+    );
+
+    let error = refused(
+        "document_path",
+        &DOCUMENTED.replace("@Documented(\"/docs\"", "@Documented(\"docs\""),
+    );
+    assert!(
+        error.contains("the path of its document is `docs`"),
+        "{error}"
+    );
+}
+
 /// `Data` is global: `Users` receives its database without importing it, and
 /// `Local` replaces the clock for itself.
 const GLOBAL: &str = r#"
@@ -881,7 +1095,7 @@ fn the_decorators_of_std_data_work_in_the_routes() {
 const ANSWERS: &str = r#"
 import { App, Code, Controlled, Controller, From, Get, Header, Module, Path, Status } from "./framework";
 import { HTTPFormData, HTTPHeaders, HTTPMethod, HTTPRequest, HTTPResponse, HTTPResponseEditor, HTTPStatus } from std.http;
-import { Min } from std.data::validate;
+import { Length, Min } from std.data::validate;
 import { Name, Trim } from std.data::transform;
 import { stdout } from std.io;
 
@@ -954,6 +1168,8 @@ share class Reply implements HTTPResponseEditor {
     ): String { return "[" + shown + "] " + (known == null).to_string(); }
     @Get("/draft") draft(@From("created", "", "required") draft: Draft): HTTPResponse { return draft.with_code(206).text("draft"); }
     @Get("/form") form(@From("form_body", "", "required") order: Sent): Order { return order; }
+    @Get("/raw") raw(@From("body", "", "required") @Length(1, 9) text: String): String { return "<" + text + ">"; }
+    @Get("/size") size(@From("body", "", "required") sent: Array<Byte>): String { return sent.length.to_string(); }
     @Get("/fields") fields(@From("form_body", "", "required") form: HTTPFormData): String { mut all: String = ""; for one in form.get_all("a") { all = all + one + "-"; } return all; }
 }
 @Module([Answers], [], [], []) share class AppModule implements Controlled { construct() {} }
@@ -1005,6 +1221,9 @@ fn main(): Void {
         show(app, "/a/form", "name=%ZZ");
         show(app, "/a/form", "name=Ana", "application/json");
         show(app, "/a/fields", "a=1&b=2&a=3");
+        show(app, "/a/raw", "[ \"a\", 1]", "application/json");
+        show(app, "/a/raw", "", "text/plain");
+        show(app, "/a/size", "ñandú", "image/png");
     } catch Throwable(error) { stdout.println("failed " + error.message()); }
 }
 main();
@@ -1045,6 +1264,9 @@ fn a_route_declares_its_status_its_headers_and_other_parameters() {
             "422 (text/plain; charset=utf-8) /a/form|body|order|Invalid form\n",
             "415 (text/plain; charset=utf-8) /a/form|body|order|Unsupported media type\n",
             "200 (text/plain; charset=utf-8) 1-3-\n",
+            "200 (text/plain; charset=utf-8) <[ \"a\", 1]>\n",
+            "422 (text/plain; charset=utf-8) /a/raw|body|text|Request body validation failed| Length must have a length between 1 and 9\n",
+            "200 (text/plain; charset=utf-8) 7\n",
         ),
         "{}",
         String::from_utf8_lossy(&output.stderr)
@@ -1088,6 +1310,11 @@ fn a_route_says_why_its_answer_or_its_parameter_is_not_possible() {
             "created",
             r#"@Get("/") run(@From("created", "", "required") id: Needs): String { return ""; }"#,
             "which cannot be created for each request",
+        ),
+        (
+            "form",
+            r#"@Get("/") run(@From("body", "", "required") id: Int32): String { return ""; }"#,
+            "has type `Int32`, and the body is read as it was sent",
         ),
         (
             "form",

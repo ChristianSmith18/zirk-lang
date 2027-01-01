@@ -1273,6 +1273,13 @@ its `routes()` are the generated routes that the module reaches, ready for
 controller of the module or of one that it imports; it throws
 `InvalidArgumentError` for any other class, and for one that each request
 creates.
+`document()` is the OpenAPI document of its routes, or null when the module does
+not ask for it. `HTTPRouter.add_route_step(step, stage)` runs a step only in the
+routes: with `HTTPRouteStage.Before` before the parameters are read, and with
+`HTTPRouteStage.Around` around the handler, once they are valid. There
+`request.route()` is an `HTTPRouteInfo` with the `method()`, the declared
+`path()` and the `metadata(name)` of the route; it is null until the router
+chooses one.
 `HTTPModuleRoutes.of(module)` returns only the routes. Both accept a second
 argument, a function that receives an `HTTPModuleEvent` for each module and each
 object while the application starts; an `HTTPModuleError` names the object that
