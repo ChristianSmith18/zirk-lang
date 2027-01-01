@@ -81,6 +81,7 @@ httpdate = "1.0.3"
 futures-util = { version = "0.3.31", default-features = false, features = ["sink", "std"] }
 url = "2.5.9"
 idna = "1.1.0"
+icu_properties = { version = "=2.4.0", default-features = false, features = ["compiled_data"] }
 mime = "0.3.17"
 sfv = "0.15.0"
 percent-encoding = "2.3.2"

@@ -13,7 +13,20 @@ fn run(body: impl FnOnce() + Send + 'static) {
     assert!(matches!(outcome, crate::task::TaskOutcome::Value(0)));
 }
 
+/// What another program may send: a server of Zirk does not encode with Brotli.
+pub(super) async fn brotli(bytes: &[u8]) -> Vec<u8> {
+    let mut encoded = Vec::new();
+    async_compression::tokio::bufread::BrotliEncoder::new(bytes)
+        .read_to_end(&mut encoded)
+        .await
+        .unwrap();
+    encoded
+}
+
 fn encode(bytes: Vec<u8>, coding: ContentCoding) -> Vec<u8> {
+    if coding == ContentCoding::Brotli {
+        return block_on_current(async move { brotli(&bytes).await }).unwrap();
+    }
     block_on_current(encode_response_body(Arc::new(bytes), coding))
         .unwrap()
         .unwrap()

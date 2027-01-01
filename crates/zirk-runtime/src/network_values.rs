@@ -2,8 +2,9 @@
 //! here performs DNS or touches a socket.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::sync::OnceLock;
 
+use icu_properties::CodePointMapData;
+use icu_properties::props::GeneralCategory;
 use zirk_runtime_core::network_policy::{is_public_address, is_valid_interface_name};
 
 /// Order of the Zirk `AddressClass` variants.
@@ -97,16 +98,25 @@ const IDNA2008_EXCEPTIONS: &[char] = &[
     '\u{200c}', '\u{200d}', '\u{3007}', '\u{30fb}',
 ];
 
+/// A letter without case or in lower case, a mark or a decimal digit. The
+/// tables are those of `idna`: a pattern would bring the whole engine of
+/// regular expressions into every program that opens a connection.
+fn idna2008_character(character: char) -> bool {
+    matches!(
+        CodePointMapData::<GeneralCategory>::new().get(character),
+        GeneralCategory::LowercaseLetter
+            | GeneralCategory::OtherLetter
+            | GeneralCategory::ModifierLetter
+            | GeneralCategory::NonspacingMark
+            | GeneralCategory::SpacingMark
+            | GeneralCategory::DecimalNumber
+    )
+}
+
 fn idna2008_label(label: &str) -> bool {
-    static ALLOWED: OnceLock<regex::Regex> = OnceLock::new();
-    let allowed = ALLOWED.get_or_init(|| {
-        regex::Regex::new(r"^[\p{Ll}\p{Lo}\p{Lm}\p{Mn}\p{Mc}\p{Nd}]$").expect("static class")
-    });
-    let mut buffer = [0; 4];
-    label.chars().all(|character| {
-        IDNA2008_EXCEPTIONS.contains(&character)
-            || allowed.is_match(character.encode_utf8(&mut buffer))
-    })
+    label
+        .chars()
+        .all(|character| IDNA2008_EXCEPTIONS.contains(&character) || idna2008_character(character))
 }
 
 /// The ASCII form of a host name under IDNA2008, without a trailing dot.
@@ -215,6 +225,22 @@ pub fn parse_scoped(input: &str) -> Option<(Ipv6Addr, &str)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_host_name_has_the_characters_of_the_pattern() {
+        let pattern = regex::Regex::new(r"^[\p{Ll}\p{Lo}\p{Lm}\p{Mn}\p{Mc}\p{Nd}]$").unwrap();
+        // Given a meaning by a version of Unicode that `regex` does not have.
+        let unassigned = regex::Regex::new(r"^\p{Cn}$").unwrap();
+        let mut buffer = [0; 4];
+        for character in '\0'..=char::MAX {
+            let text = character.encode_utf8(&mut buffer);
+            assert!(
+                idna2008_character(character) == pattern.is_match(text)
+                    || unassigned.is_match(text),
+                "{character:?}"
+            );
+        }
+    }
 
     #[test]
     fn prefixes_contain_only_their_family() {
