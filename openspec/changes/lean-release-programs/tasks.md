@@ -10,11 +10,11 @@
 
 ## 3. Libraries
 
-- [ ] 3.1 Leave out the methods that no call can reach.
-- [ ] 3.2 List the declarations of an installed library with `zirk api`.
+- [x] 3.1 Leave out the methods that no call can reach.
+- [x] 3.2 List the declarations of an installed library with `zirk api`.
 
 ## 4. Verification
 
 - [ ] 4.1 Measure size and speed before and after: a text, JSON, an HTTP server and the eight programs of the comparison.
-- [ ] 4.2 Fix the largest size of the smallest program in a test.
+- [x] 4.2 Fix the largest size of the smallest program in a test.
 - [ ] 4.3 Run the full suite and `openspec validate --strict`.

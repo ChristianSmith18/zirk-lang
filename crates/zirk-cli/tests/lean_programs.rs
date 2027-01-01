@@ -177,6 +177,23 @@ fn the_declarations_of_an_installed_library_can_be_listed() {
     assert!(!listed.contains("wrap"), "{listed}");
 }
 
+#[test]
+fn a_program_without_network_does_not_carry_it() {
+    let workspace = Workspace::new("smallest");
+    workspace.write(
+        "hello.zrk",
+        "import { stdout } from std.io;\nstdout.println(\"ok\");\n",
+    );
+    workspace.zirk("", &["build", "--release", "hello.zrk"]);
+    let program = program(&workspace.0, "hello");
+    assert_eq!(output_of(&program), "ok\n");
+    let bytes = std::fs::read(&program).unwrap();
+    // What its executor says when it is used in the wrong place.
+    for text in ["there is no reactor running", "the timer is shutdown"] {
+        assert!(!holds(&bytes, text), "{text}");
+    }
+}
+
 /// Lowering gives every module the whole standard library, and a package
 /// carries only what its own functions reach.
 #[test]

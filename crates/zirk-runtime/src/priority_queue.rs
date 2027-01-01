@@ -2,6 +2,7 @@
 
 use std::cmp::Ordering;
 use std::ffi::c_void;
+use std::sync::OnceLock;
 
 const WORD: usize = std::mem::size_of::<usize>();
 const BODY_OFFSET: usize = crate::collector::HEADER_BYTES;
@@ -59,6 +60,19 @@ fn fail_next_reservation_for_tests() {
 #[unsafe(no_mangle)]
 #[allow(non_upper_case_globals)]
 static zirk_rt_priority_queue_descriptor: [usize; 4] = [0, 0, 0, 0];
+
+/// Reads an item for a caller that holds any list, left here by the first
+/// queue: a program without queues does not carry how to order one.
+static ELEMENT: OnceLock<unsafe extern "C" fn(*mut c_void, usize) -> *mut c_void> = OnceLock::new();
+
+/// # Safety
+/// `queue` must be a live priority queue.
+pub(crate) unsafe fn element_of(queue: *mut c_void, index: usize) -> *mut c_void {
+    match ELEMENT.get() {
+        Some(element) => unsafe { element(queue, index) },
+        None => std::ptr::null_mut(),
+    }
+}
 
 pub(crate) fn priority_queue_descriptor() -> *mut c_void {
     (&raw const zirk_rt_priority_queue_descriptor) as *mut c_void
@@ -188,6 +202,7 @@ pub unsafe extern "C" fn zirk_rt_priority_queue_new_with_layout(
     let Some(order) = priority_order(order) else {
         return std::ptr::null_mut();
     };
+    let _ = ELEMENT.set(zirk_rt_priority_queue_element);
     let mut offsets = Vec::new();
     if offsets.try_reserve_exact(reference_offset_count).is_err() {
         return std::ptr::null_mut();

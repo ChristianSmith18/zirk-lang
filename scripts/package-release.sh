@@ -36,7 +36,15 @@ if [ -z "$bin_dir" ]; then
         git -C "$root" diff --quiet HEAD -- ||
             fail "tracked files have uncommitted changes; commit them first"
     fi
-    (cd "$root" && cargo build --release -p zirk-cli -p zirk-lsp -p zirk-dap -p zirk-runtime)
+    # A failure of the runtime names a source file, so every program would carry
+    # the folders of whoever packages it. `RUSTFLAGS` cannot hold a space.
+    separator=$'\x1f'
+    export CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$root=/zirk${separator}--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo"
+    (cd "$root" && cargo build --release -p zirk-cli -p zirk-lsp -p zirk-dap)
+    # Joining the variables of the runtime in one block, which LLVM does here to
+    # save an instruction, ties them: using one brings into a program all the
+    # code that the others name.
+    (cd "$root" && cargo rustc --release -p zirk-runtime --lib -- -C llvm-args=-enable-global-merge=false)
     bin_dir="${CARGO_TARGET_DIR:-$root/target}/release"
     tools="zirk zirk-check zirk-lsp zirk-dap"
 else
@@ -109,6 +117,18 @@ for tool in $tools; do
     done < <(otool -L "$bin_dir/$tool" | tail -n +2 | awk '{print $1}')
     [ "$changed" = 0 ] || codesign --force --sign - "$folder/bin/$tool" 2>/dev/null
 done
+
+# What a program weighs at least. It grows when something that every program
+# uses starts to name a part that only some need.
+most=480000
+smallest="$(mktemp -d)"
+printf 'import { stdout } from std.io;\n\nstdout.println("ok");\n' >"$smallest/hello.zrk"
+(cd "$smallest" && "$folder/bin/zirk" build --release hello.zrk >/dev/null)
+[ "$("$smallest/build/hello")" = ok ] || fail "the smallest program does not work"
+weight="$(stat -f %z "$smallest/build/hello")"
+rm -rf "$smallest"
+[ "$weight" -le "$most" ] || fail "the smallest program weighs $weight bytes, more than $most"
+printf 'smallest program: %s bytes\n' "$weight" >&2
 
 cat >"$folder/manifest.json" <<EOF
 {
