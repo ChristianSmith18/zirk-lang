@@ -174,8 +174,22 @@ struct OwnedHttpWebSocket {
     socket: crate::http_runtime::HttpWebSocket,
 }
 
+/// An empty table of handles that belong to a task. What the tasks leave in it
+/// is closed from now on.
+fn task_handles<T>() -> Mutex<HashMap<u64, T>> {
+    crate::network_hooks::on_task_end_close_http(|task| {
+        close_task_streams(task);
+        close_task_server_producers(task);
+        close_task_server_controls(task);
+    });
+    Mutex::new(HashMap::new())
+}
+
 fn http_clients() -> &'static Mutex<HashMap<u64, Arc<OwnedHttpClient>>> {
-    HTTP_CLIENTS.get_or_init(|| Mutex::new(HashMap::new()))
+    HTTP_CLIENTS.get_or_init(|| {
+        crate::network_hooks::on_executor_end_close_clients(close_executor_clients);
+        Mutex::new(HashMap::new())
+    })
 }
 
 fn client_by_handle(handle: u64) -> Option<Arc<OwnedHttpClient>> {
@@ -230,7 +244,7 @@ fn websockets_open(registered: &HashMap<u64, OwnedHttpWebSocket>) -> usize {
 }
 
 fn http_websockets() -> &'static Mutex<HashMap<u64, OwnedHttpWebSocket>> {
-    HTTP_WEBSOCKETS.get_or_init(|| Mutex::new(HashMap::new()))
+    HTTP_WEBSOCKETS.get_or_init(task_handles)
 }
 
 /// Returns an empty list for no match or an invalid pattern; a match is encoded as an empty marker
@@ -675,7 +689,7 @@ static HTTP_SERVER_CONTROLS: OnceLock<Mutex<HashMap<u64, OwnedHttpServerControl>
     OnceLock::new();
 
 fn http_server_controls() -> &'static Mutex<HashMap<u64, OwnedHttpServerControl>> {
-    HTTP_SERVER_CONTROLS.get_or_init(|| Mutex::new(HashMap::new()))
+    HTTP_SERVER_CONTROLS.get_or_init(task_handles)
 }
 
 fn http_server_control_matches(control: &OwnedHttpServerControl) -> bool {
@@ -783,7 +797,7 @@ static HTTP_SERVER_PRODUCERS: OnceLock<Mutex<HashMap<u64, RegisteredHttpServerPr
     OnceLock::new();
 
 fn http_server_producers() -> &'static Mutex<HashMap<u64, RegisteredHttpServerProducer>> {
-    HTTP_SERVER_PRODUCERS.get_or_init(|| Mutex::new(HashMap::new()))
+    HTTP_SERVER_PRODUCERS.get_or_init(task_handles)
 }
 
 /// Producer removed from the registration table and owned by one server
@@ -1684,7 +1698,7 @@ struct OwnedHttpStream {
 }
 
 fn streams() -> &'static Mutex<HashMap<u64, OwnedHttpStream>> {
-    STREAMS.get_or_init(|| Mutex::new(HashMap::new()))
+    STREAMS.get_or_init(task_handles)
 }
 
 /// Drops all response streams left open by a task before its completion is

@@ -2175,6 +2175,11 @@ fn root_task<'ctx>(
 /// The descriptor of `String` objects, defined by the runtime.
 const STRING_DESCRIPTOR: &str = "zirk_rt_string_descriptor";
 
+/// A property name as the runtime keeps it: in Unicode canonical form (NFC).
+fn property_key(name: &str) -> std::borrow::Cow<'_, str> {
+    zirk_runtime_core::text::nfc(name)
+}
+
 /// The results of `ConstString` in `block` that only concatenations read, or
 /// a JSON codec as a name or shape.
 /// Values do not cross blocks, so no other use exists. Keeping one alive in a
@@ -7782,6 +7787,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     .contracts
                     .get(*contract as usize)
                     .and_then(|layout| layout.methods.get(*index as usize))
+                    .map(|name| property_key(name))
                     .expect("verified contract method has a runtime name");
                 let key_bytes = self.context.const_string(method_name.as_bytes(), false);
                 let key_global = self.llvm.add_global(
@@ -8815,7 +8821,8 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 } else {
                     let mut entries = Vec::with_capacity(requirements.len());
                     for (index, requirement) in requirements.iter().enumerate() {
-                        let bytes = self.context.const_string(requirement.key.as_bytes(), false);
+                        let key = property_key(&requirement.key);
+                        let bytes = self.context.const_string(key.as_bytes(), false);
                         let key_global = self.llvm.add_global(
                             bytes.get_type(),
                             None,
@@ -8836,7 +8843,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                                 &[
                                     key_global.as_pointer_value().into(),
                                     usize_type
-                                        .const_int(requirement.key.len() as u64, false)
+                                        .const_int(key.len() as u64, false)
                                         .into(),
                                     self.context
                                         .i32_type()

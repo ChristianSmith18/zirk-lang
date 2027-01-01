@@ -24,6 +24,11 @@ static NETWORK_RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
 
 fn runtime() -> &'static tokio::runtime::Runtime {
     NETWORK_RUNTIME.get_or_init(|| {
+        crate::network_hooks::set_driver(crate::network_hooks::Driver {
+            wake: relief::wake_driver,
+            run_while_idle: relief::drive_while_idle,
+            settle: relief::settle,
+        });
         let reactor = tokio::runtime::Builder::new_current_thread()
             .enable_io()
             .enable_time()
@@ -37,7 +42,8 @@ fn runtime() -> &'static tokio::runtime::Runtime {
     })
 }
 
-pub(crate) use relief::{drive_while_idle, settle, wake_driver};
+#[cfg(test)]
+pub(crate) use relief::settle;
 
 /// Operations that whoever runs a reactor polls by itself, instead of giving
 /// them to Tokio's scheduler. That one asks the system for news between

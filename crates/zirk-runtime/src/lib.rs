@@ -106,6 +106,7 @@ pub mod network_api;
 mod network_cause;
 #[allow(dead_code)] // Runtime spike; public transport bindings are delivered in later tasks.
 mod network_future;
+mod network_hooks;
 pub(crate) mod network_interfaces;
 mod network_options;
 mod network_race;
@@ -433,33 +434,6 @@ pub unsafe extern "C-unwind" fn zirk_rt_services_shutdown() -> u32 {
     }
 }
 
-// Keep the not-yet-codegenerated service ABI entry points in the native
-// staticlib so downstream generated code can resolve them once the source
-// lowering gate is removed.
-#[allow(dead_code)]
-struct ServiceAbiExports {
-    register: unsafe extern "C" fn(
-        extern "C-unwind" fn(u64, *mut std::ffi::c_void) -> u64,
-        *mut std::ffi::c_void,
-        *mut std::ffi::c_void,
-        u32,
-        *mut u32,
-    ) -> u64,
-    start: unsafe extern "C-unwind" fn() -> u32,
-    ready: unsafe extern "C-unwind" fn(u64) -> u32,
-    failed: unsafe extern "C-unwind" fn() -> u32,
-    shutdown: unsafe extern "C-unwind" fn() -> u32,
-}
-
-#[used]
-static SERVICE_ABI_EXPORTS: ServiceAbiExports = ServiceAbiExports {
-    register: zirk_rt_service_register,
-    start: zirk_rt_services_start,
-    ready: zirk_rt_service_ready,
-    failed: zirk_rt_service_failed_current,
-    shutdown: zirk_rt_services_shutdown,
-};
-
 /// Values accepted by `zirk_rt_run_main_with_deadline_policy`.
 pub const SHUTDOWN_DEADLINE_WAIT: u32 = 0;
 pub const SHUTDOWN_DEADLINE_EXIT_124: u32 = 1;
@@ -490,7 +464,9 @@ fn run_main_with_deadline_policy(
         },
         terminate_on_deadline,
     );
-    network_future::settle();
+    if let Some(driver) = network_hooks::driver() {
+        (driver.settle)();
+    }
     let _ = std::panic::take_hook();
 
     let shutdown_signal = executor::take_host_shutdown_signal();

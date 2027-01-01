@@ -596,7 +596,11 @@ fn finish(
             code: loaded_code,
         };
     }
-    if let Err(diagnostic) = link(&link_objects, &executable, debug_info) {
+    if let Err(diagnostic) = link(
+        &link_objects,
+        &executable,
+        Names::kept_by(product, optimization),
+    ) {
         sink.emit(*diagnostic);
         return Compilation::failed(sink);
     }
@@ -1108,7 +1112,7 @@ fn write_compiled_package_union_metadata(
 fn link(
     objects: &[PathBuf],
     executable: &Path,
-    preserve_debug_info: bool,
+    names: Names,
 ) -> Result<(), Box<Diagnostic>> {
     let runtime = locate_runtime()?;
     let driver = link_driver();
@@ -1119,11 +1123,7 @@ fn link(
             .arg(&runtime)
             .args(libraries)
             .arg(dead_strip_flag())
-            .args(if preserve_debug_info {
-                &[][..]
-            } else {
-                strip_debug_info_args()
-            })
+            .args(names.linker_args())
             .arg("-o")
             .arg(executable)
             .output()
@@ -1618,18 +1618,40 @@ fn dead_strip_flag() -> &'static str {
     }
 }
 
-/// Rust's Linux static runtime archive carries DWARF sections in development
-/// builds. GNU ld's `--gc-sections` does not discard those non-allocatable
-/// sections, so a tiny Zirk executable can otherwise inherit tens of MiB of
-/// runtime debug information. Ordinary Zirk builds do not yet emit source-level
-/// DWARF; keep the ordinary symbol table and unwind metadata while excluding
-/// only debug sections from the linked application. `--debug-info` bypasses
-/// this flag and creates a native debug-symbol bundle.
-fn strip_debug_info_args() -> &'static [&'static str] {
-    if cfg!(target_os = "linux") {
-        &["-Wl,--strip-debug"]
-    } else {
-        &[]
+/// The names of functions that an executable keeps. Running it needs none of
+/// them: they serve debuggers and profilers.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Names {
+    /// Those, and the debug information of the objects (`--debug-info`).
+    WithDebugInfo,
+    /// Those alone. Rust's Linux static runtime archive carries DWARF sections
+    /// in development builds, which `--gc-sections` does not discard: a tiny
+    /// executable would inherit tens of MiB of them.
+    Kept,
+    /// None, in an optimized build.
+    LeftOut,
+}
+
+impl Names {
+    fn kept_by(product: Product, optimization: CodegenOptimizationLevel) -> Self {
+        if product == Product::Debuggable {
+            Self::WithDebugInfo
+        } else if optimization == CodegenOptimizationLevel::None {
+            Self::Kept
+        } else {
+            Self::LeftOut
+        }
+    }
+
+    fn linker_args(self) -> &'static [&'static str] {
+        match self {
+            Self::Kept if cfg!(target_os = "linux") => &["-Wl,--strip-debug"],
+            Self::LeftOut if cfg!(target_os = "linux") => &["-Wl,--strip-all"],
+            // The second one leaves out the list of names for other programs
+            // to load, which nobody does with an executable.
+            Self::LeftOut if cfg!(target_os = "macos") => &["-Wl,-x", "-Wl,-no_exported_symbols"],
+            _ => &[],
+        }
     }
 }
 
