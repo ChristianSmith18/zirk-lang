@@ -100,11 +100,17 @@ struct FirstCleanupContext<'a> {
 
 /// Lowers a verified program into an IR module.
 pub fn lower(program: &ast::Program, checked: &CheckedProgram) -> Module {
-    let has_entry = program
-        .functions
-        .iter()
-        .any(|function| function.name.name == ast::GENERATED_ENTRYPOINT);
-    lower_reporting(program, checked, has_entry, false)
+    lower_reporting(program, checked, has_entry(program), false)
+}
+
+/// Like [`lower`], for a program linked with compiled packages, whose
+/// generators its own declarations do not show.
+pub fn lower_with_packages(program: &ast::Program, checked: &CheckedProgram) -> Module {
+    lower_reporting(program, checked, has_entry(program), true)
+}
+
+fn has_entry(program: &ast::Program) -> bool {
+    (program.functions.iter()).any(|function| function.name.name == ast::GENERATED_ENTRYPOINT)
 }
 
 /// Lowers a package to be linked with programs it does not know, which may
@@ -123,9 +129,9 @@ fn lower_reporting(
     program: &ast::Program,
     checked: &CheckedProgram,
     report: bool,
-    library: bool,
+    foreign_generators: bool,
 ) -> Module {
-    let mut module = lower_everything(program, checked, report, library);
+    let mut module = lower_everything(program, checked, report, foreign_generators);
     module.lifted_places.clear();
     module
 }
@@ -141,7 +147,7 @@ fn lower_everything(
     program: &ast::Program,
     checked: &CheckedProgram,
     report: bool,
-    library: bool,
+    foreign_generators: bool,
 ) -> Module {
     // Specialization comes first (roadmap task 11.1, D5): one concrete copy
     // of a generic class per combination of type arguments the program
@@ -2950,7 +2956,7 @@ fn lower_everything(
         gc_roots: Vec::new(),
     });
 
-    module.generators.present = library || generators::has_generators(program);
+    module.generators.present = foreign_generators || generators::has_generators(program);
     if module
         .objects
         .iter()

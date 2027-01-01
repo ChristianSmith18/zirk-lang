@@ -37,7 +37,8 @@ pub(super) const NOTHING_TO_CLOSE: &str = "zk.nothing_to_close";
 /// The generators of a module while it is being lowered.
 #[derive(Debug, Clone, Default)]
 pub struct Generators {
-    /// Whether the program declares any, so its loops close what they leave.
+    /// Whether the program declares any, or may be handed one by code compiled
+    /// apart, so its loops close what they leave.
     pub(super) present: bool,
     bodies: Vec<GeneratorBody>,
 }
