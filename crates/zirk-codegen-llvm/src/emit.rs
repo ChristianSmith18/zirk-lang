@@ -37,6 +37,10 @@ mod guard;
 mod leaf;
 mod levels;
 mod places;
+mod tables;
+
+use tables::Tables;
+pub(crate) use tables::{Share, Uses, raiser};
 
 /// How much more often an index check holds than not. Enough to lay that side
 /// out as the straight path; a far larger ratio also makes the register
@@ -239,10 +243,10 @@ fn filesystem_operation(binding: &str) -> Option<i32> {
 /// not become one — and frees the name `main` for the C entrypoint the runtime
 /// needs. The scheme is internal and will be revisited when packages arrive in
 /// Phase 8.
-const FUNCTION_PREFIX: &str = "zk_";
+pub(crate) const FUNCTION_PREFIX: &str = "zk_";
 
 /// Generated application body. Source-level `main` is an ordinary function.
-const ENTRYPOINT: &str = "$zirk.entry";
+pub(crate) const ENTRYPOINT: &str = "$zirk.entry";
 
 /// The LLVM signature of a closure's lifted body.
 ///
@@ -327,6 +331,119 @@ pub(crate) fn emit_for_optimization<'ctx>(
     emit_inner(context, module, name, None, true, optimized)
 }
 
+/// The part of `module` that `share` says, not optimized, for code that a
+/// running process loads instead of a linker. Returns also what each of its
+/// functions used, in the order of the share.
+pub(crate) fn emit_share<'ctx>(
+    context: &'ctx Context,
+    module: &ir::Module,
+    share: &Share<'_>,
+) -> (LlvmModule<'ctx>, Vec<Uses>) {
+    let llvm = context.create_module(share.name);
+    let builder = context.create_builder();
+    let runtime = runtime::declare(context, &llvm, true);
+    let tables = Tables::for_share(context, &llvm, module, share);
+    let nothing_passed = HashMap::new();
+    let mut uses = Vec::with_capacity(share.functions.len());
+    for &index in share.functions {
+        let function = &module.functions[index];
+        let emitter = function_emitter(
+            context,
+            &builder,
+            &llvm,
+            module,
+            &runtime,
+            &tables,
+            &nothing_passed,
+            function,
+        );
+        let declared = tables.function(&function.name);
+        tables.take_uses();
+        emitter.emit(function, declared);
+        uses.push(tables.take_uses());
+    }
+    if let Some(types) = share.shared {
+        for &id in types {
+            tables.write_descriptor(id);
+        }
+        emit_entry(context, &builder, &llvm, &runtime, &tables, module);
+        uses.push(tables.take_uses());
+    }
+    drop(tables);
+    crate::c_abi::extend_narrow_values(context, &llvm);
+    (llvm, uses)
+}
+
+fn emit_entry<'ctx>(
+    context: &'ctx Context,
+    builder: &Builder<'ctx>,
+    llvm: &LlvmModule<'ctx>,
+    runtime: &runtime::Runtime<'ctx>,
+    tables: &Tables<'ctx, '_>,
+    module: &ir::Module,
+) {
+    if let Some(entry) = tables.find_function(ENTRYPOINT) {
+        let report = tables
+            .find_function(zirk_ir::UNCAUGHT_REPORT)
+            .expect("a module with an entry reports what escapes it");
+        emit_c_entrypoint(context, builder, llvm, runtime, entry, report, module);
+    }
+}
+
+/// What emits `function` in a build that is not optimized.
+#[allow(clippy::too_many_arguments)]
+fn function_emitter<'ctx, 'a>(
+    context: &'ctx Context,
+    builder: &'a Builder<'ctx>,
+    llvm: &'a LlvmModule<'ctx>,
+    module: &'a ir::Module,
+    runtime: &'a runtime::Runtime<'ctx>,
+    tables: &'a Tables<'ctx, 'a>,
+    passing: &'a HashMap<&'a str, (usize, FunctionValue<'ctx>)>,
+    function: &ir::Function,
+) -> FunctionEmitter<'ctx, 'a> {
+    FunctionEmitter {
+        thread_heap: None,
+        recursive: None,
+        context,
+        passing,
+        cycle: None,
+        stack_limit: None,
+        builder,
+        llvm,
+        module,
+        runtime,
+        tables,
+        read_only_literals: Default::default(),
+        optimized: false,
+        unchecked_leaf: false,
+        places: Default::default(),
+        guards: Default::default(),
+        stack_strings: HashMap::new(),
+        root_slots: function
+            .slots
+            .iter()
+            .enumerate()
+            .filter(|(_, slot)| slot.name == ir::ROOT_SLOT)
+            .map(|(index, _)| ir::SlotId(index as u32))
+            .collect(),
+        debug: None,
+        subprogram: None,
+        debug_variables: HashMap::new(),
+        declared_debug_variables: std::collections::HashSet::new(),
+        values: HashMap::new(),
+        value_types: HashMap::new(),
+        slots: HashMap::new(),
+        slot_types: HashMap::new(),
+        element_scratch_slots: std::collections::BTreeMap::new(),
+        current_instruction: 0,
+        requester: None,
+        caller_requester: None,
+        has_gc_frame: false,
+        blocks: HashMap::new(),
+    }
+}
+
 fn emit_inner<'ctx>(
     context: &'ctx Context,
     module: &ir::Module,
@@ -346,27 +463,9 @@ fn emit_inner<'ctx>(
     let builder = context.create_builder();
     let debug = sources.map(|sources| DebugContext::new(context, &llvm, sources));
 
-    let runtime = runtime::declare(context, &llvm);
+    let runtime = runtime::declare(context, &llvm, false);
 
-    // Every function is declared before any body is emitted, so a call can
-    // reference a function defined further down the file.
-    let mut functions = HashMap::new();
-    for function in &module.functions {
-        let declared = declare_function(
-            context,
-            &llvm,
-            function,
-            &module.closures,
-            &module.values,
-            &module.enums,
-        );
-        if zirk_ir::is_native_raiser(&function.name) {
-            keep_out_of_line(context, declared);
-            // Its name holds ids of this module only.
-            declared.as_global_value().set_linkage(Linkage::Internal);
-        }
-        functions.insert(function.name.clone(), declared);
-    }
+    let tables = Tables::for_module(context, &llvm, module);
 
     let mut passing = HashMap::new();
     if pass_stack_limits {
@@ -377,387 +476,16 @@ fn emit_inner<'ctx>(
             if let Some(&cycle) = cycles.get(name) {
                 passing.insert(
                     name,
-                    (cycle, takes_stack_limit(context, &llvm, functions[name])),
+                    (
+                        cycle,
+                        takes_stack_limit(context, &llvm, tables.function(name)),
+                    ),
                 );
             }
         }
     }
 
-    // `extern "C" fn` declarations (roadmap Phase 4e, design D7) — declared
-    // under their own real symbol name, sharing `functions` with ordinary
-    // Zirk functions so `InstKind::Call` finds either uniformly (design D7:
-    // an extern call lowers through the same `Call` instruction).
-    for extern_fn in &module.externs {
-        let declared = if let Some(existing) = llvm.get_function(&extern_fn.name) {
-            existing
-        } else {
-            declare_extern_fn(
-                context,
-                &llvm,
-                extern_fn,
-                &module.closures,
-                &module.values,
-                &module.enums,
-            )
-        };
-        functions.insert(extern_fn.name.clone(), declared);
-    }
-
-    // String literals become private global constants. The runtime turns them
-    // into `String` values; their layout stays opaque here (ADR-005).
-    //
-    // The globals are built directly rather than with `build_global_string_ptr`
-    // because that helper needs the builder positioned inside a block, and at
-    // this point no function body exists yet.
-    //
-    // No trailing null byte: the length travels as an explicit argument, and a
-    // Zirk string may legitimately contain a null.
-    let strings: Vec<PointerValue> = module
-        .strings
-        .iter()
-        .enumerate()
-        .map(|(index, value)| {
-            let bytes = context.const_string(value.as_bytes(), false);
-            let global = llvm.add_global(bytes.get_type(), None, &format!("zk.str.{index}"));
-            global.set_initializer(&bytes);
-            global.set_constant(true);
-            global.set_linkage(Linkage::Private);
-            global.as_pointer_value()
-        })
-        .collect();
-
-    // Application state cells are shared by every source function in this
-    // emitted module. The runtime root registry keeps each allocated cell
-    // alive for the process lifetime; these private globals hold their handles.
-    let project_global_handles: Vec<PointerValue> = module
-        .project_globals
-        .iter()
-        .enumerate()
-        .map(|(index, _)| {
-            let global = llvm.add_global(
-                context.ptr_type(AddressSpace::default()),
-                None,
-                &format!("zk.project.global.{index}"),
-            );
-            global.set_initializer(&context.ptr_type(AddressSpace::default()).const_null());
-            global.set_linkage(Linkage::Private);
-            global.as_pointer_value()
-        })
-        .collect();
-
-    // One descriptor per class: its method table, in index order. A subclass's
-    // starts with its base's entries, so a method's slot is the same whoever
-    // is looking — which is what makes an indirect call one load and one jump.
-    let descriptors: Vec<PointerValue> = module
-        .objects
-        .iter()
-        .map(|layout| {
-            let ptr = context.ptr_type(AddressSpace::default());
-
-            let entries_of = |symbols: &[String]| -> Vec<PointerValue> {
-                symbols
-                    .iter()
-                    .map(|symbol| {
-                        functions
-                            .get(symbol)
-                            .unwrap_or_else(|| {
-                                panic!("object method `{symbol}` has no LLVM declaration")
-                            })
-                            .as_global_value()
-                            .as_pointer_value()
-                    })
-                    .collect()
-            };
-            let table_of_entries = |entries: &[_], name: &str| {
-                let array = ptr.const_array(entries);
-                let global = llvm.add_global(array.get_type(), None, name);
-                global.set_initializer(&array);
-                global.set_constant(true);
-                global.set_linkage(Linkage::Private);
-                global.as_pointer_value()
-            };
-
-            let table_of =
-                |symbols: &[String], name: &str| table_of_entries(&entries_of(symbols), name);
-
-            let methods = table_of(&layout.methods, &format!("zk.vtable.{}", layout.name));
-
-            // The descriptor is the method table, how many ancestor ids
-            // follow (itself included) and each one — what a checked cast
-            // searches (roadmap task 11.6) — then how many contracts follow
-            // and one (id, table) pair each. The runtime searches both
-            // lists linearly; the shape is fixed between the two and
-            // nothing else reads it.
-            let word = context.i64_type();
-            let mut fields: Vec<BasicValueEnum> = vec![
-                methods.into(),
-                word.const_int(layout.ancestors.len() as u64, false).into(),
-            ];
-            for &ancestor in &layout.ancestors {
-                fields.push(word.const_int(u64::from(ancestor), false).into());
-            }
-            let tables = layout.contracts.len() + layout.abstracts.len();
-            fields.push(word.const_int(tables as u64, false).into());
-            for table in &layout.contracts {
-                let symbol = format!("zk.itable.{}.{}", layout.name, table.contract);
-                fields.push(word.const_int(u64::from(table.contract), false).into());
-                let mut dispatch = table.methods.clone();
-                dispatch.extend(table.specializations.iter().cloned());
-                fields.push(table_of(&dispatch, &symbol).into());
-            }
-
-            // The abstract classes it adopts follow in the same list, under
-            // ids of their own: the methods, then the offset of each field.
-            let struct_type = object_struct(
-                context,
-                layout,
-                &module.closures,
-                &module.values,
-                &module.enums,
-            );
-            for table in &layout.abstracts {
-                let mut entries = entries_of(&table.methods);
-                entries.extend(table.fields.iter().map(|&index| {
-                    const_field_offset(context, struct_type, &[index + OBJECT_HEADER_FIELDS])
-                        .const_to_pointer(ptr)
-                }));
-                let symbol = format!("zk.abstract.{}.{}", layout.name, table.class);
-                fields.push(word.const_int(abstract_table_id(table.class), false).into());
-                fields.push(table_of_entries(&entries, &symbol).into());
-            }
-
-            // Appended after the contract tables (`fase-4e-colector-mark-sweep`,
-            // design D6): how many collector-managed reference fields this
-            // class's objects carry, and each one's byte offset. Nothing but
-            // the collector's own mark phase reads past the contract
-            // section, so this is purely additive — every existing reader
-            // above (`zirk_rt_contract_table`, `zirk_rt_check_cast`,
-            // `zirk_rt_is_instance`) still stops exactly where it always did.
-            let mut gc_paths: Vec<Vec<u32>> = Vec::new();
-            for (index, field) in layout.fields.iter().enumerate() {
-                if field.ty.is_managed_reference(module) && direct_union_type(field.ty).is_none() {
-                    let mut prefix = vec![index as u32 + OBJECT_HEADER_FIELDS];
-                    if is_nullable_pointer(field.ty) {
-                        gc_paths.push(prefix);
-                    } else {
-                        gc_reference_paths(module, field.ty, &mut prefix, &mut gc_paths);
-                    }
-                }
-            }
-            fields.push(word.const_int(gc_paths.len() as u64, false).into());
-            for path in &gc_paths {
-                fields.push(const_field_offset(context, struct_type, path).into());
-            }
-
-            // Name every declared instance field in the class descriptor so
-            // the open `Object` view can use the same dynamic property API
-            // for class fields and sidecar properties. Each field record is:
-            // key pointer, key byte length, byte offset, byte size, Dynamic
-            // tag, reference-offset count, then offsets relative to the
-            // field payload. The collector still uses the compact aggregate
-            // reference list above; these per-field paths let a dynamically
-            // read field preserve its references when boxed as `Dynamic`.
-            fields.push(word.const_int(layout.fields.len() as u64, false).into());
-            let mut union_fields = Vec::new();
-            for (field_index, field) in layout.fields.iter().enumerate() {
-                let key_bytes = context.const_string(field.name.as_bytes(), false);
-                let key_global = llvm.add_global(
-                    key_bytes.get_type(),
-                    None,
-                    &format!("zk.field.{}.{}", layout.name, field_index),
-                );
-                key_global.set_initializer(&key_bytes);
-                key_global.set_constant(true);
-                key_global.set_linkage(Linkage::Private);
-
-                let field_type = llvm_type_in(
-                    context,
-                    field.ty,
-                    &module.closures,
-                    &module.values,
-                    &module.enums,
-                )
-                .expect("class instance fields have sized LLVM types");
-                let field_path = vec![field_index as u32 + OBJECT_HEADER_FIELDS];
-                let field_offset = const_field_offset(context, struct_type, &field_path);
-                // Relative to the field's value, as a program holds it. For a
-                // nullable pointer that is not how the object keeps it, which
-                // `NULLABLE_POINTER_FIELD_BIT` tells the runtime.
-                let reference_offsets: Vec<_> = if is_nullable_pointer(field.ty) {
-                    gc_reference_paths_of(module, field.ty)
-                        .iter()
-                        .map(|path| {
-                            const_field_offset(context, field_type.into_struct_type(), path)
-                        })
-                        .collect()
-                } else {
-                    let mut paths = Vec::new();
-                    gc_reference_paths(module, field.ty, &mut field_path.clone(), &mut paths);
-                    paths
-                        .iter()
-                        .map(|path| {
-                            const_field_offset(context, struct_type, path).const_sub(field_offset)
-                        })
-                        .collect()
-                };
-
-                fields.push(key_global.as_pointer_value().into());
-                fields.push(word.const_int(field.name.len() as u64, false).into());
-                fields.push(field_offset.into());
-                fields.push(
-                    field_type
-                        .size_of()
-                        .expect("class instance fields are sized")
-                        .into(),
-                );
-                let tag = if field.is_concealed() {
-                    zirk_runtime_core::display::CONCEALED_FIELD_TAG
-                } else if field.ty == ir::IrType::Dynamic {
-                    zirk_runtime_core::display::DYNAMIC_FIELD_TAG
-                } else {
-                    field.ty.dynamic_tag().unwrap_or(0)
-                };
-                let unlisted = if field.unlisted {
-                    zirk_runtime_core::display::UNLISTED_FIELD_BIT
-                } else {
-                    0
-                };
-                let nullable_pointer = if is_nullable_pointer(field.ty) {
-                    zirk_runtime_core::display::NULLABLE_POINTER_FIELD_BIT
-                } else {
-                    0
-                };
-                fields.push(
-                    word.const_int(u64::from(tag) | unlisted | nullable_pointer, false)
-                        .into(),
-                );
-                fields.push(word.const_int(reference_offsets.len() as u64, false).into());
-                for offset in reference_offsets {
-                    fields.push(offset.into());
-                }
-
-                union_fields.extend(union_field_records(
-                    context,
-                    &llvm,
-                    module,
-                    field.ty,
-                    field_offset,
-                ));
-            }
-
-            // Tag-aware union field roots follow the ordinary field metadata.
-            // Each record stores the active value offset, its static union
-            // descriptor, and either the nullable `present` offset or the
-            // non-nullable sentinel.
-            fields.push(word.const_int(union_fields.len() as u64, false).into());
-            for (value_offset, union_descriptor, present_offset) in union_fields {
-                fields.push(value_offset.into());
-                fields.push(union_descriptor.into());
-                fields.push(present_offset.into());
-            }
-
-            let descriptor = context.const_struct(&fields, false);
-            let global = llvm.add_global(
-                descriptor.get_type(),
-                None,
-                &format!("zk.type.{}", layout.name),
-            );
-            global.set_initializer(&descriptor);
-            global.set_constant(true);
-            global.set_linkage(Linkage::Private);
-            global.as_pointer_value()
-        })
-        .collect();
-
-    // One descriptor per closure layout.  It mirrors a class descriptor's
-    // shape at the tail (`word0` is ignored, `ancestor_count`/`contract_count`
-    // are zero, then the GC field count and offsets) so `zirk_rt_clone` and
-    // the collector can both walk the captured managed references.  `word0`
-    // points back at the descriptor itself so `clone_recursive` copies a
-    // non-null descriptor into the new block and continues the traversal.
-    let ptr = context.ptr_type(AddressSpace::default());
-    let word = context.i64_type();
-    let closure_descriptors: Vec<PointerValue> = module
-        .closures
-        .iter()
-        .enumerate()
-        .map(|(index, layout)| {
-            // Build the payload struct exactly as `MakeCallable`/`CallCallable`
-            // do, so the GC-offset table and the live stores agree on every
-            // field's position (including alignment padding).
-            let payload_types: Vec<BasicTypeEnum> = layout
-                .captures
-                .iter()
-                .map(|&ty| {
-                    llvm_type_in(context, ty, &module.closures, &module.values, &module.enums)
-                        .expect("a capture has an LLVM representation")
-                })
-                .collect();
-            let payload_struct = context.struct_type(&payload_types, false);
-
-            let mut gc_paths: Vec<Vec<u32>> = Vec::new();
-            let mut union_fields = Vec::new();
-            for (capture_index, capture) in layout.captures.iter().enumerate() {
-                let capture_offset =
-                    const_field_offset(context, payload_struct, &[capture_index as u32])
-                        .const_add(word.const_int(CAPTURE_BLOCK_HEADER_BYTES as u64, false));
-                union_fields.extend(union_field_records(
-                    context,
-                    &llvm,
-                    module,
-                    *capture,
-                    capture_offset,
-                ));
-                if capture.is_managed_reference(module) {
-                    let mut prefix = vec![capture_index as u32];
-                    gc_reference_paths(module, *capture, &mut prefix, &mut gc_paths);
-                }
-            }
-
-            let gc_offsets: Vec<BasicValueEnum> = gc_paths
-                .iter()
-                .map(|path| {
-                    let field_offset = const_field_offset(context, payload_struct, path);
-                    let header = context
-                        .i64_type()
-                        .const_int(CAPTURE_BLOCK_HEADER_BYTES as u64, false);
-                    field_offset.const_add(header).into()
-                })
-                .collect();
-
-            let mut fields: Vec<BasicValueEnum> = vec![
-                ptr.const_null().into(),
-                word.const_int(0, false).into(),
-                word.const_int(0, false).into(),
-                word.const_int(gc_offsets.len() as u64, false).into(),
-            ];
-            fields.extend(gc_offsets);
-            // Closure capture blocks share the class-descriptor tail consumed
-            // by the collector: zero declared-field metadata followed by
-            // tag-aware roots for captured union values.
-            fields.push(word.const_int(0, false).into());
-            fields.push(word.const_int(union_fields.len() as u64, false).into());
-            for (value_offset, union_descriptor, present_offset) in union_fields {
-                fields.push(value_offset.into());
-                fields.push(union_descriptor.into());
-                fields.push(present_offset.into());
-            }
-
-            let placeholder = context.const_struct(&fields, false);
-            let global = llvm.add_global(
-                placeholder.get_type(),
-                None,
-                &format!("zk.closure.type.{index}"),
-            );
-            global.set_constant(true);
-            global.set_linkage(Linkage::Private);
-
-            fields[0] = global.as_pointer_value().into();
-            global.set_initializer(&context.const_struct(&fields, false));
-
-            global.as_pointer_value()
-        })
-        .collect();
+    tables.write_all();
 
     // The levels of the self-recursive ones among them, outermost first.
     let mut levels = HashMap::new();
@@ -779,56 +507,26 @@ fn emit_inner<'ctx>(
         let subprogram = debug
             .as_ref()
             .filter(|_| !function.span.is_empty())
-            .map(|debug| debug.function(function, functions[&function.name]));
+            .map(|debug| debug.function(function, tables.function(&function.name)));
         let emitter = |stack_limit, thread_heap, recursive| FunctionEmitter {
             thread_heap,
             recursive,
-            context,
-            passing: &passing,
             cycle: passing.get(function.name.as_str()).map(|&(cycle, _)| cycle),
             stack_limit,
-            builder: &builder,
-            llvm: &llvm,
-            module,
-            runtime: &runtime,
-            functions: &functions,
-            strings: &strings,
-            read_only_literals: Default::default(),
             optimized,
             unchecked_leaf: unchecked.contains(function.name.as_str()),
-            places: Default::default(),
-            guards: Default::default(),
             stack_strings: if optimized {
                 ir::stack_strings(module, function)
             } else {
                 HashMap::new()
             },
-            root_slots: function
-                .slots
-                .iter()
-                .enumerate()
-                .filter(|(_, slot)| slot.name == ir::ROOT_SLOT)
-                .map(|(index, _)| ir::SlotId(index as u32))
-                .collect(),
-            project_global_handles: &project_global_handles,
-            descriptors: &descriptors,
-            closure_descriptors: &closure_descriptors,
             debug: debug.as_ref(),
             subprogram,
-            debug_variables: HashMap::new(),
-            declared_debug_variables: std::collections::HashSet::new(),
-            values: HashMap::new(),
-            value_types: HashMap::new(),
-            slots: HashMap::new(),
-            slot_types: HashMap::new(),
-            element_scratch_slots: std::collections::BTreeMap::new(),
-            current_instruction: 0,
-            requester: None,
-            caller_requester: None,
-            has_gc_frame: false,
-            blocks: HashMap::new(),
+            ..function_emitter(
+                context, &builder, &llvm, module, &runtime, &tables, &passing, function,
+            )
         };
-        emitter(None, None, None).emit(function, functions[&function.name]);
+        emitter(None, None, None).emit(function, tables.function(&function.name));
         if let Some(&(_, variant)) = passing.get(function.name.as_str()) {
             // The checked body, then each level: `depth` counts them.
             let levels = &levels[function.name.as_str()];
@@ -856,12 +554,8 @@ fn emit_inner<'ctx>(
     }
 
     builder.unset_current_debug_location();
-    if let Some(entry) = functions.get(ENTRYPOINT) {
-        let report = *functions
-            .get(zirk_ir::UNCAUGHT_REPORT)
-            .expect("a module with an entry reports what escapes it");
-        emit_c_entrypoint(context, &builder, &llvm, &runtime, *entry, report, module);
-    }
+    emit_entry(context, &builder, &llvm, &runtime, &tables, module);
+    drop(tables);
 
     if let Some(debug) = &debug {
         debug.builder.finalize();
@@ -2516,7 +2210,8 @@ struct FunctionEmitter<'ctx, 'a> {
     llvm: &'a LlvmModule<'ctx>,
     module: &'a ir::Module,
     runtime: &'a runtime::Runtime<'ctx>,
-    functions: &'a HashMap<String, FunctionValue<'ctx>>,
+    /// What the functions of the module share.
+    tables: &'a Tables<'ctx, 'a>,
     /// Whether the function being emitted pushed a shadow-stack frame.
     has_gc_frame: bool,
     /// Whether the function leaves out its stack check; see [`leaf`].
@@ -2532,7 +2227,6 @@ struct FunctionEmitter<'ctx, 'a> {
     thread_heap: Option<IntValue<'ctx>>,
     /// How this variant of a self-recursive function differs.
     recursive: Option<levels::Recursive<'ctx>>,
-    strings: &'a [PointerValue<'ctx>],
     /// The literals of the current block that are only concatenated, which
     /// need no `String` of their own.
     read_only_literals: std::collections::HashSet<ir::ValueId>,
@@ -2546,11 +2240,6 @@ struct FunctionEmitter<'ctx, 'a> {
     guards: guard::Guards<guard::Element<'ctx>>,
     /// The slots that only keep a value alive.
     root_slots: std::collections::HashSet<ir::SlotId>,
-    project_global_handles: &'a [PointerValue<'ctx>],
-    /// The type descriptor of each class, by layout id.
-    descriptors: &'a [PointerValue<'ctx>],
-    /// The capture-block descriptor of each closure layout, by layout id.
-    closure_descriptors: &'a [PointerValue<'ctx>],
     debug: Option<&'a DebugContext<'ctx, 'a>>,
     subprogram: Option<DISubprogram<'ctx>>,
     debug_variables: HashMap<ir::SlotId, DILocalVariable<'ctx>>,
@@ -3234,7 +2923,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
             byte.const_int(u64::from(text.is_ascii()), false).into(),
             byte.const_zero().into(),
             byte.const_zero().into(),
-            self.strings[id.0 as usize].into(),
+            self.tables.string(id).into(),
             word.const_int(text.len() as u64, false).into(),
             pointer.const_null().into(),
         ];
@@ -4348,7 +4037,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
             )
             .expect("initialize project-global watch state");
         self.builder
-            .build_store(self.project_global_handles[global as usize], safe_handle)
+            .build_store(self.tables.project_global(global), safe_handle)
             .expect("publish project-global state handle");
         let root_failure = self
             .builder
@@ -4378,7 +4067,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
             .builder
             .build_load(
                 ptr_ty,
-                self.project_global_handles[global as usize],
+                self.tables.project_global(global),
                 "project.global.handle",
             )
             .expect("load project-global handle")
@@ -4495,7 +4184,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
             .builder
             .build_load(
                 ptr_ty,
-                self.project_global_handles[global as usize],
+                self.tables.project_global(global),
                 "project.global.handle",
             )
             .expect("load project-global handle")
@@ -4688,7 +4377,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     .expect("a watched class accepted by sema has `_equals`");
                 self.builder
                     .build_call(
-                        self.functions[symbol],
+                        self.tables.function(symbol),
                         &[left.into(), right.into()],
                         "project.global.equals",
                     )
@@ -4733,7 +4422,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
             .builder
             .build_load(
                 ptr_ty,
-                self.project_global_handles[global as usize],
+                self.tables.project_global(global),
                 "project.global.watch.handle",
             )
             .expect("load project-global watch handle")
@@ -5503,7 +5192,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
             .expect("runtime allocator returns a pointer")
             .into_pointer_value();
         builder
-            .build_store(request_object, self.descriptors[request_class_id as usize])
+            .build_store(request_object, self.tables.descriptor(request_class_id))
             .expect("write HTTPRequest type descriptor");
         let raw_request_type = self
             .context
@@ -5743,7 +5432,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
             .expect("runtime allocator returns a pointer")
             .into_pointer_value();
         builder
-            .build_store(websocket, self.descriptors[websocket_class_id as usize])
+            .build_store(websocket, self.tables.descriptor(websocket_class_id))
             .expect("write HTTPWebSocket type descriptor");
         let handle_index = websocket_layout
             .fields
@@ -6022,9 +5711,8 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
         }
 
         let target = self
-            .functions
-            .get(target_name)
-            .copied()
+            .tables
+            .find_function(target_name)
             .expect("callable target was declared before code generation")
             .as_global_value()
             .as_pointer_value();
@@ -6107,9 +5795,8 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
         }
         arguments.push(service_id.into());
         let target = self
-            .functions
-            .get(target_name)
-            .copied()
+            .tables
+            .find_function(target_name)
             .expect("service target is a lowered function");
         self.builder
             .build_call(target, &arguments, "service_callback")
@@ -6157,11 +5844,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
         // A package prefixes the names of its functions. Of several, always
         // the same one, so that a program builds to the same bytes.
         let raiser = |suffix: &str| {
-            self.functions
-                .iter()
-                .filter(|(name, _)| name.ends_with(suffix))
-                .min_by_key(|(name, _)| (name.len(), *name))
-                .map(|(_, function)| *function)
+            tables::raiser(self.module, suffix).map(|name| self.tables.function(name))
         };
         let (Some(early), Some(late)) = (
             raiser(ir::SERVICE_RETURNED_EARLY),
@@ -6588,7 +6271,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
 
         let call = self
             .builder
-            .build_call(self.functions[target], &args, "branch_body")
+            .build_call(self.tables.function(target), &args, "branch_body")
             .expect("branch body call");
         let value = call.try_as_basic_value().basic();
 
@@ -6718,7 +6401,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
         args.push(index_arg.into());
 
         self.builder
-            .build_call(self.functions[target], &args, "parallel_for_body")
+            .build_call(self.tables.function(target), &args, "parallel_for_body")
             .expect("parallel_for body call");
 
         let zero = i64_type.const_zero();
@@ -7221,7 +6904,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
             };
             let Some(function) = symbol
                 .filter(|symbol| !ir::is_unreachable_method(symbol))
-                .and_then(|symbol| self.functions.get(symbol))
+                .and_then(|symbol| self.tables.find_function(symbol))
             else {
                 continue;
             };
@@ -8361,7 +8044,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 // descriptor, which no other module shares.
                 let known: Vec<PointerValue> = classes
                     .iter()
-                    .map(|&class| self.descriptors[class as usize])
+                    .map(|&class| self.tables.descriptor(class))
                     .collect();
                 let table = self.llvm.add_global(
                     ptr.array_type(known.len() as u32),
@@ -9018,7 +8701,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 // makes the object know its own type, which is what every
                 // dynamic dispatch reads.
                 self.builder
-                    .build_store(object, self.descriptors[*id as usize])
+                    .build_store(object, self.tables.descriptor(*id))
                     .expect("store the descriptor");
 
                 Some(object.into())
@@ -10559,7 +10242,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
             ir::InstKind::ConstString(id) => {
                 // The literal becomes a `String` through the runtime: the
                 // compiler never builds one itself (ADR-005).
-                let pointer = self.strings[id.0 as usize];
+                let pointer = self.tables.string(*id);
                 let length = self.module.strings[id.0 as usize].len();
                 let length = self.context.i64_type().const_int(length as u64, false);
 
@@ -10583,7 +10266,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
             // proved the text is one grapheme, so there is nothing left for
             // the runtime to validate at this call.
             ir::InstKind::ConstChar(id) => {
-                let pointer = self.strings[id.0 as usize];
+                let pointer = self.tables.string(*id);
                 let length = self.module.strings[id.0 as usize].len();
                 let length = self.context.i64_type().const_int(length as u64, false);
 
@@ -10924,7 +10607,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                         self.operand(args[3]).into(),
                     ];
                     self.builder
-                        .build_call(self.functions[callee], &arguments, "array_from_list")
+                        .build_call(self.tables.function(callee), &arguments, "array_from_list")
                         .expect("array from list")
                         .try_as_basic_value()
                         .basic()
@@ -10956,7 +10639,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                             .map(|a| BasicMetadataValueEnum::from(self.operand(*a))),
                     );
                     self.builder
-                        .build_call(self.functions[callee], &arguments, "call")
+                        .build_call(self.tables.function(callee), &arguments, "call")
                         .expect("call to zirk_regex_find");
                     Some(
                         self.builder
@@ -10966,7 +10649,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 } else {
                     let mut arguments: Vec<_> =
                         args.iter().map(|a| self.operand(*a).into()).collect();
-                    let mut target = self.functions[callee];
+                    let mut target = self.tables.function(callee);
                     // Within a cycle the next activation runs on this stack,
                     // and this one's check has already met the runtime.
                     if let Some(&(cycle, variant)) = self.passing.get(callee.as_str())
@@ -14608,7 +14291,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     .expect("runtime allocator returns a pointer")
                     .into_pointer_value();
                 self.builder
-                    .build_store(object, self.descriptors[*data_class_id as usize])
+                    .build_store(object, self.tables.descriptor(*data_class_id))
                     .expect("write HTTPMultipartData descriptor");
                 for (index, value) in [
                     names,
@@ -15451,7 +15134,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 .expect("a closure has a representation")
                 .into_struct_type();
 
-                let target = self.functions[target.as_str()];
+                let target = self.tables.function(target.as_str());
 
                 let mut value = self
                     .builder
@@ -17516,7 +17199,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     )
                 };
                 let layout = &self.module.closures[id as usize];
-                let fn_value = self.functions[target.as_str()];
+                let fn_value = self.tables.function(target.as_str());
 
                 let fn_ptr = fn_value.as_global_value().as_pointer_value();
 
@@ -17524,7 +17207,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 let capture_ptr = if layout.captures.is_empty() {
                     ptr_type.const_null()
                 } else {
-                    let descriptor = self.closure_descriptors[id as usize];
+                    let descriptor = self.tables.closure_descriptor(id);
                     let payload_size = self
                         .closure_payload_struct(layout)
                         .size_of()
@@ -19185,7 +18868,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
             .expect("runtime allocator returns a pointer")
             .into_pointer_value();
         self.builder
-            .build_store(object, self.descriptors[class_id as usize])
+            .build_store(object, self.tables.descriptor(class_id))
             .expect("write TCPStream type descriptor");
         let field = self
             .builder
@@ -19318,7 +19001,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
             .expect("runtime allocator returns a pointer")
             .into_pointer_value();
         self.builder
-            .build_store(object, self.descriptors[class_id as usize])
+            .build_store(object, self.tables.descriptor(class_id))
             .expect("write UDPDatagram type descriptor");
         for (field_index, value, name) in [
             (0, bytes, "udp.datagram.bytes"),
@@ -19478,7 +19161,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
             .expect("runtime allocator returns a pointer")
             .into_pointer_value();
         self.builder
-            .build_store(object, self.descriptors[response_class_id as usize])
+            .build_store(object, self.tables.descriptor(response_class_id))
             .expect("write HTTPResponse type descriptor");
         let status_field = self
             .builder
@@ -19723,7 +19406,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
             .expect("runtime allocator returns a pointer")
             .into_pointer_value();
         self.builder
-            .build_store(object, self.descriptors[response_class_id as usize])
+            .build_store(object, self.tables.descriptor(response_class_id))
             .expect("write HTTPResponse type descriptor");
 
         let store_field =
@@ -20193,7 +19876,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
 
         let call = self
             .builder
-            .build_call(self.functions[callee], &actual, "dec.call")
+            .build_call(self.tables.function(callee), &actual, "dec.call")
             .expect("call to a decimal helper");
 
         match out_slot {
@@ -21224,8 +20907,8 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
     fn stack_exhausted(&self) -> IntValue<'ctx> {
         let probe = self.entry_alloca(self.context.i8_type(), "stack_probe");
         let word = self.context.i64_type();
-        let cell = self.runtime.stack_limit.as_pointer_value();
-        let limit = self.current_stack_limit();
+        let cell = self.stack_limit_cell();
+        let limit = self.stack_limit_in(cell);
         let address = self
             .builder
             .build_ptr_to_int(probe, word, "frame_address")
@@ -21240,8 +20923,25 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
     /// The limit of the running stack: handed down by the caller, or read from
     /// this thread's copy.
     fn current_stack_limit(&self) -> IntValue<'ctx> {
+        self.stack_limit
+            .unwrap_or_else(|| self.stack_limit_in(self.stack_limit_cell()))
+    }
+
+    fn stack_limit_cell(&self) -> PointerValue<'ctx> {
+        match self.runtime.stack_limit {
+            runtime::StackLimit::InModule(cell) => cell.as_pointer_value(),
+            runtime::StackLimit::InRuntime(find) => self
+                .builder
+                .build_call(find, &[], "stack_limit_cell")
+                .expect("ask for the stack limit")
+                .try_as_basic_value()
+                .unwrap_basic()
+                .into_pointer_value(),
+        }
+    }
+
+    fn stack_limit_in(&self, cell: PointerValue<'ctx>) -> IntValue<'ctx> {
         self.stack_limit.unwrap_or_else(|| {
-            let cell = self.runtime.stack_limit.as_pointer_value();
             self.builder
                 .build_load(self.context.i64_type(), cell, "stack_limit")
                 .expect("read the stack limit")

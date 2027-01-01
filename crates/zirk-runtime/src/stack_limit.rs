@@ -28,6 +28,9 @@ thread_local! {
     /// The copies of `LIMIT` this thread's generated code compares against,
     /// one for each compiled module that has run on it.
     static CELLS: RefCell<Vec<*mut usize>> = const { RefCell::new(Vec::new()) };
+    /// The copy that code loaded into a running process compares against: it
+    /// has no thread-local storage of its own.
+    static LOADED: Cell<usize> = const { Cell::new(UNKNOWN) };
     /// Set by a failed check until the error it leads to is thrown.
     static RAISING: Cell<bool> = const { Cell::new(false) };
     /// The last `StackOverflowError` thrown on this thread.
@@ -83,6 +86,12 @@ pub unsafe extern "C" fn zirk_rt_stack_check(cell: *mut usize) -> bool {
     // SAFETY: the caller's contract.
     unsafe { cell.write(LIMIT.get()) };
     exhausted
+}
+
+/// This thread's copy of the limit, for code loaded into a running process.
+#[unsafe(no_mangle)]
+pub extern "C" fn zirk_rt_stack_limit_cell() -> *mut usize {
+    LOADED.with(Cell::as_ptr)
 }
 
 /// Whether the running stack is too deep for another Zirk frame.

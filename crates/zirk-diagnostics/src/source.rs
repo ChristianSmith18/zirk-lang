@@ -13,7 +13,7 @@ use crate::{Location, Snippet};
 /// produce and propagate; the conversion into readable coordinates happens only
 /// when a diagnostic has to be emitted.
 #[derive(
-    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
 )]
 pub struct Span {
     /// The file the offsets belong to.
@@ -35,6 +35,15 @@ pub struct FileId(pub u32);
 impl FileId {
     /// The first file, which is the entry point of a compilation.
     pub const ENTRY: FileId = FileId(0);
+}
+
+/// Spans are the keys of most tables of the compiler, so they are hashed in
+/// two steps and not in one per field.
+impl std::hash::Hash for Span {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        state.write_u64(u64::from(self.start) << 32 | u64::from(self.end));
+        state.write_u32(self.file.0);
+    }
 }
 
 impl Span {
@@ -100,6 +109,43 @@ pub struct SourceFile {
     line_starts: Vec<u32>,
     identity: Option<SourceIdentity>,
     generated_for: Option<FileId>,
+    edited: Option<Edited>,
+}
+
+/// The text of a file that changed after it was read.
+///
+/// A process that stays open keeps what it knows about a file by position. So
+/// that a change inside one function does not move everything after it, the
+/// positions go on meaning the text that was read first, and the new code gets
+/// positions after its end. This is what turns them into real places.
+#[derive(Debug, Clone)]
+struct Edited {
+    text: String,
+    line_starts: Vec<u32>,
+    /// The stretches of `text`, in order and without gaps.
+    pieces: Vec<Piece>,
+}
+
+/// `len` bytes that are at `real` in the file and have the positions from `at`.
+#[derive(Debug, Clone, Copy)]
+struct Piece {
+    real: u32,
+    at: u32,
+    len: u32,
+}
+
+/// Code that the compiler generates for a file can have positions after its
+/// end. What is added to an edited file keeps this distance from it.
+const BEYOND_THE_END: usize = 1 << 20;
+
+fn line_starts(text: &str) -> Vec<u32> {
+    let mut starts = vec![0u32];
+    for (offset, byte) in text.bytes().enumerate() {
+        if byte == b'\n' {
+            starts.push(offset as u32 + 1);
+        }
+    }
+    starts
 }
 
 /// Loader-assigned ownership metadata for a source file. The diagnostics crate
@@ -115,22 +161,129 @@ pub struct SourceIdentity {
 impl SourceFile {
     pub fn new(name: impl Into<String>, text: impl Into<String>) -> Self {
         let text = text.into();
-        let mut line_starts = vec![0u32];
-        for (offset, byte) in text.bytes().enumerate() {
-            if byte == b'\n' {
-                line_starts.push(offset as u32 + 1);
-            }
-        }
         Self {
             // A file built on its own is the entry point until a `SourceMap`
             // says otherwise, which keeps single-file use unchanged.
             id: FileId::ENTRY,
             name: name.into(),
+            line_starts: line_starts(&text),
             text,
-            line_starts,
             identity: None,
             generated_for: None,
+            edited: None,
         }
+    }
+
+    /// This file once its text is `now`, which may differ only between the
+    /// positions `from` and `to`. Every position outside them keeps its
+    /// meaning. `None` when something else changed.
+    pub fn edited(&self, now: &str, from: u32, to: u32) -> Option<Self> {
+        let before = self.written();
+        let (real_from, real_to) = (self.position_in_written(from), self.position_in_written(to));
+        let same_start = before.as_bytes().get(..real_from as usize)?;
+        let same_end = before.as_bytes().get(real_to as usize..)?;
+        let new = now.len().checked_sub(same_start.len() + same_end.len())? as u32;
+        if real_from > real_to
+            || !now.as_bytes().starts_with(same_start)
+            || !now.as_bytes().ends_with(same_end)
+        {
+            return None;
+        }
+        let inside = now.get(real_from as usize..(real_from + new) as usize)?;
+        // The line between them keeps apart the end of the text and the start
+        // of what is added.
+        let mut text = format!("{}\n", self.text);
+        if self.edited.is_none() {
+            text.extend(std::iter::repeat_n('\n', BEYOND_THE_END));
+        }
+        let at = u32::try_from(text.len()).ok()?;
+        text.push_str(inside);
+        u32::try_from(text.len()).ok()?;
+
+        let whole = [Piece {
+            real: 0,
+            at: 0,
+            len: self.text.len() as u32,
+        }];
+        let old = self.edited.as_ref().map_or(&whole[..], |e| &e.pieces[..]);
+        let mut pieces = Vec::with_capacity(old.len() + 2);
+        for piece in old {
+            let len = piece.len.min(real_from.saturating_sub(piece.real));
+            if len > 0 {
+                pieces.push(Piece { len, ..*piece });
+            }
+        }
+        pieces.push(Piece {
+            real: real_from,
+            at,
+            len: new,
+        });
+        for piece in old {
+            let skipped = real_to.saturating_sub(piece.real).min(piece.len);
+            if skipped < piece.len {
+                pieces.push(Piece {
+                    real: piece.real + skipped - real_to + real_from + new,
+                    at: piece.at + skipped,
+                    len: piece.len - skipped,
+                });
+            }
+        }
+        Some(Self {
+            text,
+            edited: Some(Edited {
+                line_starts: line_starts(now),
+                text: now.to_owned(),
+                pieces,
+            }),
+            ..self.clone()
+        })
+    }
+
+    /// What the file contains, which is not [`text`](Self::text) once it was
+    /// [`edited`](Self::edited).
+    pub fn written(&self) -> &str {
+        self.edited.as_ref().map_or(&self.text, |e| &e.text)
+    }
+
+    /// The position in [`written`](Self::written) of one in
+    /// [`text`](Self::text).
+    pub fn position_in_written(&self, offset: u32) -> u32 {
+        let Some(edited) = &self.edited else {
+            return offset;
+        };
+        let holds = |piece: &&Piece| piece.at <= offset && offset - piece.at < piece.len;
+        let ends = |piece: &&Piece| piece.at + piece.len == offset;
+        (edited.pieces.iter().find(holds))
+            .or_else(|| edited.pieces.iter().find(ends))
+            .map_or(edited.text.len() as u32, |piece| {
+                piece.real + (offset - piece.at)
+            })
+    }
+
+    /// The position in [`text`](Self::text) of the byte at `real` in
+    /// [`written`](Self::written).
+    fn kept(&self, real: u32) -> u32 {
+        let Some(edited) = &self.edited else {
+            return real;
+        };
+        (edited.pieces.iter())
+            .find(|piece| piece.real <= real && real - piece.real < piece.len)
+            .or(edited.pieces.last())
+            .map_or(real, |piece| piece.at + (real - piece.real))
+    }
+
+    /// The span of the bytes from `start` to `end` of
+    /// [`written`](Self::written).
+    pub fn span_of_written(&self, start: u32, end: u32) -> Span {
+        let first = self.kept(start);
+        // What ends where a stretch ends belongs to that one and not to the
+        // next.
+        let last = if end > start {
+            self.kept(end - 1) + 1
+        } else {
+            first
+        };
+        self.span(first, last)
     }
 
     pub fn id(&self) -> FileId {
@@ -180,9 +333,15 @@ impl SourceFile {
         &self.text[start..end]
     }
 
-    /// Zero-based index of the line containing an offset.
+    fn written_line_starts(&self) -> &[u32] {
+        self.edited
+            .as_ref()
+            .map_or(&self.line_starts, |e| &e.line_starts)
+    }
+
+    /// Zero-based index of the line containing an offset of the written text.
     fn line_index(&self, offset: u32) -> usize {
-        match self.line_starts.binary_search(&offset) {
+        match self.written_line_starts().binary_search(&offset) {
             Ok(exact) => exact,
             Err(next) => next - 1,
         }
@@ -192,10 +351,11 @@ impl SourceFile {
     ///
     /// The column counts Unicode characters, not bytes, as an editor expects.
     pub fn line_column(&self, offset: u32) -> (u32, u32) {
+        let (offset, text) = (self.position_in_written(offset), self.written());
         let line = self.line_index(offset);
-        let start = self.line_starts[line] as usize;
-        let up_to = (offset as usize).min(self.text.len());
-        let column = self.text[start..up_to].chars().count() as u32 + 1;
+        let start = self.written_line_starts()[line] as usize;
+        let up_to = (offset as usize).min(text.len());
+        let column = text[start..up_to].chars().count() as u32 + 1;
         (line as u32 + 1, column)
     }
 
@@ -207,10 +367,11 @@ impl SourceFile {
     /// characters, a character outside the Basic Multilingual Plane advances
     /// the column by two here, matching what editors send and expect.
     pub fn line_column_utf16(&self, offset: u32) -> (u32, u32) {
+        let (offset, text) = (self.position_in_written(offset), self.written());
         let line = self.line_index(offset);
-        let start = self.line_starts[line] as usize;
-        let up_to = (offset as usize).min(self.text.len());
-        let column: usize = self.text[start..up_to].chars().map(char::len_utf16).sum();
+        let start = self.written_line_starts()[line] as usize;
+        let up_to = (offset as usize).min(text.len());
+        let column: usize = text[start..up_to].chars().map(char::len_utf16).sum();
         (line as u32, column as u32)
     }
 
@@ -220,37 +381,37 @@ impl SourceFile {
     /// Out-of-range input clamps: a missing line lands at the end of the
     /// text, and a column past the line's end lands before its newline.
     pub fn offset_at_utf16(&self, line: u32, utf16_column: u32) -> u32 {
-        let Some(&start) = self.line_starts.get(line as usize) else {
-            return self.text.len() as u32;
+        let (starts, text) = (self.written_line_starts(), self.written());
+        let Some(&start) = starts.get(line as usize) else {
+            return self.kept(text.len() as u32);
         };
-        let end = self
-            .line_starts
+        let end = starts
             .get(line as usize + 1)
             .map(|&s| s as usize)
-            .unwrap_or(self.text.len());
+            .unwrap_or(text.len());
 
         let mut units = 0usize;
-        for (byte, ch) in self.text[start as usize..end].char_indices() {
+        for (byte, ch) in text[start as usize..end].char_indices() {
             if matches!(ch, '\n' | '\r') || units >= utf16_column as usize {
-                return start + byte as u32;
+                return self.kept(start + byte as u32);
             }
             units += ch.len_utf16();
         }
-        end as u32
+        self.kept(end as u32)
     }
 
     /// Text of a one-based line, without its trailing newline.
     pub fn line_text(&self, line: u32) -> &str {
         let index = (line.saturating_sub(1)) as usize;
-        let Some(&start) = self.line_starts.get(index) else {
+        let (starts, text) = (self.written_line_starts(), self.written());
+        let Some(&start) = starts.get(index) else {
             return "";
         };
-        let end = self
-            .line_starts
+        let end = starts
             .get(index + 1)
             .map(|&s| s as usize)
-            .unwrap_or(self.text.len());
-        self.text[start as usize..end].trim_end_matches(['\n', '\r'])
+            .unwrap_or(text.len());
+        text[start as usize..end].trim_end_matches(['\n', '\r'])
     }
 
     /// Readable location of the start of a span.
@@ -269,8 +430,12 @@ impl SourceFile {
         let text = self.line_text(line);
 
         let chars_to_end = text.chars().count().saturating_sub((column - 1) as usize);
-        let width = self
-            .slice(span)
+        let written = self.written();
+        let end = (self.position_in_written(span.end) as usize).min(written.len());
+        let start = (self.position_in_written(span.start) as usize).min(end);
+        let width = written
+            .get(start..end)
+            .unwrap_or_default()
             .chars()
             .count()
             .max(1)
@@ -382,6 +547,70 @@ mod tests {
         assert_eq!(f.offset_at_utf16(line, column), offset);
     }
 
+    /// The place in the text of `needle`, which is there once.
+    fn at(file: &SourceFile, needle: &str) -> u32 {
+        assert_eq!(file.written().matches(needle).count(), 1, "{needle}");
+        file.written().find(needle).unwrap() as u32
+    }
+
+    #[test]
+    fn an_edit_leaves_every_other_position_as_it_was() {
+        let first = "fn a() {\n  one;\n}\nfn b() {\n  two;\n}\n";
+        let mut file = SourceFile::new("t.zrk", first);
+        let inside = |name: &str| {
+            let open = first.find(&format!("fn {name}() {{")).unwrap() + 8;
+            let close = open + first[open..].find('}').unwrap();
+            (open as u32, close as u32)
+        };
+        let (a, b) = (inside("a"), inside("b"));
+        for (text, zone) in [
+            ("fn a() {\n  é;\n  uno;\n}\nfn b() {\n  two;\n}\n", a),
+            ("fn a() {\n  é;\n  uno;\n}\nfn b() { dos; }\n", b),
+            ("fn a() {}\nfn b() { dos; }\n", a),
+            ("fn a() { tres; }\nfn b() { dos; }\n", a),
+        ] {
+            file = file.edited(text, zone.0, zone.1).expect("an edit inside");
+            assert_eq!(file.written(), text);
+            let fresh = SourceFile::new("t.zrk", text);
+            for (offset, _) in text.char_indices().chain([(text.len(), ' ')]) {
+                let offset = offset as u32;
+                let span = file.span_of_written(offset, offset);
+                assert_eq!(
+                    file.line_column(span.start),
+                    fresh.line_column(offset),
+                    "{text} {offset}"
+                );
+                let (line, column) = fresh.line_column_utf16(offset);
+                assert_eq!(file.line_column_utf16(span.start), (line, column));
+                assert_eq!(file.offset_at_utf16(line, column), span.start);
+            }
+            // Of what did not change, the positions are the first ones.
+            assert_eq!(
+                file.span_of_written(at(&file, "fn b"), at(&file, "fn b"))
+                    .start,
+                { first.find("fn b").unwrap() as u32 }
+            );
+        }
+        let dos = at(&file, "dos;");
+        let span = file.span_of_written(dos, dos + 4);
+        assert_eq!(file.slice(span), "dos;");
+        assert_eq!(file.snippet(span).line_text, "fn b() { dos; }");
+        assert_eq!(file.snippet(span).width, 4);
+        // The whole of a function reaches from its first text to its last.
+        let whole = at(&file, "fn b");
+        let whole = file.span_of_written(whole, file.written().trim_end().len() as u32);
+        assert_eq!(file.snippet(whole).width, 15);
+    }
+
+    #[test]
+    fn an_edit_outside_its_place_is_refused() {
+        let file = SourceFile::new("t.zrk", "a { b } c");
+        assert!(file.edited("a { x } c", 3, 6).is_some());
+        assert!(file.edited("a { x } d", 3, 6).is_none());
+        assert!(file.edited("z { b } c", 3, 6).is_none());
+        assert!(file.edited("a }", 3, 6).is_none());
+    }
+
     #[test]
     fn utf16_offset_clamps_out_of_range_input() {
         let f = SourceFile::new("t.zrk", "ab\ncd");
@@ -430,6 +659,17 @@ impl SourceMap {
 
     pub fn file(&self, id: FileId) -> &SourceFile {
         &self.files[id.0 as usize]
+    }
+
+    /// Leaves only the first `count` files.
+    pub fn truncate(&mut self, count: usize) {
+        self.files.truncate(count);
+    }
+
+    /// Puts `file` in the place of the one called `id`.
+    pub fn replace(&mut self, id: FileId, mut file: SourceFile) {
+        file.id = id;
+        self.files[id.0 as usize] = file;
     }
 
     pub fn files(&self) -> impl Iterator<Item = (FileId, &SourceFile)> {

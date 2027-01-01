@@ -418,7 +418,7 @@ mod tests {
     fn the_marks_land_on_narrow_values_of_the_declarations() {
         let context = Context::create();
         let module = context.create_module("runtime");
-        crate::runtime::declare(&context, &module);
+        crate::runtime::declare(&context, &module, false);
         extend_narrow_values(&context, &module);
 
         let kinds = [Extension::Sign, Extension::Zero]

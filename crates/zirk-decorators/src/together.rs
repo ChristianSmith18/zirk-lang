@@ -87,19 +87,16 @@ pub(crate) fn prepare(
                 }
             }
         }
-        let mut sink = DiagnosticSink::new();
-        let checked = match cancellation {
-            Some(cancellation) => check_for_decorator_expansion_with_globals_cancellable(
-                sources,
-                &joined,
-                &[],
-                cancellation.clone(),
-                &mut sink,
-            )?,
-            None => check_for_decorator_expansion(sources, &joined, &mut sink),
+        let roots = batch
+            .iter()
+            .map(|request| request.callable.entry.clone())
+            .collect::<Vec<_>>();
+        let part = crate::needed::reachable_from(&joined, &roots);
+        let lowered = match lower(sources, &part, cancellation)? {
+            Some(lowered) => Some(lowered),
+            None => lower(sources, &joined, cancellation)?,
         };
-        if !sink.has_errors() {
-            let module = Arc::new(zirk_ir::lower(&joined, &checked));
+        if let Some((module, checked)) = lowered {
             for request in batch {
                 let Ok(mut callable) = prepare_compile_time_callable(
                     module.clone(),
@@ -121,6 +118,32 @@ pub(crate) fn prepare(
         waiting = std::mem::take(&mut rest);
     }
     Some(prepared)
+}
+
+/// The checked program and its lowered form, or nothing inside when it has an
+/// error. Returns `None` when the work was cancelled.
+#[allow(clippy::type_complexity)] // A cancelled run and a wrong program are different answers.
+fn lower(
+    sources: &mut SourceMap,
+    program: &Program,
+    cancellation: &Option<Arc<AtomicBool>>,
+) -> Option<Option<(Arc<zirk_ir::Module>, CheckedProgram)>> {
+    let mut sink = DiagnosticSink::new();
+    let checked = match cancellation {
+        Some(cancellation) => check_for_decorator_expansion_with_globals_cancellable(
+            sources,
+            program,
+            &[],
+            cancellation.clone(),
+            &mut sink,
+        )?,
+        None => check_for_decorator_expansion(sources, program, &mut sink),
+    };
+    if sink.has_errors() {
+        return Some(None);
+    }
+    let module = Arc::new(zirk_ir::lower(program, &checked));
+    Some(Some((module, checked)))
 }
 
 fn requests<'a>(
