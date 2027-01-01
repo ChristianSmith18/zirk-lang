@@ -749,6 +749,12 @@ pub(crate) fn provider_declaration_file<'a>(
     Some(file.name())
 }
 
+/// Whether the language itself declares what has this place, such as
+/// `InvalidArgumentError`. No file does, and every file knows its name.
+pub(crate) fn is_built_in(declared_at: zirk_diagnostics::Span) -> bool {
+    declared_at == zirk_diagnostics::Span::empty(0)
+}
+
 pub(crate) fn relative_import_path(from_file: &str, to_file: &str) -> Option<String> {
     let from_directory = Path::new(from_file).parent()?;
     let target = Path::new(to_file).with_extension("");
@@ -2103,10 +2109,11 @@ fn check_generated_provider_factories(
                     .chars()
                     .all(|character| character == '_' || character.is_alphanumeric())
             {
-                let effect_source = existing
-                    .classes
-                    .iter()
-                    .find(|class| class.name == effect)
+                let declaration = existing.classes.iter().find(|class| class.name == effect);
+                if declaration.is_some_and(|class| is_built_in(class.span)) {
+                    continue;
+                }
+                let effect_source = declaration
                     .and_then(|class| {
                         let declaration_source = sources.file(class.span.file);
                         match declaration_source.identity() {
@@ -2468,7 +2475,7 @@ fn append_provider_scope_containers(
         .collect::<Vec<_>>();
     for ty in value_types.values() {
         for (name, span) in &declared_types {
-            if !type_mentions_name(ty, name) {
+            if is_built_in(*span) || !type_mentions_name(ty, name) {
                 continue;
             }
             let type_source = sources.file(span.file);
