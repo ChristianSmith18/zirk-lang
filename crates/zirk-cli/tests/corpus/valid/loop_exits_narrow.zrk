@@ -1,0 +1,45 @@
+import { stdout } from std.io;
+
+// What a turn learned on the path that goes on, past the ones that leave it.
+fn first(n: Int32): String? {
+    return if n % 2 == 0 { null } else { "item " + n.to_string() };
+}
+
+fn number(n: Int32): Int32 | String {
+    if n == 3 {
+        return "three";
+    }
+    return n;
+}
+
+fn main(): Void {
+    for n in [1, 2, 3] {
+        inmut item = first(n);
+        if item == null {
+            continue;
+        }
+        stdout.println(item.length);
+    }
+
+    mut n: Int32 = 5;
+    while true {
+        inmut item = first(n);
+        if item == null {
+            break;
+        }
+        stdout.println(item + "!");
+        n += 1;
+    }
+    stdout.println(n);
+
+    mut total: Int32 = 0;
+    for i in 1 .. 6 {
+        inmut value = number(i);
+        if value is String {
+            stdout.println(value.length);
+            continue;
+        }
+        total += value;
+    }
+    stdout.println(total);
+}
