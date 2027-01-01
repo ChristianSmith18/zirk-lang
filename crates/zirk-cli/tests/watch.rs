@@ -496,9 +496,9 @@ requires { network.listen; }
                         let answer = server::try_to_ask(address, REQUEST).expect("an answer");
                         assert!(answer.ends_with(".label"), "{answer}");
                         answers += 1;
-                        // Each request is a connection: without a pause the
-                        // system runs out of ports to give, and refuses some
-                        // also when nothing changes.
+                        // Each request is a connection. With some 25,000 of
+                        // them each second, macOS lets a few time out, also
+                        // with a server that is not of Zirk.
                         std::thread::sleep(Duration::from_millis(4));
                     }
                     answers
