@@ -3377,30 +3377,18 @@ pub(crate) fn build_portable_route_parameter_bindings(
                 record.target_name, record.application.file, record.application.start
             )));
         }
-        if !matches!(
-            binding,
-            "path" | "query" | "header" | "cookie" | "json_body" | "dependency"
-        ) {
+        let Some(typed_binding) = zirk_decorators::RouteParameterBinding::from_name(binding) else {
             return Err(ProjectError(format!(
                 "route parameter `{}` declares unsupported binding `{binding}`",
                 record.target_name
             )));
-        }
+        };
         if matches!(binding, "path" | "query" | "header" | "cookie") && key.is_empty() {
             return Err(ProjectError(format!(
                 "route parameter `{}` requires a non-empty `{binding}` binding key",
                 record.target_name
             )));
         }
-        let typed_binding = match binding {
-            "path" => zirk_decorators::RouteParameterBinding::Path,
-            "query" => zirk_decorators::RouteParameterBinding::Query,
-            "header" => zirk_decorators::RouteParameterBinding::Header,
-            "cookie" => zirk_decorators::RouteParameterBinding::Cookie,
-            "json_body" => zirk_decorators::RouteParameterBinding::JsonBody,
-            "dependency" => zirk_decorators::RouteParameterBinding::Dependency,
-            _ => unreachable!("unsupported route binding was rejected above"),
-        };
         let typed_descriptor = zirk_decorators::FrameworkMetadata {
             schema_version: zirk_decorators::FRAMEWORK_METADATA_SCHEMA_VERSION,
             target: portable_declaration_reference(&record.target)?,

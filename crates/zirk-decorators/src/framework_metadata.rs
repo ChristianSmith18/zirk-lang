@@ -9,14 +9,20 @@ use std::collections::BTreeMap;
 
 pub const FRAMEWORK_METADATA_SCHEMA_VERSION: u16 = 1;
 
-/// The fields that a record of this many can have: all of the schema, or all
-/// but the last one where that one is optional.
+/// The fields that a record of this many can have: all of the schema, or the
+/// ones before those that are optional.
 pub fn framework_metadata_record_fields(
     type_name: &str,
     count: usize,
 ) -> Option<&'static [(&'static str, &'static str)]> {
     let fields = framework_metadata_record_schema(type_name)?;
-    if type_name == "RouteGroupDescriptor" && count + 1 == fields.len() {
+    let optional = match type_name {
+        "RouteGroupDescriptor" => 1,
+        // `status` and `headers` come together.
+        "RouteDescriptor" => 2,
+        _ => return Some(fields),
+    };
+    if count + optional == fields.len() {
         return Some(&fields[..count]);
     }
     Some(fields)
@@ -35,6 +41,11 @@ pub fn framework_metadata_record_schema(
             ("handler", "String"),
             ("response_type", "String"),
             ("media_types", "String"),
+            // The status of what the handler returns, as a decorator reads it
+            // from another one, or an empty text for the usual status. Then the
+            // name and value of each header, one after the other.
+            ("status", "String"),
+            ("headers", "Array<String>"),
         ],
         "RouteParameterDescriptor" => &[
             ("parameter", "String"),
@@ -207,6 +218,47 @@ pub enum RouteParameterBinding {
     Cookie,
     JsonBody,
     Dependency,
+    /// The fields of a form, as a class or as `HTTPFormData`.
+    FormBody,
+    /// The `HTTPRequest` itself.
+    Request,
+    /// The address of the client.
+    ClientAddress,
+    /// An object of the class of the parameter, created for the request.
+    Created,
+}
+
+impl RouteParameterBinding {
+    /// The names that `RouteParameterDescriptor.binding` accepts.
+    pub const NAMES: [(&str, Self); 10] = [
+        ("path", Self::Path),
+        ("query", Self::Query),
+        ("header", Self::Header),
+        ("cookie", Self::Cookie),
+        ("json_body", Self::JsonBody),
+        ("form_body", Self::FormBody),
+        ("dependency", Self::Dependency),
+        ("request", Self::Request),
+        ("client_address", Self::ClientAddress),
+        ("created", Self::Created),
+    ];
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        (Self::NAMES.iter()).find_map(|(known, binding)| (*known == name).then_some(*binding))
+    }
+
+    /// Whether the value is part of what the client sent.
+    pub fn is_sent(self) -> bool {
+        matches!(
+            self,
+            Self::Path
+                | Self::Query
+                | Self::Header
+                | Self::Cookie
+                | Self::JsonBody
+                | Self::FormBody
+        )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -1156,6 +1156,12 @@ at most 16 MiB, and `QUERY` needs one `Content-Type`. It has no `Host` header,
 because `HTTPHeaders` does not accept it. `Content-Encoding` is not accepted
 either, because the body is the one that the handler reads.
 
+`request.client_address()` is the address of the other end of the connection,
+without its port. Behind a proxy it is the one of the proxy: read the header
+that your proxy writes, and only if every request goes through it, because a
+client can send that header too. Here it is null, unless `client_address` gives
+one.
+
 ## Response construction
 
 The current public constructors are:

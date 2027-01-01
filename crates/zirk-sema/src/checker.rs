@@ -43108,8 +43108,8 @@ impl<'a> Checker<'a> {
                         .file(class.span.file)
                         .identity()
                         .is_some_and(|identity| identity.package == "std.json");
-                    // Only the codecs the compiler generates and `JSON` itself
-                    // call these.
+                    // Only the codecs the compiler generates, `JSON` itself and
+                    // the forms of `std.http` call these.
                     if is_bundled_json
                         && method.name.starts_with("__codec_")
                         && !self.in_generated_codec(expr.span)
@@ -43117,7 +43117,9 @@ impl<'a> Checker<'a> {
                             .sources
                             .file(expr.span.file)
                             .identity()
-                            .is_none_or(|identity| identity.package != "std.json")
+                            .is_none_or(|identity| {
+                                !matches!(identity.package.as_str(), "std.json" | "std.http")
+                            })
                     {
                         self.error(
                             codes::UNKNOWN_MEMBER,

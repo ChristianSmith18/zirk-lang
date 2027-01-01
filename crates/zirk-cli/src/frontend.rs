@@ -2699,11 +2699,22 @@ fn append_provider_scope_containers(
             if serves_modules {
                 source.push_str(&format!("        start.creating({step_position});\n"));
             }
+            let created = format!("{callable_name}({arguments})");
+            // `HTTPModule.create` can receive an object for a class.
+            let is_class = (checked.classes.iter())
+                .any(|class| class.name == *provider_type && class.type_params.is_empty());
+            let value = if serves_modules && is_class {
+                format!(
+                    "start.replaces({provider_type}) ? (start.replacement() as {provider_type}) : {created}"
+                )
+            } else {
+                created
+            };
             construct_scoped_provider(
                 source,
                 &local,
                 provider_type,
-                &format!("{callable_name}({arguments})"),
+                &value,
                 factory_effects.get(step.implementation.stable_id()),
                 &open_resources(&application_steps[..step_position], &constructed),
             );

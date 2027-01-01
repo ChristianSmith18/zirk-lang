@@ -920,6 +920,7 @@ fn serve_connection(
     let (request_tx, mut request_rx) = tokio::sync::mpsc::channel(max_handler_tasks);
     let connection_admission = std::sync::Arc::clone(&admission);
     let executor = crate::executor::current_executor_id();
+    let client = connection.remote_address().ip().to_canonical();
     let server = crate::network_future::spawn_on_reactor(async move {
         serve_connection_inner(
             connection,
@@ -932,10 +933,11 @@ fn serve_connection(
     });
     let handler_failure = std::sync::Arc::new(std::sync::Mutex::new(None));
     let mut active_tasks = std::collections::VecDeque::new();
-    while let Some((request, response_tx, cancellation, expired)) =
+    while let Some((mut request, response_tx, cancellation, expired)) =
         crate::network_future::block_on_current(request_rx.recv())
             .map_err(map_network_future_error)?
     {
+        request.extensions_mut().insert(client);
         if active_tasks.len() >= max_handler_tasks
             && let Some(task) = active_tasks.pop_front()
         {

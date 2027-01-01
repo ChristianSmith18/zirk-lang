@@ -10,7 +10,8 @@ use zirk_sema::{
 
 /// Records in each application the decorators of the declarations its target
 /// contains: the members of a class, for the decorators that read
-/// `member.decorators`, and the parameters of a constructor, method, or
+/// `member.decorators`, the class of a method, for those that read
+/// `owner_decorators`, and the parameters of a constructor, method, or
 /// function, for those that also read `parameters`. Evaluating the arguments
 /// for the others would only reject values that nobody asks for.
 pub(super) fn attach(
@@ -22,11 +23,18 @@ pub(super) fn attach(
     let mut attached = Vec::new();
     for (index, group) in resolved.decorator_application_groups.iter().enumerate() {
         let reads = |word| reads_word(sources, program, group, word);
-        if !reads("decorators") {
+        let owner = match group.target_kind {
+            DecoratorTargetKind::Method if reads("owner_decorators") => {
+                owner_of(&program.classes, group.target_span)
+            }
+            _ => None,
+        };
+        if owner.is_none() && !reads("decorators") {
             continue;
         }
-        let parameters = reads("parameters");
+        let parameters = reads("parameters") && reads("decorators");
         let mut visible = HashSet::new();
+        visible.extend(owner);
         if group.target_kind == DecoratorTargetKind::Class {
             let Some(class) = find_class(&program.classes, group.target_span) else {
                 continue;
@@ -47,7 +55,7 @@ pub(super) fn attach(
             .decorator_applications
             .iter()
             .filter(|application| {
-                application.target_kind != DecoratorTargetKind::Class
+                (application.target_kind != DecoratorTargetKind::Class || owner.is_some())
                     && visible.contains(&application.target_span)
                     && seen.insert((
                         &application.decorator_name,
@@ -150,6 +158,30 @@ fn find_class(classes: &[ClassDecl], span: Span) -> Option<&ClassDecl> {
         }
         find_class(&class.nested, span)
     })
+}
+
+/// The class that declares the method at `method`.
+fn owner_of(classes: &[ClassDecl], method: Span) -> Option<Span> {
+    classes.iter().find_map(|class| {
+        let declares = class.methods.iter().any(|item| item.span == method);
+        (declares.then_some(class.span)).or_else(|| owner_of(&class.nested, method))
+    })
+}
+
+/// The list a decorator sees as `target.owner_decorators`.
+pub(super) fn of_owner(
+    program: &Program,
+    application: &ResolvedDecoratorApplication,
+) -> CompileTimeInput {
+    let owner = (application.target_kind == DecoratorTargetKind::Method)
+        .then(|| owner_of(&program.classes, application.target_span))
+        .flatten();
+    let decorators = application
+        .member_decorators
+        .iter()
+        .filter(|decorator| Some(decorator.member) == owner)
+        .collect::<Vec<_>>();
+    input(&decorators)
 }
 
 fn describe(

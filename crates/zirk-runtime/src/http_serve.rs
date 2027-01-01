@@ -323,6 +323,11 @@ fn serve_pending(
                 true,
             ),
         };
+    let client = stream.client();
+    let handler = move |mut request: HttpRequestValues| {
+        request.client = client;
+        handler(request)
+    };
     match reuse {
         Some(reuse) => crate::http_runtime::serve_kept_connection(
             stream,

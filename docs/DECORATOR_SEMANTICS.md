@@ -171,6 +171,21 @@ names, or lists of them; another value is an
 error at the application, only for classes whose decorator reads them. The
 members of other classes are not visible.
 
+A `method` target has the decorators of its class in `target.owner_decorators`,
+with the same fields. A decorator that only works with another one can say so:
+
+```zirk
+share fn dec Get(path: String = "") {
+    method(target) {
+        mut served: Boolean = false;
+        for applied in target.owner_decorators {
+            if applied.name == "Controller" { served = true; }
+        }
+        if !served { target.error("@Get needs a class with @Controller"); }
+    }
+}
+```
+
 This is how a controller adds its prefix to the routes of its methods:
 
 ```zirk
@@ -239,6 +254,61 @@ return `HTTPResponse`.
 
 A route that a class decorator emits belongs to the public method its `handler`
 names.
+
+#### The answer of a route
+
+A `RouteDescriptor` can have two more fields, which come together:
+
+```zirk
+class RouteDescriptor {
+    construct(
+        public method: String,
+        public path: String,
+        public handler: String,
+        public response_type: String,
+        public media_types: String,
+        public status: String,
+        public headers: Array<String>,
+    ) { }
+}
+```
+
+- `status` is the one of a value that the handler returns, from 200 through 399.
+  It is text, as `target.decorators` gives the arguments of another decorator.
+  An empty text means the usual one: 204 for `Void` and 200 for the others. An answer
+  with text or JSON cannot have 204, 205 or 304.
+- `headers` has the name and the value of each header, one after the other. They
+  replace the ones of an answer that the route creates, such as its
+  `Content-Type`.
+
+A handler that returns an `HTTPResponse` decides its status, and a header that it
+already has stays. An error, a rejection or the answer of a step does not get
+them. `Set-Cookie`, `Content-Length`, `Transfer-Encoding` and `Connection`
+cannot be declared.
+
+#### Parameters of a route
+
+`binding` of a `RouteParameterDescriptor` says where the value of a parameter
+comes from:
+
+| `binding` | The value | Type of the parameter |
+|---|---|---|
+| `path` | A part of the path | Text, number or `Boolean` |
+| `query`, `header`, `cookie` | One with the name of `key` | The same, which can be null or have a default value |
+| `json_body` | The body | A class, or `Int32` |
+| `form_body` | The fields of an `application/x-www-form-urlencoded` body | A class with only public fields, or `HTTPFormData` |
+| `dependency` | A provider | Its class |
+| `request` | The request that the last `"before"` step passes on | `HTTPRequest` |
+| `client_address` | `request.client_address()` | `String?`, or `String`, empty when it is not known |
+| `created` | A new object for each request | A shared class with a constructor without parameters |
+
+A form sends only text. Its class has text, numbers, booleans, enums without
+values, and lists of them, and its decorators of `std.data` apply as in JSON. The
+text `5` is accepted for a number, `on` and `off` for a `Boolean`, and an empty
+one is null where the field can be null and is not text. A box that is not
+marked is not sent, so give its field the default value `false`. A list has the
+values of a repeated field, or none. A file needs `multipart/form-data`, which a
+handler reads from the request.
 
 #### Steps of a route
 
@@ -314,6 +384,21 @@ with the time it took. An event also has its `kind` (`Module`, `Provider` or
 is `global`. What each request creates is not announced. When a constructor
 throws, the call throws an `HTTPModuleError` that names the class and its module
 and has the original error in `cause()`.
+
+`create` also takes `replacements`, for a test that needs another object in place
+of an application provider:
+
+```zirk
+inmut module = HTTPModule.create(
+    AppModule,
+    replacements: [HTTPModuleObject.of(Clock, StoppedClock())],
+);
+```
+
+The object is of the class or of one that extends it, and its constructor is the
+only one that runs: the provider is not created. Every class that asks for
+`Clock` receives it. A class that has no object in the application throws
+`InvalidArgumentError`.
 
 `HTTPModuleRoutes.of(AppModule)` returns only the routes, and every call creates
 the providers again. A router serves the routes and the steps of one

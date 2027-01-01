@@ -3970,6 +3970,16 @@ pub(crate) enum HttpServerIo {
 }
 
 impl HttpServerIo {
+    /// The address of the other end, which is a proxy's when there is one.
+    pub(crate) fn client(&self) -> Option<std::net::IpAddr> {
+        let stream = match self {
+            Self::Plain(stream) => stream,
+            Self::Tls(stream) => stream.get_ref().0,
+        };
+        // An IPv4 client of an IPv6 socket is shown as IPv4.
+        (stream.peer_addr().ok()).map(|address| address.ip().to_canonical())
+    }
+
     fn negotiated_http2(&self) -> bool {
         matches!(
             self,
@@ -7639,6 +7649,7 @@ async fn parse_incoming_request(
         url,
         headers,
         body: Vec::new(),
+        client: None,
     };
     parsed
         .validate_query()
