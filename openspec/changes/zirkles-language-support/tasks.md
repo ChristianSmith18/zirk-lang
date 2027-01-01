@@ -92,4 +92,4 @@
 - [x] 13.8 Let the limit of the server be the only one of a received body; verify 2 MB as bytes, text, JSON, form and multipart.
 - [x] 13.9 Refuse a body by its announced length without waiting for it, and name a port that is taken.
 - [x] 13.10 Read the dates of a certificate with `TLSCertificate`.
-- [ ] 13.11 Run the full suite and `openspec validate --strict`.
+- [x] 13.11 Run the full suite and `openspec validate --strict`.
