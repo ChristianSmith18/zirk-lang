@@ -8,8 +8,8 @@ An application names its resources in `.zkinit` so that the program asks for the
 - Approving it approves those exact resources for those packages too.
 - A resource that no manifest names is still asked for when it is used, under the name of the package.
 
-**Not decided yet.** It changes who an approval is for, so Christian decides before it is built.
+Christian approved it on 2027-01-01.
 
 ## Impact
 
-- The resources that travel in the program, the text of the question and the handbook. The records, `inspect`, `history` and `revoke` do not change.
+- The resources that travel in the program, the text of the question and the handbook. The records, `inspect` and `history` do not change. `revoke` can also take back the approvals of one package.

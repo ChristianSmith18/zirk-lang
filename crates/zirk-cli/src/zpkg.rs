@@ -5177,6 +5177,30 @@ fn api_throws_suffix(throws: &[String]) -> String {
     }
 }
 
+/// Gives each parameter of a route the type that its alias stands for, which is
+/// the one that decides how its value is read.
+pub(crate) fn resolve_type_aliases(
+    program: &zirk_ast::Program,
+    bindings: &mut [PortableRouteParameterBinding],
+) {
+    for binding in bindings {
+        // An alias can name another one. A cycle is an error of the program.
+        for _ in 0..=program.type_aliases.len() {
+            let written = binding.type_name.trim_end_matches('?');
+            let Some(alias) = (program.type_aliases.iter())
+                .find(|alias| alias.name.name == written && alias.type_params.is_empty())
+            else {
+                break;
+            };
+            let mut target = type_ref_text(&alias.target);
+            if binding.type_name.ends_with('?') && !target.ends_with('?') {
+                target.push('?');
+            }
+            binding.type_name = target;
+        }
+    }
+}
+
 fn type_ref_text(reference: &TypeRef) -> String {
     let mut value = reference.name.clone();
     if !reference.arguments.is_empty() {
