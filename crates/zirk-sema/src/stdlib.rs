@@ -76,7 +76,8 @@ pub fn uses_collection_pipeline(source: &str) -> bool {
     let is_word = |character: char| character.is_alphanumeric() || character == '_';
     if source
         .split(|character| !is_word(character))
-        .any(|word| PIPELINE_TYPES.contains(&word))
+        // The rule `@Unique` of `std.data` makes a set of its list.
+        .any(|word| PIPELINE_TYPES.contains(&word) || word == "Unique")
     {
         return true;
     }
@@ -112,6 +113,9 @@ mod collection_pipeline_tests {
         ));
         assert!(!uses_collection_pipeline(
             "inmut take = 1; fn all(): Void {}"
+        ));
+        assert!(uses_collection_pipeline(
+            "import { Unique } from std.data::validate;"
         ));
         // A comment between the dot and the name still names the member.
         assert!(uses_collection_pipeline("list./* a */sort();"));

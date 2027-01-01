@@ -483,6 +483,7 @@ pub const NATIVE_RESOURCE: &str = "native functions";
 /// What the resource of `capability` has to be, for the capabilities whose
 /// resources can be written by hand without reaching the host. `None` when
 /// `resource` is written that way.
+#[cfg(feature = "native-http")]
 pub fn resource_problem(capability: &str, resource: &str) -> Option<&'static str> {
     use crate::network_policy::{NetworkOrigin, parse_multicast_resource, validate_local_endpoint};
     let socket = |text: &str| {
