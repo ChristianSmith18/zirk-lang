@@ -1862,7 +1862,7 @@ mod tests {
                 revision: None,
                 registry_identity: None,
                 signing_key_id: None,
-                hash: format!("sha256:{hash}"),
+                hash,
                 package_root: "src/package.zrk".into(),
             };
             std::fs::write(
@@ -1884,6 +1884,8 @@ mod tests {
         changed_nested_manifest =
             changed_nested_manifest.replace("network.connect", "network.listen");
         std::fs::write(nested.join(".zkinit"), changed_nested_manifest).unwrap();
+        assert!(context(&app).is_err(), "the lock covers the manifest");
+        write_lock(&direct, &nested, "acme.nested", "path:vendor/nested");
         assert_ne!(context(&app).unwrap().manifest_digest, original_digest);
 
         std::fs::remove_dir_all(base).unwrap();
@@ -1949,7 +1951,7 @@ mod tests {
                     revision: None,
                     registry_identity: None,
                     signing_key_id: None,
-                    hash: format!("sha256:{hash}"),
+                    hash,
                     package_root: "src/package.zrk".into(),
                 };
                 ((*name).to_owned(), package)

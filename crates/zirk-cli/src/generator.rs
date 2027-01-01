@@ -1234,7 +1234,7 @@ generators {
             revision: None,
             registry_identity: None,
             signing_key_id: None,
-            hash: format!("sha256:{package_hash}"),
+            hash: package_hash,
             package_root: "src/package.zrk".into(),
         };
         let lock = crate::project::Lockfile {

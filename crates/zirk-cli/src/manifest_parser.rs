@@ -750,12 +750,12 @@ fn parse_dependency(parser: &Parser, member: &Member) -> Result<Dependency, Proj
                 ));
             }
             if let Some(integrity) = &integrity
-                && !valid_sha256_integrity(integrity)
+                && !crate::project::valid_lock_integrity(integrity)
             {
                 let field = values.get("integrity").expect("integrity came from field");
                 return Err(parser.error_at(
                     field.key_span,
-                    "`dependency.integrity` must use `sha256:` followed by 64 hexadecimal digits",
+                    "`dependency.integrity` must use `sha256:`, or `sha256-v2:` for a package compiled from sources, followed by 64 hexadecimal digits",
                 ));
             }
             match source {
@@ -1284,12 +1284,6 @@ fn valid_license_expression(expression: &str) -> bool {
         }
     }
     !expression.trim().is_empty() && !expect_identifier && depth == 0
-}
-
-fn valid_sha256_integrity(value: &str) -> bool {
-    value
-        .strip_prefix("sha256:")
-        .is_some_and(|hash| hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()))
 }
 
 fn parse_kind(

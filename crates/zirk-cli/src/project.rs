@@ -430,10 +430,18 @@ fn resolve_generator_output_root(root: &Path, relative: &Path) -> Result<PathBuf
     Ok(resolved)
 }
 
-fn valid_lock_integrity(value: &str) -> bool {
-    value.strip_prefix("sha256:").is_some_and(|digest| {
-        digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
-    })
+/// Starts the hash of a package's sources. The hash of an artifact starts with
+/// `sha256:`, as did the one of sources before it covered the manifest.
+pub(crate) const SOURCE_HASH_PREFIX: &str = "sha256-v2:";
+
+/// Whether `value` is the hash of an artifact or of a package's sources.
+pub(crate) fn valid_lock_integrity(value: &str) -> bool {
+    value
+        .strip_prefix("sha256:")
+        .or_else(|| value.strip_prefix(SOURCE_HASH_PREFIX))
+        .is_some_and(|digest| {
+            digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+        })
 }
 
 /// Public, deterministic summary used by package inspection and later `.zpkg`
@@ -1947,6 +1955,9 @@ pub struct ResolvedPackages {
     /// Package name to the root materialized from its verified `.zpkg`, for
     /// the packages that have one.
     pub artifacts: BTreeMap<String, PathBuf>,
+    /// Package name to the directories and the entry that its hash covers, for
+    /// the packages that are compiled from their sources.
+    pub covered: HashMap<String, Vec<PathBuf>>,
     /// Package name to the content that was resolved for it.
     pub contents: HashMap<String, PackageContent>,
 }
@@ -2052,6 +2063,11 @@ pub fn resolve_packages_with_dev(
                 resolved
                     .artifacts
                     .insert(dependency.name.clone(), canonical_root.clone());
+            } else {
+                resolved.covered.insert(
+                    dependency.name.clone(),
+                    covered_sources(&canonical_root, &package_manifest),
+                );
             }
             if !resolved.contents.contains_key(&dependency.name) {
                 let digest =
@@ -2391,14 +2407,14 @@ fn validate_locked_dependency(
                 dependency.name
             )));
         }
-        let expected_hash = entry.hash.strip_prefix("sha256:").ok_or_else(|| {
-            ProjectError(format!(
-                "lock entry `{}` must use a `sha256:` integrity hash",
+        let is_registry = matches!(&dependency.source, DependencySource::Registry(_));
+        if !is_registry && !entry.hash.starts_with(SOURCE_HASH_PREFIX) {
+            return Err(ProjectError(format!(
+                "lock entry `{}` does not use a `{SOURCE_HASH_PREFIX}` integrity hash, which also covers the package manifest; run `zirk install` to rewrite `zirk.lock`",
                 dependency.name
-            ))
-        })?;
-        if expected_hash.len() != 64 || !expected_hash.bytes().all(|byte| byte.is_ascii_hexdigit())
-        {
+            )));
+        }
+        if !valid_lock_integrity(&entry.hash) {
             return Err(ProjectError(format!(
                 "lock entry `{}` has an invalid SHA-256 hash",
                 dependency.name
@@ -2412,7 +2428,7 @@ fn validate_locked_dependency(
                 dependency.name
             )));
         }
-        if matches!(&dependency.source, DependencySource::Registry(_)) {
+        if is_registry {
             crate::packages::verify_locked_registry_package(
                 consumer_root,
                 dependency,
@@ -2422,7 +2438,7 @@ fn validate_locked_dependency(
             return Ok(());
         }
         let actual_hash = package_integrity_hash(&canonical_root, &package_manifest)?;
-        if expected_hash != actual_hash {
+        if entry.hash != actual_hash {
             return Err(ProjectError(format!(
                 "package `{}` does not match the integrity hash in `zirk.lock`",
                 dependency.name
@@ -2432,7 +2448,18 @@ fn validate_locked_dependency(
     Ok(())
 }
 
-/// Returns the deterministic SHA-256 of a package's configured source roots.
+/// The directories and the entry of a package from which its code may come.
+pub(crate) fn covered_sources(root: &Path, manifest: &ProjectManifest) -> Vec<PathBuf> {
+    manifest
+        .source_roots
+        .iter()
+        .chain([&manifest.entry])
+        .filter_map(|path| root.join(path).canonicalize().ok())
+        .collect()
+}
+
+/// Returns the deterministic SHA-256 of a package's manifest, its entry, and its
+/// configured source roots, after [`SOURCE_HASH_PREFIX`].
 /// Paths and bytes are length-delimited so different source trees cannot
 /// collide by concatenation. Manifest and lock metadata are checked separately.
 pub fn package_integrity_hash(
@@ -2504,8 +2531,21 @@ pub fn package_integrity_hash(
             canonical_child_without_symlinks(&canonical_root, source_root, "package source root")?;
         collect(&source_directory, &canonical_root, &mut files)?;
     }
+    let required = [
+        (Path::new(".zkinit"), "package manifest"),
+        (manifest.entry.as_path(), "package entry"),
+    ];
+    for (path, label) in required {
+        files.push(canonical_child_without_symlinks(
+            &canonical_root,
+            path,
+            label,
+        )?);
+    }
     files.sort();
+    files.dedup();
     let mut hasher = Sha256::new();
+    hasher.update(b"zirk-package-v2\0");
     for path in files {
         let relative = path
             .strip_prefix(&canonical_root)
@@ -2522,12 +2562,38 @@ pub fn package_integrity_hash(
         hasher.update((bytes.len() as u64).to_be_bytes());
         hasher.update(bytes);
     }
-    Ok(format!("{:x}", hasher.finalize()))
+    Ok(format!("{SOURCE_HASH_PREFIX}{:x}", hasher.finalize()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_package_hash_covers_the_manifest_and_an_entry_outside_the_source_roots() {
+        let root = std::env::temp_dir().join(format!("zirk-package-hash-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let manifest_path = root.join(".zkinit");
+        let text = "project { name: \"acme.a\"; version: \"1.0.0\"; type: package; root: \"entry.zrk\"; }\n";
+        std::fs::write(&manifest_path, text).unwrap();
+        std::fs::write(root.join("entry.zrk"), "").unwrap();
+        std::fs::write(root.join("src/a.zrk"), "").unwrap();
+        let hash =
+            || package_integrity_hash(&root, &read_manifest(&manifest_path).unwrap()).unwrap();
+        let mut seen = BTreeSet::from([hash()]);
+        assert!(seen.iter().all(|hash| valid_lock_integrity(hash)));
+        assert!(!seen.insert(hash()));
+        for (file, contents) in [
+            (".zkinit", format!("{text}// changed\n")),
+            ("entry.zrk", "// changed\n".into()),
+            ("src/a.zrk", "// changed\n".into()),
+        ] {
+            std::fs::write(root.join(file), contents).unwrap();
+            assert!(seen.insert(hash()), "{file}");
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn a_manifest_has_a_size_and_a_depth_limit() {
@@ -3395,8 +3461,9 @@ inspect_interfaces: { enabled: true; during: runtime; }
         .unwrap();
         std::fs::write(staging.join("src/package.zrk"), "package acme.web;").unwrap();
         let dependency_manifest = read_manifest(&staging.join(".zkinit")).unwrap();
-        let hash = package_integrity_hash(&staging, &dependency_manifest).unwrap();
-        let cached = root.join(".zirk/packages/acme.web/1.0.0").join(&hash);
+        assert!(package_integrity_hash(&staging, &dependency_manifest).is_ok());
+        let digest = "a".repeat(64);
+        let cached = root.join(".zirk/packages/acme.web/1.0.0").join(&digest);
         std::fs::create_dir_all(cached.parent().unwrap()).unwrap();
         std::fs::rename(&staging, &cached).unwrap();
         let manifest = read_manifest(&root.join(".zkinit")).unwrap();
@@ -3408,7 +3475,7 @@ inspect_interfaces: { enabled: true; during: runtime; }
             revision: None,
             registry_identity: None,
             signing_key_id: None,
-            hash: format!("sha256:{hash}"),
+            hash: format!("sha256:{digest}"),
             package_root: "src/package.zrk".into(),
         };
         let lock = Lockfile {

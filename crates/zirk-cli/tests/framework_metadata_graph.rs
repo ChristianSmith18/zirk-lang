@@ -800,7 +800,7 @@ generators {
         revision: None,
         registry_identity: None,
         signing_key_id: None,
-        hash: format!("sha256:{hash}"),
+        hash,
         package_root: "src/package.zrk".into(),
     };
     project.write(
@@ -1164,7 +1164,7 @@ fn invalid_component_template_reports_the_exact_binding_range() {
         revision: None,
         registry_identity: None,
         signing_key_id: None,
-        hash: format!("sha256:{hash}"),
+        hash,
         package_root: "src/package.zrk".into(),
     };
     project.write(

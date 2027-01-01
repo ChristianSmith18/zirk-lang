@@ -2901,7 +2901,11 @@ fn validate_portable_framework_metadata(
         if generator.id.is_empty()
             || generator.package.is_empty()
             || generator.version.is_empty()
-            || !is_sha256(&generator.package_hash)
+            || !crate::project::valid_lock_integrity(&generator.package_hash)
+            || generator
+                .package_hash
+                .bytes()
+                .any(|byte| byte.is_ascii_uppercase())
             || generator.inputs.is_empty()
         {
             return Err(ProjectError("`.zpkg` generator identity is invalid".into()));

@@ -1187,18 +1187,15 @@ impl Resolver {
                 (Some(identity), Some(key_id), digest)
             });
         let integrity = if let Some(digest) = registry_digest {
-            digest.trim_start_matches("sha256:").to_owned()
+            digest
         } else if let Some(path) = local_artifact_path(&dependency.source) {
             let artifact_path = resolve_local_path(importer_root, path, &dependency.name)?;
-            crate::zpkg::read(&artifact_path)?
-                .integrity
-                .trim_start_matches("sha256:")
-                .to_owned()
+            crate::zpkg::read(&artifact_path)?.integrity
         } else {
             project::package_integrity_hash(&package_root, &package_manifest)?
         };
         if let Some(expected) = &dependency.integrity
-            && expected != &format!("sha256:{integrity}")
+            && expected != &integrity
         {
             return Err(ProjectError(format!(
                 "dependency `{}` does not match its declared integrity value",
@@ -1213,7 +1210,7 @@ impl Resolver {
             revision,
             registry_identity,
             signing_key_id,
-            hash: format!("sha256:{integrity}"),
+            hash: integrity,
             package_root: package_manifest.entry.to_string_lossy().into_owned(),
         };
         self.new_lock
@@ -2442,7 +2439,7 @@ fn verify_cached_package(
         )));
     }
     let hash = project::package_integrity_hash(root, &manifest)?;
-    if lock.hash != format!("sha256:{hash}") {
+    if lock.hash != hash {
         return Err(ProjectError(format!(
             "cached package `{}` does not match the locked integrity value",
             dependency.name
@@ -2458,11 +2455,14 @@ fn verify_locked_checkout(
     dependency: &Dependency,
     lock: &LockedPackage,
 ) -> Result<(), ProjectError> {
+    // A lock from before the hash covered the manifest is rewritten; its commit
+    // already fixes the contents of this checkout.
+    let outdated = !lock.hash.starts_with(project::SOURCE_HASH_PREFIX);
     let matches = lock
         .revision
         .as_deref()
         .is_some_and(|locked| locked.eq_ignore_ascii_case(revision))
-        && verify_cached_package(checkout, dependency, lock).is_ok();
+        && (outdated || verify_cached_package(checkout, dependency, lock).is_ok());
     if matches {
         return Ok(());
     }
@@ -4594,7 +4594,7 @@ mod tests {
         resolver.resolve_one(&consumer, &dependency).unwrap();
         let locked = &resolver.new_lock["acme.git"];
         assert_eq!(locked.revision.as_deref().unwrap().len(), 40);
-        assert!(locked.hash.starts_with("sha256:"));
+        assert!(locked.hash.starts_with("sha256-v2:"));
         assert!(
             consumer
                 .join(".zirk/packages/acme.git/1.0.0")
@@ -4749,8 +4749,16 @@ mod tests {
         assert_eq!(updated.packages["acme.pinned"].revision, locked.revision);
         assert_eq!(updated.packages["acme.pinned"].hash, locked.hash);
 
+        // A lock whose hash does not cover the manifest is rewritten.
+        let older = lock.replace(&locked.hash, &format!("sha256:{}", "b".repeat(64)));
+        assert_ne!(older, lock);
+        fs::write(&lock_path, older).unwrap();
+        let rewritten = install_project(&consumer, false).unwrap();
+        assert_eq!(rewritten.packages["acme.pinned"].hash, locked.hash);
+        assert_eq!(rewritten.packages["acme.pinned"].revision, locked.revision);
+
         // Contents that differ from the lock change neither lock nor cache.
-        let other = format!("sha256:{}", "a".repeat(64));
+        let other = format!("sha256-v2:{}", "a".repeat(64));
         let altered = fs::read_to_string(&lock_path)
             .unwrap()
             .replace(&locked.hash, &other);

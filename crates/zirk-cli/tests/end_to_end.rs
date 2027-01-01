@@ -2946,7 +2946,7 @@ share fn demo(): Int32 {
                     revision: None,
                     registry_identity: None,
                     signing_key_id: None,
-                    hash: format!("sha256:{package_hash}"),
+                    hash: package_hash,
                     package_root: "src/package.zrk".into(),
                 },
             )]
@@ -12845,7 +12845,7 @@ fn an_external_package_reexport_compiles_and_runs_through_the_native_backend() {
                     revision: None,
                     registry_identity: None,
                     signing_key_id: None,
-                    hash: format!("sha256:{hash}"),
+                    hash,
                     package_root: manifest.entry.to_string_lossy().into_owned(),
                 },
             )]
@@ -12913,7 +12913,7 @@ fn generic_union_aliases_cross_external_source_package_boundaries() {
                     revision: None,
                     registry_identity: None,
                     signing_key_id: None,
-                    hash: format!("sha256:{hash}"),
+                    hash,
                     package_root: manifest.entry.to_string_lossy().into_owned(),
                 },
             )]
@@ -13011,7 +13011,7 @@ fn compiled_package_union_metadata_is_checked_before_link() {
                         revision: None,
                         registry_identity: None,
                         signing_key_id: None,
-                        hash: format!("sha256:{hash}"),
+                        hash,
                         package_root: "src/package.zrk".into(),
                     },
                 )]

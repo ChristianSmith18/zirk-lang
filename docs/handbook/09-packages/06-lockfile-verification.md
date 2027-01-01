@@ -12,6 +12,12 @@ IR, or decorator provenance. Canonical serialization keeps diffs deterministic.
 A project move does not rewrite dependency identity, but it invalidates the
 separate location-bound permission approval.
 
+The hash of a dependency compiled from its sources starts with `sha256-v2:` and
+covers its `.zkinit`, its `project.root`, and every `.zrk` file in its source roots. A
+package can import only files that the hash covers. An earlier `zirk.lock`, whose
+hashes of sources start with `sha256:`, is refused until `zirk install` rewrites
+it; permissions for a project with such dependencies are then asked for again.
+
 A source dependency (Git, path, or workspace) is compiled from its sources,
 including a generator it provides. Precompiled files in its tree are ignored.
 Only a package the package manager materialized from a `.zpkg` is built from
