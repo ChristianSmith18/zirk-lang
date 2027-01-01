@@ -26,6 +26,45 @@ pub(crate) struct BodyMemory {
     longest_wait: Duration,
 }
 
+/// [`DEFAULT_BYTES`], or a quarter of the memory of a container that has less
+/// than four times that: a body is copied once to reach the program, and what it
+/// leaves is not collected at once.
+fn usual_bytes() -> usize {
+    static USUAL: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *USUAL.get_or_init(|| {
+        let read = |path| std::fs::read_to_string(path).ok();
+        let memory = if cfg!(target_os = "linux") {
+            least_memory(
+                [
+                    "/sys/fs/cgroup/memory.max",
+                    "/sys/fs/cgroup/memory/memory.limit_in_bytes",
+                ]
+                .map(read),
+                read("/proc/meminfo"),
+            )
+        } else {
+            None
+        };
+        memory.map_or(DEFAULT_BYTES, |memory| (memory / 4).min(DEFAULT_BYTES))
+    })
+}
+
+/// The least of the limits of the container, which can be `max`, and of the
+/// memory of the machine.
+fn least_memory(limits: [Option<String>; 2], machine: Option<String>) -> Option<usize> {
+    let machine = machine.and_then(|text| {
+        let line = text
+            .lines()
+            .find_map(|line| line.strip_prefix("MemTotal:"))?;
+        let kib: usize = line.trim().strip_suffix("kB")?.trim().parse().ok()?;
+        kib.checked_mul(1024)
+    });
+    (limits.iter().flatten())
+        .filter_map(|limit| limit.trim().parse().ok())
+        .chain(machine)
+        .min()
+}
+
 impl BodyMemory {
     pub(crate) fn new(limits: &ServerLimits) -> Arc<Self> {
         Self::waiting_up_to(limits, LONGEST_WAIT)
@@ -33,7 +72,11 @@ impl BodyMemory {
 
     fn waiting_up_to(limits: &ServerLimits, longest_wait: Duration) -> Arc<Self> {
         // The largest body that is allowed has to fit.
-        let bytes = limits.body_memory.max(limits.body_bytes);
+        let chosen = match limits.body_memory {
+            DEFAULT_BYTES => usual_bytes(),
+            chosen => chosen,
+        };
+        let bytes = chosen.max(limits.body_bytes);
         let bytes = bytes.min(Semaphore::MAX_PERMITS);
         Arc::new(Self {
             room: Arc::new(Semaphore::new(bytes)),
@@ -128,6 +171,25 @@ mod tests {
     use super::*;
 
     const MIB: usize = 1024 * 1024;
+
+    #[test]
+    fn the_least_limit_is_the_memory_of_a_container() {
+        let text = |text: &str| Some(text.to_owned());
+        let machine = || text("MemFree:  1 kB\nMemTotal:    2048 kB\n");
+        assert_eq!(
+            least_memory([text("1048576\n"), None], machine()),
+            Some(MIB)
+        );
+        assert_eq!(
+            least_memory([text("max\n"), None], machine()),
+            Some(2 * MIB)
+        );
+        assert_eq!(
+            least_memory([None, text("9223372036854771712\n")], machine()),
+            Some(2 * MIB)
+        );
+        assert_eq!(least_memory([None, None], None), None);
+    }
 
     fn limits() -> ServerLimits {
         ServerLimits {
