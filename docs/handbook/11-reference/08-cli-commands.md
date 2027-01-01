@@ -26,8 +26,11 @@ again each time one of its files is saved. It is available on macOS and Linux.
 
 - A program that does not build shows its errors, and the previous version keeps
   running.
-- Before a new version starts, the previous one receives the signal of a request
-  to end and has five seconds to finish. What it held in memory is lost.
+- On macOS, an HTTP server can receive a change while it runs, and keeps what it
+  holds in memory. The next section says which changes.
+- Any other change starts the program again. The previous one receives the signal
+  of a request to end and has five seconds to finish. What it held in memory is
+  lost.
 - If the program ends by itself, the command waits for the next change.
 - Permissions are those of `zirk run`, and are asked for in the same way.
 - Saving a change that only touches comments and moves nothing builds nothing.
@@ -35,8 +38,27 @@ again each time one of its files is saved. It is available on macOS and Linux.
   `zirk build --release`.
 
 Changing the inside of a function is the fastest case, because the rest of the
-program is kept from the previous build. `--json` and `--color=CHOICE` are the
-only options. Ctrl-C ends the program and the command.
+program is kept from the previous build. The options are `--restart`, `--json`
+and `--color=CHOICE`. Ctrl-C ends the program and the command.
+
+### Changes that a server receives while it runs
+
+`zirk watch` replaces the code of a function when that function only runs to
+answer requests, such as the body of a handler or of a method it calls. The next
+call runs the new code, and a call in progress finishes with the code it
+started with. Objects and connections stay as they are.
+
+The server starts again, and the command says why, when the change would do
+nothing or would not fit what is in memory:
+
+- a function that also ran before the server answered, such as the constructor
+  of a service or the function that registers the routes;
+- a field, a type, a global, a signature, or a closure;
+- a middleware, or a handler written as a function inside another one;
+- the permissions of the project.
+
+Use `--restart` to start the server again on every change, for example when
+what it holds in memory was made by the code you are correcting.
 
 ## Query commands: `info` and `api`
 

@@ -17,6 +17,7 @@
 
 mod alloc;
 mod c_abi;
+mod doors;
 mod emit;
 mod frames;
 mod live_roots;
@@ -30,7 +31,7 @@ mod scan;
 mod shared_frames;
 
 pub use emit::{emit, emit_with_sources};
-pub use parts::{Object, Parts};
+pub use parts::{FunctionCode, Object, Parts, Summary};
 pub use runtime::symbols;
 
 use inkwell::OptimizationLevel;

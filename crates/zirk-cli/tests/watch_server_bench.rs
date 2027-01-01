@@ -23,15 +23,15 @@
 
 #![cfg(all(feature = "backend", unix))]
 
-use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+#[path = "support/server.rs"]
+mod server;
+
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use zirk_runtime_core::permission_grant::{
-    PermissionScopes, ResourceScopes, SignedPermissionGrant,
-};
+use server::{allow_listening, ask};
 
 const PATIENCE: Duration = Duration::from_secs(60);
 
@@ -124,7 +124,9 @@ fn save_to_answer() {
         originals: Vec::new(),
         home,
     };
-    allow_listening(&project, &session.home, address);
+    // The framework may be the one that listens.
+    let requesters = setting("ZIRK_WATCH_REQUESTERS", "local");
+    allow_listening(&project, &session.home, address, &requesters);
     session.replace(
         &project.join("src/main.zrk"),
         &required("ZIRK_WATCH_PORT"),
@@ -177,55 +179,4 @@ fn until(mut done: impl FnMut() -> bool) {
         assert!(start.elapsed() < PATIENCE, "the server did not answer");
         std::thread::sleep(Duration::from_millis(1));
     }
-}
-
-fn ask(address: SocketAddr, request: &str) -> Option<String> {
-    let mut stream = TcpStream::connect_timeout(&address, Duration::from_millis(100)).ok()?;
-    stream.set_read_timeout(Some(Duration::from_secs(2))).ok()?;
-    stream.write_all(request.as_bytes()).ok()?;
-    let mut answer = String::new();
-    stream.read_to_string(&mut answer).ok()?;
-    // A server that is ending may close the connection without an answer.
-    (!answer.is_empty()).then_some(answer)
-}
-
-fn allow_listening(project: &Path, home: &Path, address: SocketAddr) {
-    use std::os::unix::fs::PermissionsExt;
-
-    let runtime = zirk_cli::approvals::runtime_environment_for_path(project)
-        .expect("the project")
-        .expect("a project with a manifest");
-    let security = home.join(".local/share/zirk/security");
-    let approvals = security.join("approvals");
-    std::fs::create_dir_all(&approvals).expect("create");
-    let key = [0x5a; 32];
-    let key_file = security.join("permissions.key");
-    std::fs::write(&key_file, key).expect("write");
-    std::fs::set_permissions(&key_file, std::fs::Permissions::from_mode(0o600)).expect("protect");
-    let listen = ResourceScopes {
-        network_listen: [address.to_string()].into(),
-        ..Default::default()
-    };
-    // The framework may be the one that listens.
-    let requesters = setting("ZIRK_WATCH_REQUESTERS", "local");
-    let scopes = PermissionScopes {
-        requesters: requesters
-            .split(',')
-            .map(|requester| (requester.to_owned(), listen.clone()))
-            .collect(),
-        ..Default::default()
-    };
-    let project = &runtime["ZIRK_RUNTIME_PROJECT_ID"];
-    let grant = SignedPermissionGrant::sign(
-        project.clone(),
-        runtime["ZIRK_RUNTIME_MANIFEST_DIGEST"].clone(),
-        scopes,
-        &key,
-    )
-    .expect("sign");
-    std::fs::write(
-        approvals.join(format!("{project}.json")),
-        grant.encode().expect("encode"),
-    )
-    .expect("write");
 }

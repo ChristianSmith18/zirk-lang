@@ -40,7 +40,7 @@ mod places;
 mod tables;
 
 use tables::Tables;
-pub(crate) use tables::{Share, Uses, raiser};
+pub(crate) use tables::{Share, Uses, raiser, symbol};
 
 /// How much more often an index check holds than not. Enough to lay that side
 /// out as the straight path; a far larger ratio also makes the register
@@ -345,7 +345,7 @@ pub(crate) fn emit_share<'ctx>(
     let tables = Tables::for_share(context, &llvm, module, share);
     let nothing_passed = HashMap::new();
     let mut uses = Vec::with_capacity(share.functions.len());
-    for &index in share.functions {
+    for (position, &index) in share.functions.iter().enumerate() {
         let function = &module.functions[index];
         let emitter = function_emitter(
             context,
@@ -359,7 +359,11 @@ pub(crate) fn emit_share<'ctx>(
         );
         let declared = tables.function(&function.name);
         tables.take_uses();
-        emitter.emit(function, declared);
+        let code = match share.doors {
+            Some(hashes) => crate::doors::code_behind(context, &llvm, declared, hashes[position]),
+            None => declared,
+        };
+        emitter.emit(function, code);
         uses.push(tables.take_uses());
     }
     if let Some(types) = share.shared {
@@ -1709,7 +1713,7 @@ fn keep_out_of_line<'ctx>(context: &'ctx Context, function: FunctionValue<'ctx>)
 /// (`concurrent-blocks-and-timers`, ADR-017's stackful model). Without a
 /// `uwtable` the unwinder hits generated frames it cannot cross and the
 /// process aborts with "panic in a function that cannot unwind".
-fn set_uwtable<'ctx>(context: &'ctx Context, function: FunctionValue<'ctx>) {
+pub(crate) fn set_uwtable<'ctx>(context: &'ctx Context, function: FunctionValue<'ctx>) {
     let kind = inkwell::attributes::Attribute::get_named_enum_kind_id("uwtable");
     if kind != 0 {
         function.add_attribute(
