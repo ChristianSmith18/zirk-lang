@@ -14127,8 +14127,10 @@ fn in_every_loop(body: &str, after: &str) -> Vec<String> {
         format!(
             "class P {{ construct() {{}} hi(): Void {{}} }}
              class Bad implements Throwable {{ message(): String {{ return \"b\"; }} code(): String {{ return \"B\"; }} cause(): Error? {{ return null; }} stack_trace(): StackTrace {{ return StackTrace(); }} }}
+             class Other {{ construct() {{}} take(n: Int32): Void {{}} }}
              fn go(): Boolean {{ return true; }}
-             fn f(given: P?, y: P, start: Int32 | String): Void throws Bad {{
+             fn maybe(): Int32? {{ return null; }}
+             fn f(given: P?, y: P, start: Int32 | String, other: Other?): Void throws Bad {{
                  mut x: P? = given;
                  mut v: Int32 | String = start;
                  {}
@@ -14193,6 +14195,36 @@ fn what_holds_after_a_loop_holds_on_every_way_out_of_it() {
     let source = in_every_loop("if x == null { x = y; continue; } x.hi(); break;", "");
     let source = source[2].replace(" if go() { break; } }", " }\n x.hi();");
     accepted(&source);
+}
+
+#[test]
+fn what_one_branch_of_a_value_learns_does_not_hold_in_the_others() {
+    for guard in ["break;", "continue;", "return;", "throw Bad();"] {
+        for body in [
+            "mut n = if go() { if x == null { GUARD } 1 } else { x.hi(); 2 };",
+            "mut n = if go() { if x == null { GUARD } 1 } else { 2 }; x.hi();",
+            "mut n = if go() { 1 } else { if x == null { GUARD } 2 }; x.hi();",
+            "mut n = go() ? (if go() { if x == null { GUARD } 1 } else { 1 }) : 2; x.hi();",
+            "mut n = maybe() ?? (match go() { _ => { if x == null { GUARD } 1 }, }); x.hi();",
+            "mut b = go() && (match go() { _ => { if x == null { GUARD } true }, }); x.hi();",
+            "other?.take(match go() { _ => { if x == null { GUARD } 1 }, }); x.hi();",
+        ] {
+            for source in in_every_loop(&body.replace("GUARD", guard), "") {
+                let output = rejected(&source);
+                assert!(output.contains("may be absent"), "{source}: {output}");
+            }
+        }
+    }
+    // Both branches learned it, or the other one does not get there.
+    for body in [
+        "mut n = if go() { if x == null { break; } 1 } else { if x == null { continue; } 2 }; x.hi();",
+        "if x != null { mut n = if go() { 1 } else { 2 }; x.hi(); }",
+        "if x != null { mut n = go() ? 1 : 2; mut m = maybe() ?? 1; other?.take(1); x.hi(); }",
+    ] {
+        for source in in_every_loop(body, "") {
+            accepted(&source);
+        }
+    }
 }
 
 #[test]

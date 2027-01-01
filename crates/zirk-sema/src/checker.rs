@@ -1623,6 +1623,15 @@ fn is_standard_io_source(file: &zirk_diagnostics::SourceFile) -> bool {
         .is_some_and(|identity| identity.package == "std.io")
 }
 
+/// Whether `callee` is a member after a `?.`, which may not be reached.
+fn is_reached_safely(callee: &Expr) -> bool {
+    match callee {
+        Expr::Field(field) => field.safe || is_reached_safely(&field.object),
+        Expr::Call(call) => is_reached_safely(&call.callee),
+        _ => false,
+    }
+}
+
 fn is_borrowed_scalar_value(ty: Type) -> bool {
     !ty.is_unknown()
         && matches!(
@@ -26955,6 +26964,24 @@ impl<'a> Checker<'a> {
         self.flow_state.set_dead(dead);
     }
 
+    /// [`Self::join_flow_states`] for the branches of a value, each with
+    /// whether it never produces one.
+    fn join_value_flows(&mut self, base: &FlowState, flows: [(FlowState, bool); 2], span: Span) {
+        let all = flows.iter().all(|(_, never)| *never);
+        let flows: Vec<FlowState> = (flows.into_iter())
+            .filter(|(_, never)| all || !never)
+            .map(|(flow, _)| flow)
+            .collect();
+        self.join_flow_states(base, &flows, span);
+    }
+
+    /// Joins what holds now with what held before something that may not have
+    /// run.
+    fn join_skipped_flow(&mut self, skipped: FlowState, span: Span) {
+        let ran = self.flow_state.checkpoint();
+        self.join_flow_states(&skipped, &[skipped.clone(), ran], span);
+    }
+
     fn condition_literal_type(&mut self, expression: &Expr) -> Option<Type> {
         if matches!(expression, Expr::Null(_)) {
             return Some(Type::of(Base::Null));
@@ -29756,14 +29783,15 @@ impl<'a> Checker<'a> {
         if let Some(target) = type_test_target {
             self.type_test_targets.insert(expr.span, target);
         }
-        let logical_flow =
-            matches!(expr.op, BinaryOp::And | BinaryOp::Or).then(|| self.flow_state.checkpoint());
-        if logical_flow.is_some() {
+        // The right side of these may not run.
+        let skipped = matches!(expr.op, BinaryOp::And | BinaryOp::Or | BinaryOp::Coalesce)
+            .then(|| self.flow_state.checkpoint());
+        if matches!(expr.op, BinaryOp::And | BinaryOp::Or) {
             self.apply_condition_refinement(&expr.left, expr.op == BinaryOp::And);
         }
         let right = type_test_target.unwrap_or_else(|| self.check_expr(&expr.right));
-        if let Some(checkpoint) = logical_flow {
-            self.flow_state.restore(checkpoint);
+        if let Some(skipped) = skipped {
+            self.join_skipped_flow(skipped, expr.span);
         }
 
         if operand_expected.is_none()
@@ -31965,6 +31993,7 @@ impl<'a> Checker<'a> {
         self.expect_boolean(condition, stmt.condition.span(), "the condition of an `if`");
 
         let incoming = self.scopes.move_snapshot();
+        let incoming_flow = self.flow_state.checkpoint();
         self.preserve_block_value_result(&stmt.then_branch);
         let saved_expected = self.expected_type;
         self.expected_type = expected.filter(|ty| self.result_type_arguments(*ty).is_some());
@@ -31972,7 +32001,9 @@ impl<'a> Checker<'a> {
         self.expected_type = saved_expected;
         let then_exit = self.branch_exit(then_type.base == Base::Never);
         let then_moves = self.scopes.move_snapshot();
+        let then_flow = self.flow_state.checkpoint();
         self.scopes.restore_moves(&incoming);
+        self.flow_state.restore(incoming_flow.clone());
 
         let (else_type, else_moves) = match &stmt.else_branch {
             Some(ElseBranch::Block(b)) => {
@@ -31997,12 +32028,23 @@ impl<'a> Checker<'a> {
                     Some("add `else { ... }`, or use the `if` as a statement".into()),
                 );
                 self.scopes.join_moves(&[then_moves, incoming]);
+                self.join_flow_states(
+                    &incoming_flow,
+                    &[then_flow, incoming_flow.clone()],
+                    stmt.span,
+                );
                 return Type::UNKNOWN;
             }
         };
 
         let else_exit = self.branch_exit(else_type.base == Base::Never);
         self.join_branch_moves(&[(then_moves, then_exit), (else_moves, else_exit)]);
+        let else_flow = self.flow_state.checkpoint();
+        let flows = [
+            (then_flow, then_type.base == Base::Never),
+            (else_flow, else_type.base == Base::Never),
+        ];
+        self.join_value_flows(&incoming_flow, flows, stmt.span);
 
         match then_type.unify(else_type) {
             Some(ty) => {
@@ -32096,14 +32138,23 @@ impl<'a> Checker<'a> {
         );
 
         let incoming = self.scopes.move_snapshot();
+        let incoming_flow = self.flow_state.checkpoint();
         self.preserve_result_exprs.insert(expr.when_true.span());
         self.preserve_result_exprs.insert(expr.when_false.span());
         let when_true = self.check_expr(&expr.when_true);
         let true_moves = self.scopes.move_snapshot();
+        let true_flow = self.flow_state.checkpoint();
         self.scopes.restore_moves(&incoming);
+        self.flow_state.restore(incoming_flow.clone());
         let when_false = self.check_expr(&expr.when_false);
         let false_moves = self.scopes.move_snapshot();
         self.scopes.join_moves(&[true_moves, false_moves]);
+        let false_flow = self.flow_state.checkpoint();
+        let flows = [
+            (true_flow, when_true.base == Base::Never),
+            (false_flow, when_false.base == Base::Never),
+        ];
+        self.join_value_flows(&incoming_flow, flows, expr.op_span);
 
         if let Some(shared) = self.shared_closure_type(when_true, when_false) {
             return shared;
@@ -32303,10 +32354,14 @@ impl<'a> Checker<'a> {
         let mut error_type = Type::UNKNOWN;
         let mut first_error = true;
 
+        // The `error` branch can follow any of them, or the body, when a
+        // resource does not close.
+        let mut failed_flows = Vec::new();
         for acquisition in &expr.acquisitions {
             self.preserve_result_exprs.insert(acquisition.expr.span());
             let scrutinee = self.check_expr(&acquisition.expr);
             self.check_resource_match_scrutinee(&acquisition.binding, scrutinee);
+            failed_flows.push(self.flow_state.checkpoint());
 
             if let Type {
                 nullable: false,
@@ -32354,16 +32409,25 @@ impl<'a> Checker<'a> {
             });
         }
 
-        if let Some(body) = &expr.body {
-            match body.as_ref() {
-                ArmBody::Expr(e) => {
-                    self.check_expr(e);
-                }
-                ArmBody::Block(b) => {
-                    self.check_block(b);
-                }
+        let incoming_flow = self.flow_state.checkpoint();
+        self.tries.push(loop_flow::TryFrame::new(&self.flow_state));
+        let body_returns = match expr.body.as_deref() {
+            Some(ArmBody::Expr(e)) => self.check_expr(e).base == Base::Never,
+            Some(ArmBody::Block(b)) => self.check_block(b),
+            None => false,
+        };
+        let body_flow = self.flow_state.checkpoint();
+        let ran = self.tries.pop().expect("the frame pushed above");
+        failed_flows.push(body_flow.clone());
+        for state in &mut failed_flows {
+            state.set_dead(false);
+            for path in ran.broken() {
+                state.invalidate(path);
+                state.record_write(path.clone(), None);
             }
         }
+        self.join_flow_states(&incoming_flow, &failed_flows, expr.span);
+        let mut error_returns = false;
 
         if let Some(error) = &expr.error {
             // This branch binds its pattern without testing it.
@@ -32387,15 +32451,14 @@ impl<'a> Checker<'a> {
             for binding in bindings {
                 self.declare_local(binding);
             }
-            match &error.body {
-                ArmBody::Expr(e) => {
-                    self.check_expr(e);
-                }
-                ArmBody::Block(b) => {
-                    self.check_block(b);
-                }
-            }
+            error_returns = match &error.body {
+                ArmBody::Expr(e) => self.check_expr(e).base == Base::Never,
+                ArmBody::Block(b) => self.check_block(b),
+            };
         }
+        let error_flow = self.flow_state.checkpoint();
+        let flows = [(body_flow, body_returns), (error_flow, error_returns)];
+        self.join_value_flows(&incoming_flow, flows, expr.span);
 
         self.scopes.pop();
 
@@ -41948,7 +42011,12 @@ impl<'a> Checker<'a> {
             .is_some_and(|argument| argument.span.end <= expr.callee.span().start)
             .then(|| (expr.span, expr.callee.span()));
         let enclosing = std::mem::replace(&mut self.piped_call, piped);
+        // The arguments of `a?.b(...)` may not run.
+        let skipped = is_reached_safely(&expr.callee).then(|| self.flow_state.checkpoint());
         let ty = self.check_written_call(expr, expected);
+        if let Some(skipped) = skipped {
+            self.join_skipped_flow(skipped, expr.span);
+        }
         self.piped_call = enclosing;
         // A call rejected before it reached its receiver leaves nothing behind.
         if let Expr::Field(field) = &*expr.callee {
