@@ -1751,9 +1751,11 @@ has to begin with HTTP/2 by itself, which is called prior knowledge: it is how
 Google Cloud Run sends requests to a container that asks for HTTP/2. The
 `Upgrade: h2c` header of HTTP/1.1 is ignored.
 
-The bodies that one HTTP/2 connection is sending hold at most 32 MiB together.
-The next ones wait for room, and past 14 waiting, the server refuses the request
-with `REFUSED_STREAM`, which tells the client that it may send it again.
+The bodies over 256 KiB of one HTTP/2 connection hold at most 32 MiB together,
+until their handlers end. The next ones wait for room, and past 14 waiting, the
+server refuses the request with `REFUSED_STREAM`, which tells the client that it
+may send it again. A body that does not say its length counts as the largest one
+allowed while it arrives.
 
 An HTTP/1.1 connection closes after a response when:
 

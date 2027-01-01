@@ -344,38 +344,112 @@ fn a_quiet_connection_gives_its_place_to_another() {
     assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
 }
 
+/// Uploads `body` and returns the answer.
+async fn upload(client: Client, length: bool, body: Bytes) -> Result<(u16, Vec<u8>), h2::Error> {
+    let mut request = Request::post("http://localhost/upload");
+    if length {
+        request = request.header("content-length", body.len());
+    }
+    let (response, mut stream) =
+        (client.ready().await?).send_request(request.body(()).unwrap(), false)?;
+    let mut left = body;
+    while !left.is_empty() {
+        stream.reserve_capacity(left.len());
+        let room = std::future::poll_fn(|context| stream.poll_capacity(context)).await;
+        let Some(Ok(room)) = room else { break };
+        let piece = left.split_to(room.min(left.len()));
+        stream.send_data(piece, left.is_empty())?;
+    }
+    answer(response).await
+}
+
+fn measure(request: HttpRequestValues) -> HttpResponseValues {
+    crate::executor::sleep(20_000_000);
+    simple_response(200, request.body.len().to_string().as_bytes())
+}
+
 #[test]
 fn bodies_past_the_share_of_the_connection_take_turns() {
-    const SIZE: usize = 12 * 1024 * 1024;
-    let handler = |request: HttpRequestValues| {
-        simple_response(200, request.body.len().to_string().as_bytes())
-    };
-    let (served, ()) = serve(limits(), handler, async |address, _| {
+    const LARGE: usize = 12 * 1024 * 1024;
+    const SMALL: usize = 100 * 1024;
+    let (served, ()) = serve(limits(), measure, async |address, _| {
         let (client, _connection) = connect(address).await;
-        let mut pending = Vec::new();
-        for _ in 0..6 {
-            let client = client.clone();
-            pending.push(tokio::spawn(async move {
-                let request = Request::post("http://localhost/upload").body(()).unwrap();
-                let (response, mut body) = (client.ready().await.unwrap())
-                    .send_request(request, false)
-                    .unwrap();
-                let mut left = Bytes::from(vec![b'x'; SIZE]);
-                while !left.is_empty() {
-                    body.reserve_capacity(left.len());
-                    let room = std::future::poll_fn(|context| body.poll_capacity(context)).await;
-                    let piece = left.split_to(room.unwrap().unwrap().min(left.len()));
-                    body.send_data(piece, left.is_empty()).unwrap();
+        get(&client, "/first").await.unwrap();
+        for (count, size) in [(6, LARGE), (90, SMALL)] {
+            for length in [true, false] {
+                let body = Bytes::from(vec![b'x'; size]);
+                let uploads: Vec<_> = (0..count)
+                    .map(|_| tokio::spawn(upload(client.clone(), length, body.clone())))
+                    .collect();
+                for task in uploads {
+                    let answered = task.await.unwrap().unwrap();
+                    assert_eq!(answered, (200, size.to_string().into_bytes()));
                 }
-                answer(response).await.unwrap()
-            }));
-        }
-        for task in pending {
-            let answered = task.await.unwrap();
-            assert_eq!(answered, (200, SIZE.to_string().into_bytes()));
+            }
         }
     });
-    assert_eq!(served.unwrap(), 6);
+    assert_eq!(served.unwrap(), 193);
+}
+
+#[test]
+fn a_client_that_ignores_the_end_of_the_connection_is_refused() {
+    let bounds = Limits {
+        max_connections: 2,
+        ..limits()
+    };
+    let (served, refused) = serve(bounds, echo, async |address, _| {
+        let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let frame = |kind: u8, flags: u8, stream: u32, payload: &[u8]| {
+            let mut bytes = (payload.len() as u32).to_be_bytes()[1..].to_vec();
+            bytes.extend([kind, flags]);
+            bytes.extend(stream.to_be_bytes());
+            bytes.extend(payload);
+            bytes
+        };
+        let mut opening = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+        opening.extend(frame(4, 0, 0, &[]));
+        stream.write_all(&opening).await.unwrap();
+        // Never answers a ping, so the server cannot tell it what was last.
+        let mut block = vec![0x82, 0x86, 0x84, 0x01, 9];
+        block.extend(b"localhost");
+        let (mut received, mut refused) = (Vec::new(), 0);
+        for index in 0..1_300u32 {
+            let request = frame(1, 5, index * 2 + 1, &block);
+            if stream.write_all(&request).await.is_err() {
+                break;
+            }
+            let id = index * 2 + 1;
+            // Until this one is answered or refused.
+            'answered: loop {
+                while received.len() >= 9 {
+                    let head: [u8; 9] = received[..9].try_into().unwrap();
+                    let length = u32::from_be_bytes([0, head[0], head[1], head[2]]) as usize;
+                    if received.len() < 9 + length {
+                        break;
+                    }
+                    received.drain(..9 + length);
+                    let of = u32::from_be_bytes(head[5..].try_into().unwrap());
+                    if of == id && head[3] == 3 {
+                        refused += 1;
+                        break 'answered;
+                    }
+                    if of == id && head[4] & 1 == 1 {
+                        break 'answered;
+                    }
+                }
+                let mut piece = [0; 4096];
+                match stream.read(&mut piece).await {
+                    Ok(count) if count > 0 => received.extend_from_slice(&piece[..count]),
+                    _ => return refused,
+                }
+            }
+        }
+        refused
+    });
+    let served = served.unwrap();
+    assert!((1_000..=1_100).contains(&served), "{served} were served");
+    assert!(refused > 0);
 }
 
 #[test]

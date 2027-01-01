@@ -6781,6 +6781,7 @@ fn serve_http2_offloaded(
                     transfer_timeout,
                     &limits,
                     &LastServer::default(),
+                    None,
                 )
                 .await
                 {
@@ -7009,6 +7010,7 @@ fn serve_http2_many_offloaded(
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel();
     let shutdown_tx: Http2ShutdownSignal = Arc::new(std::sync::Mutex::new(Some(shutdown_tx)));
     let admitted = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let last_admitted = Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX));
     // Fired when the first request's headers arrive.
     let (headers_tx, headers_rx) = tokio::sync::oneshot::channel();
     let headers_tx: Http2ShutdownSignal = Arc::new(std::sync::Mutex::new(Some(headers_tx)));
@@ -7024,7 +7026,8 @@ fn serve_http2_many_offloaded(
             let admitted = Arc::clone(&admitted);
             let last_server = Arc::clone(&last_server);
             let headers_tx = Arc::clone(&headers_tx);
-            let bodies = Arc::clone(&bodies);
+            let last_admitted = Arc::clone(&last_admitted);
+            let mut room = Http2BodyRoom::new(&bodies);
             let reuse = reuse_for_service.clone();
             let stream = admissions.admit();
             let tracked = |response: Response<_>| {
@@ -7036,19 +7039,33 @@ fn serve_http2_many_offloaded(
                 if let Some(reuse) = &reuse {
                     let taken = sequence == 0 || reuse.admit();
                     if reuse.is_over(sequence + 1) {
+                        // What a client sends before it hears about it is
+                        // answered, and a client that does not listen is not.
+                        last_admitted.fetch_min(
+                            sequence + u64::from(most_streams),
+                            std::sync::atomic::Ordering::AcqRel,
+                        );
                         signal_http2_shutdown_after_final_request(&shutdown_tx, 0, 1);
                     }
-                    if !taken {
+                    let late = sequence > last_admitted.load(std::sync::atomic::Ordering::Acquire);
+                    if taken && late {
+                        reuse.budget.refund();
+                    }
+                    if !taken || late {
                         // Tells the client that nothing was done with it, so
                         // that it can send it again over another connection.
                         return Err(h2::Error::from(h2::Reason::REFUSED_STREAM));
                     }
                 }
-                // Held until the handler has answered.
-                let Some(_share) = bodies.hold(&request, &limits, transfer_timeout).await else {
+                // The time to send the body begins when there is room for it.
+                let announced = room.prepare(&request, &limits);
+                if !matches!(
+                    tokio::time::timeout(transfer_timeout, announced).await,
+                    Ok(true)
+                ) {
                     signal_http2_shutdown_after_final_request(&shutdown_tx, sequence, max_requests);
                     return Err(h2::Error::from(h2::Reason::REFUSED_STREAM));
-                };
+                }
                 let response = async {
                     if reuse.is_none() && sequence >= max_requests {
                         return to_hyper_response(simple_response(
@@ -7063,6 +7080,7 @@ fn serve_http2_many_offloaded(
                         transfer_timeout,
                         &limits,
                         &last_server,
+                        Some(&mut room),
                     )
                     .await
                     {
@@ -7110,7 +7128,7 @@ fn serve_http2_many_offloaded(
                             response_tx,
                             Arc::clone(&request_cancellation),
                             Arc::clone(&expired),
-                            place,
+                            (place, room.held.take()),
                         ))
                         .await
                         .is_err()
@@ -7140,7 +7158,11 @@ fn serve_http2_many_offloaded(
                             .unwrap_or_else(|_| simple_response(500, b"response encoding failed")),
                     )
                 };
-                Ok(tracked(response.await))
+                let response = response.await;
+                if room.refused {
+                    return Err(h2::Error::from(h2::Reason::REFUSED_STREAM));
+                }
+                Ok(tracked(response))
             }
         });
         let mut builder =
@@ -7221,7 +7243,7 @@ fn serve_http2_many_offloaded(
 
     let mut active_tasks = ServerHandlerTasks::default();
     let handler_failure = Arc::new(std::sync::Mutex::new(None));
-    while let Some((request, response_tx, cancellation, expired, place)) =
+    while let Some((request, response_tx, cancellation, expired, places)) =
         crate::network_future::block_on_current(request_rx.recv()).map_err(map_network_future)?
     {
         active_tasks.make_room(most_streams as usize)?;
@@ -7238,7 +7260,8 @@ fn serve_http2_many_offloaded(
         };
         // Without room for another task, the request is answered with a 500.
         let Ok(task) = crate::executor::try_spawn(move || {
-            let _place = place;
+            // The body, and one of the tasks, are its own until it ends.
+            let _places = places;
             let outcome = dispatch.respond(request, handler, HandlerDeadline::Watchdog);
             let error = if expired.load(std::sync::atomic::Ordering::Acquire) {
                 Some(HttpRuntimeError::Timeout)
@@ -7350,9 +7373,12 @@ where
 /// count on this many before the server tells them.
 const HTTP2_KEPT_STREAMS: u32 = 100;
 const HTTP2_STREAM_WINDOW_BYTES: u32 = 1024 * 1024;
-/// What the request bodies of one HTTP/2 connection may hold at the same time.
+/// What the larger request bodies of one HTTP/2 connection may hold at the same
+/// time.
 const HTTP2_CONNECTION_BODY_BYTES: usize = 2 * MAX_HTTP_BUFFERED_BODY_BYTES;
-/// Bodies of one connection that may wait for room.
+/// What a request may hold without taking any of it.
+const HTTP2_FREE_BODY_BYTES: usize = 256 * 1024;
+/// Bodies of one connection that may wait for room before they have arrived.
 const HTTP2_WAITING_BODIES: usize = 14;
 
 /// The room for the request bodies of one HTTP/2 connection.
@@ -7370,34 +7396,90 @@ impl Default for Http2Bodies {
     }
 }
 
-impl Http2Bodies {
-    /// Takes room for the whole body of a request, decoded, before any of it is
-    /// read: two that had read a part could wait for each other. `None` when
-    /// there is none and too many wait, or for too long.
-    async fn hold(
-        &self,
+/// What one request has of [`Http2Bodies`]. A request takes all that it may
+/// need at once, and never more while it has some: two that did could wait for
+/// each other.
+struct Http2BodyRoom {
+    bodies: Arc<Http2Bodies>,
+    held: Option<tokio::sync::OwnedSemaphorePermit>,
+    /// Too many others were waiting.
+    refused: bool,
+}
+
+impl Http2BodyRoom {
+    fn new(bodies: &Arc<Http2Bodies>) -> Self {
+        Self {
+            bodies: Arc::clone(bodies),
+            held: None,
+            refused: false,
+        }
+    }
+
+    /// Takes the room that the headers of a request tell. `false` when too many
+    /// others wait.
+    async fn prepare(
+        &mut self,
         request: &Request<hyper::body::Incoming>,
         limits: &ServerLimits,
-        patience: Duration,
-    ) -> Option<Option<tokio::sync::OwnedSemaphorePermit>> {
-        if request.body().is_end_stream() {
-            return Some(None);
+    ) -> bool {
+        let length = (request.body().size_hint().exact())
+            .map_or(0, |length| usize::try_from(length).unwrap_or(usize::MAX));
+        if length <= HTTP2_FREE_BODY_BYTES {
+            return true;
         }
         let coded = (request.headers()).contains_key(hyper::header::CONTENT_ENCODING);
-        let length = (request.body().size_hint().exact())
-            .filter(|_| !coded)
-            .and_then(|length| usize::try_from(length).ok())
-            .unwrap_or(limits.body_bytes);
-        let bytes = length
-            .min(limits.body_bytes)
-            .min(HTTP2_CONNECTION_BODY_BYTES) as u32;
-        if let Ok(held) = Arc::clone(&self.bytes).try_acquire_many_owned(bytes) {
-            return Some(Some(held));
+        self.take(if coded { usize::MAX } else { length }, limits)
+            .await
+    }
+
+    /// A body of unknown length has `received` bytes.
+    async fn grow(
+        &mut self,
+        received: usize,
+        limits: &ServerLimits,
+    ) -> Result<(), HttpRuntimeError> {
+        if received <= HTTP2_FREE_BODY_BYTES
+            || self.held.is_some()
+            || self.take(usize::MAX, limits).await
+        {
+            return Ok(());
         }
-        let _waiting = self.waiting.try_acquire().ok()?;
-        let held = Arc::clone(&self.bytes).acquire_many_owned(bytes);
-        let held = tokio::time::timeout(patience, held).await.ok()?.ok()?;
-        Some(Some(held))
+        self.refused = true;
+        Err(HttpRuntimeError::Cancelled)
+    }
+
+    async fn take(&mut self, bytes: usize, limits: &ServerLimits) -> bool {
+        let bytes = bytes.min(limits.body_bytes) as u32;
+        let room = &self.bodies.bytes;
+        self.held = match Arc::clone(room).try_acquire_many_owned(bytes) {
+            Ok(held) => Some(held),
+            Err(_) => {
+                let Ok(_waiting) = self.bodies.waiting.try_acquire() else {
+                    return false;
+                };
+                Arc::clone(room).acquire_many_owned(bytes).await.ok()
+            }
+        };
+        true
+    }
+
+    /// The whole body is here, and may become larger when it is decoded.
+    async fn decoding(&mut self, limits: &ServerLimits) {
+        if self.held.is_none() {
+            let room = Arc::clone(&self.bodies.bytes);
+            let held = room.acquire_many_owned(limits.body_bytes as u32);
+            self.held = held.await.ok();
+        }
+    }
+
+    /// Keeps what a body of `length` needs, and gives back the rest.
+    fn settle(&mut self, length: usize) {
+        if let Some(mut held) = self.held.take()
+            && length > HTTP2_FREE_BODY_BYTES
+        {
+            drop(held.split(held.num_permits().saturating_sub(length)));
+            self.held = Some(held);
+        }
     }
 }
 
@@ -7567,6 +7649,7 @@ where
                     transfer_timeout,
                     &limits,
                     &server,
+                    None,
                 )
                 .await
             };
@@ -7939,6 +8022,7 @@ async fn parse_incoming_request(
     body_timeout: Duration,
     limits: &ServerLimits,
     server: &LastServer,
+    mut room: Option<&mut Http2BodyRoom>,
 ) -> Result<HttpRequestValues, HttpRuntimeError> {
     let method = match request.method().as_str() {
         "GET" => zirk_runtime_core::http_values::HttpMethod::Get,
@@ -8016,6 +8100,9 @@ async fn parse_incoming_request(
             if let Ok(data) = frame.into_data() {
                 received = received.saturating_add(data.len());
                 if received <= limits.body_bytes {
+                    if let Some(room) = &mut room {
+                        room.grow(received, limits).await?;
+                    }
                     crate::memory::extend_body(&mut parsed.body, &data);
                 } else if received > MAX_HTTP_BUFFERED_BODY_BYTES {
                     break;
@@ -8035,10 +8122,14 @@ async fn parse_incoming_request(
     // Decoding takes the headers, which a forwarded refusal still has.
     let coded = limits.forward_refusals && parsed.headers.get("content-encoding").is_some();
     let as_received = coded.then(|| parsed.headers.clone());
-    let decoded = tokio::time::timeout_at(
-        deadline,
-        decode_request_content(&mut parsed, limits.body_bytes),
-    )
+    let decoded = tokio::time::timeout_at(deadline, async {
+        if let Some(room) = &mut room
+            && parsed.headers.get("content-encoding").is_some()
+        {
+            room.decoding(limits).await;
+        }
+        decode_request_content(&mut parsed, limits.body_bytes).await
+    })
     .await
     .map_err(|_| HttpRuntimeError::Timeout)?;
     if let Err(error) = decoded {
@@ -8053,6 +8144,9 @@ async fn parse_incoming_request(
         .map(|value| value.as_bytes());
     if limits.parts_exceed(content_type, &parsed.body) {
         return refuse_body(parsed, HttpRuntimeError::TooManyParts, limits);
+    }
+    if let Some(room) = room {
+        room.settle(parsed.body.len());
     }
     Ok(parsed)
 }
