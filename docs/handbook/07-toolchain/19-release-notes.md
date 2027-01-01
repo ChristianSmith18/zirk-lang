@@ -48,6 +48,27 @@ Classes and collections:
   `list[next()] += 1` with each part of the place. They ran twice.
 - A value of a contract, or of a type parameter bound to one, gives access to the
   members the contract inherits.
+- A concrete class that extends an abstract class implements all its abstract
+  methods. Missing ones were only found when implementing, and crashed the
+  compiler when extending.
+- A class without a constructor keeps the values that its base constructor gives
+  the inherited fields; they were reset to their defaults. The base constructor
+  runs after the defaults of the subclass, also when it is further up.
+- A constructor cannot call a method, a base constructor, or a function that
+  reads a field of an object type before that field has a value.
+
+Resources:
+
+- A resource that `match ... with` closes cannot leave its arm: returning it,
+  giving it as the value of the `match`, or storing it where it lasts longer is
+  an error (`E0464`). Return what you read, or use `transfer`.
+- A resource that nothing closes is a warning (`W0499`), and its block closes it
+  on every way out. A failure of that close is written to standard error.
+
+Modules:
+
+- An import of a name that the other file does not declare or does not `share` is
+  an error even when the name is not used.
 
 Concurrency:
 
@@ -105,6 +126,12 @@ Commands and permissions:
   generated, is gone. A library or framework maps its own entities.
 - `zirk migrate` is gone, and so is the older line-based form of `.zkinit` and
   `zirk.lock`.
+- Everything after `--` in `zirk run file -- 90 4` goes to the program.
+- Errors that shared a code have their own: `E0610` for a resource moved inside a
+  loop, `E0611` for one moved by a function value that can run again, `E0612` for
+  a value that cannot cross to another task, `E0613` for a wait inside
+  `Concurrent.protect`, and `E0106` for too many diagnostics. `E0477`, `E0478`,
+  `E0482`, `E0483`, and `E0101` keep their other meaning.
 - A program whose `main` is declared and never called is reported as `W0467`.
 - Importing `print` or `println` from `std.io` is reported at the import; import
   them from `std.io::stdout`.

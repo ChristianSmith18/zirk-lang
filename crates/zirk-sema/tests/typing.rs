@@ -820,7 +820,7 @@ fn thread_run_checks_capture_and_result_ownership() {
          Thread.run((): Pointer<Int32> => unsafe { Pointer.from(value) });",
     );
     assert!(
-        returned_pointer.contains("E0482"),
+        returned_pointer.contains("E0612"),
         "a raw pointer result must fail the thread boundary: {returned_pointer}"
     );
 }

@@ -2137,7 +2137,7 @@ fn concurrent_protect_requires_non_suspending_cleanup() {
     let output = zirk("check", &invalid, "protect_suspension_rejected", &[]);
     assert_ne!(output.status, 0, "suspending cleanup must be rejected");
     assert!(
-        output.stderr.contains("error[E0483]"),
+        output.stderr.contains("error[E0613]"),
         "suspending cleanup should retain the guard diagnostic:\n{}",
         output.stderr
     );
@@ -2171,7 +2171,7 @@ fn thread_run_executes_managed_callback_and_returns_its_result() {
 fn thread_run_preserves_ownership_diagnostics() {
     for (fixture, ownership_code) in [
         ("thread_run_mutable_capture", "E0430"),
-        ("thread_run_pointer_result", "E0482"),
+        ("thread_run_pointer_result", "E0612"),
     ] {
         let source = corpus("invalid").join(format!("{fixture}.zrk"));
         let output = zirk(
@@ -2225,8 +2225,8 @@ fn concurrent_boundary_fixtures_reject_invalid_result_and_thunk_types() {
         ("concurrent_each_void_result", "E0403"),
         ("concurrent_each_settled_void_result", "E0403"),
         ("concurrent_each_non_collection", "E0403"),
-        ("concurrent_each_nontransferable_result", "E0482"),
-        ("concurrent_each_nested_mutable_element", "E0482"),
+        ("concurrent_each_nontransferable_result", "E0612"),
+        ("concurrent_each_nested_mutable_element", "E0612"),
     ] {
         let source = corpus("invalid").join(format!("{fixture}.zrk"));
         let output = zirk(
@@ -2249,14 +2249,14 @@ fn concurrent_boundary_fixtures_reject_invalid_result_and_thunk_types() {
 fn ownership_boundary_corpus_covers_each_exercisable_api_boundary() {
     for (fixture, expected_code) in [
         ("spawn_mutable_capture", "E0430"),
-        ("spawn_nontransferable_result", "E0482"),
-        ("channel_nontransferable_send", "E0482"),
-        ("channel_nontransferable_receive", "E0482"),
+        ("spawn_nontransferable_result", "E0612"),
+        ("channel_nontransferable_send", "E0612"),
+        ("channel_nontransferable_receive", "E0612"),
         ("timer_mutable_capture", "E0430"),
-        ("timer_nontransferable_result", "E0482"),
-        ("parallel_nontransferable_result", "E0482"),
+        ("timer_nontransferable_result", "E0612"),
+        ("parallel_nontransferable_result", "E0612"),
         ("concurrent_of_mutable_capture", "E0430"),
-        ("concurrent_of_nontransferable_result", "E0482"),
+        ("concurrent_of_nontransferable_result", "E0612"),
         ("concurrent_each_mutable_capture", "E0430"),
         ("concurrent_detach_mutable_capture", "E0430"),
         ("parallel_boundary_alias", "E0430"),
@@ -2347,7 +2347,7 @@ fn concurrent_each_collection_requires_strict_deep_share_ownership() {
             "{fixture} must fail the ownership boundary"
         );
         assert!(
-            output.stderr.contains("error[E0482]"),
+            output.stderr.contains("error[E0612]"),
             "{fixture} must fail with the ownership diagnostic:\n{}",
             output.stderr,
         );

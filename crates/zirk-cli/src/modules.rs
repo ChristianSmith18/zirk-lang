@@ -25,7 +25,9 @@ use crate::{
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use zirk_ast::{Ident, ImportDecl, ImportName, ImportSource, Program};
-use zirk_diagnostics::{Diagnostic, DiagnosticSink, FileId, SourceFile, SourceMap, Span};
+use zirk_diagnostics::{
+    Diagnostic, DiagnosticSink, FileId, RefusedImport, SourceFile, SourceMap, Span,
+};
 use zirk_parser::Renames;
 use zirk_sema::bundled;
 use zirk_sema::isolation::{IsolatedNames, colliding_library_names, renames_for, settle_imports};
@@ -291,6 +293,7 @@ fn load_standalone(
         units: Vec::new(),
         by_path: HashMap::new(),
         loading_stack: Vec::new(),
+        imports: Vec::new(),
         overlay: &overlay,
         package_roots: HashMap::new(),
         covered: HashMap::new(),
@@ -302,6 +305,7 @@ fn load_standalone(
     loader.load(&entry, None, &loader.local_root.clone())?;
     loader.load_collection_pipeline()?;
     loader.load_reflect()?;
+    loader.refuse_imports();
 
     Some(Crate {
         sources: loader.sources,
@@ -329,6 +333,7 @@ pub fn load_bundled_package(package: &str, sink: &mut DiagnosticSink) -> Option<
         units: Vec::new(),
         by_path: HashMap::new(),
         loading_stack: Vec::new(),
+        imports: Vec::new(),
         overlay: &overlay,
         package_roots: HashMap::new(),
         covered: HashMap::new(),
@@ -417,6 +422,7 @@ fn load_with_project(
         units: Vec::new(),
         by_path: HashMap::new(),
         loading_stack: Vec::new(),
+        imports: Vec::new(),
         overlay,
         package_roots: package_roots.clone(),
         covered,
@@ -443,6 +449,7 @@ fn load_with_project(
             }
         }
     }
+    loader.refuse_imports();
     Some(Crate {
         sources: loader.sources,
         units: loader.units,
@@ -502,6 +509,8 @@ struct Loader<'a> {
     /// Active depth-first import path. It distinguishes executable
     /// initialization cycles from harmless declaration-only cycles.
     loading_stack: Vec<LoadingEntry>,
+    /// The names that each import reads from a file, and that file.
+    imports: Vec<(Vec<Ident>, FileId)>,
     /// In-memory text that shadows the filesystem, keyed by normalized path.
     overlay: &'a HashMap<PathBuf, String>,
     /// Logical package roots resolved from the project manifest. Non-local
@@ -514,6 +523,46 @@ struct Loader<'a> {
     /// Library declarations that are read under a package-qualified name.
     isolated: &'a IsolatedNames,
     sink: &'a mut DiagnosticSink,
+}
+
+/// A name that a file declares for itself or for others.
+struct TopLevelName<'a> {
+    name: &'a Ident,
+    what: &'static str,
+    shared: bool,
+}
+
+fn top_level_names(program: &Program) -> Vec<TopLevelName<'_>> {
+    let mut names = Vec::new();
+    let mut add = |name, what, shared| names.push(TopLevelName { name, what, shared });
+    for decl in &program.functions {
+        add(&decl.name, "function", decl.shared);
+    }
+    for decl in &program.classes {
+        add(&decl.name, "class", decl.shared);
+    }
+    for decl in &program.enums {
+        add(&decl.name, "enum", decl.shared);
+    }
+    for decl in &program.contracts {
+        add(&decl.name, "contract", decl.shared);
+    }
+    for decl in &program.type_aliases {
+        add(&decl.name, "type", decl.shared);
+    }
+    for decl in &program.decorator_declarations {
+        add(&decl.name, "decorator", decl.shared);
+    }
+    for decl in &program.externs {
+        add(&decl.name, "extern function", false);
+    }
+    for decl in &program.modules {
+        add(&decl.name, "module", decl.shared);
+    }
+    for decl in &program.module_reexports {
+        add(&decl.name, "module", true);
+    }
+    names
 }
 
 struct LoadingEntry {
@@ -676,6 +725,59 @@ impl Loader<'_> {
         }
     }
 
+    /// The loaded file that a relative path written in `file` names.
+    fn relative_file(&self, written: &str, file: FileId, directory: &Path) -> Option<FileId> {
+        let target = match self.bundled_target(file, written) {
+            Some(relative) => PathBuf::from(bundled::name(&relative)),
+            None => self.authorized_identity_path(&directory.join(format!("{written}.zrk")))?,
+        };
+        self.by_path.get(&target).copied()
+    }
+
+    /// Keeps what `import` reads from `target`, to look at it when every file
+    /// is loaded: two files may import each other.
+    fn note_import(&mut self, import: &ImportDecl, target: Option<FileId>) {
+        if let Some(target) = target {
+            let names = import.names.iter().map(|name| name.name.clone()).collect();
+            self.imports.push((names, target));
+        }
+    }
+
+    /// Finds the imports of a name that the file they read does not declare,
+    /// or keeps to itself.
+    fn refuse_imports(&mut self) {
+        let units: HashMap<FileId, &Program> = self
+            .units
+            .iter()
+            .map(|unit| (unit.program.span.file, &unit.program))
+            .collect();
+        let mut refused = Vec::new();
+        for (names, target) in &self.imports {
+            let Some(program) = units.get(target) else {
+                continue;
+            };
+            let declared = top_level_names(program);
+            for name in names {
+                let written = zirk_ast::declared_name(&name.name);
+                let mut found = declared
+                    .iter()
+                    .filter(|declared| zirk_ast::declared_name(&declared.name.name) == written)
+                    .peekable();
+                let private = found
+                    .peek()
+                    .map(|declared| (declared.what, declared.name.span));
+                if !found.any(|declared| declared.shared) {
+                    refused.push(RefusedImport {
+                        span: name.span,
+                        target: *target,
+                        private,
+                    });
+                }
+            }
+        }
+        self.sources.refused_imports = refused;
+    }
+
     /// The bundled file a relative path written in `file` names, when `file` is
     /// bundled.
     fn bundled_target(&self, file: FileId, written: &str) -> Option<String> {
@@ -776,6 +878,8 @@ impl Loader<'_> {
                     span,
                 } => {
                     self.load_relative(written, file, *span, &directory, &import_root);
+                    let target = self.relative_file(written, file, &directory);
+                    self.note_import(import, target);
                 }
                 ImportSource::Package { path, span } => {
                     let package = path.split("::").next().unwrap_or(path).to_string();
@@ -807,6 +911,12 @@ impl Loader<'_> {
                     if let Some(root) = self.package_roots.get(&package).cloned() {
                         let package_root = root.parent().unwrap_or_else(|| Path::new("."));
                         self.load(&root, Some((file, *span)), package_root);
+                        if !path.contains("::") {
+                            let target = self.authorized_identity_path(&root);
+                            let target =
+                                target.and_then(|target| self.by_path.get(&target).copied());
+                            self.note_import(import, target);
+                        }
                     } else {
                         self.package_error(
                             file,
@@ -825,18 +935,11 @@ impl Loader<'_> {
                 &directory,
                 &import_root,
             );
-            let target = match self.bundled_target(file, &reexport.source_path) {
-                Some(relative) => Some(PathBuf::from(bundled::name(&relative))),
-                None => self.authorized_identity_path(
-                    &directory.join(format!("{}.zrk", reexport.source_path)),
-                ),
-            };
-            if let Some(target) = target
-                && let Some(target_file) = self.by_path.get(&target)
+            if let Some(target_file) = self.relative_file(&reexport.source_path, file, &directory)
                 && let Some(target_program) = self
                     .units
                     .iter()
-                    .find(|unit| unit.program.span.file == *target_file)
+                    .find(|unit| unit.program.span.file == target_file)
                     .map(|unit| unit.program.clone())
             {
                 program.modules.push(zirk_ast::ModuleDecl {

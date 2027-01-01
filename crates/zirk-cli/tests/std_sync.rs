@@ -188,7 +188,7 @@ fn a_primitive_needs_a_strict_binding_to_reach_another_task() {
         "loose_capture",
         "inmut lock: RwLock<Int32> = RwLock(1);\n\
          concurrent { spawn { lock.write((value: Int32): Void => {}); }; }",
-        "E0482",
+        "E0612",
     );
 }
 
@@ -198,13 +198,13 @@ fn a_primitive_stays_on_its_executor() {
         "thread_capture",
         "inmut::strict sem = Semaphore(1);\n\
          Thread.run((): Void => { sem.close(); });",
-        "E0482",
+        "E0612",
     );
     refuses(
         "parallel_capture",
         "inmut::strict barrier = Barrier(2);\n\
          parallel { barrier.wait(); }",
-        "E0482",
+        "E0612",
     );
 }
 
