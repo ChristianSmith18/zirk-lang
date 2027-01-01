@@ -1039,6 +1039,7 @@ mod tests {
                 contracts: Vec::new(),
                 methods: Vec::new(),
                 ancestors: Vec::new(),
+                abstracts: Vec::new(),
             }];
             assert!(refusal(&direct).contains("unsafe memory operations"));
         }
@@ -1110,6 +1111,7 @@ mod tests {
             contracts: Vec::new(),
             methods: Vec::new(),
             ancestors,
+            abstracts: Vec::new(),
         };
         for (argument, parameter, accepted) in [(1, 0, true), (0, 1, false)] {
             let mut caller = module(

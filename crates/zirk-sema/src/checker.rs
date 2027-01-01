@@ -1554,8 +1554,12 @@ pub struct CheckedProgram {
     /// `may_suspend == true`; consumers must never treat it as non-suspending.
     pub suspend_summaries: HashMap<Span, EffectSummary>,
     /// The functions that answer HTTP requests, and what keeps each one from
-    /// running for several requests at once. It informs and changes nothing.
+    /// running for several requests at once.
     pub http_routes: Vec<HttpRoute>,
+    /// The functions that a server may run on other threads, by where the
+    /// program gives them, with the number of the route. Empty unless whoever
+    /// lowers the program calls [`CheckedProgram::share_independent_routes`].
+    pub shared_routes: HashMap<Span, u64>,
     /// Compiler-bundled standard-stream implementation modules, keyed by
     /// their source file. Lowering uses this only to give their generated
     /// functions collision-free internal symbols and to select their private
@@ -1991,6 +1995,16 @@ struct Shapes {
 }
 
 impl CheckedProgram {
+    /// Lets the server run the independent routes on several threads. Only for
+    /// a target with threads: elsewhere every route runs as it is written.
+    pub fn share_independent_routes(&mut self) {
+        self.shared_routes = (self.http_routes.iter())
+            .filter(|route| route.obstacles.is_empty())
+            .filter_map(|route| route.handler)
+            .zip(0..)
+            .collect();
+    }
+
     /// Whether two types are the same but for the lengths of `T[n]` anywhere
     /// in them, which makes no difference to how a value is laid out.
     pub fn same_shape(&self, left: Type, right: Type) -> bool {
@@ -6014,6 +6028,7 @@ impl<'a> Checker<'a> {
             pattern_singletons: self.pattern_singletons,
             suspend_summaries,
             http_routes,
+            shared_routes: HashMap::new(),
             standard_stream_source_modules: self.standard_stream_source_modules,
             native_stringifiable: self.native_stringifiable,
             enums: self.enums,
@@ -14191,9 +14206,7 @@ impl<'a> Checker<'a> {
             // `extends` chain never does, since an abstract class has no
             // state or layout to extend.
             Base::Class(target) if self.classes[target as usize].kind == ClassKind::Abstract => {
-                self.classes[current as usize]
-                    .abstract_bases
-                    .contains(&target)
+                self.implements_abstract_class(current, target)
             }
             Base::Class(target) => {
                 let mut current = current;
@@ -14294,16 +14307,9 @@ impl<'a> Checker<'a> {
     /// Whether `class` is `target` itself, or (transitively) adopts it
     /// through `implements`/its own `extends` chain (roadmap Phase 4b).
     ///
-    /// Unlike [`Self::is_subclass_of`]'s abstract-class arm — which checks
-    /// only the *direct* `abstract_bases` entry, sound for an ordinary
-    /// `expect_assignable` call because [`Self::check_conformance`] already
-    /// flattens a class's own base's `abstract_bases` into it — this walks
-    /// every entry recursively. It has to: `class Foo implements
-    /// RuntimeError` gives `Foo` only `[runtime_error]` in `abstract_bases`
-    /// (`check_conformance` pushes the named id directly, not that id's own
-    /// `abstract_bases`), so a direct-only check would miss that `Foo` is
-    /// also a `Throwable` — exactly the case `catch Throwable(e)` "catches
-    /// every recoverable throwable" depends on.
+    /// It walks every entry: `class Foo implements RuntimeError` gives `Foo`
+    /// only `[runtime_error]` in `abstract_bases`, and `Foo` is a `Throwable`
+    /// too.
     fn implements_abstract_class(&self, class: u32, target: u32) -> bool {
         if class == target {
             return true;
@@ -23567,19 +23573,9 @@ impl<'a> Checker<'a> {
     }
 
     fn derives_from(&self, id: u32, roots: &[Base]) -> bool {
-        let class = &self.classes[id as usize];
         roots.iter().any(|root| match root {
-            Base::Contract(contract) => class.contracts.contains(contract),
-            Base::Class(wanted) => {
-                let mut next = Some(id);
-                while let Some(current) = next {
-                    if current == *wanted {
-                        return true;
-                    }
-                    next = self.classes[current as usize].base;
-                }
-                class.abstract_bases.contains(wanted)
-            }
+            Base::Contract(contract) => self.classes[id as usize].contracts.contains(contract),
+            Base::Class(wanted) => self.implements_abstract_class(id, *wanted),
             _ => false,
         })
     }

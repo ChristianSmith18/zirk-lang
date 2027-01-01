@@ -122,6 +122,7 @@ mod pool;
 mod range;
 mod regex;
 mod resource;
+mod route_place;
 mod scalar;
 mod scan_select;
 pub mod services;
@@ -209,6 +210,7 @@ pub use regex::{
     zirk_regex_to_string,
 };
 pub use resource::{zirk_rt_is_cancelled, zirk_rt_resource_close_group, zirk_rt_resource_transfer};
+pub use route_place::{zirk_rt_route_ended, zirk_rt_route_place, zirk_rt_route_started};
 pub use services::{
     DEFAULT_SERVICE_CAPACITY, ServiceContext, ServiceError, ServiceFailure, ServiceId,
     ServiceOperation, ServiceState, ServiceSupervisor,

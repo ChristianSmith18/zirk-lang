@@ -17,6 +17,7 @@ mod compound;
 #[path = "lower_equality.rs"]
 mod equality;
 mod instantiate;
+mod routes;
 mod temporal_library;
 mod unions;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque, hash_map::DefaultHasher};
@@ -36,6 +37,42 @@ use zirk_sema::{
 
 /// The runtime consent check emitted before a package's native call.
 const NATIVE_CALL_CHECK: &str = "zirk_rt_native_call_check";
+
+/// Where a class keeps the members of an abstract class it adopts, or of
+/// itself when it is the abstract one.
+fn abstract_table(checked: &CheckedProgram, class_id: u32, abstract_id: u32) -> AbstractTable {
+    let class = &checked.classes[class_id as usize];
+    let declared = &checked.classes[abstract_id as usize];
+    let mut methods = vec![UNREACHABLE_ABSTRACT_METHOD.to_string(); declared.methods.len()];
+    if class.kind != ast::ClassKind::Abstract {
+        for required in &declared.methods {
+            let supplied = class
+                .method(&required.name)
+                .expect("the checker verified the abstract class's methods");
+            if !supplied.is_static && supplied.type_params.is_empty() {
+                methods[required.index] = class_body_symbol(checked, class_id, supplied);
+            }
+        }
+    }
+    let fields = declared
+        .fields
+        .iter()
+        .filter(|field| !field.is_static)
+        .map(|required| {
+            class
+                .fields
+                .iter()
+                .filter(|field| !field.is_static)
+                .position(|field| field.name == required.name)
+                .expect("the checker verified the abstract class's fields") as u32
+        })
+        .collect();
+    AbstractTable {
+        class: abstract_id,
+        methods,
+        fields,
+    }
+}
 
 /// The symbol every `abstract class`'s own method-table slot names (roadmap
 /// Phase 4b) — see `lower`'s own doc comment on the dummy function it
@@ -316,6 +353,7 @@ fn lower_reporting(program: &ast::Program, checked: &CheckedProgram, report: boo
                     methods: Vec::new(),
                     contracts: Vec::new(),
                     ancestors: Vec::new(),
+                    abstracts: Vec::new(),
                 };
             }
 
@@ -351,9 +389,16 @@ fn lower_reporting(program: &ast::Program, checked: &CheckedProgram, report: boo
                 frontier.extend(checked.classes[abstract_id as usize].abstract_bases.clone());
             }
 
+            let abstracts = ancestors
+                .iter()
+                .filter(|&&id| checked.classes[id as usize].kind == ast::ClassKind::Abstract)
+                .map(|&id| abstract_table(checked, implementing_class_id, id))
+                .collect();
+
             ObjectLayout {
                 name: class.name.clone(),
                 ancestors,
+                abstracts,
                 fields: class
                     .fields
                     .iter()
@@ -466,6 +511,7 @@ fn lower_reporting(program: &ast::Program, checked: &CheckedProgram, report: boo
                 specializations: Vec::new(),
             }],
             ancestors: vec![id],
+            abstracts: Vec::new(),
         });
         debug_assert_eq!(method.name, "to_string");
         id
@@ -13060,6 +13106,7 @@ impl<'a> FunctionLowering<'a> {
     fn lower_expr(&mut self, expr: &ast::Expr) -> Operand {
         let value = self.lower_expr_as_written(expr);
         let value = self.read_as_member_view(value, expr.span());
+        let value = self.share_route(value, expr.span());
         if let Some(&fit) = self.checked.array_fits.get(&expr.span()) {
             return self.lower_array_fit(value, fit, expr.span());
         }
@@ -44900,6 +44947,11 @@ impl<'a> FunctionLowering<'a> {
     fn lower_thread_run_call(&mut self, call: &ast::CallExpr, span: Span) -> Operand {
         let arg = call.args.first().expect("sema validates Thread.run arity");
         let callable = self.lower_expr(&arg.value);
+        self.lower_thread_run(callable, span)
+    }
+
+    /// Runs `callable`, which takes nothing, on another thread and waits for it.
+    fn lower_thread_run(&mut self, callable: Operand, span: Span) -> Operand {
         let callable_ty = self.type_of_operand(callable);
         let IrType::Callable(layout_id) = callable_ty else {
             return self.emit(InstKind::Undefined, IrType::Void, span);

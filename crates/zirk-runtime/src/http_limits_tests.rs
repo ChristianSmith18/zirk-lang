@@ -566,6 +566,7 @@ fn an_expired_handler_releases_its_slot_and_the_listener_keeps_serving() {
                     max_accepted: 3,
                     max_connections: 4,
                     max_handlers: 1,
+                    counts_elsewhere: true,
                     header_timeout: Duration::from_secs(5),
                     drain_timeout: Duration::from_secs(5),
                     server: ServerLimits {
@@ -591,6 +592,73 @@ fn an_expired_handler_releases_its_slot_and_the_listener_keeps_serving() {
         assert_eq!(status(&queued), "200", "{queued}");
         assert_eq!(status(&after), "200", "{after}");
     });
+}
+
+/// Two requests to a server with one place, whose function leaves it as one
+/// that goes to another thread does. Says whether both ran at once.
+fn overlap_after_leaving(counts_elsewhere: bool) -> bool {
+    let (report, result) = std::sync::mpsc::channel();
+    within(2 * BOUND, move || {
+        let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        socket.set_nonblocking(true).unwrap();
+        let address = socket.local_addr().unwrap();
+        let peers = [(); 2].map(|()| std::thread::spawn(move || exchange(address, &get(&[]))));
+        Executor::new().run_with_root(move || {
+            let server = spawn(move || {
+                let listener =
+                    block_on_current(
+                        async move { tokio::net::TcpListener::from_std(socket).unwrap() },
+                    )
+                    .unwrap();
+                let acceptor = Admit {
+                    listener,
+                    count: AtomicUsize::new(2),
+                };
+                let limits = Limits {
+                    reuse: false,
+                    max_accepted: 2,
+                    max_connections: 4,
+                    max_handlers: 1,
+                    counts_elsewhere,
+                    header_timeout: Duration::from_secs(5),
+                    drain_timeout: Duration::from_secs(5),
+                    server: ServerLimits::default(),
+                };
+                let (_keep, never) = tokio::sync::watch::channel(false);
+                let inside = Arc::new(AtomicUsize::new(0));
+                let served = serve_listener(&acceptor, &limits, never, move |_| {
+                    let others = inside.fetch_add(1, Ordering::SeqCst);
+                    crate::http_serve::leave_handler_slot();
+                    if others != 0 {
+                        report.send(true).unwrap();
+                    }
+                    crate::executor::sleep(500_000_000);
+                    inside.fetch_sub(1, Ordering::SeqCst);
+                    simple_response(200, b"ok")
+                });
+                assert_eq!(served, Ok(2));
+                0
+            });
+            await_task(server);
+            0
+        });
+        for peer in peers {
+            assert_eq!(status(&peer.join().unwrap()), "200");
+        }
+    });
+    result.try_recv().is_ok()
+}
+
+#[test]
+fn a_handler_that_leaves_for_another_thread_frees_its_place() {
+    let _gc_guard = crate::collector::test_support::test_guard();
+    assert!(overlap_after_leaving(false));
+}
+
+#[test]
+fn a_chosen_number_of_handlers_counts_the_ones_on_other_threads() {
+    let _gc_guard = crate::collector::test_support::test_guard();
+    assert!(!overlap_after_leaving(true));
 }
 
 fn upgrade(extra: &str) -> Vec<u8> {

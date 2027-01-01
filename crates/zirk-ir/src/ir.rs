@@ -968,9 +968,38 @@ pub struct ObjectLayout {
     /// `checked.classes`' own id space, the same one `IrType::Object`
     /// carries.
     pub ancestors: Vec<u32>,
+    /// Where this class keeps what each abstract class it adopts declares,
+    /// one entry per abstract class among its ancestors. An abstract class
+    /// has an entry for itself.
+    pub abstracts: Vec<AbstractTable>,
+}
+
+/// The members of one abstract class, as one class supplies them.
+///
+/// A class may adopt several abstract classes, extend another class and
+/// declare its members in any order, so an index into the abstract class
+/// means nothing in the object: a call or a field access through it looks the
+/// member up here.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct AbstractTable {
+    pub class: u32,
+    /// One symbol per method of the abstract class.
+    pub methods: Vec<String>,
+    /// The position in the object of each field of the abstract class.
+    pub fields: Vec<u32>,
 }
 
 impl ObjectLayout {
+    /// Whether the class with this id, whose layout this is, is abstract.
+    pub fn is_abstract(&self, id: u32) -> bool {
+        self.abstract_table(id).is_some()
+    }
+
+    /// How this class supplies the members of an abstract class.
+    pub fn abstract_table(&self, class: u32) -> Option<&AbstractTable> {
+        self.abstracts.iter().find(|table| table.class == class)
+    }
+
     /// Whether instances hold a secret payload, declared here or inherited.
     pub fn is_secret(&self) -> bool {
         self.fields.iter().any(ObjectField::is_concealed)

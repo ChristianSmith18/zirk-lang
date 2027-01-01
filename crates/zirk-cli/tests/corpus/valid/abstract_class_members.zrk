@@ -1,0 +1,171 @@
+// A value seen as an abstract class keeps its own members, whatever else its
+// class adopts, extends or declares, and in any order.
+import { stdout } from std.io;
+
+abstract class Named { inmut name: String; abstract label(): String; }
+
+abstract class Counted { mut count: Int32; abstract total(extra: Int32): Int32; abstract step(): Void; }
+
+abstract class Both implements Named, Counted {
+    mut count: Int32;
+    inmut name: String;
+    abstract extra(): Boolean;
+    abstract step(): Void;
+    abstract total(extra: Int32): Int32;
+    abstract label(): String;
+}
+
+contract Sized { size(): Int64; }
+
+contract Shaped { shape(): String; }
+
+class Two implements Named, Counted {
+    inmut factor: Float64 = 1.5;
+    mut count: Int32 = 1;
+    inmut name: String;
+
+    construct(name: String) { this.name = name; }
+
+    step(): Void { this.count += 1; }
+    total(extra: Int32): Int32 { return this.count + extra; }
+    label(): String { return "two " + this.name; }
+}
+
+class Base {
+    inmut id: Int64;
+
+    construct(id: Int64) { this.id = id; }
+
+    first(): String { return "first"; }
+    second(): Int64 { return this.id; }
+}
+
+class Middle extends Base implements Shaped, Counted, Sized {
+    mut count: Int32 = 10;
+
+    construct(id: Int64) { super(id); }
+
+    shape(): String { return "middle"; }
+    size(): Int64 { return this.id * 2; }
+    step(): Void { this.count += 10; }
+    total(extra: Int32): Int32 { return this.count * extra; }
+}
+
+class Leaf extends Middle implements Named {
+    inmut words: List<String> = ["a", "b"];
+    inmut name: String = "leaf";
+
+    construct() { super(7); }
+
+    label(): String { return this.words.length.to_string() + this.name; }
+    #override total(extra: Int32): Int32 { return -extra; }
+    #override shape(): String { return "leaf"; }
+}
+
+class Deep implements Both {
+    inmut name: String = "deep";
+    mut count: Int32 = 100;
+
+    construct() { }
+
+    label(): String { return "deep label"; }
+    extra(): Boolean { return true; }
+    total(extra: Int32): Int32 { return this.count - extra; }
+    step(): Void { this.count -= 1; }
+}
+
+class Holder<T> implements Counted, Named {
+    inmut value: T;
+    inmut name: String = "holder";
+    mut count: Int32 = 5;
+
+    construct(value: T) { this.value = value; }
+
+    label(): String { return "holds"; }
+    total(extra: Int32): Int32 { return this.count + extra; }
+    step(): Void { this.count += 2; }
+}
+
+class Failure extends Base implements Named, RuntimeError {
+    inmut name: String = "failure";
+
+    construct() { super(3); }
+
+    label(): String { return "label"; }
+    cause(): Error? { return null; }
+    stack_trace(): StackTrace { return StackTrace(); }
+    code(): String { return "FAILURE"; }
+    message(): String { return "it failed"; }
+}
+
+fn named(value: Named): Void { stdout.println(value.name + ": " + value.label()); }
+
+fn counted(value: Counted): Void {
+    value.step();
+    value.count += 3;
+    stdout.println(value.count.to_string() + " " + value.total(4).to_string());
+}
+
+fn maybe(value: Counted?): Void { stdout.println(value?.total(1) ?? 0); }
+
+fn both(value: Both): Void {
+    stdout.println(value.extra());
+    named(value);
+    counted(value);
+    stdout.println(value.total(0));
+}
+
+fn sized(value: Sized): Void { stdout.println(value.size()); }
+
+fn shaped(value: Shaped): Void { stdout.println(value.shape()); }
+
+fn error(value: Error): Void { stdout.println(value.code() + " " + value.message()); }
+
+fn main(): Void {
+    inmut two = Two("x");
+    named(two);
+    counted(two);
+    stdout.println(two.count);
+
+    inmut middle = Middle(4);
+    counted(middle);
+    sized(middle);
+    shaped(middle);
+    stdout.println(middle.first() + middle.second().to_string());
+
+    inmut leaf = Leaf();
+    named(leaf);
+    counted(leaf);
+    sized(leaf);
+    shaped(leaf);
+    stdout.println(leaf.first() + leaf.second().to_string());
+
+    both(Deep());
+    inmut holder = Holder<String>("text");
+    named(holder);
+    counted(holder);
+    stdout.println(holder.value);
+    counted(Holder<Int64>(9));
+
+    maybe(two);
+    maybe(null);
+
+    mut all: List<Named> = [];
+    all.add(two);
+    all.add(leaf);
+    all.add(Deep());
+    all.add(holder);
+    all.add(Failure());
+    for one in all { named(one); }
+
+    try { throw Failure(); } catch Throwable(caught) {
+        stdout.println(caught.message() + " " + caught.code());
+        error(caught);
+    }
+    try { throw Failure(); } catch Failure(caught) {
+        named(caught);
+        error(caught);
+    }
+}
+
+main();

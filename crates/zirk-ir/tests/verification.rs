@@ -1924,6 +1924,7 @@ fn mutex_cfg_verifier_checks_cancel_and_throw_cleanup_edges() {
         contracts: vec![],
         methods: vec![],
         ancestors: vec![0],
+        abstracts: Vec::new(),
     });
     let throwing_errors = errors_of(&throwing);
     assert!(
@@ -1964,6 +1965,7 @@ fn mutex_cfg_verifier_checks_cancel_and_throw_cleanup_edges() {
         contracts: vec![],
         methods: vec![],
         ancestors: vec![0],
+        abstracts: Vec::new(),
     });
     assert!(verify(&cleaned_throw).is_ok());
 }
@@ -3334,6 +3336,96 @@ fn verifier_rejects_a_class_index_of_a_value_that_is_no_object() {
         "not in the module table",
         "ClassIndex",
     ] {
+        assert!(
+            errors.iter().any(|error| error.contains(expected)),
+            "{expected}: {errors:?}"
+        );
+    }
+}
+
+#[test]
+fn abstract_class_tables_are_checked_against_both_layouts() {
+    let field = |name: &str, ty: IrType| ObjectField {
+        name: name.into(),
+        ty,
+        unlisted: false,
+    };
+    let whole = IrType::Int(IntWidth::I64);
+    let table = |class: u32, method: &str, fields: Vec<u32>| AbstractTable {
+        class,
+        methods: vec![method.into()],
+        fields,
+    };
+    let layout = |name: &str, fields, ancestors, abstracts| ObjectLayout {
+        name: name.into(),
+        fields,
+        contracts: vec![],
+        methods: vec!["method".into()],
+        ancestors,
+        abstracts,
+    };
+    let sound = || {
+        let mut module = module_with_mutex(
+            vec![Block {
+                id: BlockId(0),
+                instructions: vec![],
+                terminator: Some(Terminator::Return(None)),
+            }],
+            IrType::Void,
+            vec![],
+        );
+        module.objects = vec![
+            layout(
+                "Abstract",
+                vec![field("a", whole), field("b", IrType::String)],
+                vec![0],
+                vec![table(0, "none", vec![0, 1])],
+            ),
+            layout(
+                "Concrete",
+                vec![
+                    field("b", IrType::String),
+                    field("c", whole),
+                    field("a", whole),
+                ],
+                vec![1, 0],
+                vec![table(0, "method", vec![2, 0])],
+            ),
+        ];
+        module
+    };
+    assert!(verify(&sound()).is_ok(), "{:?}", verify(&sound()));
+
+    type Damage = fn(&mut Vec<ObjectLayout>);
+    let broken: [(&str, Damage); 9] = [
+        ("does not hold what it requires", |o| {
+            o[1].abstracts[0].fields = vec![0, 2]
+        }),
+        ("does not hold what it requires", |o| {
+            o[1].abstracts[0].fields = vec![9, 0]
+        }),
+        ("does not have the class's members", |o| {
+            o[1].abstracts[0].fields.clear()
+        }),
+        ("does not have the class's members", |o| {
+            o[1].abstracts[0].methods.clear()
+        }),
+        ("has more than one table", |o| {
+            let copy = o[1].abstracts[0].clone();
+            o[1].abstracts.push(copy);
+        }),
+        ("it is not an ancestor", |o| o[1].ancestors = vec![1]),
+        ("it has no table", |o| o[1].abstracts.clear()),
+        ("the class is not abstract", |o| o[1].abstracts[0].class = 7),
+        ("its own fields are out of order", |o| {
+            o[0].fields[1].ty = IrType::Int(IntWidth::I64);
+            o[0].abstracts[0].fields = vec![1, 0];
+        }),
+    ];
+    for (expected, change) in broken {
+        let mut module = sound();
+        change(&mut module.objects);
+        let errors = errors_of(&module);
         assert!(
             errors.iter().any(|error| error.contains(expected)),
             "{expected}: {errors:?}"

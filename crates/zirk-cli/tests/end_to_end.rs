@@ -10024,6 +10024,174 @@ fn fixture_stdout(child: std::process::Child) -> String {
     normalize(&String::from_utf8_lossy(&output.stdout))
 }
 
+/// Routes long enough to go to other threads once they were asked for a few
+/// times. `/meet` says "together" only if two of its requests run at once: each
+/// waits for the other without ever giving its thread up.
+fn spreading_server(port: u16, requests: usize, timeout: u64) -> String {
+    format!(
+        r#"
+import {{ HTTPMethod, HTTPNext, HTTPRequest, HTTPResponse, HTTPRouteParameters, HTTPRouter, HTTPServer, HTTPServerLimits }} from std.http;
+import {{ stdout }} from std.io;
+import {{ Atomic }} from std.sync;
+
+class Pair {{ mut left: String; mut right: Pair | null; construct(left: String, right: Pair | null) {{ this.left = left; this.right = right; }} }}
+
+fn spin(turns: Int32): UInt64 {{
+    mut seed: UInt64 = 7;
+    mut turn: Int32 = 0;
+    while turn < turns {{ seed = (seed * 31 + 11) % 1000003; turn = turn + 1; }}
+    return seed;
+}}
+fn text(value: String): HTTPResponse {{ return HTTPResponse.from_text(200, value); }}
+fn depth(times: Int32): Int32 {{ if times == 0 {{ return 0; }} return depth(times - 1) + 1; }}
+fn endless(times: Int32): Int32 {{ return endless(times + 1) + 1; }}
+fn chain(length: Int32): Pair | null {{
+    mut last: Pair | null = null;
+    mut made: Int32 = 0;
+    while made < length {{ last = Pair("item " + made.to_string(), last); made = made + 1; }}
+    return last;
+}}
+fn total(first: Pair | null): Int32 {{
+    mut count: Int32 = 0;
+    mut next = first;
+    while next != null {{ count = count + next.left.length; next = next.right; }}
+    return count;
+}}
+fn failing(): HTTPResponse {{ _ = spin(400000); inmut none: List<String> = []; return text(none[7]); }}
+
+fn limits(): HTTPServerLimits {{
+    return match HTTPServerLimits.create(handler_timeout_ms: {timeout}) {{ Ok(made) => made; Error(_) => HTTPServerLimits.defaults(); }};
+}}
+
+fn main(): Void {{
+    inmut router = HTTPRouter();
+    inmut inside: Atomic<Int32> = Atomic(0);
+    inmut meetings: Atomic<Int32> = Atomic(0);
+    _ = router.add_middleware((request: HTTPRequest, next: HTTPNext): HTTPResponse => next.proceed(request));
+    _ = router.route(HTTPMethod.Get, "/meet", (request: HTTPRequest, params: HTTPRouteParameters): HTTPResponse => {{
+        inmut before = meetings.load();
+        if inside.fetch_add(1) > 0 {{
+            _ = meetings.fetch_add(1);
+            _ = inside.fetch_sub(1);
+            return text("together");
+        }}
+        mut turn: Int32 = 0;
+        while turn < 10000 && meetings.load() == before {{ _ = spin(20000); turn = turn + 1; }}
+        _ = inside.fetch_sub(1);
+        return text(if meetings.load() == before {{ "alone" }} else {{ "together" }});
+    }});
+    _ = router.route(HTTPMethod.Get, "/items/:length", (request: HTTPRequest, params: HTTPRouteParameters): HTTPResponse => {{
+        inmut asked = params.get("length") ?? "none";
+        inmut kept = chain(3000);
+        return text("{{request.method()}} {{request.target()}} {{asked}} {{total(kept)}}");
+    }});
+    _ = router.route(HTTPMethod.Get, "/fails", (request: HTTPRequest, params: HTTPRouteParameters): HTTPResponse => failing());
+    _ = router.route(HTTPMethod.Get, "/deep", (request: HTTPRequest, params: HTTPRouteParameters): HTTPResponse => {{ _ = spin(400000); return text(depth(1500).to_string()); }});
+    _ = router.route(HTTPMethod.Get, "/endless", (request: HTTPRequest, params: HTTPRouteParameters): HTTPResponse => {{ _ = spin(400000); return text(endless(0).to_string()); }});
+    inmut held: Atomic<Int32> = Atomic(0);
+    _ = router.route(HTTPMethod.Get, "/hold", (request: HTTPRequest, params: HTTPRouteParameters): HTTPResponse => text(held.fetch_add(1).to_string()));
+    _ = router.route(HTTPMethod.Get, "/release", (request: HTTPRequest, params: HTTPRouteParameters): HTTPResponse => text(held.fetch_sub(1).to_string()));
+    _ = router.route(HTTPMethod.Get, "/wait", (request: HTTPRequest, params: HTTPRouteParameters): HTTPResponse => {{
+        _ = spin(400000);
+        while held.load() > 0 {{ _ = spin(1000); }}
+        return text("waited");
+    }});
+    match HTTPServer.bind("tcp://127.0.0.1:{port}") {{
+        Error(_) => stdout.println("bind failed");
+        Ok(listener) => match router.serve(listener, {requests}, limits()) {{
+            Ok(count) => stdout.println("served " + count.to_string());
+            Error(_) => stdout.println("serving failed");
+        }}
+    }}
+}}
+"#
+    )
+}
+
+/// Asks for each path at the same time, each on a connection of its own.
+fn ask_at_once(port: u16, paths: &[&str]) -> Vec<String> {
+    let mut streams: Vec<_> = paths.iter().map(|_| connect_to_fixture(port)).collect();
+    for (stream, path) in streams.iter_mut().zip(paths) {
+        stream
+            .write_all(format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes())
+            .unwrap();
+    }
+    streams.iter_mut().map(read_until_closed).collect()
+}
+
+fn has_processors(least: usize) -> bool {
+    std::thread::available_parallelism().is_ok_and(|count| count.get() >= least)
+}
+
+#[test]
+fn a_long_route_runs_on_several_threads_and_answers_the_same() {
+    let port = free_loopback_port();
+    // Eight times each of the four, four alone, and two at once.
+    let child = spawn_listening_fixture(
+        "http_server_spreads",
+        port,
+        &spreading_server(port, 8 * 4 + 4 + 2, 30_000),
+    );
+    for _ in 0..8 {
+        let answers = ask_at_once(port, &["/items/ab", "/fails", "/deep", "/endless"]);
+        let body = |index: usize| answers[index].split("\r\n\r\n").nth(1).unwrap().to_owned();
+        assert!(answers[0].starts_with("HTTP/1.1 200 OK\r\n"), "{answers:?}");
+        assert_eq!(body(0), "GET /items/ab ab 25890");
+        for failed in [1, 3] {
+            assert!(answers[failed].starts_with("HTTP/1.1 500 "), "{answers:?}");
+        }
+        assert_eq!(body(2), "1500");
+    }
+    for _ in 0..4 {
+        assert!(ask_at_once(port, &["/meet"])[0].ends_with("alone"));
+    }
+    let met = ask_at_once(port, &["/meet", "/meet"]);
+    let expected = if has_processors(2) {
+        "together"
+    } else {
+        "alone"
+    };
+    assert!(
+        met.iter().all(|answer| answer.ends_with(expected)),
+        "{met:?}"
+    );
+    assert_eq!(fixture_stdout(child), "served 38\n");
+}
+
+#[test]
+fn a_request_that_never_ends_on_another_thread_delays_nobody() {
+    if !has_processors(2) {
+        return;
+    }
+    let port = free_loopback_port();
+    // Eight pairs, and then: hold, wait, items, wait, items, release.
+    let child = spawn_listening_fixture(
+        "http_server_spread_limits",
+        port,
+        &spreading_server(port, 8 * 2 + 6, 1_000),
+    );
+    for _ in 0..8 {
+        let answers = ask_at_once(port, &["/wait", "/items/a"]);
+        assert!(answers[0].ends_with("waited"), "{answers:?}");
+    }
+    ask_at_once(port, &["/hold"]);
+    // Nobody waits for the answer of the first one, and the second one's time
+    // runs out. Both go on until they are released.
+    let mut abandoned = connect_to_fixture(port);
+    let mut expired = connect_to_fixture(port);
+    let question = b"GET /wait HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    for (stream, asks) in [(&mut abandoned, "/items/ab"), (&mut expired, "/items/abc")] {
+        stream.write_all(question).unwrap();
+        let answer = &ask_at_once(port, &[asks])[0];
+        assert!(answer.starts_with("HTTP/1.1 200 OK\r\n"), "{answer}");
+    }
+    drop(abandoned);
+    let answer = read_until_closed(&mut expired);
+    assert!(answer.starts_with("HTTP/1.1 503 "), "{answer}");
+    ask_at_once(port, &["/release"]);
+    assert_eq!(fixture_stdout(child), "served 22\n");
+}
+
 #[test]
 fn bundled_http_server_isolates_idle_and_malformed_connections() {
     let port = free_loopback_port();

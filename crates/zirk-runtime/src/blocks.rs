@@ -46,8 +46,10 @@ pub(crate) fn class_of(size: usize) -> Option<usize> {
 const MAX_SLOTS: usize = (BLOCK_BYTES - FIRST_SLOT) / CLASS_SIZES[0];
 const WORDS: usize = MAX_SLOTS.div_ceil(64);
 /// The longest run a thread takes, in bytes. A thread's first run of a class is
-/// [`FIRST_RUN_BYTES`] long, and each refill doubles it up to this.
-const LARGEST_RUN_BYTES: usize = 16 << 10;
+/// [`FIRST_RUN_BYTES`] long, and each refill doubles it up to this. Shorter
+/// ones make the threads that allocate much meet more often; a whole block is
+/// slower when there is only one.
+const LARGEST_RUN_BYTES: usize = BLOCK_BYTES / 2;
 pub(crate) const FIRST_RUN_BYTES: usize = 512;
 
 #[repr(C)]
@@ -63,8 +65,9 @@ struct BlockHeader {
     /// set with release ordering, for [`holds_small`].
     allocated: [AtomicU64; WORDS],
     marked: [Cell<u64>; WORDS],
-    /// Slots whose object must be torn down when it dies.
-    teardown: [Cell<u64>; WORDS],
+    /// Slots whose object must be torn down when it dies. Running threads set
+    /// these without the heap's lock.
+    teardown: [AtomicU64; WORDS],
 }
 
 impl BlockHeader {
@@ -176,6 +179,26 @@ pub(crate) unsafe fn holds_small(heap: u64, address: usize) -> bool {
     word.load(Ordering::Acquire) >> (index % 64) & 1 != 0
         && index * block.slot_size() == offset
         && index < block.slots()
+}
+
+/// [`Space::set_teardown`] without the lock of the heap `heap`. Says no, having
+/// done nothing, for what [`holds_small`] does not find.
+///
+/// # Safety
+///
+/// As for [`holds_small`].
+#[inline]
+pub(crate) unsafe fn set_small_teardown(heap: u64, address: usize) -> bool {
+    // SAFETY: passed on from the caller.
+    if !unsafe { holds_small(heap, address) } {
+        return false;
+    }
+    // SAFETY: the address is a slot of this block, which stays until a sweep.
+    let block = unsafe { &*((address / BLOCK_BYTES * BLOCK_BYTES) as *const BlockHeader) };
+    let index = block.index_at(address % BLOCK_BYTES - FIRST_SLOT);
+    // The collection that reads this stops the thread first, which orders it.
+    block.teardown[index / 64].fetch_or(1 << (index % 64), Ordering::Relaxed);
+    true
 }
 
 /// A new block's memory, [`BLOCK_BYTES`] long and aligned to its length.
@@ -392,8 +415,7 @@ impl Space {
     pub(crate) fn set_teardown(&self, address: usize) {
         match self.slot(address) {
             Some(Slot::Small(block, index)) => {
-                let word = &block.teardown[index / 64];
-                word.set(word.get() | 1 << (index % 64));
+                block.teardown[index / 64].fetch_or(1 << (index % 64), Ordering::Relaxed);
             }
             Some(Slot::Large(large)) => large.teardown.set(true),
             None => crate::failure::fatal(
@@ -406,7 +428,7 @@ impl Space {
     pub(crate) fn owes_teardown(&self, address: usize) -> bool {
         match self.slot(address) {
             Some(Slot::Small(block, index)) => {
-                block.teardown[index / 64].get() >> (index % 64) & 1 != 0
+                block.teardown[index / 64].load(Ordering::Relaxed) >> (index % 64) & 1 != 0
             }
             Some(Slot::Large(large)) => large.teardown.get(),
             None => false,
@@ -483,7 +505,10 @@ impl Space {
         let header = unsafe { &*block };
         // A new block's bits are zero, and so are those a sweep left empty.
         debug_assert!((0..WORDS).all(|word| {
-            header.allocated(word) | header.marked[word].get() | header.teardown[word].get() == 0
+            header.allocated(word)
+                | header.marked[word].get()
+                | header.teardown[word].load(Ordering::Relaxed)
+                == 0
         }));
         let slots = (BLOCK_BYTES - FIRST_SLOT) / slot_size;
         let reciprocal = (1u64 << 32).div_ceil(slot_size as u64);
@@ -537,7 +562,7 @@ impl Space {
             for word in 0..WORDS {
                 let allocated = header.allocated(word);
                 let marked = header.marked[word].replace(0);
-                let owed = header.teardown[word].get();
+                let owed = header.teardown[word].load(Ordering::Relaxed);
                 let base = block as usize + FIRST_SLOT + word * 64 * slot_size;
                 if cfg!(debug_assertions) {
                     for bit in bits(allocated & !marked & !owed) {
@@ -566,7 +591,7 @@ impl Space {
                     }
                 }
                 *header.allocated[word].get_mut() = allocated & marked;
-                header.teardown[word].set(owed & marked);
+                header.teardown[word].store(owed & marked, Ordering::Relaxed);
                 live += (allocated & marked).count_ones() as usize;
             }
             header.search.set(0);

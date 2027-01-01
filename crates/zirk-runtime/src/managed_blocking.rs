@@ -21,8 +21,84 @@ pub const MAX_GLOBAL_WORKERS: usize = 64;
 pub const MAX_QUEUE_CAPACITY: usize = 1024;
 
 static ACTIVE_POOL_WORKERS: AtomicUsize = AtomicUsize::new(0);
-static MANAGED_POOL: std::sync::OnceLock<Mutex<Option<ManagedBlockingPool>>> =
-    std::sync::OnceLock::new();
+
+/// Threads that run managed callbacks, started when the first one arrives.
+pub(crate) struct Workers {
+    pool: Mutex<Option<ManagedBlockingPool>>,
+    start: fn() -> Result<ManagedBlockingPool, NewPoolError>,
+}
+
+/// For `Thread.run` and native work that blocks.
+static MANAGED_WORKERS: Workers = Workers {
+    pool: Mutex::new(None),
+    start: || ManagedBlockingPool::new(processors(MAX_WORKERS), MAX_QUEUE_CAPACITY),
+};
+
+/// Most threads that answer requests handed over by the server.
+const MAX_ROUTE_WORKERS: usize = 32;
+
+/// What a task of the server has, so that a function recurses as deep on either
+/// thread, and a little for the frames below it.
+const ROUTE_STACK_BYTES: usize = crate::context::DEFAULT_TASK_STACK_BYTES + (64 << 10);
+
+/// For the requests that the server hands over. They compute until they end,
+/// so sharing their threads with native work would leave it waiting.
+pub(crate) static ROUTE_WORKERS: Workers = Workers {
+    pool: Mutex::new(None),
+    start: || {
+        ManagedBlockingPool::start(
+            route_workers(processors(MAX_ROUTE_WORKERS)),
+            MAX_QUEUE_CAPACITY,
+            || {
+                thread::Builder::new()
+                    .name("zirk-route".to_owned())
+                    .stack_size(ROUTE_STACK_BYTES)
+            },
+            None,
+        )
+    },
+};
+
+/// One processor in four is left to the thread that receives the requests and
+/// to the network, so that they do not compete with the answers.
+fn route_workers(processors: usize) -> usize {
+    processors - processors / 4
+}
+
+fn processors(most: usize) -> usize {
+    thread::available_parallelism().map_or(1, |count| count.get().min(most))
+}
+
+impl Workers {
+    fn with<R>(&self, f: impl FnOnce(&ManagedBlockingPool) -> R) -> R {
+        let mut pool = lock(&self.pool);
+        f(pool.get_or_insert_with(|| {
+            (self.start)().unwrap_or_else(|_| {
+                crate::failure::fatal("managed thread pool initialization failed")
+            })
+        }))
+    }
+
+    /// Whether these threads run, starting them if they do not. No where the
+    /// system gives no more threads.
+    pub(crate) fn are_ready(&self) -> bool {
+        let mut pool = lock(&self.pool);
+        if pool.is_none() {
+            *pool = (self.start)().ok();
+        }
+        pool.is_some()
+    }
+
+    fn is_running(&self) -> bool {
+        lock(&self.pool).is_some()
+    }
+
+    fn shutdown(&self) {
+        if let Some(mut active) = lock(&self.pool).take() {
+            let _ = active.shutdown();
+        }
+    }
+}
 
 /// Stable status values shared with generated LLVM code for one managed
 /// callback. The callback stores its typed result or exception in caller-owned
@@ -53,6 +129,8 @@ struct ManagedCall {
     result: usize,
     exception: usize,
     status: Arc<AtomicU32>,
+    /// Wakes only the caller, and is dropped once the status is published.
+    finished: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
 // SAFETY: this payload is admitted only by `run_managed_callback`, which
@@ -90,48 +168,27 @@ impl ManagedCall {
         crate::collector::safepoint_poll();
         drop(mutator);
         status.store(callback_status, Ordering::Release);
+        drop(self.finished);
         crate::executor::notify_pool_event();
     }
 }
 
 fn with_managed_pool<R>(f: impl FnOnce(&ManagedBlockingPool) -> R) -> R {
-    let pool = MANAGED_POOL.get_or_init(|| Mutex::new(None));
-    let mut pool = pool.lock().unwrap_or_else(|error| error.into_inner());
-    if pool.is_none() {
-        let workers = thread::available_parallelism()
-            .map(usize::from)
-            .unwrap_or(1)
-            .clamp(1, MAX_WORKERS);
-        *pool = Some(
-            ManagedBlockingPool::new(workers, MAX_QUEUE_CAPACITY).unwrap_or_else(|_| {
-                crate::failure::fatal("managed thread pool initialization failed")
-            }),
-        );
-    }
-    f(pool.as_ref().expect("managed pool initialized"))
+    MANAGED_WORKERS.with(f)
 }
 
 /// Whether a program that is ending has managed workers to join. Meaningful
 /// once no task is left that could submit the first callback.
 pub fn managed_pool_is_running() -> bool {
-    MANAGED_POOL.get().is_some_and(|pool| {
-        pool.lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .is_some()
-    })
+    MANAGED_WORKERS.is_running() || ROUTE_WORKERS.is_running()
 }
 
 /// Stops accepting managed callbacks at runtime shutdown, drains every
 /// accepted callback, joins the fixed workers, and releases the process-wide
 /// worker reservation. An already-running callback cannot be forcibly stopped.
 pub fn shutdown_managed_pool() {
-    let Some(pool) = MANAGED_POOL.get() else {
-        return;
-    };
-    let mut pool = pool.lock().unwrap_or_else(|error| error.into_inner());
-    if let Some(mut active) = pool.take() {
-        let _ = active.shutdown();
-    }
+    ROUTE_WORKERS.shutdown();
+    MANAGED_WORKERS.shutdown();
 }
 
 /// Submit one compiler-verified Zirk callback and cooperatively join it.
@@ -151,6 +208,22 @@ pub unsafe fn run_managed_callback(
     result: *mut c_void,
     exception: *mut c_void,
 ) -> u32 {
+    // SAFETY: passed on from the caller.
+    unsafe { run_managed_callback_on(&MANAGED_WORKERS, thunk, target, captures, result, exception) }
+}
+
+/// [`run_managed_callback`] on the threads of `workers`.
+///
+/// # Safety
+/// The same contract.
+pub(crate) unsafe fn run_managed_callback_on(
+    workers: &Workers,
+    thunk: ManagedCallThunk,
+    target: *mut c_void,
+    captures: *mut c_void,
+    result: *mut c_void,
+    exception: *mut c_void,
+) -> u32 {
     if target.is_null() || exception.is_null() {
         crate::failure::fatal("invalid managed thread callback ABI arguments");
     }
@@ -158,37 +231,34 @@ pub unsafe fn run_managed_callback(
         crate::failure::fatal("managed thread callback requires an executor task");
     }
     let status = Arc::new(AtomicU32::new(MANAGED_CALL_PENDING));
-    let mut call = Some(ManagedCall {
-        thunk,
-        target: target as usize,
-        captures: captures as usize,
-        result: result as usize,
-        exception: exception as usize,
-        status: Arc::clone(&status),
-    });
-    loop {
+    let finished = loop {
         let epoch = crate::executor::pool_event_epoch();
-        let submitted = call.take().expect("managed callback submitted once");
-        match with_managed_pool(|pool| pool.try_submit(move || unsafe { submitted.execute() })) {
-            Ok(()) => break,
+        let (running, finished) = tokio::sync::oneshot::channel();
+        let call = ManagedCall {
+            thunk,
+            target: target as usize,
+            captures: captures as usize,
+            result: result as usize,
+            exception: exception as usize,
+            status: Arc::clone(&status),
+            finished: Some(running),
+        };
+        match workers.with(|pool| pool.try_submit(move || unsafe { call.execute() })) {
+            Ok(()) => break finished,
+            // Do not abandon an unaccepted submission on cancellation;
+            // the caller parks with its roots live until a queue slot opens.
             Err(SubmitError::QueueFull) => {
-                call = Some(ManagedCall {
-                    thunk,
-                    target: target as usize,
-                    captures: captures as usize,
-                    result: result as usize,
-                    exception: exception as usize,
-                    status: Arc::clone(&status),
-                });
-                // Do not abandon an unaccepted submission on cancellation;
-                // the caller parks with its roots live until a queue slot opens.
                 crate::executor::park_current_for_pool_event_if_unchanged(epoch);
             }
             Err(SubmitError::ShuttingDown) => {
                 crate::failure::fatal("managed thread pool is shutting down")
             }
         }
-    }
+    };
+    // Every other caller waits for the same pool event, so many of them would
+    // wake each time one ends. This wakes the one that ended.
+    let _ = crate::network_future::block_on_current(finished);
+    // A cancelled caller is not told when its call ends, and still waits.
     while status.load(Ordering::Acquire) == MANAGED_CALL_PENDING {
         let epoch = crate::executor::pool_event_epoch();
         if status.load(Ordering::Acquire) == MANAGED_CALL_PENDING {
@@ -375,7 +445,13 @@ pub unsafe extern "C-unwind" fn zirk_rt_thread_run(
     // SAFETY: this exported ABI is only emitted for verifier-checked
     // ThreadRun instructions; the generated frame retains both closure and
     // output roots across this cooperative join.
-    unsafe { run_managed_callback(thunk, target, captures, result, exception) }
+    unsafe {
+        if crate::route_place::take_handed_over() {
+            crate::route_place::run_elsewhere(thunk, target, captures, result, exception)
+        } else {
+            run_managed_callback(thunk, target, captures, result, exception)
+        }
+    }
 }
 
 /// Invalid pool configuration.
@@ -449,8 +525,22 @@ impl ManagedBlockingPool {
         if queue_capacity > MAX_QUEUE_CAPACITY {
             return Err(NewPoolError::Invalid(ConfigError::QueueCapacityTooLarge));
         }
-        let worker_reservation = WorkerReservation::acquire(worker_count)?;
+        let reservation = WorkerReservation::acquire(worker_count)?;
+        Self::start(
+            worker_count,
+            queue_capacity,
+            || thread::Builder::new().name("zirk-blocking".to_owned()),
+            Some(reservation),
+        )
+    }
 
+    /// Starts the workers of a pool whose bounds are known to be valid.
+    fn start(
+        worker_count: usize,
+        queue_capacity: usize,
+        new_thread: fn() -> thread::Builder,
+        worker_reservation: Option<WorkerReservation>,
+    ) -> Result<Self, NewPoolError> {
         let shared = Arc::new(Shared {
             state: Mutex::new(State {
                 queue: VecDeque::with_capacity(queue_capacity),
@@ -462,12 +552,9 @@ impl ManagedBlockingPool {
             queue_capacity,
         });
         let mut workers = Vec::with_capacity(worker_count);
-        for index in 0..worker_count {
+        for _ in 0..worker_count {
             let worker_shared = Arc::clone(&shared);
-            match thread::Builder::new()
-                .name(format!("zirk-blocking-{index}"))
-                .spawn(move || worker_loop(worker_shared))
-            {
+            match new_thread().spawn(move || worker_loop(worker_shared)) {
                 Ok(worker) => workers.push(worker),
                 Err(error) => {
                     {
@@ -485,7 +572,7 @@ impl ManagedBlockingPool {
         Ok(Self {
             shared,
             workers,
-            worker_reservation: Some(worker_reservation),
+            worker_reservation,
             configured_workers: worker_count,
             joined: false,
         })
@@ -657,6 +744,11 @@ pub(crate) mod tests {
         POOL_TEST_LOCK
             .lock()
             .unwrap_or_else(|error| error.into_inner())
+    }
+
+    #[test]
+    fn one_processor_in_four_is_left_to_the_server() {
+        assert_eq!([1, 2, 3, 4, 8, 18].map(route_workers), [1, 2, 3, 3, 6, 14]);
     }
 
     #[test]

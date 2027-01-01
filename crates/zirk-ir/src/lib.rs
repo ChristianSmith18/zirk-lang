@@ -42,11 +42,11 @@ pub use atomic::{
     declare_managed_abi as declare_managed_atomic_abi,
 };
 pub use ir::{
-    BinaryOp, Block, BlockId, BranchKind, ClosureLayout, ContractLayout, ContractTable, EnumLayout,
-    ExternFn, FloatWidth, Function, GateOp, InstKind, Instruction, IntWidth, IrType, JsonTapeOp,
-    LockMode, Module, MutexId, NetworkEntry, Nullable, ObjectField, ObjectLayout, Operand,
-    ProjectGlobalLayout, ProjectGlobalWatchEvent, ROOT_SLOT, SetOperation, Slot, SlotId, StringId,
-    SyncKind, Terminator, UnaryOp, ValueId, ValueLayout,
+    AbstractTable, BinaryOp, Block, BlockId, BranchKind, ClosureLayout, ContractLayout,
+    ContractTable, EnumLayout, ExternFn, FloatWidth, Function, GateOp, InstKind, Instruction,
+    IntWidth, IrType, JsonTapeOp, LockMode, Module, MutexId, NetworkEntry, Nullable, ObjectField,
+    ObjectLayout, Operand, ProjectGlobalLayout, ProjectGlobalWatchEvent, ROOT_SLOT, SetOperation,
+    Slot, SlotId, StringId, SyncKind, Terminator, UnaryOp, ValueId, ValueLayout,
 };
 pub use layout::{RuntimeLayoutField, RuntimeLayoutKind, RuntimeTypeLayout};
 pub use lower::{
