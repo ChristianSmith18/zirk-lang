@@ -589,3 +589,99 @@ main();
     std::fs::remove_dir_all(workspace.0.join("trace")).unwrap();
     assert_eq!(workspace.run("trace.zpkg", source), expected);
 }
+
+#[test]
+fn a_constructor_tells_everything_that_is_wrong_with_the_fields_read_together() {
+    let workspace = Workspace::new(
+        r#"package acme.trace;
+
+class FieldInitializerDescriptor {
+    construct(public field: String, public function: String, public arguments: List<String>, public together: String) { }
+}
+
+share class Wrong implements Throwable {
+    construct(private detail: String) {}
+    message(): String { return this.detail; }
+    code(): String { return "WRONG"; }
+    cause(): Error? { return null; }
+    stack_trace(): StackTrace { return StackTrace(); }
+}
+
+fn all_wrong(errors: List<Wrong>): Wrong {
+    if errors.length == 1 { return errors[0]; }
+    mut text = errors.length.to_string() + " problems:";
+    for error in errors { text += " " + error.message() + ";"; }
+    return Wrong(text);
+}
+
+fn known(name: String): Boolean { return !name.starts_with("bad_"); }
+fn read_text(name: String): String throws Wrong {
+    if !known(name) { throw Wrong(name); }
+    return "<" + name + ">";
+}
+fn read_text_or_null(name: String): String? throws Wrong {
+    if !known(name) { throw Wrong(name); }
+    return name.starts_with("no_") ? null : name;
+}
+fn read_size(name: String): Int32 throws Wrong, InvalidArgumentError {
+    if name == "bad_at_once" { throw InvalidArgumentError("at once"); }
+    if !known(name) { throw Wrong(name); }
+    return name.length as Int32;
+}
+fn read_flag(name: String): Boolean { return known(name); }
+
+fn reader(type_name: String, or_null: Boolean): String {
+    if type_name == "Int32" { return "read_size"; }
+    if type_name == "Boolean" { return "read_flag"; }
+    return or_null ? "read_text_or_null" : "read_text";
+}
+
+share fn dec Filled() {
+    class(target) {
+        match target.transform { Augment(builder) => {
+            for member in target.members {
+                if member.kind == "attribute" { builder.initialize_field(
+                    FieldInitializerDescriptor(member.name, reader(member.type_name, member.has_default || member.type_name == "String?"), [member.name], "all_wrong"),
+                ); }
+            }
+        } _ => {} }
+    }
+}
+"#,
+    );
+    let source = r#"import { Filled, Wrong } from acme.trace;
+import { stdout } from std.io;
+
+@Filled class Good { title: String; no_note: String = "none"; no_more: String?; size: Int32; bad_flag: Boolean; }
+@Filled class One { title: String; bad_one: String; }
+@Filled class Many { bad_one: String; bad_two: String = "two"; title: String; bad_three: String?; bad_size: Int32; }
+@Filled class Other { bad_one: String; bad_at_once: Int32; }
+
+fn good(): String throws Wrong, InvalidArgumentError {
+    inmut made = Good();
+    return made.title + " " + made.no_note + " " + (made.no_more == null).to_string() + " " + made.size.to_string() + " " + made.bad_flag.to_string();
+}
+
+fn main(): Void {
+    try { stdout.println(good()); } catch Throwable(error) { stdout.println(error.message()); }
+    try { stdout.println(One().title); } catch Throwable(error) { stdout.println(error.message()); }
+    try { stdout.println(Many().title); } catch Throwable(error) { stdout.println(error.message()); }
+    try { stdout.println(Other().bad_one); } catch Throwable(error) { stdout.println(error.message()); }
+}
+main();
+"#;
+    let expected = (
+        true,
+        concat!(
+            "<title> none true 4 false\n",
+            "bad_one\n",
+            "4 problems: bad_one; bad_two; bad_three; bad_size;\n",
+            "at once\n",
+        )
+        .to_owned(),
+    );
+    assert_eq!(workspace.run("trace", source), expected);
+    workspace.pack();
+    std::fs::remove_dir_all(workspace.0.join("trace")).unwrap();
+    assert_eq!(workspace.run("trace.zpkg", source), expected);
+}
