@@ -121,6 +121,19 @@ fn says(text: &str) -> String {
 }
 
 #[test]
+fn it_tells_how_to_use_it() {
+    for option in ["--help", "-h"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_zirk"))
+            .args(["watch", option])
+            .output()
+            .expect("run");
+        assert!(output.status.success());
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(text.contains("zirk watch [file]"), "{text}");
+    }
+}
+
+#[test]
 fn a_change_runs_the_new_program() {
     let mut session = Session::start("change", &says("first"));
     session.wait_for("first");
@@ -500,6 +513,99 @@ requires { network.listen; }
                 .sum();
             assert_eq!(server.count("round 11 ", ".label"), answers + 12 + 1);
         });
+        server.session.interrupt();
+    }
+
+    /// A guard is an object that the router runs before the route.
+    #[test]
+    fn a_guard_changes_without_starting_again() {
+        let mut server = Server::start("guard");
+        let guarded = |valid: &str| {
+            Server::program(server.address, GREETING, LABEL)
+                .replace("HTTPMethod,", "HTTPMethod, HTTPNext,")
+                .replace(
+                    "class Visits",
+                    &format!(
+                        "contract Guard {{ allows(request: HTTPRequest): Boolean; }}
+class Tokens {{ valid(asked: String): Boolean {{ return {valid}; }} }}
+class Keeper implements Guard {{
+    private inmut tokens: Tokens;
+    construct(tokens: Tokens) {{ this.tokens = tokens; }}
+    allows(request: HTTPRequest): Boolean {{ return this.tokens.valid(request.method()); }}
+}}
+fn kept(guard: Guard, request: HTTPRequest, next: HTTPNext): HTTPResponse {{
+    return if guard.allows(request) {{ next.proceed(request) }} else {{ HTTPResponse.from_text(403, \"closed\") }};
+}}
+class Visits"
+                    ),
+                )
+                .replace(
+                    "    _ = router.route(",
+                    "    inmut guard: Guard = Keeper(Tokens());
+    _ = router.add_middleware((request: HTTPRequest, next: HTTPNext): HTTPResponse => kept(guard, request, next));
+    _ = router.route(",
+                )
+        };
+        server.session.write(&guarded("true"));
+        server.session.wait_for("listening");
+        assert_eq!(server.count("hello ", ".label"), 1);
+
+        server.session.write(&guarded("false"));
+        server.session.wait_for(APPLIED);
+        let answer = server::ask(server.address, REQUEST).expect("an answer");
+        assert!(answer.ends_with("closed"), "{answer}");
+
+        server.session.write(&guarded("true"));
+        server.session.wait_for(APPLIED);
+        assert_eq!(server.count("hello ", ".label"), 2);
+        server.session.interrupt();
+    }
+
+    /// What is approved while the server runs is not a reason to start it
+    /// again, and what is taken from it is.
+    #[test]
+    fn a_server_starts_again_when_it_may_do_less() {
+        let mut server = Server::start("permissions");
+        let directory = server.session.directory.clone();
+        let allow = |requesters: &str| {
+            server::allow_listening(
+                &directory.join("program.zrk"),
+                &directory,
+                server.address,
+                requesters,
+            );
+        };
+        allow("local,another");
+        server.write("return \"more \" + count.to_string() + \".\";", LABEL);
+        server.session.wait_for(APPLIED);
+        assert_eq!(server.count("more ", ".label"), 1);
+
+        allow("local");
+        server.write(GREETING, LABEL);
+        let seen = server.session.wait_for("listening");
+        assert!(
+            seen.iter()
+                .any(|line| line.contains("restarting: its permissions changed")),
+            "{seen:#?}"
+        );
+        assert_eq!(server.count("hello ", ".label"), 1);
+        server.session.interrupt();
+    }
+
+    #[test]
+    fn a_server_starts_again_when_its_settings_change() {
+        let mut server = Server::start("settings");
+        let settings = server.session.directory.join(".env");
+        for text in ["PORT=1", "PORT=2"] {
+            assert_eq!(server.count("hello ", ".label"), 1);
+            std::fs::write(&settings, text).expect("write");
+            let seen = server.session.wait_for("listening");
+            assert!(
+                seen.iter()
+                    .any(|line| line.contains("restarting: `.env` changed")),
+                "{seen:#?}"
+            );
+        }
         server.session.interrupt();
     }
 }

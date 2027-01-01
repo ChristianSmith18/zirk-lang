@@ -106,8 +106,11 @@ impl Running {
             if changed.is_empty() {
                 continue;
             }
-            let answers = reached(before, &code_answering(&self.code, module), true);
-            let prepares = prepares(before, &code_answering(&self.code, module));
+            let answering = of_module(&self.code.answering, module);
+            let mut serving = of_module(&self.code.receiving, module);
+            serving.extend(&answering);
+            let answers = reached(before, &serving, true);
+            let prepares = prepares(before, &answering);
             for (name, function) in changed {
                 let door = self.doors.get(&(module.clone(), name.clone()));
                 if door.is_some_and(|signature| *signature != function.signature) {
@@ -134,8 +137,8 @@ impl Running {
     }
 }
 
-fn code_answering<'a>(code: &'a Code, module: &str) -> Vec<&'a str> {
-    (code.answering.iter())
+fn of_module<'a>(functions: &'a [(String, String)], module: &str) -> Vec<&'a str> {
+    (functions.iter())
         .filter(|(of, _)| of == module)
         .map(|(_, name)| name.as_str())
         .collect()

@@ -16,6 +16,10 @@
 //! for `ZIRK_WATCH_GET` until the answer contains it. The permission to listen
 //! is written, as a test does, in a user directory that exists only for this.
 //!
+//! `ZIRK_WATCH_ROUNDS` is how many times it changes, `ZIRK_WATCH_PAUSE` the
+//! milliseconds between two changes, and `ZIRK_WATCH_LOAD` how many clients ask
+//! all the time meanwhile. The memory of both processes is shown along the way.
+//!
 //! It must never talk to a server of the user. `ZIRK_WATCH_PORT`, as it is
 //! written in `src/main.zrk`, becomes a free port; nothing is asked before the
 //! process that listens there is the one this started; and an answer without
@@ -29,6 +33,8 @@ mod server;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use server::{allow_listening, ask};
@@ -61,8 +67,22 @@ impl Session {
         std::fs::write(file, original.replace(old, new)).expect("save the change");
     }
 
-    /// Whether the program that `zirk watch` started is the one that listens.
-    fn listens(&self, port: u16) -> bool {
+    /// Memory that `zirk watch` and its server use, in MB.
+    fn memory(&self, server: u32) -> [u64; 2] {
+        let watch = self.child.as_ref().map_or(0, Child::id);
+        [watch, server].map(|process| {
+            let output = Command::new("ps")
+                .args(["-o", "rss=", "-p", &process.to_string()])
+                .output();
+            (output.ok())
+                .and_then(|output| String::from_utf8(output.stdout).ok())
+                .and_then(|size| size.trim().parse::<u64>().ok())
+                .map_or(0, |size| size / 1024)
+        })
+    }
+
+    /// The process that listens, if it is the one that `zirk watch` started.
+    fn listener(&self, port: u16) -> Option<u32> {
         let first = |program: &str, arguments: &[&str]| {
             let output = Command::new(program).args(arguments).output().ok()?;
             let text = String::from_utf8(output.stdout).ok()?;
@@ -76,7 +96,7 @@ impl Session {
         );
         let parent = listener
             .and_then(|listener| first("ps", &["-o", "ppid=", "-p", &listener.to_string()]));
-        parent.is_some() && parent == self.child.as_ref().map(Child::id)
+        listener.filter(|_| parent.is_some() && parent == self.child.as_ref().map(Child::id))
     }
 }
 
@@ -142,13 +162,20 @@ fn save_to_answer() {
         .expect("start zirk watch");
     session.child = Some(child);
 
+    let pause = setting("ZIRK_WATCH_PAUSE", "300").parse().expect("a pause");
+    let clients: usize = setting("ZIRK_WATCH_LOAD", "0").parse().expect("clients");
+    let asked = [const { AtomicU64::new(0) }; 2];
+    let stop = Arc::new(AtomicBool::new(false));
+    let asked = Arc::new(asked);
+    let mut asking = Vec::new();
+    let (mut server, mut restarts) = (None, 0);
     let mut times = Vec::new();
     for round in 0..=rounds {
         let saved = Instant::now();
         if round > 0 {
             session.replace(&file, &text, &marked(round));
         } else {
-            until(|| session.listens(address.port()));
+            until(|| session.listener(address.port()).is_some());
         }
         until(|| {
             ask(address, &request).is_some_and(|answer| {
@@ -159,10 +186,37 @@ fn save_to_answer() {
         if round > 0 {
             times.push(saved.elapsed());
         }
-        assert!(session.listens(address.port()), "another server listens");
+        let listener = session.listener(address.port());
+        let now = listener.expect("another server listens");
+        restarts += usize::from(server.replace(now).is_some_and(|before| before != now));
+        if round == 0 {
+            for _ in 0..clients {
+                let (stop, asked) = (stop.clone(), asked.clone());
+                let (request, measurement) = (request.clone(), measurement.clone());
+                asking.push(std::thread::spawn(move || {
+                    while !stop.load(Ordering::Relaxed) {
+                        let answer = ask(address, &request);
+                        let right = answer.is_some_and(|answer| {
+                            answer.starts_with("HTTP/1.1 ") && answer.contains(&measurement)
+                        });
+                        asked[usize::from(!right)].fetch_add(1, Ordering::Relaxed);
+                    }
+                }));
+            }
+        }
+        if round % rounds.div_ceil(10) == 0 {
+            let [watch, server] = session.memory(now);
+            println!("BENCH_MEMORY round={round} watch_mb={watch} server_mb={server}");
+        }
         // The program is left alone for a moment, as a person would.
-        std::thread::sleep(Duration::from_millis(300));
+        std::thread::sleep(Duration::from_millis(pause));
     }
+    stop.store(true, Ordering::Relaxed);
+    for client in asking {
+        client.join().expect("a client");
+    }
+    let [right, lost] = [&asked[0], &asked[1]].map(|count| count.load(Ordering::Relaxed));
+    println!("BENCH_LOAD clients={clients} answers={right} lost={lost} restarts={restarts}");
     times.sort_unstable();
     println!(
         "BENCH name=watch_save_to_answer rounds={rounds} min_ms={} median_ms={} p95_ms={} max_ms={}",

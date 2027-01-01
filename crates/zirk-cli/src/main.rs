@@ -67,6 +67,14 @@ fn dispatch(args: &[String]) -> i32 {
         Some("build") => compile(&args[1..], Action::Build),
         #[cfg(feature = "backend")]
         Some("run") => compile(&args[1..], Action::Run),
+        Some("watch")
+            if args[1..]
+                .iter()
+                .any(|argument| ["--help", "-h"].contains(&argument.as_str())) =>
+        {
+            watch_help();
+            0
+        }
         Some("watch") => watch(&args[1..]),
 
         Some("--version" | "-V") => {
@@ -1355,6 +1363,19 @@ fn watch(args: &[String]) -> i32 {
         color,
     };
     zirk_cli::watch::run(&path, std::path::Path::new(OUTPUT_DIR), options)
+}
+
+fn watch_help() {
+    println!("Usage: zirk watch [file] [--restart] [--json] [--color=<auto|always|never>]");
+    println!();
+    println!("Runs the project, or the source file, and builds it again on every change.");
+    println!("A server receives the change while it runs when only functions that answer");
+    println!("requests changed. Otherwise the program starts again, and the reason is shown.");
+    println!("A change of `.env`, or of another `*.env` file of the project, starts it again.");
+    println!();
+    println!("  --restart          start the program again on every change");
+    println!("  --json             write diagnostics as JSON");
+    println!("  --color=<choice>   when to color diagnostics");
 }
 
 /// A program is replaced with Unix signals.
