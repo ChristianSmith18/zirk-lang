@@ -632,9 +632,16 @@ fn is_cloud_credentials_address(address: IpAddr) -> bool {
             .contains(&ip)
                 || ip
                     .to_ipv4_mapped()
+                    .or_else(|| translated_v4(ip))
                     .is_some_and(|ip| is_cloud_credentials_address(IpAddr::V4(ip)))
         }
     }
+}
+
+/// The IPv4 address that a network with NAT64 reaches through `ip`.
+fn translated_v4(ip: Ipv6Addr) -> Option<Ipv4Addr> {
+    let value = u128::from(ip);
+    (value >> 32 == 0x0064_ff9b << 64).then_some(Ipv4Addr::from(value as u32))
 }
 
 pub fn is_public_address(address: IpAddr) -> bool {
@@ -881,6 +888,7 @@ mod tests {
                 "http://[::ffff:169.254.169.254]:80",
                 "[::ffff:169.254.169.254]:80",
             ),
+            ("http://[64:ff9b::a9fe:a9fe]:80", "[64:ff9b::a9fe:a9fe]:80"),
             ("http://169.254.170.2:80", "169.254.170.2:80"),
             ("http://169.254.170.23:80", "169.254.170.23:80"),
             ("http://100.100.100.200:80", "100.100.100.200:80"),

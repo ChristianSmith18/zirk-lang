@@ -1219,7 +1219,10 @@ fn a_compiled_program_is_approved_once_until_its_code_changes() {
         text.contains("the code of the package plain changed"),
         "{text}"
     );
-    assert!(text.contains("Allow these 2 exact operations"), "{text}");
+    assert!(
+        text.contains("Allow these 2 exact operations, and the 3 approved before, whenever"),
+        "{text}"
+    );
     let (asked, kept) = text.split_once("also for this file:").unwrap();
     assert!(!asked.contains("filesystem.read"), "{text}");
     assert!(kept.contains("filesystem.read"), "{text}");

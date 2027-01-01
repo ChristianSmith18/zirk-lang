@@ -363,8 +363,9 @@ pub fn approve(path: &Path) -> Result<(), ApprovalError> {
         }
     }
     eprint!("{requests}");
-    if !kept.is_empty() {
-        let (kept, _) = requests_text(&shown(&kept), |name| program.requester(name));
+    // The yes is for these too: only the file says that their code is the same.
+    let (kept, kept_count) = requests_text(&shown(&kept), |name| program.requester(name));
+    if kept_count > 0 {
         eprint!("  Approved before, and also for this file:\n{kept}");
     }
     program.print_unnamed();
@@ -375,10 +376,14 @@ pub fn approve(path: &Path) -> Result<(), ApprovalError> {
     }
     discard_typed();
     eprint!(
-        "Allow {} whenever this program starts? [y/N] ",
+        "Allow {}{} whenever this program starts? [y/N] ",
         match count {
             1 => "this exact operation".to_owned(),
             count => format!("these {count} exact operations"),
+        },
+        match kept_count {
+            0 => String::new(),
+            count => format!(", and the {count} approved before,"),
         }
     );
     let mut answer = String::new();
