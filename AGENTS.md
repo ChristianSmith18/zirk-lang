@@ -33,9 +33,11 @@
   `./scripts/artifacts.py run -- cargo test -p <crate>`. It cleans up when the
   command ends. Runs do not wait for each other, so parallel work is fine.
 - **Success:** temporary files are removed. A secondary worktree also loses its
-  `target/`; the main worktree keeps its own up to 20 GB. If more runs will
-  follow in the same task, add `--keep "<reason>"`.
-- **Failure, and you will continue:** the cache is kept so you can resume. You
+  `target/`; the main worktree keeps its own up to 20 GB. A kept `target/` loses
+  the programs that a later build replaced and nobody used for an hour. If more
+  runs will follow in the same task, add `--keep "<reason>"`.
+- **Failure, and you will continue:** the cache is kept so you can resume, without
+  the programs that the tests built (`target/tmp`). You
   now own that cleanup: do not report the task as finished until a final `run`
   without `--keep` succeeds or you run `./scripts/clean.sh --here`.
 - **Failure, and the cache is useless or the work stops:** clean everything, with

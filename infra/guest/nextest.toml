@@ -14,12 +14,15 @@ final-status-level = "flaky"
 [profile.platform.junit]
 path = "junit.xml"
 
-# Starts four compilers of its own.
+# Starts four compilers of its own, and is the longest: it starts first, so that the others
+# fill the machine until the end.
 [[profile.platform.overrides]]
+priority = 100
 filter = 'test(/^the_valid_corpus_matches_in_release_builds$/)'
 threads-required = 4
 
 # One test that walks a whole corpus takes far longer than any other.
 [[profile.platform.overrides]]
 filter = 'test(/^(the_valid_corpus|demos_and_examples)_/)'
+priority = 90
 slow-timeout = { period = "300s", terminate-after = 10 }

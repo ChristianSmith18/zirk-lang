@@ -36,6 +36,7 @@ import uuid
 from contextlib import contextmanager
 from pathlib import Path
 
+import old_programs
 import shared_libraries
 
 
@@ -239,8 +240,19 @@ def finish(state, record, path, code, args):
             path.unlink(missing_ok=True)
         if not resume:
             shutil.rmtree(record["tmp"], ignore_errors=True)
-            if not busy and is_target(target):
-                set_aside(state, target if remove_target else target / "tmp")
+        if not busy and is_target(target):
+            # The programs that tests build do not help to resume: each run
+            # writes them again, and a suite leaves about 7 GB of them.
+            set_aside(state, target if remove_target else target / "tmp")
+            if not failed and not remove_target:
+                try:
+                    count, freed = old_programs.remove(target)
+                except (OSError, ValueError) as error:
+                    # Not worth failing a run that succeeded.
+                    say(f"replaced programs kept: {error}")
+                else:
+                    if count:
+                        say(f"removed {count} replaced programs, {freed / 1e9:.1f} GB")
         # This run replaces whatever the same worktree still had pending.
         for other in others:
             same = other["worktree"] == worktree and other["target"] == str(target)
