@@ -3079,11 +3079,20 @@ share class HTTPRequest {
     // and the client can write anything before, so it is counted from the end.
     // Without that many addresses nothing changes.
     trust_proxies(proxies: UInt64 = 1): Void {
-        inmut seen = this.headers().get_all("x-forwarded-for").join(",").split(",");
+        mut seen: List<String> = List();
+        match this.header_values("x-forwarded-for") {
+            Error(_) => { return; }
+            Ok(lines) => {
+                for line in lines {
+                    for address in line.split(",") { seen.add(address); }
+                }
+            }
+        }
         if proxies == 0 || seen.length < proxies { return; }
         inmut address = HTTPRequest._address_in(seen[seen.length - proxies].trim());
         if address != "" { this.client_value = address; }
     }
+
     // `203.0.113.7`, `203.0.113.7:4711`, `2001:db8::7` or `[2001:db8::7]:4711`
     // without the port, and nothing when it is not an address.
     static _address_in(text: String): String {
