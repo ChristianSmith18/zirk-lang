@@ -105,4 +105,4 @@
 - [x] 14.3 Name the field and the reason when one is missing or has another type; verify nested objects, lists, ranges, enums and forms.
 - [x] 14.4 Answer a case of an enum with its name, and describe it in the OpenAPI document.
 - [x] 14.5 Add `form_file`, and read the texts of a form with files in `form_body`; verify one, several, none, an empty input, and that the body is read once.
-- [ ] 14.6 Run the full suite and `openspec validate --strict`.
+- [x] 14.6 Run the full suite and `openspec validate --strict`.
