@@ -583,6 +583,70 @@ class Visits"
         server.session.interrupt();
     }
 
+    /// A rule of a parameter is written in the function, so it is built from
+    /// the start. What comes after it in the file moves, closures included.
+    #[test]
+    fn a_function_with_a_rule_changes_without_starting_again() {
+        const CALLS: &str =
+            "try { return limited(3); } catch ValidationError(error) { return \"refused\"; }";
+        let mut server = Server::start("rule");
+        let limited = |text: &str| {
+            Server::program(server.address, GREETING, CALLS).replace(
+                "fn label()",
+                &format!(
+                    "fn limited(@Max(10) value: Int32): String {{ return {text}; }}\n\nfn label()"
+                ),
+            ).replace(
+                "import { println }",
+                "import { ValidationError } from std.data;\nimport { Max } from std.data::validate;\nimport { println }",
+            )
+            // Nothing asks for it before the first request.
+            .replace("println(\"starting with\", label());", "")
+        };
+        server.session.write(&limited("\"short\""));
+        server.session.wait_for("listening");
+        assert_eq!(server.count("hello ", ".short"), 1);
+        server
+            .session
+            .write(&limited("\"a longer one \" + value.to_string()"));
+        server.session.wait_for(APPLIED);
+        assert_eq!(server.count("hello ", ".a longer one 3"), 2);
+        server.session.interrupt();
+    }
+
+    /// The server keeps its closures, and each one has the values it took when
+    /// it was made, in the order of its text.
+    #[test]
+    fn a_closure_that_takes_other_values_starts_again() {
+        let mut server = Server::start("captures");
+        let answers = |body: &str| {
+            Server::program(server.address, GREETING, LABEL)
+                .replace("=> answer(visits));", &format!("=> {body});"))
+                .replace(
+                    "    inmut router",
+                    "    inmut first = \"one\";\n    inmut second = \"two\";\n    inmut router",
+                )
+        };
+        let text = |text: &str| answers(&format!("HTTPResponse.from_text(200, {text})"));
+        let asked = |server: &Server| {
+            let answer = server::ask(server.address, REQUEST).expect("an answer");
+            answer.rsplit("\r\n").next().expect("a body").to_owned()
+        };
+        server.session.write(&text("first + second"));
+        server.session.wait_for("listening");
+        assert_eq!(asked(&server), "onetwo");
+
+        // Another text with the same values.
+        server.session.write(&text("first + \"-\" + second"));
+        server.session.wait_for(APPLIED);
+        assert_eq!(asked(&server), "one-two");
+
+        server.session.write(&text("second + \"-\" + first"));
+        server.session.wait_for("listening");
+        assert_eq!(asked(&server), "two-one");
+        server.session.interrupt();
+    }
+
     /// What is approved while the server runs is not a reason to start it
     /// again, and what is taken from it is.
     #[test]
