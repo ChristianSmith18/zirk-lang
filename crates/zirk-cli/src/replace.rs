@@ -133,6 +133,11 @@ impl Running {
                 {
                     return Err(format!("`{}` does not only answer requests", shown(name)));
                 }
+                // The program may keep a closure. It has the values that it took
+                // where it was made, so that place has to be as it was.
+                if zirk_ir::is_lifted(name) && !made_as_before(before, now, name) {
+                    return Err("a closure is made in another way".into());
+                }
                 update.replacements.push(function.symbols(module, name));
                 update.names.push(shown(name));
             }
@@ -182,6 +187,15 @@ fn reached<'a>(summary: &'a Summary, from: &[&'a str], tables: bool) -> HashSet<
         }
     }
     reached
+}
+
+/// Whether everything that named `name` has the code it had.
+fn made_as_before(before: &Summary, now: &Summary, name: &str) -> bool {
+    (before.functions.iter())
+        .filter(|(_, function)| function.functions.iter().any(|one| one == name))
+        .all(|(by, function)| {
+            (now.functions.get(by)).is_some_and(|same| same.code == function.code)
+        })
 }
 
 /// Everything that is named by what does not answer requests.
@@ -408,6 +422,23 @@ mod tests {
             (answer.code, answer.signature) = (100, 1);
         });
         assert!(signature.unwrap_err().contains("signature"));
+    }
+
+    #[test]
+    fn a_closure_made_in_another_way_is_not_replaced() {
+        let with = |maker: u64, code: u64| {
+            let mut server = server();
+            let functions = &mut server.modules.get_mut(MODULE).unwrap().functions;
+            functions.insert("lambda.4".into(), function(code, &[]));
+            let handler = functions.get_mut("handler").unwrap();
+            handler.functions.push("lambda.4".into());
+            handler.code = function(maker, &[]).code;
+            server
+        };
+        let running = Running::new(with(1, 6), &[]);
+        assert!(running.update(&with(1, 7), &[]).is_ok());
+        assert!(running.update(&with(2, 6), &[]).is_ok());
+        assert!(running.update(&with(2, 7), &[]).is_err());
     }
 
     /// The door of a function that was removed is still there.
