@@ -115,9 +115,9 @@
 
 ## 16. Many requests at the same time
 
-- [ ] 16.1 Judge a route by the fields and collections it shares and by the functions that a function value can be; verify routes that only look safe, in `http_routes`.
-- [ ] 16.2 Bound the memory of all the bodies of a server with `max_body_memory_bytes`; verify HTTP/1.1 and HTTP/2 with more large bodies than fit.
-- [ ] 16.3 Accept 1,024 connections and handlers without configuration.
+- [x] 16.1 Judge a route by the fields and collections it shares and by the functions that a function value can be; verify routes that only look safe, in `http_routes`.
+- [x] 16.2 Bound the memory of all the bodies of a server with `max_body_memory_bytes`; verify HTTP/1.1 and HTTP/2 with more large bodies than fit.
+- [x] 16.3 Accept 1,024 connections and handlers without configuration.
 - [ ] 16.4 Run the full suite and `openspec validate --strict`.
 
 ## 17. Bodies larger than the memory

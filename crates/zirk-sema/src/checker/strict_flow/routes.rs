@@ -96,6 +96,8 @@ fn leaf_reason(binding: &str) -> String {
 /// The bodies that answering a request may run.
 struct Reachable {
     bodies: Vec<Body>,
+    /// The same ones.
+    seen: HashSet<Body>,
     /// The function values among them that were made before any request.
     stored: HashSet<Body>,
     /// The calls of function values that nothing in the program can be.
@@ -365,18 +367,18 @@ impl<'a> Walk<'a, '_> {
     fn known_reachable(&self, body: Body, outside: &HashSet<Body>) -> Reachable {
         let mut reachable = Reachable {
             bodies: vec![body],
+            seen: std::iter::once(body).collect(),
             stored: HashSet::new(),
             unknown: Vec::new(),
         };
-        let mut seen: HashSet<Body> = std::iter::once(body).collect();
         let mut starts: BTreeSet<Start> = BTreeSet::new();
         let mut reached = places::Reached::default();
         loop {
-            let before = (seen.len(), reachable.stored.len());
+            let before = (reachable.seen.len(), reachable.stored.len());
             let mut next = 0;
             while let Some(found) = reachable.bodies.get(next) {
                 for &callee in self.flow.calls.get(found).into_iter().flatten() {
-                    if callee.is_some() && seen.insert(callee) {
+                    if callee.is_some() && reachable.seen.insert(callee) {
                         reachable.bodies.push(callee);
                     }
                 }
@@ -399,9 +401,9 @@ impl<'a> Walk<'a, '_> {
                         if before {
                             reachable.stored.insert(escape.body);
                         }
-                        if before || seen.contains(&escape.made_in) {
+                        if before || reachable.seen.contains(&escape.made_in) {
                             is_known = true;
-                            if seen.insert(escape.body) {
+                            if reachable.seen.insert(escape.body) {
                                 reachable.bodies.push(escape.body);
                             }
                         }
@@ -412,7 +414,7 @@ impl<'a> Walk<'a, '_> {
                     }
                 }
             }
-            if before == (seen.len(), reachable.stored.len()) {
+            if before == (reachable.seen.len(), reachable.stored.len()) {
                 return reachable;
             }
         }
@@ -450,59 +452,103 @@ impl<'a> Walk<'a, '_> {
         reachable: &Reachable,
         outside: &HashSet<Body>,
     ) -> Captured {
-        let reached: HashSet<Body> = reachable.bodies.iter().copied().collect();
+        let reached = &reachable.seen;
         let mut shared = Vec::new();
+        // Most bodies read what others already did, and only for a function
+        // made before the route does the answer depend on which one reads it.
+        let mut looked = self.looked_at.borrow_mut();
+        let (last, looks) = &mut *looked;
+        *last += 1;
+        looks.resize(self.graph.nodes.len(), 0);
         for &body in &reachable.bodies {
-            let is_stored = (reachable.stored.iter()).any(|&kept| self.written_inside(body, kept));
-            for (node, name) in self.captures(&[body]) {
+            let is_stored = !reachable.stored.is_empty()
+                && self
+                    .around(body)
+                    .any(|outer| reachable.stored.contains(&outer));
+            for (node, name) in self.flow.uses.get(&body).into_iter().flatten() {
+                if !is_stored {
+                    if looks[*node] == *last {
+                        continue;
+                    }
+                    looks[*node] = *last;
+                }
                 // Its own variables, and those of a function it calls, which
                 // each call makes anew. A function value made before keeps the
                 // variables of the call that made it.
-                let own = self.flow.declared_by.get(&node).is_some_and(|&declared| {
+                let own = self.flow.declared_by.get(node).is_some_and(|&declared| {
                     self.written_inside(declared, route)
                         || (reached.contains(&declared)
                             && declared.is_some()
                             && !self.written_inside(route, declared)
                             && !(is_stored
                                 && outside.contains(&declared)
-                                && !reachable.stored.iter().any(|&kept| {
-                                    self.written_inside(body, kept)
-                                        && self.written_inside(declared, kept)
+                                && !self.around(declared).any(|kept| {
+                                    reachable.stored.contains(&kept)
+                                        && self.written_inside(body, kept)
                                 })))
                 });
                 if !own {
-                    shared.push((node, name));
+                    shared.push((*node, name.clone()));
                 }
             }
         }
         shared
     }
 
+    /// `body` and each one it is written in, without the file body.
+    fn around(&self, body: Body) -> impl Iterator<Item = Body> + '_ {
+        std::iter::successors(body, |span| self.flow.parents.get(span).copied().flatten()).map(Some)
+    }
+
     /// Marks what each route shares. Calls carry the marks to the caller's
     /// values in the next round.
     pub(super) fn mark_routes(&mut self, program: Body) {
         let outside = self.outside_routes(program);
-        let mut marks = Vec::new();
+        let mut marks: HashMap<usize, Bits> = HashMap::new();
         for route in self.flow.routes.iter().filter(|route| route.body.is_some()) {
             let reachable = self.known_reachable(route.body, &outside);
             for (node, _) in self.shared_by_route(route.body, &reachable, &outside) {
-                marks.push((node, route.id));
+                marks.entry(node).or_default().insert(route.id);
             }
         }
-        for (node, route) in marks {
-            self.graph.share_with_route(node, route);
+        for (node, routes) in marks {
+            self.graph.share_with_routes(node, &routes);
         }
     }
 
     pub(super) fn route_answers(&mut self, program: Body) -> Vec<HttpRoute> {
         let outside = self.outside_routes(program);
         let during = self.while_serving();
-        let others: Vec<Write> = (self.flow.placed.iter())
-            .filter(|(body, _)| during.as_ref().is_none_or(|during| during.contains(body)))
-            .flat_map(|(_, writes)| writes.iter().cloned())
+        let mut others: HashMap<usize, Vec<Write>> = HashMap::new();
+        for (body, writes) in &self.flow.placed {
+            if during.as_ref().is_none_or(|during| during.contains(body)) {
+                for write in writes {
+                    let node = self.graph.find(write.node);
+                    others.entry(node).or_default().push(write.clone());
+                }
+            }
+        }
+        // The bodies that each operation of a task is written in.
+        let bodies: HashSet<Span> = (self.flow.calls.iter())
+            .flat_map(|(caller, callees)| std::iter::once(caller).chain(callees))
+            .chain(self.flow.routes.iter().map(|route| &route.body))
+            .chain(self.escapes.iter().map(|escape| &escape.body))
+            .copied()
+            .flatten()
+            .collect();
+        let operations: Vec<(Vec<Body>, Span, String)> = (self.checker.worker_operation_sites)
+            .iter()
+            .map(|(&at, operation)| {
+                let around = (bodies.iter())
+                    .filter(|body| self.checker.places.encloses(**body, at))
+                    .map(|body| Some(*body))
+                    .collect();
+                (around, at, operation.to_string())
+            })
             .collect();
         let program_side =
             |walk: &Self, at: Span| (!walk.graph.library.contains(&at.file)).then_some(at);
+        let mut answered = places::Answered::default();
         let mut answers = Vec::new();
         for route in std::mem::take(&mut self.flow.routes) {
             let mut obstacles: Vec<RouteObstacle> = Vec::new();
@@ -527,17 +573,23 @@ impl<'a> Walk<'a, '_> {
                         });
                     }
                 }
-                for (&at, operation) in &self.checker.worker_operation_sites {
-                    let places = &self.checker.places;
-                    if (reachable.bodies.iter().flatten()).any(|body| places.encloses(*body, at)) {
+                for (around, at, operation) in &operations {
+                    if around.iter().any(|body| reachable.seen.contains(body)) {
                         obstacles.push(RouteObstacle {
-                            at: program_side(self, at),
+                            at: program_side(self, *at),
                             reason: format!("it uses {operation}, which needs its task"),
                         });
                     }
                 }
                 let shared = self.shared_by_route(route.body, &reachable, &outside);
-                self.shared_writes(&route, &reachable.bodies, shared, &others, &mut obstacles);
+                self.shared_writes(
+                    &route,
+                    &reachable.bodies,
+                    shared,
+                    &others,
+                    &mut answered,
+                    &mut obstacles,
+                );
             }
             // Those with a place in the program first, in reading order.
             obstacles.sort_by_key(|obstacle| {
@@ -563,7 +615,8 @@ impl<'a> Walk<'a, '_> {
         route: &RouteSite,
         bodies: &[Body],
         shared: Captured,
-        others: &[Write],
+        others: &HashMap<usize, Vec<Write>>,
+        answered: &mut places::Answered,
         obstacles: &mut Vec<RouteObstacle>,
     ) {
         let mut names: HashMap<usize, (Arc<str>, BTreeSet<Start>)> = HashMap::new();
@@ -587,14 +640,17 @@ impl<'a> Walk<'a, '_> {
                 accesses.add(of_body);
             }
         }
-        let mut reached = HashMap::new();
         let mut own: HashSet<usize> = HashSet::new();
+        let placed = std::mem::take(&mut self.flow.placed);
         for body in bodies {
-            for write in self.flow.placed.get(body).cloned().unwrap_or_default() {
+            let Some(writes) = placed.get(body) else {
+                continue;
+            };
+            for write in writes {
                 let class = self.graph.find(write.node);
                 if let Some((name, starts)) = names.get(&class)
                     && !write.guarded
-                    && self.touches(&write.places, &accesses, starts, &mut reached)
+                    && self.touches(&write.places, &accesses, starts, answered)
                 {
                     own.insert(class);
                     obstacles.push(RouteObstacle {
@@ -604,14 +660,16 @@ impl<'a> Walk<'a, '_> {
                 }
             }
         }
-        for write in others {
-            let node = self.graph.find(write.node);
-            if own.contains(&node) || !self.graph.nodes[node].routes.contains(&route.id) {
-                continue;
-            }
+        self.flow.placed = placed;
+        let of_route = |(node, _): &(&usize, &Vec<Write>)| {
+            !own.contains(node) && self.graph.nodes[**node].routes.contains(route.id)
+        };
+        for (&node, write) in (others.iter().filter(of_route))
+            .flat_map(|(node, writes)| writes.iter().map(move |write| (node, write)))
+        {
             let named = names.get(&node);
             let starts = named.map_or(&everything, |(_, starts)| starts);
-            if !self.touches(&write.places, &accesses, starts, &mut reached) {
+            if !self.touches(&write.places, &accesses, starts, answered) {
                 continue;
             }
             let reason = match named {
@@ -627,13 +685,13 @@ impl<'a> Walk<'a, '_> {
 }
 
 impl Graph {
-    /// A route reaches the value and everything inside it.
-    pub(super) fn share_with_route(&mut self, id: usize, route: u32) {
+    /// These routes reach the value and everything inside it.
+    pub(super) fn share_with_routes(&mut self, id: usize, routes: &Bits) {
+        if routes.is_empty() {
+            return;
+        }
         for id in [self.find(id), self.inner(id)] {
-            if !self.nodes[id].routes.contains(&route) {
-                self.nodes[id].routes.push(route);
-                self.changed = true;
-            }
+            self.changed |= self.nodes[id].routes.add(routes);
         }
     }
 }
