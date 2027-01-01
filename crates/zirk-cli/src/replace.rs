@@ -346,6 +346,7 @@ mod tests {
         Code {
             modules: [(MODULE.to_owned(), summary)].into(),
             answering: vec![(MODULE.to_owned(), "handler".to_owned())],
+            receiving: Vec::new(),
         }
     }
 
@@ -370,6 +371,25 @@ mod tests {
             summary.functions.insert("new".into(), function(6, &[]));
         });
         assert_eq!(added.unwrap(), ["handler", "new"]);
+    }
+
+    /// A guard is named where the server is prepared, and runs later, unless
+    /// the program can give it a request by itself.
+    #[test]
+    fn what_receives_a_request_only_answers() {
+        for (makes_requests, replaced) in [(false, true), (true, false)] {
+            let mut code = server();
+            let functions = &mut code.modules.get_mut(MODULE).unwrap().functions;
+            let mut start = vec!["both", "guard"];
+            start.extend(makes_requests.then_some("HTTPRequest$static$create"));
+            functions.insert("start".into(), function(2, &start));
+            functions.insert("guard".into(), function(6, &["token"]));
+            functions.insert("token".into(), function(7, &[]));
+            code.receiving = vec![(MODULE.to_owned(), "guard".to_owned())];
+            let running = Running::new(code.clone(), &[]);
+            change("token")(code.modules.get_mut(MODULE).unwrap());
+            assert_eq!(running.update(&code, &[]).is_ok(), replaced);
+        }
     }
 
     #[test]

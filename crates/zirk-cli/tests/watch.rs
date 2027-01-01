@@ -562,6 +562,24 @@ class Visits"
         server.session.write(&guarded("true"));
         server.session.wait_for(APPLIED);
         assert_eq!(server.count("hello ", ".label"), 2);
+
+        // A program that makes requests may run the guard before it answers.
+        let asks_itself = |valid: &str| {
+            guarded(valid).replace(
+                "    println(\"starting with\"",
+                "    _ = HTTPRequest.create(HTTPMethod.Get, \"/\");
+    println(\"starting with\"",
+            )
+        };
+        server.session.write(&asks_itself("true"));
+        server.session.wait_for("listening");
+        server.session.write(&asks_itself("false"));
+        let seen = server.session.wait_for("listening");
+        assert!(
+            seen.iter()
+                .any(|line| line.contains("restarting: `Tokens.valid`")),
+            "{seen:#?}"
+        );
         server.session.interrupt();
     }
 
