@@ -6561,7 +6561,7 @@ fn valid_contract_object_assignment_and_field_access() {
 #[test]
 fn valid_class_omitted_field_takes_its_type_default() {
     accepted(
-        "class Settings { count: Int32; flag: Boolean; }
+        "class Settings { private count: Int32; private flag: Boolean; name: String?; }
          fn main(): Void { mut s = Settings(); }",
     );
 }
@@ -15580,7 +15580,7 @@ fn an_implicit_constructor_cannot_leave_an_object_without_value() {
     for field in [
         "",
         "address: Address?;",
-        "address: Address = Address();",
+        "address: Address = Address(city: \"Lima\");",
         "tags: List<String> = [];",
         "amount: Int32 = 1;",
         "private amount: Int32;",

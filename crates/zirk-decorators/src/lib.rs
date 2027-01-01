@@ -17108,7 +17108,8 @@ mod tests {
                      target.contracts.length == 2 &&\n\
                      target.members.length == 2 && target.source_file == \"decorator-expansion.zrk\" &&\n\
                      target.source_start != \"\" && target.source_end != \"\" { return 1; } return 0; }\n\
-                 attribute(target) { if target.name == \"label\" && target.type_name == \"String\" &&\n\
+                 attribute(target) { if target.name == \"initial\" && target.type_name == \"Int32\" { return 1; }\n\
+                     if target.name == \"label\" && target.type_name == \"String\" &&\n\
                      target.visibility == \"public\" && target.mutability == \"mutable\" { return 1; } return 0; }\n\
                  function(target) { if target.name == \"run\" && target.signature == \"(value: Int32) -> Void\" &&\n\
                      target.parameters.length == 1 && target.has_body && !target.is_static &&\n\
@@ -17132,7 +17133,8 @@ mod tests {
             "{}",
             sink.render(zirk_diagnostics::RenderStyle::Human)
         );
-        assert_eq!(resolved.decorator_applications.len(), 7);
+        // The parameter that is also a field has both blocks.
+        assert_eq!(resolved.decorator_applications.len(), 8);
         for application in &resolved.decorator_applications {
             let prepared = lower_decorator_application_callable(
                 &mut sources,

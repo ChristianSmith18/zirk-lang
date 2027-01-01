@@ -1241,7 +1241,7 @@ fn check_generated_component_templates(
         }
         sink.emit(diagnostic);
     }
-    (!sink.has_errors()).then_some((checked, template_maps))
+    (!sink.has_errors()).then(|| (adopt_expansion(program, checked), template_maps))
 }
 
 fn normalize_component_path(path: &Path) -> Result<String, ()> {
@@ -1881,7 +1881,7 @@ fn check_generated_persistence_mappings(
         }
         sink.emit(diagnostic);
     }
-    (!sink.has_errors()).then_some((checked, maps))
+    (!sink.has_errors()).then(|| (adopt_expansion(program, checked), maps))
 }
 
 fn persistence_codec_type(codec: &str) -> Option<&'static str> {
@@ -2300,7 +2300,7 @@ fn check_generated_provider_factories(
         }
         sink.emit(diagnostic);
     }
-    (!sink.has_errors()).then_some(checked)
+    (!sink.has_errors()).then(|| adopt_expansion(program, checked))
 }
 
 /// Writes the statement that builds one provider of a scope. When it can fail,
@@ -3192,6 +3192,18 @@ fn install_framework_route_factory_placeholder(
     program.json_requests.extend(generated.json_requests);
     program.named_calls.extend(generated.named_calls);
     true
+}
+
+/// Keeps what the check added for the generated code, such as the function that
+/// reads a data class which only that code asks for.
+fn adopt_expansion(
+    program: &mut zirk_ast::Program,
+    mut checked: zirk_sema::CheckedProgram,
+) -> zirk_sema::CheckedProgram {
+    if let Some(expanded) = checked.expanded_program.take() {
+        *program = expanded;
+    }
+    checked
 }
 
 pub(crate) fn is_framework_route_placeholder(
