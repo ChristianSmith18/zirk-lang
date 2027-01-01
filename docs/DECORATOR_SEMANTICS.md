@@ -350,11 +350,7 @@ reaches:
 
 ```zirk
 class RouteDocumentDescriptor {
-    construct(
-        public path: String,
-        public title: String,
-        public version: String,
-    ) { }
+    construct(public path: String, public title: String, public version: String) { }
 }
 ```
 
@@ -409,11 +405,7 @@ text that a step can read by name, such as the roles that a route asks for:
 
 ```zirk
 class RouteMetadataDescriptor {
-    construct(
-        public handler: String,
-        public name: String,
-        public values: Array<String>,
-    ) { }
+    construct(public handler: String, public name: String, public values: Array<String>) { }
 }
 ```
 
