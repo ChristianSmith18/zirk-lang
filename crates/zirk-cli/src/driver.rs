@@ -1736,10 +1736,10 @@ fn exe_name(stem: &str) -> String {
 
 /// Runs an already compiled executable and returns its exit code.
 ///
-/// On Unix, SIGINT received by the CLI is forwarded to the direct child and
-/// the child's resulting status is preserved. Other platforms retain the
-/// standard-library wait behavior; signal forwarding is not implemented
-/// there yet.
+/// On Unix, a SIGINT, SIGTERM or SIGHUP received by the CLI is forwarded to the
+/// direct child and the child's resulting status is preserved. Other platforms
+/// retain the standard-library wait behavior; signal forwarding is not
+/// implemented there yet.
 pub fn run(executable: &Path) -> Result<i32, Box<Diagnostic>> {
     let mut command = Command::new(executable);
     command.env_remove("ZIRK_RUNTIME_PERMISSION_GRANT");
@@ -1797,7 +1797,7 @@ pub fn runtime_command(
 
 fn run_command(command: &mut Command, executable: &Path) -> Result<i32, Box<Diagnostic>> {
     #[cfg(unix)]
-    let status = run_command_with_sigint_forwarding(command, executable)?;
+    let status = run_command_with_signal_forwarding(command, executable)?;
 
     // No portable, safe standard-library API currently forwards console
     // signals to one child on non-Unix targets. Keep the existing wait
@@ -1834,7 +1834,7 @@ fn execution_error(executable: &Path, error: std::io::Error) -> Box<Diagnostic> 
 }
 
 #[cfg(unix)]
-fn run_command_with_sigint_forwarding(
+fn run_command_with_signal_forwarding(
     command: &mut Command,
     executable: &Path,
 ) -> Result<ExitStatus, Box<Diagnostic>> {
@@ -1846,34 +1846,43 @@ fn run_command_with_sigint_forwarding(
 
     use nix::sys::signal::{Signal, kill};
     use nix::unistd::Pid;
-    use signal_hook::consts::SIGINT;
     use signal_hook::low_level::unregister;
 
-    // Respect an inherited ignore disposition. Unix preserves SIG_IGN across
-    // exec; replacing it in the CLI would unexpectedly make both the parent
-    // and generated child respond to Ctrl-C.
-    let mut inherited: libc::sigaction = unsafe { std::mem::zeroed() };
-    // SAFETY: query the disposition for SIGINT without changing it.
-    if unsafe { libc::sigaction(libc::SIGINT, std::ptr::null(), &mut inherited) } == 0
-        && inherited.sa_sigaction == libc::SIG_IGN
-    {
-        return command
-            .status()
-            .map_err(|error| execution_error(executable, error));
+    struct Forwarded {
+        signal: Signal,
+        received: Arc<AtomicBool>,
+        registration: signal_hook::SigId,
+    }
+    impl Drop for Forwarded {
+        fn drop(&mut self) {
+            unregister(self.registration);
+        }
     }
 
     // signal-hook confines the OS signal handler to an atomic flag. Process
     // signaling and child waiting happen on this ordinary thread.
-    let interrupted = Arc::new(AtomicBool::new(false));
-    let signal_id = signal_hook::flag::register(SIGINT, Arc::clone(&interrupted))
-        .map_err(|error| execution_error(executable, error))?;
-    struct SignalRegistration(signal_hook::SigId);
-    impl Drop for SignalRegistration {
-        fn drop(&mut self) {
-            unregister(self.0);
+    let mut forwarded = Vec::new();
+    for signal in [Signal::SIGINT, Signal::SIGTERM, Signal::SIGHUP] {
+        // Respect an inherited ignore disposition. Unix preserves SIG_IGN across
+        // exec; replacing it in the CLI would unexpectedly make both the parent
+        // and generated child respond to a signal such as Ctrl-C.
+        let mut inherited: libc::sigaction = unsafe { std::mem::zeroed() };
+        // SAFETY: query the disposition of the signal without changing it.
+        if unsafe { libc::sigaction(signal as libc::c_int, std::ptr::null(), &mut inherited) } == 0
+            && inherited.sa_sigaction == libc::SIG_IGN
+        {
+            continue;
         }
+        let received = Arc::new(AtomicBool::new(false));
+        let registration =
+            signal_hook::flag::register(signal as libc::c_int, Arc::clone(&received))
+                .map_err(|error| execution_error(executable, error))?;
+        forwarded.push(Forwarded {
+            signal,
+            received,
+            registration,
+        });
     }
-    let _signal_registration = SignalRegistration(signal_id);
 
     let mut child = command
         .spawn()
@@ -1891,7 +1900,13 @@ fn run_command_with_sigint_forwarding(
             }
         }
 
-        if interrupted.swap(false, Ordering::Relaxed) {
+        for Forwarded {
+            signal, received, ..
+        } in &forwarded
+        {
+            if !received.swap(false, Ordering::Relaxed) {
+                continue;
+            }
             // Forward only to this direct child. In particular, do not signal
             // its process group or descendants.
             let Ok(pid) = i32::try_from(child.id()) else {
@@ -1905,7 +1920,7 @@ fn run_command_with_sigint_forwarding(
                     ),
                 ));
             };
-            if let Err(error) = kill(Pid::from_raw(pid), Signal::SIGINT) {
+            if let Err(error) = kill(Pid::from_raw(pid), *signal) {
                 match child.try_wait() {
                     Ok(Some(_)) => {
                         return child
@@ -1984,13 +1999,14 @@ mod signal_forwarding_tests {
         assert_eq!(actual, expected);
     }
 
-    fn exercise_signal(target: SignalTarget, expected: i32) {
+    fn exercise_signal(target: SignalTarget, signal: Signal, expected: i32) {
         let ready = test_path("ready");
         let cleaned = test_path("cleaned");
         let shell = format!(
-            "trap \"echo cleaned > '{}'; exit {}\" INT; echo $$ > '{ready}.new'; mv '{ready}.new' '{ready}'; while :; do sleep 0.02; done",
+            "trap \"echo cleaned > '{}'; exit {}\" {}; echo $$ > '{ready}.new'; mv '{ready}.new' '{ready}'; while :; do sleep 0.02; done",
             cleaned.display(),
             expected,
+            signal.as_str().trim_start_matches("SIG"),
             ready = ready.display()
         );
         let mut helper = Command::new(std::env::current_exe().expect("test executable"))
@@ -2020,7 +2036,7 @@ mod signal_forwarding_tests {
                 .parse()
                 .expect("valid child pid"),
         };
-        kill(Pid::from_raw(pid), Signal::SIGINT).expect("send SIGINT");
+        kill(Pid::from_raw(pid), signal).expect("send the signal");
 
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
@@ -2039,7 +2055,7 @@ mod signal_forwarding_tests {
             }
             assert!(
                 Instant::now() < deadline,
-                "helper did not exit after SIGINT"
+                "helper did not exit after {signal}"
             );
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -2056,12 +2072,18 @@ mod signal_forwarding_tests {
 
     #[test]
     fn parent_only_sigint_is_forwarded_and_child_exit_124_is_preserved() {
-        exercise_signal(SignalTarget::ParentOnly, 124);
+        exercise_signal(SignalTarget::ParentOnly, Signal::SIGINT, 124);
+    }
+
+    #[test]
+    fn parent_only_requests_to_end_reach_the_child() {
+        exercise_signal(SignalTarget::ParentOnly, Signal::SIGTERM, 21);
+        exercise_signal(SignalTarget::ParentOnly, Signal::SIGHUP, 22);
     }
 
     #[test]
     fn direct_child_sigint_keeps_its_exit_status() {
-        exercise_signal(SignalTarget::DirectChild, 37);
+        exercise_signal(SignalTarget::DirectChild, Signal::SIGINT, 37);
     }
 
     #[test]
