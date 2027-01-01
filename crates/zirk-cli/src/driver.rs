@@ -351,7 +351,7 @@ fn finish(
         );
         return Compilation::failed(sink);
     }
-    match declared_permissions(&module_roots, project.as_ref()) {
+    match declared_permissions(module_roots, project.as_ref()) {
         Ok(declared) => ir.declared_permissions = declared,
         Err(error) => {
             sink.emit(
