@@ -162,6 +162,8 @@ Commands and permissions:
   much shorter machine code, with overflow and index checks in place.
 - `zirk check` and `zirk build` check only the part of the standard library
   that a program uses, instead of the whole module it imports from.
+- A program with many decorators compiles in less than half the time: the code
+  of the decorators is verified once, and not once for each place they are in.
 
 ### Type algebra and narrowing
 
