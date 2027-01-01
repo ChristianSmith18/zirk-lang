@@ -3653,17 +3653,17 @@ fn types_within(checked: &CheckedProgram, span: Span) -> Vec<Type> {
     let mut types: Vec<_> = checked
         .expr_types
         .iter()
-        .filter(|(at, _)| at.file == span.file && at.start >= span.start && at.end <= span.end)
+        .filter(|(at, _)| checked.places.encloses(span, **at))
         .collect();
-    types.sort_unstable_by_key(|(at, _)| (at.start, at.end));
+    types.sort_unstable_by_key(|(at, _)| checked.places.order(**at));
     // A `for` over an `Iterable<T>` also needs `Iteration<T>`, which no
     // expression of the body has.
     let mut loops: Vec<_> = checked
         .for_in_iteration
         .iter()
-        .filter(|(at, _)| at.file == span.file && at.start >= span.start && at.end <= span.end)
+        .filter(|(at, _)| checked.places.encloses(span, **at))
         .collect();
-    loops.sort_unstable_by_key(|(at, _)| (at.start, at.end));
+    loops.sort_unstable_by_key(|(at, _)| checked.places.order(**at));
     types
         .into_iter()
         .map(|(_, ty)| *ty)
@@ -3684,7 +3684,7 @@ fn generic_calls(checked: &CheckedProgram) -> Vec<(Span, &zirk_sema::GenericCall
         .iter()
         .map(|(span, call)| (*span, call))
         .collect();
-    calls.sort_unstable_by_key(|(span, _)| (span.file, span.start, span.end));
+    calls.sort_unstable_by_key(|(span, _)| checked.places.order(*span));
     calls
 }
 
@@ -9785,9 +9785,7 @@ impl<'a> FunctionLowering<'a> {
         self.checked
             .decorator_provisional_member_accesses
             .iter()
-            .any(|access| {
-                access.file == span.file && access.start >= span.start && access.end <= span.end
-            })
+            .any(|access| self.checked.places.encloses(span, *access))
     }
 
     /// Lowers the body of a constructor or a method. One that awaits a
@@ -10464,6 +10462,8 @@ impl<'a> FunctionLowering<'a> {
             ast::Stmt::Break(s) => self.lower_break(s),
             ast::Stmt::Continue(s) => self.lower_continue(s),
             ast::Stmt::Return(s) => self.lower_return(s),
+            // `null` alone has no type of its own, and does nothing.
+            ast::Stmt::Expr(s) if matches!(s.expr, ast::Expr::Null(_)) => {}
             ast::Stmt::Expr(s) => {
                 if !self.lower_discarded_result(&s.expr, s.span) {
                     self.lower_expr_for_effect(&s.expr);
@@ -17633,7 +17633,7 @@ impl<'a> FunctionLowering<'a> {
                 self.lower_function_call(e, span)
             }
 
-            ast::Expr::If(e) => self.lower_if_expr(e, span),
+            ast::Expr::If(e) => self.lower_if_expr(e, None, span),
             ast::Expr::Field(e) => self.lower_field(e, span),
             ast::Expr::Index(e) => self.lower_index_read(e, span),
             ast::Expr::Slice(e) => self.lower_slice(e, span),
@@ -23319,7 +23319,7 @@ impl<'a> FunctionLowering<'a> {
                     self.lower_block(b);
                     self.emit(InstKind::ConstInt(0), IrType::Int(IntWidth::I32), span)
                 }
-                ast::ArmBody::Block(b) => self.lower_block_value(b),
+                ast::ArmBody::Block(b) => self.lower_block_value(b, None),
             };
 
             if resource_finally.is_some() {
@@ -24172,7 +24172,7 @@ impl<'a> FunctionLowering<'a> {
                     self.lower_block(b);
                 }
                 ast::ArmBody::Block(b) => {
-                    let _ = self.lower_block_value(b);
+                    let _ = self.lower_block_value(b, None);
                 }
             }
         }
@@ -24238,7 +24238,7 @@ impl<'a> FunctionLowering<'a> {
                         self.lower_block(b);
                     }
                     ast::ArmBody::Block(b) => {
-                        let _ = self.lower_block_value(b);
+                        let _ = self.lower_block_value(b, None);
                     }
                 }
             }
@@ -24693,26 +24693,55 @@ impl<'a> FunctionLowering<'a> {
         }
     }
 
-    /// Lowers an `if` used as a value.
+    /// What each branch of an `if` used as a value gives, and nothing for a
+    /// `null`, which has no type of its own.
+    fn branch_types(&self, stmt: &ast::IfStmt) -> (Option<IrType>, Option<IrType>) {
+        fn of_block(this: &FunctionLowering, block: &ast::Block) -> Option<IrType> {
+            match block.statements.last() {
+                Some(ast::Stmt::Expr(e)) if matches!(e.expr, ast::Expr::Null(_)) => None,
+                Some(ast::Stmt::Unsafe(nested)) => of_block(this, &nested.body),
+                Some(ast::Stmt::Commit(nested)) => of_block(this, &nested.body),
+                _ => Some(this.block_value_type(block)),
+            }
+        }
+        let when_false = match &stmt.else_branch {
+            Some(ast::ElseBranch::Block(block)) => of_block(self, block),
+            Some(ast::ElseBranch::If(nested)) => Some(self.if_type(nested).0),
+            None => unreachable!("a verified `if` expression always has an `else`"),
+        };
+        (of_block(self, &stmt.then_branch), when_false)
+    }
+
+    /// The type of an `if` used as a value, and whether its branches have to
+    /// be converted to it.
+    fn if_type(&self, stmt: &ast::IfStmt) -> (IrType, bool) {
+        let recorded = || self.checked.expr_types.get(&stmt.span);
+        match self.branch_types(stmt) {
+            // `Never` contributes nothing at the join.
+            (Some(IrType::Never), Some(ty)) | (Some(ty), Some(IrType::Never)) => (ty, false),
+            (Some(when_true), Some(when_false)) if when_true == when_false => (when_true, false),
+            (when_true, when_false) => match (recorded(), when_true.or(when_false)) {
+                (Some(ty), _) => (self.ir_type(*ty), true),
+                (None, Some(ty)) => (ty, false),
+                (None, None) => unreachable!("the checker records the type of every `if`"),
+            },
+        }
+    }
+
+    /// Lowers an `if` used as a value, which has the type `wanted` if its place
+    /// decides it.
     ///
     /// The branches write into one slot and the continuation reads it. With
     /// locals as slots and no SSA of our own (ADR-007), that is the whole of
     /// it: LLVM promotes the slot to a register and inserts the phi node.
-    fn lower_if_expr(&mut self, stmt: &ast::IfStmt, span: Span) -> Operand {
+    fn lower_if_expr(&mut self, stmt: &ast::IfStmt, wanted: Option<IrType>, span: Span) -> Operand {
         // Same idea as `lower_ternary`: `Never` (a branch ending in
         // `fatalError(...)`) contributes nothing at the join (roadmap Phase
         // 4a).
-        let then_ty = self.block_value_type(&stmt.then_branch);
-        let else_ty = match &stmt.else_branch {
-            Some(ast::ElseBranch::Block(b)) => self.block_value_type(b),
-            Some(ast::ElseBranch::If(nested)) => self.block_value_type(&nested.then_branch),
-            None => unreachable!("a verified `if` expression always has an `else`"),
-        };
-        let ty = if then_ty == IrType::Never {
-            else_ty
-        } else {
-            then_ty
-        };
+        let (then_ty, else_ty) = self.branch_types(stmt);
+        let (own, converts) = self.if_type(stmt);
+        let ty = wanted.unwrap_or(own);
+        let wanted = (converts || wanted.is_some()).then_some(ty);
         let result = self.declare_slot("<if>", ty, span);
 
         let condition = self.lower_expr(&stmt.condition);
@@ -24727,27 +24756,27 @@ impl<'a> FunctionLowering<'a> {
         });
 
         self.current = then_block;
-        if then_ty == IrType::Never {
-            let _ = self.lower_block_value(&stmt.then_branch);
+        if then_ty == Some(IrType::Never) {
+            let _ = self.lower_block_value(&stmt.then_branch, None);
             self.terminate(Terminator::Unreachable);
         } else {
-            let value = self.lower_block_value(&stmt.then_branch);
+            let value = self.lower_block_value(&stmt.then_branch, wanted);
             self.emit_effect(InstKind::Store(result, value), span);
             self.terminate(Terminator::Jump(continue_block));
         }
 
         self.current = else_block;
-        if else_ty == IrType::Never {
+        if else_ty == Some(IrType::Never) {
             let _ = match &stmt.else_branch {
-                Some(ast::ElseBranch::Block(b)) => self.lower_block_value(b),
-                Some(ast::ElseBranch::If(nested)) => self.lower_if_expr(nested, span),
+                Some(ast::ElseBranch::Block(b)) => self.lower_block_value(b, None),
+                Some(ast::ElseBranch::If(nested)) => self.lower_if_expr(nested, None, span),
                 None => unreachable!("a verified `if` expression always has an `else`"),
             };
             self.terminate(Terminator::Unreachable);
         } else {
             let value = match &stmt.else_branch {
-                Some(ast::ElseBranch::Block(b)) => self.lower_block_value(b),
-                Some(ast::ElseBranch::If(nested)) => self.lower_if_expr(nested, span),
+                Some(ast::ElseBranch::Block(b)) => self.lower_block_value(b, wanted),
+                Some(ast::ElseBranch::If(nested)) => self.lower_if_expr(nested, wanted, span),
                 None => unreachable!("a verified `if` expression always has an `else`"),
             };
             self.emit_effect(InstKind::Store(result, value), span);
@@ -27339,7 +27368,7 @@ impl<'a> FunctionLowering<'a> {
     /// `unsafe { ... }` in expression-value position (`mut result = unsafe { ... };`).
     fn lower_unsafe_block_value(&mut self, block: &ast::Block) -> Operand {
         let journal_slot = self.begin_unsafe_frame(block.span);
-        let value = self.lower_block_value(block);
+        let value = self.lower_block_value(block, None);
         self.end_unsafe_frame(journal_slot, block.span);
         value
     }
@@ -27723,7 +27752,7 @@ impl<'a> FunctionLowering<'a> {
     /// [`Self::lower_parallel_block`] for the interim sequential lowering.
     fn lower_parallel_block_value(&mut self, stmt: &ast::ParallelBlock) -> Operand {
         let outer = self.enter_region(stmt);
-        let value = self.lower_block_value(&stmt.body);
+        let value = self.lower_block_value(&stmt.body, None);
         self.leave_region(outer);
         value
     }
@@ -27752,7 +27781,7 @@ impl<'a> FunctionLowering<'a> {
     /// `commit { ... }` in expression-value position.
     fn lower_commit_block_value(&mut self, block: &ast::Block) -> Operand {
         self.commit_enclosing_unsafe(block.span);
-        self.lower_block_value(block)
+        self.lower_block_value(block, None)
     }
 
     /// `transfer(expr)` (roadmap Phase 4c): lower the operand and call the
@@ -37507,7 +37536,26 @@ impl<'a> FunctionLowering<'a> {
     ///
     /// The checker already decided which one it is and recorded the answer, so
     /// this reads the decision rather than repeating it with the same tables.
+    /// The function that `module.function` names where nothing calls it.
+    fn module_function_value(&self, expr: &ast::FieldExpr) -> Option<(u32, String)> {
+        matches!(&*expr.object, ast::Expr::Path(module) if self.try_lookup_slot(&module.name).is_none())
+            .then(|| self.checked.aliases.get(&expr.name.span))
+            .flatten()?;
+        self.named_function_value(&expr.name.name, expr.name.span)
+    }
+
     fn lower_field(&mut self, expr: &ast::FieldExpr, span: Span) -> Operand {
+        if let Some((id, target)) = self.module_function_value(expr) {
+            return self.emit(
+                InstKind::MakeCallable {
+                    target,
+                    captures: Vec::new(),
+                },
+                IrType::Callable(id),
+                span,
+            );
+        }
+
         // `collection.parallel` (design D2/D3 of `parallel-cpu-regions`):
         // the checker types this identically to `collection` itself
         // (`Self::check_field`'s own doc — "adapter chain type") and only
@@ -39482,6 +39530,9 @@ impl<'a> FunctionLowering<'a> {
 
     /// The type a member access produces.
     fn field_type_of(&self, expr: &ast::FieldExpr) -> IrType {
+        if let Some((id, _)) = self.module_function_value(expr) {
+            return IrType::Callable(id);
+        }
         if let Some(ty) = self
             .checked
             .expr_types
@@ -42267,7 +42318,7 @@ impl<'a> FunctionLowering<'a> {
 
     /// Lowers a block used as a value: its statements, then its last
     /// expression.
-    fn lower_block_value(&mut self, block: &ast::Block) -> Operand {
+    fn lower_block_value(&mut self, block: &ast::Block, wanted: Option<IrType>) -> Operand {
         self.scopes.push(HashMap::new());
 
         let (last, rest) = block
@@ -42280,10 +42331,13 @@ impl<'a> FunctionLowering<'a> {
         }
 
         let value = match last {
-            ast::Stmt::Expr(e) => self.lower_expr(&e.expr),
+            ast::Stmt::Expr(e) => match wanted {
+                Some(ty) => self.lower_expr_as(&e.expr, ty),
+                None => self.lower_expr(&e.expr),
+            },
             // Same reason as in the checker: an `if` is parsed as a statement
             // wherever it appears, and the position decides what it is.
-            ast::Stmt::If(nested) => self.lower_if_expr(nested, nested.span),
+            ast::Stmt::If(nested) => self.lower_if_expr(nested, wanted, nested.span),
             ast::Stmt::Unsafe(nested) => self.lower_unsafe_block_value(&nested.body),
             ast::Stmt::Commit(nested) => self.lower_commit_block_value(&nested.body),
             _ => unreachable!("a verified block used as a value ends in an expression"),
@@ -42297,7 +42351,7 @@ impl<'a> FunctionLowering<'a> {
     fn block_value_type(&self, block: &ast::Block) -> IrType {
         match block.statements.last() {
             Some(ast::Stmt::Expr(e)) => self.type_of(&e.expr, e.expr.span()),
-            Some(ast::Stmt::If(nested)) => self.block_value_type(&nested.then_branch),
+            Some(ast::Stmt::If(nested)) => self.if_type(nested).0,
             Some(ast::Stmt::Unsafe(nested)) => self.block_value_type(&nested.body),
             Some(ast::Stmt::Commit(nested)) => self.block_value_type(&nested.body),
             _ => unreachable!("a verified block used as a value ends in an expression"),
@@ -46146,22 +46200,7 @@ impl<'a> FunctionLowering<'a> {
                     None => self.signature_return(&self.callee_name(e)),
                 }
             }
-            // `Never` contributes nothing at the join (roadmap Phase 4a) —
-            // see `lower_if_expr`/`lower_ternary`'s own matching logic.
-            ast::Expr::If(e) => {
-                let then_ty = self.block_value_type(&e.then_branch);
-                if then_ty != IrType::Never {
-                    then_ty
-                } else {
-                    match &e.else_branch {
-                        Some(ast::ElseBranch::Block(b)) => self.block_value_type(b),
-                        Some(ast::ElseBranch::If(nested)) => {
-                            self.block_value_type(&nested.then_branch)
-                        }
-                        None => unreachable!("a verified `if` expression always has an `else`"),
-                    }
-                }
-            }
+            ast::Expr::If(e) => self.if_type(e).0,
             ast::Expr::Field(e) => self.field_type_of(e),
             // `receiver[index]` (roadmap Phase 4e, `fase-4e-native-slice`,
             // design D5): the element type its indexing entry carries.

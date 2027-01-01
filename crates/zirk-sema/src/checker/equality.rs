@@ -131,7 +131,7 @@ impl Checker<'_> {
                 params.into_iter().zip(instance.args.clone()).collect(),
             ));
         }
-        uses.sort_by_key(|(span, _)| (span.file.0, span.start, span.end));
+        uses.sort_by_key(|(span, _)| self.places.order(*span));
 
         let mut reported = HashSet::new();
         while let Some((origin, ty, need)) = pending.pop() {

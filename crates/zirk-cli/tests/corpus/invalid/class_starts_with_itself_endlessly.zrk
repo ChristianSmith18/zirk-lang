@@ -1,0 +1,8 @@
+fn more(): Boolean { return false; }
+
+class Left { mut right: Right? = more() ? Right() : null; }
+class Right { mut left: Left? = more() ? Left() : null; }
+
+fn main(): Void { inmut left = Left(); }
+
+main();

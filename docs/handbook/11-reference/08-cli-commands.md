@@ -44,7 +44,8 @@ and `--color=CHOICE`. Ctrl-C ends the program and the command.
 ### Changes that a server receives while it runs
 
 `zirk watch` replaces the code of a function when that function only runs to
-answer requests, such as the body of a handler or of a method it calls. The next
+answer requests, such as the body of a handler, of a method it calls, or of the
+method of a guard that receives the request. The next
 call runs the new code, and a call in progress finishes with the code it
 started with. Objects and connections stay as they are.
 
@@ -55,7 +56,10 @@ nothing or would not fit what is in memory:
   of a service or the function that registers the routes;
 - a field, a type, a global, a signature, or a closure;
 - a middleware, or a handler written as a function inside another one;
-- the permissions of the project.
+- `.env`, or another file of the project directory whose name ends in `.env` or
+  starts with `.env.`, since programs read them when they start;
+- the permissions of the project, when the server would have fewer than it has.
+  What you approve while it runs does not start it again.
 
 Use `--restart` to start the server again on every change, for example when
 what it holds in memory was made by the code you are correcting.

@@ -5,7 +5,7 @@
 //! to report changes: a build reads few files, looking at them costs a
 //! fraction of a millisecond, and it works the same however an editor saves.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 
 use zirk_diagnostics::{Color, DiagnosticSink, SourceFile};
 use zirk_runtime_core::display::escape_display;
+use zirk_runtime_core::permission_grant::SignedPermissionGrant;
 
 use crate::project::{self, Capability, ProjectManifest};
 use crate::replace::{self, Channel, Running};
@@ -98,8 +99,9 @@ pub fn run(path: &Path, output_dir: &Path, options: Options) -> i32 {
         }
         if built {
             let launch = Launch::now(path, json);
+            let settings = settings_of(&files.root);
             let replaced = (!restart)
-                .then(|| program.replace(&launch, &compilation))
+                .then(|| program.replace(&launch, &compilation, &settings))
                 .flatten();
             match replaced {
                 Some(Ok(())) => {
@@ -118,6 +120,7 @@ pub fn run(path: &Path, output_dir: &Path, options: Options) -> i32 {
                 None => {}
             }
             program.end(&interruptions, &terminal);
+            program.settings = settings;
             let started = launch.and_then(|launch| match (&library, &compilation.executable) {
                 (Some(library), _) => program.load(library, compilation, launch),
                 (None, Some(executable)) => program.start(launch.command(executable)),
@@ -166,8 +169,42 @@ fn shown(path: &Path) -> String {
     escape_display(&relative.unwrap_or(path).display().to_string()).into_owned()
 }
 
+/// The files with values for the environment, such as `.env`. A program reads
+/// them when it starts, by itself.
+fn settings_of(root: &Path) -> BTreeMap<PathBuf, Option<Input>> {
+    let entries = std::fs::read_dir(root).into_iter().flatten().flatten();
+    entries
+        .map(|entry| entry.path())
+        .filter(|path| holds_settings(path) && path.is_file())
+        .map(|path| {
+            let content = Input::read(&path);
+            (path, content)
+        })
+        .collect()
+}
+
+fn holds_settings(path: &Path) -> bool {
+    (path.file_name().and_then(|name| name.to_str()))
+        .is_some_and(|name| name.ends_with(".env") || name.starts_with(".env."))
+}
+
+/// Whether `now` allows everything that `before` does.
+fn allows_as_much(now: &serde_json::Value, before: &serde_json::Value) -> bool {
+    use serde_json::Value;
+    match (now, before) {
+        (Value::Object(now), Value::Object(before)) => before
+            .iter()
+            .all(|(name, before)| (now.get(name)).is_some_and(|now| allows_as_much(now, before))),
+        (Value::Array(now), Value::Array(before)) => {
+            before.iter().all(|resource| now.contains(resource))
+        }
+        (Value::Bool(now), Value::Bool(before)) => *now || !before,
+        _ => now == before,
+    }
+}
+
 /// The permissions a program starts with, as `zirk run` gives them.
-#[derive(PartialEq)]
+#[derive(Clone)]
 struct Launch {
     grant: Option<String>,
     environment: Option<BTreeMap<String, String>>,
@@ -187,6 +224,44 @@ impl Launch {
         })
     }
 
+    /// Whether a program that started with these permissions may go on with
+    /// `now`. What the user approves while it runs, the program has already,
+    /// and it is saved for the next time.
+    fn goes_on_with(&self, now: &Self) -> bool {
+        // The digest covers the rest of the manifest.
+        const GAINED: [&str; 2] = ["ZIRK_RUNTIME_REQUIRES", "ZIRK_RUNTIME_MANIFEST_TEMPLATE"];
+        let fixed = |launch: &Self| {
+            let mut environment = launch.environment.clone();
+            for name in GAINED {
+                environment.as_mut().map(|known| known.remove(name));
+            }
+            environment
+        };
+        let requires = |launch: &Self| -> BTreeSet<String> {
+            (launch.environment.iter())
+                .filter_map(|known| known.get(GAINED[0]))
+                .flat_map(|names| names.split(',').filter(|name| !name.is_empty()))
+                .map(str::to_owned)
+                .collect()
+        };
+        self.json == now.json
+            && fixed(self) == fixed(now)
+            && requires(self).is_subset(&requires(now))
+            && match (&self.grant, &now.grant) {
+                (None, _) => true,
+                (Some(_), None) => false,
+                (Some(before), Some(now)) => {
+                    let scopes = |grant: &str| {
+                        let grant = SignedPermissionGrant::decode(grant).ok()?;
+                        serde_json::to_value(grant.scopes()).ok()
+                    };
+                    before == now
+                        || (scopes(now).zip(scopes(before)))
+                            .is_some_and(|(now, before)| allows_as_much(&now, &before))
+                }
+            }
+    }
+
     fn command(&self, executable: &Path) -> Command {
         let (grant, environment) = (self.grant.as_deref(), self.environment.as_ref());
         let mut command = driver::runtime_command(executable, grant, environment);
@@ -203,6 +278,8 @@ struct Program {
     child: Option<Child>,
     /// What changes it while it runs, if it was loaded.
     loaded: Option<Loaded>,
+    /// The files with settings, as they were when it started.
+    settings: BTreeMap<PathBuf, Option<Input>>,
 }
 
 struct Loaded {
@@ -251,13 +328,20 @@ impl Program {
         &mut self,
         launch: &Result<Launch, String>,
         compilation: &driver::Compilation,
+        settings: &BTreeMap<PathBuf, Option<Input>>,
     ) -> Option<Result<(), String>> {
         if !matches!(self.child.as_mut()?.try_wait(), Ok(None)) {
             return None;
         }
         let loaded = (self.loaded.as_mut()).filter(|loaded| loaded.running.is_a_server())?;
         let objects = &compilation.objects;
-        let applied = if launch.as_ref() != Ok(&loaded.launch) {
+        let changed = (self.settings.keys().chain(settings.keys()))
+            .find(|path| self.settings.get(*path) != settings.get(*path));
+        let goes_on = (launch.as_ref()).is_ok_and(|now| loaded.launch.goes_on_with(now));
+        let applied = if let Some(path) = changed {
+            let file = shown(path);
+            Err(format!("`{file}` changed, and it is read at the start"))
+        } else if !goes_on {
             Err("its permissions changed".into())
         } else {
             (loaded.running.update(&compilation.code, objects))
@@ -265,6 +349,10 @@ impl Program {
         };
         if applied.is_ok() {
             loaded.running.has(compilation.code.clone(), objects);
+            // From now on it may lose what it gained, too.
+            if let Ok(now) = launch {
+                loaded.launch = now.clone();
+            }
         }
         Some(applied)
     }
@@ -438,9 +526,19 @@ impl Files {
     fn look_before_building(&mut self) {
         self.seen.clear();
         self.project = project::read_manifest(&self.manifest).ok();
+        self.see_settings();
         let mut paths = self.last_good.clone();
         paths.extend([self.manifest.clone(), self.lockfile()]);
         sources_within(&self.root, &mut paths);
+        for path in paths {
+            self.see(path);
+        }
+    }
+
+    /// `.env` counts also while it does not exist.
+    fn see_settings(&mut self) {
+        let mut paths: Vec<_> = settings_of(&self.root).into_keys().collect();
+        paths.push(self.root.join(".env"));
         for path in paths {
             self.see(path);
         }
@@ -467,16 +565,15 @@ impl Files {
     /// Only the files of a successful build count from here on, as that build
     /// read them.
     fn built_from(&mut self, inputs: &[Input]) {
-        let mut seen = std::mem::take(&mut self.seen);
+        let seen = std::mem::take(&mut self.seen);
         self.last_good = inputs
             .iter()
             .map(|input| input.path().to_path_buf())
             .collect();
-        for path in [self.manifest.clone(), self.lockfile()] {
-            if let Some(file) = seen.remove(&path) {
-                self.seen.insert(path, file);
-            }
-        }
+        let fixed = [self.manifest.clone(), self.lockfile()];
+        self.seen = (seen.into_iter())
+            .filter(|(path, _)| fixed.contains(path) || holds_settings(path))
+            .collect();
         for input in inputs {
             let path = input.path().to_path_buf();
             let stamp = Stamp::of(&path);

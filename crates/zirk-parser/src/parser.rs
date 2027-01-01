@@ -581,6 +581,13 @@ impl<'a> Parser<'a> {
         false
     }
 
+    /// Reads the `;` that may end what was just read, and returns the last span
+    /// that is part of it.
+    fn end_of_statement(&mut self) -> Span {
+        self.eat(&TokenKind::Semicolon);
+        self.tokens[self.pos.saturating_sub(1)].span
+    }
+
     /// Like [`Self::expect`], but for keywords.
     ///
     /// It exists because `TokenKind::symbol` is empty for a keyword, so the
@@ -1311,8 +1318,7 @@ impl<'a> Parser<'a> {
         let start = self.peek_span();
         self.eat_keyword(Keyword::Package);
         let path = self.parse_dotted_path("in the package declaration")?;
-        let end = self.peek_span();
-        self.eat(&TokenKind::Semicolon);
+        let end = self.end_of_statement();
         Some(PackageDecl {
             path,
             span: start.to(end),
@@ -1414,8 +1420,7 @@ impl<'a> Parser<'a> {
         }
 
         let source = self.parse_import_source()?;
-        let end = self.peek_span();
-        self.eat(&TokenKind::Semicolon);
+        let end = self.end_of_statement();
 
         Some(ImportDecl {
             names,
@@ -1504,8 +1509,7 @@ impl<'a> Parser<'a> {
         self.eat_keyword(Keyword::Use);
 
         let name = self.expect_identifier("after `use`")?;
-        let end = self.peek_span();
-        self.eat(&TokenKind::Semicolon);
+        let end = self.end_of_statement();
 
         Some(UseDecl {
             name,
@@ -2164,8 +2168,7 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
-        let end = self.peek_span();
-        self.eat(&TokenKind::Semicolon);
+        let end = self.end_of_statement();
 
         Some(FieldDecl {
             name,
@@ -2416,8 +2419,7 @@ impl<'a> Parser<'a> {
             );
             return None;
         }
-        let end = self.peek_span();
-        self.eat(&TokenKind::Semicolon);
+        let end = self.end_of_statement();
 
         Some(TypeAliasDecl {
             name,
@@ -4152,8 +4154,7 @@ impl<'a> Parser<'a> {
         let body = self.parse_block()?;
         self.expect_keyword(Keyword::While, "after the body of a `do`");
         let condition = self.parse_expr()?;
-        let end = self.peek_span();
-        self.eat(&TokenKind::Semicolon);
+        let end = self.end_of_statement();
 
         Some(Stmt::Loop(LoopStmt {
             kind: LoopKind::DoWhile,
@@ -4262,8 +4263,7 @@ impl<'a> Parser<'a> {
             );
         }
 
-        let end = self.peek_span();
-        self.eat(&TokenKind::Semicolon);
+        let end = self.end_of_statement();
 
         Some(Stmt::Let(LetStmt {
             mutability,
@@ -4339,8 +4339,7 @@ impl<'a> Parser<'a> {
             );
         }
 
-        let end = self.peek_span();
-        self.eat(&TokenKind::Semicolon);
+        let end = self.end_of_statement();
 
         Some(Stmt::MultiLet(MultiLetStmt {
             mutability,
@@ -4430,8 +4429,7 @@ impl<'a> Parser<'a> {
             Some(self.parse_expr()?)
         };
 
-        let end = self.peek_span();
-        self.eat(&TokenKind::Semicolon);
+        let end = self.end_of_statement();
 
         Some(Stmt::Return(ReturnStmt {
             value,
@@ -4479,8 +4477,7 @@ impl<'a> Parser<'a> {
             Some(self.parse_expr()?)
         };
 
-        let end = self.peek_span();
-        self.eat(&TokenKind::Semicolon);
+        let end = self.end_of_statement();
 
         Some(Stmt::Throw(ThrowStmt {
             value,
@@ -4569,8 +4566,7 @@ impl<'a> Parser<'a> {
 
         // An increment that *is* the whole statement: its value goes nowhere.
         if let Expr::Increment(inc) = &expr {
-            let end = self.peek_span();
-            self.eat(&TokenKind::Semicolon);
+            let end = self.end_of_statement();
             let one = one(inc.op_span);
             return Some(self.desugar_compound(
                 inc.target.clone(),
@@ -4588,8 +4584,7 @@ impl<'a> Parser<'a> {
             let op_span = self.peek_span();
             self.pos += 1;
             let value = self.parse_expr()?;
-            let end = self.peek_span();
-            self.eat(&TokenKind::Semicolon);
+            let end = self.end_of_statement();
 
             let Some(target) = as_assignable(&expr) else {
                 self.error(
@@ -4619,8 +4614,7 @@ impl<'a> Parser<'a> {
             let op_span = self.peek_span();
             self.pos += 1;
             let value = self.parse_expr()?;
-            let end = self.peek_span();
-            self.eat(&TokenKind::Semicolon);
+            let end = self.end_of_statement();
 
             let Some(target) = as_assignable(&expr) else {
                 self.error(
@@ -4638,8 +4632,7 @@ impl<'a> Parser<'a> {
         if matches!(self.peek(), TokenKind::Assign) {
             self.pos += 1;
             let value = self.parse_expr()?;
-            let end = self.peek_span();
-            self.eat(&TokenKind::Semicolon);
+            let end = self.end_of_statement();
 
             let Some(target) = as_assignable(&expr) else {
                 self.error(
@@ -4659,8 +4652,7 @@ impl<'a> Parser<'a> {
             }));
         }
 
-        let end = self.peek_span();
-        self.eat(&TokenKind::Semicolon);
+        let end = self.end_of_statement();
 
         Some(Stmt::Expr(ExprStmt {
             span: start.to(end),
@@ -4714,8 +4706,7 @@ impl<'a> Parser<'a> {
             values.push(self.parse_expr()?);
         }
 
-        let end = self.peek_span();
-        self.eat(&TokenKind::Semicolon);
+        let end = self.end_of_statement();
 
         Some(Stmt::MultiAssign(MultiAssignStmt {
             targets,

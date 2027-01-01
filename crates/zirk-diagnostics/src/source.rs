@@ -134,6 +134,52 @@ struct Piece {
     len: u32,
 }
 
+/// Where the code of each file is now.
+///
+/// The new code of a file that was edited has positions after its end, so the
+/// positions of two spans do not tell which one is written first, nor whether
+/// one is inside the other. This does.
+#[derive(Debug, Clone, Default)]
+pub struct Places(Vec<(FileId, Edited)>);
+
+impl Places {
+    /// The span that has the positions of the text as it is now. Code that is
+    /// not in it, because the compiler generated it, goes after the end.
+    pub fn now(&self, span: Span) -> Span {
+        let Some((_, edited)) = self.0.iter().find(|(file, _)| *file == span.file) else {
+            return span;
+        };
+        let place = |offset: u32| {
+            (edited.pieces.iter())
+                .find(|piece| piece.at <= offset && offset - piece.at < piece.len)
+                .map_or_else(
+                    || offset.saturating_add(edited.text.len() as u32),
+                    |piece| piece.real + (offset - piece.at),
+                )
+        };
+        let end = match span.end {
+            end if end > span.start => place(end - 1) + 1,
+            _ => place(span.start),
+        };
+        Span::in_file(span.file, place(span.start), end)
+    }
+
+    /// Whether `inner` is written inside `outer`.
+    pub fn encloses(&self, outer: Span, inner: Span) -> bool {
+        if outer.file != inner.file {
+            return false;
+        }
+        let (outer, inner) = (self.now(outer), self.now(inner));
+        outer.start <= inner.start && inner.end <= outer.end
+    }
+
+    /// Sorts spans as they are written.
+    pub fn order(&self, span: Span) -> (FileId, u32, u32) {
+        let now = self.now(span);
+        (now.file, now.start, now.end)
+    }
+}
+
 /// Code that the compiler generates for a file can have positions after its
 /// end. What is added to an edited file keeps this distance from it.
 const BEYOND_THE_END: usize = 1 << 20;
@@ -659,6 +705,11 @@ impl SourceMap {
 
     pub fn file(&self, id: FileId) -> &SourceFile {
         &self.files[id.0 as usize]
+    }
+
+    pub fn places(&self) -> Places {
+        let edited = |(id, file): (FileId, &SourceFile)| Some((id, file.edited.clone()?));
+        Places(self.files().filter_map(edited).collect())
     }
 
     /// Leaves only the first `count` files.

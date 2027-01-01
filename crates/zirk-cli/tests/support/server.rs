@@ -11,13 +11,29 @@ use zirk_runtime_core::permission_grant::{
 
 /// The whole answer, if there was one.
 pub fn ask(address: SocketAddr, request: &str) -> Option<String> {
-    let mut stream = TcpStream::connect_timeout(&address, Duration::from_millis(100)).ok()?;
-    stream.set_read_timeout(Some(Duration::from_secs(2))).ok()?;
-    stream.write_all(request.as_bytes()).ok()?;
+    try_to_ask(address, request).ok()
+}
+
+/// The whole answer, or what happened instead.
+pub fn try_to_ask(address: SocketAddr, request: &str) -> Result<String, String> {
+    let start = std::time::Instant::now();
+    let failed = |step: &'static str| {
+        move |error: std::io::Error| format!("{step}: {error}, after {:?}", start.elapsed())
+    };
+    let mut stream = TcpStream::connect_timeout(&address, Duration::from_millis(100))
+        .map_err(failed("connect"))?;
+    (stream.set_read_timeout(Some(Duration::from_secs(2)))).map_err(failed("prepare"))?;
+    (stream.write_all(request.as_bytes())).map_err(failed("write"))?;
     let mut answer = String::new();
-    stream.read_to_string(&mut answer).ok()?;
+    (stream.read_to_string(&mut answer)).map_err(failed("read"))?;
     // A server that is ending may close the connection without an answer.
-    (!answer.is_empty()).then_some(answer)
+    if answer.is_empty() {
+        return Err(format!(
+            "closed without an answer, after {:?}",
+            start.elapsed()
+        ));
+    }
+    Ok(answer)
 }
 
 /// Writes, in a user directory that exists only for a test, that the project

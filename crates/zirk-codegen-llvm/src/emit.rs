@@ -11,6 +11,7 @@
 //! declares them and calls them; it never assumes their implementation.
 
 use crate::runtime;
+use crate::scan::hash_of;
 use inkwell::builder::Builder;
 use inkwell::context::Context;
 use inkwell::debug_info::{
@@ -2916,11 +2917,12 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
     /// a new object each time it is evaluated. The collector ignores pointers
     /// outside its heap.
     fn static_string(&self, id: ir::StringId) -> PointerValue<'ctx> {
-        let name = format!("zk.lit.{}", id.0);
-        if let Some(global) = self.llvm.get_global(&name) {
-            return global.as_pointer_value();
+        let known = &self.tables.literals[id.0 as usize];
+        if let Some(known) = known.get() {
+            return known;
         }
         let text = &self.module.strings[id.0 as usize];
+        let name = format!("zk.lit.{:016x}", hash_of(text.as_bytes()));
         let pointer = self.context.ptr_type(AddressSpace::default());
         let word = self.context.i64_type();
         let byte = self.context.i8_type();
@@ -2950,6 +2952,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
         // Not constant: the runtime records what it learns about the text.
         global.set_linkage(Linkage::Private);
         global.set_alignment(16);
+        known.set(Some(global.as_pointer_value()));
         global.as_pointer_value()
     }
 

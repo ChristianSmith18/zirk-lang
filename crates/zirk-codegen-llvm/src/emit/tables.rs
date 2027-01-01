@@ -73,6 +73,8 @@ pub(super) struct Tables<'ctx, 'a> {
     share: Option<&'a Share<'a>>,
     functions: RefCell<HashMap<String, FunctionValue<'ctx>>>,
     strings: Vec<Cell<Option<PointerValue<'ctx>>>>,
+    /// The `String` objects of the literals that have one.
+    pub(super) literals: Vec<Cell<Option<PointerValue<'ctx>>>>,
     /// The type descriptor of each class, by layout id.
     descriptors: Vec<Cell<Option<PointerValue<'ctx>>>>,
     /// The capture-block descriptor of each closure layout, by layout id.
@@ -100,6 +102,7 @@ impl<'ctx, 'a> Tables<'ctx, 'a> {
             share,
             functions: RefCell::default(),
             strings: none(module.strings.len()),
+            literals: none(module.strings.len()),
             descriptors: none(module.objects.len()),
             closures: none(module.closures.len()),
             project_globals: RefCell::default(),
@@ -235,12 +238,12 @@ impl<'ctx, 'a> Tables<'ctx, 'a> {
         if let Some(known) = self.strings[index].get() {
             return known;
         }
-        let bytes = self
-            .context
-            .const_string(self.module.strings[index].as_bytes(), false);
-        let global = self
-            .llvm
-            .add_global(bytes.get_type(), None, &format!("zk.str.{index}"));
+        let text = self.module.strings[index].as_bytes();
+        let bytes = self.context.const_string(text, false);
+        // Named by what it has: its number depends on the rest of the program,
+        // and an object that is kept has the one it was written with.
+        let name = format!("zk.str.{:016x}", hash_of(text));
+        let global = self.llvm.add_global(bytes.get_type(), None, &name);
         global.set_initializer(&bytes);
         global.set_constant(true);
         global.set_linkage(Linkage::Private);

@@ -489,6 +489,9 @@ struct Walk<'a, 'p> {
     unknown_call: Option<(Span, String)>,
     /// The number each registered route is marked with.
     route_ids: HashMap<Span, u32>,
+    /// The classes whose fields are getting their initial values, each with
+    /// the object that is being made.
+    starting: Vec<(Span, Option<usize>)>,
 }
 
 /// What a value is for the body a call runs.
@@ -2059,6 +2062,7 @@ impl<'a, 'p> Walk<'a, 'p> {
         let mut builtin_method = None;
         let mut builtin_namespace = false;
         let mut defaults = Vec::new();
+        let mut made = None;
 
         match &*call.callee {
             Expr::Path(ident) => {
@@ -2090,6 +2094,7 @@ impl<'a, 'p> Walk<'a, 'p> {
                     }
                     stores = class.constructors.is_empty();
                     // Base classes initialize their fields too.
+                    made = Some(class.name.span);
                     if let Some(&id) = self.index.ids.get(&class.name.span) {
                         for class in self.lineage(id) {
                             let Some(class) = self.declaration_of(class) else {
@@ -2219,9 +2224,20 @@ impl<'a, 'p> Walk<'a, 'p> {
                 value => self.value(value),
             })
             .collect();
-        for default in &defaults {
-            let value = self.value(default);
-            self.keep(result, value);
+        if let Some(class) = made {
+            // A field may start with another object of the same class, which
+            // holds what this one does.
+            let outer = (self.starting.iter()).find(|(starting, _)| *starting == class);
+            if let Some(&(_, outer)) = outer {
+                self.keep(result, outer);
+            } else {
+                self.starting.push((class, Some(result)));
+                for default in &defaults {
+                    let value = self.value(default);
+                    self.keep(result, value);
+                }
+                self.starting.pop();
+            }
         }
 
         let first = arguments.first().copied().flatten();
@@ -2451,7 +2467,7 @@ impl<'a, 'p> Walk<'a, 'p> {
                 .copied()
                 .filter(|body| !seen.contains(body))
                 .collect();
-            rest.sort_by_key(|body| body.map(|span| (span.file.0, span.start)));
+            rest.sort_by_key(|body| body.map(|span| self.checker.places.order(span)));
             writing.extend(rest);
         }
         for body in &writing {
@@ -2603,6 +2619,7 @@ impl Checker<'_> {
             held_at: HashMap::new(),
             unknown_call: None,
             route_ids: HashMap::new(),
+            starting: Vec::new(),
         };
         loop {
             walk.graph.changed = false;
@@ -2629,7 +2646,7 @@ impl Checker<'_> {
             }
             // Declaration order, so a run reports the same site every time.
             let mut classes: Vec<&ClassDecl> = index.declarations.values().copied().collect();
-            classes.sort_by_key(|class| (class.span.file.0, class.span.start));
+            classes.sort_by_key(|class| self.places.order(class.span));
             for class in classes {
                 walk.class_bodies(class);
             }

@@ -70,6 +70,14 @@ impl Running {
         !self.code.answering.is_empty()
     }
 
+    /// Whether some function calls `HTTPRequest.create`.
+    fn makes_requests(&self) -> bool {
+        (self.code.modules.values())
+            .flat_map(|summary| summary.functions.values())
+            .flat_map(|function| &function.functions)
+            .any(|name| shown(name) == "HTTPRequest.create")
+    }
+
     /// The program has this from now on.
     pub(crate) fn has(&mut self, code: Code, objects: &[Object]) {
         for (module, summary) in &code.modules {
@@ -106,8 +114,15 @@ impl Running {
             if changed.is_empty() {
                 continue;
             }
-            let answers = reached(before, &code_answering(&self.code, module), true);
-            let prepares = prepares(before, &code_answering(&self.code, module));
+            let mut serving = of_module(&self.code.answering, module);
+            let receiving = of_module(&self.code.receiving, module);
+            // Without a request of its own, a program cannot call what
+            // receives one before a client sends it.
+            if !self.makes_requests() {
+                serving.extend(receiving);
+            }
+            let answers = reached(before, &serving, true);
+            let prepares = prepares(before, &serving);
             for (name, function) in changed {
                 let door = self.doors.get(&(module.clone(), name.clone()));
                 if door.is_some_and(|signature| *signature != function.signature) {
@@ -134,8 +149,8 @@ impl Running {
     }
 }
 
-fn code_answering<'a>(code: &'a Code, module: &str) -> Vec<&'a str> {
-    (code.answering.iter())
+fn of_module<'a>(functions: &'a [(String, String)], module: &str) -> Vec<&'a str> {
+    (functions.iter())
         .filter(|(of, _)| of == module)
         .map(|(_, name)| name.as_str())
         .collect()
@@ -331,6 +346,7 @@ mod tests {
         Code {
             modules: [(MODULE.to_owned(), summary)].into(),
             answering: vec![(MODULE.to_owned(), "handler".to_owned())],
+            receiving: Vec::new(),
         }
     }
 
@@ -355,6 +371,25 @@ mod tests {
             summary.functions.insert("new".into(), function(6, &[]));
         });
         assert_eq!(added.unwrap(), ["handler", "new"]);
+    }
+
+    /// A guard is named where the server is prepared, and runs later, unless
+    /// the program can give it a request by itself.
+    #[test]
+    fn what_receives_a_request_only_answers() {
+        for (makes_requests, replaced) in [(false, true), (true, false)] {
+            let mut code = server();
+            let functions = &mut code.modules.get_mut(MODULE).unwrap().functions;
+            let mut start = vec!["both", "guard"];
+            start.extend(makes_requests.then_some("HTTPRequest$static$create"));
+            functions.insert("start".into(), function(2, &start));
+            functions.insert("guard".into(), function(6, &["token"]));
+            functions.insert("token".into(), function(7, &[]));
+            code.receiving = vec![(MODULE.to_owned(), "guard".to_owned())];
+            let running = Running::new(code.clone(), &[]);
+            change("token")(code.modules.get_mut(MODULE).unwrap());
+            assert_eq!(running.update(&code, &[]).is_ok(), replaced);
+        }
     }
 
     #[test]
