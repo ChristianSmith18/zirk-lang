@@ -78,6 +78,8 @@ impl ServerLimits {
             _ if !self.forward_refusals => None,
             HttpRuntimeError::BodyTooLarge => Some("Request body too large"),
             HttpRuntimeError::TooManyParts => Some("Too many multipart parts"),
+            // The router knows this text, which has another status.
+            HttpRuntimeError::UnsupportedCoding => Some("Unsupported content encoding"),
             _ => None,
         }
     }
@@ -122,6 +124,9 @@ pub(crate) fn rejection(error: HttpRuntimeError) -> HttpResponseValues {
         HttpRuntimeError::HeadersTooLarge => simple_response(431, b"request headers too large"),
         HttpRuntimeError::BodyTooLarge => simple_response(413, b"request body too large"),
         HttpRuntimeError::TooManyParts => simple_response(413, b"too many multipart parts"),
+        HttpRuntimeError::UnsupportedCoding => {
+            simple_response(415, b"unsupported content encoding")
+        }
         HttpRuntimeError::Timeout => simple_response(408, b"request body timed out"),
         _ => simple_response(400, b"invalid request"),
     }

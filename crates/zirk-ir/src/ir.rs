@@ -2913,22 +2913,8 @@ pub enum InstKind {
     HttpMultipartParse {
         body: Operand,
         content_type: Operand,
-        /// Whether each file also goes to a temporary one, which the program
-        /// can read in parts.
-        keeps_files: Operand,
         enum_id: u32,
         data_class_id: u32,
-    },
-    /// Reads a bounded range from a task-owned multipart upload file.
-    HttpUploadRead {
-        handle: Operand,
-        offset: Operand,
-        max_bytes: Operand,
-        enum_id: u32,
-    },
-    /// Closes and removes a task-owned multipart upload file.
-    HttpUploadClose {
-        handle: Operand,
     },
     /// Allocates an executor-scoped, shareable HTTP server shutdown signal.
     HttpServerControlCreate,
@@ -4108,8 +4094,6 @@ impl InstKind {
             | InstKind::HttpRouteMatch { .. }
             | InstKind::HttpFormParse { .. }
             | InstKind::HttpMultipartParse { .. }
-            | InstKind::HttpUploadRead { .. }
-            | InstKind::HttpUploadClose { .. }
             | InstKind::HttpServerControlCreate
             | InstKind::HttpServerControlRequestShutdown { .. }
             | InstKind::HttpServerApplyLimits { .. }
@@ -4869,18 +4853,8 @@ impl InstKind {
                 body, content_type, ..
             } => vec![body, content_type],
             InstKind::HttpMultipartParse {
-                body,
-                content_type,
-                keeps_files,
-                ..
-            } => vec![body, content_type, keeps_files],
-            InstKind::HttpUploadRead {
-                handle,
-                offset,
-                max_bytes,
-                ..
-            } => vec![handle, offset, max_bytes],
-            InstKind::HttpUploadClose { handle } => vec![handle],
+                body, content_type, ..
+            } => vec![body, content_type],
             InstKind::HttpServerControlCreate => vec![],
             InstKind::HttpServerControlRequestShutdown { handle } => vec![handle],
             InstKind::HttpServerServeOnce {

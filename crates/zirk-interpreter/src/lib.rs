@@ -12282,8 +12282,6 @@ pub fn instruction_support(instruction: &InstKind) -> BrowserSupport {
         | InstKind::HttpResponseHeaderValues { .. }
         | InstKind::HttpFormParse { .. }
         | InstKind::HttpMultipartParse { .. }
-        | InstKind::HttpUploadRead { .. }
-        | InstKind::HttpUploadClose { .. }
         | InstKind::HttpRouteMatch { .. } => BrowserSupport::Excluded,
         InstKind::HttpGet { .. }
         | InstKind::HttpRequest { .. }
@@ -14059,7 +14057,6 @@ mod tests {
             InstKind::HttpMultipartParse {
                 body: value,
                 content_type: value,
-                keeps_files: value,
                 enum_id: 0,
                 data_class_id: 0,
             },

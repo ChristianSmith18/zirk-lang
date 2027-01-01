@@ -5825,9 +5825,6 @@ impl<'a> Checker<'a> {
             | "std.http.request_stream"
             | "std.http.get_stream"
             | "std.http.response_read_chunk" => self.mark_may_suspend(),
-            "std.http.multipart_parse" | "std.http.upload_read" | "std.http.upload_close" => {
-                self.mark_may_block()
-            }
             _ => {}
         }
     }

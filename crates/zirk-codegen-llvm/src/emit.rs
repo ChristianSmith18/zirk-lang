@@ -14190,13 +14190,11 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
             ir::InstKind::HttpMultipartParse {
                 body,
                 content_type,
-                keeps_files,
                 enum_id,
                 data_class_id,
             } => {
                 let body = self.operand(*body);
                 let content_type = self.operand(*content_type);
-                let keeps_files = self.operand(*keeps_files);
                 let ptr = self.context.ptr_type(AddressSpace::default());
                 let out_ty = self.context.struct_type(
                     &[
@@ -14216,12 +14214,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 self.builder
                     .build_call(
                         self.runtime.http_multipart_parse,
-                        &[
-                            body.into(),
-                            content_type.into(),
-                            keeps_files.into(),
-                            out.into(),
-                        ],
+                        &[body.into(), content_type.into(), out.into()],
                         "http.multipart.parse",
                     )
                     .expect("parse HTTP multipart data");
@@ -14348,69 +14341,6 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     .build_call(self.runtime.pop_frame, &[], "http.multipart.pop.roots")
                     .expect("pop multipart managed roots");
                 Some(self.build_tagged_outcome(*enum_id, kind, error, object, 0, 1))
-            }
-            ir::InstKind::HttpUploadRead {
-                handle,
-                offset,
-                max_bytes,
-                enum_id,
-            } => {
-                let handle = self.operand(*handle).into_int_value();
-                let offset = self.operand(*offset).into_int_value();
-                let max_bytes = self.operand(*max_bytes).into_int_value();
-                let ptr = self.context.ptr_type(AddressSpace::default());
-                let out_ty = self.context.struct_type(
-                    &[
-                        self.context.i32_type().into(),
-                        self.context.i32_type().into(),
-                        ptr.into(),
-                    ],
-                    false,
-                );
-                let out = self.entry_alloca(out_ty, "http.upload.read.out");
-                self.builder
-                    .build_call(
-                        self.runtime.http_upload_read,
-                        &[handle.into(), offset.into(), max_bytes.into(), out.into()],
-                        "http.upload.read",
-                    )
-                    .expect("read a managed multipart upload range");
-                let value = self
-                    .builder
-                    .build_load(out_ty, out, "http.upload.read.value")
-                    .expect("load multipart upload read result")
-                    .into_struct_value();
-                let kind = self
-                    .builder
-                    .build_extract_value(value, 0, "http.upload.read.kind")
-                    .expect("extract upload read tag")
-                    .into_int_value();
-                let error = self
-                    .builder
-                    .build_extract_value(value, 1, "http.upload.read.error")
-                    .expect("extract upload read error")
-                    .into_int_value();
-                let bytes = self
-                    .builder
-                    .build_extract_value(value, 2, "http.upload.read.bytes")
-                    .expect("extract upload bytes")
-                    .into_pointer_value();
-                Some(self.build_http_stream_chunk(*enum_id, kind, error, bytes))
-            }
-            ir::InstKind::HttpUploadClose { handle } => {
-                let handle = self.operand(*handle).into_int_value();
-                Some(
-                    self.builder
-                        .build_call(
-                            self.runtime.http_upload_close,
-                            &[handle.into()],
-                            "http.upload.close",
-                        )
-                        .expect("close a managed multipart upload")
-                        .try_as_basic_value()
-                        .basic()
-                        .expect("HTTP upload close returns Boolean"),
-                )
             }
             ir::InstKind::HttpServerControlCreate => Some(
                 self.builder

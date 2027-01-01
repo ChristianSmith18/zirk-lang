@@ -1268,7 +1268,7 @@ async fn serve_h3_request_stream(
                     overloaded = true;
                     break;
                 }
-                body.extend_from_slice(&data);
+                crate::memory::extend_body(&mut body, &data);
             } else if received > MAX_HTTP_BUFFERED_BODY_BYTES {
                 break;
             } else {

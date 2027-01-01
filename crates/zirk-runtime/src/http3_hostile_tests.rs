@@ -600,7 +600,7 @@ fn request_content_is_decoded_within_the_body_limit() {
             (coded("gzip"), b"not gzip".to_vec()),
         ],
     );
-    assert_eq!(codes(&answers), [200, 413, 400, 400]);
+    assert_eq!(codes(&answers), [200, 413, 415, 400]);
     assert_eq!(answers[0].1, vec![b'a'; 1024]);
     assert_eq!(handled, 1);
 }

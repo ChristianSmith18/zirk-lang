@@ -242,9 +242,62 @@ pub unsafe extern "C" fn zirk_rt_class_index(
     std::process::abort();
 }
 
+/// The size to ask the system for in place of `size`, when it is large.
+///
+/// The allocator of macOS keeps up to 64 freed blocks over 8 MB and gives one
+/// back only for a similar size, so programs whose sizes vary would hold 1 GB
+/// that no one uses. With four sizes for each power of two, the kept blocks
+/// serve again.
+pub(crate) fn large_capacity(size: usize) -> usize {
+    if !cfg!(target_os = "macos") || size < 1 << 20 {
+        return size;
+    }
+    let step = 1_usize << (size.ilog2() - 2);
+    size.checked_next_multiple_of(step).unwrap_or(size)
+}
+
+/// Adds a received piece to a body. The room doubles in powers of two, whatever
+/// the sizes of the pieces, for the reason of [`large_capacity`]. It is a new
+/// block each time: macOS makes a large one grow where it is, with new memory,
+/// and never uses for that the blocks it keeps.
+pub(crate) fn extend_body(body: &mut Vec<u8>, piece: &[u8]) {
+    let needed = body.len() + piece.len();
+    if needed > body.capacity() && !body.is_empty() {
+        let mut larger = Vec::with_capacity(needed.next_power_of_two());
+        larger.extend_from_slice(body);
+        *body = larger;
+    }
+    body.extend_from_slice(piece);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn large_memory_takes_few_sizes() {
+        assert_eq!(large_capacity(100_000), 100_000);
+        assert_eq!(large_capacity(usize::MAX), usize::MAX);
+        let mut sizes: Vec<_> = ((1 << 20)..(16 << 20)).step_by(4099).collect();
+        for size in &mut sizes {
+            let taken = large_capacity(*size);
+            assert!(taken >= *size && taken <= *size + *size / 4);
+            *size = taken;
+        }
+        sizes.dedup();
+        assert!(sizes.len() <= 17 || !cfg!(target_os = "macos"));
+    }
+
+    #[test]
+    fn a_body_keeps_its_bytes_as_it_grows() {
+        let mut body = Vec::new();
+        let sent: Vec<u8> = (0..100_000_u32).map(|n| n as u8).collect();
+        for piece in sent.chunks(777) {
+            extend_body(&mut body, piece);
+        }
+        assert_eq!(body, sent);
+        assert_eq!(body.capacity(), 1 << 17);
+    }
 
     #[test]
     fn a_class_index_stays_inside_the_listed_classes() {

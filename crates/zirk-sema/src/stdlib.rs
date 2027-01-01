@@ -653,8 +653,6 @@ pub fn compiler_binding_for_http_member(name: &str) -> Option<&'static str> {
         "route_match_native" => Some("std.http.route_match"),
         "decode_fields_intrinsic" => Some("std.http.form_parse"),
         "multipart_parse_intrinsic" => Some("std.http.multipart_parse"),
-        "read_upload_native" => Some("std.http.upload_read"),
-        "close_upload_native" => Some("std.http.upload_close"),
         "server_control_create_native" => Some("std.http.server.control_create"),
         "server_control_request_shutdown_native" => {
             Some("std.http.server.control_request_shutdown")

@@ -399,6 +399,16 @@ mod tests {
 
     use super::*;
 
+    /// As the compiler names it: without the `\\?\` that `canonicalize` puts on
+    /// Windows.
+    fn temporary_directory() -> PathBuf {
+        let directory = (std::env::temp_dir().canonicalize())
+            .expect("the directory for temporary files")
+            .to_string_lossy()
+            .into_owned();
+        PathBuf::from(directory.strip_prefix(r"\\?\").unwrap_or(&directory))
+    }
+
     /// A copy of a program of the repository, to change it.
     struct Copy {
         directory: PathBuf,
@@ -422,10 +432,11 @@ mod tests {
 
         fn of(original: &Path) -> Self {
             let name = original.file_name().expect("a name");
-            let directory = std::env::temp_dir()
-                .canonicalize()
-                .expect("the directory for temporary files")
-                .join(format!("zirk-patch-{}-{}", std::process::id(), next_copy()));
+            let directory = temporary_directory().join(format!(
+                "zirk-patch-{}-{}",
+                std::process::id(),
+                next_copy()
+            ));
             let _ = std::fs::remove_dir_all(&directory);
             let entry = directory.join(name);
             copy(original, &entry);
@@ -433,10 +444,8 @@ mod tests {
         }
 
         fn written(name: &str, text: &str) -> Self {
-            let directory = std::env::temp_dir()
-                .canonicalize()
-                .expect("the directory for temporary files")
-                .join(format!("zirk-patch-{}-{name}", std::process::id()));
+            let directory =
+                temporary_directory().join(format!("zirk-patch-{}-{name}", std::process::id()));
             let _ = std::fs::remove_dir_all(&directory);
             std::fs::create_dir_all(&directory).expect("create");
             let entry = directory.join("program.zrk");

@@ -770,8 +770,6 @@ fn is_native_memory_operation(kind: &InstKind) -> bool {
         | InstKind::HttpRouteMatch { .. }
         | InstKind::HttpFormParse { .. }
         | InstKind::HttpMultipartParse { .. }
-        | InstKind::HttpUploadRead { .. }
-        | InstKind::HttpUploadClose { .. }
         | InstKind::HttpServerControlCreate
         | InstKind::HttpServerControlRequestShutdown { .. }
         | InstKind::HttpServerServeOnce { .. }

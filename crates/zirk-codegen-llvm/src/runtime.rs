@@ -410,8 +410,6 @@ pub mod symbols {
     pub const HTTP_ROUTE_MATCH: &str = "zirk_http_route_match";
     pub const HTTP_FORM_PARSE: &str = "zirk_http_form_parse";
     pub const HTTP_MULTIPART_PARSE: &str = "zirk_http_multipart_parse";
-    pub const HTTP_UPLOAD_READ: &str = "zirk_http_upload_read";
-    pub const HTTP_UPLOAD_CLOSE: &str = "zirk_http_upload_close";
     pub const HTTP_SERVER_APPLY_LIMITS: &str = "zirk_http_server_apply_limits";
     pub const HTTP_SERVER_SERVE_ONCE: &str = "zirk_http_server_serve_once";
     pub const HTTP_SERVER_SERVE_LISTENER: &str = "zirk_http_server_serve_listener";
@@ -1116,8 +1114,6 @@ pub struct Runtime<'ctx> {
     pub http_route_match: FunctionValue<'ctx>,
     pub http_form_parse: FunctionValue<'ctx>,
     pub http_multipart_parse: FunctionValue<'ctx>,
-    pub http_upload_read: FunctionValue<'ctx>,
-    pub http_upload_close: FunctionValue<'ctx>,
     pub http_server_apply_limits: FunctionValue<'ctx>,
     pub http_server_serve_once: FunctionValue<'ctx>,
     pub http_server_serve_listener: FunctionValue<'ctx>,
@@ -2905,35 +2901,7 @@ pub fn declare<'ctx>(context: &'ctx Context, module: &Module<'ctx>, loaded: bool
     );
     let http_multipart_parse = module.add_function(
         symbols::HTTP_MULTIPART_PARSE,
-        void.fn_type(
-            &[
-                ptr.into(),
-                ptr.into(),
-                context.bool_type().into(),
-                ptr.into(),
-            ],
-            false,
-        ),
-        external,
-    );
-    let http_upload_read = module.add_function(
-        symbols::HTTP_UPLOAD_READ,
-        void.fn_type(
-            &[
-                context.i64_type().into(),
-                context.i64_type().into(),
-                context.i64_type().into(),
-                ptr.into(),
-            ],
-            false,
-        ),
-        external,
-    );
-    let http_upload_close = module.add_function(
-        symbols::HTTP_UPLOAD_CLOSE,
-        context
-            .bool_type()
-            .fn_type(&[context.i64_type().into()], false),
+        void.fn_type(&[ptr.into(), ptr.into(), ptr.into()], false),
         external,
     );
     let http_server_control_create = module.add_function(
@@ -4733,8 +4701,6 @@ pub fn declare<'ctx>(context: &'ctx Context, module: &Module<'ctx>, loaded: bool
         http_route_match,
         http_form_parse,
         http_multipart_parse,
-        http_upload_read,
-        http_upload_close,
         http_server_apply_limits,
         http_server_serve_once,
         http_server_serve_listener,

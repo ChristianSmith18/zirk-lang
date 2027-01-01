@@ -2,9 +2,6 @@
 
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::fs::{File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -350,16 +347,9 @@ pub unsafe extern "C" fn zirk_http_form_parse(
         if rooted_body.is_null() {
             return text_failure(0);
         }
-        let body_len = unsafe { crate::array::zirk_rt_array_length(rooted_body) };
-        if body_len > zirk_runtime_core::http_values::MAX_HTTP_BUFFERED_BODY_BYTES {
-            return text_failure(4);
-        }
-        let mut bytes = Vec::with_capacity(body_len);
-        for index in 0..body_len {
-            let slot = unsafe { crate::array::zirk_rt_array_element(rooted_body, index as i64, 1) };
-            bytes.push(unsafe { *slot.cast::<u8>() });
-        }
-        let fields = match zirk_runtime_core::http_form::parse_form(&bytes) {
+        // Rooted, and nothing is allocated while the form is read.
+        let bytes = unsafe { crate::array::byte_array_slice(rooted_body) };
+        let fields = match zirk_runtime_core::http_form::parse_form(bytes) {
             Ok(fields) => fields,
             Err(zirk_runtime_core::http_form::FormError::BodyTooLarge) => return text_failure(4),
             Err(zirk_runtime_core::http_form::FormError::TooManyFields) => return text_failure(12),
@@ -406,13 +396,12 @@ pub struct HttpMultipartOut {
     content_types: *mut c_void,
     content_type_present: *mut c_void,
     bodies: *mut c_void,
-    upload_handles: *mut c_void,
+    uploads: *mut c_void,
 }
 
 /// Parses a multipart request into parallel managed lists. Optional text uses
 /// a string list and parallel Boolean presence list, matching Zirk's inline
 /// nullable ABI. Filenames remain untrusted metadata only.
-/// `keeps_files` also writes each file to a temporary one of the task.
 ///
 /// # Safety
 /// `body` and `content_type` must be live Zirk values; `out` must point to a
@@ -421,7 +410,6 @@ pub struct HttpMultipartOut {
 pub unsafe extern "C" fn zirk_http_multipart_parse(
     body: *mut c_void,
     content_type: *const c_void,
-    keeps_files: bool,
     out: *mut HttpMultipartOut,
 ) {
     if out.is_null() {
@@ -436,7 +424,7 @@ pub unsafe extern "C" fn zirk_http_multipart_parse(
         mut rooted_content_types,
         mut rooted_content_type_present,
         mut rooted_bodies,
-        mut rooted_upload_handles,
+        mut rooted_uploads,
         mut current_text,
         mut current_bytes,
     ) = (
@@ -461,7 +449,7 @@ pub unsafe extern "C" fn zirk_http_multipart_parse(
         (&mut rooted_content_types as *mut *mut c_void).cast(),
         (&mut rooted_content_type_present as *mut *mut c_void).cast(),
         (&mut rooted_bodies as *mut *mut c_void).cast(),
-        (&mut rooted_upload_handles as *mut *mut c_void).cast(),
+        (&mut rooted_uploads as *mut *mut c_void).cast(),
         (&mut current_text as *mut *mut c_void).cast(),
         (&mut current_bytes as *mut *mut c_void).cast(),
     ];
@@ -486,12 +474,9 @@ pub unsafe extern "C" fn zirk_http_multipart_parse(
         if rooted_body.is_null() {
             return HttpMultipartOut::failure(0);
         }
-        let limit = zirk_runtime_core::http_values::MAX_HTTP_BUFFERED_BODY_BYTES;
-        let Some(body_bytes) = (unsafe { crate::array::copy_byte_array(rooted_body, limit) })
-        else {
-            return HttpMultipartOut::failure(4);
-        };
-        let parts = match zirk_runtime_core::http_multipart::parse_multipart(&body_bytes, &boundary)
+        // Rooted until this call ends, and the collector moves nothing.
+        let body_bytes = unsafe { crate::array::byte_array_slice(rooted_body) };
+        let parts = match zirk_runtime_core::http_multipart::parse_multipart(body_bytes, &boundary)
         {
             Ok(parts) => parts,
             Err(zirk_runtime_core::http_multipart::MultipartError::BodyTooLarge) => {
@@ -503,7 +488,6 @@ pub unsafe extern "C" fn zirk_http_multipart_parse(
             Err(_) => return HttpMultipartOut::failure(3),
         };
 
-        let mut created_uploads = Vec::new();
         let element_size = std::mem::size_of::<*mut c_void>();
         let element_align = std::mem::align_of::<*mut c_void>();
         rooted_names = unsafe { crate::list::zirk_rt_list_new(element_size, element_align, true) };
@@ -514,7 +498,7 @@ pub unsafe extern "C" fn zirk_http_multipart_parse(
             unsafe { crate::list::zirk_rt_list_new(element_size, element_align, true) };
         rooted_content_type_present = unsafe { crate::list::zirk_rt_list_new(1, 1, false) };
         rooted_bodies = unsafe { crate::list::zirk_rt_list_new(element_size, element_align, true) };
-        rooted_upload_handles = unsafe {
+        rooted_uploads = unsafe {
             crate::list::zirk_rt_list_new(
                 std::mem::size_of::<u64>(),
                 std::mem::align_of::<u64>(),
@@ -522,22 +506,8 @@ pub unsafe extern "C" fn zirk_http_multipart_parse(
             )
         };
         for part in parts {
-            let upload_handle = if keeps_files && part.filename.is_some() {
-                match create_http_upload(&part.body, crate::executor::current_task()) {
-                    Ok(handle) => {
-                        created_uploads.push(handle);
-                        handle
-                    }
-                    Err(()) => {
-                        for handle in created_uploads {
-                            close_http_upload(handle, crate::executor::current_task());
-                        }
-                        return HttpMultipartOut::failure(2);
-                    }
-                }
-            } else {
-                0
-            };
+            // `HTTPMultipartPart` marks here the files that the program closes.
+            let upload = u64::from(part.filename.is_some());
             current_text = crate::string::alloc_owned(&part.name);
             unsafe {
                 crate::list::zirk_rt_list_add(
@@ -550,8 +520,8 @@ pub unsafe extern "C" fn zirk_http_multipart_parse(
             };
             unsafe {
                 crate::list::zirk_rt_list_add(
-                    rooted_upload_handles,
-                    (&upload_handle as *const u64).cast(),
+                    rooted_uploads,
+                    (&upload as *const u64).cast(),
                     std::mem::size_of::<u64>(),
                     std::mem::align_of::<u64>(),
                     false,
@@ -617,7 +587,7 @@ pub unsafe extern "C" fn zirk_http_multipart_parse(
             content_types: rooted_content_types,
             content_type_present: rooted_content_type_present,
             bodies: rooted_bodies,
-            upload_handles: rooted_upload_handles,
+            uploads: rooted_uploads,
         }
     })();
     crate::zirk_rt_pop_frame();
@@ -635,72 +605,9 @@ impl HttpMultipartOut {
             content_types: std::ptr::null_mut(),
             content_type_present: std::ptr::null_mut(),
             bodies: std::ptr::null_mut(),
-            upload_handles: std::ptr::null_mut(),
+            uploads: std::ptr::null_mut(),
         }
     }
-}
-
-/// Reads an explicit bounded range from a task-owned multipart temporary file.
-///
-/// # Safety
-/// `out` must point to writable `HttpStreamReadOut` storage.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn zirk_http_upload_read(
-    handle: u64,
-    offset: u64,
-    max_bytes: u64,
-    out: *mut HttpStreamReadOut,
-) {
-    if out.is_null() {
-        return;
-    }
-    let result = (|| {
-        if max_bytes == 0 || max_bytes > 64 * 1024 {
-            return Err(HTTP_ERROR_INVALID_ARGUMENT);
-        }
-        let owner = crate::executor::current_task();
-        let mut uploads = http_uploads()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(upload) = uploads.get_mut(&handle) else {
-            return Err(8);
-        };
-        if upload.owner != owner {
-            return Err(1);
-        }
-        if offset > upload.size {
-            return Err(HTTP_ERROR_INVALID_ARGUMENT);
-        }
-        if offset == upload.size {
-            return Ok(HttpStreamReadOut {
-                kind: 1,
-                error: 0,
-                bytes: std::ptr::null_mut(),
-            });
-        }
-        let length = usize::try_from((upload.size - offset).min(max_bytes)).map_err(|_| 3)?;
-        upload.file.seek(SeekFrom::Start(offset)).map_err(|_| 2)?;
-        let mut bytes = vec![0; length];
-        upload.file.read_exact(&mut bytes).map_err(|_| 2)?;
-        Ok(HttpStreamReadOut {
-            kind: 0,
-            error: 0,
-            bytes: crate::array::alloc_byte_array(&bytes),
-        })
-    })();
-    let outcome = result.unwrap_or_else(|error| HttpStreamReadOut {
-        kind: 2,
-        error,
-        bytes: std::ptr::null_mut(),
-    });
-    unsafe { out.write(outcome) };
-}
-
-/// Closes and deletes a task-owned multipart temporary file. Closing twice is
-/// idempotent; a foreign task cannot close another task's upload.
-#[unsafe(no_mangle)]
-pub extern "C" fn zirk_http_upload_close(handle: u64) -> bool {
-    close_http_upload(handle, crate::executor::current_task())
 }
 
 /// Request values borrowed only for the duration of a generated HTTP handler
@@ -1446,7 +1353,8 @@ fn http_server_error_code(error: crate::http_runtime::HttpRuntimeError) -> i32 {
         crate::http_runtime::HttpRuntimeError::UnsupportedMethod => 14,
         crate::http_runtime::HttpRuntimeError::PermissionDenied => 1,
         crate::http_runtime::HttpRuntimeError::Transport => 2,
-        crate::http_runtime::HttpRuntimeError::Protocol => 3,
+        crate::http_runtime::HttpRuntimeError::Protocol
+        | crate::http_runtime::HttpRuntimeError::UnsupportedCoding => 3,
         crate::http_runtime::HttpRuntimeError::BodyTooLarge
         | crate::http_runtime::HttpRuntimeError::HeadersTooLarge
         | crate::http_runtime::HttpRuntimeError::TooManyParts => 4,
@@ -1765,111 +1673,6 @@ pub unsafe extern "C-unwind" fn zirk_http_server_websocket_serve_http3_once(
 static NEXT_STREAM_HANDLE: AtomicU64 = AtomicU64::new(1);
 static STREAMS: OnceLock<Mutex<HashMap<u64, OwnedHttpStream>>> = OnceLock::new();
 const MAX_HTTP_STREAMS: usize = 1_024;
-
-static NEXT_UPLOAD_HANDLE: AtomicU64 = AtomicU64::new(1);
-static HTTP_UPLOADS: OnceLock<Mutex<HashMap<u64, OwnedHttpUpload>>> = OnceLock::new();
-const MAX_HTTP_UPLOADS: usize = 256;
-/// The share of one task, so that one request cannot take every file.
-const MAX_HTTP_UPLOADS_PER_TASK: usize = 64;
-
-struct OwnedHttpUpload {
-    owner: TaskId,
-    file: File,
-    path: PathBuf,
-    size: u64,
-}
-
-impl Drop for OwnedHttpUpload {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
-    }
-}
-
-fn http_uploads() -> &'static Mutex<HashMap<u64, OwnedHttpUpload>> {
-    HTTP_UPLOADS.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn close_http_upload(handle: u64, owner: TaskId) -> bool {
-    let mut uploads = http_uploads()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    match uploads.get(&handle) {
-        None => true,
-        Some(upload) if upload.owner != owner => false,
-        Some(_) => {
-            uploads.remove(&handle);
-            true
-        }
-    }
-}
-
-fn upload_fits(uploads: &HashMap<u64, OwnedHttpUpload>, owner: TaskId) -> bool {
-    let of_owner = uploads.values().filter(|upload| upload.owner == owner);
-    uploads.len() < MAX_HTTP_UPLOADS && of_owner.count() < MAX_HTTP_UPLOADS_PER_TASK
-}
-
-fn create_http_upload(bytes: &[u8], owner: TaskId) -> Result<u64, ()> {
-    {
-        let uploads = http_uploads()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !upload_fits(&uploads, owner) {
-            return Err(());
-        }
-    }
-
-    let directory = std::env::temp_dir();
-    let mut resource = None;
-    for _ in 0..64 {
-        // Another user of a shared directory could take names it can predict.
-        let mut name = [0_u8; 16];
-        getrandom::getrandom(&mut name).map_err(|_| ())?;
-        let path = directory.join(format!(
-            "zirk-http-upload-{:032x}.tmp",
-            u128::from_ne_bytes(name)
-        ));
-        let mut options = OpenOptions::new();
-        options.read(true).write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        match options.open(&path) {
-            Ok(file) => {
-                resource = Some(OwnedHttpUpload {
-                    owner,
-                    file,
-                    path,
-                    size: bytes.len() as u64,
-                });
-                break;
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(_) => return Err(()),
-        }
-    }
-    let mut resource = resource.ok_or(())?;
-    resource.file.write_all(bytes).map_err(|_| ())?;
-    resource.file.seek(SeekFrom::Start(0)).map_err(|_| ())?;
-
-    let mut uploads = http_uploads()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if !upload_fits(&uploads, owner) {
-        return Err(());
-    }
-    let mut handle = NEXT_UPLOAD_HANDLE.fetch_add(1, Ordering::Relaxed).max(1);
-    while handle == 0 || uploads.contains_key(&handle) {
-        handle = NEXT_UPLOAD_HANDLE.fetch_add(1, Ordering::Relaxed).max(1);
-    }
-    uploads.insert(handle, resource);
-    Ok(handle)
-}
-
-pub(crate) fn close_task_uploads(owner: TaskId) {
-    drop(take_owned(&HTTP_UPLOADS, |upload| upload.owner == owner));
-}
 
 struct OwnedHttpStream {
     owner: TaskId,
@@ -2432,12 +2235,7 @@ fn copy_response_bytes(body: *const c_void) -> Result<Vec<u8>, i32> {
     if length > zirk_runtime_core::http_values::MAX_HTTP_BUFFERED_BODY_BYTES {
         return Err(4);
     }
-    let mut bytes = Vec::with_capacity(length);
-    for index in 0..length {
-        let slot = unsafe { crate::array::zirk_rt_array_element(body, index as i64, 1) };
-        bytes.push(unsafe { *slot.cast::<u8>() });
-    }
-    Ok(bytes)
+    Ok(unsafe { crate::array::byte_array_slice(body) }.to_vec())
 }
 
 fn decode_response_text(bytes: Vec<u8>) -> Result<String, i32> {
@@ -2469,7 +2267,7 @@ fn error_code(error: crate::http_runtime::HttpRuntimeError) -> i32 {
         E::InvalidRequest => 0,
         E::PermissionDenied => 1,
         E::Transport => 2,
-        E::Protocol => 3,
+        E::Protocol | E::UnsupportedCoding => 3,
         E::BodyTooLarge | E::HeadersTooLarge | E::TooManyParts => 4,
         E::InvalidText => 5,
         E::Timeout => 6,
@@ -5265,11 +5063,10 @@ fn validate_json_document(body: &[u8]) -> Result<(), crate::http_runtime::HttpRu
 #[cfg(test)]
 mod tests {
     use super::{
-        ClientCloseAttempt, OwnedHttpClient, client_identity_matches_values, create_http_upload,
-        decode_all_headers, decode_header_values, decode_response_text, http_uploads,
-        serialize_request_headers, serialize_response_headers, validate_json_document,
+        ClientCloseAttempt, OwnedHttpClient, client_identity_matches_values, decode_all_headers,
+        decode_header_values, decode_response_text, serialize_request_headers,
+        serialize_response_headers, validate_json_document,
     };
-    use crate::executor::Executor;
     use std::sync::{Mutex, atomic::AtomicBool};
     use zirk_runtime_core::http_values::Headers;
 
@@ -5373,48 +5170,6 @@ mod tests {
                 .response_idle,
             std::time::Duration::from_secs(3600)
         );
-    }
-
-    #[test]
-    fn managed_multipart_uploads_delete_temporary_files_on_close_and_task_exit() {
-        use std::sync::{Arc, Mutex};
-
-        let task_exit_path = Arc::new(Mutex::new(None));
-        let path_for_task = Arc::clone(&task_exit_path);
-        let outcome = Executor::new().run_with_root(move || {
-            let owner = crate::executor::current_task();
-            let handle = create_http_upload(b"temporary upload", owner).unwrap();
-            let path = http_uploads()
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .get(&handle)
-                .unwrap()
-                .path
-                .clone();
-            assert!(path.exists());
-            assert!(super::close_http_upload(handle, owner));
-            assert!(!path.exists());
-
-            let task_owned_handle = create_http_upload(b"task cleanup", owner).unwrap();
-            let task_path = http_uploads()
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .get(&task_owned_handle)
-                .unwrap()
-                .path
-                .clone();
-            *path_for_task
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(task_path);
-            0
-        });
-        assert!(matches!(outcome, crate::task::TaskOutcome::Value(0)));
-        let task_path = task_exit_path
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-            .unwrap();
-        assert!(!task_path.exists());
     }
 
     #[test]
@@ -5601,40 +5356,6 @@ mod tests {
         slow_server.join().unwrap();
         fast_server.join().unwrap();
         assert!(matches!(outcome, crate::task::TaskOutcome::Value(0)));
-    }
-
-    #[test]
-    fn one_task_cannot_take_every_upload_and_names_are_not_predictable() {
-        use super::{MAX_HTTP_UPLOADS_PER_TASK, TaskId, close_task_uploads};
-
-        let [first, second] = [u64::MAX - 1, u64::MAX - 2].map(TaskId::from_bits);
-        let uploads: Vec<u64> = (0..MAX_HTTP_UPLOADS_PER_TASK)
-            .map(|_| create_http_upload(b"", first).unwrap())
-            .collect();
-        assert!(create_http_upload(b"", first).is_err());
-        assert!(create_http_upload(b"", second).is_ok());
-        let names: std::collections::HashSet<_> = {
-            let registry = http_uploads()
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            uploads
-                .iter()
-                .map(|handle| {
-                    let name = registry[handle].path.file_name().unwrap();
-                    let name = name.to_str().unwrap().to_owned();
-                    let random = name
-                        .strip_prefix("zirk-http-upload-")
-                        .and_then(|name| name.strip_suffix(".tmp"))
-                        .unwrap();
-                    assert_eq!(random.len(), 32);
-                    // Nothing in common beyond the prefix.
-                    random[..8].to_owned()
-                })
-                .collect()
-        };
-        assert_eq!(names.len(), MAX_HTTP_UPLOADS_PER_TASK);
-        close_task_uploads(first);
-        close_task_uploads(second);
     }
 
     #[test]

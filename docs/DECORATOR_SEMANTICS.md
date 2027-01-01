@@ -389,8 +389,7 @@ share class Upload {
 
 A file input that nobody filled counts as no file. The name of a file is what the
 client wrote, so never use it as a path. Several parameters can read the same
-form, and the body is read once. These parts stay in memory:
-`has_temporary_upload()` is false. A route with files cannot have a `json_body`
+form, and the body is read once. A route with files cannot have a `json_body`
 or a `body`.
 
 #### The document of a module

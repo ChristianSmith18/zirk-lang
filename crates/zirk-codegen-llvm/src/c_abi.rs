@@ -49,7 +49,6 @@ const RUNTIME: &[(&str, &str)] = &[
     ("zirk_http_client_request", "......z."),
     ("zirk_http_request", ".....z."),
     ("zirk_http_stream_close", "z."),
-    ("zirk_http_upload_close", "z."),
     ("zirk_http_websocket_close_with", "..z.."),
     ("zirk_http_websocket_connect", "....z."),
     ("zirk_http_websocket_connect_with_trust_roots", ".....zz."),
