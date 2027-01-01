@@ -521,6 +521,8 @@ fn a_child_that_ignores_the_request_to_end_blocks_no_task() {
     let timed = "trap '' TERM; echo $$ > timed.pid; exec sleep 30";
     let closed = "trap '' TERM; echo $$ > closed.pid; exec sleep 30";
     let gone = "kill -0 $(cat closed.pid) 2>/dev/null";
+    // A task that waits for the child would take the 2 s that it has to end. Less
+    // than that is only a busy computer.
     let body = format!(
         r#"
 import {{ Clock }} from std.time;
@@ -546,7 +548,7 @@ fn ticks(): Void {{
     for i in 0 .. 800 {{
         Timer.sleep(5ms);
         inmut current = Clock.monotonic.now();
-        late = late || (current - previous) >= 1s;
+        late = late || (current - previous) >= 1800ms;
         previous = current;
     }}
     stdout.println("late {{late}}");

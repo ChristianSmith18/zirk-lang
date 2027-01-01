@@ -11,7 +11,7 @@ requester and dependency-path provenance for each request.
 
 `zirk init` creates a canonical `.zkinit` interactively or with `zirk init -y`
 for the documented defaults. See the project chapters for configuration,
-initialization, [migration](15-migrating-zkinit.md), and current runtime limitations.
+initialization, and current runtime limitations.
 
 ---
 
