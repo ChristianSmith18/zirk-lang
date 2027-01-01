@@ -155,6 +155,10 @@ fn run_frontend_checking(
     if !install_framework_route_factory_placeholder(&mut loaded.sources, &mut program, sink) {
         return None;
     }
+    // Tools ask about the whole library. An error makes the caller check it all.
+    if matches!(bodies, Bodies::Once { for_tools: false }) {
+        crate::used_library::leave_out_the_rest(&mut program, &loaded.sources);
+    }
     let globals = project_global_specs(loaded.project.as_ref());
     let expansion = check_and_expand_decorators(
         &mut loaded.sources,

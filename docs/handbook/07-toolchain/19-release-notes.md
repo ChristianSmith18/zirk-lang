@@ -160,6 +160,11 @@ Commands and permissions:
   about 20% faster when the values are in no order and few repeat.
 - Loops over arrays and lists, integer arithmetic, and field access compile to
   much shorter machine code, with overflow and index checks in place.
+- `zirk check` and `zirk build` check only the part that a program uses of
+  `std.fs`, `std.http`, `std.json`, and `std.net`, instead of the whole module.
+- A program with many routes or decorators is checked in much less time: the
+  code of the decorators is verified once, and not once for each place they are
+  in, and so is the code that the routes share.
 
 ### Type algebra and narrowing
 
