@@ -101,6 +101,17 @@ const NEW_CONTAINER: &[&str] = &[
 /// Methods whose new collection holds what their callback answers.
 const FROM_CALLBACK: &[&str] = &["map", "flat_map", "map_values"];
 
+/// The names the language provides that a class can also have.
+const NAMESPACES: &[&str] = &[
+    "App",
+    "Concurrent",
+    "Global",
+    "Parallel",
+    "Thread",
+    "Timer",
+    "application",
+];
+
 /// Synchronizers change through their own methods by design.
 fn is_synchronizer(base: Base) -> bool {
     matches!(base, Base::Channel(_) | Base::Mutex(_))
@@ -2155,7 +2166,7 @@ impl<'a, 'p> Walk<'a, 'p> {
                     Expr::Path(path)
                         if self.lookup(&path.name).is_none_or(|l| l.class.is_some()) =>
                     {
-                        Some(&path.name)
+                        Some(path)
                     }
                     _ => None,
                 };
@@ -2171,8 +2182,13 @@ impl<'a, 'p> Walk<'a, 'p> {
                         function_value = Some(format!("`super.{name}`"));
                     }
                 } else if let Some(namespace) = namespace {
+                    // A class that this file does not import hides nothing here.
+                    let provided = NAMESPACES.contains(&namespace.name.as_str())
+                        && !self.checker.names_a_class(&namespace.name, namespace.span);
+                    let namespace = &namespace.name;
                     let class = self
                         .class_named(namespace)
+                        .filter(|_| !provided)
                         .and_then(|class| self.index.ids.get(&class.name.span).copied());
                     if let Some(id) = class {
                         callees.extend(self.method_of(id, name).map(Rc::new));
