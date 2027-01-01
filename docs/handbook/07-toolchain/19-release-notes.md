@@ -111,6 +111,8 @@ Commands and permissions:
 
 ### Added
 
+- `zirk watch` runs a program and starts it again on every change (macOS and
+  Linux).
 - An HTTP server answers the routes that take long on several processors, when the
   compiler proved that they do not depend on each other. `zirk info FILE --routes`
   tells which ones may.

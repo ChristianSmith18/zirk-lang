@@ -206,7 +206,7 @@ impl Walk<'_, '_> {
 
     /// Records the function that this call gives to the library to answer
     /// requests.
-    pub(super) fn note_route(&mut self, call: &CallExpr, callees: &[Callee]) {
+    pub(super) fn note_route(&mut self, call: &CallExpr, callees: &[Rc<Callee>]) {
         if self.graph.library.contains(&call.span.file) {
             return;
         }

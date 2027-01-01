@@ -39,7 +39,7 @@ struct Conditions {
 /// Tells a replaced file from the one seen before without reading it. Used
 /// only for the toolchain, which takes too long to read.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct FileIdentity {
+pub(crate) struct FileIdentity {
     path: PathBuf,
     length: u64,
     modified: Option<u128>,
@@ -49,7 +49,7 @@ struct FileIdentity {
 }
 
 impl FileIdentity {
-    fn of(path: &Path) -> Option<Self> {
+    pub(crate) fn of(path: &Path) -> Option<Self> {
         let path = path.canonicalize().ok()?;
         let metadata = std::fs::metadata(&path).ok()?;
         #[cfg(unix)]
@@ -88,23 +88,46 @@ pub struct Input {
 }
 
 impl Input {
-    fn read(path: &Path) -> Option<Self> {
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub(crate) fn read(path: &Path) -> Option<Self> {
+        Self::read_with_content(path).map(|(input, _)| input)
+    }
+
+    /// The content is empty when there is no file.
+    pub(crate) fn read_with_content(path: &Path) -> Option<(Self, Vec<u8>)> {
         match std::fs::read(path) {
-            Ok(bytes) => Some(Self {
-                path: path.to_path_buf(),
-                canonical: path.canonicalize().ok()?,
-                digest: Some(digest(&bytes)),
-            }),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(Self {
-                path: path.to_path_buf(),
-                canonical: path.to_path_buf(),
-                digest: None,
-            }),
+            Ok(bytes) => Some((
+                Self {
+                    path: path.to_path_buf(),
+                    canonical: path.canonicalize().ok()?,
+                    digest: Some(digest(&bytes)),
+                },
+                bytes,
+            )),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some((
+                Self {
+                    path: path.to_path_buf(),
+                    canonical: path.to_path_buf(),
+                    digest: None,
+                },
+                Vec::new(),
+            )),
             Err(_) => None,
         }
     }
 
-    fn is_current(&self) -> bool {
+    /// Whether this is `other` with another content.
+    pub(crate) fn is_in_the_place_of(&self, other: &Self) -> bool {
+        self.path == other.path
+            && self.canonical == other.canonical
+            && self.digest.is_some()
+            && other.digest.is_some()
+    }
+
+    pub(crate) fn is_current(&self) -> bool {
         Self::read(&self.path).as_ref() == Some(self)
     }
 }
@@ -187,6 +210,43 @@ impl Packages {
             read_tree(&root.join(".zirk"), &mut inputs)?;
         }
         Some(inputs)
+    }
+}
+
+/// What a build reads besides sources: the manifest, the packages it leads to
+/// and their files.
+#[derive(PartialEq, Eq)]
+pub(crate) struct Surroundings {
+    manifest_files: Vec<Input>,
+    packages: Option<Packages>,
+    package_files: Vec<Input>,
+}
+
+impl Surroundings {
+    /// `None` when they cannot be known.
+    pub(crate) fn of(path: &Path) -> Option<Self> {
+        let Some(manifest) = project::discover(path) else {
+            return Some(Self {
+                manifest_files: Vec::new(),
+                packages: None,
+                package_files: Vec::new(),
+            });
+        };
+        let manifest_files = vec![
+            Input::read(&manifest)?,
+            Input::read(&manifest.with_file_name("zirk.lock"))?,
+        ];
+        let (packages, manifest) = Packages::resolve(&manifest)?;
+        // A generator is a program of the project: what it reads is not known
+        // here.
+        if !manifest.generators.is_empty() {
+            return None;
+        }
+        Some(Self {
+            manifest_files,
+            package_files: packages.files()?,
+            packages: Some(packages),
+        })
     }
 }
 
@@ -411,7 +471,7 @@ fn environment() -> Option<BTreeMap<String, String>> {
 }
 
 /// The digest of a program that only this user can have written.
-fn own_program_digest(path: &Path) -> Option<String> {
+pub(crate) fn own_program_digest(path: &Path) -> Option<String> {
     let metadata = std::fs::symlink_metadata(path).ok()?;
     if !metadata.file_type().is_file() {
         return None;
