@@ -26910,10 +26910,22 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// What holds where several paths meet. One that left with a `break` or a
+    /// `continue` does not get there, so it takes nothing away.
     fn join_flow_states(&mut self, base: &FlowState, alternatives: &[FlowState], span: Span) {
+        let reaching: Vec<&FlowState> = alternatives
+            .iter()
+            .filter(|state| !state.is_dead())
+            .collect();
+        let dead = !alternatives.is_empty() && reaching.is_empty();
+        let alternatives = if reaching.is_empty() {
+            alternatives.iter().collect()
+        } else {
+            reaching
+        };
         let paths = alternatives
             .iter()
-            .flat_map(FlowState::paths)
+            .flat_map(|state| state.paths())
             .collect::<std::collections::BTreeSet<_>>();
         self.flow_state.restore(base.clone());
         for path in paths {
@@ -26938,7 +26950,6 @@ impl<'a> Checker<'a> {
             .filter(|state| !state.is_dead())
             .map(|state| state.written().clone())
             .collect();
-        let dead = !alternatives.is_empty() && written.is_empty();
         let written = self.join_written(&written, span);
         self.flow_state.set_written(written);
         self.flow_state.set_dead(dead);
@@ -27230,7 +27241,7 @@ impl<'a> Checker<'a> {
         // Conditions are re-evaluated on every iteration, just like the body
         // and the step clause. They therefore share the loop transfer gate.
         self.loop_depth += 1;
-        let (body_returns, body_flow) = self.check_turns(stmt.span, |checker| {
+        let ((body_returns, body_flow), breaks) = self.check_turns(stmt.span, |checker| {
             if let Some(condition) = &stmt.condition {
                 let entry = checker.flow_state.checkpoint();
                 let ty = checker.check_expr(condition);
@@ -27257,9 +27268,16 @@ impl<'a> Checker<'a> {
         let written = self.flow_state.written().clone();
 
         let has_break = self.contains_break(&stmt.body);
+        // The next turn starts from the end of this one, if anything gets
+        // there, and what follows the loop from each `break` too.
+        let turns = !body_flow.is_dead();
         if let Some(condition) = &stmt.condition {
-            if stmt.kind == LoopKind::DoWhile && body_returns {
-                self.flow_state.restore(loop_entry_flow.clone());
+            if stmt.kind == LoopKind::DoWhile && !turns {
+                if breaks.is_empty() {
+                    self.flow_state.restore(loop_entry_flow.clone());
+                } else {
+                    self.join_flow_states(&loop_entry_flow, &breaks, stmt.span);
+                }
             } else {
                 let mut header = if stmt.kind == LoopKind::DoWhile {
                     body_flow.clone()
@@ -27283,7 +27301,7 @@ impl<'a> Checker<'a> {
                         break;
                     }
                     let mut predecessors = vec![header.clone()];
-                    if !body_returns {
+                    if turns {
                         predecessors.push(body_flow.clone());
                     }
                     self.join_flow_states(&loop_entry_flow, &predecessors, stmt.span);
@@ -27295,7 +27313,7 @@ impl<'a> Checker<'a> {
                     }
                     header = next;
                 }
-                if !converged && !body_returns {
+                if !converged && turns {
                     // Keep the last computed safe over-approximation after
                     // reporting deterministic budget exhaustion.
                     self.flow_state.restore(header.clone());
@@ -27303,13 +27321,11 @@ impl<'a> Checker<'a> {
                 self.flow_state.restore(header);
                 self.apply_condition_refinement(condition, false);
                 let mut exits = vec![self.flow_state.checkpoint()];
-                if has_break {
-                    exits.push(body_flow);
-                }
+                exits.extend(breaks);
                 self.join_flow_states(&loop_entry_flow, &exits, stmt.span);
             }
-        } else if has_break {
-            self.join_flow_states(&loop_entry_flow, &[body_flow], stmt.span);
+        } else if !breaks.is_empty() {
+            self.join_flow_states(&loop_entry_flow, &breaks, stmt.span);
         } else {
             self.flow_state.restore(loop_entry_flow.clone());
         }
@@ -27378,12 +27394,22 @@ impl<'a> Checker<'a> {
             pinned: false,
         });
 
+        let entry = self.flow_state.checkpoint();
         self.loop_depth += 1;
-        self.check_turns(stmt.span, |checker| {
+        let (end, breaks) = self.check_turns(stmt.span, |checker| {
             let body_returns = checker.check_block(&stmt.body);
             checker.end_loop_body(body_returns, stmt.span);
+            checker.flow_state.checkpoint()
         });
         self.loop_depth -= 1;
+        // It may run no turn at all.
+        let written = self.flow_state.written().clone();
+        let dead = self.flow_state.is_dead();
+        let mut exits = vec![entry.clone(), end];
+        exits.extend(breaks);
+        self.join_flow_states(&entry, &exits, stmt.span);
+        self.flow_state.set_written(written);
+        self.flow_state.set_dead(dead);
 
         self.scopes.pop();
     }
@@ -27856,7 +27882,7 @@ impl<'a> Checker<'a> {
                 }
             }
             let added = self.flow_state.take_written();
-            self.apply_finally_writes(jumps, &added);
+            self.apply_finally_writes(jumps, &added, &ran);
             let mut written = after.written().clone();
             written.extend(added);
             self.flow_state.set_written(written);

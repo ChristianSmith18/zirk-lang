@@ -14113,6 +14113,88 @@ fn a_narrowing_every_loop_turn_keeps_holds_at_the_top() {
     }
 }
 
+/// A turn of each kind of loop, with `x: P?` and `v: Int32 | String` at hand.
+fn in_every_loop(body: &str, after: &str) -> Vec<String> {
+    [
+        "for i in 0..3 { BODY }",
+        "while go() { BODY }",
+        "loop { BODY if go() { break; } }",
+        "do { BODY } while go();",
+        "for mut i = 0; go(); i += 1 { BODY }",
+    ]
+    .iter()
+    .map(|kind| {
+        format!(
+            "class P {{ construct() {{}} hi(): Void {{}} }}
+             class Bad implements Throwable {{ message(): String {{ return \"b\"; }} code(): String {{ return \"B\"; }} cause(): Error? {{ return null; }} stack_trace(): StackTrace {{ return StackTrace(); }} }}
+             fn go(): Boolean {{ return true; }}
+             fn f(given: P?, y: P, start: Int32 | String): Void throws Bad {{
+                 mut x: P? = given;
+                 mut v: Int32 | String = start;
+                 {}
+                 {after}
+             }}
+             fn main(): Void {{}}",
+            kind.replace("BODY", body)
+        )
+    })
+    .collect()
+}
+
+#[test]
+fn a_path_that_leaves_the_turn_takes_nothing_from_what_follows() {
+    for leave in ["continue;", "break;", "throw Bad();", "return;"] {
+        for body in [
+            "if x == null { LEAVE } x.hi();",
+            "if x != null { x.hi(); } else { LEAVE } x.hi();",
+            "inmut item = x; if item == null { LEAVE } item.hi();",
+            "if x == null { if go() { LEAVE } else { LEAVE } } x.hi();",
+            "if x == null { try { LEAVE } finally { go(); } } x.hi();",
+            "if x == null { match go() { true => { LEAVE }, _ => { LEAVE }, } } x.hi();",
+            "if x == null || go() { LEAVE } x.hi();",
+            "if !(v is Int32) { LEAVE } mut n: Int32 = v;",
+            "if v is String { LEAVE } mut n: Int32 = v;",
+            "match go() { true => { if x == null { LEAVE } }, _ => { LEAVE }, } x.hi();",
+        ] {
+            for source in in_every_loop(&body.replace("LEAVE", leave), "") {
+                accepted(&source);
+            }
+        }
+    }
+}
+
+#[test]
+fn what_holds_after_a_loop_holds_on_every_way_out_of_it() {
+    for body in [
+        "if x == null { break; } x.hi();",
+        "if x == null { continue; } x.hi(); if go() { x = null; break; }",
+        "if x == null { if go() { break; } continue; } x.hi();",
+        "if x == null { return; } x.hi(); try { break; } finally { x = null; }",
+    ] {
+        for source in in_every_loop(body, "x.hi();") {
+            let output = rejected(&source);
+            assert!(output.contains("may be absent"), "{source}: {output}");
+        }
+    }
+    // No turn may run at all.
+    for source in &in_every_loop("if x == null { return; }", "x.hi();")[..2] {
+        let output = rejected(source);
+        assert!(output.contains("may be absent"), "{source}: {output}");
+    }
+    // The next turn starts after a `continue` too.
+    let sources = in_every_loop(
+        "if x != null { x.hi(); x = null; continue; } x = y;",
+        "x.hi();",
+    );
+    for source in [&sources[1], &sources[3], &sources[4]] {
+        rejected(source);
+    }
+    // Every way out of it has a value.
+    let source = in_every_loop("if x == null { x = y; continue; } x.hi(); break;", "");
+    let source = source[2].replace(" if go() { break; } }", " }\n x.hi();");
+    accepted(&source);
+}
+
 #[test]
 fn a_union_narrowed_by_is_is_checked_again_when_a_loop_replaces_it() {
     let source = |write: &str| {
