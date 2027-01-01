@@ -358,6 +358,8 @@ fn is_data_class(class: &ClassDecl, places: &Places) -> bool {
     let (fields, _) = json_codec_declared_fields(class);
     let mut instance = fields.iter().filter(|field| !field.is_static).peekable();
     class.kind == ClassKind::Class
+        // What a decorator receives as its target, which no program can name.
+        && !class.name.name.starts_with("$zirk.")
         && class.type_params.is_empty()
         && class.extends.is_none()
         && (has_no_written_constructor(class) || fields_of_constructor)
@@ -28540,10 +28542,11 @@ impl<'a> Checker<'a> {
             self.require_unsafe(expr.span, "`.cast<U>()`");
         }
 
-        // The library finds an object by its class, and returns it as such.
-        if actual == Type::of(Base::Object)
-            && matches!(target.base, Base::Param(_))
-            && !target.nullable
+        // The library finds an object by its class, and returns it as such. It
+        // also keeps one that came with its class.
+        let object = Type::of(Base::Object);
+        if ((actual == object && matches!(target.base, Base::Param(_)) && !target.nullable)
+            || (target == object && matches!(actual.base, Base::Param(_)) && !actual.nullable))
             && self
                 .sources
                 .file(expr.span.file)

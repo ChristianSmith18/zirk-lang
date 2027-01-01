@@ -5993,6 +5993,13 @@ fn emit_metadata_duplicate(
     first: &TargetMetadataEmission,
     key: &str,
 ) {
+    // The records go in the order of their identities, not of the source.
+    let (at, first_at) = (emission.application_span, first.application_span);
+    let (first, emission) = if at.file == first_at.file && at.start < first_at.start {
+        (emission, first)
+    } else {
+        (first, emission)
+    };
     let mut diagnostic = source_error(
         sources,
         Code::new("E0497"),

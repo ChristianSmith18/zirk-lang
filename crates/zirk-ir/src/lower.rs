@@ -36994,8 +36994,9 @@ impl<'a> FunctionLowering<'a> {
     /// operand's type is always `IrType::Object` here.
     fn lower_cast(&mut self, expr: &ast::CastExpr, span: Span) -> Operand {
         let target_ty = self.ir_type_from_ref(&expr.target);
-        // Up to a contract the value implements, which cannot fail.
-        if let IrType::Contract(_) = target_ty
+        // Up to a contract the value implements, or to any object, which cannot
+        // fail.
+        if matches!(target_ty, IrType::Contract(_) | IrType::ObjectAny)
             && self
                 .alternative_type(expr.expr.span())
                 .is_none_or(|actual| actual.base != Base::Dynamic)

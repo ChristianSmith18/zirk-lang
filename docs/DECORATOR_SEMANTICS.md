@@ -330,6 +330,8 @@ class RouteStepDescriptor {
 `stage` is `"before"` or `"around"`. The steps of `"before"` run before any
 parameter is read; the ones of `"around"` run when the parameters are read and
 valid, around the call to the handler, so they do not see a rejected request.
+The rules of `std.data` on those parameters run before them too, and once more
+when the handler is called.
 The parameters come from the request that the last `"before"` step passes on, and
 another request passed on by an `"around"` step does not change them.
 

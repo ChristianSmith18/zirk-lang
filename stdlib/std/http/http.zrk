@@ -4855,9 +4855,10 @@ share class HTTPModuleStart {
         return this.found != null;
     }
 
-    replacement(): Object throws InvalidArgumentError {
+    // Only after `replaces` says that there is one.
+    replacement(): Object {
         inmut found = this.found;
-        if found == null { throw InvalidArgumentError("there is no object to use"); }
+        if found == null { return this; }
         return found;
     }
 
@@ -4912,8 +4913,8 @@ share class HTTPModuleObject {
 
     // The same with the type checked: the value is of the class or of one that
     // extends it.
-    static of<S extends Object>(service: Class<S>, value: S): HTTPModuleObject {
-        return HTTPModuleObject(service, value);
+    static of<S, V from S>(service: Class<S>, value: V): HTTPModuleObject {
+        return HTTPModuleObject(service, value as Object);
     }
 
     service_name(): String { return this.service.name; }

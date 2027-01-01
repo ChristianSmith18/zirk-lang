@@ -38,7 +38,7 @@
 
 ## 7. Rules on promoted parameters
 
-- [ ] 7.1 Run the `attribute` target of a decorator on a `construct` parameter that declares a field; verify construction, JSON, a later assignment, and the errors.
+- [x] 7.1 Run the `attribute` target of a decorator on a `construct` parameter that declares a field; verify construction, JSON, a later assignment, and the errors.
 
 ## 8. Rejections
 
@@ -49,3 +49,12 @@
 
 - [x] 9.1 Add `HTTPRequest.create` with the checks of the server; verify valid requests and each refusal.
 - [x] 9.2 Add `HTTPModule.service`; verify a provider, one that its module does not export, one that each request creates, and each error.
+
+## 10. Answers and parameters of a route
+
+- [x] 10.1 Add `status` and `headers` to `RouteDescriptor`; verify them in the answer and in OpenAPI, and each refusal.
+- [x] 10.2 Add the bindings `request`, `client_address`, `created` and `form_body`; verify the address with a server and every kind of field of a form.
+- [x] 10.3 Add `target.owner_decorators` to a method.
+- [x] 10.4 Add `replacements` to `HTTPModule.create`; verify a class that extends the one it replaces, and an object that replaces nothing.
+- [x] 10.5 Run the rules of the parameters before the `"around"` steps.
+- [ ] 10.6 Run the full suite and `openspec validate --strict`.

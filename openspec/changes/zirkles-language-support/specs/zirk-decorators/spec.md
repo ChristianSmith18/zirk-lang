@@ -100,3 +100,58 @@ A generated route that cannot use a value of the request SHALL answer with what 
 
 - **WHEN** a program asks for a provider that an imported module does not export
 - **THEN** it receives the object that the routes of that module use
+
+### Requirement: A route declares its answer
+
+A `RouteDescriptor` SHALL accept the status and the headers of what its handler returns. The status MUST be from 200 through 399, and one without content MUST NOT go with text or JSON. An `HTTPResponse` that the handler returns keeps its status and the headers it already has. An error or a rejection MUST NOT receive them.
+
+#### Scenario: Created
+
+- **WHEN** a route declares the status `201` and its handler returns an object
+- **THEN** the answer has 201 and the JSON of the object, and OpenAPI names 201
+
+#### Scenario: Status of a failure
+
+- **WHEN** a route declares the status `404`
+- **THEN** the program does not compile, and the error names the route
+
+### Requirement: A parameter of a route can be the request
+
+A generated route SHALL give a parameter the request, the address of the client, an object created for the request, or the fields of a form, as its binding says. A form MUST be read as the class of the parameter with the rules of its fields.
+
+#### Scenario: Rule of a form
+
+- **WHEN** a form has the field `amount` as `0` and the class asks for at least 1
+- **THEN** the request is rejected with the name of the field and the rule
+
+#### Scenario: Another kind of body
+
+- **WHEN** a route that reads a form receives JSON
+- **THEN** it answers 415
+
+### Requirement: Rules go before the steps around a call
+
+The rules of the parameters of a handler SHALL run before the `"around"` steps of its route, and a request that does not follow them MUST NOT reach those steps.
+
+#### Scenario: Parameter below its minimum
+
+- **WHEN** a route with an `"around"` step receives `1` for a parameter with `@Min(2)`
+- **THEN** it answers 400 and the step does not run
+
+### Requirement: A decorator of a method knows its class
+
+`target.owner_decorators` SHALL list the decorators of the class that declares the method, so that a decorator can refuse a method of another class.
+
+#### Scenario: Route outside a controller
+
+- **WHEN** a decorator of a route reports an error because its class has no controller decorator
+- **THEN** the program does not compile, and the error is at the method
+
+### Requirement: A test replaces an object of an application
+
+`HTTPModule.create` SHALL accept an object for a class of its `providers`, and the class that it replaces MUST NOT be created. An object that replaces nothing MUST throw `InvalidArgumentError`.
+
+#### Scenario: Clock of a test
+
+- **WHEN** a test gives an object of a class that extends `Clock` for `Clock`
+- **THEN** every object that needs `Clock` receives it

@@ -1165,8 +1165,16 @@ fn start_module(context: &RouteContext<'_>, modules: &[Module<'_>], root: &Modul
             scope.type_name, scope.create_name
         )
     });
+    // An object that replaces nothing is an error, and nobody will close the
+    // application.
+    let finish = match &context.application {
+        Some(scope) if scope.holds_resources => {
+            "try { start.finish(); } catch InvalidArgumentError(unused) { application.close(); throw unused; } "
+        }
+        _ => "start.finish(); ",
+    };
     format!(
-        "mut modules: List<HTTPModuleEvent> = List(); {announced}mut objects: List<HTTPModuleEvent> = List(); mut before: List<UInt64> = List(); {created}mut start: HTTPModuleStart = HTTPModuleStart.of(observer, modules, objects, before, replacements); {create}start.finish(); "
+        "mut modules: List<HTTPModuleEvent> = List(); {announced}mut objects: List<HTTPModuleEvent> = List(); mut before: List<UInt64> = List(); {created}mut start: HTTPModuleStart = HTTPModuleStart.of(observer, modules, objects, before, replacements); {create}{finish}"
     )
 }
 

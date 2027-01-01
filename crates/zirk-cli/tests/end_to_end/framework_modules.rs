@@ -8,7 +8,7 @@ const FRAMEWORK: &str = r#"
 import { HTTPModule, HTTPModuleEvent, HTTPModuleEventKind, HTTPModuleObject, HTTPNext, HTTPRejection, HTTPRejectionSource, HTTPRequest, HTTPResponder, HTTPResponse, HTTPRouter, HTTPRouteStep, HTTPServer } from std.http;
 import { stdout } from std.io;
 
-class RouteDescriptor { construct(public method: String, public path: String, public handler: String, public response_type: String, public media_types: String, public status: Int32, public headers: Array<String>) {} }
+class RouteDescriptor { construct(public method: String, public path: String, public handler: String, public response_type: String, public media_types: String, public status: String, public headers: Array<String>) {} }
 class RouteParameterDescriptor { construct(public parameter: String, public position: String, public label: String, public type_name: String, public binding: String, public key: String, public validators: Array<String>) {} }
 class ProviderDescriptor { construct(public token: String, public qualifier: String, public implementation: String, public factory: String, public scope: String, public dependencies: Array<String>) {} }
 class RouteStepDescriptor { construct(public handler: String, public step: String, public stage: String, public order: Int32) {} }
@@ -39,7 +39,7 @@ share fn dec Get(path: String) { method(target) {
     if !served { target.error("@Get needs a class with @Controller"); }
 } }
 share fn dec Status(code: Int32) { method(target) { } }
-share fn dec Header(name: String, value: String) { method(target) { } }
+share repeatable fn dec Header(name: String, value: String) { method(target) { } }
 share fn dec Guards(guard: Class<Guard>) { method(target) { } }
 share fn dec Wrap(step: Class<HTTPRouteStep>) { method(target) { } }
 share fn dec Path(key: String) { parameter(target) { match target.transform { Augment(builder) => { builder.emit_metadata("route_parameter", RouteParameterDescriptor(target.name, target.position, target.name, target.type_name, "path", key, no_strings())); } _ => {} } } }
@@ -91,7 +91,7 @@ share class App {
         _ = this.router.register_route_table(application.routes());
     }
     static create<T>(module: Class<T>): App throws Throwable { return App(HTTPModule.create(module)); }
-    static create_with<T, S>(module: Class<T>, service: Class<S>, value: S): App throws Throwable {
+    static create_with<T, S, V from S>(module: Class<T>, service: Class<S>, value: V): App throws Throwable {
         return App(HTTPModule.create(module, replacements: [HTTPModuleObject.of(service, value)]));
     }
     static create_loudly<T>(module: Class<T>): App throws Throwable {
@@ -131,7 +131,7 @@ share class App {
 "#;
 
 const APPLICATION: &str = r#"
-import { App, Body, Controlled, Controller, Get, Guard, Guards, Injectable, Length, Module, Path, Refused, Wrap } from "./framework";
+import { From, App, Body, Controlled, Controller, Get, Guard, Guards, Injectable, Length, Module, Path, Refused, Wrap } from "./framework";
 import { HTTPNext, HTTPRequest, HTTPResponse, HTTPRouteStep } from std.http;
 import { JSONCodec } from std.json;
 import { stdout } from std.io;
@@ -173,6 +173,7 @@ share class Draft { @Length(3) name: String; amount: Int32 = 1; note: String?; }
     @Wrap(Marker) @Get("/number/:id") number(@Path("id") id: Int32): String { return id.to_string(); }
     @Get("/new") create(@Body() item: NewItem): String { return item.name + " " + item.tag; }
     @Get("/draft") draft(@Body() item: Draft): String { return item.name + " " + item.amount.to_string() + " " + (item.note ?? "-"); }
+    @Get("/address") address(@From("client_address", "", "required") address: String): String { return address; }
 }
 @Controller("/hidden") share class Hidden implements Controlled { construct() {} @Get("/") show(): String { return "hidden"; } }
 @Module([], [], [Keys, KeyGuard], [KeyGuard]) share class KeysModule implements Controlled { construct() {} }
@@ -350,6 +351,7 @@ fn a_module_serves_guarded_routes_and_checks_the_body() {
         ),
         ("/items/draft", "", r#"{"name":"a"}"#),
         ("/items/draft", "", r#"{"amount":4}"#),
+        ("/items/address", "", ""),
         ("/hidden/", "", ""),
     ];
     let (printed, answers) = serve("guards", APPLICATION, &requests);
@@ -383,11 +385,12 @@ fn a_module_serves_guarded_routes_and_checks_the_body() {
         (200, "lamp 4 new"),
         (400, "Invalid JSON request body"),
         (400, "Invalid JSON request body"),
+        (200, "127.0.0.1"),
     ];
     for ((answer, expected), request) in answers.iter().zip(expected).zip(requests) {
         assert_eq!((answer.0, answer.1.as_str()), expected, "{request:?}");
     }
-    assert_eq!(answers[15].0, 404, "no module reaches `Hidden`");
+    assert_eq!(answers[16].0, 404, "no module reaches `Hidden`");
 }
 
 #[test]
@@ -913,7 +916,10 @@ fn twice(@Min(2) id: Int32): Int32 { return id * 2; }
 
 @Injectable() share class Marker implements HTTPRouteStep {
     construct() {}
-    run(request: HTTPRequest, next: HTTPNext): HTTPResponse { return next.proceed(request); }
+    run(request: HTTPRequest, next: HTTPNext): HTTPResponse {
+        stdout.println("around " + request.path());
+        return next.proceed(request);
+    }
 }
 @Controller("/users") share class Users implements Controlled {
     construct() {}
@@ -959,6 +965,7 @@ fn main(): Void {
         // The rule of the handler rejects the request, and the one of another
         // function is a failure of the program.
         show(app, "/users/1", "");
+        // Nothing runs around a call that does not happen.
         show(app, "/users/wrapped/1", "");
         show(app, "/users/wrapped/2", "");
         show(app, "/users/own", "");
@@ -982,7 +989,7 @@ fn the_decorators_of_std_data_work_in_the_routes() {
         format!(
             "200 {user}\n400 Invalid JSON request body\n400 Invalid JSON request body\n200 [{user}]\n\
              200 {{\"name\":\"Ana\",\"e_mail\":\"a@b.cl\",\"id\":9}}\n\
-             200 3\n400 Invalid route parameter\n400 Invalid route parameter\n200 2\n500 Internal Server Error\n{user}\n"
+             200 3\n400 Invalid route parameter\n400 Invalid route parameter\naround /users/wrapped/2\n200 2\n500 Internal Server Error\n{user}\n"
         ),
         "{}",
         String::from_utf8_lossy(&output.stderr)
@@ -1035,7 +1042,7 @@ share class Draft {
     ): String { return "[" + shown + "] " + (known == null).to_string(); }
     @Get("/draft") draft(@From("created", "", "required") draft: Draft): HTTPResponse { return draft.with_code(206).text("draft"); }
     @Get("/form") form(@From("form_body", "", "required") order: Order): Order { return order; }
-    @Get("/fields") fields(@From("form_body", "", "required") form: HTTPFormData): String { return form.get_all("a").join("-"); }
+    @Get("/fields") fields(@From("form_body", "", "required") form: HTTPFormData): String { mut all: String = ""; for one in form.get_all("a") { all = all + one + "-"; } return all; }
 }
 @Module([Answers], [], [], []) share class AppModule implements Controlled { construct() {} }
 
@@ -1055,7 +1062,7 @@ fn show(app: App, target: String, body: String = "", media: String = "applicatio
             inmut answer = app.answer(request);
             mut shown = answer.status_code().to_string();
             for name in ["content-type", "x-one", "x-two"] {
-                match answer.header_values(name) { Ok(values) => { shown += " (" + values.join(",") + ")"; } Error(_) => { } }
+                match answer.header_values(name) { Ok(values) => { for value in values { shown += " (" + value + ")"; } } Error(_) => { } }
             }
             stdout.println(shown + " " + (match answer.text() { Ok(text) => text; Error(_) => "-"; }));
         }
@@ -1095,7 +1102,26 @@ fn a_route_declares_its_status_its_headers_and_other_parameters() {
         .unwrap();
     assert_eq!(
         normalize(&String::from_utf8_lossy(&output.stdout)),
-        "TODO",
+        concat!(
+            "201 (text/plain; charset=utf-8) (1) (two words) made\n",
+            "202 (application/problem+json) []\n",
+            "201 \n",
+            "203 (text/plain; charset=utf-8) (handler) (route) own\n",
+            "200 (text/plain; charset=utf-8) POST /a/request/7 7\n",
+            "200 (text/plain; charset=utf-8) [] true\n",
+            "200 (text/plain; charset=utf-8) [10.0.0.9] false\n",
+            "206 (text/plain; charset=utf-8) draft\n",
+            r#"200 (application/json) {"name":"Ana","amount":5,"e_mail":"a@b.cl","gift":true,"price":2.5,"color":"Blue","tags":["x","y"],"sizes":[1,2]}"#,
+            "\n",
+            r#"200 (application/json) {"name":"Ana","amount":5,"e_mail":null,"gift":false,"price":null,"color":"Red","tags":[],"sizes":[]}"#,
+            "\n",
+            "422 (text/plain; charset=utf-8) /a/form|body|order|Invalid form|amount Min must be at least 1\n",
+            "422 (text/plain; charset=utf-8) /a/form|body|order|Invalid form\n",
+            "422 (text/plain; charset=utf-8) /a/form|body|order|Invalid form\n",
+            "422 (text/plain; charset=utf-8) /a/form|body|order|Invalid form\n",
+            "415 (text/plain; charset=utf-8) /a/form|body|order|Unsupported media type\n",
+            "200 (text/plain; charset=utf-8) 1-3-\n",
+        ),
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
@@ -1229,7 +1255,7 @@ main();
         .unwrap();
     assert_eq!(
         normalize(&String::from_utf8_lossy(&output.stdout)),
-        "real clock\nat now now\nreal clock\nmade\nat noon noon\n`Each` cannot be replaced: \
+        "real clock\nat now now\nreal clock\nmade\nat noon noon\nreal clock\n`Each` cannot be replaced: \
          it is not a provider of the application, or each request creates its own\n",
         "{}",
         String::from_utf8_lossy(&output.stderr)
