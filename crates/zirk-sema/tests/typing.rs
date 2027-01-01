@@ -14150,6 +14150,8 @@ fn a_local_is_read_only_where_every_path_gave_it_a_value() {
         "do { if go() { break; } k = 1; } while go(); mut n = k;",
         "loop { if go() { break; } k = 1; } mut n = k;",
         "while true { if go() { break; } k = 1; } mut n = k;",
+        "if go() { loop { match go() { true => { break; }, _ => { }, } return; } } else { k = 1; } mut n = k;",
+        "if go() { loop { try { break; } finally { go(); } return; } } else { k = 1; } mut n = k;",
         "loop { if go() { mut n = k; } k = 1; }",
         "while go() { if go() { continue; } k = 1; } mut n = k;",
         "try { k = may(); } catch Bad(e) { } mut n = k;",
@@ -14189,6 +14191,22 @@ fn a_local_is_read_only_where_every_path_gave_it_a_value() {
 }
 
 #[test]
+fn a_loop_left_inside_another_statement_goes_on_after_it() {
+    for body in [
+        "loop { match go() { true => { break; }, _ => { }, } return 1; }",
+        "loop { try { break; } finally { go(); } return 1; }",
+    ] {
+        let output = rejected(&format!(
+            "fn go(): Boolean {{ return true; }} fn f(): Int32 {{ {body} }} fn main(): Void {{}}"
+        ));
+        assert!(
+            output.contains(codes::MISSING_RETURN.as_str()),
+            "{body}: {output}"
+        );
+    }
+}
+
+#[test]
 fn a_constructor_gives_every_field_a_value_on_every_path() {
     let source = |body: &str| {
         format!(
@@ -14204,6 +14222,7 @@ fn a_constructor_gives_every_field_a_value_on_every_path() {
         "while c { this.p = P(); }",
         "match c { true => { this.p = P(); }, _ => { }, }",
         "inmut f = () => { mut q = P(); };",
+        "loop { match c { true => { break; }, _ => { }, } this.p = P(); return; }",
     ] {
         let output = rejected(&source(body));
         assert!(
@@ -14215,6 +14234,7 @@ fn a_constructor_gives_every_field_a_value_on_every_path() {
         "this.p.hi(); this.p = P();",
         "if c { this.p = P(); } this.p.hi(); this.p = P();",
         "mut q = this.p; this.p = q;",
+        "inmut f = () => this.p; this.p = P();",
     ] {
         let output = rejected(&source(body));
         assert!(
