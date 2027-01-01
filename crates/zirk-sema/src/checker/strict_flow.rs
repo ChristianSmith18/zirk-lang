@@ -101,6 +101,17 @@ const NEW_CONTAINER: &[&str] = &[
 /// Methods whose new collection holds what their callback answers.
 const FROM_CALLBACK: &[&str] = &["map", "flat_map", "map_values"];
 
+/// The names the language provides that a class can also have.
+const NAMESPACES: &[&str] = &[
+    "App",
+    "Concurrent",
+    "Global",
+    "Parallel",
+    "Thread",
+    "Timer",
+    "application",
+];
+
 /// Synchronizers change through their own methods by design.
 fn is_synchronizer(base: Base) -> bool {
     matches!(base, Base::Channel(_) | Base::Mutex(_))
@@ -187,6 +198,8 @@ struct Flow {
     /// Whatever is current is already recorded (the file body from the start),
     /// so a parent was always recorded before its child and no chain loops.
     parents: HashMap<Span, Body>,
+    /// What each body receives.
+    parameters: HashMap<Body, Vec<usize>>,
     writes: HashMap<Body, Vec<(usize, Written)>>,
     calls: HashMap<Body, Vec<Body>>,
     /// What each root runs, what it is given, and where it starts.
@@ -480,8 +493,8 @@ struct Walk<'a, 'p> {
     /// Values that are a lock's guarded view: writing through them is the
     /// synchronized way to write.
     guarded: HashSet<usize>,
-    /// A thread starts inside a function value that a task may run, so what
-    /// a call to an unknown function receives may be read by a thread.
+    /// A thread reads what a function value that a task may run receives, so
+    /// what a call to an unknown function gives it may be read by a thread.
     thread_in_function_value: Option<Reader>,
     /// Where each `inmut::strict` name is declared.
     held_at: HashMap<String, Span>,
@@ -717,6 +730,15 @@ impl<'a, 'p> Walk<'a, 'p> {
             );
         }
         node
+    }
+
+    /// The body that is being walked has `node` as a parameter.
+    fn receives(&mut self, node: usize) {
+        self.flow
+            .parameters
+            .entry(self.body)
+            .or_default()
+            .push(node);
     }
 
     fn hold_strict(&mut self, name: &str, at: Span, node: usize) {
@@ -1095,7 +1117,8 @@ impl<'a, 'p> Walk<'a, 'p> {
         self.enter(lambda.span, |walk| {
             walk.scopes.push(HashMap::new());
             for param in &lambda.params {
-                walk.declare(&param.name);
+                let node = walk.declare(&param.name);
+                walk.receives(node);
             }
             match &*lambda.body {
                 LambdaBody::Expr(body) => {
@@ -2148,7 +2171,7 @@ impl<'a, 'p> Walk<'a, 'p> {
                     Expr::Path(path)
                         if self.lookup(&path.name).is_none_or(|l| l.class.is_some()) =>
                     {
-                        Some(&path.name)
+                        Some(path)
                     }
                     _ => None,
                 };
@@ -2164,8 +2187,13 @@ impl<'a, 'p> Walk<'a, 'p> {
                         function_value = Some(format!("`super.{name}`"));
                     }
                 } else if let Some(namespace) = namespace {
+                    // A class that this file does not import hides nothing here.
+                    let provided = NAMESPACES.contains(&namespace.name.as_str())
+                        && !self.checker.names_a_class(&namespace.name, namespace.span);
+                    let namespace = &namespace.name;
                     let class = self
                         .class_named(namespace)
+                        .filter(|_| !provided)
                         .and_then(|class| self.index.ids.get(&class.name.span).copied());
                     if let Some(id) = class {
                         callees.extend(self.method_of(id, name).map(Rc::new));
@@ -2362,6 +2390,7 @@ impl<'a, 'p> Walk<'a, 'p> {
         self.scopes.push(HashMap::new());
         for param in params {
             let node = self.declare(&param.name);
+            self.receives(node);
             if let Some(promoted) = &param.promoted
                 && let Some(this) = self.this
             {
@@ -2484,15 +2513,10 @@ impl<'a, 'p> Walk<'a, 'p> {
             let nodes = self.flow.transferred.clone();
             nodes.into_iter().map(|n| self.graph.find(n)).collect()
         };
-        let in_function_value: HashSet<Body> = self.reachable(None).into_iter().collect();
         for (root, body, inputs, at) in self.flow.roots.clone() {
             let Root::Region(region) = root else {
                 continue;
             };
-            if seen.contains(&None) && in_function_value.contains(&body) {
-                let name = Arc::from("this value");
-                self.thread_in_function_value = Some(Reader { name, region, at });
-            }
             let bodies = self.reachable(body);
             for (node, name) in self.captures(&bodies).into_iter().chain(inputs) {
                 if !skipped.contains(&self.graph.find(node)) {
@@ -2501,6 +2525,29 @@ impl<'a, 'p> Walk<'a, 'p> {
                 }
             }
         }
+        if seen.contains(&None) && self.thread_in_function_value.is_none() {
+            self.thread_in_function_value = self.thread_on_received();
+            // The calls already walked in this round did not know it.
+            self.graph.changed |= self.thread_in_function_value.is_some();
+        }
+    }
+
+    /// The thread that reads what a function value receives. One that reads
+    /// only what the function makes is no reason to protect what a call to an
+    /// unknown function gives it.
+    fn thread_on_received(&mut self) -> Option<Reader> {
+        let escaped = self.flow.calls.get(&None).cloned().unwrap_or_default();
+        for body in escaped {
+            for node in self.flow.parameters.get(&body).cloned().unwrap_or_default() {
+                for node in [self.graph.find(node), self.graph.inner(node)] {
+                    if let Some(reader) = self.graph.nodes[node].read_on_thread.clone() {
+                        let name = Arc::from("this value");
+                        return Some(Reader { name, ..reader });
+                    }
+                }
+            }
+        }
+        None
     }
 
     /// Writes made inside a region to what it captures.

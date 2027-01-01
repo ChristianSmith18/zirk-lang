@@ -1990,6 +1990,9 @@ pub struct CheckedProgram {
     /// The `Timer.sleep`, `Timer.after` and `Timer.every` that name the
     /// built-in waits and not a class called `Timer`.
     pub timer_calls: HashSet<Span>,
+    /// The `App` and `Concurrent` that name what the language provides and not
+    /// a class with that name.
+    pub builtin_namespace_uses: HashSet<Span>,
     /// The `Class<T>` that name the built-in type and not a class called
     /// `Class`.
     pub class_ref_uses: HashSet<Span>,
@@ -3761,6 +3764,8 @@ struct Checker<'a> {
     decorator_provisional_member_accesses: std::collections::HashSet<Span>,
     static_type_param_accesses: HashMap<Span, u32>,
     timer_calls: HashSet<Span>,
+    /// See [`CheckedProgram::builtin_namespace_uses`].
+    builtin_namespace_uses: HashSet<Span>,
     /// See [`CheckedProgram::class_ref_uses`].
     class_ref_uses: HashSet<Span>,
     /// Private declarations already reported for the generated application.
@@ -5133,6 +5138,7 @@ impl<'a> Checker<'a> {
             decorator_provisional_member_accesses: std::collections::HashSet::new(),
             static_type_param_accesses: HashMap::new(),
             timer_calls: HashSet::new(),
+            builtin_namespace_uses: HashSet::new(),
             class_ref_uses: HashSet::new(),
             unshared_reported: HashSet::new(),
             enum_static_accesses: std::collections::HashSet::new(),
@@ -6506,6 +6512,7 @@ impl<'a> Checker<'a> {
             decorator_provisional_member_accesses: self.decorator_provisional_member_accesses,
             static_type_param_accesses: self.static_type_param_accesses,
             timer_calls: self.timer_calls,
+            builtin_namespace_uses: self.builtin_namespace_uses,
             class_ref_uses: self.class_ref_uses,
             enum_static_accesses: self.enum_static_accesses,
             temporal_constructions: self.temporal_constructions,
@@ -26015,10 +26022,12 @@ impl<'a> Checker<'a> {
         // as an ordinary field assignment; the browser backend rejects the
         // lowered operation at its capability boundary.
         if let AssignTarget::Field(field) = &stmt.target
-            && matches!(&*field.object, Expr::Path(base) if base.name == "App")
+            && let Expr::Path(base) = &*field.object
+            && base.name == "App"
             && field.name.name == "on_background_error"
-            && self.is_builtin_namespace_unshadowed("App")
+            && self.is_builtin_namespace_unshadowed(base)
         {
+            self.builtin_namespace_uses.insert(base.span);
             self.task_starts.insert(stmt.value.span(), true);
             let actual = self.check_expr(&stmt.value);
             if actual.borrowed_scope().is_some() {
@@ -39690,7 +39699,7 @@ impl<'a> Checker<'a> {
         let is_builtin_of = matches!(&*pipeline.callee, Expr::Field(field)
             if field.name.name == "of"
                 && matches!(&*field.object, Expr::Path(base)
-                    if base.name == "Concurrent" && self.is_builtin_namespace_unshadowed(&base.name)));
+                    if base.name == "Concurrent" && self.is_builtin_namespace_unshadowed(base)));
         if !is_builtin_of {
             self.check_expr(receiver);
             self.error(
@@ -39751,18 +39760,19 @@ impl<'a> Checker<'a> {
         match field.name.name.as_str() {
             "of" => {
                 matches!(&*field.object, Expr::Path(base)
-                    if base.name == "Concurrent" && self.is_builtin_namespace_unshadowed(&base.name))
+                    if base.name == "Concurrent" && self.is_builtin_namespace_unshadowed(base))
             }
             "first" | "settled" | "within" => self.is_concurrent_pipeline_expression(&field.object),
             _ => false,
         }
     }
 
-    /// A compiler-provided namespace is active only when neither a value nor
-    /// a user-declared class shadows its name. Static methods on a user class
-    /// named `Concurrent` must continue through ordinary member resolution.
-    fn is_builtin_namespace_unshadowed(&self, name: &str) -> bool {
-        self.scopes.lookup(name).is_none() && self.class_id(name).is_none()
+    /// A compiler-provided namespace is active unless a value, or a class that
+    /// the file of `used` can name, shadows it. Static methods on a user class
+    /// named `Concurrent` must continue through ordinary member resolution,
+    /// and a class of a package hides nothing in the files that do not import it.
+    fn is_builtin_namespace_unshadowed(&self, used: &Ident) -> bool {
+        self.scopes.lookup(&used.name).is_none() && !self.names_a_class(&used.name, used.span)
     }
 
     /// Whether the file at `used` can name a class called `name`: one of its
@@ -41986,7 +41996,7 @@ impl<'a> Checker<'a> {
         if let Expr::Field(field) = &*expr.callee
             && let Expr::Path(namespace) = &*field.object
             && namespace.name == "Global"
-            && self.is_builtin_namespace_unshadowed("Global")
+            && self.is_builtin_namespace_unshadowed(namespace)
             && matches!(field.name.name.as_str(), "get" | "set" | "watch")
         {
             return self.check_project_global_call(expr, field);
@@ -42030,14 +42040,14 @@ impl<'a> Checker<'a> {
             && field.name.name == "spawn_service"
             && !field.safe
             && matches!(&*field.object, Expr::Path(base)
-                if base.name == "application" && self.is_builtin_namespace_unshadowed(&base.name))
+                if base.name == "application" && self.is_builtin_namespace_unshadowed(base))
         {
             return self.check_application_spawn_service(expr);
         }
         let thread_namespace_is_shadowed = match &*expr.callee {
             Expr::Field(field) => match &*field.object {
                 Expr::Path(base) if base.name == "Thread" => {
-                    !self.is_builtin_namespace_unshadowed(&base.name)
+                    !self.is_builtin_namespace_unshadowed(base)
                 }
                 _ => false,
             },
@@ -42376,7 +42386,7 @@ impl<'a> Checker<'a> {
         if let Expr::Field(field) = &*expr.callee
             && matches!(field.name.name.as_str(), "each" | "each_settled")
             && matches!(&*field.object, Expr::Path(base)
-                if base.name == "Concurrent" && self.is_builtin_namespace_unshadowed(&base.name))
+                if base.name == "Concurrent" && self.is_builtin_namespace_unshadowed(base))
         {
             self.task_starts.insert(expr.span, false);
             return self.check_concurrent_each_call(expr, field.name.name == "each_settled");
@@ -42473,7 +42483,7 @@ impl<'a> Checker<'a> {
         if let Expr::Field(field) = &*expr.callee
             && let Expr::Path(base) = &*field.object
             && base.name == "Parallel"
-            && self.is_builtin_namespace_unshadowed(&base.name)
+            && self.is_builtin_namespace_unshadowed(base)
             && field.name.name == "each"
         {
             self.parallel_each_calls.insert(expr.span);
@@ -42486,7 +42496,7 @@ impl<'a> Checker<'a> {
         if let Expr::Field(field) = &*expr.callee
             && let Expr::Path(base) = &*field.object
             && base.name == "Concurrent"
-            && self.is_builtin_namespace_unshadowed(&base.name)
+            && self.is_builtin_namespace_unshadowed(base)
             && field.name.name == "of"
         {
             return self.check_concurrent_of_call(expr, false).0;
@@ -42495,18 +42505,20 @@ impl<'a> Checker<'a> {
         if let Expr::Field(field) = &*expr.callee
             && let Expr::Path(base) = &*field.object
             && base.name == "Concurrent"
-            && self.is_builtin_namespace_unshadowed(&base.name)
+            && self.is_builtin_namespace_unshadowed(base)
             && field.name.name == "protect"
         {
+            self.builtin_namespace_uses.insert(base.span);
             return self.check_concurrent_protect_call(expr);
         }
 
         if let Expr::Field(field) = &*expr.callee
             && let Expr::Path(base) = &*field.object
             && base.name == "App"
-            && self.is_builtin_namespace_unshadowed(&base.name)
+            && self.is_builtin_namespace_unshadowed(base)
             && field.name.name == "set_shutdown_grace"
         {
+            self.builtin_namespace_uses.insert(base.span);
             if expr.args.len() != 1 || expr.args[0].name.is_some() || expr.args[0].is_spread {
                 self.error(
                     codes::WRONG_ARGUMENT_COUNT,
@@ -42547,9 +42559,10 @@ impl<'a> Checker<'a> {
         if let Expr::Field(field) = &*expr.callee
             && let Expr::Path(base) = &*field.object
             && base.name == "Concurrent"
-            && self.is_builtin_namespace_unshadowed(&base.name)
+            && self.is_builtin_namespace_unshadowed(base)
             && field.name.name == "detach"
         {
+            self.builtin_namespace_uses.insert(base.span);
             self.task_starts.insert(expr.span, true);
             if expr.args.len() != 1 || expr.args[0].name.is_some() || expr.args[0].is_spread {
                 self.error(
@@ -42621,7 +42634,7 @@ impl<'a> Checker<'a> {
             Expr::Field(field)
                 if field.name.name == "spawn_service"
                     && matches!(&*field.object, Expr::Path(base)
-                        if base.name == "application" && self.is_builtin_namespace_unshadowed(&base.name)) =>
+                        if base.name == "application" && self.is_builtin_namespace_unshadowed(base)) =>
             {
                 Some("`application.spawn_service`")
             }

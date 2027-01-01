@@ -14588,6 +14588,55 @@ fn a_task_may_not_write_what_a_thread_reads() {
     }
 }
 
+/// Code that calls a function value may give it what a task writes. That
+/// matters when a function value has a thread that reads what it receives,
+/// directly, inside it or through a function it calls, and not when the thread
+/// reads only what the function makes.
+#[test]
+fn a_thread_in_a_function_value_reads_only_what_the_value_receives() {
+    let program = |handler: &str| {
+        format!(
+            "class Box {{ public items: List<Int32> = [1]; }}
+             class Counter {{ public box: Box = Box(); public value: Int32 = 0;
+                 next(): Void {{ this.value += 1; mut items = this.box.items; items.add(1); }} }}
+             fn count(box: Box): Int32 {{ return Thread.run((): Int32 => box.items.length as Int32); }}
+             fn own(): Int32 {{ inmut made: List<Int32> = [1, 2];
+                 return Thread.run((): Int32 => made.length as Int32); }}
+             class Routes {{ public handlers: List<Fn(Counter) => Int32> = [];
+                 answer(counter: Counter): Void {{
+                     for handler in this.handlers {{ inmut n = handler(counter); }} }} }}
+             class App {{ public static counter: Counter = Counter(); public static routes: Routes = Routes();
+                 static answer(): Void {{ mut routes = App.routes; routes.answer(App.counter); }}
+                 static next(): Void {{ mut counter = App.counter; counter.next(); }} }}
+             fn main(): Void {{
+                 mut routes = App.routes;
+                 routes.handlers.add({handler});
+                 concurrent {{ _ = Timer.after(1ms, (): Void => {{ App.answer(); }});
+                     _ = Timer.after(1ms, (): Void => {{ App.next(); }}); }}
+             }}"
+        )
+    };
+    for handler in [
+        "(c: Counter): Int32 => own()",
+        "(c: Counter): Int32 => { c.next(); return own(); }",
+        "(c: Counter): Int32 => { inmut made: List<Int32> = [c.value]; return made.parallel.map((n: Int32): Int32 => n + 1).to_list().length as Int32; }",
+    ] {
+        accepted(&program(handler));
+    }
+    for handler in [
+        "(c: Counter): Int32 => Thread.run((): Int32 => c.value)",
+        "(c: Counter): Int32 => Thread.run((): Int32 => c.box.items.length as Int32)",
+        "(c: Counter): Int32 => count(c.box)",
+        "(c: Counter): Int32 => { inmut kept = c.box.items; return kept.parallel.map((n: Int32): Int32 => n + 1).to_list().length as Int32; }",
+    ] {
+        let output = rejected(&program(handler));
+        assert!(
+            output.contains(codes::STRICT_ALIAS_VIOLATION.as_str()),
+            "{handler}\n{output}"
+        );
+    }
+}
+
 /// Writes that cannot happen while the thread runs need nothing.
 #[test]
 fn writes_before_and_after_a_thread_are_accepted() {
