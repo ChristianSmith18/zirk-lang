@@ -37,8 +37,9 @@ initializer:
 construct(w: Int32) { this.width = w; } // height keeps 20
 ```
 
-An attribute without an initializer receives the default value of its declared
-type; there is no reserved `default` expression. Validation, computed access,
+In a class with a constructor, an attribute without an initializer receives the
+default value of its declared type. Without a constructor, it is
+[given when the object is created](04-instantiation.md). There is no reserved `default` expression. Validation, computed access,
 and storage hiding use ordinary methods named by convention:
 
 ```zirk

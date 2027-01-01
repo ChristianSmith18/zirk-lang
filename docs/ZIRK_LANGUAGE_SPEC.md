@@ -487,9 +487,9 @@ mut named_user = User(name: "Cristian", id: 1);
 
 The constructor is called `construct`; there is no `new`; the current instance
 is `this`. Visibility is `public`, `private` or `protected`. An unmodified class
-attribute is `public mut`; either modifier may be written explicitly. Every
-omitted attribute receives its type default before explicit initializers and
-constructor execution. A constructor may finalize an `inmut` attribute before
+attribute is `public mut`; either modifier may be written explicitly. In a
+class with a written `construct`, every omitted attribute receives its type
+default before explicit initializers and constructor execution. A constructor may finalize an `inmut` attribute before
 the instance becomes available. An `inmut::strict` attribute takes its value
 only from its declaration or from a promoted constructor parameter; a
 constructor body cannot assign it. There is no property declaration or implicit
@@ -518,6 +518,14 @@ It is not materialized in source or tooling. For a subclass it invokes an
 accessible zero-argument base constructor; construction is rejected at the
 call site when the base needs arguments. Declaring any `construct` removes the
 implicit constructor.
+
+A top-level class with no written `construct` and no base class also receives
+its public fields by name, in any order: `NewItem(name: "lamp", price: 5)`. A
+public field that is not nullable and has no initializer is required, and
+leaving it out is a compile error that names it. The others keep their
+initializer or `null`. A field filled by a decorator, such as `@Env`, is not
+asked for. Positional arguments are rejected, because nothing in the class says
+that the order of its fields is part of its use.
 
 A class may declare multiple `construct` members when their effective
 positional parameter signatures differ. Parameter labels do not distinguish
