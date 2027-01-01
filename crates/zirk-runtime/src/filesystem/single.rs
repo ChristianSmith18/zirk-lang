@@ -473,6 +473,7 @@ mod identity {
 
     use super::super::{
         FsError, authorize, map_io, open_verified_parent, path_scope, requested_path,
+        unresolved_scope,
     };
     use super::{Dir, HostPath, io};
 
@@ -529,13 +530,13 @@ mod identity {
     }
 
     /// Follows links, authorizes metadata for the canonical result (or for
-    /// the requested spelling when it does not resolve), then pins the object.
+    /// the place where the lookup stopped), then pins the object.
     pub(super) fn open(path: &str) -> Result<Object, FsError> {
         let requested = requested_path(path)?;
         let canonical = match std::fs::canonicalize(HostPath::new(&requested)) {
             Ok(canonical) => canonical,
             Err(error) => {
-                authorize("filesystem.metadata", &path_scope(&requested)?)?;
+                authorize("filesystem.metadata", &unresolved_scope(path)?)?;
                 return Err(map_io(error));
             }
         };
@@ -556,7 +557,7 @@ mod identity {
 mod identity {
     use super::super::{
         FsError, authorize, map_io, open_directory_chain, open_verified_parent, path_scope,
-        requested_path, win32,
+        requested_path, unresolved_scope, win32,
     };
     use super::io;
 
@@ -568,13 +569,13 @@ mod identity {
     }
 
     /// Follows links, authorizes metadata for the canonical result (or for
-    /// the requested spelling when it does not resolve), then opens the object.
+    /// the place where the lookup stopped), then opens the object.
     pub(super) fn open(path: &str) -> Result<Object, FsError> {
         let requested = requested_path(path)?;
         let canonical = match std::fs::canonicalize(&requested) {
             Ok(canonical) => canonical,
             Err(error) => {
-                authorize("filesystem.metadata", &path_scope(&requested)?)?;
+                authorize("filesystem.metadata", &unresolved_scope(path)?)?;
                 return Err(map_io(error));
             }
         };

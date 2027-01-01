@@ -3374,7 +3374,14 @@ fn resolve_path(path: &str, allow_missing: bool) -> Result<ResolvedPath, FsError
             }
             let parent = requested.parent().ok_or(FsError::InvalidPath)?;
             let parent = std::fs::canonicalize(parent).map_err(map_io)?;
-            (parent.join(name), None)
+            let canonical = parent.join(name);
+            // A link that leads nowhere: what is missing is its target.
+            if std::fs::symlink_metadata(&canonical)
+                .is_ok_and(|entry| entry.file_type().is_symlink())
+            {
+                return Err(FsError::NotFound);
+            }
+            (canonical, None)
         }
         Err(error) => return Err(map_io(error)),
     };
@@ -3621,10 +3628,11 @@ fn conceal_failure(
     operation: &str,
     extent: FilesystemScopeExtent,
 ) -> FsError {
-    // A path that cannot be spelled tells nothing about the host.
-    let Ok(scope) = requested_path(path).and_then(|requested| path_scope(&nearest(&requested)))
-    else {
-        return error;
+    let scope = match unresolved_scope(path) {
+        Ok(scope) => scope,
+        Err(FsError::PermissionDenied) => return FsError::PermissionDenied,
+        // A path that cannot be spelled tells nothing about the host.
+        Err(_) => return error,
     };
     match authorize_operation(capability, &scope, operation, extent) {
         Ok(()) => error,
@@ -3632,26 +3640,62 @@ fn conceal_failure(
     }
 }
 
-/// A path that does not resolve, below the canonical form of its closest
-/// ancestor that does. Approvals name canonical paths.
-fn nearest(requested: &HostPath) -> PathBuf {
-    for ancestor in requested.ancestors() {
-        if let Ok(canonical) = std::fs::canonicalize(ancestor)
-            && let Ok(rest) = requested.strip_prefix(ancestor)
-        {
-            if rest.as_os_str().is_empty() {
-                return canonical;
+/// The resource of a path that does not resolve: where its lookup stopped, which
+/// a link can place outside the directory that the path names, and below it what
+/// was left to look up.
+fn unresolved_scope(path: &str) -> Result<String, FsError> {
+    let stopped = lookup_stop(&requested_path(path)?).ok_or(FsError::PermissionDenied)?;
+    path_scope(&stopped)
+}
+
+/// Follows every link of an absolute path, also one that leads nowhere. `None`
+/// when that does not end or a part before the stop has no canonical form.
+fn lookup_stop(requested: &HostPath) -> Option<PathBuf> {
+    const MAX_LINKS: usize = 40;
+    let parts = |path: &HostPath| {
+        path.components()
+            .rev()
+            .map(|part| PathBuf::from(part.as_os_str()))
+            .collect::<Vec<_>>()
+    };
+    let mut pending = parts(requested);
+    let mut reached = PathBuf::new();
+    let mut links = 0;
+    while let Some(part) = pending.pop() {
+        match part.components().next()? {
+            Component::Prefix(_) | Component::RootDir => reached.push(&part),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                reached.pop();
             }
-            let plain = rest
-                .components()
-                .all(|component| matches!(component, Component::Normal(_)));
-            if plain {
-                return canonical.join(rest);
+            Component::Normal(name) => {
+                let next = reached.join(name);
+                match std::fs::symlink_metadata(&next) {
+                    Ok(metadata) if metadata.file_type().is_symlink() => {
+                        links += 1;
+                        if links > MAX_LINKS {
+                            return None;
+                        }
+                        pending.extend(parts(&std::fs::read_link(&next).ok()?));
+                    }
+                    Ok(_) => reached = next,
+                    Err(_) => {
+                        let mut stopped = std::fs::canonicalize(&reached).ok()?;
+                        stopped.push(name);
+                        for part in pending.iter().rev() {
+                            match part.components().next()? {
+                                Component::Normal(name) => stopped.push(name),
+                                Component::CurDir => {}
+                                _ => return None,
+                            }
+                        }
+                        return Some(stopped);
+                    }
+                }
             }
-            break;
         }
     }
-    requested.to_path_buf()
+    std::fs::canonicalize(reached).ok()
 }
 
 /// The closest existing directory at or above `requested`, and the path from it
@@ -3812,12 +3856,9 @@ fn resolve_authorized(
             Ok(resolved)
         }
         Err(error) => {
-            // A path that does not resolve has no physical identity. Authorize
-            // its normalized absolute spelling before returning the reason, so
-            // an unapproved caller cannot use it as an existence oracle.
-            let requested = requested_path(path)?;
-            let scope = path_scope(&requested)?;
-            authorize(capability, &scope)?;
+            // The reason tells what exists where the lookup stopped, so it is
+            // reported only to who may use that place.
+            authorize(capability, &unresolved_scope(path)?)?;
             Err(error)
         }
     }
@@ -4388,13 +4429,13 @@ fn file_exists(path: &str) -> Result<bool, FsError> {
             authorize("filesystem.metadata", &scope)?;
             resolved
         }
-        Err(FsError::NotFound) => {
-            let requested = requested_path(path)?;
-            let scope = path_scope(&requested)?;
-            authorize("filesystem.metadata", &scope)?;
-            return Ok(false);
+        Err(error) => {
+            authorize("filesystem.metadata", &unresolved_scope(path)?)?;
+            return match error {
+                FsError::NotFound => Ok(false),
+                error => Err(error),
+            };
         }
-        Err(error) => return Err(error),
     };
     match metadata_in_resolved(&resolved) {
         Ok(_) => Ok(true),

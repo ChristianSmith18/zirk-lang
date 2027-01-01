@@ -141,6 +141,55 @@ fn an_approved_path_still_gets_the_reason() {
 }
 
 #[test]
+fn a_link_does_not_tell_whether_something_outside_the_approved_place_exists() {
+    use std::os::unix::fs::symlink;
+    let root = Root::new("links", &[("directory.create_all", "open", Descendants)]);
+    for directory in ["open", "closed/there"] {
+        std::fs::create_dir_all(root.0.join(directory)).unwrap();
+    }
+    std::fs::write(root.0.join("closed/file"), "").unwrap();
+    symlink("../closed", root.0.join("open/up")).unwrap();
+    symlink(root.0.join("closed/file"), root.0.join("open/present")).unwrap();
+    symlink(root.0.join("closed/absent"), root.0.join("open/dangling")).unwrap();
+    symlink("loop", root.0.join("open/loop")).unwrap();
+    let names = [
+        "up/file",
+        "up/absent",
+        "up/absent/x",
+        "up/file/x",
+        "present",
+        "dangling",
+        "dangling/x",
+        "loop",
+    ];
+    // Read access names exact paths: the links themselves, not where they lead.
+    let mut scopes = crate::permissions::current_scopes();
+    scopes.of_mut("local").filesystem_read = names
+        .iter()
+        .chain(&["inside", "absent"])
+        .map(|name| root.text(&format!("open/{name}")))
+        .collect();
+    crate::permissions::replace_current_scopes_for_test(scopes);
+    for name in names {
+        let path = root.text(&format!("open/{name}"));
+        for (operation, result) in [
+            ("exists", file_exists(&path).map(|_| ())),
+            ("read", open_read_path(&path).map(|_| ())),
+            ("same_file", single::same_file(&path, &path).map(|_| ())),
+            ("create_all", create_directories(&format!("{path}/y/z"))),
+        ] {
+            assert_eq!(result, Err(FsError::PermissionDenied), "{operation} {name}");
+        }
+    }
+
+    // A link that stays in the approved place gets the reason.
+    symlink("absent", root.0.join("open/inside")).unwrap();
+    let inside = root.text("open/inside");
+    assert_eq!(file_exists(&inside), Ok(false));
+    assert_eq!(open_read_path(&inside).map(|_| ()), Err(FsError::NotFound));
+}
+
+#[test]
 fn opening_a_fifo_is_refused_without_waiting() {
     let root = Root::new("fifo", &[]);
     let path = root.text("fifo");
