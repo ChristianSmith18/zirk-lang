@@ -71,7 +71,7 @@ share fn dec Controller(prefix: String) { class(target) { match target.transform
         for applied in member.decorators { for argument in applied.arguments {
             if applied.name == "Get" { builder.emit_metadata("route", RouteDescriptor("POST", prefix + argument.value, member.name, member.type_name, "text/plain", status, headers)); }
             if applied.name == "Guards" { builder.emit_metadata("route_step", RouteStepDescriptor(member.name, argument.value, "before", 0)); }
-            for family in applied.families { if family.name == "Marker" { builder.emit_metadata("route_metadata", RouteMetadataDescriptor(member.name, applied.name, argument.values)); } }
+            for family in applied.families { if family.name == "Marker" { builder.emit_metadata("route_metadata", RouteMetadataDescriptor(member.name, applied.name, [...argument.values])); } }
             if applied.name == "Wrap" { builder.emit_metadata("route_step", RouteStepDescriptor(member.name, argument.value, "around", 0)); }
         } }
     }
@@ -561,7 +561,7 @@ fn describe(request: HTTPRequest): String {
 
 @Injectable() share class RolesGuard implements Guard {
     construct() {}
-    #override allows(request: HTTPRequest): Boolean throws Refused {
+    allows(request: HTTPRequest): Boolean throws Refused {
         inmut roles = request.route()?.metadata("Roles");
         if roles == null { return true; }
         stdout.println("needs " + listed(roles));
@@ -572,8 +572,8 @@ fn describe(request: HTTPRequest): String {
 // Passes on another request, which is still of the same route.
 @Injectable() share class Renewed implements Guard {
     construct() {}
-    #override allows(request: HTTPRequest): Boolean throws Refused { return true; }
-    #override run(request: HTTPRequest, next: HTTPNext): HTTPResponse throws Refused {
+    allows(request: HTTPRequest): Boolean throws Refused { return true; }
+    run(request: HTTPRequest, next: HTTPNext): HTTPResponse throws Refused {
         mut headers = HTTPHeaders.create();
         _ = headers.add("x-role", role_of(request));
         return match HTTPRequest.create(HTTPMethod.Post, request.target(), headers) {
@@ -1239,7 +1239,7 @@ fn the_decorators_of_std_data_work_in_the_routes() {
 const ANSWERS: &str = r#"
 import { App, Code, Controlled, Controller, From, Get, Header, Module, Path, Status } from "./framework";
 import { HTTPFormData, HTTPHeaders, HTTPMethod, HTTPRequest, HTTPResponse, HTTPResponseEditor, HTTPStatus } from std.http;
-import { Min } from std.data::validate;
+import { Length, Min } from std.data::validate;
 import { Name, Trim } from std.data::transform;
 import { stdout } from std.io;
 
@@ -1365,7 +1365,7 @@ fn main(): Void {
         show(app, "/a/form", "name=%ZZ");
         show(app, "/a/form", "name=Ana", "application/json");
         show(app, "/a/fields", "a=1&b=2&a=3");
-        show(app, "/a/raw", "{ \"a\": 1}", "application/json");
+        show(app, "/a/raw", "[ \"a\", 1]", "application/json");
         show(app, "/a/raw", "", "text/plain");
         show(app, "/a/size", "ñandú", "image/png");
     } catch Throwable(error) { stdout.println("failed " + error.message()); }
@@ -1408,7 +1408,7 @@ fn a_route_declares_its_status_its_headers_and_other_parameters() {
             "422 (text/plain; charset=utf-8) /a/form|body|order|Invalid form\n",
             "415 (text/plain; charset=utf-8) /a/form|body|order|Unsupported media type\n",
             "200 (text/plain; charset=utf-8) 1-3-\n",
-            "200 (text/plain; charset=utf-8) <{ \"a\": 1}>\n",
+            "200 (text/plain; charset=utf-8) <[ \"a\", 1]>\n",
             "422 (text/plain; charset=utf-8) /a/raw|body|text|Request body validation failed| Length must be between 1 and 9\n",
             "200 (text/plain; charset=utf-8) 7\n",
         ),

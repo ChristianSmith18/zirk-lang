@@ -623,7 +623,7 @@ fn read_text_or_null(name: String): String? throws Wrong {
     if !known(name) { throw Wrong(name); }
     return name.starts_with("no_") ? null : name;
 }
-fn read_size(name: String): Int32 throws Wrong, InvalidArgumentError {
+fn read_size(name: String): Int32 throws Wrong | InvalidArgumentError {
     if name == "bad_at_once" { throw InvalidArgumentError("at once"); }
     if !known(name) { throw Wrong(name); }
     return name.length as Int32;
@@ -657,7 +657,7 @@ import { stdout } from std.io;
 @Filled class Many { bad_one: String; bad_two: String = "two"; title: String; bad_three: String?; bad_size: Int32; }
 @Filled class Other { bad_one: String; bad_at_once: Int32; }
 
-fn good(): String throws Wrong, InvalidArgumentError {
+fn good(): String throws Wrong | InvalidArgumentError {
     inmut made = Good();
     return made.title + " " + made.no_note + " " + (made.no_more == null).to_string() + " " + made.size.to_string() + " " + made.bad_flag.to_string();
 }

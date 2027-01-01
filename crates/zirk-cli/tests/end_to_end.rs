@@ -22005,12 +22005,12 @@ fn a_package_may_declare_in_another_file_the_name_it_imports_from_a_library() {
         ),
         (
             "marks/src/both.zrk",
-            "import { Cookie -> Mark } from \"./decorators\";\n\
+            "import { Cookie } from \"./decorators\";\n\
              import { Path } from \"./types\";\n\
-             import { Cookie } from std.http;\n\
+             import { Cookie -> Biscuit } from std.http;\n\
              import { Path -> FilePath } from std.path;\n\
-             share class Jar { construct() { } @Mark() text(): String {\n\
-             inmut made = match Cookie.create(\"jar\", \"b\") { Ok(made) => made.name(); Error(_) => \"error\"; };\n\
+             share class Jar { construct() { } @Cookie() text(): String {\n\
+             inmut made = match Biscuit.create(\"jar\", \"b\") { Ok(made) => made.name(); Error(_) => \"error\"; };\n\
              return made + \" \" + Path(\"own\").text + \" \" + FilePath(\"c\").as_string();\n\
              } }\n",
         ),
@@ -22026,18 +22026,18 @@ fn a_package_may_declare_in_another_file_the_name_it_imports_from_a_library() {
         (
             "app/src/main.zrk",
             "import { stdout } from std.io;\n\
-             import { Cookie } from std.http;\n\
+             import { Cookie -> Jam } from std.http;\n\
              import { Cookie -> Biscuit } from \"./own\";\n\
              import { cookie_name, joined } from marks::values;\n\
-             import { Cookie -> Mark } from marks::decorators;\n\
+             import { Cookie } from marks::decorators;\n\
              import { Jar } from marks::both;\n\
-             class Shown { construct() { } @Mark() text(): String { return Biscuit(\"own\").text; } }\n\
+             class Shown { construct() { } @Cookie() text(): String { return Biscuit(\"own\").text; } }\n\
              fn main(): Void {\n\
              stdout.println(cookie_name());\n\
              stdout.println(joined());\n\
              stdout.println(Jar().text());\n\
              stdout.println(Shown().text());\n\
-             match Cookie.create(\"app\", \"b\") { Ok(made) => stdout.println(made.name()); Error(_) => stdout.println(\"error\"); }\n\
+             match Jam.create(\"app\", \"b\") { Ok(made) => stdout.println(made.name()); Error(_) => stdout.println(\"error\"); }\n\
              }\n\
              main();\n",
         ),
