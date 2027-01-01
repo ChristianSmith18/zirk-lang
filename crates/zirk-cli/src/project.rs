@@ -2214,6 +2214,11 @@ dependencies {
         assert!(text.contains("    environment.read: \"HOST\";\n"), "{text}");
         assert_eq!(parse_manifest(&text).unwrap().resources, parsed.resources);
 
+        for folder in ["covers/**", "../covers/**", "/srv/covers/**", "./**"] {
+            let parsed = manifest(&format!("filesystem.write: \"{folder}\";")).unwrap();
+            assert!(parsed.resources[&Capability::FilesystemWrite].contains(folder));
+        }
+
         for (requires, expected) in [
             ("network.listen: \"somewhere\";", "such as `127.0.0.1:8080`"),
             (
@@ -2234,6 +2239,11 @@ dependencies {
             ),
             ("process.shell: \"ls\";", "cannot name a resource"),
             ("filesystem.read: \"\";", "the path of a file"),
+            ("filesystem.write: \"/**\";", "such as `covers/**`"),
+            ("filesystem.write: \"C:/**\";", "such as `covers/**`"),
+            ("filesystem.write: \"**\";", "such as `covers/**`"),
+            ("filesystem.write: \"**/covers\";", "such as `covers/**`"),
+            ("filesystem.write: \"covers/**/**\";", "such as `covers/**`"),
         ] {
             let error = manifest(requires).unwrap_err().to_string();
             assert!(error.contains(expected), "{requires}: {error}");

@@ -70,6 +70,8 @@ export LLVM_SYS_201_PREFIX=/usr/lib/llvm-20
 
 That is to build the compiler. To build Zirk programs, an installed `zirk` only needs `clang` or `gcc`, and uses the first of them that it finds.
 
+On other distros, the package you need is the one that contains `llvm-config` **and** the `.a` files (usually `llvm-devel` or `llvm-static`), not just the clang binaries.
+
 ## Programs for Linux from another system
 
 `zirk build --target x86_64-linux` and `--target aarch64-linux` make one file with everything inside, the C library (musl) included. It runs on Alpine, Debian, Ubuntu and in an image with nothing else. The build needs `ld.lld` in the path, or in the `targets` directory beside the compiler, and the pieces of the target in `targets/<target>`:
@@ -78,9 +80,7 @@ That is to build the compiler. To build Zirk programs, an installed `zirk` only 
 ./scripts/artifacts.py run -- ./scripts/build-linux-pieces.sh x86_64-linux <directory of zirk>/targets
 ```
 
-The script needs Docker. The pieces are for the compiler of the same commit, and another one refuses them. Native functions from a library of the system cannot be linked this way; the ones of the C library can.
-
-On other distros, the package you need is the one that contains `llvm-config` **and** the `.a` files (usually `llvm-devel` or `llvm-static`), not just the clang binaries.
+A package made with `--linux` already has all of it. The script needs Docker. The pieces are for the compiler of the same commit, and another one refuses them. Native functions from a library of the system cannot be linked this way; the ones of the C library can.
 
 ## Windows
 
@@ -152,6 +152,8 @@ If the LLVM pin is wrong, the build fails before compiling, with a diagnostic na
 ```
 
 On macOS this builds the release binaries and leaves in `dist/` the installable folder, its `.tar.gz`, and the archive's SHA-256. It neither installs nor publishes anything. The standard library is embedded in the compiler by a build step that lists `stdlib/std`, so a new file there needs no registration.
+
+With `--linux`, the package also has what `zirk build --target` needs to build programs for Linux: the pieces of `x86_64-linux` and `aarch64-linux`, and a linker. Whoever installs it needs neither Docker nor LLD; making the package needs Docker. It adds about 450 MB to the installed folder.
 
 ## Platform notes
 
