@@ -38,14 +38,26 @@ fn main() {
     std::process::exit(zirk_cli::on_compiler_stack(|| dispatch(&args)));
 }
 
-/// A command that only writes text ends, as any other tool does, when whoever
-/// reads it stops reading, as `head` does.
+/// A command that only writes text ends without a word when whoever reads it
+/// stops reading, as `head` does.
 fn end_with_the_reader() {
-    #[cfg(unix)]
-    // SAFETY: it gives the signal the action that every process starts with.
-    unsafe {
-        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
-    }
+    let report = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |panic| {
+        // What `print!` says: `EPIPE`, and the two names it has in Windows.
+        let text = panic.payload().downcast_ref::<String>();
+        let closed = if cfg!(windows) {
+            ["(os error 109)", "(os error 232)"].as_slice()
+        } else {
+            &["(os error 32)"]
+        };
+        if text.is_some_and(|text| {
+            text.starts_with("failed printing to stdout")
+                && closed.iter().any(|error| text.ends_with(error))
+        }) {
+            std::process::exit(1);
+        }
+        report(panic);
+    }));
 }
 
 fn dispatch(args: &[String]) -> i32 {
