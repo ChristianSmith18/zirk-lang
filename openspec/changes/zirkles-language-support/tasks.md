@@ -70,4 +70,6 @@
 - [ ] 11.4 Add `route_document` and `HTTPModule.document`; verify that only the routes of the module are in it.
 - [ ] 11.5 Let a constructor read several fields before one error; verify one, several, and an error of another kind.
 - [ ] 11.6 Add the binding `body`; verify text, bytes and a refused type.
-- [ ] 11.7 Run the full suite and `openspec validate --strict`.
+- [ ] 11.7 Make the OpenAPI document follow what `std.data` says about each field; verify renamed, hidden and answer-only fields, and a strict class.
+- [ ] 11.8 Write the objects of a list in one writer instead of one text for each; measure a route that answers a list.
+- [ ] 11.9 Run the full suite and `openspec validate --strict`.

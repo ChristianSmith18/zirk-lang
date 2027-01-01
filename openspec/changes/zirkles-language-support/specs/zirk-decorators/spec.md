@@ -222,3 +222,12 @@ The binding `body` SHALL give a `String` or an `Array<Byte>` with the body of an
 #### Scenario: The signature of a message
 - **WHEN** a route receives JSON in a parameter `Array<Byte>` with the binding `body`
 - **THEN** it gets the same bytes that the client sent
+
+### Requirement: The OpenAPI document follows the JSON of a class
+
+The OpenAPI document SHALL give the fields of a class the names, and only the fields, that its generated codec reads and writes. When the form that is read differs from the one that is written, the document SHALL have a component for each.
+
+#### Scenario: A field only for the answer
+
+- **WHEN** a body class has a renamed field, an ignored field and a method marked as output only
+- **THEN** the component of the answer has the new name and the method, the component of the body has the new name without the method, and neither has the ignored field
