@@ -1610,8 +1610,15 @@ share contract HTTPResponder {
     to_response(): HTTPResponse;
 }
 
+// A parameter that a route creates for the request and that takes part in its
+// answer. The route calls `edit_response` with the answer that it made from
+// what the handler returned, and sends the one that this returns.
+share contract HTTPResponseEditor {
+    edit_response(response: HTTPResponse): HTTPResponse;
+}
+
 share class HTTPResponse {
-    private inmut status_code_value: Int32;
+    private mut status_code_value: Int32;
     private mut body_value: Array<Byte>;
     private mut header_data: Array<Byte>;
     private mut body_consumed: Boolean;
@@ -2040,6 +2047,67 @@ share class HTTPResponse {
             Error(error) => Error<Void, HTTPHeaderError>(error);
             Ok(_) => this.append_header_block(added.encode_for_transport());
         };
+    }
+
+    // Changes the status of a response that the program built. 204, 205 and 304
+    // need one without content.
+    set_status(status_code: Int32): Result<Void, HTTPError> {
+        inmut empties = status_code == 204 || status_code == 205 || status_code == 304;
+        if status_code < 100 || status_code > 599 || (empties && this.has_content()) {
+            return Error<Void, HTTPError>(HTTPError.InvalidStatus);
+        }
+        this.status_code_value = status_code;
+        return Ok(HTTPResponse.no_value());
+    }
+
+    private has_content(): Boolean {
+        return this.body_value.length > 0 || this.stream_handle != 0 || this.server_producer_handle != 0;
+    }
+
+    // Replaces every header with that name. Cookies go through `set_cookie`.
+    set_header(name: String, value: String): Result<Void, HTTPHeaderError> {
+        inmut before = this.header_data;
+        this.remove_header(name.to_lowercase());
+        return match this.add_header(name, value) {
+            Ok(_) => Ok(HTTPResponse.no_value());
+            Error(error) => {
+                this.header_data = before;
+                Error<Void, HTTPHeaderError>(error)
+            }
+        };
+    }
+
+    // Each encoded field has the sizes of its name, in two bytes, and of its
+    // value, in four, and then both.
+    private remove_header(name: String): Void {
+        inmut wanted = name.bytes();
+        inmut encoded = this.header_data;
+        mut kept: List<Byte> = List();
+        mut count: UInt64 = 0;
+        mut at: UInt64 = 4;
+        while at + 6 <= encoded.length {
+            inmut name_size = encoded[at] as UInt64 + encoded[at + 1] as UInt64 * 256;
+            inmut value_size = encoded[at + 2] as UInt64 + encoded[at + 3] as UInt64 * 256
+                + encoded[at + 4] as UInt64 * 65536;
+            inmut end = at + 6 + name_size + value_size;
+            mut same = name_size == wanted.length;
+            mut index: UInt64 = 0;
+            while same && index < name_size {
+                same = encoded[at + 6 + index] == wanted[index] as Byte;
+                index += 1;
+            }
+            if !same {
+                count += 1;
+                while at < end { kept.add(encoded[at]); at += 1; }
+            }
+            at = end;
+        }
+        mut result: Array<Byte> = Array(kept.length + 4);
+        result[0] = (count % 256) as Byte;
+        result[1] = (count / 256) as Byte;
+        at = 0;
+        while at < kept.length { result[at + 4] = kept[at]; at += 1; }
+        this.header_data = result;
     }
 
     // For the generated code of a route: adds the headers that it declares,

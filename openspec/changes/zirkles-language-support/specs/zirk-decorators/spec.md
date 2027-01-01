@@ -129,6 +129,20 @@ A generated route SHALL give a parameter the request, the address of the client,
 - **WHEN** a route that reads a form receives JSON
 - **THEN** it answers 415
 
+### Requirement: A parameter can change the answer
+
+A `created` parameter whose class implements `HTTPResponseEditor` SHALL receive the response that the route made, and the route MUST send the one that it returns. It MUST NOT receive a response that the handler returned, an error or a rejection.
+
+#### Scenario: Status chosen in the handler
+
+- **WHEN** a handler sets 201 in that object and returns a class
+- **THEN** the answer has 201 and the JSON of the class
+
+#### Scenario: Handler without a result
+
+- **WHEN** a `Void` handler prepares a response in that object
+- **THEN** the client receives it, and a handler that prepares none answers 204
+
 ### Requirement: Rules go before the steps around a call
 
 The rules of the parameters of a handler SHALL run before the `"around"` steps of its route, and a request that does not follow them MUST NOT reach those steps.

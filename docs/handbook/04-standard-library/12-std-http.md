@@ -1182,6 +1182,10 @@ Use `try_with_headers` to attach a validated repeated-header collection.
 exists, which is what a middleware needs. It checks the name and the value like
 `HTTPHeaders.add`, and rejects `Set-Cookie`, which goes through `set_cookie`.
 
+`response.set_header(name, value)` replaces the headers with that name, and
+`response.set_status(code)` changes the status. It gives `HTTPError.InvalidStatus`
+for 204, 205 or 304 when the response has content.
+
 For a JSON body, write a regular object literal. Keys and values are Zirk
 expressions; an interpolated quoted key is converted to its string value:
 
