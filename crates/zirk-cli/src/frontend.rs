@@ -225,6 +225,7 @@ fn run_frontend_checking(
             .project
             .as_ref()
             .map_or("<local>", |project| project.manifest.name.as_str()),
+        project_version(loaded.project.as_ref()),
         checked,
         None,
         sink,
@@ -348,6 +349,7 @@ pub fn run_frontend_lenient_with_overlay(
             .project
             .as_ref()
             .map_or("<local>", |project| project.manifest.name.as_str()),
+        project_version(loaded.project.as_ref()),
         checked,
         None,
         sink,
@@ -534,6 +536,7 @@ pub fn run_frontend_ide_with_overlay_cancellable(
             .project
             .as_ref()
             .map_or("<local>", |project| project.manifest.name.as_str()),
+        project_version(loaded.project.as_ref()),
         checked,
         cancellation.clone(),
         sink,
@@ -2033,6 +2036,13 @@ fn framework_record_error(
         .with_snippet(sources.snippet(span))
 }
 
+/// The version of the API of a program.
+fn project_version(project: Option<&crate::modules::ProjectContext>) -> &str {
+    project.map_or(crate::framework_openapi::DEFAULT_API_VERSION, |project| {
+        project.manifest.version.as_str()
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn check_generated_provider_factories(
     sources: &mut SourceMap,
@@ -2043,6 +2053,7 @@ fn check_generated_provider_factories(
     metadata_graph: &[crate::zpkg::PortableFrameworkRecord],
     route_parameter_bindings: &[crate::zpkg::PortableRouteParameterBinding],
     local_package: &str,
+    local_version: &str,
     existing: zirk_sema::CheckedProgram,
     cancellation: Option<Arc<AtomicBool>>,
     sink: &mut DiagnosticSink,
@@ -2226,6 +2237,7 @@ fn check_generated_provider_factories(
         metadata_graph,
         route_parameter_bindings,
         local_package,
+        local_version,
     ) {
         Ok(imports) => {
             if !imports.is_empty() {
@@ -2410,6 +2422,7 @@ fn append_provider_scope_containers(
     metadata_graph: &[crate::zpkg::PortableFrameworkRecord],
     route_parameter_bindings: &[crate::zpkg::PortableRouteParameterBinding],
     local_package: &str,
+    local_version: &str,
 ) -> Result<Vec<String>, crate::framework_routes::GenerationFailure> {
     use zirk_decorators::ProviderScope;
 
@@ -2949,6 +2962,7 @@ fn append_provider_scope_containers(
                 holds_resources: has_request_resources,
             }),
             local_package,
+            local_version,
             requires_every_route: serves_routes,
             serves_modules,
         },

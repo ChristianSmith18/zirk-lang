@@ -7694,7 +7694,7 @@ fn decode_framework_metadata_emission(
                 "apply the decorator to a route handler or to the class that declares the routes",
             ))
         }
-        "route_group" if target_kind != DecoratorTargetKind::Class => Some((
+        "route_group" | "route_document" if target_kind != DecoratorTargetKind::Class => Some((
             "a group of routes is named by the class that declares it",
             "apply the decorator to a class",
         )),

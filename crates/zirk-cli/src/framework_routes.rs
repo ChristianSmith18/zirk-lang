@@ -47,6 +47,7 @@ pub(crate) struct RouteContext<'a> {
     pub application: Option<ScopeContainer<'a>>,
     pub request: Option<ScopeContainer<'a>>,
     pub local_package: &'a str,
+    pub local_version: &'a str,
     /// Set when the program calls the generated route table. Without that
     /// call the routes are only metadata, and nothing is being served.
     pub requires_every_route: bool,
@@ -1071,6 +1072,7 @@ fn append_module_routes(
     imports.extend(
         [
             "HTTPModule",
+            "HTTPModuleDocument",
             "HTTPModuleEvent",
             "HTTPModuleEventKind",
             "HTTPModuleObject",
@@ -1098,11 +1100,12 @@ fn append_module_routes(
             steps.extend(step.map(|step| format!("steps.add({step}); ")));
         }
         branches.push_str(&format!(
-            "if module == {} {{ {}mut routes: List<HTTPRouteHandler> = List(); {registrations}mut steps: List<HTTPModuleStep> = List(); {steps}mut services: List<HTTPModuleObject> = List(); {}return HTTPModule.of({}, routes, steps, services); }} ",
+            "if module == {} {{ {}mut routes: List<HTTPRouteHandler> = List(); {registrations}mut steps: List<HTTPModuleStep> = List(); {steps}mut services: List<HTTPModuleObject> = List(); {}return HTTPModule.of({}, routes, steps, services, {}); }} ",
             module.class.name,
             start_module(context, &modules, module),
             module_objects(context, &modules, module, imports),
-            zirk_string_literal(zirk_ast::declared_name(&module.class.name))
+            zirk_string_literal(zirk_ast::declared_name(&module.class.name)),
+            module_document(context, module, &controllers)?
         ));
     }
     source.push_str(&format!(
@@ -1110,6 +1113,81 @@ fn append_module_routes(
         placeholder.name.name
     ));
     Ok(())
+}
+
+/// The OpenAPI document of the routes that a module reaches, when a
+/// `route_document` record of its class asks for it, or `null`.
+fn module_document(
+    context: &RouteContext<'_>,
+    module: &Module<'_>,
+    controllers: &HashSet<Span>,
+) -> Result<String, GenerationFailure> {
+    let Some(record) = (context.metadata_graph.iter())
+        .filter(|record| record.schema == "route_document")
+        .find(|record| {
+            decorated_class(context, record)
+                .is_some_and(|class| class.name.span == module.class.span)
+        })
+    else {
+        return Ok("null".to_owned());
+    };
+    let text = |name: &str| {
+        portable_component_field(&record.descriptor, name)
+            .and_then(portable_framework_string)
+            .unwrap_or_default()
+    };
+    let or_project =
+        |text: &'_ str, project: &str| if text.is_empty() { project } else { text }.to_owned();
+    let refuse = |cause: String, help: &str| {
+        Err(GenerationFailure::Routes(vec![
+            module.fail(cause, help.to_owned()),
+        ]))
+    };
+    let path = text("path");
+    if !path.starts_with('/') {
+        return refuse(
+            format!("the path of its document is `{path}`"),
+            "write a path that starts with `/`, such as `/docs`",
+        );
+    }
+    let of_module = (context.metadata_graph.iter())
+        .filter(|record| {
+            record.schema != "route"
+                || find_method(context, record)
+                    .is_some_and(|(class, _)| controllers.contains(&class.name.span))
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    let title = or_project(text("title"), context.local_package);
+    let version = or_project(text("version"), context.local_version);
+    let document = crate::framework_openapi::generate_for_program(
+        &of_module,
+        context.route_parameter_bindings,
+        &title,
+        &version,
+        context.checked,
+        context.sources,
+    );
+    let document = match document {
+        Ok(document) => document,
+        Err(error) => {
+            return refuse(
+                format!(
+                    "its document cannot describe `{}`, of the route `{}`",
+                    error.type_name, error.route
+                ),
+                "use a type with a generated JSON form, or remove the document",
+            );
+        }
+    };
+    // The same document, without the spaces that are only for people.
+    let compact = serde_json::from_str::<serde_json::Value>(&document)
+        .map_or(document, |document| document.to_string());
+    Ok(format!(
+        "HTTPModuleDocument({}, {})",
+        zirk_string_literal(path),
+        zirk_string_literal(&compact)
+    ))
 }
 
 /// The statements that create the application of a module and tell `observer`

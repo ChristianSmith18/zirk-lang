@@ -341,6 +341,27 @@ marked is not sent, so give its field the default value `false`. A list has the
 values of a repeated field, or none. A file needs `multipart/form-data`, which a
 handler reads from the request.
 
+#### The document of a module
+
+A `route_document` record on the class of a module puts in the program the
+OpenAPI document that `zirk openapi` writes, only with the routes that the module
+reaches:
+
+```zirk
+class RouteDocumentDescriptor {
+    construct(
+        public path: String,
+        public title: String,
+        public version: String,
+    ) { }
+}
+```
+
+An empty `title` or `version` is the one of the project. `document()` of an
+`HTTPModule` gives the `path` and the `json`, or null for a module without the
+record. No route serves it by itself: the framework adds one, and decides who can
+read it, because the document lists every route.
+
 #### Steps of a route
 
 A `route_step` record adds an `HTTPRouteStep` of `std.http` to a route. Its

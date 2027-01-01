@@ -74,6 +74,13 @@ pub fn framework_metadata_record_schema(
             ("name", "String"),
             ("values", "Array<String>"),
         ],
+        // Puts in the program the OpenAPI document of the routes of a module. An
+        // empty title or version is the one of the project.
+        "RouteDocumentDescriptor" => &[
+            ("path", "String"),
+            ("title", "String"),
+            ("version", "String"),
+        ],
         "RouteGroupDescriptor" => &[
             ("controllers", "Array<String>"),
             ("imports", "Array<String>"),
@@ -128,6 +135,7 @@ pub fn framework_metadata_schema_record_type(schema: &str) -> Option<&'static st
         "route_error" => Some("RouteErrorDescriptor"),
         "route_step" => Some("RouteStepDescriptor"),
         "route_metadata" => Some("RouteMetadataDescriptor"),
+        "route_document" => Some("RouteDocumentDescriptor"),
         "route_group" => Some("RouteGroupDescriptor"),
         "provider" => Some("ProviderDescriptor"),
         "component" => Some("ComponentDescriptor"),

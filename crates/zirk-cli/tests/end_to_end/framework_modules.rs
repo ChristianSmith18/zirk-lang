@@ -9,6 +9,7 @@ import { HTTPMethod, HTTPModule, HTTPModuleEvent, HTTPModuleEventKind, HTTPModul
 import { stdout } from std.io;
 
 class RouteMetadataDescriptor { construct(public handler: String, public name: String, public values: Array<String>) {} }
+class RouteDocumentDescriptor { construct(public path: String, public title: String, public version: String) {} }
 class RouteDescriptor { construct(public method: String, public path: String, public handler: String, public response_type: String, public media_types: String, public status: String, public headers: Array<String>) {} }
 class RouteParameterDescriptor { construct(public parameter: String, public position: String, public label: String, public type_name: String, public binding: String, public key: String, public validators: Array<String>) {} }
 class ProviderDescriptor { construct(public token: String, public qualifier: String, public implementation: String, public factory: String, public scope: String, public dependencies: Array<String>) {} }
@@ -43,6 +44,7 @@ share fn dec Status(code: Int32) { method(target) { } }
 share fn dec Code(code: HTTPStatus = HTTPStatus.Ok) { method(target) { } }
 share repeatable fn dec Header(name: String, value: String) { method(target) { } }
 share fn dec Guards(guard: Class<Guard>) { method(target) { } }
+share fn dec Documented(path: String, title: String = "") { class(target) { match target.transform { Augment(builder) => { builder.emit_metadata("route_document", RouteDocumentDescriptor(path, title, "")); } _ => {} } } }
 // A decorator of the application can be of this family, to be read by a step.
 share contract Marker {}
 share fn dec Wrap(step: Class<HTTPRouteStep>) { method(target) { } }
@@ -119,6 +121,11 @@ share class App {
             return HTTPResponse.from_text(rejection.status == 400 ? 422 : rejection.status, text);
         });
         return this;
+    }
+    document(): String {
+        inmut document = this.application.document();
+        if document == null { return "none"; }
+        return document.path + " " + document.json;
     }
     answer(request: HTTPRequest): HTTPResponse { return this.router.dispatch(request); }
     service<S>(service: Class<S>): S throws InvalidArgumentError { return this.application.service(service); }
@@ -658,6 +665,51 @@ fn a_step_of_the_application_reads_the_route_and_runs_around_every_handler() {
          needs boss\nnone, then POST /items/:id\n\
          around POST /by/hand\nnone, then POST /by/hand\n\
          none, then none\n"
+    );
+}
+
+const DOCUMENTED: &str = r#"
+import { App, Controlled, Controller, Documented, From, Get, Module } from "./framework";
+import { stdout } from std.io;
+
+share class Item { id: Int32; name: String; }
+@Controller("/items") share class Items implements Controlled {
+    construct() {}
+    @Get("/:id") show(@From("path", "id", "required") id: Int32): Item { return Item(id: id, name: "one"); }
+}
+@Controller("/other") share class Others implements Controlled { construct() {} @Get("/one") one(): String { return "one"; } }
+@Documented("/docs", "Items \"and\" more") @Module([Items], [], [], []) share class ItemsModule implements Controlled { construct() {} }
+@Module([Others], [ItemsModule], [], []) share class AppModule implements Controlled { construct() {} }
+
+fn main(): Void {
+    try {
+        stdout.println(App.create(ItemsModule).document());
+        stdout.println(App.create(AppModule).document());
+    } catch Throwable(error) { stdout.println(error.message()); }
+}
+main();
+"#;
+
+#[test]
+fn a_module_that_asks_for_it_has_the_document_of_its_routes() {
+    let (printed, _) = serve("documented", DOCUMENTED, &[]);
+    let lines = printed.lines().collect::<Vec<_>>();
+    assert_eq!(lines.len(), 2, "{printed}");
+    assert_eq!(lines[1], "none");
+    let document: serde_json::Value =
+        serde_json::from_str(lines[0].strip_prefix("/docs ").expect("the path")).unwrap();
+    assert_eq!(document["info"]["title"], "Items \"and\" more");
+    assert_eq!(document["info"]["version"], "0.1.0");
+    let paths = document["paths"].as_object().unwrap();
+    assert_eq!(paths.keys().collect::<Vec<_>>(), ["/items/{id}"]);
+
+    let error = refused(
+        "document_path",
+        &DOCUMENTED.replace("@Documented(\"/docs\"", "@Documented(\"docs\""),
+    );
+    assert!(
+        error.contains("the path of its document is `docs`"),
+        "{error}"
     );
 }
 
