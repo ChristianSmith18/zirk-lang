@@ -1827,7 +1827,8 @@ fn received_body(
         match binding.binding {
             RouteParameterBinding::FormFileOnDisk => files.on_disk.push(key),
             RouteParameterBinding::FormFileLive => {
-                if binding.type_name.starts_with("List<") || files.live.replace(key).is_some() {
+                let several = binding.type_name.starts_with("List<");
+                if files.live.replace(key).is_some() || several {
                     return Err((
                         format!(
                             "`{}` is not the only file that it reads while it arrives",
