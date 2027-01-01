@@ -1,3 +1,5 @@
+import { JsonIssuesError } from std.json;
+
 // One rule that a value does not follow. It never holds the value, which may
 // be a password.
 share class ValidationIssue {
@@ -19,6 +21,38 @@ share class ValidationIssue {
             inmut separator: String = issue.path.starts_with("[") ? "" : ".";
             issues[at] = ValidationIssue(path + separator + issue.path, issue.rule, issue.message);
             at += 1;
+        }
+    }
+
+    // Puts the issues from the position `first` in the order of `fields`, the
+    // names of a class with commas between them. Each one is about a field, or
+    // about something inside it.
+    static __ordered(issues: List<ValidationIssue>, first: UInt64, fields: String): Void {
+        mut groups: Map<String, List<ValidationIssue>> = Map();
+        mut names: List<String> = List();
+        for name in fields.split(",") { names.add(name); }
+        // The rules of the whole object, which have no path, go last.
+        names.add("");
+        for name in names {
+            inmut empty: List<ValidationIssue> = List();
+            groups.set(name, empty);
+        }
+        mut at: UInt64 = first;
+        while at < issues.length {
+            inmut field: String = issues[at].path.split(".")[0].split("[")[0];
+            inmut group = groups.get(groups.contains_key(field) ? field : "");
+            if group != null { group.add(issues[at]); }
+            at += 1;
+        }
+        at = first;
+        for name in names {
+            inmut group = groups.get(name);
+            if group != null {
+                for issue in group {
+                    issues[at] = issue;
+                    at += 1;
+                }
+            }
         }
     }
 }
@@ -50,12 +84,23 @@ share class ValidationError extends InvalidArgumentError {
 
 // A JSON document has the fields of a class, and their values do not follow
 // its rules. A `catch JsonConversionError` receives it too.
-share class JsonValidationError extends JsonConversionError {
+share class JsonValidationError extends JsonIssuesError {
     private inmut found: List<ValidationIssue>;
 
     construct(found: List<ValidationIssue>) { this.found = found; }
 
     issues(): List<ValidationIssue> { return this.found; }
+
+    #override
+    _issues(): List<String> {
+        mut texts: List<String> = List();
+        for issue in this.found {
+            texts.add(issue.path);
+            texts.add(issue.rule);
+            texts.add(issue.message);
+        }
+        return texts;
+    }
 
     #override
     message(): String { return describe_issues(this.found); }

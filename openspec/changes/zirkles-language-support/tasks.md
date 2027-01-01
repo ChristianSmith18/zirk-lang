@@ -39,3 +39,8 @@
 ## 7. Rules on promoted parameters
 
 - [ ] 7.1 Run the `attribute` target of a decorator on a `construct` parameter that declares a field; verify construction, JSON, a later assignment, and the errors.
+
+## 8. Rejections
+
+- [x] 8.1 Add `HTTPRouter.on_rejection`; verify the body, each kind of parameter, the limits, and that nothing changes without it.
+- [x] 8.2 Order the failures of a document by the fields of its class.

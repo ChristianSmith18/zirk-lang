@@ -7898,13 +7898,30 @@ impl<'a> Checker<'a> {
                     Some(constructor) => json_codec_added_rules(constructor),
                     None => Vec::new(),
                 };
+                // The objects that a field holds are read before the rules of
+                // the field run, so their failures come first until here.
+                let (count_issues, order_issues) =
+                    rules.map_or((String::new(), String::new()), |rules| {
+                        let names = fields
+                            .iter()
+                            .map(|(name, ..)| name.as_str())
+                            .collect::<Vec<_>>()
+                            .join(",");
+                        (
+                            "inmut __json_first: UInt64 = __json_issues.length;".to_owned(),
+                            format!(
+                                "if __json_issues.length > __json_first + 1 {{ {}.__ordered(__json_issues, __json_first, \"{names}\"); }}\n",
+                                rules.issue
+                            ),
+                        )
+                    });
                 // With `std.data`, what the rules find goes to the list of the
                 // document. Without an object there is nothing else to read.
                 let failed_rules = rules.map_or(String::new(), |rules| {
                     let after = if implicit_constructor || only_declares_fields {
                         String::new()
                     } else {
-                        format!("throw {}(__json_issues); ", rules.json_error)
+                        format!("{order_issues}throw {}(__json_issues); ", rules.json_error)
                     };
                     format!(
                         " catch {}(__json_error) {{ for __json_issue in __json_error.issues() {{ __json_issues.add(__json_issue); }} {after}}}",
@@ -8043,8 +8060,10 @@ impl<'a> Checker<'a> {
                      {decode_all}\
                      static {decode_signature}: {name} throws JsonConversionError {{\n\
                          if !JSON.__codec_matches(__json_document, __json_node, \"{shape}\") {{ throw JsonConversionError(\"JSON value does not match the declared `{name}` fields\"); }}\n\
+                         {count_issues}\n\
                          {decode_field_bindings}\n\
                          {construct_instance}\n\
+                         {order_issues}\
                          return __json_instance;\n\
                      }}\n\
                      #override\n\

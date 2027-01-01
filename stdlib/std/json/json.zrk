@@ -38,6 +38,13 @@ share trait JSONCodec<T> {
     }
 }
 
+// An error with the rules that a document does not follow, for the routes of a
+// server. The list has the path, the rule and the message of each failure, one
+// after the other.
+share class JsonIssuesError extends JsonConversionError {
+    _issues(): List<String> { return []; }
+}
+
 share class JSONLimits {
     inmut maxDocumentBytes: UInt64;
     inmut maxNestingDepth: UInt64;
