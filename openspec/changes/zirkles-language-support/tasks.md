@@ -86,3 +86,4 @@
 - [ ] 13.2 Forward SIGTERM and SIGHUP from `zirk run` to the program, and end with its status.
 - [ ] 13.3 Protect from threads only what a function value receives; verify a route with `.parallel` beside a service that keeps state.
 - [ ] 13.4 Run the full suite and `openspec validate --strict`.
+- [ ] 13.5 End in order when the terminal is closed (SIGHUP), as with SIGTERM.
