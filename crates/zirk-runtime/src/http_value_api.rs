@@ -314,6 +314,7 @@ pub(crate) fn upload_error(failure: crate::http_upload::ReadFailure) -> i32 {
         ReadFailure::Closed => 8,
         ReadFailure::Upload(UploadError::TooManyParts) => 13,
         ReadFailure::Upload(UploadError::Storage) => 20,
+        ReadFailure::Upload(UploadError::Overloaded) => 21,
         ReadFailure::Busy => 15,
     }
 }

@@ -22,8 +22,11 @@ use foldhash::{HashMap, HashMapExt, HashSet, HashSetExt};
 use std::cell::RefCell;
 use std::rc::Rc;
 
+mod held;
+mod places;
 mod routes;
 mod runs;
+use places::{Bits, Place, Places, Start};
 pub use routes::{HttpRoute, RouteObstacle};
 use runs::Runs;
 
@@ -210,6 +213,45 @@ struct Flow {
     routes: Vec<routes::RouteSite>,
     /// What each body does that keeps it on its thread, for the routes.
     obstacles: HashMap<Body, Vec<(Span, String)>>,
+    /// What each body reads and writes, and its writes by value.
+    accesses: HashMap<Body, Bits>,
+    /// What the code of each body writes by itself.
+    written_here: HashMap<Body, Bits>,
+    placed: HashMap<Body, Vec<Write>>,
+    /// The bodies that answer requests until the server ends.
+    serving: HashSet<Body>,
+    /// The function values that each body calls, by their type.
+    value_calls: HashMap<Body, Vec<ValueCall>>,
+    /// The function values that the library may keep and run when it wants.
+    given_to_library: Vec<(Type, Vec<held::Source>)>,
+    /// The types seen in each variable.
+    starts: HashMap<usize, std::collections::BTreeSet<Start>>,
+}
+
+/// What a body writes of a value.
+#[derive(Clone)]
+struct Write {
+    node: usize,
+    at: Span,
+    places: Bits,
+    /// Through a view that nobody else can change.
+    guarded: bool,
+}
+
+/// The call of a function value.
+struct ValueCall {
+    ty: Type,
+    sources: Vec<held::Source>,
+    at: Span,
+    name: String,
+}
+
+/// A function that becomes a value.
+struct Escape {
+    /// The body that makes the value.
+    made_in: Body,
+    body: Body,
+    ty: Option<Type>,
 }
 
 impl Flow {
@@ -251,6 +293,8 @@ struct Node {
     task_written: Option<Written>,
     /// The HTTP routes that share it.
     routes: Vec<u32>,
+    /// What is written of it, and where the program does.
+    places: Bits,
 }
 
 #[derive(Default)]
@@ -334,6 +378,8 @@ impl Graph {
                     self.nodes[left].routes.push(route);
                 }
             }
+            let places = std::mem::take(&mut self.nodes[right].places);
+            self.place(left, &places);
             self.nodes[right].parent = left;
             if self.nodes[left].read_on_thread.is_none() {
                 self.nodes[left].read_on_thread = reader;
@@ -440,6 +486,11 @@ impl Graph {
         }
     }
 
+    fn places(&mut self, id: usize) -> Bits {
+        let id = self.find(id);
+        self.nodes[id].places.clone()
+    }
+
     fn written(&mut self, id: usize) -> Option<Written> {
         let id = self.find(id);
         self.nodes[id].written.clone()
@@ -535,6 +586,19 @@ struct Walk<'a, 'p> {
     /// The classes whose fields are getting their initial values, each with
     /// the object that is being made.
     starting: Vec<(Span, Option<usize>)>,
+    /// Whether the program may have routes, so that `places` are followed.
+    follows_places: bool,
+    places: Places,
+    /// Every function value seen so far, in any round.
+    escapes: Vec<Escape>,
+    escaped: HashSet<(Body, Span)>,
+    /// What each body writes, with the bodies it runs, as the last round saw.
+    written_by: HashMap<Body, Bits>,
+    /// What each body receives, in any round.
+    parameters: HashMap<Body, Vec<usize>>,
+    /// The function values that each variable and field gets, in any round.
+    held: held::Held,
+    known_candidates: RefCell<held::Candidates>,
 }
 
 /// What a value is for the body a call runs.
@@ -555,11 +619,23 @@ impl std::fmt::Display for Slot<'_> {
     }
 }
 
+/// What runs in a call whose body is not known.
+#[derive(Clone, Copy)]
+enum Called<'n> {
+    /// A function value, by the expression that gives it.
+    Value(&'n Expr),
+    /// A method that a class only promises, or the constructor of a class of
+    /// the language. Every body that may stand for the method is applied too.
+    Bodiless,
+}
+
 /// One value a call gives to a body.
 struct Arg<'n> {
     name: Option<&'n str>,
     spread: bool,
     value: Option<usize>,
+    /// What the source writes, when it does.
+    expr: Option<&'n Expr>,
 }
 
 impl Arg<'_> {
@@ -568,6 +644,7 @@ impl Arg<'_> {
             name: None,
             spread: false,
             value,
+            expr: None,
         }
     }
 }
@@ -588,7 +665,17 @@ impl<'a, 'p> Walk<'a, 'p> {
 
     /// A function value leaves the code that declares it: whatever it answers
     /// can be what an unknown call answers.
-    fn escape(&mut self, body: Span) {
+    fn escape(&mut self, body: Span, ty: Option<Type>) {
+        if self.follows_places && self.escaped.insert((self.body, body)) {
+            self.escapes.push(Escape {
+                made_in: self.body,
+                body: Some(body),
+                ty,
+            });
+            self.graph.changed = true;
+            self.known_candidates.borrow_mut().clear();
+        }
+        self.open_parameters(body);
         let answered = self.graph.node(Key::Result(body));
         let escaped = self.graph.node(Key::Escaped);
         self.graph.unify(answered, escaped);
@@ -687,6 +774,11 @@ impl<'a, 'p> Walk<'a, 'p> {
     fn statics(&mut self, name: &str) -> Option<usize> {
         let at = self.class_named(name)?.name.span;
         let node = self.graph.node(Key::Binding(at));
+        let start = match self.index.ids.get(&at) {
+            Some(&id) => Start::Statics(id, at),
+            None => Start::Unknown,
+        };
+        self.starts_from(node, start);
         self.used(node, name, 0);
         let uses = self.flow.uses.entry(self.body).or_default();
         uses.push((node, Arc::from(name)));
@@ -746,7 +838,15 @@ impl<'a, 'p> Walk<'a, 'p> {
         answer
     }
 
+    /// A variable whose values are not followed.
     fn declare(&mut self, name: &Ident) -> usize {
+        let node = self.declare_followed(name);
+        self.hold_any(held::Holder::Variable(node));
+        node
+    }
+
+    /// A variable that gets only the values noted for it.
+    fn declare_followed(&mut self, name: &Ident) -> usize {
         let node = self.graph.node(Key::Binding(name.span));
         self.flow.declared_by.insert(node, self.body);
         if let Some(scope) = self.scopes.last_mut() {
@@ -764,6 +864,12 @@ impl<'a, 'p> Walk<'a, 'p> {
 
     /// The body that is being walked has `node` as a parameter.
     fn receives(&mut self, node: usize) {
+        if self.follows_places {
+            let known = self.parameters.entry(self.body).or_default();
+            if !known.contains(&node) {
+                known.push(node);
+            }
+        }
         self.flow
             .parameters
             .entry(self.body)
@@ -790,7 +896,13 @@ impl<'a, 'p> Walk<'a, 'p> {
             _ => init.and_then(|init| self.value(init)),
         };
         let plain = init.and_then(|init| self.ty(init)).is_some_and(is_plain);
-        let node = self.declare(name);
+        // Its first value does not see it.
+        let first = init.map(|init| (init, self.sources(init)));
+        let node = self.declare_followed(name);
+        self.follow(held::Holder::Variable(node));
+        if let Some((init, sources)) = first {
+            self.hold_sources(held::Holder::Variable(node), init, sources);
+        }
         self.through(value, node);
         self.link(node, value);
         if let Some(scope) = self.scopes.last_mut()
@@ -876,6 +988,8 @@ impl<'a, 'p> Walk<'a, 'p> {
         match target {
             AssignTarget::Name(name) => {
                 if let Some(node) = self.lookup(&name.name).and_then(|local| local.node) {
+                    // Nothing is reached through a variable by replacing it.
+                    self.starts_from(node, Start::Value(Base::Void));
                     self.link(node, value);
                 }
             }
@@ -885,6 +999,8 @@ impl<'a, 'p> Walk<'a, 'p> {
                     self.write(object, field.span, || {
                         format!("field `{}` is written here", field.name.name)
                     });
+                    let place = self.field_place(&field.object, &field.name.name);
+                    self.write_place(object, field.span, place);
                     self.keep(object, value);
                 }
                 if self.field_mutability(&field.object, &field.name.name)
@@ -901,6 +1017,8 @@ impl<'a, 'p> Walk<'a, 'p> {
                     self.write(receiver, index.span, || {
                         "an element is written here".to_owned()
                     });
+                    let place = Place::Elements(self.base_of(&index.receiver));
+                    self.write_place(receiver, index.span, place);
                     self.keep(receiver, value);
                 }
             }
@@ -916,6 +1034,8 @@ impl<'a, 'p> Walk<'a, 'p> {
                     self.write(receiver, slice.span, || {
                         "a slice is replaced here".to_owned()
                     });
+                    let place = Place::Elements(self.base_of(&slice.receiver));
+                    self.write_place(receiver, slice.span, place);
                     let elements = value.map(|v| self.graph.inner(v));
                     self.keep(receiver, elements);
                 }
@@ -957,6 +1077,9 @@ impl<'a, 'p> Walk<'a, 'p> {
                 Pattern::Binding(name) => self.bind(s.mutability, name, s.init.as_ref()),
                 pattern => {
                     let value = s.init.as_ref().and_then(|init| self.value(init));
+                    if let Some(init) = &s.init {
+                        self.reads_inside(init);
+                    }
                     self.pattern(pattern, value);
                     if s.mutability == Mutability::Strict
                         && let Some(value) = value
@@ -976,10 +1099,14 @@ impl<'a, 'p> Walk<'a, 'p> {
                     self.task_source(body, s.value.span(), outlives);
                 }
                 let value = self.value(&s.value);
+                self.hold_target(&s.target, &s.value);
                 self.place(&s.target, value);
             }
             Stmt::MultiAssign(s) => {
                 let values: Vec<_> = s.values.iter().map(|v| self.value(v)).collect();
+                for (target, value) in s.targets.iter().zip(&s.values) {
+                    self.hold_target(target, value);
+                }
                 for (target, value) in s.targets.iter().zip(values) {
                     self.place(target, value);
                 }
@@ -1001,6 +1128,8 @@ impl<'a, 'p> Walk<'a, 'p> {
             }
             Stmt::ForIn(s) => {
                 let iterable = self.value(&s.iterable);
+                let place = Place::Elements(self.base_of(&s.iterable));
+                self.reads(place);
                 self.scopes.push(HashMap::new());
                 let node = self.declare(&s.binding);
                 let element = iterable.map(|v| self.graph.inner(v));
@@ -1178,14 +1307,18 @@ impl<'a, 'p> Walk<'a, 'p> {
         match expr {
             Expr::Path(ident) => match self.lookup(&ident.name) {
                 Some(local) if local.class.is_none() => {
+                    if let Some(node) = local.node {
+                        let base = self.ty(expr).map_or(Base::Unknown, |ty| ty.base);
+                        self.starts_from(node, Start::Value(base));
+                    }
                     if let Some(lambda) = local.lambda {
-                        self.escape(lambda);
+                        self.escape(lambda, self.ty(expr));
                     }
                     local.node
                 }
                 _ => {
                     if let Some(function) = self.function_named(&ident.name, ident.span) {
-                        self.escape(function.span);
+                        self.escape(function.span, self.ty(expr));
                         return None;
                     }
                     // A class name stands for its static fields.
@@ -1195,6 +1328,8 @@ impl<'a, 'p> Walk<'a, 'p> {
             Expr::This(_) => {
                 if let Some(this) = self.this {
                     self.used(this, "this", 1);
+                    let base = self.base_of(expr);
+                    self.starts_from(this, Start::Value(base));
                 }
                 self.this
             }
@@ -1205,6 +1340,8 @@ impl<'a, 'p> Walk<'a, 'p> {
                 {
                     return Some(object);
                 }
+                let place = self.field_place(&field.object, &field.name.name);
+                self.reads(place);
                 // A method read as a value can be called from anywhere.
                 if self
                     .ty(expr)
@@ -1214,7 +1351,7 @@ impl<'a, 'p> Walk<'a, 'p> {
                     for callee in self.methods(ty, &field.name.name).iter() {
                         let formal = self.graph.node(Key::This(callee.span));
                         self.graph.unify(formal, object);
-                        self.escape(callee.span);
+                        self.escape(callee.span, self.ty(expr));
                     }
                 }
                 if self.field_mutability(&field.object, &field.name.name)
@@ -1229,6 +1366,8 @@ impl<'a, 'p> Walk<'a, 'p> {
             Expr::Index(index) => {
                 let receiver = self.expr(&index.receiver);
                 self.expr(&index.index);
+                let place = Place::Elements(self.base_of(&index.receiver));
+                self.reads(place);
                 receiver.map(|r| self.part(r, index.span))
             }
             Expr::Slice(slice) => {
@@ -1239,6 +1378,8 @@ impl<'a, 'p> Walk<'a, 'p> {
                 {
                     self.expr(bound);
                 }
+                let place = Place::Elements(self.base_of(&slice.receiver));
+                self.reads(place);
                 let node = self.temp(slice.span);
                 let elements = receiver.map(|r| self.graph.inner(r));
                 self.keep(node, elements);
@@ -1263,6 +1404,10 @@ impl<'a, 'p> Walk<'a, 'p> {
             Expr::Binary(e) => {
                 let left = self.value(&e.left);
                 let right = self.value(&e.right);
+                if e.op != BinaryOp::Coalesce {
+                    self.reads_inside(&e.left);
+                    self.reads_inside(&e.right);
+                }
                 let node = self.temp(e.span);
                 if e.op == BinaryOp::Coalesce {
                     self.link(node, left);
@@ -1289,6 +1434,9 @@ impl<'a, 'p> Walk<'a, 'p> {
             Expr::Match(m) => {
                 let node = self.temp(m.span);
                 let scrutinee = self.value(&m.scrutinee);
+                if m.arms.iter().any(|arm| takes_apart(&arm.pattern)) {
+                    self.reads_inside(&m.scrutinee);
+                }
                 self.scopes.push(HashMap::new());
                 if let Some(binding) = &m.with_binding {
                     let bound = self.declare(binding);
@@ -1313,7 +1461,7 @@ impl<'a, 'p> Walk<'a, 'p> {
             }
             Expr::Lambda(lambda) => {
                 self.lambda(lambda);
-                self.escape(lambda.span);
+                self.escape(lambda.span, self.ty(expr));
                 None
             }
             Expr::Tuple(t) => {
@@ -1334,6 +1482,7 @@ impl<'a, 'p> Walk<'a, 'p> {
                         }
                         CollectionElement::Spread(spread) => {
                             let value = self.value(&spread.expr);
+                            self.reads_inside(&spread.expr);
                             let elements = value.map(|v| self.graph.inner(v));
                             self.keep(node, elements);
                         }
@@ -1350,10 +1499,13 @@ impl<'a, 'p> Walk<'a, 'p> {
                                 self.expr(key);
                             }
                             let value = self.value(&field.value);
+                            let object = self.base_of(expr);
+                            self.hold_field(object, &field.name.name, &field.value);
                             self.keep(node, value);
                         }
                         ObjectLiteralElement::Spread(spread) => {
                             let value = self.value(&spread.expr);
+                            self.reads_inside(&spread.expr);
                             let elements = value.map(|v| self.graph.inner(v));
                             self.keep(node, elements);
                         }
@@ -1528,9 +1680,17 @@ impl<'a, 'p> Walk<'a, 'p> {
         constructing: bool,
     ) {
         self.runs(Some(callee.span));
+        self.hold_parameters(callee, arguments);
         if !callee.has_body {
             let values: Vec<_> = arguments.iter().map(|a| a.value).collect();
-            self.unknown(at, receiver, &values, result, &format!("`{}`", callee.name));
+            self.unknown(
+                at,
+                receiver,
+                &values,
+                result,
+                &format!("`{}`", callee.name),
+                Called::Bodiless,
+            );
             return;
         }
         // The callee's value for each slot, the caller's, and its name.
@@ -1580,14 +1740,14 @@ impl<'a, 'p> Walk<'a, 'p> {
             Some(answer),
             (constructing && callee.has_receiver).then_some(0),
         ];
-        self.transfer_effects(at, &callee.name, &slots, &initializing);
+        self.transfer_effects(at, (callee.span, &callee.name), &slots, &initializing);
     }
 
     /// Gives each caller value what the body does with its own, per slot.
     fn transfer_effects(
         &mut self,
         at: Span,
-        name: &str,
+        (body, name): (Span, &str),
         slots: &[(usize, usize, Slot<'_>)],
         initializing: &[Option<usize>],
     ) {
@@ -1608,6 +1768,8 @@ impl<'a, 'p> Walk<'a, 'p> {
                 self.write(actual, at, || {
                     format!("`{name}` modifies {what} in this call")
                 });
+                let places = self.places_written_by(Some(body), formal);
+                self.write_places(actual, at, &places);
             }
             if let Some(holder) = self.graph.frozen(formal) {
                 self.graph.freeze(actual, &holder);
@@ -1823,6 +1985,7 @@ impl<'a, 'p> Walk<'a, 'p> {
         let Some(node) = self.value(expr) else {
             return;
         };
+        self.reads_inside(expr);
         let Some(ty) = self.ty(expr) else {
             return;
         };
@@ -1856,6 +2019,7 @@ impl<'a, 'p> Walk<'a, 'p> {
     /// The walk of every body and field initializer a class declares.
     fn class_bodies(&mut self, class: &ClassDecl) {
         let id = self.index.ids.get(&class.name.span).copied();
+        self.follow_fields(class, id);
         for field in &class.fields {
             let Some(default) = &field.default else {
                 continue;
@@ -1887,6 +2051,20 @@ impl<'a, 'p> Walk<'a, 'p> {
         }
     }
 
+    /// Whether no class adopts this contract, so nothing answers its methods.
+    fn nothing_implements(&self, ty: Type) -> bool {
+        let contract = match ty.base {
+            Base::Contract(id) => id,
+            Base::ContractInstance(id) => self.checker.contract_instances[id as usize].contract,
+            _ => return false,
+        };
+        let methods = &self.checker.contracts[contract as usize].methods;
+        !self.checker.classes.iter().any(|class| {
+            class.contracts.contains(&contract)
+                || methods.iter().all(|m| class.method(&m.name).is_some())
+        })
+    }
+
     /// A call whose body is not known may modify anything it is given.
     fn unknown(
         &mut self,
@@ -1895,9 +2073,30 @@ impl<'a, 'p> Walk<'a, 'p> {
         arguments: &[Option<usize>],
         result: usize,
         name: &str,
+        called: Called<'_>,
     ) {
+        let (ty, sources) = match called {
+            Called::Value(called) => (self.ty(called), self.sources(called)),
+            Called::Bodiless => (None, Vec::new()),
+        };
         self.runs(None);
-        self.hinder(at, format!("it calls {name}, whose code is not known here"));
+        match ty.filter(|ty| matches!(ty.base, Base::Function(_))) {
+            Some(ty) if self.follows_places => {
+                let called = self.flow.value_calls.entry(self.body).or_default();
+                called.push(ValueCall {
+                    ty,
+                    sources: sources.clone(),
+                    at,
+                    name: name.to_owned(),
+                });
+            }
+            _ if matches!(called, Called::Bodiless) => {}
+            _ => self.hinder(at, unknown_code(name)),
+        }
+        let places = match called {
+            Called::Value(_) => self.places_of_value(ty, &sources),
+            Called::Bodiless => Bits::default(),
+        };
         if self.unknown_call.is_none() && !self.graph.library.contains(&at.file) {
             self.unknown_call = Some((at, name.to_owned()));
         }
@@ -1914,6 +2113,7 @@ impl<'a, 'p> Walk<'a, 'p> {
                 self.write(value, at, || {
                     format!("{name} may modify what it receives in this call")
                 });
+                self.write_places(value, at, &places);
             }
             self.keep(result, Some(value));
         }
@@ -1926,7 +2126,12 @@ impl<'a, 'p> Walk<'a, 'p> {
         match argument {
             Expr::Lambda(lambda) => Some(lambda.span),
             Expr::Path(path) => match self.lookup(&path.name) {
-                Some(local) => local.lambda,
+                Some(local) => {
+                    if let Some(node) = local.node {
+                        self.calls_variable(node, argument);
+                    }
+                    local.lambda
+                }
                 None => self
                     .function_named(&path.name, path.span)
                     .map(|function| function.span),
@@ -2020,9 +2225,12 @@ impl<'a, 'p> Walk<'a, 'p> {
                 return;
             }
             Expr::Path(path) => match self.lookup(&path.name) {
-                Some(local) => local
-                    .lambda
-                    .and_then(|at| Some((at, self.lambdas.get(&at)?.clone()))),
+                Some(local) => {
+                    if let Some(node) = local.node {
+                        self.calls_variable(node, argument);
+                    }
+                    (local.lambda).and_then(|at| Some((at, self.lambdas.get(&at)?.clone())))
+                }
                 None => self
                     .function_named(&path.name, path.span)
                     .map(|function| (function.span, function.params.as_slice().into())),
@@ -2045,7 +2253,7 @@ impl<'a, 'p> Walk<'a, 'p> {
                         )
                     })
                     .collect();
-                self.transfer_effects(at, "the function given here", &slots, &[]);
+                self.transfer_effects(at, (body, "the function given here"), &slots, &[]);
                 let answered = self.graph.node(Key::Result(body));
                 if collects {
                     self.keep(result, Some(answered));
@@ -2053,7 +2261,14 @@ impl<'a, 'p> Walk<'a, 'p> {
             }
             None => {
                 let answered = self.graph.node(Key::Implicit(at, 3));
-                self.unknown(at, None, &[Some(element)], answered, "this function value");
+                self.unknown(
+                    at,
+                    None,
+                    &[Some(element)],
+                    answered,
+                    "this function value",
+                    Called::Value(argument),
+                );
                 if collects {
                     self.keep(result, Some(answered));
                 }
@@ -2109,12 +2324,17 @@ impl<'a, 'p> Walk<'a, 'p> {
         let mut builtin_namespace = false;
         let mut defaults = Vec::new();
         let mut made = None;
+        let mut opens = false;
+        let mut unimplemented = false;
 
         match &*call.callee {
             Expr::Path(ident) => {
                 if let Some(local) = self.lookup(&ident.name)
                     && local.class.is_none()
                 {
+                    if let Some(node) = local.node {
+                        self.calls_variable(node, &call.callee);
+                    }
                     match local.lambda {
                         Some(lambda) if self.lambdas.contains_key(&lambda) => {
                             callees.push(Rc::new(Callee {
@@ -2139,6 +2359,7 @@ impl<'a, 'p> Walk<'a, 'p> {
                         }));
                     }
                     stores = class.constructors.is_empty();
+                    opens = stores && !call.args.is_empty();
                     // Base classes initialize their fields too.
                     made = Some(class.name.span);
                     if let Some(&id) = self.index.ids.get(&class.name.span) {
@@ -2240,6 +2461,7 @@ impl<'a, 'p> Walk<'a, 'p> {
                             // A field holding a function, or an implementation
                             // that is not part of this program.
                             function_value = Some(format!("`{name}`"));
+                            unimplemented = self.nothing_implements(ty);
                         } else if self.class_of(ty).is_none() {
                             builtin_method = Some((ty, name));
                         }
@@ -2253,6 +2475,41 @@ impl<'a, 'p> Walk<'a, 'p> {
             }
         }
 
+        // The library reads what it is given, and what it is called on.
+        let is_native = match &*call.callee {
+            Expr::Path(name) => routes::stands_for_native(&name.name),
+            Expr::Field(field) => routes::stands_for_native(&field.name.name),
+            _ => false,
+        };
+        if is_native || (!constructs && function_value.is_none() && callees.is_empty()) {
+            let only_keeps = builtin_method.is_some_and(|(ty, name)| {
+                KEEPS.contains(&name) && matches!(ty.base, Base::List(_) | Base::Array(_))
+            });
+            if let Some(receiver) = receiver_expr {
+                match only_keeps {
+                    true => self.reads(Place::Elements(self.base_of(receiver))),
+                    false => self.reads_inside(receiver),
+                }
+            }
+            for argument in call.args.iter().filter(|_| !only_keeps) {
+                self.reads_inside(&argument.value);
+            }
+        }
+        if opens {
+            self.open_everything();
+        }
+        if self.follows_places
+            && (is_native || builtin_namespace || self.leaf_of(call.span).is_some())
+        {
+            for argument in &call.args {
+                let ty = self.ty(&argument.value).unwrap_or(Type::UNKNOWN);
+                if matches!(argument.value, Expr::Lambda(_)) || matches!(ty.base, Base::Function(_))
+                {
+                    let sources = self.sources(&argument.value);
+                    self.flow.given_to_library.push((ty, sources));
+                }
+            }
+        }
         self.note_route(call, &callees);
         self.note_call(
             call,
@@ -2304,6 +2561,7 @@ impl<'a, 'p> Walk<'a, 'p> {
                 name: argument.name.as_ref().map(|name| name.name.as_str()),
                 spread: argument.is_spread,
                 value,
+                expr: Some(&argument.value),
             })
             .collect();
         for callee in &callees {
@@ -2316,6 +2574,11 @@ impl<'a, 'p> Walk<'a, 'p> {
                 &arguments,
                 result,
                 &format!("the function value {name}"),
+                if matches!(&*call.callee, Expr::Super(_)) || unimplemented {
+                    Called::Bodiless
+                } else {
+                    Called::Value(&call.callee)
+                },
             );
         }
         if stores {
@@ -2339,6 +2602,7 @@ impl<'a, 'p> Walk<'a, 'p> {
                 self.write(receiver, call.span, || {
                     format!("`{name}` modifies {shown} here")
                 });
+                self.write_place(receiver, call.span, Place::Elements(ty.base));
             }
             for (argument, value) in call.args.iter().zip(&arguments) {
                 if KEEPS_ELEMENTS_OF.contains(&name) {
@@ -2407,7 +2671,8 @@ impl<'a, 'p> Walk<'a, 'p> {
         let boundaries = std::mem::replace(&mut self.boundaries, vec![(self.scopes.len(), span)]);
         self.scopes.push(HashMap::new());
         for param in params {
-            let node = self.declare(&param.name);
+            let node = self.declare_followed(&param.name);
+            self.follow(held::Holder::Variable(node));
             self.receives(node);
             if let Some(promoted) = &param.promoted
                 && let Some(this) = self.this
@@ -2602,6 +2867,19 @@ impl<'a, 'p> Walk<'a, 'p> {
     }
 }
 
+/// Whether matching the pattern reads the elements or the fields of a value.
+fn takes_apart(pattern: &Pattern) -> bool {
+    match pattern {
+        Pattern::Variant(variant) => variant.bindings.iter().any(takes_apart),
+        Pattern::Tuple(_) | Pattern::Collection(_) | Pattern::Object(_) | Pattern::Regex(_) => true,
+        _ => false,
+    }
+}
+
+fn unknown_code(name: &str) -> String {
+    format!("it calls {name}, whose code is not known here")
+}
+
 /// The name a diagnostic gives the collection a pipeline starts from.
 fn source_name(expr: &Expr) -> String {
     match expr {
@@ -2695,6 +2973,17 @@ impl Checker<'_> {
             unknown_call: None,
             route_ids: HashMap::new(),
             starting: Vec::new(),
+            follows_places: self.sources.files().any(|(_, file)| {
+                file.identity()
+                    .is_some_and(|identity| identity.package == "std.http")
+            }),
+            places: Places::default(),
+            escapes: Vec::new(),
+            escaped: HashSet::new(),
+            written_by: HashMap::new(),
+            parameters: HashMap::new(),
+            held: held::Held::default(),
+            known_candidates: RefCell::default(),
         };
         loop {
             walk.graph.changed = false;
@@ -2726,14 +3015,15 @@ impl Checker<'_> {
                 walk.class_bodies(class);
             }
             walk.mark_sharing();
-            walk.mark_routes();
+            walk.follow_writes();
+            walk.mark_routes(Some(program.span));
             // Without a strict holder or a thread there is nothing to protect.
             if !walk.graph.changed || !walk.strict {
                 break;
             }
         }
 
-        let routes = walk.route_answers();
+        let routes = walk.route_answers(Some(program.span));
         let inside = walk.writes_in_regions();
         let mut graph = std::mem::take(&mut walk.graph);
         let mut beside = Vec::new();

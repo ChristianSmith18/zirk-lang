@@ -79,6 +79,8 @@ pub(crate) struct Reuse {
     /// Requests that a multiplexed connection may hand to the program at the
     /// same time as the others, so that the program never runs out of tasks.
     pub(crate) streams: Arc<Semaphore>,
+    /// What the bodies of all the connections may hold.
+    pub(crate) bodies: Arc<crate::http_body_memory::BodyMemory>,
 }
 
 impl Reuse {
@@ -174,6 +176,10 @@ impl State {
 }
 
 impl KeptConnection {
+    pub(crate) fn bodies(&self) -> &Arc<crate::http_body_memory::BodyMemory> {
+        &self.reuse.bodies
+    }
+
     pub(crate) fn new(
         reuse: Reuse,
         header_timeout: Duration,
