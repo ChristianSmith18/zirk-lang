@@ -9,26 +9,21 @@ use std::collections::{HashMap, HashSet};
 use zirk_ast::Program;
 use zirk_diagnostics::{FileId, SourceMap, Span};
 
-/// What the compiler looks up by itself in a file of the library that the
-/// program loads. They are small, and a missing one is not always an error.
+/// The files this takes apart: the long ones. In the others the compiler looks
+/// up many names by itself, and when one is missing it can skip a check
+/// without an error, so they stay whole.
+const TAKEN_APART: &[&str] = &["std.fs", "std.http", "std.json", "std.net"];
+
+/// What the compiler looks up by itself in those files. A test finds the names
+/// that are missing here.
 const LOOKED_UP: &[&str] = &[
-    "EnvironmentParsable",
     "FileLine",
     "HTTPMethod",
     "HTTPStatus",
-    "JsonData",
+    "JSON",
     "JsonIssuesError",
-    "JsonValidationError",
-    "ParameterError",
-    "SecretString",
-    "Validated",
-    "ValidationError",
-    "ValidationIssue",
-    "from_json",
-    "from_object",
-    "list_from_json",
-    "to_json",
-    "to_object",
+    "JsonItems",
+    "decode_json",
 ];
 
 /// What the code written for the routes of a framework names.
@@ -55,6 +50,7 @@ const USED_BY_ROUTES: &[&str] = &[
     "HTTPRouter",
     "JSON",
     "JsonItems",
+    "_zirk_http_module",
 ];
 
 /// The word that a program with such routes has somewhere.
@@ -73,21 +69,18 @@ enum Declaration {
 /// Takes out of `program` the declarations of the library that the rest of it
 /// does not name, directly or through what it names.
 ///
-/// Every word of a declaration counts as a use, comments too, so this keeps
-/// too much rather than too little. The compiler also looks some names up by
+/// Every word of a declaration counts as a use, in its texts too, so this
+/// keeps too much rather than too little. The compiler also looks some names up by
 /// itself, so an error in what this leaves is not one of the program: the
 /// caller checks the whole program then.
 pub(crate) fn leave_out_the_rest(program: &mut Program, sources: &SourceMap) {
     let library: HashSet<FileId> = sources
         .files()
         .filter(|(_, source)| {
-            source.identity().is_some_and(|source| {
-                source.package.starts_with("std.")
-                    // The compiler loads these two for its own use, and no
-                    // import has to name them.
-                    && source.package != "std.reflect"
-                    && source.canonical_module_path != "pipeline"
-            })
+            source
+                .identity()
+                .and_then(|source| source.package.split("::").next())
+                .is_some_and(|package| TAKEN_APART.contains(&package))
         })
         .map(|(id, _)| id)
         .collect();
@@ -200,15 +193,24 @@ pub(crate) fn leave_out_the_rest(program: &mut Program, sources: &SourceMap) {
     });
 }
 
+/// The words of `text` that are not in a line with only a comment.
 fn words_of(text: &str) -> impl Iterator<Item = &str> {
-    text.split(|character: char| character != '_' && !character.is_alphanumeric())
+    text.lines()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .flat_map(|line| {
+            line.split(|character: char| character != '_' && !character.is_alphanumeric())
+        })
         .filter(|word| !word.is_empty())
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+    use std::path::Path;
+
     use zirk_diagnostics::DiagnosticSink;
 
+    use super::{LOOKED_UP, TAKEN_APART, USED_BY_ROUTES, words_of};
     use crate::frontend::{run_frontend, run_frontend_to_build};
 
     fn classes(source: &str, everything: bool) -> Vec<String> {
@@ -234,6 +236,73 @@ mod tests {
             .into_iter()
             .map(|class| class.name.name)
             .collect()
+    }
+
+    /// The compiler only asks whether a class that it already has is this one.
+    const ASKED_OF_ITSELF: &[&str] = &["HTTPClient"];
+
+    /// The compiler writes the names it looks up as texts of its own source.
+    #[test]
+    fn what_the_compiler_looks_up_is_always_kept() {
+        fn read(directory: &Path, extension: &str, texts: &mut Vec<String>) {
+            for entry in std::fs::read_dir(directory).expect("directory") {
+                let path = entry.expect("entry").path();
+                if path.is_dir() {
+                    read(&path, extension, texts);
+                } else if path.extension().is_some_and(|it| it == extension)
+                    && !path.ends_with("used_library.rs")
+                {
+                    let text = std::fs::read_to_string(path).expect("text");
+                    let code = text.split("#[cfg(test)]\nmod tests {").next();
+                    texts.push(code.unwrap_or_default().to_owned());
+                }
+            }
+        }
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut compiler = Vec::new();
+        for name in [
+            "zirk-sema",
+            "zirk-decorators",
+            "zirk-ir",
+            "zirk-cli",
+            "zirk-codegen-llvm",
+            "zirk-interpreter",
+        ] {
+            read(
+                &root.join("crates").join(name).join("src"),
+                "rs",
+                &mut compiler,
+            );
+        }
+        let named: HashSet<&str> = compiler.iter().flat_map(|text| text.split('"')).collect();
+        let mut missing = Vec::new();
+        for package in TAKEN_APART {
+            let mut library = Vec::new();
+            let directory = root.join("stdlib").join(package.replace('.', "/"));
+            read(&directory, "zrk", &mut library);
+            assert!(!library.is_empty(), "{package}");
+            for line in library.iter().flat_map(|text| text.lines()) {
+                if line.starts_with([' ', '}', '/', '@']) {
+                    continue;
+                }
+                let words: Vec<&str> = words_of(line).collect();
+                let declared = words.windows(2).find(|pair| {
+                    matches!(
+                        pair[0],
+                        "class" | "contract" | "enum" | "type" | "fn" | "dec"
+                    ) && pair[1] != "dec"
+                });
+                if let Some([_, name]) = declared
+                    && named.contains(name)
+                    && !ASKED_OF_ITSELF.contains(name)
+                    && !LOOKED_UP.contains(name)
+                    && !USED_BY_ROUTES.contains(name)
+                {
+                    missing.push((*name).to_owned());
+                }
+            }
+        }
+        assert!(missing.is_empty(), "add to LOOKED_UP: {missing:?}");
     }
 
     #[test]
