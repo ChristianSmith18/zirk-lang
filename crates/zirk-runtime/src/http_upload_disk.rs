@@ -12,6 +12,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use crate::filesystem::UploadFolder;
+
 /// The directory of this process, and the lock that says it is in use.
 struct Place {
     directory: PathBuf,
@@ -28,20 +30,23 @@ pub(crate) struct StoredFile {
     /// Kept open, so that it is read even after the program moved it.
     file: Mutex<File>,
     size: u64,
-    /// Whether the program chose its folder.
-    in_folder: bool,
+    /// The one that the program chose, and the name there.
+    folder: Option<(UploadFolder, String)>,
     kept: AtomicBool,
 }
 
 impl StoredFile {
     /// In `folder`, or in the temporary directory of this process.
-    pub(crate) fn create(folder: Option<&Path>) -> io::Result<Self> {
-        let directory = match folder {
-            Some(folder) => folder.to_owned(),
-            None => directory()?,
+    pub(crate) fn create(folder: Option<UploadFolder>) -> io::Result<Self> {
+        let name = random_name()?;
+        let (path, file) = match &folder {
+            Some(folder) => (folder.path().join(&name), folder.create(&name)?),
+            None => {
+                let path = directory()?.join(&name);
+                let file = private_file(&path)?;
+                (path, file)
+            }
         };
-        let path = directory.join(random_name()?);
-        let file = private_file(&path)?;
         let spelling = path
             .to_str()
             .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidFilename))?
@@ -52,7 +57,7 @@ impl StoredFile {
             spelling,
             file: Mutex::new(file),
             size: 0,
-            in_folder: folder.is_some(),
+            folder: folder.map(|folder| (folder, name)),
             kept: AtomicBool::new(false),
         })
     }
@@ -60,7 +65,7 @@ impl StoredFile {
     /// Leaves the file in the folder that the program chose. A temporary one
     /// still goes away.
     pub(crate) fn keep(&self) {
-        self.kept.store(self.in_folder, Ordering::Relaxed);
+        self.kept.store(self.folder.is_some(), Ordering::Relaxed);
     }
 
     pub(crate) fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
@@ -95,7 +100,10 @@ impl Drop for StoredFile {
     fn drop(&mut self) {
         // Its name is random, so nobody else has put another file there.
         if !self.kept.load(Ordering::Relaxed) {
-            let _ = std::fs::remove_file(&self.path);
+            let _ = match &self.folder {
+                Some((folder, name)) => folder.remove(name),
+                None => std::fs::remove_file(&self.path),
+            };
         }
         crate::filesystem::disown_file(&self.spelling);
     }
@@ -247,8 +255,10 @@ mod tests {
     fn only_a_kept_file_of_a_chosen_folder_stays() {
         let folder = folder("kept");
         std::fs::create_dir_all(&folder).unwrap();
+        let opened = UploadFolder::opened(&folder);
+        assert!(opened.is_current());
         let paths = [true, false].map(|keep| {
-            let file = StoredFile::create(Some(&folder)).unwrap();
+            let file = StoredFile::create(Some(opened.clone())).unwrap();
             if keep {
                 file.keep();
             }
@@ -261,6 +271,16 @@ mod tests {
         let path = temporary.path().to_owned();
         drop(temporary);
         assert!(!Path::new(&path).exists());
+
+        // Another folder takes its place.
+        let moved = folder.with_extension("moved");
+        std::fs::rename(&folder, &moved).unwrap();
+        std::fs::create_dir(&folder).unwrap();
+        assert!(!opened.is_current());
+        drop(StoredFile::create(Some(opened)).unwrap());
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 0);
+        assert_eq!(std::fs::read_dir(&moved).unwrap().count(), 1);
+        std::fs::remove_dir_all(moved).unwrap();
         std::fs::remove_dir_all(folder).unwrap();
     }
 

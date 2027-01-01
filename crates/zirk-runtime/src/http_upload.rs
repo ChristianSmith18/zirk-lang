@@ -6,7 +6,6 @@
 
 use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -21,6 +20,7 @@ use zirk_runtime_core::http_multipart_reader::{MultipartEvent, MultipartReader};
 use zirk_runtime_core::http_router::HttpRouteTable;
 use zirk_runtime_core::http_values::{Headers, HttpMethod, HttpRequestValues, PendingBody};
 
+use crate::filesystem::UploadFolder;
 use crate::http_upload_disk::StoredFile;
 
 /// How long the peer of an upload may send nothing.
@@ -572,9 +572,12 @@ impl PendingUpload {
 
     /// Writes what is left of the current part in a file, which lasts as long
     /// as the request.
-    fn store_part(&self, folder: Option<PathBuf>) -> Result<(u64, Arc<StoredFile>), ReadFailure> {
+    fn store_part(
+        &self,
+        folder: Option<UploadFolder>,
+    ) -> Result<(u64, Arc<StoredFile>), ReadFailure> {
         let file = self.read(async |reading| {
-            let mut file = on_disk(move || StoredFile::create(folder.as_deref())).await?;
+            let mut file = on_disk(move || StoredFile::create(folder)).await?;
             let mut waiting = Vec::new();
             loop {
                 reading.fill().await?;
@@ -704,7 +707,7 @@ async fn on_disk<T: Send + 'static>(
 /// In `folder`, or in a temporary directory.
 pub(crate) fn store_part(
     number: u64,
-    folder: Option<PathBuf>,
+    folder: Option<UploadFolder>,
 ) -> Result<(u64, Arc<StoredFile>), ReadFailure> {
     opened(number)?.store_part(folder)
 }
@@ -733,10 +736,10 @@ pub(crate) fn keep_stored(number: u64) {
 /// Keeps on disk a part of a request that no client sent, until the task ends.
 pub(crate) fn store_bytes(
     bytes: Vec<u8>,
-    folder: Option<PathBuf>,
+    folder: Option<UploadFolder>,
 ) -> Result<(u64, Arc<StoredFile>), ReadFailure> {
     let store = on_disk(move || {
-        let mut file = StoredFile::create(folder.as_deref())?;
+        let mut file = StoredFile::create(folder)?;
         file.write(&bytes)?;
         Ok(file)
     });

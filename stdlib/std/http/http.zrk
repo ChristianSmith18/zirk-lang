@@ -5515,6 +5515,15 @@ share class HTTPRouteInfo {
             [...this.values, ...values],
         );
     }
+    _replacing(name: String, values: List<String>): HTTPRouteInfo {
+        mut all: List<List<String>> = List();
+        mut index: UInt64 = 0;
+        while index < this.names.length {
+            all.add(this.names[index] == name ? values : this.values[index]);
+            index += 1;
+        }
+        return HTTPRouteInfo(this.method_value, this.path_value, this.names, all);
+    }
     static _giving(info: HTTPRouteInfo): Fn() => HTTPRouteInfo {
         return (): HTTPRouteInfo => info._copy();
     }
@@ -5605,6 +5614,32 @@ share class HTTPRouteHandler {
             true,
             (routes: List<HTTPRouteHandler>, usual: UInt64): Void =>
                 HTTPRouteHandler._announce(routes, usual),
+        );
+    }
+
+    // The same route, with its files on disk where `place` says for each of the
+    // folders that it declares: `route.placing_files((folder) => root + folder)`.
+    // Temporary files stay where they are.
+    placing_files(place: Fn(String) => String): HTTPRouteHandler {
+        inmut declared = this.info_value.metadata(HTTPRouteHandler._folders());
+        if declared == null { return this; }
+        mut folders: List<String> = List();
+        mut index: UInt64 = 0;
+        while index < declared.length {
+            inmut value = declared[index];
+            folders.add(index % 2 == 0 ? value : place(value));
+            index += 1;
+        }
+        return HTTPRouteHandler(
+            this.method_value,
+            this.pattern_value,
+            this.specificity_value,
+            this.callback,
+            this.lifecycle_close,
+            this.info_value._replacing(HTTPRouteHandler._folders(), folders),
+            this.runs_steps_value,
+            this.has_own_body,
+            this.announce_bodies,
         );
     }
 

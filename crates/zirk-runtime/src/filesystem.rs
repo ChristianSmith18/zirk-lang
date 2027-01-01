@@ -3832,11 +3832,55 @@ fn create_directories(path: &str) -> Result<(), FsError> {
     Ok(())
 }
 
-/// The folder where a program keeps the files of its uploads, without links in
-/// its path. It is created if it is missing, and it needs the permission to
-/// write in it.
-pub(crate) fn upload_directory(path: &str) -> Result<PathBuf, FsError> {
-    const OPERATION: &str = "directory.create_all";
+/// The folder where a program keeps the files of its uploads. It stays open, so
+/// that another folder or a link in its place receives nothing.
+#[derive(Clone)]
+pub(crate) struct UploadFolder {
+    path: PathBuf,
+    directory: Arc<Dir>,
+}
+
+impl UploadFolder {
+    #[cfg(test)]
+    pub(crate) fn opened(path: &HostPath) -> Self {
+        let path = std::fs::canonicalize(path).unwrap();
+        let directory = Arc::new(open_directory_chain(&path).unwrap());
+        Self { path, directory }
+    }
+
+    pub(crate) fn path(&self) -> &HostPath {
+        &self.path
+    }
+
+    /// Whether its path still names it.
+    pub(crate) fn is_current(&self) -> bool {
+        let identity = |directory: &Dir| {
+            let metadata = directory.dir_metadata().ok()?;
+            Some(directory_identity(&metadata))
+        };
+        open_directory_chain(&self.path).is_ok_and(|found| {
+            identity(&found).is_some_and(|id| identity(&self.directory) == Some(id))
+        })
+    }
+
+    /// A new file for the current user only.
+    pub(crate) fn create(&self, name: &str) -> io::Result<std::fs::File> {
+        match create_temporary_object(&self.directory, name.as_ref(), false)? {
+            TemporaryObject::File(file) => Ok(file.into_std()),
+            TemporaryObject::Directory(_) => Err(io::Error::from(io::ErrorKind::Other)),
+        }
+    }
+
+    pub(crate) fn remove(&self, name: &str) -> io::Result<()> {
+        self.directory.remove_file(name)
+    }
+}
+
+/// Opens the folder of some uploads, without links in its path. It is created if
+/// it is missing, and the program needs to have the permission to store uploads
+/// in it.
+pub(crate) fn upload_directory(path: &str) -> Result<UploadFolder, FsError> {
+    const OPERATION: &str = "upload.store";
     let requested = requested_path(path)?;
     let conceal = |error| {
         conceal_failure(
@@ -3868,7 +3912,10 @@ pub(crate) fn upload_directory(path: &str) -> Result<PathBuf, FsError> {
         }
         current = current.open_dir_nofollow(name).map_err(map_io)?;
     }
-    Ok(directory)
+    Ok(UploadFolder {
+        path: directory,
+        directory: Arc::new(current),
+    })
 }
 
 fn open_authorized_directory(
