@@ -14419,6 +14419,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 multipart_parts,
                 handler_timeout_ms,
                 forward_refusals,
+                body_memory,
             } => {
                 let limits = [
                     header_bytes,
@@ -14427,6 +14428,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     multipart_parts,
                     handler_timeout_ms,
                     forward_refusals,
+                    body_memory,
                 ]
                 .map(|value| self.operand(*value).into());
                 let result = self
