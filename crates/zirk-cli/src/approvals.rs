@@ -1386,7 +1386,7 @@ pub fn revoke_only_in(
         &read_secure_key(&key_path)?,
     )
     .and_then(|signed| signed.encode())
-    .map_err(|error| ApprovalError(format!("could not sign the approvals: {error}")))?;
+    .map_err(|error| ApprovalError(format!("could not sign the approvals: {error:?}")))?;
     let path = grant_path(&key_path, &context.project_id);
     let temporary = path.with_extension(format!("{}.tmp", std::process::id()));
     private_storage::write(&temporary, encoded.as_bytes())
