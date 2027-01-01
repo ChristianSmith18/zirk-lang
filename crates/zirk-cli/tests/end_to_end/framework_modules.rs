@@ -573,7 +573,7 @@ fn describe(request: HTTPRequest): String {
 @Injectable() share class Renewed implements Guard {
     construct() {}
     allows(request: HTTPRequest): Boolean throws Refused { return true; }
-    run(request: HTTPRequest, next: HTTPNext): HTTPResponse throws Refused {
+    #override run(request: HTTPRequest, next: HTTPNext): HTTPResponse throws Refused {
         mut headers = HTTPHeaders.create();
         _ = headers.add("x-role", role_of(request));
         return match HTTPRequest.create(HTTPMethod.Post, request.target(), headers) {
