@@ -3929,6 +3929,14 @@ fn what_cannot_be_compiled_yet_is_said() {
             "concurrent_binding_read_early",
             "`first` is not available until the `concurrent` block closes",
         ),
+        (
+            "decorated_program_with_unknown_field",
+            "`Box` has no member `height`",
+        ),
+        (
+            "decorated_program_with_unknown_field",
+            "`Box` has no member `width`",
+        ),
     ] {
         let path = corpus("invalid").join(format!("{name}.zrk"));
         let (success, _, stderr) = zirk_check(&path, name);

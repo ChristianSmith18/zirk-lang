@@ -26461,6 +26461,14 @@ impl<'a> Checker<'a> {
             return property.ty;
         }
         let ty = self.member_type(object, &field.name, field.object.span(), false);
+        if ty == Type::DYNAMIC
+            && self.decorator_expansion_mode
+            && let Base::Class(class) = object.base
+            && (self.classes[class as usize].field(&field.name.name)).is_none()
+        {
+            self.decorator_provisional_member_accesses
+                .insert(field.span);
+        }
         let object = self
             .member_views
             .get(&field.object.span())

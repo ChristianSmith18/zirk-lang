@@ -39,6 +39,7 @@ const EXCLUDED: &[(&str, &str)] = &[
     ("sequence_sum_overflow_parallel", "`parallel` regions"),
     ("std_data_rules", "extern `zirk_rt_date_today`"),
     ("std_system", "instruction FilesystemCall"),
+    ("lambda_with_code_after_its_return", "type Mutex"),
     ("sync_barrier", "type Job"),
     ("sync_once", "type Mutex"),
     ("sync_rwlock", "type Mutex"),

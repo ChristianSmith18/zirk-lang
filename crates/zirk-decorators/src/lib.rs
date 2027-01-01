@@ -634,8 +634,9 @@ pub struct ExpansionResult {
     /// The functions and classes that decorators may run. Only told when the
     /// bodies are left for the end.
     pub used_by_decorators: Vec<Span>,
-    /// Whether what was generated depends on every body of the program.
-    pub reads_every_body: bool,
+    /// The names of the fields that have a rule. What was generated depends on
+    /// every body that writes one of them.
+    pub fields_with_rules: Vec<String>,
 }
 
 /// Source identity retained for a verified compile-time helper dependency.
@@ -4810,7 +4811,7 @@ fn expand_inner_round(
             origins: Vec::new(),
             framework_metadata: Vec::new(),
             used_by_decorators: Vec::new(),
-            reads_every_body: false,
+            fields_with_rules: Vec::new(),
         });
     }
 
@@ -5606,8 +5607,12 @@ fn expand_inner_round(
         return None;
     }
     // Rules look for the assignments of a field, which are in the bodies.
-    let reads_every_body = !staged_generated_validators.is_empty();
-    let complete = (leave_bodies && reads_every_body)
+    let mut fields_with_rules = (staged_generated_validators.iter())
+        .filter(|validator| validator.is_on_field())
+        .filter_map(|validator| find_field(&program.classes, validator.target_span))
+        .map(|field| field.name.to_owned())
+        .collect::<Vec<_>>();
+    let complete = (leave_bodies && !staged_generated_validators.is_empty())
         .then(|| check_for_decorator_expansion_with_globals(sources, program, globals, sink));
     if !apply_staged_generated_validators(
         sources,
@@ -5690,7 +5695,7 @@ fn expand_inner_round(
         merge_resolved_decorator_applications(&mut resolved, &next.resolved);
         next.resolved = resolved;
         next.used_by_decorators.extend(used_by_decorators);
-        next.reads_every_body |= reads_every_body;
+        next.fields_with_rules.append(&mut fields_with_rules);
         return Some(next);
     }
     erase_program_decorators(&mut erased);
@@ -5751,7 +5756,7 @@ fn expand_inner_round(
         origins: origins.clone(),
         framework_metadata: staged_framework_metadata,
         used_by_decorators,
-        reads_every_body,
+        fields_with_rules,
     })
 }
 
@@ -11021,10 +11026,10 @@ fn apply_field_assignment_validators(
                         if !matching.is_empty() {
                             let field_name = field.name.name.clone();
                             let span = assign.span;
-                            let value_name = format!(
-                                "__zirk_internal_validator_assigned_value_{}_{}",
-                                span.file.0, span.start
-                            );
+                            // It has a block of its own. Without its place,
+                            // it is the same after a change before it.
+                            let value_name =
+                                format!("__zirk_internal_validator_assigned_value_{field_name}");
                             if !matches!(field.object.as_ref(), Expr::Path(_) | Expr::This(_)) {
                                 let validator = matching[0];
                                 sink.emit(source_error(

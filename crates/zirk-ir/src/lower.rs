@@ -9788,6 +9788,22 @@ impl<'a> FunctionLowering<'a> {
             .any(|access| self.checked.places.encloses(span, *access))
     }
 
+    /// Whether `stmt` writes a member that a decorator has yet to generate.
+    /// There is no place for the value, so it is never executed.
+    fn writes_awaited_member(&self, stmt: &ast::Stmt) -> bool {
+        let awaited = &self.checked.decorator_provisional_member_accesses;
+        let writes = |target: &ast::AssignTarget| matches!(target, ast::AssignTarget::Field(field) if awaited.contains(&field.span));
+        !awaited.is_empty()
+            && match stmt {
+                ast::Stmt::Assign(s) => writes(&s.target),
+                ast::Stmt::MultiAssign(s) => s.targets.iter().any(writes),
+                ast::Stmt::Expr(s) => {
+                    matches!(&s.expr, ast::Expr::Increment(s) if writes(&s.target))
+                }
+                _ => false,
+            }
+    }
+
     /// Lowers the body of a constructor or a method. One that awaits a
     /// generated member keeps its symbol and is never executed.
     fn lower_member_body(&mut self, span: Span, body: &ast::Block) {
@@ -10440,6 +10456,10 @@ impl<'a> FunctionLowering<'a> {
 
     fn lower_stmt(&mut self, stmt: &ast::Stmt) {
         match stmt {
+            _ if self.writes_awaited_member(stmt) => {
+                self.terminate(Terminator::Unreachable);
+                self.current = self.new_block();
+            }
             ast::Stmt::Let(s) => {
                 self.lower_let(s);
                 if s.mutability != ast::Mutability::Mutable
@@ -22979,7 +22999,13 @@ impl<'a> FunctionLowering<'a> {
             }
             ast::LambdaBody::Block(b) => {
                 inner.lower_block(b);
-                inner.terminate(Terminator::Return(None));
+                // As in a function, nothing reaches the end of one that
+                // returns a value.
+                inner.terminate(if returns == IrType::Void {
+                    Terminator::Return(None)
+                } else {
+                    Terminator::Unreachable
+                });
             }
         }
 
