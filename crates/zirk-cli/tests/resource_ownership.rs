@@ -333,7 +333,7 @@ fn a_block_does_not_close_what_a_resource_borrowed() {
              construct(door: Door?) {{ this.inner = door; }}\n\
              keep(door: Door): Void {{ this.inner = door; }}\n\
              look(): Int32 {{ return 1; }}\n\
-             close(): Result<Void, DoorError> {{ this.inner?.close(); return Ok(); }}\n\
+             close(): Result<Void, DoorError> {{ inmut held = this.inner; if held != null {{ held.close(); }} return Ok(); }}\n\
              is_closed(): Boolean {{ return false; }}\n\
          }}\n\
          fn visited(door: Door): Visit {{ return Visit(door); }}\n\

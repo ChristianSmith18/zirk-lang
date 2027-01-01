@@ -69,7 +69,7 @@ The escape rule SHALL follow a managed resource through other names, functions t
 - **THEN** compilation fails and suggests a responsibility-moving operation such as `take`
 
 ### Requirement: A block closes the resource that nothing else closes
-When a block declares a new resource, or an arm of a `match` without `with` receives one, and the compiler can prove that the program neither closes it nor gives it to anyone, it SHALL report a warning at the name. The block or arm SHALL then close the resource once on every way out, after what it declared later, as `match ... with` does. When that close fails, the program SHALL write the name of the resource and the message of the failure to standard error, and continue. A resource that may have another owner SHALL NOT be reported nor closed.
+When a block declares a new resource, or an arm of a `match` without `with` receives one, and the compiler can prove that the program neither closes it nor gives it to anyone, it SHALL report a warning at the name. The block or arm SHALL then close the resource once on every way out, after what it declared later, as `match ... with` does. When that close fails, the program SHALL write the name of the resource and the message of the failure to standard error, and continue. A resource that may have another owner, or whose class can hold another resource, SHALL NOT be reported nor closed.
 
 #### Scenario: Resource abandoned in a function
 - **WHEN** a function creates a resource, uses its methods, and returns without closing it
@@ -83,6 +83,10 @@ When a block declares a new resource, or an arm of a `match` without `with` rece
 #### Scenario: Resource given to another owner
 - **WHEN** the resource is returned, stored, captured by a function value, or passed to a function
 - **THEN** no warning is reported and the block does not close it
+
+#### Scenario: Resource that wraps another
+- **WHEN** a function wraps a resource that it received in a new resource, and does not close the new one
+- **THEN** the received resource is still open when the function returns
 
 ### Requirement: Grouped match-with acquires left-to-right and unwinds right-to-left
 The language SHALL support `match r1 with ..., r2 with ...` and SHALL acquire the resources from left to right. If a later acquisition fails, the language SHALL close every earlier successful acquisition in reverse order before entering the error branch.
