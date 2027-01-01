@@ -96,6 +96,34 @@ fn name_of(path: &Path) -> Result<String, ApprovalError> {
     text(&path)
 }
 
+/// Like [`name_of`], also for a program that is not there any more.
+fn name_of_any(path: &Path) -> Result<String, ApprovalError> {
+    let absolute =
+        std::path::absolute(path).map_err(|error| failure("could not find the program", error))?;
+    // The directories that are still there, as the record has them.
+    for directory in absolute.ancestors() {
+        if let Ok(real) = directory.canonicalize() {
+            let rest = absolute.strip_prefix(directory).unwrap_or(Path::new(""));
+            // Nothing after it, without an empty last name.
+            return text(
+                &real
+                    .components()
+                    .chain(rest.components())
+                    .collect::<PathBuf>(),
+            );
+        }
+    }
+    text(&absolute)
+}
+
+/// Whether `path` is a program that was deleted and still has an approval.
+pub fn is_gone(path: &Path) -> bool {
+    !path.exists()
+        && data_root().is_ok_and(|security| {
+            name_of_any(path).is_ok_and(|name| record_path(&security, &name).is_file())
+        })
+}
+
 fn text(path: &Path) -> Result<String, ApprovalError> {
     path.to_str().map(str::to_owned).ok_or_else(|| {
         ApprovalError("a program can be approved only where the path is valid UTF-8".into())
@@ -292,58 +320,82 @@ pub fn approve(path: &Path) -> Result<(), ApprovalError> {
     ensure_private_directory(&security)?;
     let before = saved(&security, &program.path)?;
     let requested = requested(list, &directory);
-    let missing: Vec<&Approved> = requested
-        .iter()
-        .filter(|item| {
-            !before.as_ref().is_some_and(|before| {
-                before.permissions.contains(item) && item.holds(&before.parts, &list.parts)
-            })
+    let (kept, missing): (Vec<&Approved>, Vec<&Approved>) = requested.iter().partition(|item| {
+        before.as_ref().is_some_and(|before| {
+            before.permissions.contains(item) && item.holds(&before.parts, &list.parts)
         })
-        .collect();
-
-    if missing.is_empty() {
+    });
+    if requested.is_empty() {
         program.print_unnamed();
-        if requested.is_empty() {
-            println!("Nothing to approve: no manifest names a resource.");
-            return Ok(());
-        }
+        println!("Nothing to approve: no manifest names a resource.");
+        return Ok(());
+    }
+    let same_file = (before.as_ref()).is_some_and(|before| before.executable == program.hash);
+    if same_file && missing.is_empty() {
+        program.print_unnamed();
+        println!("Approved: {}", escape_display(&program.path));
+        return Ok(());
+    }
+    // `zirk build` notes the files that it writes from the same code. Any other
+    // file only says itself which code it has, so it is asked for as a new one.
+    let (asked, kept) = if missing.is_empty() {
+        (kept, Vec::new())
     } else {
-        let (requests, count) = requests_text(&shown(&missing), |name| program.requester(name));
-        eprint!(
-            "Zirk permission approval\n  Program: {}\n  Relative paths start at: {}\n",
-            escape_display(&program.path),
-            escape_display(&directory.to_string_lossy())
-        );
-        if let Some(before) = &before {
-            for change in changes(&before.parts, list) {
-                eprintln!("  Since the last approval, {}", escape_display(&change));
-            }
+        (missing, kept)
+    };
+
+    let (requests, count) = requests_text(&shown(&asked), |name| program.requester(name));
+    eprint!(
+        "Zirk permission approval\n  Program: {}\n  Relative paths start at: {}\n",
+        escape_display(&program.path),
+        escape_display(&directory.to_string_lossy())
+    );
+    if let Some(before) = &before {
+        let changes = changes(&before.parts, list);
+        if changes.is_empty() && !same_file {
+            eprintln!(
+                "  This is another file than the one that was approved, and `zirk build` did not \
+                 write it from the same code"
+            );
         }
-        eprint!("{requests}");
-        program.print_unnamed();
-        if !(io::stdin().is_terminal() && io::stderr().is_terminal()) {
-            return Err(ApprovalError(
-                "nothing was approved: the answer has to come from a person in a terminal".into(),
-            ));
+        for change in changes {
+            eprintln!("  Since the last approval, {}", escape_display(&change));
         }
-        eprint!(
-            "Allow {} whenever this program starts? [y/N] ",
-            match count {
-                1 => "this exact operation".to_owned(),
-                count => format!("these {count} exact operations"),
-            }
-        );
-        let mut answer = String::new();
-        let approved = io::stderr().flush().is_ok()
-            && io::stdin().read_line(&mut answer).is_ok()
-            && matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes");
-        if !approved {
-            return Err(ApprovalError("nothing was approved".into()));
+    }
+    eprint!("{requests}");
+    if !kept.is_empty() {
+        let (kept, _) = requests_text(&shown(&kept), |name| program.requester(name));
+        eprint!("  Approved before, and also for this file:\n{kept}");
+    }
+    program.print_unnamed();
+    if !(io::stdin().is_terminal() && io::stderr().is_terminal()) {
+        return Err(ApprovalError(
+            "nothing was approved: the answer has to come from a person in a terminal".into(),
+        ));
+    }
+    discard_typed();
+    eprint!(
+        "Allow {} whenever this program starts? [y/N] ",
+        match count {
+            1 => "this exact operation".to_owned(),
+            count => format!("these {count} exact operations"),
         }
+    );
+    let mut answer = String::new();
+    let approved = io::stderr().flush().is_ok()
+        && io::stdin().read_line(&mut answer).is_ok()
+        && matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes");
+    if !approved {
+        return Err(ApprovalError("nothing was approved".into()));
     }
 
     ensure_key(&security)?;
     let _lock = lock(&security)?;
+    if saved(&security, &program.path)? != before {
+        return Err(ApprovalError(
+            "nothing was approved: the saved approval changed while the question was open".into(),
+        ));
+    }
     save(
         &security,
         &program.path,
@@ -356,14 +408,36 @@ pub fn approve(path: &Path) -> Result<(), ApprovalError> {
             requested.clone(),
         ),
     )?;
+    let approved = if same_file {
+        asked
+    } else {
+        requested.iter().collect()
+    };
     note(
         &security,
         &program,
         PermissionHistoryAction::Approved,
-        &missing,
+        &approved,
     );
     println!("Approved: {}", escape_display(&program.path));
     Ok(())
+}
+
+/// Drops what was typed before the question, which does not answer it.
+fn discard_typed() {
+    #[cfg(unix)]
+    // SAFETY: it takes any descriptor, and fails on what is not a terminal.
+    unsafe {
+        libc::tcflush(0, libc::TCIFLUSH);
+    }
+    #[cfg(windows)]
+    // SAFETY: a standard handle; it fails on what is not a console.
+    unsafe {
+        use windows_sys::Win32::System::Console::{
+            FlushConsoleInputBuffer, GetStdHandle, STD_INPUT_HANDLE,
+        };
+        FlushConsoleInputBuffer(GetStdHandle(STD_INPUT_HANDLE));
+    }
 }
 
 fn note(security: &Path, program: &Program, action: PermissionHistoryAction, items: &[&Approved]) {
@@ -425,14 +499,14 @@ pub fn inspect(path: &Path) -> Result<(), ApprovalError> {
 
 /// Prints the history of the program.
 pub fn history(path: &Path) -> Result<(), ApprovalError> {
-    let path = name_of(path)?;
+    let path = name_of_any(path)?;
     print_history(&path, &path_identity(&path))
 }
 
 /// Forgets what was approved for the program, also one that cannot be read or
 /// that is not there any more.
 pub fn revoke(path: &Path) -> Result<(), ApprovalError> {
-    let name = name_of(path)?;
+    let name = name_of_any(path)?;
     let security = data_root()?;
     if !security.is_dir() {
         println!("No saved permission approval exists for this program.");

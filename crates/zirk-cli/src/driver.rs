@@ -808,8 +808,11 @@ fn application_hash(
                 *verified && path.starts_with(root) || covers(root, manifest, path)
             })
     };
+    // It is read apart from the sources, so it is not one of `inputs`.
+    let manifest = crate::reuse::Input::read(&root.join(".zkinit"));
     let files: std::collections::BTreeMap<String, &str> = inputs
         .iter()
+        .chain(&manifest)
         .filter(|input| {
             let path = input.path();
             path.extension().is_some_and(|extension| extension == "zrk")
@@ -1918,6 +1921,7 @@ fn exe_name(stem: &str) -> String {
 pub fn run(executable: &Path) -> Result<i32, Box<Diagnostic>> {
     let mut command = Command::new(executable);
     command.env_remove("ZIRK_RUNTIME_PERMISSION_GRANT");
+    command.env_remove("ZIRK_ALLOW_ALL");
     run_command(&mut command, executable)
 }
 
@@ -1961,6 +1965,8 @@ pub fn runtime_command(
     runtime_environment: Option<&std::collections::BTreeMap<String, String>>,
 ) -> Command {
     let mut command = Command::new(executable);
+    // Only `--allow-all` allows everything, and only in the run that says so.
+    command.env_remove("ZIRK_ALLOW_ALL");
     for (key, _) in std::env::vars_os() {
         if key.to_string_lossy().starts_with("ZIRK_RUNTIME_") {
             command.env_remove(key);
