@@ -35,6 +35,9 @@ pub(crate) struct ServerLimits {
     pub forward_refusals: bool,
     /// The routes of a router that receives some bodies by parts.
     pub uploads: Option<&'static UploadRoutes>,
+    /// How long a connection that had a request waits for the next one, when it
+    /// is not the time of the headers.
+    pub idle: Option<Duration>,
 }
 
 impl Default for ServerLimits {
@@ -47,6 +50,7 @@ impl Default for ServerLimits {
             handler_timeout: DEFAULT_HTTP_SERVER_HANDLER_TIMEOUT,
             forward_refusals: false,
             uploads: None,
+            idle: None,
         }
     }
 }
@@ -73,6 +77,7 @@ impl ServerLimits {
             handler_timeout: Duration::from_millis(handler_timeout_ms),
             forward_refusals: false,
             uploads: None,
+            idle: None,
         })
     }
 
@@ -146,13 +151,23 @@ pub(crate) fn handler_expired() -> HttpResponseValues {
 
 thread_local! {
     static UPLOADS: Cell<Option<&'static UploadRoutes>> = const { Cell::new(None) };
+    static IDLE: Cell<Option<Duration>> = const { Cell::new(None) };
     static PENDING: Cell<Option<ServerLimits>> = const { Cell::new(None) };
 }
 
 /// The limits of the serving call that is starting. The standard library sets
 /// them immediately before the call, with no suspension in between.
 pub(crate) fn take() -> ServerLimits {
-    PENDING.take().unwrap_or_default()
+    let idle = IDLE.take();
+    ServerLimits {
+        idle,
+        ..PENDING.take().unwrap_or_default()
+    }
+}
+
+/// Gives the serving call that is starting the time of an idle connection.
+pub(crate) fn set_idle(milliseconds: u64) {
+    IDLE.set(Some(Duration::from_millis(milliseconds)));
 }
 
 /// Gives the serving call that is starting the routes that receive their body

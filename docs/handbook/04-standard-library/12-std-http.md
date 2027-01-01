@@ -1210,10 +1210,13 @@ because `HTTPHeaders` does not accept it. `Content-Encoding` is not accepted
 either, because the body is the one that the handler reads.
 
 `request.client_address()` is the address of the other end of the connection,
-without its port. Behind a proxy it is the one of the proxy: read the header
-that your proxy writes, and only if every request goes through it, because a
-client can send that header too. Here it is null, unless `client_address` gives
-one.
+without its port. Behind a proxy, such as the load balancer of a cloud, it is the
+one of the proxy. When every request goes through it, call
+`request.trust_proxies()`, or `trust_proxies(2)` with two of them: then it is the
+address that the first one saw, from `X-Forwarded-For`. Without that many
+addresses in the header nothing changes. Never call it in a server that clients
+can reach directly, because they can write the header. Here it is null, unless
+`client_address` gives one.
 
 ### Receiving large files
 
@@ -1880,8 +1883,11 @@ request ends only its own stream. The connection stops taking requests after
 1000, when `max_requests` has none left and at a shutdown, and closes once the
 ones in flight are answered.
 
-An idle connection closes when the next request's headers have not arrived
-within the header time (`header_timeout_ms`, 10 seconds by default). A shutdown
+An idle connection closes when no other request begins within the idle time
+(`idle_timeout_ms`, 75 seconds by default), which is longer than the 60 seconds
+that load balancers usually keep theirs. Once a request begins, its headers have
+the header time (`header_timeout_ms`, 10 seconds by default), and so does the
+first request of a connection. A shutdown
 closes idle connections at once. While `max_connections` connections are open, a
 connection that has been quiet for 50 milliseconds gives up its place, and a
 busy one does so after 64 requests, so kept connections do not lock other
