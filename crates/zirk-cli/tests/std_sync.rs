@@ -306,12 +306,32 @@ fn a_lock_gives_a_copy_of_the_text_it_protects() {
 
 #[test]
 fn the_text_a_lock_protects_does_not_leave_it() {
-    let source = "import { Mutex } from std.sync;\n\
-                  fn read(name: Mutex<String>): String {\n\
-                      return name.with((value: String): String => value);\n\
-                  }\n";
-    let output = zirk("check", "sync_mutex_text_leaves", Some(source));
-    let errors = String::from_utf8_lossy(&output.stderr);
-    assert!(errors.contains("error[E0485]"), "{errors}");
-    assert!(errors.contains("with `.clone()`"), "{errors}");
+    for (name, call, help) in [
+        (
+            "value",
+            "name.with((value: String): String => value)",
+            "with `.clone()`",
+        ),
+        (
+            "alone",
+            "name.with((value: String): String => \"{value}\")",
+            "E0485",
+        ),
+        (
+            "read",
+            "title.read((value: String): String => \"{value}\")",
+            "E0485",
+        ),
+    ] {
+        let source = format!(
+            "import {{ Mutex, RwLock }} from std.sync;\n\
+             fn read(name: Mutex<String>, title: RwLock<String>): String {{\n\
+                 return {call};\n\
+             }}\n"
+        );
+        let output = zirk("check", &format!("sync_text_leaves_{name}"), Some(&source));
+        let errors = String::from_utf8_lossy(&output.stderr);
+        assert!(errors.contains("error[E0485]"), "{errors}");
+        assert!(errors.contains(help), "{errors}");
+    }
 }

@@ -36320,6 +36320,9 @@ impl<'a> Checker<'a> {
                     !ty.nullable && (ty.base == Base::String || is_borrowed_scalar_value(*ty))
                 })
         };
+        let is_string = |part: &Expr| {
+            (self.expr_types.get(&part.span())).is_some_and(|ty| ty.base == Base::String)
+        };
         match expr {
             Expr::Call(call) => match &*call.callee {
                 Expr::Field(field) => {
@@ -36327,15 +36330,18 @@ impl<'a> Checker<'a> {
                         && !field.safe
                         && call.args.is_empty()
                         && is_text(&field.object)
-                        && (self.expr_types.get(&field.object.span()))
-                            .is_some_and(|ty| ty.base == Base::String)
+                        && is_string(&field.object)
                 }
                 _ => false,
             },
-            Expr::Interpolated(text) => text.parts.iter().all(|part| match part {
-                InterpolatedPart::Expr(part) => is_text(part),
-                _ => true,
-            }),
+            Expr::Interpolated(text) => match &text.parts[..] {
+                // `"{view}"` is the view itself: nothing is put together.
+                [InterpolatedPart::Expr(only)] => is_text(only) && !is_string(only),
+                parts => parts.iter().all(|part| match part {
+                    InterpolatedPart::Expr(part) => is_text(part),
+                    _ => true,
+                }),
+            },
             _ => false,
         }
     }
