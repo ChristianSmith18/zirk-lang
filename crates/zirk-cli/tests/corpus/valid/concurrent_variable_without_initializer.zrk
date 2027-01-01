@@ -1,0 +1,19 @@
+// A variable without an initializer is not a branch of the block.
+import { println } from std.io::stdout;
+
+fn load(value: Int32): Int32 {
+    return value * 2;
+}
+
+fn main(): Void {
+    concurrent {
+        mut total: Int32;
+        inmut first = load(1);
+        inmut second = load(first);
+        total = 3;
+        println("total", total);
+    }
+    println(first, second);
+}
+
+main();

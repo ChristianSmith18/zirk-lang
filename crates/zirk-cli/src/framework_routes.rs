@@ -524,6 +524,10 @@ impl Answer {
             for editor in editors.iter().filter(|_| creates) {
                 response = format!("{}.edit_response({response})", editor.name);
             }
+            // It can be another response, without the declared headers.
+            if creates && !editors.is_empty() {
+                response = success.with_headers(&response, false);
+            }
             format!("{target} {response};")
         };
         // The codec that writes `item`, when the class has one.

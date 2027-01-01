@@ -626,7 +626,8 @@ fn finish(
 }
 
 /// The resources that the application and then its packages name in
-/// `requires`, for the question of the start.
+/// `requires`, for the question of the start. What the application names is
+/// also for its direct dependencies that declare the capability.
 fn declared_permissions(
     roots: &crate::modules::ModuleRoots,
     project: Option<&crate::modules::ProjectContext>,
@@ -647,7 +648,7 @@ fn declared_permissions(
             }
         }
     }
-    let declared: Vec<_> = manifests
+    let mut declared: Vec<_> = manifests
         .iter()
         .flat_map(|(requester, manifest)| {
             manifest
@@ -658,16 +659,60 @@ fn declared_permissions(
                         requester: requester.clone(),
                         capability: capability.as_str().to_owned(),
                         resource: resource.clone(),
+                        shared: false,
                     })
                 })
         })
         .collect();
+    if let Some(project) = project {
+        let shared = shared_permissions(&project.manifest, &manifests[1..]);
+        declared.extend(shared);
+    }
     if declared.is_empty() {
         return Ok(None);
     }
     serde_json::to_string(&declared)
         .map(Some)
         .map_err(|error| error.to_string())
+}
+
+/// The resources that `application` names, for each of its direct dependencies
+/// that declares the capability and does not name the resource itself. A secret
+/// is never shared, and neither are native functions, which could read one.
+fn shared_permissions(
+    application: &crate::project::ProjectManifest,
+    packages: &[(String, crate::project::ProjectManifest)],
+) -> Vec<zirk_runtime_core::permission_grant::DeclaredPermission> {
+    use crate::project::Capability;
+
+    let direct =
+        |name: &str| (application.dependencies.values()).any(|dependency| dependency.name == name);
+    let mut shared = Vec::new();
+    for (capability, resources) in &application.resources {
+        if matches!(capability, Capability::SecretsRead | Capability::NativeCall) {
+            continue;
+        }
+        for (name, package) in packages {
+            if !direct(name) || !package.requires.contains(capability) {
+                continue;
+            }
+            let own = package.resources.get(capability);
+            shared.extend(
+                resources
+                    .iter()
+                    .filter(|resource| !own.is_some_and(|own| own.contains(*resource)))
+                    .map(
+                        |resource| zirk_runtime_core::permission_grant::DeclaredPermission {
+                            requester: name.clone(),
+                            capability: capability.as_str().to_owned(),
+                            resource: resource.clone(),
+                            shared: true,
+                        },
+                    ),
+            );
+        }
+    }
+    shared
 }
 
 /// The file name of the program of the project called `name`. A project can
@@ -2067,5 +2112,51 @@ mod signal_forwarding_tests {
         let output = helper.wait_with_output().expect("collect helper output");
         assert!(output.status.success(), "stderr: {:?}", output.stderr);
         assert!(remaining.contains("FINISHED"), "output: {remaining:?}");
+    }
+}
+
+#[cfg(test)]
+mod permission_tests {
+    use super::*;
+
+    /// Only a direct dependency that declares the capability shares what the
+    /// application names, and never a secret or native functions.
+    #[test]
+    fn the_application_shares_only_what_it_names_with_who_declares_it() {
+        let manifest = |name: &str, kind: &str, rest: &str| {
+            crate::project::parse_manifest(&format!(
+                "project {{ name: \"{name}\"; version: \"0.1.0\"; type: {kind}; }}\n{rest}"
+            ))
+            .unwrap()
+        };
+        let application = manifest(
+            "shop",
+            "application",
+            "dependencies { web: { from: \"path:../web\"; } log: { from: \"path:../log\"; } }\n\
+             requires { network.listen: \"127.0.0.1:3000\"; environment.read: \"PORT\"; \
+             environment.read: \"HOST\"; secrets.read: \"KEY\"; native.call: \"native functions\"; \
+             filesystem.read; }",
+        );
+        let every = "requires { network.listen; environment.read: \"HOST\"; secrets.read; \
+                     native.call; filesystem.read; network.connect; }";
+        let packages = [
+            ("deep".to_owned(), manifest("deep", "package", every)),
+            ("log".to_owned(), manifest("log", "package", "")),
+            ("web".to_owned(), manifest("web", "package", every)),
+        ];
+        let shared = shared_permissions(&application, &packages)
+            .into_iter()
+            .map(|item| {
+                assert!(item.shared);
+                format!("{} {} {}", item.requester, item.capability, item.resource)
+            })
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(
+            shared.into_iter().collect::<Vec<_>>(),
+            [
+                "web environment.read PORT",
+                "web network.listen 127.0.0.1:3000"
+            ]
+        );
     }
 }

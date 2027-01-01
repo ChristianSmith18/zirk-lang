@@ -1374,6 +1374,102 @@ pub fn revoke_in(start: &Path, security_directory: &Path) -> Result<(), Approval
     Ok(())
 }
 
+/// Removes only the approvals of `name`: the project itself or one of its
+/// packages.
+pub fn revoke_only(start: &Path, name: &str) -> Result<(), ApprovalError> {
+    revoke_only_in(start, name, &data_root()?)
+}
+
+/// Like [`revoke_only`], from an explicit security directory.
+pub fn revoke_only_in(
+    start: &Path,
+    name: &str,
+    security_directory: &Path,
+) -> Result<(), ApprovalError> {
+    let context = context(start)?;
+    let is_package = (context.requirement_tree.iter()).any(|node| node.name == name);
+    if !is_package && name != context.project_name {
+        return Err(ApprovalError(format!(
+            "`{}` is not `{}` or one of its packages",
+            escape_display(name),
+            escape_display(&context.project_name)
+        )));
+    }
+    let requester = if is_package {
+        name
+    } else {
+        APPLICATION_REQUESTER
+    };
+    let nothing = || {
+        println!(
+            "No saved permission approval exists for {}.",
+            escape_display(name)
+        );
+        Ok(())
+    };
+    let _lock = match private_storage::lock(security_directory) {
+        Ok(lock) => lock,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return nothing(),
+        Err(error) => {
+            return Err(ApprovalError(format!(
+                "could not lock the permission approvals: {error}"
+            )));
+        }
+    };
+    let mut scopes = match load_consent_state(&context, security_directory)? {
+        ConsentState::Current(scopes) => *scopes,
+        ConsentState::Missing => return nothing(),
+        ConsentState::Stale => {
+            return Err(ApprovalError(
+                "the saved approval is for another version of the project; revoke the whole project"
+                    .into(),
+            ));
+        }
+    };
+    let revoked = scope_entries(&scopes)
+        .into_iter()
+        .filter(|entry| entry.requester == requester)
+        .collect::<Vec<_>>();
+    if revoked.is_empty() {
+        return nothing();
+    }
+    scopes.requesters.remove(requester);
+    (scopes.filesystem_operations).retain(|scope| scope.requester != requester);
+    let key_path = security_directory.join("permissions.key");
+    let encoded = SignedPermissionGrant::sign(
+        context.project_id.clone(),
+        context.manifest_digest.clone(),
+        scopes,
+        &read_secure_key(&key_path)?,
+    )
+    .and_then(|signed| signed.encode())
+    .map_err(|error| ApprovalError(format!("could not sign the approvals: {error:?}")))?;
+    let path = grant_path(&key_path, &context.project_id);
+    let temporary = path.with_extension(format!("{}.tmp", std::process::id()));
+    private_storage::write(&temporary, encoded.as_bytes())
+        .and_then(|()| std::fs::rename(&temporary, &path))
+        .map_err(|error| {
+            let _ = std::fs::remove_file(&temporary);
+            ApprovalError(format!("could not revoke permission approval: {error}"))
+        })?;
+    let actor = current_user();
+    for entry in revoked {
+        if let Err(error) = append_history_event(
+            security_directory,
+            &context,
+            PermissionHistoryAction::Revoked,
+            &entry.capability,
+            &entry.resource,
+            &requester_label(&context.project_name, &entry.requester),
+            &actor,
+        ) {
+            eprintln!("warning: approval was revoked but history was not updated: {error}");
+        }
+    }
+    println!("Permission approval revoked for {}.", escape_display(name));
+    Ok(())
+}
+
 /// Returns the exact signed approval token for a project. Missing approval is
 /// deliberately `None`, which leaves all runtime operations fail-closed.
 pub fn verified_token(start: &Path) -> Result<Option<String>, ApprovalError> {

@@ -21,7 +21,8 @@ paths, and currently saved exact resources. `diff` compares the requirement
 tree with signed consent. `history` verifies signed approval/revocation events
 and shows requester, resource, actor, and timestamp. `revoke` removes the
 project's approval record; a later operation must request or receive consent
-again. `zirk permissions approve` no longer creates a project-wide grant; it
+again. With `--only <name>` it removes only the approvals of one package, or the
+ones of the application when it is the name of the project. `zirk permissions approve` no longer creates a project-wide grant; it
 reports that consent is requested for the exact resource when code reaches the
 operation.
 

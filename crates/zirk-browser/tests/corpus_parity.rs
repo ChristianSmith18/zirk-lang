@@ -62,6 +62,7 @@ const EXCLUDED: &[(&str, &str)] = &[
     ),
     ("concurrent_dropped_handles", "type Atomic"),
     ("concurrent_fanout", "job handles"),
+    ("concurrent_variable_without_initializer", "job handles"),
     ("generics_lifted_bodies", "job handles"),
     ("concurrent_each_caller_cancel_joins", "type Job"),
     (
