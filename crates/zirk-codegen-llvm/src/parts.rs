@@ -106,6 +106,9 @@ pub struct Object {
     pub path: PathBuf,
     /// Whether this build wrote it. Otherwise it is from one before.
     pub written: bool,
+    /// Whether it has the types, the globals and the entry of the program,
+    /// and not functions.
+    pub shared: bool,
 }
 
 /// [`Uses`], without the places of this build.
@@ -242,9 +245,10 @@ impl Parts {
             .into_iter()
             .zip(shares.iter().zip(&contents))
             .filter(|(_, (planned, _))| !planned.is_empty())
-            .map(|(path, (_, content))| Object {
+            .map(|(path, (planned, content))| Object {
                 path,
                 written: content.is_some(),
+                shared: planned.types.is_some(),
             })
             .collect())
     }

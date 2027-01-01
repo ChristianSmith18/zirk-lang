@@ -6,6 +6,7 @@
 //! fraction of a millisecond, and it works the same however an editor saves.
 
 use std::collections::BTreeMap;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -18,6 +19,7 @@ use zirk_diagnostics::{Color, DiagnosticSink, SourceFile};
 use zirk_runtime_core::display::escape_display;
 
 use crate::project::{self, Capability, ProjectManifest};
+use crate::replace::{self, Channel, Running};
 use crate::reuse::Input;
 use crate::{approvals, driver, frontend, loaded};
 
@@ -82,14 +84,31 @@ pub fn run(path: &Path, output_dir: &Path, json: bool, color: Color) -> i32 {
             continue;
         }
         if built {
-            let command = match (&library, &compilation.executable) {
-                (Some(library), _) => load_command(library, &compilation.objects, path, json),
-                (None, Some(executable)) => launch_command(executable, path, json),
-                (None, None) => Err("the build left no program".to_owned()),
-            };
+            let launch = Launch::now(path, json);
+            match program.replace(&launch, &compilation) {
+                Some(Ok(())) => {
+                    let took = start.elapsed().as_secs_f64();
+                    let file = changed.as_deref().map_or_else(String::new, shown);
+                    say(&format!(
+                        "{file} changed, applied without restarting in {took:.2} s"
+                    ));
+                    match files.wait(&mut program, &interruptions, &terminal) {
+                        Some(file) => changed = Some(file),
+                        None => return end(program, &interruptions, &terminal),
+                    }
+                    continue;
+                }
+                Some(Err(reason)) => say(&format!("restarting: {reason}")),
+                None => {}
+            }
             program.end(&interruptions, &terminal);
-            match command.and_then(|mut command| command.spawn().map_err(|e| e.to_string())) {
-                Ok(child) => {
+            let started = launch.and_then(|launch| match (&library, &compilation.executable) {
+                (Some(library), _) => program.load(library, compilation, launch),
+                (None, Some(executable)) => program.start(launch.command(executable)),
+                (None, None) => Err("the build left no program".to_owned()),
+            });
+            match started {
+                Ok(()) => {
                     let took = start.elapsed().as_secs_f64();
                     match &changed {
                         Some(file) => {
@@ -97,7 +116,6 @@ pub fn run(path: &Path, output_dir: &Path, json: bool, color: Color) -> i32 {
                         }
                         None => say(&format!("ready in {took:.2} s, watching for changes")),
                     }
-                    program.child = Some(child);
                 }
                 Err(error) => say(&format!("could not start the program: {error}")),
             }
@@ -132,44 +150,109 @@ fn shown(path: &Path) -> String {
     escape_display(&relative.unwrap_or(path).display().to_string()).into_owned()
 }
 
-/// `executable` with the permissions the program at `path` has now, as
-/// `zirk run` starts it.
-fn launch_command(executable: &Path, path: &Path, json: bool) -> Result<Command, String> {
-    let grant = approvals::runtime_token_for_path(path).map_err(|error| error.to_string())?;
-    let environment =
-        approvals::runtime_environment_for_path(path).map_err(|error| error.to_string())?;
-    let mut command = driver::runtime_command(executable, grant.as_deref(), environment.as_ref());
-    if json {
-        command.env("ZIRK_RUNTIME_DIAGNOSTIC_JSON", "1");
-    }
-    Ok(command)
+/// The permissions a program starts with, as `zirk run` gives them.
+#[derive(PartialEq)]
+struct Launch {
+    grant: Option<String>,
+    environment: Option<BTreeMap<String, String>>,
+    json: bool,
 }
 
-fn load_command(
-    library: &Path,
-    objects: &[driver::Object],
-    path: &Path,
-    json: bool,
-) -> Result<Command, String> {
-    let compiler = std::env::current_exe().map_err(|error| error.to_string())?;
-    let mut command = launch_command(&compiler, path, json)?;
-    let name = objects
-        .first()
-        .map(|object| object.path.with_extension("").with_extension(""))
-        .unwrap_or_default();
-    command
-        .arg0(name)
-        .args(loaded::arguments(library, objects).map_err(|error| error.to_string())?);
-    Ok(command)
+impl Launch {
+    /// The ones that the program at `path` has now.
+    fn now(path: &Path, json: bool) -> Result<Self, String> {
+        let grant = approvals::runtime_token_for_path(path).map_err(|error| error.to_string())?;
+        let environment =
+            approvals::runtime_environment_for_path(path).map_err(|error| error.to_string())?;
+        Ok(Self {
+            grant,
+            environment,
+            json,
+        })
+    }
+
+    fn command(&self, executable: &Path) -> Command {
+        let (grant, environment) = (self.grant.as_deref(), self.environment.as_ref());
+        let mut command = driver::runtime_command(executable, grant, environment);
+        if self.json {
+            command.env("ZIRK_RUNTIME_DIAGNOSTIC_JSON", "1");
+        }
+        command
+    }
 }
 
 /// The program that is running, if any.
 #[derive(Default)]
 struct Program {
     child: Option<Child>,
+    /// What changes it while it runs, if it was loaded.
+    loaded: Option<Loaded>,
+}
+
+struct Loaded {
+    launch: Launch,
+    running: Running,
+    channel: Channel,
 }
 
 impl Program {
+    fn start(&mut self, mut command: Command) -> Result<(), String> {
+        self.child = Some(command.spawn().map_err(|error| error.to_string())?);
+        Ok(())
+    }
+
+    fn load(
+        &mut self,
+        library: &Path,
+        compilation: driver::Compilation,
+        launch: Launch,
+    ) -> Result<(), String> {
+        let failed = |error: std::io::Error| error.to_string();
+        let objects = &compilation.objects;
+        let (channel, its) = Channel::new().map_err(failed)?;
+        let compiler = std::env::current_exe().map_err(failed)?;
+        let mut command = launch.command(&compiler);
+        let name = objects
+            .first()
+            .map(|object| object.path.with_extension("").with_extension(""))
+            .unwrap_or_default();
+        command
+            .arg0(name)
+            .args(loaded::arguments(library, its.as_raw_fd(), objects).map_err(failed)?);
+        replace::hand_over(&mut command, &its);
+        self.start(command)?;
+        self.loaded = Some(Loaded {
+            launch,
+            running: Running::new(compilation.code, objects),
+            channel,
+        });
+        Ok(())
+    }
+
+    /// Puts the change in the program that is running. The error says why it
+    /// has to start again. `None` when there is nothing to change.
+    fn replace(
+        &mut self,
+        launch: &Result<Launch, String>,
+        compilation: &driver::Compilation,
+    ) -> Option<Result<(), String>> {
+        if !matches!(self.child.as_mut()?.try_wait(), Ok(None)) {
+            return None;
+        }
+        let loaded = (self.loaded.as_mut()).filter(|loaded| loaded.running.is_a_server())?;
+        let objects = &compilation.objects;
+        let applied = if launch.as_ref() != Ok(&loaded.launch) {
+            Err("its permissions changed".into())
+        } else {
+            (loaded.running.update(&compilation.code, objects))
+                .and_then(|update| loaded.channel.apply(&update))
+        };
+        if applied.is_ok() {
+            loaded.running.has(compilation.code.clone(), objects);
+        }
+        Some(applied)
+    }
+
     /// Notices a program that ended by itself.
     fn check(&mut self, terminal: &Terminal) {
         let Some(child) = &mut self.child else { return };
@@ -188,6 +271,7 @@ impl Program {
     /// Asks the program to end, and ends it if it does not or if the user
     /// insists.
     fn end(&mut self, interruptions: &Interruptions, terminal: &Terminal) {
+        self.loaded = None;
         let Some(mut child) = self.child.take() else {
             return;
         };
