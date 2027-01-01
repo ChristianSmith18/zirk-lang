@@ -266,10 +266,13 @@ fn a_body_announced_over_the_limit_is_refused_without_waiting_for_it() {
     };
     // The peer sends a part that fits, and then nothing.
     let head = b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 9000\r\n\r\nabcd".to_vec();
-    let started = std::time::Instant::now();
-    let (response, seen) = answer(limits, head);
-    assert_eq!((status(&response), seen.len()), ("413", 0), "{response}");
-    assert!(started.elapsed() < Duration::from_secs(4));
+    let handler = |_| simple_response(200, b"handled");
+    let (_, (response, took)) = serve(false, limits, handler, move |address| {
+        let started = std::time::Instant::now();
+        (exchange(address, &head), started.elapsed())
+    });
+    assert_eq!(status(&response), "413", "{response}");
+    assert!(took < Duration::from_secs(4), "{took:?}");
 }
 
 #[test]
