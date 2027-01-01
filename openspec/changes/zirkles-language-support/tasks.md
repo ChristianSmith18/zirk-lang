@@ -79,3 +79,10 @@
 - [x] 12.1 Give every target its own decorators in `target.decorators`, without reading the ones of its members.
 - [x] 12.2 Move a triple-quoted text with its opening delimiter when formatting.
 - [x] 12.3 Run the full suite and `openspec validate --strict`.
+
+## 13. What using the framework found
+
+- [ ] 13.1 Let a class named like something the language provides hide it only in the files that can name the class; verify `App`, `Concurrent` and `Parallel`.
+- [ ] 13.2 Forward SIGTERM and SIGHUP from `zirk run` to the program, and end with its status.
+- [ ] 13.3 Protect from threads only what a function value receives; verify a route with `.parallel` beside a service that keeps state.
+- [ ] 13.4 Run the full suite and `openspec validate --strict`.
