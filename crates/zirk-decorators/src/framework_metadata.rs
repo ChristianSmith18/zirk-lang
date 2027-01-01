@@ -96,24 +96,6 @@ pub fn framework_metadata_record_schema(
             ("scope", "String"),
             ("dependencies", "Array<String>"),
         ],
-        "PersistenceDescriptor" => &[
-            ("entity", "String"),
-            ("table", "String"),
-            ("fields", "List<PersistenceFieldDescriptor>"),
-            ("constraints", "List<PersistenceConstraintDescriptor>"),
-        ],
-        "PersistenceFieldDescriptor" => &[
-            ("field", "String"),
-            ("column", "String"),
-            ("codec", "String"),
-            ("key", "Boolean"),
-            ("relation", "String"),
-        ],
-        "PersistenceConstraintDescriptor" => &[
-            ("name", "String"),
-            ("kind", "String"),
-            ("fields", "Array<String>"),
-        ],
         _ => return None,
     })
 }
@@ -128,7 +110,6 @@ pub fn framework_metadata_schema_record_type(schema: &str) -> Option<&'static st
         "route_document" => Some("RouteDocumentDescriptor"),
         "route_group" => Some("RouteGroupDescriptor"),
         "provider" => Some("ProviderDescriptor"),
-        "persistence" => Some("PersistenceDescriptor"),
         _ => None,
     }
 }
@@ -152,7 +133,6 @@ pub enum FrameworkDescriptor {
     Route(RouteDescriptor),
     RouteParameter(RouteParameterDescriptor),
     Provider(ProviderDescriptor),
-    Persistence(PersistenceDescriptor),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -954,41 +934,6 @@ fn provider_order_key(provider: &ProviderDescriptor) -> (String, String, String,
     )
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PersistenceDescriptor {
-    pub entity: DeclarationReference,
-    pub table: String,
-    pub fields: Vec<PersistenceField>,
-    pub constraints: Vec<PersistenceConstraint>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PersistenceField {
-    pub field: String,
-    pub column: String,
-    pub codec: String,
-    pub key: bool,
-    pub relation: Option<DeclarationReference>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PersistenceConstraint {
-    pub name: String,
-    pub kind: PersistenceConstraintKind,
-    pub fields: Vec<String>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PersistenceConstraintKind {
-    NotNull,
-    Unique,
-    Index,
-}
-
 impl FrameworkMetadata {
     /// Validate the version and the invariants that are independent of a
     /// checked program's declaration/type environment.
@@ -1118,58 +1063,6 @@ impl FrameworkMetadata {
                         return Err(MetadataError::InvalidValue(
                             "provider dependency positions must be unique",
                         ));
-                    }
-                }
-            }
-            FrameworkDescriptor::Persistence(mapping) => {
-                validate_identity(&mapping.entity)?;
-                require_non_empty("persistence table", &mapping.table)?;
-                if mapping.fields.is_empty() {
-                    return Err(MetadataError::InvalidValue(
-                        "persistence mapping must contain at least one field",
-                    ));
-                }
-                let mut columns = std::collections::HashSet::new();
-                let mut field_names = std::collections::HashSet::new();
-                for field in &mapping.fields {
-                    require_non_empty("persistence field", &field.field)?;
-                    require_non_empty("persistence column", &field.column)?;
-                    require_non_empty("persistence codec", &field.codec)?;
-                    if !columns.insert(&field.column) {
-                        return Err(MetadataError::InvalidValue(
-                            "persistence columns must be unique",
-                        ));
-                    }
-                    if !field_names.insert(&field.field) {
-                        return Err(MetadataError::InvalidValue(
-                            "persistence fields must be unique",
-                        ));
-                    }
-                    if let Some(relation) = &field.relation {
-                        validate_identity(relation)?;
-                    }
-                }
-                let mut constraint_names = std::collections::HashSet::new();
-                for constraint in &mapping.constraints {
-                    require_non_empty("persistence constraint name", &constraint.name)?;
-                    if constraint.fields.is_empty() {
-                        return Err(MetadataError::InvalidValue(
-                            "persistence constraints must reference at least one field",
-                        ));
-                    }
-                    if !constraint_names.insert(&constraint.name) {
-                        return Err(MetadataError::InvalidValue(
-                            "persistence constraint names must be unique",
-                        ));
-                    }
-                    let mut referenced = std::collections::HashSet::new();
-                    for field in &constraint.fields {
-                        require_non_empty("persistence constraint field", field)?;
-                        if !field_names.contains(field) || !referenced.insert(field) {
-                            return Err(MetadataError::InvalidValue(
-                                "persistence constraint fields must be mapped and unique",
-                            ));
-                        }
                     }
                 }
             }
@@ -1391,22 +1284,6 @@ mod tests {
                     parameter: reference("clock"),
                     token: ProviderToken::new("Clock").unwrap(),
                     qualifier: None,
-                }],
-            }),
-            FrameworkDescriptor::Persistence(PersistenceDescriptor {
-                entity: identity(),
-                table: "items".into(),
-                fields: vec![PersistenceField {
-                    field: "id".into(),
-                    column: "item_id".into(),
-                    codec: "int32".into(),
-                    key: true,
-                    relation: None,
-                }],
-                constraints: vec![PersistenceConstraint {
-                    name: "item_id_unique".into(),
-                    kind: PersistenceConstraintKind::Unique,
-                    fields: vec!["id".into()],
                 }],
             }),
             FrameworkDescriptor::RouteParameter(RouteParameterDescriptor {

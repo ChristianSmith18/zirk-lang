@@ -54,7 +54,6 @@ fn dispatch(args: &[String]) -> i32 {
         Some("info") => zirk_cli::query::info(&args[1..]),
         Some("api") => zirk_cli::query::api(&args[1..]),
         Some("format") => format(&args[1..]),
-        Some("migrate") => migrate(&args[1..]),
         Some("init") => init(&args[1..]),
         Some("install") if args.len() == 1 => install(false),
         Some("update") if args.len() == 1 => install(true),
@@ -309,103 +308,6 @@ fn format(args: &[String]) -> i32 {
         }
     }
     i32::from(failed || drift)
-}
-
-fn migrate(args: &[String]) -> i32 {
-    let apply = args.iter().any(|arg| arg == "--apply");
-    let check = args.iter().any(|arg| arg == "--check");
-    let paths: Vec<_> = args.iter().filter(|arg| !arg.starts_with("--")).collect();
-    if (apply && check)
-        || paths.len() > 1
-        || args
-            .iter()
-            .any(|arg| arg.starts_with("--") && arg != "--apply" && arg != "--check")
-    {
-        return fail(
-            codes::INVALID_USAGE,
-            "invalid `zirk migrate` arguments",
-            "migration accepts one manifest path and either `--check` or `--apply`",
-            Some("run `zirk migrate --check [project-or-.zkinit]` before `zirk migrate --apply`"),
-        );
-    }
-
-    let provided = paths
-        .first()
-        .map(|value| std::path::Path::new(value.as_str()));
-    let manifest = match provided {
-        Some(path) if path.is_dir() => path.join(".zkinit"),
-        Some(path) => path.to_path_buf(),
-        None => std::path::PathBuf::from(".zkinit"),
-    };
-    match zirk_cli::project::migrate_manifest_file(&manifest, apply) {
-        Ok((original, _converted)) if apply => {
-            println!("Migrated {}", manifest.display());
-            println!("Recoverable original: {}.pre-migrate", manifest.display());
-            if legacy_entry_defines_main(&manifest, &original) {
-                println!(
-                    "Source note: the legacy entry defines `fn main`; migration did not rewrite or invoke it. Review the new top-level entry behavior separately."
-                );
-            }
-            0
-        }
-        Ok((original, converted)) => {
-            print_manifest_diff(&original, &converted);
-            println!(
-                "Preview only. Run `zirk migrate --apply {}` to write this conversion.",
-                manifest.display()
-            );
-            if legacy_entry_defines_main(&manifest, &original) {
-                println!(
-                    "Source note: the legacy entry defines `fn main`; migration will not rewrite or invoke it."
-                );
-            }
-            0
-        }
-        Err(error) => fail(
-            codes::INVALID_USAGE,
-            "could not migrate `.zkinit`",
-            &error.to_string(),
-            Some("run `zirk migrate --check` and resolve the reported legacy fields"),
-        ),
-    }
-}
-
-fn print_manifest_diff(original: &str, converted: &str) {
-    println!("--- .zkinit (legacy)");
-    println!("+++ .zkinit (canonical preview)");
-    for line in original.lines() {
-        println!("-{line}");
-    }
-    for line in converted.lines() {
-        println!("+{line}");
-    }
-}
-
-fn legacy_entry_defines_main(manifest_path: &std::path::Path, source: &str) -> bool {
-    let Some(parent) = manifest_path.parent() else {
-        return false;
-    };
-    let Ok(manifest) = zirk_cli::project::parse_legacy_manifest(source) else {
-        return false;
-    };
-    if manifest.kind != zirk_cli::project::ProjectKind::Application {
-        return false;
-    }
-    let Ok(entry) = std::fs::read_to_string(parent.join(manifest.entry)) else {
-        return false;
-    };
-    let entry_path = manifest_path
-        .parent()
-        .unwrap_or_else(|| std::path::Path::new("."))
-        .join("<legacy-entry>");
-    let source_file = zirk_diagnostics::SourceFile::new(entry_path.to_string_lossy(), &entry);
-    let mut sink = zirk_diagnostics::DiagnosticSink::new();
-    let tokens = zirk_lexer::tokenize(&source_file, &mut sink);
-    let program = zirk_parser::parse(&source_file, &tokens, &mut sink);
-    program
-        .functions
-        .iter()
-        .any(|function| function.name.name == "main")
 }
 
 fn init(args: &[String]) -> i32 {
@@ -1133,7 +1035,7 @@ fn compile(args: &[String], action: Action) -> i32 {
                     codes::INVALID_PROJECT,
                     "could not read the project manifest",
                     &error.to_string(),
-                    Some("repair `.zkinit` or run `zirk migrate --check`"),
+                    Some("repair `.zkinit`"),
                 );
             }
         };
@@ -1758,9 +1660,6 @@ fn help_text() -> String {
     line!("  doc [project]      write the API page to build/doc (--all, --out)");
     line!("  openapi [project-or-source] [--output FILE]  emit checked route API metadata");
     line!("  format [--check] [--diff] <target>...  canonicalize Zirk source files");
-    line!(
-        "  migrate --check|--apply [project-or-.zkinit]  preview or apply legacy manifest migration"
-    );
     line!("  init [-y]          create a canonical `.zkinit` manifest");
     line!("  install            resolve dependencies and write `zirk.lock`");
     line!("  update             refresh locked dependency selections");
@@ -1824,7 +1723,6 @@ fn list_targets() {
 
 #[cfg(test)]
 mod tests {
-    use super::dispatch;
 
     #[cfg(feature = "backend")]
     #[test]
@@ -1842,30 +1740,5 @@ mod tests {
             super::select_build_targets(None, &[], "x86_64-macos").unwrap(),
             ["x86_64-macos"]
         );
-    }
-
-    #[test]
-    fn migrate_check_and_apply_have_explicit_write_boundary() {
-        let root = std::env::temp_dir().join(format!("zirk-cli-migrate-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).unwrap();
-        let manifest = root.join(".zkinit");
-        let legacy = "project \"cli.migrate\"\nkind application\n";
-        std::fs::write(&manifest, legacy).unwrap();
-        let path = manifest.to_string_lossy().to_string();
-
-        assert_eq!(
-            dispatch(&["migrate".into(), "--check".into(), path.clone()]),
-            0
-        );
-        assert_eq!(std::fs::read_to_string(&manifest).unwrap(), legacy);
-        assert_eq!(dispatch(&["migrate".into(), "--apply".into(), path]), 0);
-        let converted = std::fs::read_to_string(&manifest).unwrap();
-        assert!(converted.contains("type: application"));
-        assert_eq!(
-            std::fs::read_to_string(root.join(".zkinit.pre-migrate")).unwrap(),
-            legacy
-        );
-        std::fs::remove_dir_all(root).unwrap();
     }
 }

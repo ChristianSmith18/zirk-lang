@@ -26443,6 +26443,27 @@ impl<'a> FunctionLowering<'a> {
         self.emit(InstKind::Binary { op, left, right }, result_type, span)
     }
 
+    /// Whether the last instruction gave `value` as the length of a collection,
+    /// which is never more than an `Int64` holds.
+    fn is_length(&self, value: Operand) -> bool {
+        let last = (self.blocks.iter())
+            .find(|block| block.id == self.current)
+            .and_then(|block| block.instructions.last());
+        last.is_some_and(|instruction| {
+            instruction.result == Some(value.0)
+                && instruction.ty == IrType::Int(IntWidth::U64)
+                && matches!(
+                    instruction.kind,
+                    InstKind::ArrayLength(_)
+                        | InstKind::ListLength(_)
+                        | InstKind::DequeLength(_)
+                        | InstKind::PriorityQueueLength(_)
+                        | InstKind::MapLength(_)
+                        | InstKind::SetLength(_)
+                )
+        })
+    }
+
     /// Converts an integer to a type that may not hold it, and throws
     /// `ArithmeticOverflowError` when it does not. Only the bounds that `from`
     /// can pass are compared.
@@ -26463,7 +26484,8 @@ impl<'a> FunctionLowering<'a> {
             (from_min < to_min).then_some((BinaryOp::Lt, to_min)),
             (magnitude(from) > magnitude(to)).then_some((BinaryOp::Gt, to_max)),
         ];
-        let fits = literal.is_some_and(|value| (to_min..=to_max).contains(&value));
+        let fits = literal.is_some_and(|value| (to_min..=to_max).contains(&value))
+            || (magnitude(to) >= 63 && self.is_length(value));
         if fits || bounds == [None, None] {
             return self.emit(InstKind::IntCast(value), to_ty, span);
         }
