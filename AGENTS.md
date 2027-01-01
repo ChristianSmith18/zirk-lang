@@ -16,6 +16,10 @@
   ./scripts/check-quick.py [BASE]`, which stops at the first failure. For each
   group of changes, and always before calling it done: the full suite
   (`./scripts/check-local.sh`). The quick stage never replaces it.
+- `./scripts/run-tests.py [PACKAGE...]` runs the tests as the full suite does:
+  several processes at once, as many as the processors and the free memory
+  allow. Do not fix a number. A test that fails only next to others is corrected;
+  if it has to run alone, it goes into `ALONE` in that script, with the reason.
 - VS Code extension: after editing `editors/vscode/*`, copy to
   `~/.devin/extensions/christiansmith.zirk-lang-0.4.2/` and validate the
   JSON/JS.
