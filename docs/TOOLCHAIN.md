@@ -68,6 +68,8 @@ sudo apt-get install -y llvm-20-dev libpolly-20-dev lld-20
 export LLVM_SYS_201_PREFIX=/usr/lib/llvm-20
 ```
 
+That is to build the compiler. To build Zirk programs, an installed `zirk` only needs `clang` or `gcc`, and uses the first of them that it finds.
+
 On other distros, the package you need is the one that contains `llvm-config` **and** the `.a` files (usually `llvm-devel` or `llvm-static`), not just the clang binaries.
 
 ## Windows
