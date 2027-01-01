@@ -14,10 +14,15 @@
 #### Scenario: Another file
 - **WHEN** the file was copied or changed by something else than `zirk build`
 - **THEN** the approval does not count for it
+- **AND** approving it asks a person again, also when it carries the same list
+
+#### Scenario: The manifest names less
+- **WHEN** a resource is taken out of the manifest and the program is built again
+- **THEN** the program does not have that resource, whatever was approved before
 
 #### Scenario: A package changed
 - **WHEN** the code of one package changed and the program is approved again
-- **THEN** the question names that package and lists only what is for it
+- **THEN** the question names that package, asks for what is for it, and lists apart what stays approved
 
 #### Scenario: Without a terminal
 - **WHEN** `approve` runs without a terminal
@@ -47,4 +52,8 @@ On Linux, a program without a saved approval SHALL read `/etc/zirk/permissions`.
 
 #### Scenario: What is always closed
 - **WHEN** everything is allowed and the program opens the directory of the approvals
+- **THEN** it is denied
+
+#### Scenario: The credentials of a cloud machine
+- **WHEN** a program connects to `169.254.169.254`, with any approval or with everything allowed
 - **THEN** it is denied
