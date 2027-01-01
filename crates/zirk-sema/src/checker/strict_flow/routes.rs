@@ -255,22 +255,53 @@ impl Walk<'_, '_> {
         });
     }
 
+    /// `body` and every known body it may run. A call of an unknown one is an
+    /// obstacle where it is made.
+    fn known_reachable(&self, body: Body) -> Vec<Body> {
+        let mut found = vec![body];
+        let mut seen: HashSet<Body> = found.iter().copied().collect();
+        let mut next = 0;
+        while next < found.len() {
+            for &callee in self.flow.calls.get(&found[next]).into_iter().flatten() {
+                if callee.is_some() && seen.insert(callee) {
+                    found.push(callee);
+                }
+            }
+            next += 1;
+        }
+        found
+    }
+
+    /// The values the bodies of a route share with whatever is outside it.
+    fn shared_by_route(&self, route: Body, bodies: &[Body]) -> Captured {
+        let reached: HashSet<Body> = bodies.iter().copied().collect();
+        self.captures(bodies)
+            .into_iter()
+            .filter(|(node, _)| {
+                // Its own variables, and those of a function it calls, which
+                // each call makes anew.
+                !self.flow.declared_by.get(node).is_some_and(|&declared| {
+                    self.written_inside(declared, route)
+                        || (reached.contains(&declared)
+                            && declared.is_some()
+                            && !self.written_inside(route, declared))
+                })
+            })
+            .collect()
+    }
+
     /// Marks what each route shares. Calls carry the marks to the caller's
     /// values in the next round.
     pub(super) fn mark_routes(&mut self) {
-        let mut runs = Runs::of(&self.flow);
+        let mut marks = Vec::new();
         for route in self.flow.routes.iter().filter(|route| route.body.is_some()) {
-            // A call of an unknown body is an obstacle where it is made.
-            let bodies = runs.from(route.body, false);
-            let mut mark = Routes::default();
-            mark.add(route.id);
-            for &body in &bodies {
-                for &(node, declared) in &runs.uses[body as usize] {
-                    if !runs.is_own(declared, route.body) {
-                        self.graph.share_with_routes(node, &mark);
-                    }
-                }
+            let bodies = self.known_reachable(route.body);
+            for (node, _) in self.shared_by_route(route.body, &bodies) {
+                marks.push((node, route.id));
             }
+        }
+        for (node, route) in marks {
+            self.graph.share_with_route(node, route);
         }
     }
 
@@ -278,9 +309,7 @@ impl Walk<'_, '_> {
         let program_side =
             |walk: &Self, at: Span| (!walk.graph.library.contains(&at.file)).then_some(at);
         let mut answers = Vec::new();
-        let flow = std::mem::take(&mut self.flow);
-        let mut runs = Runs::of(&flow);
-        for route in &flow.routes {
+        for route in std::mem::take(&mut self.flow.routes) {
             let mut obstacles: Vec<RouteObstacle> = Vec::new();
             if route.body.is_none() {
                 obstacles.push(RouteObstacle {
@@ -288,18 +317,9 @@ impl Walk<'_, '_> {
                     reason: "its function is a value the compiler cannot follow".to_owned(),
                 });
             } else {
-                let found = runs.from(route.body, false);
-                let bodies = runs.named(&found);
-                // What it shares with whatever is outside it.
-                let shared = found
-                    .iter()
-                    .map(|&body| (&runs.uses[body as usize], runs.bodies[body as usize]))
-                    .flat_map(|(uses, body)| uses.iter().zip(&flow.uses[&body]))
-                    .filter(|((_, declared), _)| !runs.is_own(*declared, route.body))
-                    .map(|(_, named)| named.clone())
-                    .collect();
+                let bodies = self.known_reachable(route.body);
                 for body in &bodies {
-                    for (at, reason) in flow.obstacles.get(body).into_iter().flatten() {
+                    for (at, reason) in self.flow.obstacles.get(body).into_iter().flatten() {
                         obstacles.push(RouteObstacle {
                             at: program_side(self, *at),
                             reason: reason.clone(),
@@ -315,7 +335,7 @@ impl Walk<'_, '_> {
                         });
                     }
                 }
-                self.shared_writes(route, &flow, &bodies, shared, &mut obstacles);
+                self.shared_writes(&route, &bodies, &mut obstacles);
             }
             // Those with a place in the program first, in reading order.
             obstacles.sort_by_key(|obstacle| {
@@ -325,12 +345,11 @@ impl Walk<'_, '_> {
             obstacles.dedup();
             answers.push(HttpRoute {
                 at: route.at,
-                label: route.label.clone(),
+                label: route.label,
                 handler: route.handler,
                 obstacles,
             });
         }
-        self.flow = flow;
         answers.sort_by_key(|route| self.checker.places.order(route.at));
         answers
     }
@@ -340,13 +359,11 @@ impl Walk<'_, '_> {
     fn shared_writes(
         &mut self,
         route: &RouteSite,
-        flow: &Flow,
         bodies: &[Body],
-        shared: Captured,
         obstacles: &mut Vec<RouteObstacle>,
     ) {
         let mut names: HashMap<usize, Arc<str>> = HashMap::new();
-        for (node, name) in shared {
+        for (node, name) in self.shared_by_route(route.body, bodies) {
             let inner = self.graph.inner(node);
             for class in [self.graph.find(node), self.graph.find(inner)] {
                 names.entry(class).or_insert_with(|| name.clone());
@@ -354,8 +371,8 @@ impl Walk<'_, '_> {
         }
         let mut own: HashSet<usize> = HashSet::new();
         for body in bodies {
-            for (node, written) in flow.writes.get(body).into_iter().flatten() {
-                let class = self.graph.find(*node);
+            for (node, written) in self.flow.writes.get(body).cloned().unwrap_or_default() {
+                let class = self.graph.find(node);
                 if let Some(name) = names.get(&class) {
                     own.insert(class);
                     obstacles.push(RouteObstacle {
@@ -368,7 +385,7 @@ impl Walk<'_, '_> {
         for node in 0..self.graph.nodes.len() {
             if self.graph.find(node) != node
                 || own.contains(&node)
-                || !self.graph.nodes[node].routes.contains(route.id)
+                || !self.graph.nodes[node].routes.contains(&route.id)
             {
                 continue;
             }
@@ -389,45 +406,13 @@ impl Walk<'_, '_> {
 }
 
 impl Graph {
-    /// The routes reach the value and everything inside it.
-    pub(super) fn share_with_routes(&mut self, id: usize, routes: &Routes) {
+    /// A route reaches the value and everything inside it.
+    pub(super) fn share_with_route(&mut self, id: usize, route: u32) {
         for id in [self.find(id), self.inner(id)] {
-            self.changed |= self.nodes[id].routes.add_all(routes);
+            if !self.nodes[id].routes.contains(&route) {
+                self.nodes[id].routes.push(route);
+                self.changed = true;
+            }
         }
-    }
-}
-
-/// A set of routes, one bit for each.
-#[derive(Clone, Default)]
-pub(super) struct Routes(Vec<u64>);
-
-impl Routes {
-    pub(super) fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-
-    fn contains(&self, route: u32) -> bool {
-        (self.0.get(route as usize / 64)).is_some_and(|bits| bits & (1 << (route % 64)) != 0)
-    }
-
-    fn add(&mut self, route: u32) {
-        let place = route as usize / 64;
-        if self.0.len() <= place {
-            self.0.resize(place + 1, 0);
-        }
-        self.0[place] |= 1 << (route % 64);
-    }
-
-    /// Returns whether some were not there.
-    pub(super) fn add_all(&mut self, routes: &Routes) -> bool {
-        if self.0.len() < routes.0.len() {
-            self.0.resize(routes.0.len(), 0);
-        }
-        let mut added = false;
-        for (here, more) in self.0.iter_mut().zip(&routes.0) {
-            added |= *more & !*here != 0;
-            *here |= more;
-        }
-        added
     }
 }
