@@ -19,14 +19,13 @@ mod wrapper_spans;
 mod written_rule;
 pub use cache::DecoratorCacheStats;
 pub use framework_metadata::{
-    ComponentBinding, ComponentBindingKind, ComponentDescriptor, DeclarationIdentity,
-    DeclarationReference, FRAMEWORK_METADATA_SCHEMA_VERSION, FrameworkDescriptor,
-    FrameworkMetadata, HttpMethod, MetadataError, PersistenceConstraint, PersistenceConstraintKind,
-    PersistenceDescriptor, PersistenceField, ProviderConstructionStep, ProviderDependency,
-    ProviderDescriptor, ProviderGraphError, ProviderGraphOverlay, ProviderOverlayError,
-    ProviderPlan, ProviderQualifier, ProviderScope, ProviderToken, ResolvedProviderDependency,
-    RouteDescriptor, RouteParameterBinding, RouteParameterDescriptor, RouteValidator,
-    framework_metadata_record_fields, framework_metadata_record_schema,
+    DeclarationIdentity, DeclarationReference, FRAMEWORK_METADATA_SCHEMA_VERSION,
+    FrameworkDescriptor, FrameworkMetadata, HttpMethod, MetadataError, PersistenceConstraint,
+    PersistenceConstraintKind, PersistenceDescriptor, PersistenceField, ProviderConstructionStep,
+    ProviderDependency, ProviderDescriptor, ProviderGraphError, ProviderGraphOverlay,
+    ProviderOverlayError, ProviderPlan, ProviderQualifier, ProviderScope, ProviderToken,
+    ResolvedProviderDependency, RouteDescriptor, RouteParameterBinding, RouteParameterDescriptor,
+    RouteValidator, framework_metadata_record_fields, framework_metadata_record_schema,
     framework_metadata_schema_record_type, parse_route_validator, resolve_provider_graph,
     resolve_provider_graph_with_overlay,
 };
@@ -5944,12 +5943,10 @@ fn validate_framework_metadata_collisions(
             route_keys.insert(key, emission);
         }
     }
-    for emission in emissions.iter().filter(|emission| {
-        matches!(
-            emission.schema.as_str(),
-            "provider" | "component" | "persistence"
-        )
-    }) {
+    for emission in emissions
+        .iter()
+        .filter(|emission| matches!(emission.schema.as_str(), "provider" | "persistence"))
+    {
         let key = match emission.schema.as_str() {
             "provider" => metadata_string_field(emission, "token").map(|token| {
                 format!(
@@ -5957,8 +5954,6 @@ fn validate_framework_metadata_collisions(
                     metadata_string_field(emission, "qualifier").unwrap_or("")
                 )
             }),
-            "component" => metadata_string_field(emission, "component")
-                .map(|component| format!("component {component}")),
             "persistence" => metadata_string_field(emission, "table")
                 .map(|table| format!("persistence table {table}")),
             _ => None,

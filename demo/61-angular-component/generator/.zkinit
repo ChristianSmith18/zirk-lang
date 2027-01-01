@@ -1,1 +1,0 @@
-project { name: "acme.template-generator"; version: "1.0.0"; type: package; }

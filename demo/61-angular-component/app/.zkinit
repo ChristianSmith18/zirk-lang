@@ -1,9 +1,0 @@
-project {
-    name: "demo.component-consumer";
-    version: "1.0.0";
-    type: application;
-    entry: "src/main.zrk";
-}
-dependencies {
-    demo.components: { from: "path:../component.zpkg"; version: "=1.0.0"; }
-}

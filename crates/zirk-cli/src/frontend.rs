@@ -18,7 +18,6 @@ pub struct FrontendResult {
     pub package_framework_metadata: Vec<crate::zpkg::PortableFrameworkRecord>,
     pub framework_metadata_graph: Vec<crate::zpkg::PortableFrameworkRecord>,
     pub route_parameter_bindings: Vec<crate::zpkg::PortableRouteParameterBinding>,
-    pub component_template_maps: Vec<crate::zpkg::PortableComponentTemplateMap>,
     pub persistence_mapping_maps: Vec<crate::zpkg::PortablePersistenceMappingMap>,
     pub provider_plan: zirk_decorators::ProviderPlan,
     pub sources: SourceMap,
@@ -194,17 +193,6 @@ fn run_frontend_checking(
             sink,
         )?;
     let mut program = checked.expanded_program.clone().unwrap_or(program);
-    let (checked, component_template_maps) = check_generated_component_templates(
-        &mut loaded.sources,
-        &mut program,
-        &globals,
-        &framework_metadata_graph,
-        &framework_metadata,
-        loaded.project.as_ref(),
-        checked,
-        None,
-        sink,
-    )?;
     let (checked, persistence_mapping_maps) = check_generated_persistence_mappings(
         &mut loaded.sources,
         &mut program,
@@ -251,7 +239,6 @@ fn run_frontend_checking(
         package_framework_metadata,
         framework_metadata_graph,
         route_parameter_bindings,
-        component_template_maps,
         persistence_mapping_maps,
         provider_plan,
         module_roots: loaded.module_roots,
@@ -318,17 +305,6 @@ pub fn run_frontend_lenient_with_overlay(
             sink,
         )?;
     let mut program = checked.expanded_program.clone().unwrap_or(program);
-    let (checked, component_template_maps) = check_generated_component_templates(
-        &mut loaded.sources,
-        &mut program,
-        &globals,
-        &framework_metadata_graph,
-        &framework_metadata,
-        loaded.project.as_ref(),
-        checked,
-        None,
-        sink,
-    )?;
     let (checked, persistence_mapping_maps) = check_generated_persistence_mappings(
         &mut loaded.sources,
         &mut program,
@@ -365,7 +341,6 @@ pub fn run_frontend_lenient_with_overlay(
         package_framework_metadata,
         framework_metadata_graph,
         route_parameter_bindings,
-        component_template_maps,
         persistence_mapping_maps,
         provider_plan,
         sources: loaded.sources,
@@ -505,17 +480,6 @@ pub fn run_frontend_ide_with_overlay_cancellable(
             sink,
         )?;
     let mut program = checked.expanded_program.clone().unwrap_or(program);
-    let (checked, component_template_maps) = check_generated_component_templates(
-        &mut loaded.sources,
-        &mut program,
-        &globals,
-        &framework_metadata_graph,
-        &framework_metadata,
-        loaded.project.as_ref(),
-        checked,
-        cancellation.clone(),
-        sink,
-    )?;
     let (checked, persistence_mapping_maps) = check_generated_persistence_mappings(
         &mut loaded.sources,
         &mut program,
@@ -552,7 +516,6 @@ pub fn run_frontend_ide_with_overlay_cancellable(
         package_framework_metadata,
         framework_metadata_graph,
         route_parameter_bindings,
-        component_template_maps,
         persistence_mapping_maps,
         provider_plan,
         sources: loaded.sources,
@@ -796,478 +759,6 @@ pub(crate) fn relative_import_path(from_file: &str, to_file: &str) -> Option<Str
         path.insert_str(0, "./");
     }
     Some(path)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn check_generated_component_templates(
-    sources: &mut SourceMap,
-    program: &mut zirk_ast::Program,
-    globals: &[zirk_sema::ProjectGlobalSpec],
-    metadata_graph: &[crate::zpkg::PortableFrameworkRecord],
-    emissions: &[zirk_decorators::TargetMetadataEmission],
-    project: Option<&crate::modules::ProjectContext>,
-    existing: zirk_sema::CheckedProgram,
-    cancellation: Option<Arc<AtomicBool>>,
-    sink: &mut DiagnosticSink,
-) -> Option<(
-    zirk_sema::CheckedProgram,
-    Vec<crate::zpkg::PortableComponentTemplateMap>,
-)> {
-    // Portable references receive a package-qualified ID after aggregation, so
-    // comparing that ID with the frontend's local reference ID drops local
-    // records. Match the stable declaration coordinates and decorator instead.
-    let local_emissions = emissions
-        .iter()
-        .map(|emission| {
-            (
-                emission.target_reference.module(),
-                emission.target_reference.declaration(),
-                emission.decorator_name.as_str(),
-            )
-        })
-        .collect::<std::collections::HashSet<_>>();
-    let components = metadata_graph
-        .iter()
-        .filter(|record| {
-            record.schema == "component"
-                && local_emissions.contains(&(
-                    record.target.module.as_str(),
-                    record.target.declaration.as_str(),
-                    record.decorator_name.as_str(),
-                ))
-        })
-        .collect::<Vec<_>>();
-    if components.is_empty() {
-        return Some((existing, Vec::new()));
-    }
-    let Some(project) = project else {
-        sink.emit(zirk_diagnostics::Diagnostic::error(
-            zirk_diagnostics::Code::new("E0498"),
-            "component templates require a project with declared generator inputs",
-        ));
-        return None;
-    };
-    let root = project
-        .root
-        .canonicalize()
-        .unwrap_or_else(|_| project.root.clone());
-    let lock = match crate::project::read_lockfile(&root.join("zirk.lock")) {
-        Ok(lock) => lock,
-        Err(error) => {
-            sink.emit(
-                zirk_diagnostics::Diagnostic::error(
-                    zirk_diagnostics::Code::new("E0498"),
-                    "component template inputs require a valid `zirk.lock`",
-                )
-                .with_cause(error.to_string()),
-            );
-            return None;
-        }
-    };
-    let generators = match crate::project::validate_generators(&project.manifest, &lock, &root) {
-        Ok(generators) => generators,
-        Err(error) => {
-            sink.emit(
-                zirk_diagnostics::Diagnostic::error(
-                    zirk_diagnostics::Code::new("E0498"),
-                    "component template generator declarations are invalid",
-                )
-                .with_cause(error.to_string()),
-            );
-            return None;
-        }
-    };
-    let generated_file_name = Path::new(sources.entry().name())
-        .with_file_name("zirk_framework_components_generated.zrk")
-        .to_string_lossy()
-        .into_owned();
-    let generated_relative = Path::new(sources.entry().name())
-        .canonicalize()
-        .ok()?
-        .with_file_name("zirk_framework_components_generated.zrk")
-        .strip_prefix(&root)
-        .ok()?
-        .to_path_buf();
-    let mut generated_source = String::new();
-    let mut generated_origins = Vec::new();
-    let mut template_maps = Vec::new();
-    let mut imports = std::collections::BTreeSet::new();
-    for record in &components {
-        let Some(component_name) = portable_component_field(&record.descriptor, "component")
-            .and_then(portable_framework_string)
-        else {
-            sink.emit(framework_record_error(
-                sources,
-                record,
-                "component descriptor has no component name",
-            ));
-            return None;
-        };
-        if component_name != record.target.declaration || record.target.visibility != "public" {
-            sink.emit(framework_record_error(
-                sources,
-                record,
-                "component descriptor must name its public decorated class",
-            ));
-            return None;
-        }
-        let Some(template_path) = portable_component_field(&record.descriptor, "template_input")
-            .and_then(portable_framework_string)
-        else {
-            sink.emit(framework_record_error(
-                sources,
-                record,
-                "component descriptor has no template input path",
-            ));
-            return None;
-        };
-        let Some(bindings_value) = portable_component_field(&record.descriptor, "bindings") else {
-            sink.emit(framework_record_error(
-                sources,
-                record,
-                "component descriptor has no binding list",
-            ));
-            return None;
-        };
-        let crate::zpkg::PortableFrameworkValue::Sequence(binding_values) = bindings_value else {
-            sink.emit(framework_record_error(
-                sources,
-                record,
-                "component descriptor bindings must be a sequence",
-            ));
-            return None;
-        };
-        let mut bindings = Vec::with_capacity(binding_values.len());
-        for binding in binding_values {
-            let Some(template_name) = portable_component_field(binding, "template_name")
-                .and_then(portable_framework_string)
-            else {
-                sink.emit(framework_record_error(
-                    sources,
-                    record,
-                    "component binding has no template name",
-                ));
-                return None;
-            };
-            let Some(member) =
-                portable_component_field(binding, "member").and_then(portable_framework_string)
-            else {
-                sink.emit(framework_record_error(
-                    sources,
-                    record,
-                    "component binding has no member name",
-                ));
-                return None;
-            };
-            let Some(kind) =
-                portable_component_field(binding, "kind").and_then(portable_framework_string)
-            else {
-                sink.emit(framework_record_error(
-                    sources,
-                    record,
-                    "component binding has no binding kind",
-                ));
-                return None;
-            };
-            let kind = match kind {
-                "text" => zirk_decorators::ComponentBindingKind::Text,
-                "input" => zirk_decorators::ComponentBindingKind::Input,
-                "output" => zirk_decorators::ComponentBindingKind::Output,
-                "event" => zirk_decorators::ComponentBindingKind::Event,
-                _ => {
-                    sink.emit(framework_record_error(
-                        sources,
-                        record,
-                        "component binding uses an unsupported kind",
-                    ));
-                    return None;
-                }
-            };
-            bindings.push(zirk_decorators::ComponentBinding {
-                template_name: template_name.to_owned(),
-                member: member.to_owned(),
-                kind,
-            });
-        }
-
-        let Some(generator) = generators.values().find(|generator| {
-            generator
-                .declaration
-                .inputs
-                .iter()
-                .position(|declared| declared == Path::new(template_path))
-                .is_some()
-        }) else {
-            sink.emit(framework_record_error(
-                sources,
-                record,
-                "component template must be listed as a declared generator input",
-            ));
-            return None;
-        };
-        let input_index = generator
-            .declaration
-            .inputs
-            .iter()
-            .position(|declared| declared == Path::new(template_path))?;
-        let canonical_template = &generator.inputs[input_index];
-        let bytes = match std::fs::read(canonical_template) {
-            Ok(bytes) => bytes,
-            Err(error) => {
-                sink.emit(framework_record_error(
-                    sources,
-                    record,
-                    &format!("could not read declared component template: {error}"),
-                ));
-                return None;
-            }
-        };
-        if bytes.len() as u64 > generator.declaration.budget.max_input_bytes {
-            sink.emit(framework_record_error(
-                sources,
-                record,
-                "component template exceeds its declared input byte budget",
-            ));
-            return None;
-        }
-        let template = match String::from_utf8(bytes) {
-            Ok(template) => template,
-            Err(_) => {
-                sink.emit(framework_record_error(
-                    sources,
-                    record,
-                    "component template must be valid UTF-8",
-                ));
-                return None;
-            }
-        };
-        let template_source = sources.add(SourceFile::new(
-            canonical_template.to_string_lossy(),
-            template.clone(),
-        ));
-
-        let Some(crate::zpkg::PortableFrameworkValue::Record(target_fields)) =
-            Some(&record.target_metadata)
-        else {
-            sink.emit(framework_record_error(
-                sources,
-                record,
-                "component target has no typed member snapshot",
-            ));
-            return None;
-        };
-        if target_fields.get(17).is_some_and(|value| {
-            matches!(value, crate::zpkg::PortableFrameworkValue::Sequence(items) if !items.is_empty())
-        }) {
-            sink.emit(framework_record_error(
-                sources,
-                record,
-                "generic component templates are not supported in v1",
-            ));
-            return None;
-        }
-        let member_values = match target_fields.get(15) {
-            Some(crate::zpkg::PortableFrameworkValue::Sequence(values)) => values,
-            _ => {
-                sink.emit(framework_record_error(
-                    sources,
-                    record,
-                    "component target has no member metadata",
-                ));
-                return None;
-            }
-        };
-        let mut members = Vec::with_capacity(member_values.len());
-        for member in member_values {
-            let crate::zpkg::PortableFrameworkValue::Record(fields) = member else {
-                continue;
-            };
-            let Some(name) = fields.first().and_then(portable_framework_string) else {
-                continue;
-            };
-            let Some(kind) = fields.get(1).and_then(portable_framework_string) else {
-                continue;
-            };
-            let Some(type_name) = fields.get(2).and_then(portable_framework_string) else {
-                continue;
-            };
-            let signature = fields
-                .get(3)
-                .and_then(portable_framework_string)
-                .unwrap_or_default();
-            let visibility = fields
-                .get(4)
-                .and_then(portable_framework_string)
-                .unwrap_or_default();
-            let effects = signature
-                .rsplit_once(" throws ")
-                .map(|(_, throws)| throws.split(" | ").map(str::to_owned).collect())
-                .unwrap_or_default();
-            members.push(crate::component_templates::ComponentTemplateMember {
-                name: name.to_owned(),
-                kind: match kind {
-                    "attribute" => crate::component_templates::ComponentMemberKind::Attribute,
-                    "method" => crate::component_templates::ComponentMemberKind::Method,
-                    _ => continue,
-                },
-                type_name: type_name.to_owned(),
-                public: visibility == "public",
-                parameter_count: callable_parameter_count(signature).unwrap_or(usize::MAX),
-                effects,
-            });
-        }
-        let alias = component_name.to_owned();
-        let Some(emission) = emissions.iter().find(|emission| {
-            emission.target_reference.module() == record.target.module
-                && emission.target_reference.declaration() == record.target.declaration
-                && emission.decorator_name == record.decorator_name
-        }) else {
-            continue;
-        };
-        let component_source = sources.file(emission.target_span.file);
-        let Some(import_path) = relative_import_path(&generated_file_name, component_source.name())
-        else {
-            sink.emit(framework_record_error(
-                sources,
-                record,
-                "could not determine component source import path",
-            ));
-            return None;
-        };
-        imports.insert(format!(
-            "import {{ {component_name} -> {alias} }} from \"{import_path}\";\n"
-        ));
-        let generated = match crate::component_templates::compile_component_template(
-            &alias, &template, &bindings, &members,
-        ) {
-            Ok(generated) => generated,
-            Err(error) => {
-                let start = u32::try_from(error.template_start).unwrap_or(0);
-                let end = u32::try_from(error.template_end).unwrap_or(start);
-                let span = zirk_diagnostics::Span::in_file(template_source, start, end);
-                sink.emit(
-                    zirk_diagnostics::Diagnostic::error(
-                        zirk_diagnostics::Code::new("E0498"),
-                        "component template binding is invalid",
-                    )
-                    .with_cause(error.message)
-                    .at(sources.location(span))
-                    .with_snippet(sources.snippet(span)),
-                );
-                return None;
-            }
-        };
-        let base_line = u32::try_from(generated_source.lines().count() + 1).ok()?;
-        for mapping in generated.source_map {
-            let template_relative = canonical_template.strip_prefix(&root).ok()?;
-            let template_file = format!(
-                "{}/{}",
-                project.manifest.name,
-                normalize_component_path(template_relative).ok()?
-            );
-            let (start_line, start_column) = sources
-                .file(template_source)
-                .line_column(u32::try_from(mapping.template_start).ok()?);
-            template_maps.push(crate::zpkg::PortableComponentTemplateMap {
-                component_reference: record.target.id.clone(),
-                template: crate::zpkg::PortableSourceRange {
-                    file: template_file,
-                    start: u32::try_from(mapping.template_start).ok()?,
-                    end: u32::try_from(mapping.template_end).ok()?,
-                    start_line,
-                    start_column,
-                },
-                generated_file: normalize_component_path(&generated_relative).ok()?,
-                generated_line: base_line + mapping.generated_line.saturating_sub(1),
-                member: mapping.member.clone(),
-            });
-            generated_origins.push((
-                base_line + mapping.generated_line.saturating_sub(1),
-                template_source,
-                mapping.template_start,
-                mapping.template_end,
-            ));
-        }
-        generated_source.push_str(&generated.source);
-    }
-    if generated_source.is_empty() {
-        return Some((existing, template_maps));
-    }
-    let import_lines = u32::try_from(imports.len()).ok()?;
-    for (line, _, _, _) in &mut generated_origins {
-        *line = line.saturating_add(import_lines);
-    }
-    generated_source = format!(
-        "{}{}",
-        imports.into_iter().collect::<String>(),
-        generated_source
-    );
-    for mapping in &mut template_maps {
-        mapping.generated_line = mapping.generated_line.saturating_add(import_lines);
-    }
-    let mut generated_file = SourceFile::new(generated_file_name.clone(), generated_source);
-    let module_path = generated_relative
-        .with_extension("")
-        .to_string_lossy()
-        .replace(['/', '\\'], ".");
-    let package_root = root.to_string_lossy().into_owned();
-    let generated_written_path = generated_file_name.clone();
-    generated_file.set_identity(zirk_diagnostics::SourceIdentity {
-        // Generated components belong to the project that generates them. In
-        // an application that is the application's requester; a package
-        // publishes them under its own name.
-        package: if project.manifest.kind == crate::project::ProjectKind::Application {
-            "local".into()
-        } else {
-            project.manifest.name.clone()
-        },
-        canonical_module_path: module_path,
-        written_path: generated_written_path,
-        package_root,
-    });
-    let file_id = sources.add(generated_file);
-    let file = sources.file(file_id);
-    let tokens = zirk_lexer::tokenize(file, sink);
-    let generated = zirk_parser::parse(file, &tokens, sink);
-    if sink.has_errors() {
-        return None;
-    }
-    program.imports.extend(generated.imports);
-    program.functions.extend(generated.functions);
-    program.json_requests.extend(generated.json_requests);
-    program.named_calls.extend(generated.named_calls);
-    let mut generated_diagnostics = DiagnosticSink::new();
-    let checked = match cancellation {
-        Some(cancellation) => zirk_sema::check_with_globals_cancellable(
-            sources,
-            program,
-            globals,
-            cancellation,
-            &mut generated_diagnostics,
-        )?,
-        None => {
-            zirk_sema::check_with_globals(sources, program, globals, &mut generated_diagnostics)
-        }
-    };
-    sink.carry_dropped(&generated_diagnostics);
-    for diagnostic in generated_diagnostics.diagnostics() {
-        let mut diagnostic = diagnostic.clone();
-        if let Some(line) = diagnostic
-            .location
-            .as_ref()
-            .filter(|location| location.file == generated_file_name)
-            .map(|location| location.line)
-            && let Some((_, file, start, end)) = generated_origins
-                .iter()
-                .find(|(generated_line, _, _, _)| *generated_line == line)
-        {
-            let span = zirk_diagnostics::Span::in_file(*file, *start as u32, *end as u32);
-            diagnostic.location = Some(sources.location(span));
-            diagnostic.snippet = Some(sources.snippet(span));
-        }
-        sink.emit(diagnostic);
-    }
-    (!sink.has_errors()).then(|| (adopt_expansion(program, checked), template_maps))
 }
 
 fn normalize_component_path(path: &Path) -> Result<String, ()> {
@@ -1969,28 +1460,6 @@ fn persistence_record_error(
         .with_snippet(sources.snippet(span))
 }
 
-fn callable_parameter_count(signature: &str) -> Option<usize> {
-    let open = signature.find('(')?;
-    let bytes = signature.as_bytes();
-    let mut depth = 0usize;
-    let mut commas = 0usize;
-    let mut has_content = false;
-    for byte in &bytes[open + 1..] {
-        match byte {
-            b'(' | b'<' | b'[' => {
-                depth += 1;
-                has_content = true;
-            }
-            b')' if depth == 0 => return Some(if has_content { commas + 1 } else { 0 }),
-            b')' | b'>' | b']' => depth = depth.checked_sub(1)?,
-            b',' if depth == 0 => commas += 1,
-            byte if !byte.is_ascii_whitespace() => has_content = true,
-            _ => {}
-        }
-    }
-    None
-}
-
 pub(crate) fn portable_component_field<'a>(
     value: &'a crate::zpkg::PortableFrameworkValue,
     name: &str,
@@ -2010,33 +1479,6 @@ pub(crate) fn portable_framework_string(
         crate::zpkg::PortableFrameworkValue::String(value) => Some(value),
         _ => None,
     }
-}
-
-fn framework_record_error(
-    sources: &SourceMap,
-    record: &crate::zpkg::PortableFrameworkRecord,
-    cause: &str,
-) -> zirk_diagnostics::Diagnostic {
-    let message = zirk_diagnostics::Diagnostic::error(
-        zirk_diagnostics::Code::new("E0498"),
-        "could not generate the declared component view",
-    )
-    .with_cause(cause.to_owned());
-    let Some((file_id, file)) = sources.files().find(|(_, file)| {
-        file.name()
-            .ends_with(record.target_source.file.rsplit('/').next().unwrap_or(""))
-    }) else {
-        return message;
-    };
-    let span = zirk_diagnostics::Span::in_file(
-        file_id,
-        record.target_source.start,
-        record.target_source.end,
-    );
-    let _ = file;
-    message
-        .at(sources.location(span))
-        .with_snippet(sources.snippet(span))
 }
 
 /// The version of the API of a program.

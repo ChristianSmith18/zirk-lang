@@ -6,9 +6,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Component, Path, PathBuf};
 
 use crate::project::{
-    Capability, Dependency, DependencySource, GeneratorConfigValue, GeneratorDeclaration,
-    GeneratorResourceBudget, GlobalVariable, MAX_MANIFEST_BYTES, ManifestSpan, ManifestSpans,
-    ProjectError, ProjectKind, ProjectManifest,
+    Capability, Dependency, DependencySource, GlobalVariable, MAX_MANIFEST_BYTES, ManifestSpan,
+    ManifestSpans, ProjectError, ProjectKind, ProjectManifest,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -85,8 +84,6 @@ pub fn parse_manifest(source: &str) -> Result<ProjectManifest, ProjectError> {
     let mut source_spans = Vec::new();
     let mut build_targets = Vec::new();
     let mut build_target_spans = Vec::new();
-    let mut generators = BTreeMap::new();
-    let mut generator_spans = BTreeMap::new();
     let mut build_targets_section_span = None;
     let mut dependencies = BTreeMap::new();
     let mut dependency_spans = BTreeMap::new();
@@ -140,20 +137,6 @@ pub fn parse_manifest(source: &str) -> Result<ProjectManifest, ProjectError> {
                 }
                 if build_targets.is_empty() {
                     return Err(parser.error_at(section_span, "`build_targets` must not be empty"));
-                }
-            }
-            "generators" => {
-                parser.unique_section(&mut seen, &section, section_span)?;
-                for member in parser.object()? {
-                    let generator = parse_generator(&parser, &member)?;
-                    if generators.contains_key(&member.key) {
-                        return Err(parser.error_at(
-                            member.key_span,
-                            format!("duplicate generator `{}`", member.key),
-                        ));
-                    }
-                    generator_spans.insert(member.key.clone(), member.key_span);
-                    generators.insert(member.key, generator);
                 }
             }
             "dependencies" | "dev_dependencies" => {
@@ -248,6 +231,9 @@ pub fn parse_manifest(source: &str) -> Result<ProjectManifest, ProjectError> {
                 let hint = match other {
                     "permissions" | "compile_permissions" | "during" => {
                         "legacy permission syntax was removed; declare capability names in `requires { ... }`"
+                    }
+                    "generators" => {
+                        "`generators` was removed; run a program that writes the files before the build"
                     }
                     _ => "",
                 };
@@ -386,52 +372,6 @@ pub fn parse_manifest(source: &str) -> Result<ProjectManifest, ProjectError> {
     {
         return Err(parser.error_at(span, "`build_targets` is only valid for applications"));
     }
-    for (id, generator) in &generators {
-        let span = generator_spans[id];
-        let dependency = dependencies.get(&generator.package).ok_or_else(|| {
-            parser.error_at(
-                span,
-                format!(
-                    "generator `{id}` package `{}` must be a declared locked dependency",
-                    generator.package
-                ),
-            )
-        })?;
-        let version = semver::Version::parse(&generator.version)
-            .map_err(|_| parser.error_at(span, format!("generator `{id}` version is invalid")))?;
-        let requirement = semver::VersionReq::parse(&dependency.constraint).map_err(|_| {
-            parser.error_at(
-                span,
-                format!("generator `{id}` dependency has no valid version constraint"),
-            )
-        })?;
-        if !requirement.matches(&version) {
-            return Err(parser.error_at(
-                span,
-                format!(
-                    "generator `{id}` version {} does not satisfy dependency `{}` constraint {}",
-                    generator.version, generator.package, dependency.constraint
-                ),
-            ));
-        }
-    }
-    let output_roots = generators.values().collect::<Vec<_>>();
-    for (index, left) in output_roots.iter().enumerate() {
-        for right in output_roots.iter().skip(index + 1) {
-            if left.output_root.starts_with(&right.output_root)
-                || right.output_root.starts_with(&left.output_root)
-            {
-                return Err(parser.error_at(
-                    generator_spans[&right.id],
-                    format!(
-                        "generator outputs `{}` and `{}` overlap",
-                        left.output_root.display(),
-                        right.output_root.display()
-                    ),
-                ));
-            }
-        }
-    }
     if kind == ProjectKind::Package
         && let Some(span) = globals_section_span
     {
@@ -446,7 +386,6 @@ pub fn parse_manifest(source: &str) -> Result<ProjectManifest, ProjectError> {
         requirements: requirement_spans,
         source_roots: source_spans,
         build_targets: build_target_spans,
-        generators: generator_spans,
     };
     Ok(ProjectManifest {
         name,
@@ -464,7 +403,6 @@ pub fn parse_manifest(source: &str) -> Result<ProjectManifest, ProjectError> {
         globals,
         requires: requirements,
         resources,
-        generators,
         spans,
         environment_permissions: Default::default(),
         network_permissions: Default::default(),
@@ -523,52 +461,6 @@ pub fn format_manifest(manifest: &ProjectManifest) -> String {
     }
     format_dependencies(&mut output, "dependencies", &manifest.dependencies);
     format_dependencies(&mut output, "dev_dependencies", &manifest.dev_dependencies);
-    if !manifest.generators.is_empty() {
-        output.push_str("\ngenerators {\n");
-        for (id, generator) in &manifest.generators {
-            output.push_str(&format!("    {id}: {{\n"));
-            output.push_str(&format!(
-                "        package: {};\n",
-                quote(&generator.package)
-            ));
-            output.push_str(&format!(
-                "        version: {};\n",
-                quote(&generator.version)
-            ));
-            output.push_str(&format!(
-                "        inputs: [{}];\n",
-                generator
-                    .inputs
-                    .iter()
-                    .map(|path| quote(&path.to_string_lossy()))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ));
-            output.push_str(&format!(
-                "        output: {};\n",
-                quote(&generator.output_root.to_string_lossy())
-            ));
-            output.push_str(&format!(
-                "        budget: {{ max_steps: {}; max_input_bytes: {}; max_output_bytes: {}; max_files: {}; }};\n",
-                generator.budget.max_steps,
-                generator.budget.max_input_bytes,
-                generator.budget.max_output_bytes,
-                generator.budget.max_files,
-            ));
-            if !generator.config.is_empty() {
-                output.push_str("        config: {\n");
-                for (key, value) in &generator.config {
-                    output.push_str(&format!(
-                        "            {key}: {};\n",
-                        format_generator_config_value(value)
-                    ));
-                }
-                output.push_str("        };\n");
-            }
-            output.push_str("    }\n");
-        }
-        output.push_str("}\n");
-    }
     if !manifest.globals.is_empty() {
         output.push_str("\nglobals {\n");
         for (name, global) in &manifest.globals {
@@ -615,22 +507,6 @@ pub fn format_manifest(manifest: &ProjectManifest) -> String {
         output.push_str("}\n");
     }
     output
-}
-
-fn format_generator_config_value(value: &GeneratorConfigValue) -> String {
-    match value {
-        GeneratorConfigValue::String(value) => quote(value),
-        GeneratorConfigValue::Integer(value) => value.to_string(),
-        GeneratorConfigValue::Boolean(value) => value.to_string(),
-        GeneratorConfigValue::Array(values) => format!(
-            "[{}]",
-            values
-                .iter()
-                .map(format_generator_config_value)
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
-    }
 }
 
 fn format_dependencies(
@@ -814,257 +690,6 @@ fn parse_dependency(parser: &Parser, member: &Member) -> Result<Dependency, Proj
         revision,
         integrity,
     })
-}
-
-fn parse_generator(parser: &Parser, member: &Member) -> Result<GeneratorDeclaration, ProjectError> {
-    let Value::Object(fields) = &member.value else {
-        return Err(parser.error_at(member.key_span, "generator declaration must be an object"));
-    };
-    let mut values = BTreeMap::new();
-    for field in fields {
-        if values.insert(field.key.as_str(), field).is_some() {
-            return Err(parser.error_at(
-                field.key_span,
-                format!("duplicate generator field `{}`", field.key),
-            ));
-        }
-    }
-    let take_string = |name: &str| -> Result<String, ProjectError> {
-        let field = values
-            .get(name)
-            .copied()
-            .ok_or_else(|| parser.error_at(member.key_span, format!("generator needs `{name}`")))?;
-        string_member(parser, field, &format!("generator.{name}"))
-    };
-    let package = take_string("package")?;
-    let version = take_string("version")?;
-    if semver::Version::parse(&version).is_err() {
-        let field = values.get("version").expect("version field was read");
-        return Err(parser.error_at(
-            field.key_span,
-            "generator.version must be an exact semantic version",
-        ));
-    }
-    let inputs_field = values
-        .get("inputs")
-        .copied()
-        .ok_or_else(|| parser.error_at(member.key_span, "generator needs `inputs`"))?;
-    let Value::Array(inputs) = &inputs_field.value else {
-        return Err(parser.error_at(
-            inputs_field.key_span,
-            "generator.inputs must be an array of paths",
-        ));
-    };
-    if inputs.is_empty() {
-        return Err(parser.error_at(inputs_field.key_span, "generator.inputs must not be empty"));
-    }
-    let inputs = inputs
-        .iter()
-        .map(|value| {
-            let Value::String(path) = value else {
-                return Err(parser.error_at(
-                    inputs_field.key_span,
-                    "generator input paths must be quoted strings",
-                ));
-            };
-            validate_generator_path(parser, path, "generator input", inputs_field.key_span)?;
-            Ok(PathBuf::from(path))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    let mut distinct_inputs = BTreeSet::new();
-    for input in &inputs {
-        if !distinct_inputs.insert(input) {
-            return Err(parser.error_at(
-                inputs_field.key_span,
-                "generator input paths must be unique",
-            ));
-        }
-    }
-    let output_field = values
-        .get("output")
-        .copied()
-        .ok_or_else(|| parser.error_at(member.key_span, "generator needs `output`"))?;
-    let output_root = string_member(parser, output_field, "generator.output")?;
-    validate_generator_path(
-        parser,
-        &output_root,
-        "generator output root",
-        output_field.key_span,
-    )?;
-
-    let budget_field = values
-        .get("budget")
-        .copied()
-        .ok_or_else(|| parser.error_at(member.key_span, "generator needs `budget`"))?;
-    let Value::Object(budget_fields) = &budget_field.value else {
-        return Err(parser.error_at(budget_field.key_span, "generator.budget must be an object"));
-    };
-    let mut budget_values = BTreeMap::new();
-    for field in budget_fields {
-        if budget_values.insert(field.key.as_str(), field).is_some() {
-            return Err(parser.error_at(
-                field.key_span,
-                format!("duplicate generator budget `{}`", field.key),
-            ));
-        }
-    }
-    let take_budget = |name: &str, max: u64| -> Result<u64, ProjectError> {
-        let field = budget_values.get(name).copied().ok_or_else(|| {
-            parser.error_at(
-                budget_field.key_span,
-                format!("generator budget needs `{name}`"),
-            )
-        })?;
-        let Value::Atom(value) = &field.value else {
-            return Err(parser.error_at(
-                field.key_span,
-                format!("generator.budget.{name} must be a positive integer"),
-            ));
-        };
-        let value = value
-            .parse::<u64>()
-            .ok()
-            .filter(|value| *value > 0)
-            .ok_or_else(|| {
-                parser.error_at(
-                    field.key_span,
-                    format!("generator.budget.{name} must be a positive integer"),
-                )
-            })?;
-        if value > max {
-            return Err(parser.error_at(
-                field.key_span,
-                format!("generator.budget.{name} exceeds the supported maximum {max}"),
-            ));
-        }
-        Ok(value)
-    };
-    for field in budget_values.keys() {
-        if ![
-            "max_steps",
-            "max_input_bytes",
-            "max_output_bytes",
-            "max_files",
-        ]
-        .contains(field)
-        {
-            return Err(parser.error_at(
-                budget_values[field].key_span,
-                format!("unknown generator budget `{field}`"),
-            ));
-        }
-    }
-    let budget = GeneratorResourceBudget {
-        max_steps: take_budget("max_steps", 1_000_000_000)?,
-        max_input_bytes: take_budget("max_input_bytes", 512 * 1024 * 1024)?,
-        max_output_bytes: take_budget("max_output_bytes", 64 * 1024 * 1024)?,
-        max_files: take_budget("max_files", 10_000)?,
-    };
-
-    let config = match values.get("config").copied() {
-        None => BTreeMap::new(),
-        Some(field) => {
-            let Value::Object(config_fields) = &field.value else {
-                return Err(
-                    parser.error_at(field.key_span, "generator.config must be a typed object")
-                );
-            };
-            let mut config = BTreeMap::new();
-            for config_field in config_fields {
-                if config
-                    .insert(
-                        config_field.key.clone(),
-                        parse_generator_config_value(
-                            parser,
-                            &config_field.value,
-                            config_field.key_span,
-                        )?,
-                    )
-                    .is_some()
-                {
-                    return Err(parser.error_at(
-                        config_field.key_span,
-                        format!("duplicate generator config key `{}`", config_field.key),
-                    ));
-                }
-            }
-            config
-        }
-    };
-    for field in values.keys() {
-        if !["package", "version", "inputs", "output", "budget", "config"].contains(field) {
-            return Err(parser.error_at(
-                values[field].key_span,
-                format!("unknown generator field `{field}`"),
-            ));
-        }
-    }
-    Ok(GeneratorDeclaration {
-        id: member.key.clone(),
-        package,
-        version,
-        inputs,
-        output_root: PathBuf::from(output_root),
-        budget,
-        config,
-    })
-}
-
-fn parse_generator_config_value(
-    parser: &Parser,
-    value: &Value,
-    span: ManifestSpan,
-) -> Result<GeneratorConfigValue, ProjectError> {
-    match value {
-        Value::String(value) => Ok(GeneratorConfigValue::String(value.clone())),
-        Value::Atom(value) if value == "true" => Ok(GeneratorConfigValue::Boolean(true)),
-        Value::Atom(value) if value == "false" => Ok(GeneratorConfigValue::Boolean(false)),
-        Value::Atom(value) => value
-            .parse::<i64>()
-            .map(GeneratorConfigValue::Integer)
-            .map_err(|_| {
-                parser.error_at(
-                    span,
-                    "generator config atoms must be booleans or integers; quote strings",
-                )
-            }),
-        Value::Array(values) => values
-            .iter()
-            .map(|value| match value {
-                Value::String(_) | Value::Atom(_) => {
-                    parse_generator_config_value(parser, value, span)
-                }
-                _ => Err(parser.error_at(
-                    span,
-                    "generator config arrays may contain only scalar values",
-                )),
-            })
-            .collect::<Result<Vec<_>, _>>()
-            .map(GeneratorConfigValue::Array),
-        Value::Object(_) => {
-            Err(parser.error_at(span, "nested generator config objects are not supported"))
-        }
-    }
-}
-
-fn validate_generator_path(
-    parser: &Parser,
-    path: &str,
-    display: &str,
-    span: ManifestSpan,
-) -> Result<(), ProjectError> {
-    validate_relative_path(path, display, span)?;
-    if path.contains(['\\', ':', '*', '?'])
-        || path
-            .split('/')
-            .any(|component| component == "." || component.is_empty())
-    {
-        return Err(parser.error_at(
-            span,
-            format!("{display} must use a literal portable path without glob or platform-specific syntax"),
-        ));
-    }
-    Ok(())
 }
 
 fn parse_source_locator(

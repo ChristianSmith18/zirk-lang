@@ -189,33 +189,7 @@ pub struct PortableFrameworkMetadata {
     pub package: String,
     pub records: Vec<PortableFrameworkRecord>,
     #[serde(default)]
-    pub component_templates: Vec<PortableComponentTemplateMap>,
-    #[serde(default)]
     pub persistence_mappings: Vec<PortablePersistenceMappingMap>,
-    #[serde(default)]
-    pub generators: Vec<PortableGeneratorIdentity>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PortableGeneratorIdentity {
-    pub id: String,
-    pub package: String,
-    pub version: String,
-    pub package_hash: String,
-    pub inputs: Vec<String>,
-    pub output_root: String,
-}
-
-/// Source mapping for a checked generated component view in a portable package.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PortableComponentTemplateMap {
-    pub component_reference: String,
-    pub template: PortableSourceRange,
-    pub generated_file: String,
-    pub generated_line: u32,
-    pub member: String,
 }
 
 /// Source mapping for a checked persistence row adapter in a portable package.
@@ -551,15 +525,9 @@ pub fn build_portable_api(
         &mut declarations,
     );
     let generated_framework_files = frontend
-        .component_template_maps
+        .persistence_mapping_maps
         .iter()
         .map(|mapping| mapping.generated_file.as_str())
-        .chain(
-            frontend
-                .persistence_mapping_maps
-                .iter()
-                .map(|mapping| mapping.generated_file.as_str()),
-        )
         .collect::<std::collections::BTreeSet<_>>();
     for declaration in &mut declarations {
         let Some(relative) = declaration.source.file.strip_prefix(&format!("{package}/")) else {
@@ -642,39 +610,6 @@ pub fn build_portable_api(
             })
         })
         .collect::<Result<Vec<_>, ProjectError>>()?;
-    for generated_file in frontend
-        .component_template_maps
-        .iter()
-        .map(|mapping| mapping.generated_file.as_str())
-        .collect::<std::collections::BTreeSet<_>>()
-    {
-        let Some(mapping) = frontend
-            .component_template_maps
-            .iter()
-            .find(|mapping| mapping.generated_file == generated_file)
-        else {
-            continue;
-        };
-        let Some(record) = frontend
-            .framework_metadata_graph
-            .iter()
-            .find(|record| record.target.id == mapping.component_reference)
-        else {
-            return Err(ProjectError(
-                "component template module has no decorated declaration".into(),
-            ));
-        };
-        let module_name = Path::new(generated_file)
-            .file_stem()
-            .and_then(std::ffi::OsStr::to_str)
-            .ok_or_else(|| ProjectError("component template module name is invalid".into()))?
-            .to_owned();
-        module_reexports.push(PortableModuleReexport {
-            name: module_name.clone(),
-            source_path: format!("./{module_name}"),
-            source_file: package_relative_api_path(&record.target_source.file, package)?,
-        });
-    }
     for generated_file in frontend
         .persistence_mapping_maps
         .iter()
@@ -1292,37 +1227,6 @@ fn build_portable_framework_metadata(
     project_root: &Path,
     package: &str,
 ) -> Result<PortableFrameworkMetadata, ProjectError> {
-    // Only declared generators are pinned by the lock; a package without them
-    // can be created before `zirk install` has written one.
-    let generators = if let Some(project) = frontend
-        .project
-        .as_ref()
-        .filter(|project| !project.manifest.generators.is_empty())
-    {
-        let lock = crate::project::read_lockfile(&project_root.join("zirk.lock"))?;
-        crate::project::validate_generators(&project.manifest, &lock, project_root)?
-            .into_values()
-            .map(|generator| PortableGeneratorIdentity {
-                id: generator.declaration.id,
-                package: generator.locked_package.name,
-                version: generator.locked_package.version,
-                package_hash: generator.locked_package.hash,
-                inputs: generator
-                    .declaration
-                    .inputs
-                    .iter()
-                    .map(|path| path.to_string_lossy().replace('\\', "/"))
-                    .collect(),
-                output_root: generator
-                    .declaration
-                    .output_root
-                    .to_string_lossy()
-                    .replace('\\', "/"),
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
     let metadata = PortableFrameworkMetadata {
         schema_version: 2,
         package: package.to_owned(),
@@ -1332,24 +1236,6 @@ fn build_portable_framework_metadata(
             project_root,
             package,
         )?,
-        component_templates: {
-            let mut maps = frontend.component_template_maps.clone();
-            maps.sort_by(|left, right| {
-                (
-                    &left.template.file,
-                    left.template.start,
-                    &left.component_reference,
-                    &left.member,
-                )
-                    .cmp(&(
-                        &right.template.file,
-                        right.template.start,
-                        &right.component_reference,
-                        &right.member,
-                    ))
-            });
-            maps
-        },
         persistence_mappings: {
             let mut maps = frontend.persistence_mapping_maps.clone();
             maps.sort_by(|left, right| {
@@ -1368,7 +1254,6 @@ fn build_portable_framework_metadata(
             });
             maps
         },
-        generators,
     };
     validate_portable_framework_metadata(&metadata, package, None)?;
     Ok(metadata)
@@ -1474,21 +1359,10 @@ pub fn create_from_project(root: &Path, output: &Path) -> Result<VerifiedArtifac
 
     let api = build_portable_api(&manifest.name, &manifest.version, &frontend)?;
     let exports = build_portable_ir_exports(&api, &module)?;
-    // A generator that only runs at build time is not part of the module.
-    let build_only = |name: &str| {
-        manifest
-            .generators
-            .values()
-            .any(|generator| generator.package == name)
-            && !portable_dependencies
-                .iter()
-                .any(|dependency| dependency.package == name)
-    };
     let mut built_against = frontend
         .module_roots
         .contents
         .iter()
-        .filter(|(name, _)| !build_only(name))
         .map(|(name, resolved)| crate::build_record::BuiltAgainst {
             package: name.clone(),
             version: resolved.version.clone(),
@@ -1550,18 +1424,7 @@ pub fn create_from_project(root: &Path, output: &Path) -> Result<VerifiedArtifac
     let framework_metadata =
         build_portable_framework_metadata(&frontend, project_root, &manifest.name)?;
 
-    let mut artifact_manifest = manifest.clone();
-    let runtime_dependencies = ir
-        .dependencies
-        .iter()
-        .map(|dependency| dependency.package.as_str())
-        .collect::<std::collections::BTreeSet<_>>();
-    for generator in manifest.generators.values() {
-        if !runtime_dependencies.contains(generator.package.as_str()) {
-            artifact_manifest.dependencies.remove(&generator.package);
-        }
-    }
-    artifact_manifest.generators.clear();
+    let artifact_manifest = manifest.clone();
     for warning in artifact_manifest
         .dependencies
         .values()
@@ -1651,15 +1514,9 @@ pub fn create_from_project(root: &Path, output: &Path) -> Result<VerifiedArtifac
         package_paths.insert(file_id.0, package_path);
     }
     for generated_path in frontend
-        .component_template_maps
+        .persistence_mapping_maps
         .iter()
         .map(|mapping| mapping.generated_file.as_str())
-        .chain(
-            frontend
-                .persistence_mapping_maps
-                .iter()
-                .map(|mapping| mapping.generated_file.as_str()),
-        )
         .collect::<std::collections::BTreeSet<_>>()
     {
         let module_path = Path::new(generated_path)
@@ -1672,7 +1529,7 @@ pub fn create_from_project(root: &Path, output: &Path) -> Result<VerifiedArtifac
             })
         }) else {
             return Err(ProjectError(format!(
-                "framework generator provenance for `{generated_path}` (module `{module_path}`) has no generated source"
+                "generated framework provenance for `{generated_path}` (module `{module_path}`) has no generated source"
             )));
         };
         source_files.push(PortableSourceFile {
@@ -2812,47 +2669,6 @@ fn validate_portable_framework_metadata(
         }
         previous = Some(key);
     }
-    let component_references = metadata
-        .records
-        .iter()
-        .filter(|record| record.schema == "component")
-        .map(|record| record.target.id.as_str())
-        .collect::<std::collections::BTreeSet<_>>();
-    let mut previous_map = None;
-    for mapping in &metadata.component_templates {
-        validate_entry_path(
-            mapping
-                .template
-                .file
-                .strip_prefix(&format!("{package}/"))
-                .ok_or_else(|| {
-                    ProjectError("`.zpkg` component template is outside its package".into())
-                })?,
-        )?;
-        validate_entry_path(&mapping.generated_file)?;
-        if !component_references.contains(mapping.component_reference.as_str())
-            || !mapping.generated_file.ends_with(".zrk")
-            || mapping.template.start > mapping.template.end
-            || mapping.generated_line == 0
-            || mapping.member.is_empty()
-        {
-            return Err(ProjectError(
-                "`.zpkg` component template provenance is invalid".into(),
-            ));
-        }
-        let key = (
-            mapping.template.file.as_str(),
-            mapping.template.start,
-            mapping.component_reference.as_str(),
-            mapping.member.as_str(),
-        );
-        if previous_map.is_some_and(|previous| previous >= key) {
-            return Err(ProjectError(
-                "`.zpkg` component template provenance is not uniquely sorted".into(),
-            ));
-        }
-        previous_map = Some(key);
-    }
     let persistence_references = metadata
         .records
         .iter()
@@ -2895,32 +2711,6 @@ fn validate_portable_framework_metadata(
             ));
         }
         previous_persistence_map = Some(key);
-    }
-    let mut previous_generator = None;
-    for generator in &metadata.generators {
-        if generator.id.is_empty()
-            || generator.package.is_empty()
-            || generator.version.is_empty()
-            || !crate::project::valid_lock_integrity(&generator.package_hash)
-            || generator
-                .package_hash
-                .bytes()
-                .any(|byte| byte.is_ascii_uppercase())
-            || generator.inputs.is_empty()
-        {
-            return Err(ProjectError("`.zpkg` generator identity is invalid".into()));
-        }
-        for input in &generator.inputs {
-            validate_entry_path(input)?;
-        }
-        validate_entry_path(&generator.output_root)?;
-        let key = (&generator.id, &generator.package, &generator.version);
-        if previous_generator.is_some_and(|previous| previous >= key) {
-            return Err(ProjectError(
-                "`.zpkg` generator identities are not uniquely sorted".into(),
-            ));
-        }
-        previous_generator = Some(key);
     }
     Ok(())
 }
@@ -3230,7 +3020,6 @@ pub(crate) fn validate_framework_metadata_graph(
                 )
             }),
             "route_group" => Some(format!("route group {}", record.target.id)),
-            "component" => field("component").map(|component| format!("component {component}")),
             "persistence" => field("table").map(|table| format!("persistence table {table}")),
             _ => None,
         };
@@ -5034,7 +4823,7 @@ fn portable_literal_expr(expression: &zirk_ast::Expr) -> Option<String> {
         zirk_ast::Expr::Duration(value) => format!("{}ns", value.nanos),
         zirk_ast::Expr::Bool(value) => value.value.to_string(),
         zirk_ast::Expr::Null(_) => "null".into(),
-        zirk_ast::Expr::Str(value) => crate::component_templates::zirk_string_literal(&value.value),
+        zirk_ast::Expr::Str(value) => crate::framework_routes::zirk_string_literal(&value.value),
         zirk_ast::Expr::Char(value) => {
             let escaped = value
                 .value

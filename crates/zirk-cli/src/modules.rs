@@ -427,52 +427,6 @@ fn load_with_project(
     loader.load(entry, None, &loader.local_root.clone())?;
     loader.load_collection_pipeline()?;
     loader.load_reflect()?;
-    #[cfg(feature = "backend")]
-    if !manifest.generators.is_empty() {
-        let generated_sources = match crate::generator::generated_zirk_sources(root, manifest, lock)
-        {
-            Ok(sources) => sources,
-            Err(error) => {
-                sink.emit(Diagnostic::error(codes::INVALID_PROJECT, error.to_string()));
-                return None;
-            }
-        };
-        let canonical_root = match std::fs::canonicalize(root) {
-            Ok(root) => root,
-            Err(error) => {
-                sink.emit(Diagnostic::error(
-                    codes::INVALID_PROJECT,
-                    format!("could not resolve generated source root: {error}"),
-                ));
-                return None;
-            }
-        };
-        for source in generated_sources {
-            let relative = match source.strip_prefix(&canonical_root) {
-                Ok(relative) => relative,
-                Err(_) => {
-                    loader.sink.emit(Diagnostic::error(
-                        codes::INVALID_PROJECT,
-                        "verified generated source is outside the project root",
-                    ));
-                    return None;
-                }
-            };
-            loader.load(
-                &loader.local_root.join(relative),
-                None,
-                &loader.local_root.clone(),
-            )?;
-        }
-    }
-    #[cfg(not(feature = "backend"))]
-    if !manifest.generators.is_empty() {
-        sink.emit(Diagnostic::error(
-            codes::INVALID_PROJECT,
-            "this frontend build cannot load generated project sources; use the full compiler build",
-        ));
-        return None;
-    }
     let type_sources = manifest
         .globals
         .values()
@@ -644,7 +598,7 @@ impl Loader<'_> {
 
         let importer = from.and_then(|(file, _)| self.sources.file(file).identity().cloned());
         let (package, package_root) = self.owning_package(&identity_path, importer.as_ref());
-        // A file nobody imports is the entry or what a generator wrote.
+        // A file nobody imports is the entry.
         if from.is_some()
             && let Some(covered) = self.covered.get(&package)
             && !covered
