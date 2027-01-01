@@ -91,7 +91,10 @@ impl Checker<'_> {
     /// While the bundled pipeline is part of a program, its `__zirk_` prefix
     /// is taken: one diagnostic at the program's declaration.
     pub(super) fn collides_with_pipeline_names(&mut self, name: &Ident) -> bool {
+        // The layers of a decorator have names of the compiler, which the
+        // pipeline never declares.
         let collides = name.name.starts_with("__zirk_")
+            && !name.name.starts_with("__zirk_internal_decorator_")
             && !self.is_pipeline_source(name.span)
             && self
                 .sources

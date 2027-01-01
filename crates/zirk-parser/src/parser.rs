@@ -6621,7 +6621,7 @@ impl<'a> Parser<'a> {
                     if let Expr::Path(class) = &object
                         && matches!(
                             name.name.as_str(),
-                            "decode_json" | "encode_json" | "__encode_into"
+                            "decode_json" | "encode_json" | "__decode_node" | "__encode_into"
                         )
                     {
                         self.json_requests.push(class.clone());

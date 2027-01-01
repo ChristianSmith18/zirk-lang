@@ -97,3 +97,12 @@
 - [x] 13.13 Answer an unknown `Content-Encoding` with 415, through `on_rejection` when there is one.
 - [x] 13.14 Give back to the system the large memory that macOS keeps after it is freed; measure a server after 120 bodies of 15 MB.
 - [x] 13.15 Run the full suite and `openspec validate --strict`.
+
+## 14. Every form of body
+
+- [x] 14.1 Let a body be optional, as null or its default value; verify JSON, forms, text and bytes, without a body and with one that is not valid.
+- [x] 14.2 Read and answer lists: of a class, of text, numbers and `Boolean`; verify the issues of each item and where a long list stops.
+- [x] 14.3 Name the field and the reason when one is missing or has another type; verify nested objects, lists, ranges, enums and forms.
+- [x] 14.4 Answer a case of an enum with its name, and describe it in the OpenAPI document.
+- [x] 14.5 Add `form_file`, and read the texts of a form with files in `form_body`; verify one, several, none, an empty input, and that the body is read once.
+- [x] 14.6 Run the full suite and `openspec validate --strict`.

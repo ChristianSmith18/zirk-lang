@@ -10637,7 +10637,9 @@ impl<'module> Interpreter<'module> {
         };
         let node = node.unsigned() as u64;
         let name = match op {
-            Op::Matches | Op::Field => self.string_operand(frame_index, operands[2])?,
+            Op::Matches | Op::Explain | Op::Field => {
+                self.string_operand(frame_index, operands[2])?
+            }
             _ => String::new(),
         };
         let document = self.value(frame_index, operands[0])?;
@@ -10679,6 +10681,10 @@ impl<'module> Interpreter<'module> {
             Op::Matches => Ok(Value::Boolean(
                 tape.is_some_and(|tape| tape.matches(node, &name)),
             )),
+            Op::Explain => {
+                let text = tape.map_or_else(String::new, |tape| tape.explanation(node, &name));
+                self.allocate_string(text).map(Value::Heap)
+            }
             Op::Field => int(
                 tape.map_or(0, |tape| tape.field(node, &name)).into(),
                 IntWidth::U64,

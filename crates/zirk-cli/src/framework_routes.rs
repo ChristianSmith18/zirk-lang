@@ -186,7 +186,7 @@ fn resolve_answer(
     let refuse = || {
         (
             format!("the handler returns `{}`", checked.describe_type(returns)),
-            "return a class, a list of a class, `String`, `Void`, or `HTTPResponse`".to_owned(),
+            "return a class, a list of a class or of text, numbers or `Boolean`, `String`, `Void`, or `HTTPResponse`".to_owned(),
         )
     };
     let (element, list) = match returns.base {
@@ -199,6 +199,17 @@ fn resolve_answer(
         zirk_sema::Base::List(id) => (checked.list_types[id as usize], true),
         _ => (returns, false),
     };
+    // The values that a body can have in a list too.
+    if list
+        && matches!(
+            checked.describe_type(element).as_str(),
+            "String" | "Boolean" | "Int32" | "Int64" | "UInt64" | "Float64"
+        )
+    {
+        imports.insert("import { JSON } from std.json;".to_owned());
+        let codec = AnswerCodec::Fields;
+        return Ok(Answer::Json { list, codec });
+    }
     if element.nullable
         || !matches!(
             element.base,
@@ -275,7 +286,9 @@ fn resolve_answer(
 
 /// The class of a route's answer, when its fields hold only text, numbers and
 /// other such classes. Its codec writes the same text as `JSON.stringify`, and
-/// faster: that one asks each object for its fields while it runs.
+/// faster: that one asks each object for its fields while it runs. The codec
+/// also gives the name of a case of an enum, as a body has it, and not its
+/// number.
 fn plain_class<'a>(
     context: &RouteContext<'a>,
     answer: zirk_sema::Type,
@@ -308,11 +321,18 @@ fn plain_class<'a>(
                     zirk_sema::Base::String
                     | zirk_sema::Base::Boolean
                     | zirk_sema::Base::Int(
-                        zirk_sema::IntWidth::I32
+                        zirk_sema::IntWidth::I8
+                        | zirk_sema::IntWidth::I16
+                        | zirk_sema::IntWidth::I32
                         | zirk_sema::IntWidth::I64
+                        | zirk_sema::IntWidth::U8
+                        | zirk_sema::IntWidth::U16
+                        | zirk_sema::IntWidth::U32
                         | zirk_sema::IntWidth::U64,
                     )
                     | zirk_sema::Base::Float(zirk_sema::FloatWidth::F64) => true,
+                    zirk_sema::Base::Enum(id) => (checked.enums[id as usize].variants.iter())
+                        .all(|variant| variant.associated.is_empty()),
                     _ => plain_class(context, ty, depth + 1).is_some(),
                 }
         });
@@ -1726,6 +1746,22 @@ fn resolve_route<'a>(
         }
     }
 
+    let of_kind = |kinds: &[RouteParameterBinding]| {
+        (bindings.iter()).find(|binding| kinds.contains(&binding.binding))
+    };
+    if let (Some(file), Some(body)) = (
+        of_kind(&[RouteParameterBinding::FormFile]),
+        of_kind(&[RouteParameterBinding::JsonBody, RouteParameterBinding::Body]),
+    ) {
+        return Err(fail(
+            format!(
+                "`{}` is a file of a form, and `{}` reads the same body in another way",
+                file.label, body.label
+            ),
+            "read the other fields of the form with `form_body`",
+        ));
+    }
+
     let rejects = reject_parameters(context, &thrown, &bindings, &mut imports);
     let unmapped = complete_error_mappings(context, &thrown, &mut errors, &mut imports)
         .map_err(|(cause, help)| fail(cause, &help))?;
@@ -1785,6 +1821,7 @@ fn reject_parameters(
             let text = match binding.binding {
                 RouteParameterBinding::JsonBody => "JSON body validation failed",
                 RouteParameterBinding::FormBody => "Form validation failed",
+                RouteParameterBinding::FormFile => "File validation failed",
                 RouteParameterBinding::Body => "Request body validation failed",
                 _ => "Invalid route parameter",
             };
@@ -2433,30 +2470,19 @@ fn resolve_argument(
         | RouteParameterBinding::Body
             if may_be_absent =>
         {
-            Err((
-                "is an optional body".to_owned(),
-                "make the parameter required".to_owned(),
-            ))
-        }
-        RouteParameterBinding::JsonBody => {
-            let rejection = Rejection::new(binding, 400, "JSON body validation failed");
-            imports.insert("import { JSON } from std.json;".to_owned());
-            if binding.type_name == "Int32" {
-                push_json_scalar(binding, &parameter, prelude);
-            } else {
-                push_json_class(context, binding, &parameter, prelude, imports)?;
-            }
-            push_validators(binding, &parameter, &rejection, prelude)?;
+            push_optional_body(context, binding, default, &parameter, prelude, imports)?;
             Ok(parameter)
         }
-        RouteParameterBinding::Body => {
-            push_body(binding, &parameter, prelude)?;
-            let rejection = Rejection::new(binding, 400, "Request body validation failed");
-            push_validators(binding, &parameter, &rejection, prelude)?;
+        RouteParameterBinding::JsonBody
+        | RouteParameterBinding::FormBody
+        | RouteParameterBinding::Body => {
+            let body = read_body(context, binding, &parameter, imports)?;
+            prelude.extend(body.text);
+            prelude.extend(body.value);
             Ok(parameter)
         }
-        RouteParameterBinding::FormBody => {
-            push_form(context, binding, &parameter, prelude, imports)?;
+        RouteParameterBinding::FormFile => {
+            push_files(context, binding, &parameter, prelude, imports)?;
             Ok(parameter)
         }
         RouteParameterBinding::Request | RouteParameterBinding::Created if may_be_absent => Err((
@@ -2687,7 +2713,81 @@ fn default_literal(
     }
 }
 
-/// Decodes the body into a class through the codec the program declares.
+/// The statements that declare a parameter with what a body has.
+struct BodyRead {
+    /// Read the JSON document into `{parameter}_text`. Empty for other bodies.
+    text: Vec<String>,
+    value: Vec<String>,
+}
+
+fn read_body(
+    context: &RouteContext<'_>,
+    binding: &PortableRouteParameterBinding,
+    parameter: &str,
+    imports: &mut BTreeSet<String>,
+) -> Result<BodyRead, ArgumentFailure> {
+    let (mut text, mut value) = (Vec::new(), Vec::new());
+    let problem = match binding.binding {
+        RouteParameterBinding::FormBody => {
+            push_form(context, binding, parameter, &mut value, imports)?;
+            return Ok(BodyRead { text, value });
+        }
+        RouteParameterBinding::JsonBody => {
+            imports.insert("import { JSON } from std.json;".to_owned());
+            push_json_text(binding, parameter, &mut text);
+            if binding.type_name == "Int32" {
+                push_json_scalar(binding, parameter, &mut value);
+            } else {
+                push_json_class(context, binding, parameter, &mut value, imports)?;
+            }
+            "JSON body validation failed"
+        }
+        _ => {
+            push_body(binding, parameter, &mut value)?;
+            "Request body validation failed"
+        }
+    };
+    let rejection = Rejection::new(binding, 400, problem);
+    push_validators(binding, parameter, &rejection, &mut value)?;
+    Ok(BodyRead { text, value })
+}
+
+/// Reads a body that the client may leave out. Without one the parameter is
+/// null, or its default value; any other body is read as a required one.
+fn push_optional_body(
+    context: &RouteContext<'_>,
+    binding: &PortableRouteParameterBinding,
+    default: Option<&zirk_ast::Expr>,
+    parameter: &str,
+    prelude: &mut Vec<String>,
+    imports: &mut BTreeSet<String>,
+) -> Result<(), ArgumentFailure> {
+    let initial = match default {
+        Some(default) => default_literal(context, default)?,
+        None => "null".to_owned(),
+    };
+    let mut sent = binding.clone();
+    let may_be_null = sent.type_name.ends_with('?');
+    sent.type_name = scalar_type(binding).to_owned();
+    let value = format!("{parameter}_sent");
+    let body = read_body(context, &sent, &value, imports)?;
+    let mut read = format!("{} {parameter} = {value};", body.value.join(" "));
+    // The JSON `null` is a value of the type.
+    if may_be_null && binding.binding == RouteParameterBinding::JsonBody {
+        read = format!(
+            "if {value}_text.trim() == \"null\" {{ {parameter} = null; }} else {{ {read} }}"
+        );
+    }
+    prelude.push(format!(
+        "mut {parameter}: {} = {initial}; if request.body().length != 0 {{ {} {read} }}",
+        binding.type_name,
+        body.text.join(" ")
+    ));
+    Ok(())
+}
+
+/// Decodes the body into a class, or a list of one, through the codec the
+/// program declares.
 fn push_json_class(
     context: &RouteContext<'_>,
     binding: &PortableRouteParameterBinding,
@@ -2695,9 +2795,46 @@ fn push_json_class(
     prelude: &mut Vec<String>,
     imports: &mut BTreeSet<String>,
 ) -> Result<(), ArgumentFailure> {
-    let type_name = &binding.type_name;
+    let element = (binding.type_name.strip_prefix("List<")).and_then(|name| name.strip_suffix('>'));
+    let is_list = element.is_some();
+    let type_name = element.unwrap_or(&binding.type_name);
     let checked = context.checked;
-    let decode = match body_codec(checked, context.sources, type_name) {
+    // What reads one item of a list whose class has its own codec.
+    let mut read_item = None;
+    // And what reads one that is not of a class.
+    let read_value = match type_name {
+        _ if !is_list => None,
+        "String" => Some("_text"),
+        "Boolean" => Some("_boolean"),
+        "Int32" => Some("_int32"),
+        "Int64" => Some("_int64"),
+        "UInt64" => Some("_uint64"),
+        "Float64" => Some("_float64"),
+        _ => None,
+    };
+    let codec = match read_value {
+        Some(_) => Ok(BodyCodec::Generated),
+        None => body_codec(checked, context.sources, type_name),
+    };
+    let decode = match codec {
+        Ok(BodyCodec::Generated) if read_value.is_some() => {
+            read_item = read_value.map(|read| format!("{parameter}_items.{read}()"));
+            String::new()
+        }
+        Ok(BodyCodec::Generated) if is_list => {
+            let own = checked.classes.iter().find(|class| class.name == type_name);
+            let by_hand = own.is_some_and(|class| {
+                class.method("decode_json").is_some() && class.method("__decode_node").is_none()
+            });
+            read_item = Some(if by_hand {
+                format!("{type_name}.decode_json({parameter}_items._value())")
+            } else {
+                format!(
+                    "{type_name}.__decode_node({parameter}_items._document(), {parameter}_items._node())"
+                )
+            });
+            String::new()
+        }
         Ok(BodyCodec::Generated) => {
             format!("{type_name}.decode_json(JSON.parse({parameter}_text))")
         }
@@ -2710,7 +2847,8 @@ fn push_json_class(
                 )
             })?);
             format!(
-                "JSON.decode<{type_name}>({parameter}_text, {}())",
+                "JSON.{}<{type_name}>({parameter}_text, {}())",
+                if is_list { "decode_list" } else { "decode" },
                 codec.name
             )
         }
@@ -2723,27 +2861,47 @@ fn push_json_class(
             ));
         }
     };
-    let import = checked
-        .classes
-        .iter()
-        .find(|class| class.name == *type_name && class.shared)
-        .and_then(|class| class_import(context, class))
-        .ok_or_else(|| {
-            (
-                format!("has type `{type_name}`, which is not shared"),
-                format!("declare it as `share class {type_name}`"),
-            )
-        })?;
-    imports.insert(import);
-    push_json_text(binding, parameter, prelude);
+    if read_value.is_none() {
+        let import = checked
+            .classes
+            .iter()
+            .find(|class| class.name == *type_name && class.shared)
+            .and_then(|class| class_import(context, class))
+            .ok_or_else(|| {
+                (
+                    format!("has type `{type_name}`, which is not shared"),
+                    format!("declare it as `share class {type_name}`"),
+                )
+            })?;
+        imports.insert(import);
+    }
     // A codec written by hand can fail with any error, and none of them may
     // reach the client.
     let rejection = Rejection::new(binding, 400, "Invalid JSON request body");
     // Only the rules of `std.data` say what failed: they are written for who
     // sent the values.
     let with_issues = rejection.with("HTTPRequest._issues_of(failed)");
+    let failures = format!(
+        "catch JsonConversionError(failed) {{ return {with_issues}; }} catch Throwable(_) {{ return {rejection}; }}"
+    );
+    let Some(read_item) = read_item else {
+        prelude.push(format!(
+            "mut {parameter}: {}; try {{ {parameter} = {decode}; }} {failures}",
+            binding.type_name
+        ));
+        return Ok(());
+    };
+    // Each item says what it has wrong, so that the client can correct all.
+    imports.insert("import { JsonIssuesError, JsonItems } from std.json;".to_owned());
     prelude.push(format!(
-        "mut {parameter}: {type_name}; try {{ {parameter} = {decode}; }} catch JsonConversionError(failed) {{ return {with_issues}; }} catch Throwable(_) {{ return {rejection}; }}"
+        "mut {parameter}: {list} = List(); mut {parameter}_found: List<String> = List(); \
+         try {{ inmut {parameter}_items = JsonItems._read({parameter}_text); \
+         while {parameter}_items._has_item() {{ \
+         try {{ {parameter}.add({read_item}); }} catch JsonIssuesError(failed) {{ {parameter}_items._fail(failed); }} \
+         {parameter}_items._advance(); }} {parameter}_found = {parameter}_items._issues(); }} {failures} \
+         if {parameter}_found.length > 0 {{ return {found}; }}",
+        list = binding.type_name,
+        found = rejection.with(&format!("{parameter}_found")),
     ));
     Ok(())
 }
@@ -2801,14 +2959,14 @@ fn push_form(
     let type_name = &binding.type_name;
     let bad_form = Rejection::new(binding, 400, "Invalid form");
     let bad_media = Rejection::new(binding, 415, "Unsupported media type");
-    imports.insert("import { HTTPError, HTTPFormData } from std.http;".to_owned());
+    imports.insert("import { HTTPFormData } from std.http;".to_owned());
     let form = if type_name == "HTTPFormData" {
         parameter.to_owned()
     } else {
         format!("{parameter}_form")
     };
     let read = format!(
-        "mut {parameter}_content_types: List<String> = List(); match request.header_values(\"content-type\") {{ Ok(values) => {{ {parameter}_content_types = values; }} Error(_) => {{ return {bad_media}; }} }} if {parameter}_content_types.length != 1 || {parameter}_content_types[0].split(\";\")[0].trim().to_lowercase() != \"application/x-www-form-urlencoded\" {{ return {bad_media}; }} mut {form}: HTTPFormData = HTTPFormData.create(); match HTTPFormData.parse(request) {{ Ok(fields) => {{ {form} = fields; }} Error(_) => {{ return {bad_form}; }} }}"
+        "inmut {parameter}_media = request._media_type(); if {parameter}_media != \"application/x-www-form-urlencoded\" && {parameter}_media != \"multipart/form-data\" {{ return {bad_media}; }} mut {form}: HTTPFormData = HTTPFormData.create(); match request._form_fields() {{ Ok(fields) => {{ {form} = fields; }} Error(_) => {{ return {bad_form}; }} }}"
     );
     if type_name == "HTTPFormData" {
         prelude.push(read);
@@ -2857,6 +3015,92 @@ fn push_form(
         "mut {parameter}: {type_name}; try {{ {parameter} = {type_name}.decode_json(JSON.parse({form}._as_json([{}]))); }} catch JsonConversionError(failed) {{ return {with_issues}; }} catch Throwable(_) {{ return {bad_form}; }}",
         known.join(", ")
     ));
+    Ok(())
+}
+
+/// Reads the files of a form with one name: exactly one, one or none for a type
+/// with `?`, or all of them for a list.
+fn push_files(
+    context: &RouteContext<'_>,
+    binding: &PortableRouteParameterBinding,
+    parameter: &str,
+    prelude: &mut Vec<String>,
+    imports: &mut BTreeSet<String>,
+) -> Result<(), ArgumentFailure> {
+    const PART: &str = "HTTPMultipartPart";
+    if binding.has_default {
+        return Err((
+            "is a file and has a default value".to_owned(),
+            "use `?` for a file that can be missing; a list is empty without files".to_owned(),
+        ));
+    }
+    let declared = &binding.type_name;
+    let element = (declared.strip_prefix("List<")).and_then(|name| name.strip_suffix('>'));
+    let type_name = element.unwrap_or_else(|| scalar_type(binding));
+    let is_optional = declared.ends_with('?');
+    let create = |part: &str| match type_name {
+        PART => part.to_owned(),
+        _ => format!("{type_name}({part})"),
+    };
+    if type_name != PART {
+        let class = (context.checked.classes.iter())
+            .find(|class| class.name == type_name && class.shared)
+            .filter(|class| {
+                (class.constructors.iter().zip(&class.constructor_throws)).any(
+                    |(params, throws)| {
+                        throws.is_empty()
+                            && matches!(params.as_slice(), [only]
+                                if context.checked.describe_type(only.ty) == PART)
+                    },
+                )
+            });
+        let import = class.and_then(|class| class_import(context, class));
+        imports.insert(import.ok_or_else(|| {
+            (
+                format!("has type `{declared}`, which is not a file of a form"),
+                format!(
+                    "use `{PART}`, or a `share class` whose constructor receives only one and throws nothing; add `?` or use a list of it"
+                ),
+            )
+        })?);
+    }
+    imports.insert(format!("import {{ {PART} }} from std.http;"));
+
+    let shown = binding.key.as_deref().unwrap_or(&binding.label);
+    let key = binding_key(binding);
+    let bad_media = Rejection::new(binding, 415, "Unsupported media type");
+    let bad_form = Rejection::new(binding, 400, "Invalid form");
+    // None of them, except `required`, says something about a file.
+    push_validators(binding, parameter, &bad_form, prelude)?;
+    let files = format!("{parameter}_files");
+    let mut read = format!(
+        "if request._media_type() != \"multipart/form-data\" {{ return {bad_media}; }} match request._form_files({key}) {{ Ok(found) => {{ {files} = found; }} Error(_) => {{ return {bad_form}; }} }}"
+    );
+    // Without a body there are no files either.
+    if is_optional || element.is_some() {
+        read = format!("if request.body().length != 0 {{ {read} }}");
+    }
+    prelude.push(format!("mut {files}: List<{PART}> = List(); {read}"));
+    if element.is_some() {
+        prelude.push(format!(
+            "mut {parameter}: {declared} = List(); for part in {files} {{ {parameter}.add({}); }}",
+            create("part")
+        ));
+        return Ok(());
+    }
+    let several = Rejection::new(binding, 400, &format!("More than one file: {shown}"))
+        .with(&format!("[{key}, \"Type\", \"must be only one file\"]"));
+    prelude.push(format!("if {files}.length > 1 {{ return {several}; }}"));
+    let value = create(&format!("{files}[0]"));
+    prelude.push(if is_optional {
+        format!(
+            "mut {parameter}: {declared} = null; if {files}.length == 1 {{ {parameter} = {value}; }}"
+        )
+    } else {
+        let missing = Rejection::new(binding, 400, &format!("Missing file: {shown}"))
+            .with(&format!("[{key}, \"Required\", \"is required\"]"));
+        format!("if {files}.length == 0 {{ return {missing}; }} inmut {parameter}: {declared} = {value};")
+    });
     Ok(())
 }
 
@@ -2928,7 +3172,9 @@ pub(crate) fn body_codec<'a>(
     type_name: &str,
 ) -> Result<BodyCodec<'a>, &'static str> {
     let Some(own) = checked.classes.iter().find(|class| class.name == type_name) else {
-        return Err("which is neither `Int32` nor a class of the program");
+        return Err(
+            "which is neither `Int32`, a class of the program nor a list of one, of text, numbers or `Boolean`",
+        );
     };
     let implementing = json_codecs(checked, sources, type_name);
     if implementing.is_empty() && checked.data_classes.contains(type_name) {
@@ -2998,8 +3244,11 @@ fn push_json_scalar(
     prelude: &mut Vec<String>,
 ) {
     let bad_json = Rejection::new(binding, 400, "Malformed JSON request body");
-    let bad_scalar = Rejection::new(binding, 400, "Invalid JSON scalar");
-    push_json_text(binding, parameter, prelude);
+    let bad_scalar = Rejection::new(binding, 400, "Invalid JSON scalar").with(&format!(
+        "[\"\", \"Type\", \"must be an integer between {} and {}\"]",
+        i32::MIN,
+        i32::MAX
+    ));
     prelude.push(format!(
         "mut {parameter}_json: Dynamic = JSON.null_value(); try {{ {parameter}_json = JSON.parse({parameter}_text); }} catch JsonConversionError(_) {{ return {bad_json}; }}"
     ));
