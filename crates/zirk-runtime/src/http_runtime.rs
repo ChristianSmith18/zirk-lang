@@ -42,7 +42,7 @@ use crate::network_transport::{
 };
 
 use crate::http_limits::{ServerLimits, handler_expired, rejection};
-use crate::http_waits::{Activity, BodyWatch, Expired, TrackedBody, within_limit};
+use crate::http_waits::{Activity, BodyWatch, Expired, ResponseWait, TrackedBody, within_limit};
 
 type HttpClientRequestBody = UnsyncBoxBody<Bytes, UnfinishedUpload>;
 
@@ -1725,10 +1725,15 @@ impl HttpStreamingResponse {
             return Err(HttpRuntimeError::InvalidRequest);
         }
         self.stream_started = true;
-        self.read_chunk_inner(max_bytes)
+        self.read_chunk_inner(max_bytes, None)
     }
 
-    fn read_chunk_inner(&mut self, max_bytes: usize) -> Result<Option<Vec<u8>>, HttpRuntimeError> {
+    /// `wait` bounds the whole of a body that is read at once.
+    fn read_chunk_inner(
+        &mut self,
+        max_bytes: usize,
+        wait: Option<&mut ResponseWait>,
+    ) -> Result<Option<Vec<u8>>, HttpRuntimeError> {
         if crate::executor::current_task() != self.owner {
             return Err(HttpRuntimeError::InvalidRequest);
         }
@@ -1743,7 +1748,7 @@ impl HttpStreamingResponse {
             return Ok(None);
         };
         let next = crate::network_future::block_on_current(async {
-            tokio::time::timeout(self.response_idle_timeout, async {
+            let part = async {
                 match body {
                     HttpStreamingBody::Http1(body) => loop {
                         let Some(frame) = body.frame().await else {
@@ -1765,9 +1770,13 @@ impl HttpStreamingResponse {
                         Ok(Some(chunk))
                     }
                 }
-            })
-            .await
-            .map_err(|_| HttpRuntimeError::Timeout)?
+            };
+            match wait {
+                Some(wait) => wait.next(part).await?,
+                None => tokio::time::timeout(self.response_idle_timeout, part)
+                    .await
+                    .map_err(|_| HttpRuntimeError::Timeout)?,
+            }
         })
         .map_err(|error| match error {
             crate::network_future::NetworkFutureError::Cancelled => HttpRuntimeError::Cancelled,
@@ -1804,7 +1813,9 @@ impl HttpStreamingResponse {
         }
         self.body_consumed = true;
         let mut result = Vec::new();
-        while let Some(chunk) = self.read_chunk_inner(64 * 1024)? {
+        let mut wait = ResponseWait::new(self.response_idle_timeout);
+        while let Some(chunk) = self.read_chunk_inner(64 * 1024, Some(&mut wait))? {
+            wait.received(chunk.len());
             append_bounded_body(&mut result, &chunk, MAX_HTTP_BUFFERED_BODY_BYTES)?;
         }
         Ok(result)
@@ -1898,13 +1909,12 @@ async fn run_http2_request(
             .map_err(|_| HttpRuntimeError::Protocol)?;
         let mut raw = Vec::new();
         let mut body = body;
+        let mut wait = ResponseWait::new(command.timeouts.response_idle);
         loop {
             let frame = tokio::select! {
                 biased;
                 _ = response_tx.closed() => return Err(HttpRuntimeError::Cancelled),
-                frame = tokio::time::timeout(command.timeouts.response_idle, body.frame()) => {
-                    frame.map_err(|_| HttpRuntimeError::Timeout)?
-                }
+                frame = wait.next(body.frame()) => frame?,
             };
             let Some(frame) = frame else {
                 break;
@@ -1915,6 +1925,7 @@ async fn run_http2_request(
                     return Err(HttpRuntimeError::BodyTooLarge);
                 }
                 raw.extend_from_slice(&chunk);
+                wait.received(chunk.len());
             }
         }
         // This runs on the reactor, so it awaits the decoder instead of
@@ -2303,6 +2314,35 @@ impl Http2RequestSender {
 enum HttpReusableConnection {
     Http1(Http1ReusableConnection),
     Http2(Http2ReusableConnection),
+}
+
+/// An HTTP/1.1 connection out of its pool for one request.
+pub(crate) struct Http1Exchange {
+    connection: HttpReusableConnection,
+    origin: String,
+    sequence: u64,
+    generation: u64,
+    timeouts: HttpTimeouts,
+}
+
+impl Http1Exchange {
+    pub(crate) fn send(
+        &mut self,
+        request: HttpRequestValues,
+        grant: &EffectiveNetworkGrant,
+    ) -> Result<HttpResponseValues, HttpRuntimeError> {
+        self.connection.send(request, grant, self.timeouts)
+    }
+
+    pub(crate) fn send_streaming(
+        &mut self,
+        request: HttpRequestValues,
+        grant: &EffectiveNetworkGrant,
+        producer: impl FnMut() -> Result<Option<Vec<u8>>, HttpRuntimeError>,
+    ) -> Result<HttpResponseValues, HttpRuntimeError> {
+        self.connection
+            .send_streaming(request, grant, self.timeouts, producer)
+    }
 }
 
 impl HttpReusableConnection {
@@ -2706,8 +2746,9 @@ impl Http1ReusableConnection {
             let (headers, mut body, _decoder) =
                 decode_response_body(headers, HttpStreamingBody::Http1(body), &accepted)?;
             let mut bytes = Vec::new();
+            let mut wait = ResponseWait::new(timeouts.response_idle);
             loop {
-                let chunk = tokio::time::timeout(timeouts.response_idle, async {
+                let part = async {
                     match &mut body {
                         HttpStreamingBody::Http1(body) => loop {
                             let Some(frame) = body.frame().await else {
@@ -2729,10 +2770,11 @@ impl Http1ReusableConnection {
                             Ok(Some(chunk))
                         }
                     }
-                })
-                .await
-                .map_err(|_| HttpRuntimeError::Timeout)??;
-                let Some(chunk) = chunk else { break };
+                };
+                let Some(chunk) = wait.next(part).await?? else {
+                    break;
+                };
+                wait.received(chunk.len());
                 if bytes.len().saturating_add(chunk.len()) > MAX_HTTP_BUFFERED_BODY_BYTES {
                     return Err(HttpRuntimeError::BodyTooLarge);
                 }
@@ -2883,8 +2925,9 @@ impl Http1ReusableConnection {
             let (headers, mut body, _decoder) =
                 decode_response_body(headers, HttpStreamingBody::Http1(body), &accepted)?;
             let mut bytes = Vec::new();
+            let mut wait = ResponseWait::new(timeouts.response_idle);
             loop {
-                let chunk = tokio::time::timeout(timeouts.response_idle, async {
+                let part = async {
                     match &mut body {
                         HttpStreamingBody::Http1(body) => loop {
                             let Some(frame) = body.frame().await else {
@@ -2906,10 +2949,11 @@ impl Http1ReusableConnection {
                             Ok(Some(chunk))
                         }
                     }
-                })
-                .await
-                .map_err(|_| HttpRuntimeError::Timeout)??;
-                let Some(chunk) = chunk else { break };
+                };
+                let Some(chunk) = wait.next(part).await?? else {
+                    break;
+                };
+                wait.received(chunk.len());
                 if bytes.len().saturating_add(chunk.len()) > MAX_HTTP_BUFFERED_BODY_BYTES {
                     return Err(HttpRuntimeError::BodyTooLarge);
                 }
@@ -3027,6 +3071,9 @@ pub struct HttpClientPool {
     protocol: HttpProtocolPreference,
     sequence: u64,
     connections: HashMap<String, (HttpReusableConnection, u64)>,
+    /// Changes when the connections are dropped, so that one in use by then is
+    /// not kept afterwards.
+    generation: u64,
     #[cfg(feature = "http3")]
     http3_connections: HashMap<String, (Arc<crate::http3_transport::Http3ClientSession>, u64)>,
     #[cfg(feature = "http3")]
@@ -3108,6 +3155,7 @@ impl HttpClientPool {
             protocol: HttpProtocolPreference::Auto,
             sequence: 0,
             connections: HashMap::new(),
+            generation: 0,
             #[cfg(feature = "http3")]
             http3_connections: HashMap::new(),
             #[cfg(feature = "http3")]
@@ -3193,6 +3241,7 @@ impl HttpClientPool {
     /// Forgets every idle connection.
     pub(crate) fn drop_connections(&mut self) {
         self.connections.clear();
+        self.generation += 1;
         #[cfg(feature = "http3")]
         self.http3_connections.clear();
     }
@@ -3226,6 +3275,7 @@ impl HttpClientPool {
             http3: with_identity(http3),
         });
         self.connections.clear();
+        self.generation += 1;
         #[cfg(feature = "http3")]
         self.http3_connections.clear();
         Ok(())
@@ -3881,6 +3931,57 @@ impl HttpClientPool {
         Ok(Some(sender))
     }
 
+    /// Takes the HTTP/1.1 connection that `ensure_shared_connection` left for
+    /// this request, whose grant has been checked, so that the caller can
+    /// release the pool for the exchange: no other origin waits for this one.
+    pub(crate) fn take_shared_http1(
+        &mut self,
+        request: &mut HttpRequestValues,
+    ) -> Result<Http1Exchange, HttpRuntimeError> {
+        let origin = request.url.origin();
+        self.add_jar_cookies(request, SystemTime::now())?;
+        let (connection, _) = self
+            .connections
+            .remove(&origin)
+            .ok_or(HttpRuntimeError::Transport)?;
+        self.sequence = self.sequence.wrapping_add(1).max(1);
+        Ok(Http1Exchange {
+            connection,
+            origin,
+            sequence: self.sequence,
+            generation: self.generation,
+            timeouts: self.timeouts,
+        })
+    }
+
+    /// Applies response policy after an exchange outside the pool, and keeps
+    /// the connection if it is still of use.
+    pub(crate) fn finish_shared_http1(
+        &mut self,
+        exchange: Http1Exchange,
+        request_url: &zirk_runtime_core::http_values::Url,
+        response: &HttpResponseValues,
+    ) {
+        self.store_response_cookies(&response.headers, request_url, SystemTime::now());
+        if response_connection_closes(&response.headers)
+            || exchange.generation != self.generation
+            || self.connections.contains_key(&exchange.origin)
+        {
+            return;
+        }
+        if self.connections.len() >= self.max_origins
+            && let Some(oldest) = self
+                .connections
+                .iter()
+                .min_by_key(|(_, (_, last_used))| *last_used)
+                .map(|(origin, _)| origin.clone())
+        {
+            self.connections.remove(&oldest);
+        }
+        self.connections
+            .insert(exchange.origin, (exchange.connection, exchange.sequence));
+    }
+
     /// Applies response policy after an HTTP/2 stream completes outside the
     /// client pool lock.
     pub(crate) fn finish_shared_http2(
@@ -3903,6 +4004,7 @@ impl HttpClientPool {
     /// Closes every idle pooled connection immediately.
     pub fn close(&mut self) {
         self.connections.clear();
+        self.generation += 1;
     }
 
     pub fn pooled_origin_count(&self) -> usize {
@@ -9743,6 +9845,10 @@ mod tests {
                 match reader.read(&mut byte) {
                     Ok(0) => return true,
                     Ok(_) => {}
+                    // Closed before the client had read all of the frame.
+                    Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {
+                        return true;
+                    }
                     Err(error)
                         if error.kind() == std::io::ErrorKind::WouldBlock
                             || error.kind() == std::io::ErrorKind::TimedOut =>

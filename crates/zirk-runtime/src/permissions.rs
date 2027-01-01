@@ -936,13 +936,38 @@ fn report_denial_to_test_runner(capability: &str, resource: &str) {
 fn warn_denied(capability: &str, resource: &str, requester: &str) {
     report_denial_to_test_runner(capability, resource);
     let key = format!("{capability}\0{resource}\0{requester}");
-    let warned = WARNED_DENIALS.get_or_init(|| Mutex::new(BTreeSet::new()));
-    let mut warned = warned
+    warn_once(key, || denial_text(capability, resource, requester));
+}
+
+/// How many different denials a process reports. The resource can come from a
+/// remote peer, which must not fill the memory or the log.
+const MAX_WARNED_DENIALS: usize = 256;
+
+fn warn_once(key: String, text: impl FnOnce() -> String) {
+    let mut warned = WARNED_DENIALS
+        .get_or_init(|| Mutex::new(BTreeSet::new()))
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if warned.insert(key) {
-        eprintln!("{}", denial_text(capability, resource, requester));
+    if let Some(line) = new_warning(&mut warned, key, text) {
+        eprintln!("{line}");
     }
+}
+
+/// The line to print for a denial, unless it was reported or there were too
+/// many. The last one says that no more will follow.
+fn new_warning(
+    warned: &mut BTreeSet<String>,
+    key: String,
+    text: impl FnOnce() -> String,
+) -> Option<String> {
+    if warned.len() >= MAX_WARNED_DENIALS || !warned.insert(key) {
+        return None;
+    }
+    let mut line = text();
+    if warned.len() == MAX_WARNED_DENIALS {
+        line.push_str("\nzirk warning: further denied operations will not be reported");
+    }
+    Some(line)
 }
 
 fn warn_scoped_denial(
@@ -954,17 +979,13 @@ fn warn_scoped_denial(
 ) {
     report_denial_to_test_runner(capability, resource);
     let key = format!("{capability}\0{resource}\0{operation}\0{extent:?}\0{requester}");
-    let warned = WARNED_DENIALS.get_or_init(|| Mutex::new(BTreeSet::new()));
-    let mut warned = warned
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if warned.insert(key) {
+    warn_once(key, || {
         let attempted = format!(
             "{operation} ({}) under {capability}",
             filesystem_extent_label(extent)
         );
-        eprintln!("{}", denial_text(&attempted, resource, requester));
-    }
+        denial_text(&attempted, resource, requester)
+    });
 }
 
 /// Whether nobody but the user started this program. The launcher names the
@@ -1595,6 +1616,22 @@ fn read_approval_key(path: &std::path::Path) -> Result<Vec<u8>, ()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeated_and_excessive_denials_are_not_reported() {
+        let mut warned = BTreeSet::new();
+        let mut report =
+            |index: usize| new_warning(&mut warned, index.to_string(), || "denied".into());
+        assert_eq!(report(0).as_deref(), Some("denied"));
+        assert_eq!(report(0), None);
+        for index in 1..MAX_WARNED_DENIALS - 1 {
+            assert!(report(index).is_some());
+        }
+        let last = report(MAX_WARNED_DENIALS).unwrap();
+        assert!(last.contains("will not be reported"), "{last}");
+        assert_eq!(report(MAX_WARNED_DENIALS + 1), None);
+        assert_eq!(warned.len(), MAX_WARNED_DENIALS);
+    }
 
     #[test]
     fn no_field_can_forge_a_line_or_drive_the_terminal() {

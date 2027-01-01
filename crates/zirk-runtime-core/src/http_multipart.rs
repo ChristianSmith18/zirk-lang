@@ -58,7 +58,7 @@ pub fn encode_multipart(
         {
             return Err(MultipartError::InvalidHeaders);
         }
-        if contains_next_part_delimiter(&part.body, boundary_bytes) {
+        if contains_delimiter(&part.body, boundary_bytes) {
             return Err(MultipartError::InvalidSyntax);
         }
 
@@ -91,13 +91,17 @@ pub fn encode_multipart(
     Ok(encoded)
 }
 
-fn contains_next_part_delimiter(body: &[u8], boundary: &[u8]) -> bool {
+/// Whether a line of the body starts with the delimiter. What follows it does
+/// not matter: parsers accept padding after it, and the encoder itself adds the
+/// line break after a body that ends with it.
+fn contains_delimiter(body: &[u8], boundary: &[u8]) -> bool {
     let mut delimiter = Vec::with_capacity(boundary.len() + 4);
     delimiter.extend_from_slice(b"\r\n--");
     delimiter.extend_from_slice(boundary);
-    delimiter.extend_from_slice(b"\r\n");
-    body.windows(delimiter.len())
-        .any(|window| window == delimiter)
+    body.starts_with(&delimiter[2..])
+        || body
+            .windows(delimiter.len())
+            .any(|window| window == delimiter)
 }
 
 fn validate_quoted_parameter(value: &str, allow_empty: bool) -> Result<(), MultipartError> {
@@ -643,5 +647,30 @@ mod tests {
             encode_multipart(&[part], "chosen"),
             Err(MultipartError::InvalidSyntax)
         );
+    }
+
+    #[test]
+    fn a_body_with_any_form_of_the_delimiter_is_refused() {
+        let encode = |body: &[u8]| {
+            encode_multipart(
+                &[MultipartPart {
+                    name: "f".into(),
+                    filename: None,
+                    content_type: None,
+                    body: body.to_vec(),
+                }],
+                "B",
+            )
+        };
+        for body in [
+            &b"x\r\n--B\r\ny"[..],
+            b"x\r\n--B--",
+            b"x\r\n--B \r\ny",
+            b"x\r\n--B",
+            b"--B\r\ny",
+        ] {
+            assert_eq!(encode(body), Err(MultipartError::InvalidSyntax), "{body:?}");
+        }
+        assert!(encode(b"x--B\r\n-B\r\n--C").is_ok());
     }
 }

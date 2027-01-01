@@ -3031,7 +3031,7 @@ share fn demo(): Int32 {
                     revision: None,
                     registry_identity: None,
                     signing_key_id: None,
-                    hash: format!("sha256:{package_hash}"),
+                    hash: package_hash,
                     package_root: "src/package.zrk".into(),
                 },
             )]
@@ -3767,7 +3767,7 @@ fn protected_operation_prompt_uses_the_active_dependency_identity_and_path() {
     );
     let stderr = String::from_utf8_lossy(&run.stderr);
     assert!(
-        stderr.contains("requested by acme.permissions 1.0.0 [sha256:")
+        stderr.contains("requested by acme.permissions 1.0.0 [sha256-v2:")
             && stderr.contains("via permission.consumer -> acme.permissions"),
         "dependency identity and active dependency path are missing: {stderr}"
     );
@@ -12963,7 +12963,7 @@ fn an_external_package_reexport_compiles_and_runs_through_the_native_backend() {
                     revision: None,
                     registry_identity: None,
                     signing_key_id: None,
-                    hash: format!("sha256:{hash}"),
+                    hash,
                     package_root: manifest.entry.to_string_lossy().into_owned(),
                 },
             )]
@@ -13031,7 +13031,7 @@ fn generic_union_aliases_cross_external_source_package_boundaries() {
                     revision: None,
                     registry_identity: None,
                     signing_key_id: None,
-                    hash: format!("sha256:{hash}"),
+                    hash,
                     package_root: manifest.entry.to_string_lossy().into_owned(),
                 },
             )]
@@ -13129,7 +13129,7 @@ fn compiled_package_union_metadata_is_checked_before_link() {
                         revision: None,
                         registry_identity: None,
                         signing_key_id: None,
-                        hash: format!("sha256:{hash}"),
+                        hash,
                         package_root: "src/package.zrk".into(),
                     },
                 )]

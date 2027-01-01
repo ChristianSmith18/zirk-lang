@@ -551,12 +551,17 @@ impl TcpStream {
     }
 
     pub fn shutdown(&mut self) -> Result<(), NetworkTransportError> {
-        map_wait(crate::network_future::block_on_current(async {
-            self.inner
-                .shutdown()
-                .await
-                .map_err(crate::network_cause::io)
-        }))?
+        // The goodbye waits for a peer that has stopped reading.
+        let limit = self.io.write_timeout.unwrap_or(DEFAULT_NETWORK_TIMEOUT);
+        map_wait(crate::network_future::block_on_current(timed(
+            Some(limit),
+            async {
+                self.inner
+                    .shutdown()
+                    .await
+                    .map_err(crate::network_cause::io)
+            },
+        )))?
     }
 }
 
@@ -1385,6 +1390,10 @@ impl TlsClientStream {
         prepared: PreparedTlsClient,
     ) -> Result<Self, NetworkTransportError> {
         let peer = stream.peer_address();
+        let io = StreamIo {
+            accepted: 0,
+            ..stream.io
+        };
         let stream = stream.into_inner();
         let connector = tokio_rustls::TlsConnector::from(prepared.config);
         let inner = map_wait(crate::network_future::block_on_current(async move {
@@ -1400,11 +1409,7 @@ impl TlsClientStream {
             .await
             .map_err(|_| NetworkTransportError::TlsHandshake)?
         }))??;
-        Ok(Self {
-            inner,
-            peer,
-            io: StreamIo::default(),
-        })
+        Ok(Self { inner, peer, io })
     }
 
     /// Completes an HTTP/1.1 TLS handshake over an already-authorized TCP
@@ -1947,12 +1952,17 @@ impl TlsClientStream {
     }
 
     pub fn shutdown(&mut self) -> Result<(), NetworkTransportError> {
-        map_wait(crate::network_future::block_on_current(async {
-            self.inner
-                .shutdown()
-                .await
-                .map_err(crate::network_cause::io)
-        }))?
+        // The goodbye waits for a peer that has stopped reading.
+        let limit = self.io.write_timeout.unwrap_or(DEFAULT_NETWORK_TIMEOUT);
+        map_wait(crate::network_future::block_on_current(timed(
+            Some(limit),
+            async {
+                self.inner
+                    .shutdown()
+                    .await
+                    .map_err(crate::network_cause::io)
+            },
+        )))?
     }
 }
 
@@ -2460,12 +2470,17 @@ impl TlsServerStream {
     }
 
     pub fn shutdown(&mut self) -> Result<(), NetworkTransportError> {
-        map_wait(crate::network_future::block_on_current(async {
-            self.inner
-                .shutdown()
-                .await
-                .map_err(crate::network_cause::io)
-        }))?
+        // The goodbye waits for a peer that has stopped reading.
+        let limit = self.io.write_timeout.unwrap_or(DEFAULT_NETWORK_TIMEOUT);
+        map_wait(crate::network_future::block_on_current(timed(
+            Some(limit),
+            async {
+                self.inner
+                    .shutdown()
+                    .await
+                    .map_err(crate::network_cause::io)
+            },
+        )))?
     }
 }
 
@@ -3544,7 +3559,9 @@ mod tests {
             .unwrap(),
         );
         let outcome = Executor::new().run_with_root(move || {
-            let tcp = TcpStream::connect(&tcp_origin, Arc::clone(&grant)).unwrap();
+            let mut tcp = TcpStream::connect(&tcp_origin, Arc::clone(&grant)).unwrap();
+            tcp.io.read_timeout = Some(Duration::from_secs(21));
+            tcp.io.write_timeout = Some(Duration::from_secs(22));
             let prepared = TlsClientStream::prepare_tcp_upgrade(
                 &https_origin,
                 tcp.peer_address(),
@@ -3555,6 +3572,8 @@ mod tests {
             )
             .unwrap();
             let mut tls = TlsClientStream::wrap_tcp(tcp, prepared).unwrap();
+            assert_eq!(tls.io.read_timeout, Some(Duration::from_secs(21)));
+            assert_eq!(tls.io.write_timeout, Some(Duration::from_secs(22)));
             assert_eq!(
                 tls.negotiated_alpn().as_deref(),
                 Some("zirk-runtime-upgrade/1")
@@ -3563,6 +3582,57 @@ mod tests {
             assert_eq!(tls.read(4).unwrap(), Some(b"pong".to_vec()));
             0
         });
+        server.join().unwrap();
+        assert!(matches!(outcome, crate::task::TaskOutcome::Value(0)));
+    }
+
+    #[test]
+    fn a_tls_shutdown_does_not_wait_for_a_peer_that_never_reads() {
+        let server_config = TlsServerConfig::from_der(
+            vec![include_bytes!("../testdata/tls-loopback-cert.der").to_vec()],
+            include_bytes!("../testdata/tls-loopback-key.der").to_vec(),
+            false,
+        )
+        .unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let (done, finished) = tokio::sync::oneshot::channel::<()>();
+        let server = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async move {
+                let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+                let (socket, _) = listener.accept().await.unwrap();
+                let acceptor = tokio_rustls::TlsAcceptor::from(Arc::clone(&server_config.0));
+                let _stream = acceptor.accept(socket).await.unwrap();
+                let _ = finished.await;
+            });
+        });
+
+        let origin = format!("https://127.0.0.1:{}", address.port());
+        let grant = Arc::new(
+            EffectiveNetworkGrant::from_verified_scopes([origin.clone()], [address.to_string()])
+                .unwrap(),
+        );
+        let outcome = Executor::new().run_with_root(move || {
+            let mut stream = TlsClientStream::connect_with_trust_roots(
+                &origin,
+                grant,
+                vec![include_bytes!("../testdata/tls-loopback-root.der").to_vec()],
+                false,
+            )
+            .unwrap();
+            stream.io.write_timeout = Some(Duration::from_millis(200));
+            let chunk = vec![0; MAX_TCP_WRITE_BYTES];
+            let refused = (0..64).find_map(|_| stream.write_all(&chunk).err());
+            assert_eq!(refused, Some(NetworkTransportError::Timeout));
+            assert_eq!(stream.shutdown(), Err(NetworkTransportError::Timeout));
+            0
+        });
+        let _ = done.send(());
         server.join().unwrap();
         assert!(matches!(outcome, crate::task::TaskOutcome::Value(0)));
     }

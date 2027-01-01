@@ -74,8 +74,8 @@ behavior belong in packages built on this module.
 > `HTTPResponse.protocol()` reports `HTTP1`, `HTTP2`, `HTTP3`, or `Unknown`.
 > Integration tests verify HTTP/1.1 and HTTP/2 reporting against independent
 > peers. A client may be shared by tasks in the same
-> approved executor and project/manifest identity. HTTP/1.1 requests use a
-> cooperative FIFO queue; HTTP/2 allows up to eight simultaneous streams on
+> approved executor and project/manifest identity. HTTP/1.1 requests to one
+> origin use a cooperative FIFO queue, and other origins do not wait for it; HTTP/2 allows up to eight simultaneous streams on
 > one connection. Every request checks its exact network consent. `close()` waits
 > for admitted operations. If cancellation interrupts `close()` before the
 > drain completes, the client remains open and may be closed again. Executor
@@ -544,7 +544,10 @@ framing, connection state, and response decoding run on the native reactor;
 cancelling one request resets only its stream. Explicit proxy constructors are
 available. `HTTPClientOptions` sets connect, response-header, and response-body
 idle timeouts independently; each accepts 1 to 3,600,000 ms, with defaults of
-10,000, 30,000, and 30,000 ms. The options compose with direct, proxy, custom
+10,000, 30,000, and 30,000 ms. Reading a whole buffered response may also wait
+for at most ten idle timeouts in all, plus one second for every 16 KiB
+received, so a server that trickles bytes cannot hold a request indefinitely;
+streamed responses have only the idle timeout. The options compose with direct, proxy, custom
 trust-root, and proxy-plus-trust-root clients through
 `create_with_options`, `create_with_options_and_proxy`,
 `create_with_options_and_trust_roots`, and
@@ -975,7 +978,8 @@ filename also receive an opaque task-owned temporary upload resource. Use
 1..65,536 bytes or an offset past the part end returns
 `HTTPStreamChunk.Error(HTTPError.InvalidArgument)`. The client filename never
 selects the temporary path. Closing is idempotent, and any remaining files are
-removed when the owning task exits. `bytes()` remains available for compatibility.
+removed when the owning task exits. One task can hold 64 temporary uploads at a
+time, so a form with more files than that is refused with an `HTTPError`.
 Streaming
 request producers are available through the bounded `HTTP.request_stream`,
 `HTTP.request_stream_named`, `HTTP.request_stream_result`,

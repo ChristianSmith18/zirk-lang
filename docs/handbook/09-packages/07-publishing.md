@@ -48,6 +48,10 @@ zirk yank --registry default acme.widget@1.2.3
 zirk unyank --registry default acme.widget@1.2.3
 ```
 
+Each entry of `package_prefixes` ends at a name segment: `acme.` covers
+`acme.widget`, and `acme` also covers the package `acme` itself, but neither
+covers `acmecorp.widget` or `acme-tools`.
+
 The private key path is explicit; private bytes are never accepted as an
 argument or written into the package, lockfile, cache, or CLI output. Registry
 records bind package identity/version and the raw artifact digest to the
