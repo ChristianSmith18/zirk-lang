@@ -330,6 +330,8 @@ fn placed(file: &SourceFile, mut token: Token) -> Token {
 mod tests {
     use std::path::PathBuf;
 
+    use zirk_diagnostics::Severity;
+
     use super::*;
 
     /// A copy of a program of the repository, to change it.
@@ -446,20 +448,33 @@ mod tests {
                 place(number).unwrap_or(number)
             } else if out.ends_with("end: ") && number > 0 {
                 place(number - 1).map_or(number, |end| end + 1)
+            } else if out.ends_with(&format!(".{file}.")) {
+                place(number).unwrap_or(number)
             } else if bytes.get(at) == Some(&b'.')
                 && bytes.get(at + 1).is_some_and(u8::is_ascii_digit)
             {
                 // `kind.file.position` is how what a place generates is named.
                 file = number;
                 number
-            } else if out.ends_with(&format!("{file}.")) {
-                place(number).unwrap_or(number)
             } else {
                 number
             };
             out.push_str(&number.to_string());
         }
         out
+    }
+
+    /// Where two texts start to differ.
+    fn difference(kept: &str, fresh: &str) -> String {
+        let at = (kept.bytes().zip(fresh.bytes()))
+            .take_while(|(a, b)| a == b)
+            .count();
+        let around = |text: &str| {
+            let text = text.as_bytes();
+            let shown = &text[at.saturating_sub(300)..(at + 200).min(text.len())];
+            String::from_utf8_lossy(shown).into_owned()
+        };
+        format!("kept  {}\nfresh {}", around(kept), around(fresh))
     }
 
     /// The machine code of the program, by the name of each object, and how
@@ -533,24 +548,12 @@ mod tests {
         assert!(code == from_nothing, "{}: the code", copy.entry.display());
         let fresh = copy.build().expect("a build from the start agrees");
         let (kept, fresh) = (lowered(&program), lowered(&fresh));
-        if kept != fresh {
-            let at = kept
-                .bytes()
-                .zip(fresh.bytes())
-                .take_while(|(a, b)| a == b)
-                .count();
-            let around = |text: &str| {
-                let text = text.as_bytes();
-                let shown = &text[at.saturating_sub(300)..(at + 200).min(text.len())];
-                String::from_utf8_lossy(shown).into_owned()
-            };
-            panic!(
-                "{}:\nkept  {}\nfresh {}",
-                copy.entry.display(),
-                around(&kept),
-                around(&fresh)
-            );
-        }
+        assert!(
+            kept == fresh,
+            "{}:\n{}",
+            copy.entry.display(),
+            difference(&kept, &fresh)
+        );
         Some(changes)
     }
 
@@ -576,6 +579,290 @@ mod tests {
                 });
             }
         });
+    }
+
+    /// Numbers that follow from a seed, so a failure can be repeated.
+    struct Chance(u64);
+
+    impl Chance {
+        fn below(&mut self, end: usize) -> usize {
+            // splitmix64
+            self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut mixed = self.0;
+            mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            ((mixed ^ (mixed >> 31)) % end as u64) as usize
+        }
+
+        fn of<'a, T>(&mut self, from: &'a [T]) -> &'a T {
+            &from[self.below(from.len())]
+        }
+    }
+
+    /// `text` with one change that a person could make, or nearly.
+    fn edited(text: &str, chance: &mut Chance) -> Option<String> {
+        let source = SourceFile::new("edited.zrk", text);
+        let tokens = zirk_lexer::tokenize(&source, &mut DiagnosticSink::new());
+        let spans = (tokens.iter())
+            .map(|token| token.span.start as usize..token.span.end as usize)
+            .filter(|span| !span.is_empty() && text.get(span.clone()).is_some())
+            .collect::<Vec<_>>();
+        let lines = text.split_inclusive('\n').collect::<Vec<_>>();
+        if spans.len() < 2 || lines.len() < 2 {
+            return None;
+        }
+        let (at, line) = (chance.below(spans.len() - 1), chance.below(lines.len()));
+        let (token, next) = (spans[at].clone(), spans[at + 1].clone());
+        let like = |first: fn(char) -> bool| {
+            let starts = |span: &std::ops::Range<usize>| text[span.clone()].starts_with(first);
+            (spans.iter().filter(|span| starts(span)).cloned()).collect::<Vec<_>>()
+        };
+        let with = |range: std::ops::Range<usize>, new: &str| {
+            format!("{}{new}{}", &text[..range.start], &text[range.end..])
+        };
+        let with_lines = |lines: Vec<&str>| lines.concat();
+        let now = match chance.below(12) {
+            0 | 1 => {
+                let numbers = like(|first| first.is_ascii_digit());
+                if numbers.is_empty() {
+                    return None;
+                }
+                let number = chance.below(300).to_string();
+                with(chance.of(&numbers).clone(), &number)
+            }
+            2 => with(token, ""),
+            3 => {
+                let twice = format!("{0} {0}", &text[token.clone()]);
+                with(token, &twice)
+            }
+            4 => {
+                let swapped = format!("{} {}", &text[next.clone()], &text[token.clone()]);
+                with(token.start..next.end, &swapped)
+            }
+            5 | 6 => {
+                let names = like(|first| first.is_alphabetic());
+                if names.is_empty() {
+                    return None;
+                }
+                let name = text[chance.of(&names).clone()].to_owned();
+                with(chance.of(&names).clone(), &name)
+            }
+            7 => {
+                let mut lines = lines;
+                lines.remove(line);
+                with_lines(lines)
+            }
+            8 | 9 => {
+                let copied = *chance.of(&lines);
+                let mut lines = lines;
+                lines.insert(line, copied);
+                with_lines(lines)
+            }
+            10 => {
+                let mut lines = lines;
+                lines.insert(line, "    // é\n\n");
+                with_lines(lines)
+            }
+            _ => {
+                let mut lines = lines;
+                let other = chance.below(lines.len());
+                lines.swap(line, other);
+                with_lines(lines)
+            }
+        };
+        (now != text).then_some(now)
+    }
+
+    /// Tells what was being tried when the compiler panics.
+    struct Told(String);
+
+    impl Drop for Told {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                println!("TRIED {}", self.0);
+            }
+        }
+    }
+
+    #[derive(Debug, Default)]
+    struct Edits {
+        /// Put in the program that was built, and right.
+        right: usize,
+        /// Put in the program that was built, and wrong.
+        wrong: usize,
+        from_the_start: usize,
+    }
+
+    /// Makes changes one after the other, as `zirk watch` receives them, and
+    /// compares each program and what is told about it with a build from the
+    /// start. A wrong change is undone.
+    fn change_at_random(original: &Copy, seed: u64, changes: usize) -> Option<Edits> {
+        let build = || {
+            let mut sink = DiagnosticSink::new();
+            let program =
+                crate::frontend::run_frontend_to_build(&original.entry, &|_, _| {}, &mut sink);
+            (program, sink)
+        };
+        // With an error, how many of the warnings are told depends on the step
+        // that found it.
+        let told = |sink: &DiagnosticSink| {
+            (sink.diagnostics().iter())
+                .filter(|one| !sink.has_errors() || one.severity == Severity::Error)
+                .map(|one| one.render())
+                .collect::<Vec<_>>()
+        };
+        // What is told when it is checked again has to be all there is to tell.
+        let usable = |program: Option<FrontendResult>, sink: &DiagnosticSink| {
+            let mut program = program?;
+            let mut again = DiagnosticSink::new();
+            let same = check(&mut program, &mut again) && told(&again) == told(sink);
+            same.then_some(program)
+        };
+        let (program, sink) = build();
+        let mut program = usable(program, &sink)?;
+        let paths = (program.sources.files())
+            .filter(|(_, file)| {
+                file.identity()
+                    .is_some_and(|identity| identity.package == "local")
+            })
+            .map(|(_, file)| PathBuf::from(file.name()))
+            .filter(|path| path.is_file())
+            .collect::<Vec<_>>();
+        let mut parts = zirk_codegen_llvm::Parts::default();
+        let kept_code = original.directory.join("kept");
+        let fresh_code = original.directory.join("fresh");
+        let mut chance = Chance(seed);
+        let mut edits = Edits::default();
+        for change in 0..changes {
+            let path = chance.of(&paths);
+            let before = std::fs::read_to_string(path).expect("read");
+            let Some(text) = edited(&before, &mut chance) else {
+                continue;
+            };
+            let about = || {
+                let differs = (before.lines().zip(text.lines()))
+                    .position(|(before, now)| before != now)
+                    .unwrap_or(0);
+                let shown = |text: &str| {
+                    let lines = text.lines().skip(differs.saturating_sub(2)).take(6);
+                    lines.collect::<Vec<_>>().join("\n")
+                };
+                format!(
+                    "{} seed {seed} change {change}, line {}\n-- before\n{}\n-- now\n{}\n--",
+                    path.display(),
+                    differs + 1,
+                    shown(&before),
+                    shown(&text)
+                )
+            };
+            let _told = Told(about());
+            if let Some(keep) = std::env::var_os("ZIRK_KEEP") {
+                // A stack overflow ends the process without a word.
+                let name = format!("trying-{seed}");
+                std::fs::write(Path::new(&keep).join(name), format!("{}\n{text}", _told.0))
+                    .expect("write");
+            }
+            std::fs::write(path, &text).expect("write");
+            let (fresh, fresh_sink) = build();
+            if replace_body(&mut program, path, &text).is_none() {
+                edits.from_the_start += 1;
+                match usable(fresh, &fresh_sink) {
+                    Some(fresh) => program = fresh,
+                    None => std::fs::write(path, &before).expect("write"),
+                }
+                continue;
+            }
+            let mut sink = DiagnosticSink::new();
+            let right = check(&mut program, &mut sink);
+            assert_eq!(told(&sink), told(&fresh_sink), "{}", about());
+            assert_eq!(right, fresh.is_some(), "{}", about());
+            let Some(fresh) = fresh else {
+                edits.wrong += 1;
+                std::fs::write(path, &before).expect("write");
+                replace_body(&mut program, path, &before)
+                    .unwrap_or_else(|| panic!("the change is undone: {}", about()));
+                assert!(checks(&mut program), "{}", about());
+                continue;
+            };
+            let (kept, now) = (lowered(&program), lowered(&fresh));
+            assert!(kept == now, "{}\n{}", about(), difference(&kept, &now));
+            edits.right += 1;
+            if edits.right.is_multiple_of(4) {
+                let (code, _) = generated(&program, &mut parts, &kept_code);
+                let (whole, _) = generated(&program, &mut Default::default(), &fresh_code);
+                if code != whole
+                    && let Some(keep) = std::env::var_os("ZIRK_KEEP")
+                {
+                    copy(&kept_code, &Path::new(&keep).join("kept"));
+                    copy(&fresh_code, &Path::new(&keep).join("fresh"));
+                }
+                assert!(code == whole, "the code: {}", about());
+            }
+        }
+        Some(edits)
+    }
+
+    /// `ZIRK_EDITS` is how many changes each program gets, and `ZIRK_SEED` the
+    /// first of their seeds. `ZIRK_PROGRAM` keeps the programs with that text
+    /// in their path; it may have several, separated by commas.
+    #[test]
+    #[ignore = "takes minutes; run it after changing what is kept between builds"]
+    fn programs_change_at_random() {
+        let number = |name: &str, otherwise: u64| {
+            std::env::var(name).map_or(otherwise, |value| value.parse().expect("a number"))
+        };
+        let (changes, seed) = (number("ZIRK_EDITS", 20) as usize, number("ZIRK_SEED", 1));
+        let only = std::env::var("ZIRK_PROGRAM").unwrap_or_default();
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut paths = Vec::new();
+        for directory in ["../../demo", "../../demo/fixtures", "tests/corpus/valid"] {
+            for entry in std::fs::read_dir(root.join(directory)).expect("read") {
+                paths.push(entry.expect("read").path());
+            }
+        }
+        paths.retain(|path| {
+            (path.is_dir() || path.extension().is_some_and(|end| end == "zrk"))
+                && !path.ends_with("fixtures")
+        });
+        paths.sort();
+        let chosen = (seed..).zip(paths).filter(|(_, path)| {
+            let path = path.to_string_lossy();
+            only.split(',').any(|name| path.contains(name))
+        });
+        let next = std::sync::Mutex::new(chosen);
+        let failed = std::sync::Mutex::new(Vec::new());
+        let total = std::sync::Mutex::new(Edits::default());
+        std::thread::scope(|scope| {
+            for _ in 0..3 {
+                scope.spawn(|| {
+                    loop {
+                        let Some((seed, path)) = next.lock().expect("the list").next() else {
+                            break;
+                        };
+                        println!("{} ...", path.display());
+                        let result = std::panic::catch_unwind(|| {
+                            crate::on_compiler_stack(|| {
+                                change_at_random(&Copy::of(&path), seed, changes)
+                            })
+                        });
+                        println!("{}: {:?}", path.display(), result.as_ref().ok());
+                        match result {
+                            Ok(Some(edits)) => {
+                                let mut total = total.lock().expect("the total");
+                                total.right += edits.right;
+                                total.wrong += edits.wrong;
+                                total.from_the_start += edits.from_the_start;
+                            }
+                            Ok(None) => {}
+                            Err(_) => failed.lock().expect("the list").push(path),
+                        }
+                    }
+                });
+            }
+        });
+        println!("TOTAL {:?}", total.into_inner().expect("the total"));
+        let failed = failed.into_inner().expect("the list");
+        assert!(failed.is_empty(), "{failed:#?}");
     }
 
     #[test]

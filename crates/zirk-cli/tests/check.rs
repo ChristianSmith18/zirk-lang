@@ -3913,3 +3913,26 @@ fn a_top_level_task_failure_that_nothing_handles_is_rejected() {
     assert!(!success);
     assert!(stderr.contains("E0434"), "got: {stderr}");
 }
+
+#[test]
+fn what_cannot_be_compiled_yet_is_said() {
+    for (name, expected) in [
+        (
+            "stream_function_as_value",
+            "a function of a standard stream used as a value",
+        ),
+        (
+            "class_starts_with_itself_endlessly",
+            "a field of `Left` that starts with another `Left`",
+        ),
+        (
+            "concurrent_binding_read_early",
+            "`first` is not available until the `concurrent` block closes",
+        ),
+    ] {
+        let path = corpus("invalid").join(format!("{name}.zrk"));
+        let (success, _, stderr) = zirk_check(&path, name);
+        assert!(!success, "{name} must be rejected");
+        assert!(stderr.contains(expected), "missing `{expected}`:\n{stderr}");
+    }
+}

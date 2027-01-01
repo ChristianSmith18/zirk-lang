@@ -326,9 +326,8 @@ impl Walk<'_, '_> {
                     }
                 }
                 for (&at, operation) in &self.checker.worker_operation_sites {
-                    if (bodies.iter().flatten()).any(|body| {
-                        body.file == at.file && body.start <= at.start && at.end <= body.end
-                    }) {
+                    let places = &self.checker.places;
+                    if (bodies.iter().flatten()).any(|body| places.encloses(*body, at)) {
                         obstacles.push(RouteObstacle {
                             at: program_side(self, at),
                             reason: format!("it uses {operation}, which needs its task"),
@@ -339,7 +338,7 @@ impl Walk<'_, '_> {
             }
             // Those with a place in the program first, in reading order.
             obstacles.sort_by_key(|obstacle| {
-                let at = obstacle.at.map(|at| (at.file.0, at.start));
+                let at = obstacle.at.map(|at| self.checker.places.order(at));
                 (at.is_none(), at, obstacle.reason.clone())
             });
             obstacles.dedup();
@@ -350,7 +349,7 @@ impl Walk<'_, '_> {
                 obstacles,
             });
         }
-        answers.sort_by_key(|route| (route.at.file.0, route.at.start));
+        answers.sort_by_key(|route| self.checker.places.order(route.at));
         answers
     }
 

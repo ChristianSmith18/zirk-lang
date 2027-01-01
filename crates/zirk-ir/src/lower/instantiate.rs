@@ -24,6 +24,7 @@ pub(super) struct Instantiations {
 struct Worklist<'p> {
     program: &'p ast::Program,
     classes: BTreeMap<u32, &'p ast::ClassDecl>,
+    /// By the place where each one is now.
     calls: Vec<(Span, GenericCallInfo)>,
     bodies: VecDeque<(Span, HashMap<u32, Type>)>,
     seen_bodies: HashSet<(Span, Vec<(u32, Type)>)>,
@@ -46,7 +47,7 @@ type CallKey = (String, Option<u32>, Option<u32>, bool, Vec<(u32, Type)>);
 pub(super) fn instantiate(program: &ast::Program, checked: &mut CheckedProgram) -> Instantiations {
     let calls: Vec<(Span, GenericCallInfo)> = generic_calls(checked)
         .into_iter()
-        .map(|(span, call)| (span, call.clone()))
+        .map(|(span, call)| (checked.places.now(span), call.clone()))
         .collect();
     let mut work = Worklist {
         program,
@@ -157,6 +158,7 @@ impl Worklist<'_> {
         for ty in types_within(checked, span) {
             materialize_specialized_type(checked, ty, substitution);
         }
+        let span = checked.places.now(span);
         let first = self
             .calls
             .partition_point(|(at, _)| (at.file, at.start) < (span.file, span.start));

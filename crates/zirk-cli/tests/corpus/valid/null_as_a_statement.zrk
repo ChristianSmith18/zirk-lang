@@ -1,0 +1,9 @@
+import { stdout } from std.io;
+
+fn main(): Void {
+    null;
+    if true { null; } else { null; }
+    stdout.println("after");
+}
+
+main();

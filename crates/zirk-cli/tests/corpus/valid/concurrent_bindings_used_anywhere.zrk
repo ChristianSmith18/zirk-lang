@@ -1,0 +1,20 @@
+import { stdout } from std.io;
+import { Mutex } from std.sync;
+
+fn one(): Int32 { return 1; }
+
+// A binding may use another one, or a name from outside, inside a `match`, an
+// `if` or a function.
+fn main(): Void {
+    inmut outside = 10;
+    inmut::strict lock: Mutex<Int32> = Mutex(100);
+    concurrent {
+        inmut first = one();
+        inmut matched = match first { 1 => outside + first, _ => 0 };
+        inmut chosen = if first == 1 { matched + outside } else { 0 };
+        inmut locked = lock.with((value: Int32): Int32 => value + first + outside);
+    }
+    stdout.println(matched, chosen, locked);
+}
+
+main();

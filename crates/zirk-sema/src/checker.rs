@@ -48,7 +48,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use unicode_segmentation::UnicodeSegmentation;
 use zirk_ast::*;
-use zirk_diagnostics::{Code, Diagnostic, DiagnosticSink, FileId, SourceMap, Span};
+use zirk_diagnostics::{Code, Diagnostic, DiagnosticSink, FileId, Places, SourceMap, Span};
 use zirk_runtime_core::collections::{CollectionHashEq, CollectionTextKind};
 use zirk_runtime_core::permission_grant::APPLICATION_REQUESTER;
 
@@ -340,14 +340,14 @@ fn constructor_by_name(class: &ClassDecl) -> ConstructDecl {
 /// Whether the class is only data, so a codec can build it without asking the
 /// author for anything: public fields, and no constructor or one that only
 /// declares them.
-fn is_data_class(class: &ClassDecl) -> bool {
+fn is_data_class(class: &ClassDecl, places: &Places) -> bool {
     let fields_of_constructor = match class.constructors.as_slice() {
         [constructor] => {
             constructor
                 .body
                 .statements
                 .iter()
-                .all(|statement| is_added_rule(constructor, statement))
+                .all(|statement| is_added_rule(constructor, statement, places))
                 && class.fields.iter().all(|field| field.is_static)
                 && constructor
                     .params
@@ -380,9 +380,12 @@ fn each_type_name(reference: &TypeRef, found: &mut impl FnMut(&str)) {
 
 /// Whether a decorator added the statement to the constructor. It keeps the
 /// place of the decorator, which is never inside the body the user wrote.
-fn is_added_rule(constructor: &ConstructDecl, statement: &Stmt) -> bool {
-    let (at, written) = (statement.span(), constructor.body.span);
-    at == constructor.span
+fn is_added_rule(constructor: &ConstructDecl, statement: &Stmt, places: &Places) -> bool {
+    let (at, written) = (
+        places.now(statement.span()),
+        places.now(constructor.body.span),
+    );
+    statement.span() == constructor.span
         || at.file != written.file
         || at.end <= written.start
         || at.start >= written.end
@@ -433,19 +436,20 @@ impl JsonRules {
 /// The checks that decorators such as `require_min_length` added to a
 /// constructor. They keep the place of the decorator, which is outside the
 /// constructor the user wrote, or is the whole of the one the compiler added.
-fn json_codec_added_rules(constructor: &ConstructDecl) -> Vec<Stmt> {
-    let written = constructor.body.span;
+fn json_codec_added_rules(constructor: &ConstructDecl, places: &Places) -> Vec<Stmt> {
+    let whole = places.now(constructor.span);
+    let written = places.now(constructor.body.span);
     constructor
         .body
         .statements
         .iter()
         .filter(|statement| {
-            let at = statement.span();
+            let at = places.now(statement.span());
             // The rules of a parameter already ran when the codec called the
             // constructor, and name what only exists there.
-            at == constructor.span
+            statement.span() == constructor.span
                 || at.file != written.file
-                || at.end <= constructor.span.start
+                || at.end <= whole.start
                 || at.start >= written.end
         })
         .cloned()
@@ -1765,6 +1769,8 @@ pub struct CheckedProgram {
     /// Set by [`check_declarations`]: some bodies were not checked, so the
     /// program is not known to be right and cannot be lowered.
     pub declarations_only: bool,
+    /// Tells the order of two spans, and whether one is inside the other.
+    pub places: Places,
     /// Where the program asks for the identity of a type.
     pub reflect: crate::reflect::Reflect,
     /// Program after compiler-owned source transformations such as generated
@@ -3602,6 +3608,7 @@ struct Checker<'a> {
     /// between typing its parameters and checking the call.
     called_lambda_arguments: HashMap<Span, Vec<Type>>,
     sources: &'a mut SourceMap,
+    places: Places,
     sink: &'a mut DiagnosticSink,
     project_global_specs: Vec<ProjectGlobalSpec>,
     cancellation: Option<Arc<AtomicBool>>,
@@ -5008,6 +5015,7 @@ impl<'a> Checker<'a> {
         cancellation: impl Into<Option<Arc<AtomicBool>>>,
     ) -> Self {
         let mut checker = Self {
+            places: sources.places(),
             sources,
             sink,
             project_global_specs: project_global_specs.to_vec(),
@@ -6287,6 +6295,7 @@ impl<'a> Checker<'a> {
         let http_routes = if declarations_only {
             Vec::new()
         } else {
+            self.reject_fields_that_start_with_their_class();
             self.validate_strict_flow(program)
         };
         if !declarations_only {
@@ -6388,6 +6397,7 @@ impl<'a> Checker<'a> {
         };
         CheckedProgram {
             declarations_only,
+            places: self.places,
             expanded_program: match expanded {
                 Cow::Owned(program) => Some(program),
                 Cow::Borrowed(_) => None,
@@ -6537,11 +6547,9 @@ impl<'a> Checker<'a> {
 
     /// Whether the body of the declaration at `span` is checked.
     fn checks_body(&self, span: Span) -> bool {
-        self.only_bodies.as_ref().is_none_or(|bodies| {
-            bodies.iter().any(|body| {
-                body.file == span.file && body.start <= span.start && span.end <= body.end
-            })
-        })
+        self.only_bodies
+            .as_ref()
+            .is_none_or(|bodies| (bodies.iter()).any(|body| self.places.encloses(*body, span)))
     }
 
     fn check_decorator_declarations_and_applications(&mut self, program: &Program) {
@@ -7312,8 +7320,8 @@ impl<'a> Checker<'a> {
         let mut found = self
             .class_values
             .iter()
-            .filter(|(at, _)| at.file == span.file && at.start >= span.start && at.end <= span.end)
-            .map(|(at, identity)| (at.start, identity.clone()))
+            .filter(|(at, _)| self.places.encloses(span, **at))
+            .map(|(at, identity)| (self.places.order(*at), identity.clone()))
             .collect::<Vec<_>>();
         found.sort();
         found.into_iter().map(|(_, identity)| identity).collect()
@@ -7895,7 +7903,7 @@ impl<'a> Checker<'a> {
                     Some(constructor) if only_declares_fields => {
                         constructor.body.statements.clone()
                     }
-                    Some(constructor) => json_codec_added_rules(constructor),
+                    Some(constructor) => json_codec_added_rules(constructor, &checker.places),
                     None => Vec::new(),
                 };
                 // With `std.data`, what the rules find goes to the list of the
@@ -8277,7 +8285,7 @@ impl<'a> Checker<'a> {
                     .body
                     .statements
                     .iter()
-                    .any(|statement| is_added_rule(constructor, statement))
+                    .any(|statement| is_added_rule(constructor, statement, &self.places))
             });
             if has_rules && fields.contains_key(&class.name.name) {
                 rules.types.insert(class.name.name.clone());
@@ -8340,7 +8348,7 @@ impl<'a> Checker<'a> {
         let can_have_one = |name: &str| {
             classes.get(name).is_some_and(|class| {
                 let package = self.sources.file(class.span.file).identity();
-                is_data_class(class)
+                is_data_class(class, &self.places)
                     && !by_another.contains(name)
                     && !package.is_some_and(|package| package.package.starts_with("std."))
             })
@@ -8757,11 +8765,7 @@ impl<'a> Checker<'a> {
         let Some(declared) = self.functions.get("main").map(|signature| signature.span) else {
             return;
         };
-        let inside = |span: Span| {
-            span.file == main.span.file
-                && span.start >= main.span.start
-                && span.end <= main.span.end
-        };
+        let inside = |span: Span| self.places.encloses(main.span, span);
         if self
             .resolved_semantic_references
             .iter()
@@ -13113,7 +13117,7 @@ impl<'a> Checker<'a> {
             false
         }
 
-        growing.sort_unstable_by_key(|edge| (edge.at.file, edge.at.start, edge.at.end));
+        growing.sort_unstable_by_key(|edge| self.places.order(edge.at));
         // One report for each body: every expression of the step shows it.
         let mut reported = HashSet::new();
         for edge in growing {
@@ -13159,9 +13163,8 @@ impl<'a> Checker<'a> {
         let local: Vec<Span> = self.local_class_decls.iter().map(|d| d.span).collect();
         for body in &mut bodies {
             let outer = body.span;
-            body.apart.extend(local.iter().copied().filter(|at| {
-                at.file == outer.file && at.start >= outer.start && at.end <= outer.end
-            }));
+            let inside = |at: &Span| self.places.encloses(outer, *at);
+            body.apart.extend(local.iter().copied().filter(inside));
         }
         let mut adoptions = Vec::new();
         let mut classes: Vec<&ClassDecl> = program
@@ -13304,16 +13307,19 @@ impl<'a> Checker<'a> {
             return edges;
         }
         // Sorted once, so that each body reads only what is written inside it.
-        let position = |at: &Span| (at.file, at.start);
+        let position = |at: &Span| {
+            let now = self.places.now(*at);
+            (now.file, now.start)
+        };
         let mut typed: Vec<(Span, Type)> =
             self.expr_types.iter().map(|(&at, &ty)| (at, ty)).collect();
-        typed.sort_unstable_by_key(|(at, _)| (at.file, at.start, at.end));
+        typed.sort_unstable_by_key(|(at, _)| self.places.order(*at));
         let mut calls: Vec<(Span, &GenericCallInfo)> = self
             .generic_call_substitutions
             .iter()
             .map(|(&at, call)| (at, call))
             .collect();
-        calls.sort_unstable_by_key(|(at, _)| (at.file, at.start, at.end));
+        calls.sort_unstable_by_key(|(at, _)| self.places.order(*at));
         for body in bodies {
             let GenericBody {
                 node: from,
@@ -13323,11 +13329,10 @@ impl<'a> Checker<'a> {
                 signature,
             } = body;
             let inside = |at: &Span| {
-                let within = |outer: &Span| {
-                    at.file == outer.file && at.start >= outer.start && at.end <= outer.end
-                };
+                let within = |outer: &Span| self.places.encloses(*outer, *at);
                 within(&span) && !apart.iter().any(within)
             };
+            let end = (span.file, self.places.now(span).end);
             let mut instances = Vec::new();
             for ty in signature {
                 self.generic_instances_within(ty, span, &mut instances);
@@ -13335,7 +13340,7 @@ impl<'a> Checker<'a> {
             let from_start = typed.partition_point(|(at, _)| position(at) < position(&span));
             for &(at, ty) in typed[from_start..]
                 .iter()
-                .take_while(|(at, _)| position(at) <= (span.file, span.end))
+                .take_while(|(at, _)| position(at) <= end)
                 .filter(|(at, _)| inside(at))
             {
                 self.generic_instances_within(ty, at, &mut instances);
@@ -13352,7 +13357,7 @@ impl<'a> Checker<'a> {
             let from_start = calls.partition_point(|(at, _)| position(at) < position(&span));
             for &(at, call) in calls[from_start..]
                 .iter()
-                .take_while(|(at, _)| position(at) <= (span.file, span.end))
+                .take_while(|(at, _)| position(at) <= end)
                 .filter(|(at, _)| inside(at))
             {
                 let to = match (call.owner_contract, call.owner_class) {
@@ -16279,12 +16284,10 @@ impl<'a> Checker<'a> {
             let mut inside: Vec<(Span, Type)> = self
                 .expr_types
                 .iter()
-                .filter(|(at, _)| {
-                    at.file == body.file && at.start >= body.start && at.end <= body.end
-                })
+                .filter(|(at, _)| self.places.encloses(body, **at))
                 .map(|(&at, &ty)| (at, ty))
                 .collect();
-            inside.sort_unstable_by_key(|(at, _)| (at.start, at.end));
+            inside.sort_unstable_by_key(|(at, _)| self.places.order(*at));
             used = inside
                 .into_iter()
                 .find(|&(_, ty)| self.mentions(ty, &unbound))
@@ -22774,12 +22777,7 @@ impl<'a> Checker<'a> {
         let count = scope.bindings.len();
         let mut deps: Vec<Vec<usize>> = vec![Vec::new(); count];
         for (i, binding) in scope.bindings.iter().enumerate() {
-            let mut refs = Vec::new();
-            if let Some(Stmt::Let(let_stmt)) = statements.get(binding.statement_index)
-                && let Some(init) = &let_stmt.init
-            {
-                collect_path_names(init, &mut refs);
-            }
+            let refs = (statements.get(binding.statement_index)).map_or_else(Vec::new, names_used);
             for (name, _) in &refs {
                 if let Some(j) = binding_names.iter().position(|candidate| candidate == name)
                     && j != i
@@ -22875,9 +22873,7 @@ impl<'a> Checker<'a> {
                 self.check_stmt(stmt);
                 continue;
             }
-            let mut refs = Vec::new();
-            collect_stmt_path_names(stmt, &mut refs);
-            for (name, span) in refs {
+            for (name, span) in names_used(stmt) {
                 if binding_names.iter().any(|candidate| *candidate == name) {
                     self.error(
                         codes::CONCURRENT_EARLY_READ,
@@ -22917,12 +22913,7 @@ impl<'a> Checker<'a> {
         // a value slot in the block's own scope by the time that branch
         // starts); a plain function name is not.
         for binding in &scope.bindings {
-            let mut refs = Vec::new();
-            if let Some(Stmt::Let(let_stmt)) = statements.get(binding.statement_index)
-                && let Some(init) = &let_stmt.init
-            {
-                collect_path_names(init, &mut refs);
-            }
+            let refs = (statements.get(binding.statement_index)).map_or_else(Vec::new, names_used);
             let mut captures = Vec::new();
             let mut seen = HashSet::new();
             for (name, _) in refs {
@@ -27530,12 +27521,10 @@ impl<'a> Checker<'a> {
                 continue;
             }
             let type_name = self.name(thrown);
-            let from_callback = self.callback_throws.iter().find(|(ty, argument, ..)| {
-                *ty == thrown
-                    && argument.file == at.file
-                    && at.start <= argument.start
-                    && argument.end <= at.end
-            });
+            let from_callback = self
+                .callback_throws
+                .iter()
+                .find(|(ty, argument, ..)| *ty == thrown && self.places.encloses(at, *argument));
             if let Some((_, argument, operation, callback)) = from_callback.cloned() {
                 self.error(
                     codes::UNCAUGHT_THROW,
@@ -28886,6 +28875,19 @@ impl<'a> Checker<'a> {
             && self.scopes.lookup(&ident.name).is_none()
         {
             self.record_semantic_reference(ident.span, signature.span, ReferenceRole::Read);
+            // Only a call of one of these has code of its own.
+            let declared_in = self.sources.file(signature.span.file).identity();
+            if declared_in.is_some_and(|identity| identity.package == "std.io")
+                || (self.standard_stream_imports.get(&ident.span.file))
+                    .is_some_and(|bindings| bindings.contains_key(&ident.name))
+            {
+                self.not_lowered(
+                    ident.span,
+                    "a function of a standard stream used as a value",
+                    "call it here, or give a function that calls it",
+                );
+                return Type::UNKNOWN;
+            }
             // A named function passed through a value or callback still
             // carries its protected effects into the enclosing callable.
             self.record_direct_function_call(signature.span, ident.span);
@@ -31579,7 +31581,11 @@ impl<'a> Checker<'a> {
         self.join_branch_moves(&[(then_moves, then_exit), (else_moves, else_exit)]);
 
         match then_type.unify(else_type) {
-            Some(ty) => ty,
+            Some(ty) => {
+                // An `if` that ends a block is not checked as an expression.
+                self.expr_types.insert(stmt.span, ty);
+                ty
+            }
             None => {
                 let t = self.name(then_type);
                 let e = self.name(else_type);
@@ -31592,6 +31598,63 @@ impl<'a> Checker<'a> {
                 );
                 Type::UNKNOWN
             }
+        }
+    }
+
+    /// Reports the classes without a constructor whose fields start, in the
+    /// end, with another object of the same class: such an object is built in
+    /// its place, and that place would be inside itself.
+    fn reject_fields_that_start_with_their_class(&mut self) {
+        let mut made = Vec::new();
+        for (class, info) in self.classes.iter().enumerate() {
+            let defaults = (info.fields.iter())
+                .filter(|field| !field.is_static && info.constructors.is_empty())
+                .filter_map(|field| field.default.as_ref());
+            for default in defaults {
+                each_expression(default, &mut |expr| {
+                    if let Expr::Call(call) = expr
+                        && let Expr::Path(name) = &*call.callee
+                    {
+                        made.push((class, name.clone(), call.span));
+                    }
+                });
+            }
+        }
+        let mut starts: Vec<Vec<(u32, Span)>> = vec![Vec::new(); self.classes.len()];
+        for (class, name, span) in made {
+            if let Some(id) = self.static_class_id(&name.name, name.span) {
+                starts[class].push((id, span));
+            }
+        }
+        let mut endless = Vec::new();
+        for (class, made) in starts.iter().enumerate() {
+            for &(first, span) in made {
+                let mut seen = HashSet::from([first]);
+                let mut pending = vec![first];
+                while let Some(next) = pending.pop() {
+                    for &(id, _) in starts.get(next as usize).into_iter().flatten() {
+                        if seen.insert(id) {
+                            pending.push(id);
+                        }
+                    }
+                }
+                if seen.contains(&(class as u32)) {
+                    endless.push((class, span));
+                }
+            }
+        }
+        let mut reported = HashSet::new();
+        for (class, span) in endless {
+            // A subclass has the fields of its base too.
+            if !reported.insert(span) {
+                continue;
+            }
+            let name = self.classes[class].name.clone();
+            self.not_lowered(
+                span,
+                &format!("a field of `{name}` that starts with another `{name}`"),
+                &format!("write a constructor in `{name}`, or start the field with `null`"),
+            );
         }
     }
 
@@ -47090,228 +47153,251 @@ fn collect_assigned_fields(statements: &[Stmt], found: &mut std::collections::Ha
     }
 }
 
-/// Collects every bare-name reference (`Expr::Path`) reachable in `expr`, with
-/// its span. The `concurrent` block checker uses it to build Rule B's
-/// dependency DAG and to catch a non-dependent statement reading a sibling
-/// binding early.
-///
-/// The walk stops at binders (`Expr::Lambda`, `Expr::Match` arms): a sibling
-/// reference hidden inside a nested lambda is rare, and a missed edge only
-/// costs a little concurrency — never soundness, since a branch cannot mutate
-/// an enclosing binding.
-fn collect_service_callback_references(program: &Program) -> HashSet<String> {
-    fn block(block: &Block, out: &mut HashSet<String>) {
-        for stmt in &block.statements {
-            statement(stmt, out);
-        }
+/// Calls `visit` with every expression of a body, each before its own parts.
+/// The members of a local class are not part of it.
+fn each_expression_of_block(block: &Block, visit: &mut dyn FnMut(&Expr)) {
+    for statement in &block.statements {
+        each_expression_of_statement(statement, visit);
     }
-    fn statement(stmt: &Stmt, out: &mut HashSet<String>) {
-        match stmt {
-            Stmt::Let(s) => {
-                if let Some(e) = &s.init {
-                    expression(e, out);
-                }
-            }
-            Stmt::MultiLet(s) => {
-                for e in &s.inits {
-                    expression(e, out);
-                }
-            }
-            Stmt::Assign(s) => expression(&s.value, out),
-            Stmt::MultiAssign(s) => {
-                for e in &s.values {
-                    expression(e, out);
-                }
-            }
-            Stmt::If(s) => {
-                expression(&s.condition, out);
-                block(&s.then_branch, out);
-                if let Some(branch) = &s.else_branch {
-                    match branch {
-                        ElseBranch::Block(b) => block(b, out),
-                        ElseBranch::If(i) => {
-                            expression(&Expr::If(i.clone()), out);
-                        }
-                    }
-                }
-            }
-            Stmt::Loop(s) => {
-                if let Some(e) = &s.condition {
-                    expression(e, out);
-                }
-                if let Some(s) = &s.init {
-                    statement(s, out);
-                }
-                if let Some(s) = &s.step {
-                    statement(s, out);
-                }
-                block(&s.body, out);
-            }
-            Stmt::ForIn(s) => {
-                expression(&s.iterable, out);
-                block(&s.body, out);
-            }
-            Stmt::Return(s) => {
-                if let Some(e) = &s.value {
-                    expression(e, out);
-                }
-            }
-            Stmt::Throw(s) => {
-                if let Some(e) = &s.value {
-                    expression(e, out);
-                }
-            }
-            Stmt::Expr(s) => expression(&s.expr, out),
-            Stmt::Block(b) => block(b, out),
-            Stmt::Concurrent(s) => block(&s.body, out),
-            Stmt::Parallel(s) => block(&s.body, out),
-            Stmt::Unsafe(s) => block(&s.body, out),
-            Stmt::Commit(s) => block(&s.body, out),
-            Stmt::Try(s) => {
-                block(&s.body, out);
-                for c in &s.catches {
-                    block(&c.body, out);
-                }
-                if let Some(b) = &s.finally {
-                    block(b, out);
-                }
-            }
-            Stmt::Break(_) | Stmt::Continue(_) | Stmt::LocalClass(_) => {}
-        }
-    }
-    fn expression(expr: &Expr, out: &mut HashSet<String>) {
-        match expr {
-            Expr::Call(c) => {
-                if matches!(&*c.callee, Expr::Field(f) if f.name.name == "spawn_service"
-                    && matches!(&*f.object, Expr::Path(p) if p.name == "application"))
-                    && let Some(Expr::Path(callback)) = c.args.first().map(|a| &a.value)
-                {
-                    out.insert(callback.name.clone());
-                }
-                expression(&c.callee, out);
-                for a in &c.args {
-                    expression(&a.value, out);
-                }
-            }
-            Expr::Unary(e) => expression(&e.operand, out),
-            Expr::Binary(e) => {
-                expression(&e.left, out);
-                expression(&e.right, out);
-            }
-            Expr::Field(e) => expression(&e.object, out),
-            Expr::Index(e) => {
-                expression(&e.receiver, out);
-                expression(&e.index, out);
-            }
-            Expr::Slice(e) => {
-                expression(&e.receiver, out);
-                for x in [&e.start, &e.end, &e.step].into_iter().flatten() {
-                    expression(x, out);
-                }
-            }
-            Expr::Range(e) => {
-                expression(&e.start, out);
-                expression(&e.end, out);
-                if let Some(x) = &e.step {
-                    expression(x, out);
-                }
-            }
-            Expr::Ternary(e) => {
-                expression(&e.condition, out);
-                expression(&e.when_true, out);
-                expression(&e.when_false, out);
-            }
-            Expr::Cast(e) => expression(&e.expr, out),
-            Expr::Satisfies(e) => expression(&e.expr, out),
-            Expr::Transfer(e) => expression(&e.expr, out),
-            Expr::Tuple(e) => {
-                for x in &e.elements {
-                    expression(x, out);
-                }
-            }
-            Expr::Collection(e) => {
-                for x in &e.elements {
-                    match x {
-                        CollectionElement::Scalar(e) => expression(e, out),
-                        CollectionElement::Spread(s) => expression(&s.expr, out),
-                    }
-                }
-            }
-            Expr::Object(e) => {
-                for x in &e.elements {
-                    match x {
-                        ObjectLiteralElement::Field(f) => {
-                            if let Some(key) = &f.dynamic_key {
-                                expression(key, out);
-                            }
-                            expression(&f.value, out);
-                        }
-                        ObjectLiteralElement::Spread(s) => expression(&s.expr, out),
-                    }
-                }
-            }
-            Expr::If(e) => statement(&Stmt::If((**e).clone()), out),
-            Expr::Lambda(e) => match &*e.body {
-                LambdaBody::Expr(e) => expression(e, out),
-                LambdaBody::Block(b) => block(b, out),
-            },
-            Expr::Match(e) => {
-                expression(&e.scrutinee, out);
-                for arm in &e.arms {
-                    match &arm.body {
-                        ArmBody::Expr(e) => expression(e, out),
-                        ArmBody::Block(b) => block(b, out),
-                    }
-                }
-            }
-            Expr::Spawn(e) => match &e.body {
-                SpawnBody::Expr(e) => expression(e, out),
-                SpawnBody::Block(b) => block(b, out),
-            },
-            Expr::Unsafe(e) => block(&e.body, out),
-            Expr::Commit(e) => block(&e.body, out),
-            Expr::Parallel(e) => block(&e.body, out),
-            Expr::Println(e) => {
-                for x in &e.args {
-                    expression(x, out);
-                }
-            }
-            Expr::Interpolated(e) => {
-                for part in &e.parts {
-                    if let InterpolatedPart::Expr(x) = part {
-                        expression(x, out);
-                    }
-                }
-            }
-            Expr::Increment(e) => match &e.target {
-                AssignTarget::Index(i) => {
-                    expression(&i.receiver, out);
-                    expression(&i.index, out);
-                }
-                AssignTarget::Field(f) => expression(&f.object, out),
-                _ => {}
-            },
-            Expr::Int(_)
-            | Expr::Float(_)
-            | Expr::Duration(_)
-            | Expr::Regex(_)
-            | Expr::Char(_)
-            | Expr::Str(_)
-            | Expr::Bool(_)
-            | Expr::Null(_)
-            | Expr::Path(_)
-            | Expr::This(_)
-            | Expr::Super(_)
-            | Expr::Variant(_) => {}
-        }
-    }
-    let mut out = HashSet::new();
-    for function in &program.functions {
-        block(&function.body, &mut out);
-    }
-    out
 }
 
+fn each_expression_of_statement(statement: &Stmt, visit: &mut dyn FnMut(&Expr)) {
+    match statement {
+        Stmt::Let(s) => s.init.iter().for_each(|e| each_expression(e, visit)),
+        Stmt::MultiLet(s) => s.inits.iter().for_each(|e| each_expression(e, visit)),
+        Stmt::Assign(s) => {
+            each_expression_of_target(&s.target, visit);
+            each_expression(&s.value, visit);
+        }
+        Stmt::MultiAssign(s) => {
+            for target in &s.targets {
+                each_expression_of_target(target, visit);
+            }
+            s.values.iter().for_each(|e| each_expression(e, visit));
+        }
+        Stmt::If(s) => each_expression_of_if(s, visit),
+        Stmt::Loop(s) => {
+            if let Some(init) = &s.init {
+                each_expression_of_statement(init, visit);
+            }
+            s.condition.iter().for_each(|e| each_expression(e, visit));
+            if let Some(step) = &s.step {
+                each_expression_of_statement(step, visit);
+            }
+            each_expression_of_block(&s.body, visit);
+        }
+        Stmt::ForIn(s) => {
+            each_expression(&s.iterable, visit);
+            each_expression_of_block(&s.body, visit);
+        }
+        Stmt::Return(s) => s.value.iter().for_each(|e| each_expression(e, visit)),
+        Stmt::Throw(s) => s.value.iter().for_each(|e| each_expression(e, visit)),
+        Stmt::Expr(s) => each_expression(&s.expr, visit),
+        Stmt::Block(b) => each_expression_of_block(b, visit),
+        Stmt::Concurrent(s) => each_expression_of_block(&s.body, visit),
+        Stmt::Parallel(s) => {
+            s.options
+                .iter()
+                .for_each(|(_, e)| each_expression(e, visit));
+            each_expression_of_block(&s.body, visit);
+        }
+        Stmt::Unsafe(s) => each_expression_of_block(&s.body, visit),
+        Stmt::Commit(s) => each_expression_of_block(&s.body, visit),
+        Stmt::Try(s) => {
+            each_expression_of_block(&s.body, visit);
+            for clause in &s.catches {
+                each_expression_of_block(&clause.body, visit);
+            }
+            if let Some(finally) = &s.finally {
+                each_expression_of_block(finally, visit);
+            }
+        }
+        Stmt::Break(_) | Stmt::Continue(_) | Stmt::LocalClass(_) => {}
+    }
+}
+
+fn each_expression_of_if(stmt: &IfStmt, visit: &mut dyn FnMut(&Expr)) {
+    each_expression(&stmt.condition, visit);
+    each_expression_of_block(&stmt.then_branch, visit);
+    match &stmt.else_branch {
+        Some(ElseBranch::Block(block)) => each_expression_of_block(block, visit),
+        Some(ElseBranch::If(nested)) => each_expression_of_if(nested, visit),
+        None => {}
+    }
+}
+
+fn each_expression_of_arm(body: &ArmBody, visit: &mut dyn FnMut(&Expr)) {
+    match body {
+        ArmBody::Expr(e) => each_expression(e, visit),
+        ArmBody::Block(b) => each_expression_of_block(b, visit),
+    }
+}
+
+/// A name that is written counts as an expression, as one that is read.
+fn each_expression_of_target(target: &AssignTarget, visit: &mut dyn FnMut(&Expr)) {
+    match target {
+        AssignTarget::Name(name) => visit(&Expr::Path(name.clone())),
+        AssignTarget::Field(e) => each_expression(&e.object, visit),
+        AssignTarget::Index(e) => {
+            each_expression(&e.receiver, visit);
+            each_expression(&e.index, visit);
+        }
+        AssignTarget::Slice(e) => each_expression_of_slice(e, visit),
+    }
+}
+
+fn each_expression_of_slice(slice: &SliceExpr, visit: &mut dyn FnMut(&Expr)) {
+    each_expression(&slice.receiver, visit);
+    for part in [&slice.start, &slice.end, &slice.step]
+        .into_iter()
+        .flatten()
+    {
+        each_expression(part, visit);
+    }
+}
+
+fn each_expression(expr: &Expr, visit: &mut dyn FnMut(&Expr)) {
+    visit(expr);
+    match expr {
+        Expr::Call(e) => {
+            each_expression(&e.callee, visit);
+            for argument in &e.args {
+                each_expression(&argument.value, visit);
+            }
+        }
+        Expr::Unary(e) => each_expression(&e.operand, visit),
+        Expr::Binary(e) => {
+            each_expression(&e.left, visit);
+            each_expression(&e.right, visit);
+        }
+        Expr::Field(e) => each_expression(&e.object, visit),
+        Expr::Index(e) => {
+            each_expression(&e.receiver, visit);
+            each_expression(&e.index, visit);
+        }
+        Expr::Slice(e) => each_expression_of_slice(e, visit),
+        Expr::Range(e) => {
+            each_expression(&e.start, visit);
+            each_expression(&e.end, visit);
+            if let Some(step) = &e.step {
+                each_expression(step, visit);
+            }
+        }
+        Expr::Ternary(e) => {
+            each_expression(&e.condition, visit);
+            each_expression(&e.when_true, visit);
+            each_expression(&e.when_false, visit);
+        }
+        Expr::Cast(e) => each_expression(&e.expr, visit),
+        Expr::Satisfies(e) => each_expression(&e.expr, visit),
+        Expr::Transfer(e) => each_expression(&e.expr, visit),
+        Expr::Tuple(e) => e.elements.iter().for_each(|e| each_expression(e, visit)),
+        Expr::Collection(e) => {
+            for element in &e.elements {
+                match element {
+                    CollectionElement::Scalar(e) => each_expression(e, visit),
+                    CollectionElement::Spread(spread) => each_expression(&spread.expr, visit),
+                }
+            }
+        }
+        Expr::Object(e) => {
+            for element in &e.elements {
+                match element {
+                    ObjectLiteralElement::Field(field) => {
+                        if let Some(key) = &field.dynamic_key {
+                            each_expression(key, visit);
+                        }
+                        each_expression(&field.value, visit);
+                    }
+                    ObjectLiteralElement::Spread(spread) => each_expression(&spread.expr, visit),
+                }
+            }
+        }
+        Expr::If(e) => each_expression_of_if(e, visit),
+        Expr::Lambda(e) => match &*e.body {
+            LambdaBody::Expr(e) => each_expression(e, visit),
+            LambdaBody::Block(b) => each_expression_of_block(b, visit),
+        },
+        Expr::Match(e) => {
+            each_expression(&e.scrutinee, visit);
+            for acquisition in &e.acquisitions {
+                each_expression(&acquisition.expr, visit);
+            }
+            for arm in e.arms.iter().chain(e.error.as_deref()) {
+                each_expression_of_arm(&arm.body, visit);
+            }
+            if let Some(body) = &e.body {
+                each_expression_of_arm(body, visit);
+            }
+        }
+        Expr::Spawn(e) => match &e.body {
+            SpawnBody::Expr(e) => each_expression(e, visit),
+            SpawnBody::Block(b) => each_expression_of_block(b, visit),
+        },
+        Expr::Unsafe(e) => each_expression_of_block(&e.body, visit),
+        Expr::Commit(e) => each_expression_of_block(&e.body, visit),
+        Expr::Parallel(e) => {
+            e.options
+                .iter()
+                .for_each(|(_, e)| each_expression(e, visit));
+            each_expression_of_block(&e.body, visit);
+        }
+        Expr::Println(e) => e.args.iter().for_each(|e| each_expression(e, visit)),
+        Expr::Interpolated(e) => {
+            for part in &e.parts {
+                if let InterpolatedPart::Expr(e) = part {
+                    each_expression(e, visit);
+                }
+            }
+        }
+        Expr::Increment(e) => each_expression_of_target(&e.target, visit),
+        Expr::Int(_)
+        | Expr::Float(_)
+        | Expr::Duration(_)
+        | Expr::Regex(_)
+        | Expr::Char(_)
+        | Expr::Str(_)
+        | Expr::Bool(_)
+        | Expr::Null(_)
+        | Expr::Path(_)
+        | Expr::This(_)
+        | Expr::Super(_)
+        | Expr::Variant(_) => {}
+    }
+}
+
+fn collect_service_callback_references(program: &Program) -> HashSet<String> {
+    let mut found = HashSet::new();
+    let mut visit = |expr: &Expr| {
+        if let Expr::Call(call) = expr
+            && matches!(&*call.callee, Expr::Field(field) if field.name.name == "spawn_service"
+                && matches!(&*field.object, Expr::Path(path) if path.name == "application"))
+            && let Some(Expr::Path(callback)) = call.args.first().map(|argument| &argument.value)
+        {
+            found.insert(callback.name.clone());
+        }
+    };
+    for function in &program.functions {
+        each_expression_of_block(&function.body, &mut visit);
+    }
+    found
+}
+
+/// Every name that a statement uses, wherever it is in it, with its span. A
+/// local name never hides one from outside, so no scope is needed.
+fn names_used(statement: &Stmt) -> Vec<(String, Span)> {
+    let mut names = Vec::new();
+    each_expression_of_statement(statement, &mut |expr| {
+        if let Expr::Path(name) = expr {
+            names.push((name.name.clone(), name.span));
+        }
+    });
+    names
+}
+
+/// Collects the names (`Expr::Path`) that `expr` uses by itself, with their
+/// spans. What is inside a function value, a `match` or an `if` is left out:
+/// [`names_used`] finds everything.
 fn collect_path_names(expr: &Expr, out: &mut Vec<(String, Span)>) {
     match expr {
         Expr::Path(ident) => out.push((ident.name.clone(), ident.span)),

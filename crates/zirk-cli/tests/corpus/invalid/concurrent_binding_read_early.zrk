@@ -1,0 +1,13 @@
+import { Mutex } from std.sync;
+
+fn one(): Int32 { return 1; }
+
+fn main(): Void {
+    inmut::strict lock: Mutex<Int32> = Mutex(1);
+    concurrent {
+        inmut first = one();
+        lock.with((value: Int32): Void => { value = value + first; });
+    }
+}
+
+main();
