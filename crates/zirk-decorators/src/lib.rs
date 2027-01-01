@@ -669,8 +669,8 @@ pub struct ExpansionResult {
     /// The names of the fields that have a rule. What was generated depends on
     /// every body that writes one of them.
     pub fields_with_rules: Vec<String>,
-    /// The parameters that have a rule, once for each. It is a statement
-    /// before the ones that were written in the body.
+    /// The parameter that each statement with rules checks. Those statements
+    /// are before the ones that were written in the body.
     pub rules_of_parameters: Vec<Span>,
 }
 
@@ -5675,10 +5675,7 @@ fn expand_inner_round(
         .filter_map(|validator| find_field(&program.classes, validator.target_span))
         .map(|field| field.name.to_owned())
         .collect::<Vec<_>>();
-    let mut rules_of_parameters = (staged_generated_validators.iter())
-        .filter(|validator| validator.is_on_parameter())
-        .map(|validator| validator.target_span)
-        .collect::<Vec<_>>();
+    let mut rules_of_parameters = Vec::new();
     let complete = (leave_bodies && !staged_generated_validators.is_empty())
         .then(|| check_for_decorator_expansion_with_globals(sources, program, globals, sink));
     if !apply_staged_generated_validators(
@@ -5687,6 +5684,7 @@ fn expand_inner_round(
         complete.as_ref().unwrap_or(&resolved),
         staged_generated_validators,
         &handlers_with_steps(&staged_framework_metadata),
+        &mut rules_of_parameters,
         sink,
     ) || sink.has_errors()
     {
@@ -9944,6 +9942,7 @@ fn apply_staged_generated_validators(
     checked: &CheckedProgram,
     mut validators: Vec<StagedGeneratedValidator>,
     handlers: &[Span],
+    checked_parameters: &mut Vec<Span>,
     sink: &mut DiagnosticSink,
 ) -> bool {
     // A parameter that is also a field has the rule once, as a field: the
@@ -10082,6 +10081,7 @@ fn apply_staged_generated_validators(
         ) {
             return false;
         }
+        checked_parameters.push(validator.target_span);
     }
     apply_constructor_field_validators(sources, program, &validators, issues.as_deref())
 }
