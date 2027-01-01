@@ -178,7 +178,8 @@ pub fn target_by_name(name: &str) -> Option<&'static ZirkTarget> {
     TARGETS.iter().find(|t| t.name == name)
 }
 
-/// Initializes the LLVM targets. Idempotent and thread-safe.
+/// Initializes the LLVM targets that [`TARGETS`] needs. Idempotent and
+/// thread-safe. Naming each one keeps the others out of the compiler.
 ///
 /// LLVM target initialization is **not** thread-safe: it registers global
 /// process structures. Without this guard, two simultaneous calls corrupt that
@@ -187,7 +188,10 @@ pub fn target_by_name(name: &str) -> Option<&'static ZirkTarget> {
 pub fn initialize_targets() {
     static INIT: Once = Once::new();
     INIT.call_once(|| {
-        Target::initialize_all(&InitializationConfig::default());
+        let config = InitializationConfig::default();
+        Target::initialize_x86(&config);
+        Target::initialize_arm(&config);
+        Target::initialize_aarch64(&config);
     });
 }
 

@@ -6,7 +6,7 @@
 #[cfg(target_os = "macos")]
 mod server;
 
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{Receiver, channel};
@@ -44,28 +44,25 @@ impl Session {
             std::fs::write(directory.join(".zkinit"), manifest).expect("write");
         }
         prepare(&directory);
-        let mut child = Command::new(env!("CARGO_BIN_EXE_zirk"))
+        // One pipe for both, or what the program wrote could be read after the
+        // notice that it ended.
+        let (output, stdout) = std::io::pipe().expect("pipe");
+        let stderr = stdout.try_clone().expect("pipe");
+        let child = Command::new(env!("CARGO_BIN_EXE_zirk"))
             .args(["watch", "program.zrk"])
             .current_dir(&directory)
             .env("HOME", &directory)
             .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stdout(stdout)
+            .stderr(stderr)
             .spawn()
             .expect("start zirk watch");
         let (send, lines) = channel();
-        let streams: [Box<dyn Read + Send>; 2] = [
-            Box::new(child.stdout.take().expect("stdout")),
-            Box::new(child.stderr.take().expect("stderr")),
-        ];
-        for stream in streams {
-            let send = send.clone();
-            std::thread::spawn(move || {
-                for line in BufReader::new(stream).lines().map_while(Result::ok) {
-                    let _ = send.send(line);
-                }
-            });
-        }
+        std::thread::spawn(move || {
+            for line in BufReader::new(output).lines().map_while(Result::ok) {
+                let _ = send.send(line);
+            }
+        });
         Self {
             directory,
             child,

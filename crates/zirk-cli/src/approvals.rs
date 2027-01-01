@@ -1154,8 +1154,6 @@ fn standalone_manifest(script: &Path) -> Result<(PathBuf, ProjectManifest), Appr
         requires: BTreeSet::new(),
         resources: BTreeMap::new(),
         spans: Default::default(),
-        environment_permissions: Default::default(),
-        network_permissions: Default::default(),
     };
     Ok((root, manifest))
 }
@@ -1255,43 +1253,12 @@ fn script_id(script: &Path) -> String {
     format!("{:x}", identity.finalize())
 }
 
-#[cfg(test)]
-fn scopes(manifest: &ProjectManifest) -> PermissionScopes {
-    let application = ResourceScopes {
-        filesystem_read: Default::default(),
-        filesystem_write: Default::default(),
-        filesystem_metadata: Default::default(),
-        environment_read: manifest.environment_permissions.read_names.clone(),
-        environment_secrets: manifest.environment_permissions.secret_names.clone(),
-        environment_list_names: manifest.environment_permissions.list_names,
-        network_connect: manifest.network_permissions.connect_origins.clone(),
-        network_listen: manifest.network_permissions.listen_addresses.clone(),
-        network_udp_destinations: manifest.network_permissions.udp_destinations.clone(),
-        network_udp_listen: manifest.network_permissions.udp_listen_addresses.clone(),
-        network_udp_broadcast_destinations: manifest
-            .network_permissions
-            .udp_broadcast_destinations
-            .clone(),
-        network_udp_multicast_groups: manifest.network_permissions.udp_multicast_groups.clone(),
-        network_local_connect: manifest.network_permissions.local_connect_endpoints.clone(),
-        network_local_listen: manifest.network_permissions.local_listen_endpoints.clone(),
-        network_inspect_interfaces: manifest.network_permissions.inspect_interfaces,
-        process_execute: Default::default(),
-        process_shell: Default::default(),
-        native_call: false,
-    };
-    PermissionScopes {
-        requesters: [(APPLICATION_REQUESTER.to_owned(), application)].into(),
-        ..PermissionScopes::default()
-    }
-}
-
 fn project_error(error: ProjectError) -> ApprovalError {
     ApprovalError(error.to_string())
 }
 
 /// Blanket approval was replaced by a resource-specific prompt at the
-/// protected operation. Keep this entry point for a clear migration message.
+/// protected operation. Keep this entry point for a clear message.
 pub fn approve(_start: &Path) -> Result<(), ApprovalError> {
     Err(ApprovalError(
         "blanket permission approval was removed; run the project and answer y/n when a protected operation requests an exact resource. A compiled program is approved with `zirk permissions approve <program>`".into(),
@@ -1739,26 +1706,6 @@ mod tests {
         let error =
             approve(Path::new("unused")).expect_err("blanket approval must not mint a grant");
         assert!(error.to_string().contains("exact resource"));
-    }
-
-    #[test]
-    fn manifest_permission_scopes_are_exact() {
-        let manifest = project::parse_legacy_manifest(
-            "project \"app\"\nkind application\npermissions {\nenvironment {\nread: { names: [\"APP_MODE\"]; during: runtime; }\nsecrets: { names: [\"DB_PASSWORD\"]; during: runtime; }\nlist_names: { during: runtime; }\n}\nnetwork {\nconnect: { origins: [\"https://api.example:443\"]; during: runtime; }\nlisten: { addresses: [\"127.0.0.1:8080\"]; during: runtime; }\n}\n}\n",
-        )
-        .unwrap();
-        let scopes = scopes(&manifest).of(APPLICATION_REQUESTER);
-        assert_eq!(scopes.environment_read, ["APP_MODE".to_owned()].into());
-        assert_eq!(
-            scopes.environment_secrets,
-            ["DB_PASSWORD".to_owned()].into()
-        );
-        assert!(scopes.environment_list_names);
-        assert_eq!(
-            scopes.network_connect,
-            ["https://api.example:443".to_owned()].into()
-        );
-        assert_eq!(scopes.network_listen, ["127.0.0.1:8080".to_owned()].into());
     }
 
     #[test]
