@@ -1368,7 +1368,8 @@ fn http_server_error_code(error: crate::http_runtime::HttpRuntimeError) -> i32 {
         crate::http_runtime::HttpRuntimeError::PermissionDenied => 1,
         crate::http_runtime::HttpRuntimeError::Transport => 2,
         crate::http_runtime::HttpRuntimeError::Protocol
-        | crate::http_runtime::HttpRuntimeError::UnsupportedCoding => 3,
+        | crate::http_runtime::HttpRuntimeError::UnsupportedCoding
+        | crate::http_runtime::HttpRuntimeError::TooManyUploads => 3,
         crate::http_runtime::HttpRuntimeError::BodyTooLarge
         | crate::http_runtime::HttpRuntimeError::HeadersTooLarge
         | crate::http_runtime::HttpRuntimeError::TooManyParts => 4,
@@ -1687,6 +1688,12 @@ pub unsafe extern "C-unwind" fn zirk_http_server_websocket_serve_http3_once(
 static NEXT_STREAM_HANDLE: AtomicU64 = AtomicU64::new(1);
 static STREAMS: OnceLock<Mutex<HashMap<u64, OwnedHttpStream>>> = OnceLock::new();
 const MAX_HTTP_STREAMS: usize = 1_024;
+/// Marks, among the streams that a program reads, the body of a request.
+pub(crate) const UPLOAD_HANDLE: u64 = 1 << 63;
+/// Marks, among them, a file of a form that is on disk.
+pub(crate) const STORED_HANDLE: u64 = 1 << 62;
+/// Asks for all that is left of the current part of a body, and not for a chunk.
+const WHOLE_PART: u64 = UPLOAD_HANDLE | 1 << 61;
 
 struct OwnedHttpStream {
     owner: TaskId,
@@ -1706,6 +1713,7 @@ fn streams() -> &'static Mutex<HashMap<u64, OwnedHttpStream>> {
 pub(crate) fn close_task_streams(owner: TaskId) {
     drop(take_owned(&STREAMS, |entry| entry.owner == owner));
     drop(take_owned(&HTTP_WEBSOCKETS, |entry| entry.owner == owner));
+    crate::http_upload::close_task_files(owner);
 }
 
 /// Closes shareable HTTP clients after every task in their executor has
@@ -1986,6 +1994,7 @@ pub(crate) fn invoke_http_server_callback(
         Err(_) => return server_error_response(),
     };
 
+    let _upload = crate::http_upload::OpenUpload::of(&request);
     // Rooted before the first allocation: each of these can collect.
     let client = (request.client).map_or_else(String::new, |address| address.to_string());
     let (
@@ -2137,11 +2146,17 @@ fn internal_server_error_response() -> crate::http_runtime::HttpResponseValues {
 }
 
 fn decode_all_headers(encoded: &[u8]) -> Result<Headers, i32> {
-    decode_headers(encoded, true)
+    decode_headers(encoded, &FRAMING_FIELDS)
+}
+
+/// As [`decode_all_headers`], for a body that the program produces, which can
+/// declare its size.
+fn decode_upload_headers(encoded: &[u8]) -> Result<Headers, i32> {
+    decode_headers(encoded, &FRAMING_FIELDS[1..])
 }
 
 fn decode_response_headers(encoded: &[u8]) -> Result<Headers, i32> {
-    decode_headers(encoded, false)
+    decode_headers(encoded, &[])
 }
 
 /// The fields that the server or the client writes itself.
@@ -2157,7 +2172,7 @@ const FRAMING_FIELDS: [&str; 9] = [
     "host",
 ];
 
-fn decode_headers(encoded: &[u8], reject_framing: bool) -> Result<Headers, i32> {
+fn decode_headers(encoded: &[u8], rejected: &[&str]) -> Result<Headers, i32> {
     if encoded.len() < 4 {
         return Err(3);
     }
@@ -2178,10 +2193,9 @@ fn decode_headers(encoded: &[u8], reject_framing: bool) -> Result<Headers, i32> 
         let value_end = name_end.checked_add(value_len).ok_or(3)?;
         let name = std::str::from_utf8(encoded.get(cursor..name_end).ok_or(3)?).map_err(|_| 3)?;
         let value = encoded.get(name_end..value_end).ok_or(3)?;
-        if reject_framing
-            && FRAMING_FIELDS
-                .iter()
-                .any(|field| name.eq_ignore_ascii_case(field))
+        if rejected
+            .iter()
+            .any(|field| name.eq_ignore_ascii_case(field))
         {
             return Err(3);
         }
@@ -2281,7 +2295,7 @@ fn error_code(error: crate::http_runtime::HttpRuntimeError) -> i32 {
         E::InvalidRequest => 0,
         E::PermissionDenied => 1,
         E::Transport => 2,
-        E::Protocol | E::UnsupportedCoding => 3,
+        E::Protocol | E::UnsupportedCoding | E::TooManyUploads => 3,
         E::BodyTooLarge | E::HeadersTooLarge | E::TooManyParts => 4,
         E::InvalidText => 5,
         E::Timeout => 6,
@@ -2323,7 +2337,7 @@ fn next_http_upload_chunk(
     if chunk.is_null() {
         return Ok(None);
     }
-    unsafe { crate::array::copy_byte_array(chunk, crate::http_runtime::HTTP_UPLOAD_CHUNK_LIMIT) }
+    unsafe { crate::array::copy_byte_array(chunk, crate::http_sending::HTTP_UPLOAD_CHUNK_LIMIT) }
         .map(Some)
         .ok_or(crate::http_runtime::HttpRuntimeError::BodyTooLarge)
 }
@@ -3095,7 +3109,7 @@ pub unsafe extern "C" fn zirk_http_client_request_stream(
                 .ok_or(0)?;
         let mut request = HttpRequestValues::new(method, url);
         request.method_token = method_name.to_owned();
-        request.headers = decode_all_headers(&encoded_headers)?;
+        request.headers = decode_upload_headers(&encoded_headers)?;
         validate_client_request(&request)?;
         let callback = callback.ok_or(3)?;
         let request_for_cache_invalidation = request.clone();
@@ -4395,7 +4409,7 @@ pub unsafe extern "C" fn zirk_http_request_stream(
         let encoded_headers =
             unsafe { crate::array::copy_byte_array(headers, MAX_ENCODED_HTTP_HEADER_BLOCK_BYTES) }
                 .ok_or(3)?;
-        let headers = decode_all_headers(&encoded_headers)?;
+        let headers = decode_upload_headers(&encoded_headers)?;
         let grant = crate::permissions::network_grant_for("network.connect", &url.origin())
             .map_err(|_| 1)?;
         let mut request = HttpRequestValues::new(method, url);
@@ -4428,7 +4442,7 @@ pub unsafe extern "C" fn zirk_http_request_stream(
                     let bytes = unsafe {
                         crate::array::copy_byte_array(
                             chunk,
-                            crate::http_runtime::HTTP_UPLOAD_CHUNK_LIMIT,
+                            crate::http_sending::HTTP_UPLOAD_CHUNK_LIMIT,
                         )
                     }
                     .ok_or(crate::http_runtime::HttpRuntimeError::BodyTooLarge)?;
@@ -4496,8 +4510,39 @@ pub unsafe extern "C" fn zirk_http_stream_read_chunk(
         return;
     }
     let result = (|| {
+        if handle & WHOLE_PART == WHOLE_PART {
+            let most = usize::try_from(max_bytes).unwrap_or(usize::MAX);
+            let number = handle & !(WHOLE_PART | STORED_HANDLE);
+            let whole = if handle & STORED_HANDLE == 0 {
+                crate::http_upload::whole_part(number, most)
+            } else {
+                crate::http_upload::stored_bytes(number, most).map(Option::unwrap_or_default)
+            };
+            let whole = whole.map_err(crate::http_value_api::upload_error)?;
+            return Ok(HttpStreamReadOut {
+                kind: 0,
+                error: 0,
+                bytes: crate::array::alloc_byte_array(&whole),
+            });
+        }
         if max_bytes == 0 || max_bytes > 64 * 1024 {
             return Err(HTTP_ERROR_INVALID_ARGUMENT);
+        }
+        if handle & UPLOAD_HANDLE != 0 {
+            let number = handle & !(UPLOAD_HANDLE | STORED_HANDLE);
+            let chunk = if handle & STORED_HANDLE == 0 {
+                crate::http_upload::next_bytes(number, max_bytes as usize)
+            } else {
+                crate::http_upload::stored_bytes(number, max_bytes as usize)
+            };
+            let chunk = chunk.map_err(crate::http_value_api::upload_error)?;
+            return Ok(HttpStreamReadOut {
+                kind: i32::from(chunk.is_none()),
+                error: 0,
+                bytes: chunk.map_or(std::ptr::null_mut(), |bytes| {
+                    crate::array::alloc_byte_array(&bytes)
+                }),
+            });
         }
         let owner = crate::executor::current_task();
         let mut entry = {

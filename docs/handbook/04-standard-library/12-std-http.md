@@ -28,8 +28,9 @@ behavior belong in packages built on this module.
 > for extension methods; `HTTP.post_stream` is the POST convenience wrapper.
 > Their producer has type `Fn(UInt64) => Array<Byte>` and receives a zero-based chunk index,
 > returns an empty array at EOF, and each non-empty fragment is copied under a
-> 64 KiB per-fragment and 16 MiB total limit. On HTTP/1.1 the runtime uses
-> chunked transfer coding. The producer runs on its owning Zirk task and a
+> 64 KiB per-fragment limit, without a limit for the whole body. On HTTP/1.1 the
+> runtime uses chunked transfer coding, or `Content-Length` after
+> `headers.declare_body_size(size)`. The producer runs on its owning Zirk task and a
 > single-slot queue applies backpressure. `request_stream_result` and
 > `request_stream_named_result` accept `Result<Array<Byte>,
 > HTTPStreamProducerError>`: `Cancelled` returns `HTTPError.Cancelled`, while
@@ -657,6 +658,20 @@ a stream for an explicitly enabled safe-method retry; it starts the callback
 again at index zero, so each index must produce the same bytes on every
 attempt. The one-shot `HTTP.request_body` APIs do not retry uploads.
 
+A stream can be larger than the memory: only the fragment on its way is kept.
+The producer can wait, such as for a file that another client is sending, and
+its time does not count. The other side has the idle limit of the client to take
+each fragment, and its time to answer starts when the body ends. Some services
+need to know the size before, here the one of a stored file:
+
+```zirk
+mut headers = HTTPHeaders.create();
+headers.declare_body_size(file.size());
+```
+
+A producer that gives more or less than that size ends the request with
+`HTTPError.Protocol`.
+
 `HTTPBody` is the closed request representation shared by one-shot and reusable
 clients. Its six variants make the encoding choice explicit; text, JSON, bytes,
 form, multipart, and stream bodies cannot be combined on these APIs. Convenience
@@ -1195,10 +1210,104 @@ because `HTTPHeaders` does not accept it. `Content-Encoding` is not accepted
 either, because the body is the one that the handler reads.
 
 `request.client_address()` is the address of the other end of the connection,
-without its port. Behind a proxy it is the one of the proxy: read the header
-that your proxy writes, and only if every request goes through it, because a
-client can send that header too. Here it is null, unless `client_address` gives
-one.
+without its port. Behind a proxy, such as the load balancer of a cloud, it is the
+one of the proxy. When every request goes through it, call
+`request.trust_proxies()`, or `trust_proxies(2)` with two of them: then it is the
+address that the first one saw, from `X-Forwarded-For`. Without that many
+addresses in the header nothing changes. Never call it in a server that clients
+can reach directly, because they can write the header. Here it is null, unless
+`client_address` gives one.
+
+### Receiving large files
+
+A route receives its body whole, up to the `max_body_bytes` of the server.
+`route_upload` is for the files that are too large for that: its handler reads a
+`multipart/form-data` body part by part, while it arrives.
+
+```zirk
+import { HTTPError, HTTPMethod, HTTPRequest, HTTPResponse, HTTPRouteParameters, HTTPRouter, HTTPStreamChunk, HTTPUpload } from std.http;
+
+fn receive_video(
+    request: HTTPRequest,
+    parameters: HTTPRouteParameters,
+    upload: HTTPUpload,
+): Result<HTTPResponse, HTTPError> {
+    mut size: UInt64 = 0;
+    while true {
+        match upload.next_part() {
+            Error(error) => { return Error(error); }
+            Ok(part) => {
+                if part == null { return Ok(HTTPResponse.from_text(201, size.to_string())); }
+                mut more = true;
+                while more {
+                    match part.read() {
+                        HTTPStreamChunk.Bytes(bytes) => { size += bytes.length; }
+                        HTTPStreamChunk.End => { more = false; }
+                        HTTPStreamChunk.Error(error) => { return Error(error); }
+                    }
+                }
+            }
+        }
+    }
+    return Ok(HTTPResponse.from_text(201, size.to_string()));
+}
+
+fn main(): Void {
+    mut router = HTTPRouter();
+    _ = router.route_upload(HTTPMethod.Post, "/videos", 2147483648, receive_video);
+}
+```
+
+- The third value is the largest body of that route, in bytes. It replaces
+  `max_body_bytes`, which still holds for the other routes. A value of 0 is
+  `HTTPRouteError.InvalidUploadLimit`.
+- Middleware and the steps of `add_step` run before any of the body is received,
+  so that a request without permission is refused first. `request.body()` is
+  empty in such a route.
+- Only what is being read is in memory. Nothing more is asked of the client until
+  the handler reads, so a slow handler slows the client down.
+- The parts come in the order of the form, and only the last one can be read: an
+  earlier one gives `HTTPError.BodyConsumed`. What is not read of a part is
+  skipped. `part.filename()` is what the client wrote, and never a path.
+- A handler that gives an error is answered with 413 for a body or a number of
+  parts over the limit, 408 for a client that stops, 400 for a form that is not
+  valid or ends early, and 500 for any other. With `on_rejection`, its function
+  writes that answer.
+- A client may send nothing for 30 seconds at the most, and must keep an average
+  of 1 KiB per second. `handler_timeout_ms` counts only the time that the handler
+  takes between two reads, not the time that the client takes to send.
+- A server receives 16 of these bodies at the same time; the next one is answered
+  with 503. A body with a `Content-Encoding` is answered with 415.
+- In a request of `HTTPRequest.create`, the body is already in memory and the
+  handler reads it in the same way.
+
+`part.store()` writes a part to a temporary file, and gives an `HTTPStoredFile`
+with `path()`, `size()` and `read(offset, max_bytes)`:
+
+```zirk
+match part.store() {
+    Ok(stored) => {
+        _ = File.move(Path.of(stored.path()), Path.of("videos/1.mp4"), replace: false);
+    }
+    Error(error) => { return Error(error); }
+}
+```
+
+- The file lasts as long as the request. What you do not move goes away with it,
+  also when the client leaves. If the process ends abruptly, the next one that
+  stores a file removes what it left.
+- It is in a folder of the temporary directory of the system, which `TMPDIR`
+  changes, that only the user of the program can use. Reading and moving it needs
+  no permission; the destination needs `filesystem.write`.
+- `part.store("videos/")` writes it in that folder instead, with a name that
+  nobody else has. It needs `filesystem.write` there, and creates the folder if it
+  is missing. `stored.keep()` leaves the file there when the request ends; without
+  it, it goes away too. What such a file has of a process that ended abruptly is
+  not removed.
+- A full disk gives `HTTPError.Storage`, which is answered with 507.
+- In a container the temporary directory can be memory, as in Cloud Run, and then
+  a file takes as much memory as its size. There, read a large part and send it on
+  instead.
 
 ## Response construction
 
@@ -1774,8 +1883,11 @@ request ends only its own stream. The connection stops taking requests after
 1000, when `max_requests` has none left and at a shutdown, and closes once the
 ones in flight are answered.
 
-An idle connection closes when the next request's headers have not arrived
-within the header time (`header_timeout_ms`, 10 seconds by default). A shutdown
+An idle connection closes when no other request begins within the idle time
+(`idle_timeout_ms`, 75 seconds by default), which is longer than the 60 seconds
+that load balancers usually keep theirs. Once a request begins, its headers have
+the header time (`header_timeout_ms`, 10 seconds by default), and so does the
+first request of a connection. A shutdown
 closes idle connections at once. While `max_connections` connections are open, a
 connection that has been quiet for 50 milliseconds gives up its place, and a
 busy one does so after 64 requests, so kept connections do not lock other

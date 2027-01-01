@@ -57,6 +57,17 @@ library="$(rustc --print sysroot)/lib/rustlib/$triple/lib/self-contained"
 for file in crt1.o crti.o crtn.o libc.a libunwind.a; do
     cp "$library/$file" /pieces/
 done
+# A function that no piece has would only be noticed by the program that needs it.
+# The weak ones are asked for and may be missing.
+llvm-nm /pieces/*.a /pieces/*.o 2>/dev/null >/tmp/symbols
+awk 'NF == 2 && $1 == "U" { print $2 }' /tmp/symbols | sort -u >/tmp/needed
+awk 'NF == 3 { print $3 }' /tmp/symbols | sort -u >/tmp/there
+# The linker writes these.
+missing="$(comm -23 /tmp/needed /tmp/there | grep -v -E '^(_GLOBAL_OFFSET_TABLE_|_DYNAMIC|__(init|fini|preinit)_array_(start|end)|__eh_frame_start|main)$' || true)"
+if [ -n "$missing" ]; then
+    printf 'no piece has: %s\n' $missing >&2
+    exit 1
+fi
 INSIDE
 
 printf '%s\n' "$commit" >"$pieces/commit"

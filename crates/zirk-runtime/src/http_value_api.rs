@@ -5,6 +5,7 @@
 //! diagnostics. Error numbers are the discriminants of the Zirk enum the
 //! calling declaration returns.
 
+use crate::filesystem::UploadFolder;
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -24,6 +25,8 @@ const MAX_COOKIE_JARS: usize = 256;
 const MAX_IDENTITY_ORIGINS: usize = 32;
 const MAX_TEXT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_DATA_BYTES: usize = 2 * 1024 * 1024;
+/// The largest body that a request has in memory.
+const MAX_STORED_BYTES: usize = 16 * 1024 * 1024;
 /// Separates the fields of one cookie, which cannot contain control text.
 const FIELD: char = '\u{1f}';
 const RECORD: char = '\u{1e}';
@@ -299,10 +302,117 @@ fn open_websocket(client: u64, text: &str) -> Result<String, i32> {
         .map(|handle| handle.to_string())
 }
 
+/// The `HTTPError` of a body that the program receives by parts.
+pub(crate) fn upload_error(failure: crate::http_upload::ReadFailure) -> i32 {
+    use crate::http_upload::{ReadFailure, UploadError};
+    match failure {
+        ReadFailure::Upload(UploadError::Disconnected) => HTTP_TRANSPORT,
+        ReadFailure::Upload(UploadError::Invalid) => 3,
+        ReadFailure::Upload(UploadError::TooLarge) => HTTP_BODY_TOO_LARGE,
+        ReadFailure::Upload(UploadError::Timeout) => 6,
+        ReadFailure::Cancelled => HTTP_CANCELLED,
+        ReadFailure::Closed => 8,
+        ReadFailure::Upload(UploadError::TooManyParts) => 13,
+        ReadFailure::Upload(UploadError::Storage) => 20,
+        ReadFailure::Busy => 15,
+    }
+}
+
+/// The next part of a body: its name, its file name and its type. Each of the
+/// last two begins with `1` when it is there. Empty after the last part.
+fn next_upload_part(handle: u64) -> Result<String, i32> {
+    let optional = |value: Option<String>| value.map_or(String::new(), |value| format!("1{value}"));
+    let part = crate::http_upload::next_part(handle & !crate::http_api::UPLOAD_HANDLE)
+        .map_err(upload_error)?;
+    Ok(part.map_or(String::new(), |part| {
+        // The headers of a part have no control text.
+        [
+            part.name,
+            optional(part.filename),
+            optional(part.content_type),
+        ]
+        .join("\u{1f}")
+    }))
+}
+
+/// The folder that the program chose for a file, or none for a temporary one.
+fn chosen_folder(path: &str) -> Result<Option<UploadFolder>, i32> {
+    if path.is_empty() {
+        return Ok(None);
+    }
+    let prepared = prepared_folders().get(&folder_key(path)).cloned();
+    match prepared.unwrap_or_else(|| open_folder(path)) {
+        Ok(folder) if !folder.is_current() => open_folder(path).map(Some),
+        found => found.map(Some),
+    }
+}
+
+/// What the program may do with the folders of its routes, asked before it
+/// serves: a request does not wait for the answer of a person. Each answer is
+/// for the one that asked, the application or a package.
+type Folders = std::collections::HashMap<(String, String), Result<UploadFolder, i32>>;
+
+static PREPARED: std::sync::OnceLock<std::sync::Mutex<Folders>> = std::sync::OnceLock::new();
+
+fn prepared_folders() -> std::sync::MutexGuard<'static, Folders> {
+    (PREPARED.get_or_init(Default::default).lock())
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Who declared each route with a folder, by a name that nobody can guess: a
+/// package cannot ask in the name of another one.
+type Owners = std::collections::HashMap<String, crate::permissions::Requester>;
+
+static OWNERS: std::sync::OnceLock<std::sync::Mutex<Owners>> = std::sync::OnceLock::new();
+
+fn route_owners() -> std::sync::MutexGuard<'static, Owners> {
+    (OWNERS.get_or_init(Default::default).lock()).unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The name of the one that is declaring a route.
+fn own_route() -> Result<String, i32> {
+    let name = crate::http_upload_disk::random_name().map_err(|_| HTTP_TRANSPORT)?;
+    let owner = crate::permissions::capture_active_requester();
+    route_owners().insert(name.clone(), owner);
+    Ok(name)
+}
+
+/// Asks for the folder of a route before the server starts. A framework starts
+/// it, but what the route stores is for whoever declared it: so is the answer.
+fn prepare_folder(text: &str) -> Result<String, i32> {
+    let (owner, path) = text.split_once('\u{1f}').ok_or(HTTP_INVALID_TEXT)?;
+    let owner = route_owners().get(owner).copied();
+    crate::permissions::with_active_requester(owner.ok_or(HTTP_INVALID_TEXT)?, || {
+        let folder = open_folder(path);
+        prepared_folders().insert(folder_key(path), folder);
+    });
+    Ok(String::new())
+}
+
+fn folder_key(path: &str) -> (String, String) {
+    (crate::permissions::active_requester(), path.to_owned())
+}
+
+fn open_folder(path: &str) -> Result<UploadFolder, i32> {
+    match crate::filesystem::upload_directory(path) {
+        Ok(folder) => Ok(folder),
+        Err(crate::filesystem::FsError::PermissionDenied) => Err(1),
+        Err(_) => Err(upload_error(crate::http_upload::ReadFailure::Upload(
+            crate::http_upload::UploadError::Storage,
+        ))),
+    }
+}
+
+/// A file on disk: its handle, its size and its path.
+fn described(number: u64, file: &crate::http_upload_disk::StoredFile) -> String {
+    let handle = number | crate::http_api::UPLOAD_HANDLE | crate::http_api::STORED_HANDLE;
+    format!("{handle}\u{1f}{}\u{1f}{}", file.size(), file.path())
+}
+
 /// The error for a text that cannot be read, in the enum `op` reports.
 fn unreadable_text(op: i32) -> i32 {
     match op {
-        20 | 22..=24 => HTTP_INVALID_TEXT,
+        20 | 22..=34 => HTTP_INVALID_TEXT,
         21 => INVALID_ORIGIN,
         8 => INVALID_DOCUMENT,
         _ => INVALID_NAME_OR_VALUE,
@@ -315,7 +425,7 @@ fn check_text_length(op: i32, text: &str) -> Result<(), i32> {
         return Ok(());
     }
     Err(match op {
-        20 | 22..=24 => HTTP_BODY_TOO_LARGE,
+        20 | 22..=30 => HTTP_BODY_TOO_LARGE,
         21 => IDENTITY_TOO_LARGE,
         _ => TOO_LARGE,
     })
@@ -323,7 +433,8 @@ fn check_text_length(op: i32, text: &str) -> Result<(), i32> {
 
 /// Runs one jar or client operation. Operations 1–9 use jars and report
 /// `HTTPCookieError`; 20 attaches a jar and 22 opens a WebSocket, reporting
-/// `HTTPError`; 23 reads a `Retry-After` value; 21 sets a client identity and
+/// `HTTPError`; 25 to 30 receive a request body by parts and keep its files on
+/// disk; 23 reads a `Retry-After` value; 21 sets a client identity and
 /// reports `HTTPIdentityError`.
 ///
 /// # Safety
@@ -369,6 +480,46 @@ pub unsafe extern "C" fn zirk_http_value_operation(
                         _ => HTTP_TRANSPORT,
                     })
             }
+            25 => crate::http_upload::UploadRoutes::of(&text)
+                .map(|routes| {
+                    crate::http_limits::set_uploads(routes);
+                    String::new()
+                })
+                .ok_or(HTTP_INVALID_URL),
+            // Empty when the request has its body, or none.
+            26 => Ok(crate::http_upload::of_current_task()
+                .map(|number| (number | crate::http_api::UPLOAD_HANDLE).to_string())
+                .unwrap_or_default()),
+            27 => next_upload_part(handle),
+            28 => chosen_folder(&text).and_then(|folder| {
+                crate::http_upload::store_part(handle & !crate::http_api::UPLOAD_HANDLE, folder)
+                    .map(|(number, file)| described(number, &file))
+                    .map_err(upload_error)
+            }),
+            // The part of a request that no client sent.
+            29 => {
+                let data = unsafe { crate::array::copy_byte_array(data, MAX_STORED_BYTES) }
+                    .ok_or(HTTP_BODY_TOO_LARGE)?;
+                crate::http_upload::store_bytes(data, chosen_folder(&text)?)
+                    .map(|(number, file)| described(number, &file))
+                    .map_err(upload_error)
+            }
+            // Where the next read of a stored file starts.
+            30 => {
+                crate::http_upload::read_from(text.parse().unwrap_or(u64::MAX));
+                Ok(String::new())
+            }
+            32 => prepare_folder(&text),
+            33 => own_route(),
+            34 => {
+                crate::http_limits::set_idle(text.parse().map_err(|_| HTTP_INVALID_TEXT)?);
+                Ok(String::new())
+            }
+            31 => {
+                let handles = crate::http_api::UPLOAD_HANDLE | crate::http_api::STORED_HANDLE;
+                crate::http_upload::keep_stored(handle & !handles);
+                Ok(String::new())
+            }
             // Empty when the field is absent or unreadable.
             23 => Ok(zirk_runtime_core::http_values::retry_after_delay(
                 &text,
@@ -392,6 +543,30 @@ pub unsafe extern "C" fn zirk_http_value_operation(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_folder_is_asked_for_in_the_name_of_who_declared_the_route() {
+        let path = "/folder-of-a-route-of-acme";
+        let asked_by = |requester: &str| {
+            prepared_folders().contains_key(&(requester.to_owned(), path.to_owned()))
+        };
+        let application = crate::permissions::active_requester();
+        crate::permissions::set_active_requester(c"acme.routes");
+        let owner = own_route().unwrap();
+        // Another package starts the server.
+        crate::permissions::set_active_requester(c"acme.framework");
+        assert_eq!(
+            prepare_folder(&format!("{owner}\u{1f}{path}")),
+            Ok(String::new())
+        );
+        for unknown in ["", "0", "acme.routes"] {
+            let asked = prepare_folder(&format!("{unknown}\u{1f}{path}"));
+            assert_eq!(asked, Err(HTTP_INVALID_TEXT));
+        }
+        assert_eq!(crate::permissions::active_requester(), "acme.framework");
+        assert!(asked_by("acme.routes"));
+        assert!(!asked_by("acme.framework") && !asked_by(&application));
+    }
 
     #[test]
     fn text_errors_belong_to_the_enum_of_the_operation() {
