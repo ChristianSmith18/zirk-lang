@@ -3,7 +3,7 @@
 //! capability directory, uses a canonical exact-resource permission, and
 //! validates an opened file handle before reading or changing its contents.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::c_void;
 #[cfg(test)]
 use std::io::Seek;
@@ -2281,8 +2281,11 @@ fn rename_without_replacement(
         let destination_name = std::ffi::CString::new(destination_name.as_bytes())
             .map_err(|_| FsError::InvalidPath)?;
         #[cfg(target_os = "linux")]
+        // By its number: the C library that the programs for Linux are linked
+        // with has no function for it.
         let result = unsafe {
-            libc::renameat2(
+            libc::syscall(
+                libc::SYS_renameat2,
                 source_parent.as_raw_fd(),
                 source_name.as_ptr(),
                 destination_parent.as_raw_fd(),
@@ -3565,7 +3568,53 @@ fn verify_opened_identity(
     Ok(())
 }
 
+/// The files of this process that the runtime created for the program to use,
+/// in a private directory and with a random name: the ones of an upload. The
+/// program needs no permission for them, as it chose neither place nor name.
+/// Each one has the identity of its file, so that another one in its place is not
+/// taken for it.
+static OWN_FILES: Mutex<BTreeMap<String, FileIdentity>> = Mutex::new(BTreeMap::new());
+
+#[cfg(unix)]
+type FileIdentity = (u64, u64);
+#[cfg(not(unix))]
+type FileIdentity = ();
+
+#[cfg(unix)]
+fn file_identity(metadata: &std::fs::Metadata) -> FileIdentity {
+    use std::os::unix::fs::MetadataExt;
+    (metadata.dev(), metadata.ino())
+}
+#[cfg(not(unix))]
+fn file_identity(_: &std::fs::Metadata) -> FileIdentity {}
+
+fn own_files() -> std::sync::MutexGuard<'static, BTreeMap<String, FileIdentity>> {
+    (OWN_FILES.lock()).unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// `path` has no link in it, so that it names the file and nothing else.
+pub(crate) fn own_file(path: &str, metadata: &std::fs::Metadata) {
+    own_files().insert(path.to_owned(), file_identity(metadata));
+}
+
+pub(crate) fn disown_file(path: &str) {
+    own_files().remove(path);
+}
+
+fn is_own_file(capability: &str, path: &str) -> bool {
+    matches!(
+        capability,
+        "filesystem.read" | "filesystem.write" | "filesystem.metadata"
+    ) && own_files().get(path).is_some_and(|own| {
+        std::fs::symlink_metadata(path)
+            .is_ok_and(|found| found.is_file() && file_identity(&found) == *own)
+    })
+}
+
 fn authorize(capability: &str, path: &str) -> Result<(), FsError> {
+    if is_own_file(capability, path) {
+        return Ok(());
+    }
     if crate::permissions::request_resource(capability, path) {
         Ok(())
     } else {
@@ -3579,6 +3628,9 @@ fn authorize_operation(
     operation: &str,
     extent: FilesystemScopeExtent,
 ) -> Result<(), FsError> {
+    if extent == FilesystemScopeExtent::Exact && is_own_file(capability, path) {
+        return Ok(());
+    }
     if crate::permissions::request_filesystem_operation(capability, path, operation, extent) {
         Ok(())
     } else {
@@ -3751,12 +3803,20 @@ fn create_directories(path: &str) -> Result<(), FsError> {
         )
     })?;
     let scope = path_scope(&approved_root)?;
-    authorize_operation(
-        "filesystem.write",
-        &scope,
-        "directory.create_all",
-        FilesystemScopeExtent::Descendants,
-    )?;
+    let target = path_scope(&approved_root.join(&relative))?;
+    // A folder that a manifest names can be missing, with the ones above it.
+    let authorize = || {
+        if crate::permissions::folder_covers_creation(&target) {
+            return Ok(());
+        }
+        authorize_operation(
+            "filesystem.write",
+            &scope,
+            "directory.create_all",
+            FilesystemScopeExtent::Descendants,
+        )
+    };
+    authorize()?;
     let mut current = open_directory_chain(&approved_root)?;
     for component in relative.components() {
         let Component::Normal(name) = component else {
@@ -3767,12 +3827,7 @@ fn create_directories(path: &str) -> Result<(), FsError> {
         };
         // Revalidate the operation scope immediately before each possible
         // directory creation, rather than relying on the initial prompt.
-        authorize_operation(
-            "filesystem.write",
-            &scope,
-            "directory.create_all",
-            FilesystemScopeExtent::Descendants,
-        )?;
+        authorize()?;
         match current.create_dir(name) {
             Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
@@ -3781,6 +3836,97 @@ fn create_directories(path: &str) -> Result<(), FsError> {
         current = current.open_dir_nofollow(name).map_err(map_io)?;
     }
     Ok(())
+}
+
+/// The folder where a program keeps the files of its uploads. It stays open, so
+/// that another folder or a link in its place receives nothing.
+#[derive(Clone)]
+pub(crate) struct UploadFolder {
+    path: PathBuf,
+    directory: Arc<Dir>,
+}
+
+impl UploadFolder {
+    #[cfg(test)]
+    pub(crate) fn opened(path: &HostPath) -> Self {
+        let path = std::fs::canonicalize(path).unwrap();
+        let directory = Arc::new(open_directory_chain(&path).unwrap());
+        Self { path, directory }
+    }
+
+    pub(crate) fn path(&self) -> &HostPath {
+        &self.path
+    }
+
+    /// Whether its path still names it.
+    pub(crate) fn is_current(&self) -> bool {
+        let identity = |directory: &Dir| {
+            let metadata = directory.dir_metadata().ok()?;
+            Some(directory_identity(&metadata))
+        };
+        open_directory_chain(&self.path).is_ok_and(|found| {
+            identity(&found).is_some_and(|id| identity(&self.directory) == Some(id))
+        })
+    }
+
+    /// A new file for the current user only.
+    pub(crate) fn create(&self, name: &str) -> io::Result<std::fs::File> {
+        match create_temporary_object(&self.directory, name.as_ref(), false)? {
+            TemporaryObject::File(file) => Ok(file.into_std()),
+            TemporaryObject::Directory(_) => Err(io::Error::from(io::ErrorKind::Other)),
+        }
+    }
+
+    pub(crate) fn remove(&self, name: &str) -> io::Result<()> {
+        self.directory.remove_file(name)
+    }
+}
+
+/// Opens the folder of some uploads, without links in its path. It is created if
+/// it is missing, and the program needs to have the permission to store uploads
+/// in it.
+pub(crate) fn upload_directory(path: &str) -> Result<UploadFolder, FsError> {
+    const OPERATION: &str = "upload.store";
+    let requested = requested_path(path)?;
+    let conceal = |error| {
+        conceal_failure(
+            path,
+            error,
+            "filesystem.write",
+            OPERATION,
+            FilesystemScopeExtent::Descendants,
+        )
+    };
+    let (root, relative) = existing_directory(&requested).map_err(conceal)?;
+    // Joining nothing would leave a separator at the end.
+    let directory = if relative.as_os_str().is_empty() {
+        root.clone()
+    } else {
+        root.join(&relative)
+    };
+    authorize_operation(
+        "filesystem.write",
+        &path_scope(&directory)?,
+        OPERATION,
+        FilesystemScopeExtent::Descendants,
+    )?;
+    let mut current = open_directory_chain(&root)?;
+    for component in relative.components() {
+        let Component::Normal(name) = component else {
+            return Err(FsError::InvalidPath);
+        };
+        match current.create_dir(name) {
+            Err(error) if error.kind() != io::ErrorKind::AlreadyExists => {
+                return Err(map_io(error));
+            }
+            _ => {}
+        }
+        current = current.open_dir_nofollow(name).map_err(map_io)?;
+    }
+    Ok(UploadFolder {
+        path: directory,
+        directory: Arc::new(current),
+    })
 }
 
 fn open_authorized_directory(
@@ -3877,7 +4023,9 @@ pub(crate) fn declared_path_from(
     directory: Option<&std::path::Path>,
     path: &str,
 ) -> Option<String> {
-    let mut path = host_path(path).ok()?;
+    use zirk_runtime_core::permission_grant::{FOLDER_SUFFIX, real_folder};
+    let folder = path.strip_suffix(FOLDER_SUFFIX);
+    let mut path = host_path(folder.unwrap_or(path)).ok()?;
     if path.is_relative()
         && let Some(directory) = directory
     {
@@ -3892,6 +4040,10 @@ pub(crate) fn declared_path_from(
         .is_some()
     {
         return None;
+    }
+    if folder.is_some() {
+        let folder = path_scope(&real_folder(&absolute)?).ok()?;
+        return Some(format!("{folder}{FOLDER_SUFFIX}"));
     }
     let text = path_scope(&absolute).ok()?;
     match resolve_path(&text, true) {

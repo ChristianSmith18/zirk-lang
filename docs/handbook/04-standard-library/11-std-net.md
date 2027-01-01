@@ -282,7 +282,9 @@ benchmarking, private, shared, and local addresses are rejected. Translation
 and transition prefixes remain blocked even when a registry permits forwarding,
 because they can route a hostname destination into another address family or
 scope. This prevents a permitted host name from using DNS rebinding to reach a
-forbidden local or private address. A
+forbidden local or private address. The addresses where a cloud machine gives its
+credentials, such as `169.254.169.254`, are closed in every form, also when one
+is written as the origin. A
 fresh answer set is added to the cache only after every candidate passes the
 origin and address policy checks; a mixed public/private set is rejected and
 never retained. A runtime loopback regression seeds a cached host name with a

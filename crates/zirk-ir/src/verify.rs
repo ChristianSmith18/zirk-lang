@@ -551,12 +551,14 @@ fn may_suspend_or_spawn(kind: &InstKind, direct_effects: &HashMap<String, bool>)
 }
 
 /// Calls that are harmless while a `BorrowedView` is live: the runtime leaves
-/// below, and the functions that raise a native error such as an arithmetic
-/// overflow. Those allocate the error and nothing else, the collector never
-/// moves the cell that holds the payload, and the caller keeps that cell
-/// rooted for the whole callback.
+/// below, the functions that raise a native error such as an arithmetic
+/// overflow, and the copy of a text. The last two allocate what they give and
+/// nothing else, the collector never moves the cell that holds the payload, and
+/// the caller keeps that cell rooted for the whole callback.
 fn is_borrow_safe_leaf(callee: &str) -> bool {
-    callee.starts_with(crate::NATIVE_RAISER) || is_non_safepoint_runtime_leaf(callee)
+    callee.starts_with(crate::NATIVE_RAISER)
+        || callee == "zirk_str_clone"
+        || is_non_safepoint_runtime_leaf(callee)
 }
 
 /// Runtime leaf calls proven not to allocate, suspend, block, or re-enter the

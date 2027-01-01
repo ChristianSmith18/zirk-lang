@@ -131,6 +131,8 @@ impl Reuse {
 pub(crate) struct KeptConnection {
     reuse: Reuse,
     header_timeout: Duration,
+    /// How long it waits for the next request to begin.
+    idle_timeout: Duration,
     transfer_timeout: Duration,
     /// Set by the framing guard before it releases a request after which it
     /// cannot tell where the next one starts.
@@ -145,7 +147,10 @@ struct State {
     /// A request was taken from the budget for whatever arrives next.
     reserved: bool,
     ended: bool,
-    /// When the server last finished its part and began to wait for a request.
+    /// The next request has begun to arrive.
+    begun: bool,
+    /// When the server last finished its part and began to wait for a request,
+    /// or the request began.
     waiting_since: Instant,
     /// Since when the peer has not taken the current piece of a response, and
     /// how much of it has been written.
@@ -172,11 +177,13 @@ impl KeptConnection {
     pub(crate) fn new(
         reuse: Reuse,
         header_timeout: Duration,
+        idle_timeout: Duration,
         transfer_timeout: Duration,
     ) -> Arc<Self> {
         Arc::new(Self {
             reuse,
             header_timeout,
+            idle_timeout,
             transfer_timeout,
             unframed: Arc::new(AtomicBool::new(false)),
             state: Mutex::new(State {
@@ -184,6 +191,8 @@ impl KeptConnection {
                 in_flight: false,
                 reserved: false,
                 ended: false,
+                // The first request has the time of the headers from the start.
+                begun: true,
                 waiting_since: Instant::now(),
                 owed: None,
                 behind: Duration::ZERO,
@@ -207,6 +216,15 @@ impl KeptConnection {
         state.reserved = false;
         state.in_flight = true;
         InFlight(Arc::clone(self))
+    }
+
+    /// Bytes of the next request are here: its headers have their own time.
+    pub(crate) fn begins(&self) {
+        let mut state = self.state();
+        if !state.begun {
+            state.begun = true;
+            state.waiting_since = Instant::now();
+        }
     }
 
     /// Whether the next request has to wait for the current one. `waker` is woken
@@ -271,10 +289,10 @@ impl KeptConnection {
     }
 
     /// Resolves once the peer has not sent a whole header block within the
-    /// header limit, or has left a piece of a response untaken for the
+    /// header limit, or has not begun one within the idle limit, or has left a piece of a response untaken for the
     /// transfer limit, less the time it was already behind. The body and the handler have limits of their own.
     pub(crate) async fn overdue(&self) {
-        let shortest = self.header_timeout.min(self.transfer_timeout);
+        let shortest = (self.header_timeout.min(self.idle_timeout)).min(self.transfer_timeout);
         loop {
             let deadline = {
                 let state = self.state();
@@ -283,7 +301,8 @@ impl KeptConnection {
                         Some(since + self.transfer_timeout.saturating_sub(state.behind))
                     }
                     None if state.in_flight => None,
-                    None => Some(state.waiting_since + self.header_timeout),
+                    None if state.begun => Some(state.waiting_since + self.header_timeout),
+                    None => Some(state.waiting_since + self.idle_timeout),
                 }
             };
             let now = Instant::now();
@@ -330,6 +349,7 @@ impl Drop for InFlight {
     fn drop(&mut self) {
         let mut state = self.0.state();
         state.in_flight = false;
+        state.begun = false;
         state.waiting_since = Instant::now();
         let held = state.held.take();
         drop(state);

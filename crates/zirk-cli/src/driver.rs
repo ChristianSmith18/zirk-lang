@@ -832,8 +832,11 @@ fn application_hash(
                 *verified && path.starts_with(root) || covers(root, manifest, path)
             })
     };
+    // It is read apart from the sources, so it is not one of `inputs`.
+    let manifest = crate::reuse::Input::read(&root.join(".zkinit"));
     let files: std::collections::BTreeMap<String, &str> = inputs
         .iter()
+        .chain(&manifest)
         .filter(|input| {
             let path = input.path();
             path.extension().is_some_and(|extension| extension == "zrk")
@@ -1676,13 +1679,20 @@ pub(crate) fn wire_portable_package_imports(
     module
         .functions
         .retain(|function| !linked_functions.contains(&function.name));
+    // What a module says about its program is not part of its text.
     let requester = module.requester.take();
+    let declared_permissions = module.declared_permissions.take();
+    let observes_liveness = module.observes_liveness;
+    let called_from_outside = module.called_from_outside.take();
     let mut value = serde_json::to_value(&*module)
         .map_err(|error| format!("could not rewrite portable package imports: {error}"))?;
     crate::zpkg::rewrite_ir_symbol_values(&mut value, &rewrite);
     *module = serde_json::from_value(value)
         .map_err(|error| format!("could not decode rewritten package imports: {error}"))?;
     module.requester = requester;
+    module.declared_permissions = declared_permissions;
+    module.observes_liveness = observes_liveness;
+    module.called_from_outside = called_from_outside;
     module.externs.extend(externs);
     Ok(())
 }
@@ -1979,6 +1989,7 @@ fn exe_name(stem: &str) -> String {
 pub fn run(executable: &Path) -> Result<i32, Box<Diagnostic>> {
     let mut command = Command::new(executable);
     command.env_remove("ZIRK_RUNTIME_PERMISSION_GRANT");
+    command.env_remove("ZIRK_ALLOW_ALL");
     run_command(&mut command, executable)
 }
 
@@ -2024,6 +2035,8 @@ pub fn runtime_command(
     runtime_environment: Option<&std::collections::BTreeMap<String, String>>,
 ) -> Command {
     let mut command = Command::new(executable);
+    // Only `--allow-all` allows everything, and only in the run that says so.
+    command.env_remove("ZIRK_ALLOW_ALL");
     for (key, _) in std::env::vars_os() {
         if key.to_string_lossy().starts_with("ZIRK_RUNTIME_") {
             command.env_remove(key);

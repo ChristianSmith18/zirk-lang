@@ -28516,7 +28516,15 @@ impl<'a> Checker<'a> {
                 _ => false,
             }) || (matches!(expr, Expr::Field(_))
                 && is_borrowed_scalar_value(ty));
-            if !borrowed.is_empty() && !retains_one_region && !scalar_value_operation {
+            let copies_text = self.copies_borrowed_text(expr);
+            if copies_text {
+                ty = without_borrowed_scope(ty);
+            }
+            if !borrowed.is_empty()
+                && !retains_one_region
+                && !scalar_value_operation
+                && !copies_text
+            {
                 self.borrowed_view_escape(
                     expr.span(),
                     "used by an operation without a checked borrowed-view rule",
@@ -36294,6 +36302,38 @@ impl<'a> Checker<'a> {
                 .iter()
                 .all(|&member| member == Base::Null || is_borrowed_scalar_value(Type::of(member))),
             _ => is_borrowed_scalar_value(ty),
+        }
+    }
+
+    /// Whether `expr` makes a new text from views of a text or a scalar, with
+    /// `view.clone()` or inside another text, so nothing of the view is left
+    /// in it.
+    fn copies_borrowed_text(&self, expr: &Expr) -> bool {
+        let is_text = |part: &Expr| {
+            matches!(part, Expr::Path(_))
+                && (self.expr_types.get(&part.span())).is_some_and(|ty| {
+                    !ty.nullable && (ty.base == Base::String || is_borrowed_scalar_value(*ty))
+                })
+        };
+        let is_string = |part: &Expr| {
+            (self.expr_types.get(&part.span())).is_some_and(|ty| ty.base == Base::String)
+        };
+        match expr {
+            Expr::Call(call) => match &*call.callee {
+                Expr::Field(field) => {
+                    field.name.name == "clone"
+                        && !field.safe
+                        && call.args.is_empty()
+                        && is_text(&field.object)
+                        && is_string(&field.object)
+                }
+                _ => false,
+            },
+            Expr::Interpolated(text) => text.parts.iter().all(|part| match part {
+                InterpolatedPart::Expr(part) => is_text(part),
+                _ => true,
+            }),
+            _ => false,
         }
     }
 
@@ -47424,6 +47464,25 @@ impl<'a> Checker<'a> {
                 if self.adapt_to_iterable(expected, actual, span) {
                     return;
                 }
+                if actual.borrowed_scope().is_some()
+                    && self.assignable_relation(expected, without_borrowed_scope(actual))
+                        == Ok(true)
+                {
+                    let text = actual.base == Base::String;
+                    self.error(
+                        BORROWED_VIEW_ESCAPE_CODE,
+                        span,
+                        "borrowed view escapes its lexical scope",
+                        format!("{context} is the value that the lock protects, not a copy"),
+                        Some(if text {
+                            "give a copy of the text, with `.clone()`".into()
+                        } else {
+                            "use the value inside the closure, and take out only what you read"
+                                .into()
+                        }),
+                    );
+                    return;
+                }
                 if let Base::Union(id) = expected.base
                     && self.union_choices.borrow().get(&(id, actual.base)) == Some(&None)
                 {
@@ -47490,6 +47549,17 @@ impl<'a> Checker<'a> {
                     "this position cannot hold this closure",
                     "a capturing closure only satisfies a callable type when its own literal is written directly at that position; a different closure — or one reached through a variable — would need its captures boxed behind a uniform representation, which is not implemented yet",
                     Some("general callable-type polymorphism across captures is future work (design D13/D14 of fase-4d-callables)".into()),
+                );
+                return;
+            }
+            let (wanted, given) = (self.name(expected), self.name(actual));
+            if wanted != given {
+                self.error(
+                    codes::TYPE_MISMATCH,
+                    span,
+                    "this function does not have the expected type",
+                    format!("it is `{given}`"),
+                    Some(format!("write one that is `{wanted}`")),
                 );
                 return;
             }

@@ -472,6 +472,9 @@ impl EffectiveNetworkGrant {
         if candidate.port() != parsed.port() {
             return Err(NetworkPolicyError::AddressNotAllowed);
         }
+        if is_cloud_credentials_address(candidate.ip()) {
+            return Err(NetworkPolicyError::AddressNotAllowed);
+        }
         let host = parsed.host().trim_start_matches('[').trim_end_matches(']');
         if let Ok(literal) = host.parse::<IpAddr>() {
             if candidate.ip() != literal {
@@ -603,6 +606,42 @@ pub fn validate_local_endpoint(value: &str) -> Result<(), NetworkPolicyError> {
     valid
         .then_some(())
         .ok_or(NetworkPolicyError::InvalidEndpoint)
+}
+
+/// Where a cloud machine gives its credentials to whoever asks from inside it.
+/// No approval reaches it, however its address is written.
+fn is_cloud_credentials_address(address: IpAddr) -> bool {
+    match address {
+        IpAddr::V4(ip) => [
+            // Most clouds.
+            Ipv4Addr::new(169, 254, 169, 254),
+            // The containers of Amazon ECS and EKS.
+            Ipv4Addr::new(169, 254, 170, 2),
+            Ipv4Addr::new(169, 254, 170, 23),
+            // Alibaba Cloud.
+            Ipv4Addr::new(100, 100, 100, 200),
+        ]
+        .contains(&ip),
+        IpAddr::V6(ip) => {
+            // The same ones in Amazon and in Google Cloud.
+            [
+                Ipv6Addr::new(0xfd00, 0xec2, 0, 0, 0, 0, 0, 0x254),
+                Ipv6Addr::new(0xfd00, 0xec2, 0, 0, 0, 0, 0, 0x23),
+                Ipv6Addr::new(0xfd20, 0xce, 0, 0, 0, 0, 0, 0x254),
+            ]
+            .contains(&ip)
+                || ip
+                    .to_ipv4_mapped()
+                    .or_else(|| translated_v4(ip))
+                    .is_some_and(|ip| is_cloud_credentials_address(IpAddr::V4(ip)))
+        }
+    }
+}
+
+/// The IPv4 address that a network with NAT64 reaches through `ip`.
+fn translated_v4(ip: Ipv6Addr) -> Option<Ipv4Addr> {
+    let value = u128::from(ip);
+    (value >> 32 == 0x0064_ff9b << 64).then_some(Ipv4Addr::from(value as u32))
 }
 
 pub fn is_public_address(address: IpAddr) -> bool {
@@ -838,6 +877,38 @@ mod tests {
         assert_eq!(
             grant.authorize_connect("http://127.0.0.1:8080", "127.0.0.2:8080".parse().unwrap()),
             Err(NetworkPolicyError::AddressNotAllowed)
+        );
+    }
+
+    #[test]
+    fn the_credentials_of_a_cloud_machine_are_never_reached() {
+        for (origin, address) in [
+            ("http://169.254.169.254:80", "169.254.169.254:80"),
+            (
+                "http://[::ffff:169.254.169.254]:80",
+                "[::ffff:169.254.169.254]:80",
+            ),
+            ("http://[64:ff9b::a9fe:a9fe]:80", "[64:ff9b::a9fe:a9fe]:80"),
+            ("http://169.254.170.2:80", "169.254.170.2:80"),
+            ("http://169.254.170.23:80", "169.254.170.23:80"),
+            ("http://100.100.100.200:80", "100.100.100.200:80"),
+            ("http://[fd00:ec2::254]:80", "[fd00:ec2::254]:80"),
+            ("http://[fd00:ec2::23]:80", "[fd00:ec2::23]:80"),
+            ("http://[fd20:ce::254]:80", "[fd20:ce::254]:80"),
+        ] {
+            let grant = EffectiveNetworkGrant::from_verified_scopes([origin.into()], []).unwrap();
+            assert_eq!(
+                grant.authorize_connect(origin, address.parse().unwrap()),
+                Err(NetworkPolicyError::AddressNotAllowed),
+                "{origin}"
+            );
+        }
+        // Another address of the same network is for who was approved.
+        let origin = "http://169.254.169.253:80";
+        let grant = EffectiveNetworkGrant::from_verified_scopes([origin.into()], []).unwrap();
+        assert_eq!(
+            grant.authorize_connect(origin, "169.254.169.253:80".parse().unwrap()),
+            Ok(())
         );
     }
 
