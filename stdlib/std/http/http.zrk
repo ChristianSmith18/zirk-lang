@@ -2969,6 +2969,7 @@ share class HTTPRequest {
         request: HTTPRequest,
         handler: Fn(HTTPRequest) => HTTPResponse,
     ): HTTPResponse {
+        if !this.has_steps { return handler(request); }
         inmut steps = this.route_steps;
         return steps(request, handler);
     }
