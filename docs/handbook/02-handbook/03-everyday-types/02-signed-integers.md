@@ -27,7 +27,7 @@ at run time.
 
 ```zirk
 mut a: Int32 = Int32(42.0); // ok
-mut b: Int32 = Int32(300.0); // error: does not fit in Int32
+mut b: Int8 = Int8(300); // throws: does not fit in Int8
 ```
 
 ## Properties
