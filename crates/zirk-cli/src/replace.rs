@@ -299,3 +299,95 @@ fn apply(program: &Program, update: &Update) -> Answer {
         Err(Refused::Failed(cause)) => Answer::Failed(cause),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MODULE: &str = "program";
+
+    fn function(code: u64, functions: &[&str]) -> FunctionCode {
+        FunctionCode {
+            code,
+            signature: 0,
+            functions: functions.iter().map(|name| (*name).to_owned()).collect(),
+            types: Vec::new(),
+        }
+    }
+
+    /// The program starts with `start`, and `handler` answers.
+    fn server() -> Code {
+        let functions = [
+            (zirk_ir::ENTRYPOINT, function(1, &["start", "handler"])),
+            ("start", function(2, &["both"])),
+            ("handler", function(3, &["both", "answer"])),
+            ("both", function(4, &[])),
+            ("answer", function(5, &[])),
+        ];
+        let summary = Summary {
+            functions: functions.map(|(name, code)| (name.to_owned(), code)).into(),
+            ..Summary::default()
+        };
+        Code {
+            modules: [(MODULE.to_owned(), summary)].into(),
+            answering: vec![(MODULE.to_owned(), "handler".to_owned())],
+        }
+    }
+
+    fn after(change: impl FnOnce(&mut Summary)) -> Result<Vec<String>, String> {
+        let mut code = server();
+        let running = Running::new(code.clone(), &[]);
+        change(code.modules.get_mut(MODULE).unwrap());
+        running.update(&code, &[]).map(|update| update.names)
+    }
+
+    fn change(name: &'static str) -> impl FnOnce(&mut Summary) {
+        move |summary| summary.functions.get_mut(name).unwrap().code = 100
+    }
+
+    #[test]
+    fn what_only_answers_is_replaced() {
+        assert_eq!(after(|_| {}).unwrap(), [""; 0]);
+        assert_eq!(after(change("handler")).unwrap(), ["handler"]);
+        assert_eq!(after(change("answer")).unwrap(), ["answer"]);
+        let added = after(|summary| {
+            change("handler")(summary);
+            summary.functions.insert("new".into(), function(6, &[]));
+        });
+        assert_eq!(added.unwrap(), ["handler", "new"]);
+    }
+
+    #[test]
+    fn what_prepares_the_program_is_not_replaced() {
+        for name in ["start", "both", zirk_ir::ENTRYPOINT] {
+            assert!(after(change(name)).is_err(), "{name}");
+        }
+    }
+
+    #[test]
+    fn what_memory_or_callers_depend_on_is_not_replaced() {
+        assert!(after(|summary| summary.tables = 1).is_err());
+        assert!(after(|summary| drop(summary.types.insert(7, Vec::new()))).is_err());
+        let signature = after(|summary| {
+            let answer = summary.functions.get_mut("answer").unwrap();
+            (answer.code, answer.signature) = (100, 1);
+        });
+        assert!(signature.unwrap_err().contains("signature"));
+    }
+
+    /// The door of a function that was removed is still there.
+    #[test]
+    fn a_function_that_comes_back_needs_the_signature_it_had() {
+        let code = server();
+        let mut running = Running::new(code.clone(), &[]);
+        let mut without = code.clone();
+        let functions = &mut without.modules.get_mut(MODULE).unwrap().functions;
+        functions.remove("answer");
+        running.has(without, &[]);
+        assert!(running.update(&code, &[]).is_ok());
+        let mut other = code;
+        let functions = &mut other.modules.get_mut(MODULE).unwrap().functions;
+        functions.get_mut("answer").unwrap().signature = 1;
+        assert!(running.update(&other, &[]).is_err());
+    }
+}

@@ -2,8 +2,12 @@
 
 #![cfg(all(feature = "backend", unix))]
 
+#[path = "support/server.rs"]
+#[cfg(target_os = "macos")]
+mod server;
+
 use std::io::{BufRead, BufReader, Read};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
@@ -22,6 +26,15 @@ impl Session {
     }
 
     fn start_with(name: &str, program: &str, manifest: Option<&str>) -> Self {
+        Self::start_prepared(name, program, manifest, |_| {})
+    }
+
+    fn start_prepared(
+        name: &str,
+        program: &str,
+        manifest: Option<&str>,
+        prepare: impl FnOnce(&Path),
+    ) -> Self {
         let directory =
             std::env::temp_dir().join(format!("zirk-watch-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&directory);
@@ -30,6 +43,7 @@ impl Session {
         if let Some(manifest) = manifest {
             std::fs::write(directory.join(".zkinit"), manifest).expect("write");
         }
+        prepare(&directory);
         let mut child = Command::new(env!("CARGO_BIN_EXE_zirk"))
             .args(["watch", "program.zrk"])
             .current_dir(&directory)
@@ -263,4 +277,206 @@ fn a_program_with_a_warning_changes_too() {
         "{seen:#?}"
     );
     session.interrupt();
+}
+
+/// Where programs are loaded, a server changes without starting again.
+#[cfg(target_os = "macos")]
+mod servers {
+    use super::*;
+
+    /// A server with something in memory: how many times it answered.
+    struct Server {
+        session: Session,
+        address: std::net::SocketAddr,
+    }
+
+    const GREETING: &str = "return \"hello \" + count.to_string() + \".\";";
+    const LABEL: &str = "return \"label\";";
+
+    impl Server {
+        fn program(address: std::net::SocketAddr, greeting: &str, label: &str) -> String {
+            format!(
+                r#"import {{ HTTPMethod, HTTPRequest, HTTPResponse, HTTPRouter, HTTPRouteParameters, HTTPServer }} from std.http;
+import {{ println }} from std.io::stdout;
+
+contract Counter {{ next(): Int64; }}
+
+class Visits implements Counter {{
+    private mut count: Int64;
+    construct() {{ this.count = 0; }}
+    next(): Int64 {{ this.count += 1; return this.count; }}
+}}
+
+class Refused implements RuntimeError {{
+    private inmut text: String;
+    construct(text: String) {{ this.text = text; }}
+    message(): String {{ return this.text; }}
+    code(): String {{ return "REFUSED"; }}
+    stack_trace(): StackTrace {{ return StackTrace(); }}
+    cause(): Error? {{ return null; }}
+}}
+
+fn greeting(count: Int64): String {{ {greeting} }}
+
+fn label(): String {{ {label} }}
+
+fn answer(visits: Counter): HTTPResponse {{
+    return HTTPResponse.from_text(200, greeting(visits.next()) + label());
+}}
+
+fn main(): Void {{
+    inmut visits: Counter = Visits();
+    inmut router = HTTPRouter();
+    _ = router.route(HTTPMethod.Get, "/", (request: HTTPRequest, params: HTTPRouteParameters): HTTPResponse => answer(visits));
+    println("starting with", label());
+    try {{ throw Refused("nothing"); }} catch Refused(error) {{ println(error.message()); }}
+    match HTTPServer.bind("tcp://{address}") {{
+        Error(error) => println("no server:", error);
+        Ok(listener) => {{
+            println("listening");
+            _ = router.serve_forever(listener);
+        }}
+    }}
+}}
+
+main();
+"#
+            )
+        }
+
+        fn start(name: &str) -> Self {
+            let address = std::net::TcpListener::bind("127.0.0.1:0")
+                .and_then(|free| free.local_addr())
+                .expect("a free port");
+            let manifest = "project {
+    name: \"server\";
+    version: \"1.0.0\";
+    type: application;
+    entry: \"program.zrk\";
+}
+requires { network.listen; }
+";
+            let session = Session::start_prepared(
+                name,
+                &Self::program(address, GREETING, LABEL),
+                Some(manifest),
+                |home| server::allow_listening(&home.join("program.zrk"), home, address, "local"),
+            );
+            let server = Self { session, address };
+            server.session.wait_for("listening");
+            server
+        }
+
+        fn write(&self, greeting: &str, label: &str) {
+            self.session
+                .write(&Self::program(self.address, greeting, label));
+        }
+
+        /// The number in the answer, which has to have `text` around it.
+        fn count(&self, before: &str, after: &str) -> u64 {
+            let answer = server::ask(self.address, REQUEST).expect("an answer");
+            let found = answer
+                .split_once(before)
+                .and_then(|(_, rest)| rest.split_once(after))
+                .and_then(|(count, _)| count.parse().ok());
+            found.unwrap_or_else(|| panic!("no `{before}` and `{after}` in {answer}"))
+        }
+    }
+
+    const REQUEST: &str = "GET / HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n\r\n";
+    const APPLIED: &str = "applied without restarting";
+
+    #[test]
+    fn a_server_changes_and_keeps_what_it_has() {
+        let mut server = Server::start("replace");
+        assert_eq!(server.count("hello ", ".label"), 1);
+
+        server.write("return \"bye \" + count.to_string() + \"!\";", LABEL);
+        server.session.wait_for(APPLIED);
+        assert_eq!(server.count("bye ", "!label"), 2);
+
+        // The code that the first objects have.
+        server.write(GREETING, LABEL);
+        server.session.wait_for(APPLIED);
+        assert_eq!(server.count("hello ", ".label"), 3);
+
+        // New literals, calls to the library, and an exception.
+        let throws = "try { throw Refused(\"thrown\"); } \
+                  catch Refused(error) { return error.message() + \" \" + count.to_string() + \"?\"; }";
+        server.write(throws, LABEL);
+        server.session.wait_for("program.zrk changed");
+        assert!(server.count("thrown ", "?label") >= 1);
+        server.session.interrupt();
+    }
+
+    /// What ran before the server answered would not run again.
+    #[test]
+    fn a_server_starts_again_when_its_start_changes() {
+        let mut server = Server::start("restart");
+        assert_eq!(server.count("hello ", ".label"), 1);
+        assert_eq!(server.count("hello ", ".label"), 2);
+
+        server.write(GREETING, "return \"other\";");
+        let seen = server.session.wait_for("listening");
+        assert!(
+            seen.iter().any(|line| line.contains("restarting: `label`")),
+            "{seen:#?}"
+        );
+        assert!(
+            seen.iter().any(|line| line.contains("starting with other")),
+            "{seen:#?}"
+        );
+        assert_eq!(server.count("hello ", ".other"), 1);
+        server.session.interrupt();
+    }
+
+    #[test]
+    fn a_mistake_leaves_the_server_as_it_was() {
+        let mut server = Server::start("mistake");
+        assert_eq!(server.count("hello ", ".label"), 1);
+        server.write("return 1;", LABEL);
+        server
+            .session
+            .wait_for("the previous version keeps running");
+        assert_eq!(server.count("hello ", ".label"), 2);
+        server.write("return \"bye \" + count.to_string() + \"!\";", LABEL);
+        server.session.wait_for(APPLIED);
+        assert_eq!(server.count("bye ", "!label"), 3);
+        server.session.interrupt();
+    }
+
+    /// Requests that arrive while the code changes run one version or the
+    /// next, and none is lost.
+    #[test]
+    fn a_server_changes_while_it_answers() {
+        let mut server = Server::start("load");
+        let address = server.address;
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let asking = [(); 4].map(|()| {
+                scope.spawn(|| {
+                    let mut answers = 0;
+                    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        let answer = server::ask(address, REQUEST).expect("an answer");
+                        assert!(answer.ends_with(".label"), "{answer}");
+                        answers += 1;
+                    }
+                    answers
+                })
+            });
+            for round in 0..12 {
+                let greeting = format!("return \"round {round} \" + count.to_string() + \".\";");
+                server.write(&greeting, LABEL);
+                server.session.wait_for(APPLIED);
+                server.count(&format!("round {round} "), ".label");
+            }
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            let answers: u64 = asking
+                .map(|asking| asking.join().expect("asked"))
+                .iter()
+                .sum();
+            assert_eq!(server.count("round 11 ", ".label"), answers + 12 + 1);
+        });
+        server.session.interrupt();
+    }
 }
