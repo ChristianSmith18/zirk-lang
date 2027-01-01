@@ -1,12 +1,12 @@
 ## 1. Classes that are only data
 
-- [ ] 1.1 Read and write them without `JSONCodec`; a missing field is an error that can be caught.
-- [ ] 1.2 Accept them in `@Body`.
-- [ ] 1.3 Refuse an implicit constructor that leaves an object without value.
+- [x] 1.1 Read and write them without `JSONCodec`; a missing field is an error that can be caught.
+- [x] 1.2 Accept them in `@Body`.
+- [x] 1.3 Refuse an implicit constructor that leaves an object without value.
 
 ## 2. Validation
 
-- [ ] 2.1 `ValidationError` with every failure, when creating, assigning and reading JSON.
+- [x] 2.1 `ValidationError` with every failure, when creating, assigning and reading JSON.
 - [ ] 2.2 `@Strict`.
 - [ ] 2.3 The rules of the library, `message` and `each`.
 - [ ] 2.4 `Validator<T>`, `@Validate` and `validate.check`.
