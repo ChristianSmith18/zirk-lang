@@ -2698,18 +2698,9 @@ share class HTTPRejection {
 
     // The answer of a route when nothing else is set.
     response(): HTTPResponse { return HTTPResponse.from_text(this.status, this.message); }
-}
 
-class HTTPRejectionWriter {
-    private inmut callback: Fn(HTTPRequest, HTTPRejection) => HTTPResponse;
-
-    construct(callback: Fn(HTTPRequest, HTTPRejection) => HTTPResponse) {
-        this.callback = callback;
-    }
-
-    write(request: HTTPRequest, rejection: HTTPRejection): HTTPResponse {
-        mut callback: Fn(HTTPRequest, HTTPRejection) => HTTPResponse = this.callback;
-        return callback(request, rejection);
+    static _plain_answer(): Fn(HTTPRequest, HTTPRejection) => HTTPResponse {
+        return (request: HTTPRequest, rejection: HTTPRejection): HTTPResponse => rejection.response();
     }
 }
 
@@ -2721,7 +2712,9 @@ share class HTTPRequest {
     private inmut header_data: Array<Byte>;
     private inmut body_value: Array<Byte>;
     private mut scope_value: HTTPRequestScope?;
-    private mut rejection_value: HTTPRejectionWriter?;
+    // Without this, the next one is not set.
+    private mut has_writer: Boolean;
+    private mut rejection_writer: Fn(HTTPRequest, HTTPRejection) => HTTPResponse;
 
     private construct(method: String, target: String, headers: Array<Byte>, body: Array<Byte>) {
         this.method_value = method;
@@ -2729,7 +2722,8 @@ share class HTTPRequest {
         this.header_data = headers;
         this.body_value = body;
         this.scope_value = null;
-        this.rejection_value = null;
+        this.has_writer = false;
+        this.rejection_writer = HTTPRejection._plain_answer();
     }
 
     // For the generated code of a module: every step and the route of a
@@ -2739,7 +2733,10 @@ share class HTTPRequest {
 
     // For the router and the generated code of a route. `found` has the path,
     // the rule and the message of each issue, one after the other.
-    _answer_rejections(writer: HTTPRejectionWriter): Void { this.rejection_value = writer; }
+    _answer_rejections(writer: Fn(HTTPRequest, HTTPRejection) => HTTPResponse): Void {
+        this.rejection_writer = writer;
+        this.has_writer = true;
+    }
     static _issues_of(error: JsonConversionError): List<String> {
         if error is JsonIssuesError { return error._issues(); }
         return List();
@@ -2751,8 +2748,7 @@ share class HTTPRequest {
         message: String,
         found: List<String> = [],
     ): HTTPResponse {
-        inmut writer = this.rejection_value;
-        if writer == null { return HTTPResponse.from_text(status, message); }
+        if !this.has_writer { return HTTPResponse.from_text(status, message); }
         mut issues: List<HTTPRejectionIssue> = List();
         mut at: UInt64 = 0;
         while at + 2 < found.length {
@@ -2766,7 +2762,8 @@ share class HTTPRequest {
             "cookie" => HTTPRejectionSource.Cookie;
             _ => HTTPRejectionSource.Body;
         };
-        return writer.write(this, HTTPRejection(status, part, name, message, issues));
+        mut writer: Fn(HTTPRequest, HTTPRejection) => HTTPResponse = this.rejection_writer;
+        return writer(this, HTTPRejection(status, part, name, message, issues));
     }
 
     method(): String { return this.method_value; }
@@ -4761,7 +4758,8 @@ share class HTTPRouter {
     private inmut route_patterns: List<String>;
     private inmut route_methods: List<String>;
     private inmut middleware: List<HTTPMiddleware>;
-    private mut rejection_writer: HTTPRejectionWriter?;
+    private mut has_rejection_writer: Boolean;
+    private mut rejection_writer: Fn(HTTPRequest, HTTPRejection) => HTTPResponse;
 
     construct() {
         mut empty: List<HTTPRouteHandler> = List();
@@ -4772,14 +4770,16 @@ share class HTTPRouter {
         this.route_patterns = patterns;
         this.route_methods = methods;
         this.middleware = middleware;
-        this.rejection_writer = null;
+        this.has_rejection_writer = false;
+        this.rejection_writer = HTTPRejection._plain_answer();
     }
 
     // Writes the answer of every route declared with decorators when it cannot
     // use the request. Without it, they answer `rejection.response()`. Call it
     // before passing the router to HTTPServer.
     on_rejection(callback: Fn(HTTPRequest, HTTPRejection) => HTTPResponse): Void {
-        this.rejection_writer = HTTPRejectionWriter(callback);
+        this.rejection_writer = callback;
+        this.has_rejection_writer = true;
     }
 
     route(
@@ -4977,8 +4977,7 @@ share class HTTPRouter {
             return HTTPRouter.not_found();
         }
         mut selected: HTTPRouteHandler = this.routes[selected_index as UInt64];
-        inmut writer = this.rejection_writer;
-        if writer != null { request._answer_rejections(writer); }
+        if this.has_rejection_writer { request._answer_rejections(this.rejection_writer); }
         return selected.invoke(request, selected_values);
     }
 
