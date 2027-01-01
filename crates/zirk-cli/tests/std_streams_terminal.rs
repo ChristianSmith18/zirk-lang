@@ -1155,7 +1155,7 @@ main();
 /// program names another one.
 #[test]
 fn the_folder_of_the_files_is_asked_for_once_until_it_changes() {
-    let shop = Shop::new("streams_folder");
+    let shop = Shop::new("streams_kept_files");
     let root = shop.root.canonicalize().unwrap();
     std::fs::write(
         root.join(".zkinit"),
