@@ -1118,10 +1118,13 @@ fn write_compiled_package_union_metadata(
 fn link(objects: &[PathBuf], executable: &Path, names: Names) -> Result<(), Box<Diagnostic>> {
     let runtime = locate_runtime()?;
     let driver = link_driver();
+    let no_backtraces = split_from_runtime(&runtime, "zirk_runtime_no_backtraces.o")
+        .filter(|_| names == Names::LeftOut);
 
     let run = |libraries: Vec<String>| {
         Command::new(&driver)
             .args(objects)
+            .args(&no_backtraces)
             .arg(&runtime)
             .args(libraries)
             .arg(dead_strip_flag())
@@ -1139,7 +1142,9 @@ fn link(objects: &[PathBuf], executable: &Path, names: Names) -> Result<(), Box<
     // Loading the frameworks takes a third of the time a small program needs to
     // start, and only secure connections use them. The linker ignores what dead
     // code asks for, so without them it fails just when they are needed.
-    // `-dead_strip_dylibs` does not do: it counts what dead code asks for.
+    // `-dead_strip_dylibs` does not do: it counts what dead code asks for. The
+    // assembly of the cryptography goes with them: the linker of macOS cannot
+    // drop any of it once it reads it.
     let mut output = None;
     let mut unknown = None;
     if cfg!(target_os = "macos") {
@@ -1155,7 +1160,10 @@ fn link(objects: &[PathBuf], executable: &Path, names: Names) -> Result<(), Box<
     let without_frameworks = output.is_some();
     let output = match output {
         Some(output) => output,
-        None => run(system_libraries())?,
+        None => {
+            let crypto = runtime_crypto(&runtime).map(|path| path.display().to_string());
+            run(crypto.into_iter().chain(system_libraries()).collect())?
+        }
     };
     if let Some(needs) = unknown
         && output.status.success()
@@ -1649,9 +1657,12 @@ impl Names {
         match self {
             Self::Kept if cfg!(target_os = "linux") => &["-Wl,--strip-debug"],
             Self::LeftOut if cfg!(target_os = "linux") => &["-Wl,--strip-all"],
-            // The second one leaves out the list of names for other programs
-            // to load, which nobody does with an executable.
-            Self::LeftOut if cfg!(target_os = "macos") => &["-Wl,-x", "-Wl,-no_exported_symbols"],
+            // `-S` leaves out where the debug information of each object is, and
+            // the last one the list of names for other programs to load, which
+            // nobody does with an executable.
+            Self::LeftOut if cfg!(target_os = "macos") => {
+                &["-Wl,-S", "-Wl,-x", "-Wl,-no_exported_symbols"]
+            }
             _ => &[],
         }
     }
@@ -1710,6 +1721,17 @@ pub(crate) fn system_libraries() -> Vec<String> {
     }
 
     Vec::new()
+}
+
+/// A file that `scripts/split-runtime.sh` took out of the runtime. Only an
+/// installed compiler has them: otherwise the runtime is whole.
+fn split_from_runtime(runtime: &Path, name: &str) -> Option<PathBuf> {
+    Some(runtime.with_file_name(name)).filter(|path| path.is_file())
+}
+
+/// The assembly of the cryptography, when it is apart from the runtime.
+pub(crate) fn runtime_crypto(runtime: &Path) -> Option<PathBuf> {
+    split_from_runtime(runtime, "libzirk_runtime_crypto.a")
 }
 
 /// Finds the runtime static library.

@@ -67,6 +67,7 @@ mkdir -p "$folder/bin" "$folder/licenses"
 # keeps every symbol the linker needs.
 cp "$runtime" "$folder/bin/"
 strip -S "$folder/bin/libzirk_runtime.a"
+"$root/scripts/split-runtime.sh" "$folder/bin/libzirk_runtime.a"
 
 cp "$root/LICENSE" "$folder/licenses/zirk.txt"
 llvm="${LLVM_SYS_201_PREFIX:-$(brew --prefix llvm@20)}"

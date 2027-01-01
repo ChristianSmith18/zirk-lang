@@ -63,6 +63,7 @@ pub(crate) fn runtime_library() -> Result<PathBuf, Box<Diagnostic>> {
         .args(["-Wl,-exported_symbol,_zirk_*"])
         .args(["-Wl,-exported_symbol,_ZIRK_*"])
         .arg(&archive)
+        .args(driver::runtime_crypto(&archive))
         .args(driver::system_libraries())
         .arg("-o")
         .arg(&temporary)

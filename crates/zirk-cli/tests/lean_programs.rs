@@ -4,10 +4,12 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const LIBRARY: &str = r#"
+const LIBRARY: &str = r#"import { stdout } from std.io;
 fn wrap(name: String): String { return "inner " + name; }
 
 share fn greet(name: String): String { return wrap(name); }
+
+share fn show(name: String): Void { stdout.println(wrap(name)); }
 
 share fn report(name: String): String { return "marker-function " + name; }
 
@@ -173,4 +175,26 @@ fn the_declarations_of_an_installed_library_can_be_listed() {
         assert!(listed.contains(declaration), "{declaration}: {listed}");
     }
     assert!(!listed.contains("wrap"), "{listed}");
+}
+
+/// Lowering gives every module the whole standard library, and a package
+/// carries only what its own functions reach.
+#[test]
+fn a_package_carries_only_what_its_functions_reach() {
+    let workspace = Workspace::with_library(
+        "package",
+        "import { show } from acme.tools;\nshow(\"Ada\");\n",
+    );
+    let bytes = std::fs::read(workspace.0.join("tools.zpkg")).unwrap();
+    for (text, expected) in [
+        ("$std.io.stdout.println\"", true),
+        ("$std.io.stdin.read_line\"", false),
+        ("$InvalidDateError$message\"", false),
+        ("zirk_rt_datetime_format_locale", false),
+    ] {
+        assert_eq!(holds(&bytes, text), expected, "{text}");
+    }
+    workspace.zirk("app", &["build", "--release"]);
+    let program = program(&workspace.0.join("app"), "app");
+    assert_eq!(output_of(&program), "inner Ada\n");
 }
