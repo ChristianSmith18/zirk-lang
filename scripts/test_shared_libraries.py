@@ -110,9 +110,13 @@ class SharedLibraries(unittest.TestCase):
 
     def test_it_can_be_turned_off(self):
         unit(self.target, LIBRARY)
-        del os.environ["ZIRK_LIBRARIES_LIMIT_GB"]
-        self.assertEqual(self.collect(), 0)
+        with mock.patch.dict(os.environ, ZIRK_LIBRARIES_LIMIT_GB="0"):
+            self.assertEqual(self.collect(), 0)
         self.assertEqual(libraries.stores(self.state), [])
+
+    def test_it_is_on_unless_told_otherwise(self):
+        del os.environ["ZIRK_LIBRARIES_LIMIT_GB"]
+        self.assertEqual(libraries.limit(), 4e9)
 
 
 if __name__ == "__main__":
