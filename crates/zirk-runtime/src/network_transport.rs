@@ -2306,6 +2306,15 @@ pub struct TlsListener {
 }
 
 impl TlsListener {
+    #[cfg(test)]
+    pub(crate) fn from_socket(inner: TokioTcpListener, config: TlsServerConfig) -> Self {
+        Self {
+            inner,
+            config,
+            handshakes: tokio::sync::Mutex::new(TlsHandshakes::new()),
+        }
+    }
+
     pub fn bind(
         address: SocketAddr,
         grant: &EffectiveNetworkGrant,
@@ -2551,6 +2560,11 @@ pub struct TcpListener {
 impl TcpListener {
     pub(crate) fn socket(&self) -> &TokioTcpListener {
         &self.inner
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_socket(inner: TokioTcpListener) -> Self {
+        Self { inner }
     }
 
     pub fn bind(

@@ -1,4 +1,4 @@
-//! Carrying several HTTP/1.1 requests over one connection: how many a server
+//! Carrying several requests over one connection: how many a server
 //! still admits, when a kept connection has to make room, and how long its peer
 //! may leave it waiting.
 
@@ -9,7 +9,7 @@ use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use hyper::body::{Body, Frame, SizeHint};
-use tokio::sync::watch;
+use tokio::sync::{Semaphore, watch};
 use tokio::time::Instant;
 
 /// Requests one connection may carry.
@@ -57,6 +57,10 @@ impl Budget {
             .is_ok()
     }
 
+    pub(crate) fn is_spent(&self) -> bool {
+        self.left.load(Ordering::Acquire) == 0
+    }
+
     /// Returns a request that was taken and never arrived.
     pub(crate) fn refund(&self) {
         self.left.fetch_add(1, Ordering::AcqRel);
@@ -72,9 +76,58 @@ impl Budget {
 pub(crate) struct Reuse {
     pub(crate) budget: Arc<Budget>,
     pub(crate) phase: watch::Receiver<Phase>,
+    /// Requests that a multiplexed connection may hand to the program at the
+    /// same time as the others, so that the program never runs out of tasks.
+    pub(crate) streams: Arc<Semaphore>,
 }
 
-/// One connection that may carry several requests.
+impl Reuse {
+    /// Admits a request that arrived after the first one, which had its place
+    /// before the connection was accepted.
+    pub(crate) fn admit(&self) -> bool {
+        self.budget.take()
+    }
+
+    /// Whether the connection takes no more requests after the `served` ones.
+    pub(crate) fn is_over(&self, served: u64) -> bool {
+        let most = match *self.phase.borrow() {
+            Phase::Open => MAX_REQUESTS,
+            Phase::Crowded => CROWDED_REQUESTS,
+            Phase::Closing => 0,
+        };
+        served >= most || self.budget.is_spent()
+    }
+
+    /// As [`KeptConnection::unwanted`], for a connection with several requests
+    /// at the same time. `quiet` says whether it has served some and has had
+    /// none for that long; `served`, how many.
+    pub(crate) async fn unwanted(
+        &self,
+        quiet: impl Fn(Duration) -> bool,
+        served: impl Fn() -> u64,
+    ) {
+        let mut phase = self.phase.clone();
+        loop {
+            let current = *phase.borrow_and_update();
+            match current {
+                Phase::Closing => return,
+                Phase::Crowded => {
+                    if served() >= CROWDED_REQUESTS || quiet(CROWDED_QUIET) {
+                        return;
+                    }
+                    tokio::time::sleep(CROWDED_QUIET).await;
+                }
+                Phase::Open => {
+                    if phase.changed().await.is_err() {
+                        std::future::pending::<()>().await;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// One HTTP/1.1 connection that may carry several requests.
 pub(crate) struct KeptConnection {
     reuse: Reuse,
     header_timeout: Duration,

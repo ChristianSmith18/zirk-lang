@@ -107,3 +107,8 @@
 - [x] 14.5 Add `form_file`, and read the texts of a form with files in `form_body`; verify one, several, none, an empty input, and that the body is read once.
 - [x] 14.6 Run the full suite and `openspec validate --strict`.
 - [x] 14.7 Tell every rule that a parameter does not follow in one error, and name the field of a file in each path.
+
+## 15. HTTP/2 connections that are kept
+
+- [x] 15.1 Answer simultaneous requests over one kept HTTP/2 connection, with TLS and by prior knowledge; verify more requests than handlers, a cancelled one, bodies past the share of the connection, a shutdown and full connections.
+- [x] 15.2 Run the full suite and `openspec validate --strict`.
