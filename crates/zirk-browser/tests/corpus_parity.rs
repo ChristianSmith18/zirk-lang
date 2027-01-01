@@ -49,6 +49,7 @@ const EXCLUDED: &[(&str, &str)] = &[
     ("channel_status_properties", "type Channel"),
     ("collections_map_channel_values", "type Channel"),
     ("concurrent_clone_and_drain", "type Channel"),
+    ("concurrent_bindings_used_anywhere", "job handles"),
     ("concurrent_dataflow", "job handles"),
     (
         "concurrent_detach_capacity_and_reuse",
