@@ -171,3 +171,34 @@ Servers SHALL parse `multipart/form-data` only when one valid content type and b
 #### Scenario: Multipart framing or limits are invalid
 - **WHEN** a body has malformed framing, invalid disposition metadata, or exceeds a configured bound
 - **THEN** parsing returns a typed protocol or limit error without exposing partial parts
+
+### Requirement: A route is judged by the places it shares
+The check that lets a route run on another thread SHALL tell apart the fields of
+a class, and what a request makes from what it shares. A change SHALL keep a
+route on the thread of the program only when it can be of memory that the route
+reaches from what it shares and that it reads or writes. A function value SHALL
+be judged by every function of its type that can be the value, and a change that
+happens only before the program serves SHALL NOT count.
+
+#### Scenario: A scope that keeps the application
+- **WHEN** a route makes an object that keeps the shared application, and writes only in that object
+- **THEN** the route may run on another thread
+
+#### Scenario: A stored function that changes something shared
+- **WHEN** a route calls the functions of a list and one of them changes a shared object
+- **THEN** the route, and every route that reads that object, runs on the thread of the program
+
+#### Scenario: What the program prepares
+- **WHEN** the program fills a list before it serves, and nothing that runs while it serves changes the list
+- **THEN** a route that reads the list may run on another thread
+
+### Requirement: The bodies of a server share a bounded memory
+A server SHALL bound what the HTTP/1.1 and HTTP/2 bodies of all its connections
+hold together. A body of up to 64 KiB SHALL be received without waiting. A larger
+one SHALL first take room for all it may need, in order of arrival, without being
+read while it waits, and SHALL be answered `503` with `Retry-After` when it gets
+none within 30 seconds.
+
+#### Scenario: More large bodies than fit
+- **WHEN** several connections send large bodies and only one fits
+- **THEN** they are received one after the other, each is answered, and small ones do not wait

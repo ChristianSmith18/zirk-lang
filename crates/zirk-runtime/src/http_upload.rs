@@ -6,14 +6,14 @@
 
 use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use bytes::Bytes;
 use http_body_util::BodyExt;
 use hyper::body::{Body, Incoming};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
+use tokio::sync::watch;
 use tokio::time::Instant;
 use zirk_runtime_core::http_multipart::MultipartError;
 use zirk_runtime_core::http_multipart_reader::{MultipartEvent, MultipartReader};
@@ -21,14 +21,14 @@ use zirk_runtime_core::http_router::HttpRouteTable;
 use zirk_runtime_core::http_values::{Headers, HttpMethod, HttpRequestValues, PendingBody};
 
 use crate::filesystem::UploadFolder;
+use crate::http_body_memory::{BodyRoom, FREE_BYTES};
+use crate::http_limits::ServerLimits;
 use crate::http_upload_disk::StoredFile;
 
 /// How long the peer of an upload may send nothing.
 const IDLE: Duration = Duration::from_secs(30);
 /// The least average speed of an upload.
 const BYTES_PER_SECOND: u64 = 1024;
-/// Uploads that a server receives at the same time.
-pub(crate) const MOST_UPLOADS: usize = 16;
 /// The largest body that a route can have whole.
 const MOST_IN_MEMORY: usize = 16 * 1024 * 1024;
 /// What is still read of a body that the program did not want, so that the
@@ -61,6 +61,8 @@ pub(crate) enum UploadError {
     Disconnected,
     /// A file could not be kept on disk.
     Storage,
+    /// The bodies in memory leave no room for this one.
+    Overloaded,
 }
 
 impl From<MultipartError> for UploadError {
@@ -204,7 +206,27 @@ pub(crate) struct UploadRoutes {
     /// All of them, because the most specific one answers.
     table: HttpRouteTable,
     bodies: Vec<RouteBody>,
-    places: Arc<Semaphore>,
+    receiving: AtomicUsize,
+}
+
+/// One of the uploads that a server receives at the same time.
+struct Place(&'static AtomicUsize);
+
+impl Place {
+    fn take(receiving: &'static AtomicUsize, most: usize) -> Option<Self> {
+        receiving
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |now| {
+                (now < most).then_some(now + 1)
+            })
+            .ok()
+            .map(|_| Self(receiving))
+    }
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 /// Every table that a server has used. They are few and small, and one that is
@@ -243,7 +265,7 @@ impl UploadRoutes {
         let mut routes = Self {
             table: HttpRouteTable::new(),
             bodies: Vec::new(),
-            places: Arc::new(Semaphore::new(MOST_UPLOADS)),
+            receiving: AtomicUsize::new(0),
         };
         for line in text.lines() {
             let mut fields = line.splitn(4, ' ');
@@ -301,13 +323,15 @@ pub(crate) enum NotReceived {
 }
 
 /// Leaves the body of `request` for the program if its route receives it by
-/// parts. Gives the body back if not.
+/// parts. Gives the body back if not. What the program has of it in memory takes
+/// its room from `memory`.
 pub(crate) fn leave_pending(
     request: &mut HttpRequestValues,
     body: Incoming,
     http2: bool,
-    parts: usize,
+    limits: &ServerLimits,
     routes: &'static UploadRoutes,
+    memory: &mut BodyRoom,
 ) -> Result<Option<Incoming>, NotReceived> {
     let RouteBody::Parts(most) = routes.body(request) else {
         return Ok(Some(body));
@@ -317,7 +341,7 @@ pub(crate) fn leave_pending(
     }
     let bounds = UploadBounds {
         body_bytes: most,
-        parts,
+        parts: limits.multipart_parts,
         idle: IDLE,
         bytes_per_second: BYTES_PER_SECOND,
     };
@@ -325,7 +349,11 @@ pub(crate) fn leave_pending(
         NotReceived::Coded
     } else if body.size_hint().lower() > most {
         NotReceived::TooLarge
-    } else if let Ok(place) = Arc::clone(&routes.places).try_acquire_owned() {
+    } else if let Some(place) = Place::take(&routes.receiving, limits.uploads_at_once) {
+        let announced = body.size_hint().exact();
+        let in_memory = announced.map_or(MOST_IN_MEMORY, |bytes| {
+            usize::try_from(bytes).map_or(MOST_IN_MEMORY, |bytes| bytes.min(MOST_IN_MEMORY))
+        });
         let (program, turns) = watch::channel(Some(Instant::now()));
         let progress = Arc::new(Progress {
             turns,
@@ -339,6 +367,9 @@ pub(crate) fn leave_pending(
                     upload,
                     rest: Bytes::new(),
                     coming: None,
+                    room: std::mem::take(memory),
+                    in_memory,
+                    whole: 0,
                 }),
                 None,
             ),
@@ -440,6 +471,11 @@ struct Reading {
     rest: Bytes,
     /// The next part, found while reading the current one.
     coming: Option<UploadPart>,
+    /// For the parts that the program has whole.
+    room: BodyRoom,
+    /// The most that they may be, and what they are now.
+    in_memory: usize,
+    whole: usize,
 }
 
 impl Reading {
@@ -485,7 +521,7 @@ struct PendingUpload {
     http2: bool,
     /// Its files on disk.
     stored: Mutex<Vec<u64>>,
-    _place: OwnedSemaphorePermit,
+    _place: Place,
 }
 
 impl Drop for PendingUpload {
@@ -560,10 +596,24 @@ impl PendingUpload {
                 reading.fill().await?;
                 let bytes = std::mem::take(&mut reading.rest);
                 if bytes.is_empty() {
+                    if reading.upload.reader.is_none() {
+                        reading.room.settle(reading.whole);
+                    }
                     return Ok(whole.into());
                 }
                 if whole.len() + bytes.len() > most {
                     return Err(UploadError::TooLarge);
+                }
+                reading.whole += bytes.len();
+                (reading.room)
+                    .grow_up_to(reading.whole, reading.in_memory)
+                    .await
+                    .map_err(|_| UploadError::Overloaded)?;
+                if whole.capacity() < whole.len() + bytes.len() && whole.len() > FREE_BYTES {
+                    // The room is taken, so it grows once: each time would copy it
+                    // with both copies in memory.
+                    let left = reading.in_memory.max(reading.whole) - reading.whole;
+                    whole.reserve_exact((left + bytes.len()).min(most - whole.len()));
                 }
                 whole.extend_from_slice(&bytes);
             }
@@ -958,6 +1008,21 @@ mod tests {
         program.send_replace(Some(Instant::now()));
         let taken = overdue.await.unwrap();
         assert_eq!(taken.as_secs(), 650);
+    }
+
+    #[test]
+    fn half_of_the_handlers_receive_uploads_and_each_gives_its_place_back() {
+        static RECEIVING: AtomicUsize = AtomicUsize::new(0);
+        let most = |handlers| ServerLimits::default().sharing(handlers).uploads_at_once;
+        assert_eq!([1, 64, 1024, 4096].map(most), [16, 32, 256, 256]);
+        let mut places: Vec<_> = (0..32)
+            .map(|_| Place::take(&RECEIVING, 32).unwrap())
+            .collect();
+        assert!(Place::take(&RECEIVING, 32).is_none());
+        places.pop();
+        assert!(Place::take(&RECEIVING, 32).is_some());
+        drop(places);
+        assert_eq!(RECEIVING.load(Ordering::Acquire), 0);
     }
 
     #[test]

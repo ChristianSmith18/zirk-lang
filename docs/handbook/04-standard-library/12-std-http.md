@@ -130,8 +130,8 @@ behavior belong in packages built on this module.
 > else. These methods, and those that take an `HTTPServerControl`, keep an
 > HTTP/1.1 connection open for further requests; see
 > [Kept connections](#kept-connections). The finite methods answer one request
-> per connection. Without `HTTPServerOptions`, at most 128
-> connections are open, up to 128 handlers are in progress at once, a peer has 10 seconds to send
+> per connection. Without `HTTPServerOptions`, at most 1024
+> connections are open, up to 1024 handlers are in progress at once, a peer has 10 seconds to send
 > its request headers, and a shutdown drains for 30 seconds. The `forever`
 > methods take `options:` to change this, except `max_requests`, which does not
 > apply to them. `max_connections` and `max_handler_tasks` go up to 1024; HTTP/3
@@ -1156,6 +1156,40 @@ this holds:
 Every other request is answered on the thread of the program, where a short one
 is faster. Answers, errors, and time limits are the same in both places.
 
+The compiler tells apart the fields of an object, and the objects that a request
+makes from the ones that it shares. A route may keep its application in a scope
+of its own and write in the scope; only writing in the application, or reading
+there what something else writes, keeps it on the thread of the program:
+
+```zirk
+class App {
+    inmut title: String = "shop";
+    mut orders: Int32 = 0;
+}
+
+class Scope {
+    inmut app: App;
+    mut steps: Int32 = 0;
+    construct(app: App) { this.app = app; }
+}
+
+fn title(app: App): String {
+    inmut scope = Scope(app);
+    scope.steps += 1;
+    return scope.app.title;
+}
+
+fn order(app: App): Int32 {
+    app.orders += 1;
+    return app.orders;
+}
+```
+
+A route that calls `title` can go to another thread. One that calls `order`
+cannot, and does not stop the first one. A route that runs a function kept in a
+variable, a field, or a list is judged by every function of that type that the
+program makes before serving, or that the route makes itself.
+
 `max_handler_tasks` counts the handlers on other threads too, so set
 it to 1 to run one handler at a time, or to at least the number of processors to
 use them all. Middleware always runs on the thread of the program. In a server
@@ -1276,8 +1310,13 @@ fn main(): Void {
 - A client may send nothing for 30 seconds at the most, and must keep an average
   of 1 KiB per second. `handler_timeout_ms` counts only the time that the handler
   takes between two reads, not the time that the client takes to send.
-- A server receives 16 of these bodies at the same time; the next one is answered
-  with 503. A body with a `Content-Encoding` is answered with 415.
+- Half of `max_handler_tasks` can receive these bodies at the same time, from 16 to
+  256: 256 without configuration. The next one is answered with 503, and the other
+  handlers stay free for the rest of the requests.
+- The parts that the handler takes whole are in memory, and count in
+  `max_body_memory_bytes`. When there is no room in 30 seconds, the handler gets
+  `HTTPError.Overloaded`, which is answered with 503.
+- A body with a `Content-Encoding` is answered with 415.
 - In a request of `HTTPRequest.create`, the body is already in memory and the
   handler reads it in the same way.
 
@@ -1919,6 +1958,7 @@ fn main(): Void {
 | `max_body_bytes` | 16777216 (16 MiB) | 0 to 16777216 |
 | `max_multipart_parts` | 256 | 1 to 256 |
 | `handler_timeout_ms` | 30000 (30 s) | 1 to 3600000 (1 h) |
+| `max_body_memory_bytes` | 268435456 (256 MiB), or a quarter of the memory of the container when that is less | 1048576 to 1099511627776 (1 TiB) |
 
 A value outside its range gives `HTTPError.InvalidArgument` from `create`, so
 it is reported before anything listens.
@@ -1929,6 +1969,15 @@ connections it has open at once, so these bounds are what keeps the memory of
 one connection, and of the process, bounded whatever values a program chooses.
 Handler time does not change the memory of a connection, so it can be raised,
 up to one hour, after which a stuck handler still frees its place.
+
+**All the bodies together have a limit too**, `max_body_memory_bytes`. A body of
+up to 64 KiB is always received. A larger one first takes room for its
+`Content-Length`, or for `max_body_bytes` when the length is unknown or the body
+is compressed, and keeps what it uses until the request is answered. When there
+is no room, the request waits in order of arrival without being read, so its
+client stops sending. After 30 seconds it receives `503` with `Retry-After`. The
+limit is at least `max_body_bytes`, whatever value is given. HTTP/3 has a fixed
+limit of its own, 128 MiB.
 
 - Header bytes are the sum of the lengths of the field names and values.
   HTTP/2 and HTTP/3 pseudo-fields do not count. A request over either header
