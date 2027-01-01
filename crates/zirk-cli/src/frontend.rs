@@ -515,7 +515,7 @@ pub fn project_manifest(
         Err(error) => Err(invalid(
             "could not read the project manifest".to_string(),
             error.to_string(),
-            "repair `.zkinit` or run `zirk migrate --check`",
+            "repair `.zkinit`",
         )),
     }
 }
