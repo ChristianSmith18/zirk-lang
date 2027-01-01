@@ -41,8 +41,9 @@ export RUSTUP_TOOLCHAIN="$RUST"
 export CARGO_HOME=/cache/cargo CARGO_TARGET_DIR="/cache/$ARCH" CARGO_PROFILE_RELEASE_DEBUG=0
 triple="$ARCH-unknown-linux-musl"
 apk add -q --no-cache musl-dev gcc clang llvm perl make
-# The C library of the other processor, for the parts of the runtime in C.
-apk add -q --no-cache --root /sysroot --initdb --arch "$ARCH" --keys-dir /etc/apk/keys \
+# The C library of the other processor, for the parts of the runtime in C. The
+# image has the keys that sign the packages of every processor.
+apk add -q --no-cache --root /sysroot --initdb --arch "$ARCH" --keys-dir "/usr/share/apk/keys/$ARCH" \
     --repositories-file /etc/apk/repositories --no-scripts musl-dev gcc
 rustup -q target add "$triple"
 name="$(printf %s "$triple" | tr - _)"
