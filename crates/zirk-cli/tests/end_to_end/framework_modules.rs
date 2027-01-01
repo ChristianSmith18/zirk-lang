@@ -1276,7 +1276,7 @@ fn a_route_declares_its_status_its_headers_and_other_parameters() {
 /// Bodies over 1 MiB: only the server limits their size.
 const LARGE_BODIES: &str = r#"
 import { App, Body, Controlled, Controller, From, Get, Module } from "./framework";
-import { HTTPFormData, HTTPHeaders, HTTPMethod, HTTPMultipartData, HTTPRequest } from std.http;
+import { HTTPFormData, HTTPHeaders, HTTPMethod, HTTPMultipartData, HTTPRequest, HTTPStreamChunk } from std.http;
 import { stdout } from std.io;
 
 share class Note { text: String; }
@@ -1292,6 +1292,26 @@ share class Note { text: String; }
             Error(error) => error.to_string();
         };
     }
+    @Get("/files") files(@From("request", "", "required") request: HTTPRequest): String {
+        return match HTTPMultipartData.parse(request) {
+            Ok(data) => match data.part(64) {
+                null => "no part";
+                part => {
+                    inmut first = read(part.read_temporary_upload(1, 9)) + read(part.read_temporary_upload(3, 9));
+                    _ = part.close_temporary_upload();
+                    data.part_count().to_string() + first + read((data.part(64) ?? part).read_temporary_upload(0, 9));
+                }
+            };
+            Error(error) => error.to_string();
+        };
+    }
+}
+fn read(chunk: HTTPStreamChunk): String {
+    return match chunk {
+        HTTPStreamChunk.Bytes(bytes) => " " + bytes.length.to_string();
+        HTTPStreamChunk.End => " end";
+        HTTPStreamChunk.Error(error) => " " + error.to_string();
+    };
 }
 @Module([Large], [], [], []) share class AppModule implements Controlled { construct() {} }
 
@@ -1315,6 +1335,7 @@ fn main(): Void {
         show(app, "/a/json", "application/json", "\{\"text\":\"" + long + "\"}");
         show(app, "/a/form", "application/x-www-form-urlencoded", "text=" + long);
         show(app, "/a/parts", "multipart/form-data; boundary=b", "--b\r\nContent-Disposition: form-data; name=x\r\n\r\n" + long + "\r\n--b--\r\n");
+        show(app, "/a/files", "multipart/form-data; boundary=b", "Before.\r\n" + "--b\r\nContent-Disposition: form-data; name=x; filename=f\r\n\r\nabc\r\n" * 65 + "--b--");
     } catch Throwable(error) { stdout.println("failed " + error.message()); }
 }
 main();
@@ -1330,7 +1351,7 @@ fn a_route_reads_any_body_that_the_server_accepts() {
         .unwrap();
     assert_eq!(
         normalize(&String::from_utf8_lossy(&output.stdout)),
-        "/a/bytes 200 2000000\n/a/text 200 2000000\n/a/json 200 2000000\n/a/form 200 2000000\n/a/parts 200 2000000\n",
+        "/a/bytes 200 2000000\n/a/text 200 2000000\n/a/json 200 2000000\n/a/form 200 2000000\n/a/parts 200 2000000\n/a/files 200 65 2 end BodyConsumed\n",
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );

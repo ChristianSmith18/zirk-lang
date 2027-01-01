@@ -53,10 +53,14 @@ fn stacked_request_codings_decode_in_reverse_order() {
 #[test]
 fn an_unknown_coding_anywhere_in_a_stack_rejects_the_body() {
     run(|| {
-        for codings in ["zstd, gzip", "gzip, zstd", "gzip, , br"] {
+        for (codings, error) in [
+            ("zstd, gzip", HttpRuntimeError::UnsupportedCoding),
+            ("gzip, zstd", HttpRuntimeError::UnsupportedCoding),
+            ("gzip, , br", HttpRuntimeError::Protocol),
+        ] {
             let body = encode(b"body".to_vec(), ContentCoding::Gzip);
             let (result, request) = request(codings, body);
-            assert_eq!(result, Err(HttpRuntimeError::Protocol), "{codings}");
+            assert_eq!(result, Err(error), "{codings}");
             assert!(request.body.is_empty(), "no bytes are exposed");
         }
     });

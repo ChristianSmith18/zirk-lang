@@ -68,6 +68,8 @@ pub enum HttpRuntimeError {
     HeadersTooLarge,
     /// A served multipart body has more parts than allowed.
     TooManyParts,
+    /// A body has a content coding that nothing here decodes.
+    UnsupportedCoding,
     /// The certificate or the private key of a server cannot be used.
     InvalidServerIdentity,
     /// The private key is not the one of the certificate.
@@ -1080,7 +1082,7 @@ fn begin_decoding(
                 "gzip" => ContentCoding::Gzip,
                 "deflate" => ContentCoding::Deflate,
                 "identity" => ContentCoding::Identity,
-                _ => return Err(HttpRuntimeError::Protocol),
+                _ => return Err(HttpRuntimeError::UnsupportedCoding),
             };
             if accepted.quality(coding) == 0 {
                 return Err(HttpRuntimeError::Protocol);
@@ -7797,7 +7799,7 @@ async fn parse_incoming_request(
             if let Ok(data) = frame.into_data() {
                 received = received.saturating_add(data.len());
                 if received <= limits.body_bytes {
-                    parsed.body.extend_from_slice(&data);
+                    crate::memory::extend_body(&mut parsed.body, &data);
                 } else if received > MAX_HTTP_BUFFERED_BODY_BYTES {
                     break;
                 } else {
@@ -7923,7 +7925,7 @@ fn append_bounded_body(
     if next_len > limit {
         return Err(HttpRuntimeError::BodyTooLarge);
     }
-    current.extend_from_slice(chunk);
+    crate::memory::extend_body(current, chunk);
     Ok(())
 }
 

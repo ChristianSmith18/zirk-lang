@@ -331,7 +331,6 @@ fn announce_pool_event() {
 fn close_task_network(task: TaskId) {
     crate::network_api::close_task_streams(task);
     crate::http_api::close_task_streams(task);
-    crate::http_api::close_task_uploads(task);
     crate::http_api::close_task_server_producers(task);
     crate::http_api::close_task_server_controls(task);
 }

@@ -39,8 +39,9 @@ implemented in `HTTPRouteMatcher` as bundled Zirk code; their compiler-owned
 ABI symbols and lowering paths have been removed. The multipart request
 encoder now also runs in `HTTPMultipartBuilder.encode` as bundled Zirk source;
 its dedicated compiler IR instruction and runtime ABI have been removed.
-Multipart parsing and temporary upload-file access remain audited host
-operations with explicit body/chunk ceilings and task-owned cleanup.
+Multipart parsing remains an audited host operation with explicit body and part
+ceilings. The ranged reads of an uploaded file are bundled Zirk code over the
+parsed part, and nothing is written to the disk.
 
 ### Binding audit: environment (4 of 116)
 
@@ -88,7 +89,6 @@ global registry lock is held while a network operation suspends.
 | `zirk_http_url_normalize`, `zirk_http_url_resolve`, `zirk_http_route_match` | Pure URL/router parsing; validation rejects malformed inputs and route parameters; these operations do not open sockets or invoke callbacks. | No ambient permission is read or granted. Inputs are managed strings; parsers return typed failures and allocate managed results. Route matching remains in the audited protocol engine until the full percent-decoding contract is expressible in Zirk. |
 | `zirk_http_value_operation` | Caller-owned cookie jars and their documents, cookie serialization, attaching a jar or a client certificate to a client, opening a WebSocket with a client's TLS settings, and reading `Retry-After`. Jars are capped at 256, documents at 4 MiB, and identity material at 1 MiB. | Jar operations acquire no authority. A WebSocket requires the exact origin grant. A certificate is presented only to the exact origins listed at client creation; key copies are zeroed after use. |
 | `zirk_http_form_parse`, `zirk_http_multipart_parse`, `zirk_http_response_text`, `zirk_http_response_header_values` | Bounded format decoders over managed request/response values; form parsing caps at 1 MiB/256 fields, multipart at 1 MiB/256 parts/16 KiB part headers, response bodies at 16 MiB, and headers at 64 KiB/256 entries. | No network authority is acquired. Body/header sizes and counts are checked before output allocation; parsing is synchronous and retains no resource. |
-| `zirk_http_upload_read`, `zirk_http_upload_close` | Temporary-file access for multipart uploads; reads are capped at 64 KiB and offsets are checked against file size. | Upload handles are capped at 256 and tied to the creating task. Close/task exit deletes the owned temporary file; foreign-task reads/closes fail without consuming the resource. |
 | `zirk_http_client_create*`, `zirk_http_client_enable_cookies`, `zirk_http_client_clear_cookies`, `zirk_http_client_close` | Client/pool construction and lifecycle; at most 256 clients and 32 origins per client, with validated timeouts, protocol, proxy, TLS, cookie, and request-slot limits. | Construction has no network side effect. Requests revalidate grants even on reuse. Client handles are executor/project/manifest scoped; cookie state is caller-owned and memory-only; close/task exit drops sessions. |
 | `zirk_http_get`, `zirk_http_get_cached`, `zirk_http_head`, `zirk_http_query`, `zirk_http_query_with_content_type`, `zirk_http_post`, `zirk_http_post_bytes`, `zirk_http_post_json`, `zirk_http_request`, `zirk_http_request_cached`, `zirk_http_request_secret`, `zirk_http_client_request` | HTTP request dispatch through HTTP/1.1, HTTP/2, or optional HTTP/3. Header count/bytes are capped at 256/64 KiB; buffered body and response are 16 MiB; redirects, coding depth, concurrency, and phase timeouts are bounded. | Each redirect hop and proxy target is authorized before connect/send; redirects strip sensitive headers across origins. Awaited I/O suspends and cancellation tears down pending requests. Client/response stream handles have explicit owner/lifetime cleanup. Secret variants use redaction-aware paths. |
 | `zirk_http_get_stream`, `zirk_http_request_stream`, `zirk_http_client_request_stream`, `zirk_http_response_to_stream`, `zirk_http_stream_read_all`, `zirk_http_stream_read_chunk`, `zirk_http_stream_sse_heartbeat_count`, `zirk_http_stream_sse_next`, `zirk_http_stream_close` | Single-consumption streaming request/response, SSE, and bounded chunks; buffered conversion enforces the 16 MiB body maximum, streaming upload/response chunks are capped at 64 KiB, and streaming is demand-driven. | Stream handles are capped at 1,024 and owner-task scoped. Cancellation/drop closes transport and releases producer captures; read/close reject foreign owners and close is idempotent. |
@@ -219,8 +219,6 @@ package tests in `crates/zirk-cli/tests/end_to_end.rs`.
 - `zirk_http_stream_read_chunk`
 - `zirk_http_stream_sse_heartbeat_count`
 - `zirk_http_stream_sse_next`
-- `zirk_http_upload_close`
-- `zirk_http_upload_read`
 - `zirk_http_url_normalize`
 - `zirk_http_url_resolve`
 - `zirk_http_value_operation`

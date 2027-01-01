@@ -2925,8 +2925,8 @@ share class HTTPRequest {
         this.has_writer = true;
     }
 
-    // Whether the server refused the body for its size, so that `body()` is
-    // empty. Only a router with `on_rejection` receives such a request: its
+    // Whether the server refused the body, for its size or its coding, so that
+    // `body()` is empty. Only a router with `on_rejection` receives such a request: its
     // middleware runs, and then the answer is the one of `on_rejection`.
     body_refused(): Boolean { return this.refusal_value != null; }
 
@@ -3473,27 +3473,29 @@ share class HTTPFormData {
 }
 
 // One binary-safe multipart part. `filename()` is untrusted peer metadata and
-// must never be treated as a filesystem path. Filename-bearing parts may also
-// expose an opaque, task-owned temporary upload resource.
+// must never be treated as a filesystem path.
 share class HTTPMultipartPart {
     private inmut name_value: String;
     private inmut filename_value: String?;
     private inmut content_type_value: String?;
     private inmut body_value: Array<Byte>;
-    private inmut upload_handle: UInt64;
+    private inmut uploads: List<UInt64>;
+    private inmut index: UInt64;
 
     private construct(
         name: String,
         filename: String?,
         content_type: String?,
         body: Array<Byte>,
-        upload_handle: UInt64,
+        uploads: List<UInt64>,
+        index: UInt64,
     ) {
         this.name_value = name;
         this.filename_value = filename;
         this.content_type_value = content_type;
         this.body_value = body;
-        this.upload_handle = upload_handle;
+        this.uploads = uploads;
+        this.index = index;
     }
 
     name(): String { return this.name_value; }
@@ -3501,34 +3503,40 @@ share class HTTPMultipartPart {
     content_type(): String? { return this.content_type_value; }
     bytes(): Array<Byte> { return this.body_value; }
 
-    has_temporary_upload(): Boolean { return this.upload_handle != 0; }
+    // Whether the part is a file: it has a filename, which can be empty.
+    has_temporary_upload(): Boolean { return this.uploads[this.index] != 0; }
 
-    // Reads a bounded range from the managed temporary upload. The offset is
-    // explicit, so repeated part wrappers cannot race a shared file cursor.
+    // Reads a part of the file, of 64 KiB at most. The offset is explicit, so
+    // two readers of the same part do not disturb each other.
     read_temporary_upload(offset: UInt64, max_bytes: UInt64): HTTPStreamChunk {
-        if this.upload_handle == 0 { return HTTPStreamChunk.Error(HTTPError.Protocol); }
-        return HTTPMultipartPart.read_upload_native(this.upload_handle, offset, max_bytes);
+        inmut state = this.uploads[this.index];
+        if state == 0 { return HTTPStreamChunk.Error(HTTPError.Protocol); }
+        if state == 2 { return HTTPStreamChunk.Error(HTTPError.BodyConsumed); }
+        inmut size = this.body_value.length;
+        if max_bytes == 0 || max_bytes > 65536 || offset > size {
+            return HTTPStreamChunk.Error(HTTPError.InvalidArgument);
+        }
+        if offset == size { return HTTPStreamChunk.End; }
+        mut length = size - offset;
+        if length > max_bytes { length = max_bytes; }
+        mut chunk: Array<Byte> = Array(length);
+        mut at: UInt64 = 0;
+        while at < length {
+            chunk[at] = this.body_value[offset + at];
+            at += 1;
+        }
+        return HTTPStreamChunk.Bytes(chunk);
     }
 
+    // Ends the reads of `read_temporary_upload`, in every value of this part.
     close_temporary_upload(): Boolean {
-        if this.upload_handle == 0 { return true; }
-        return HTTPMultipartPart.close_upload_native(this.upload_handle);
+        if this.uploads[this.index] != 0 { this.uploads[this.index] = 2 as UInt64; }
+        return true;
     }
-
-    private static read_upload_native(
-        handle: UInt64,
-        offset: UInt64,
-        max_bytes: UInt64,
-    ): HTTPStreamChunk {
-        return HTTPStreamChunk.Error(HTTPError.Transport);
-    }
-
-    private static close_upload_native(handle: UInt64): Boolean { return true; }
 }
 
 // Strict, bounded multipart/form-data parts. The limits of the server cap the
-// request body, and the native parser the list at 256 parts; compatibility byte arrays
-// remain available while filename-bearing parts also own temporary resources.
+// request body, and the native parser the list at 256 parts.
 share class HTTPMultipartData {
     private inmut names: List<String>;
     private inmut filenames: List<String>;
@@ -3536,7 +3544,8 @@ share class HTTPMultipartData {
     private inmut content_types: List<String>;
     private inmut content_type_present: List<Boolean>;
     private inmut bodies: List<Array<Byte >>;
-    private inmut upload_handles: List<UInt64>;
+    // For each part: 0 without a filename, 1 for a file, 2 for a closed one.
+    private inmut uploads: List<UInt64>;
 
     private construct(
         names: List<String>,
@@ -3545,7 +3554,7 @@ share class HTTPMultipartData {
         content_types: List<String>,
         content_type_present: List<Boolean>,
         bodies: List<Array<Byte >>,
-        upload_handles: List<UInt64>,
+        uploads: List<UInt64>,
     ) {
         this.names = names;
         this.filenames = filenames;
@@ -3553,7 +3562,7 @@ share class HTTPMultipartData {
         this.content_types = content_types;
         this.content_type_present = content_type_present;
         this.bodies = bodies;
-        this.upload_handles = upload_handles;
+        this.uploads = uploads;
     }
 
     static parse(request: HTTPRequest): Result<HTTPMultipartData, HTTPError> {
@@ -3586,7 +3595,8 @@ share class HTTPMultipartData {
             this.content_types[native_index],
         ),
             this.bodies[native_index],
-            this.upload_handles[native_index],
+            this.uploads,
+            native_index,
         );
     }
 
@@ -5654,11 +5664,12 @@ share class HTTPRouter {
         if refusal != null {
             // The route has nothing to read, so its handler is not called.
             inmut message: String = refusal;
+            inmut status = message == "Unsupported content encoding" ? 415 : 413;
             return HTTPRequest._run_steps(
                 this.steps_before,
                 0,
                 request,
-                (passed: HTTPRequest): HTTPResponse => request._reject(413, "body", "", message),
+                (passed: HTTPRequest): HTTPResponse => request._reject(status, "body", "", message),
             );
         }
         if this.steps_before.length == 0 && this.steps_around.length == 0 {

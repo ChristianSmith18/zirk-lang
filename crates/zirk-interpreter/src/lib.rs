@@ -12276,8 +12276,6 @@ pub fn instruction_support(instruction: &InstKind) -> BrowserSupport {
         | InstKind::HttpResponseHeaderValues { .. }
         | InstKind::HttpFormParse { .. }
         | InstKind::HttpMultipartParse { .. }
-        | InstKind::HttpUploadRead { .. }
-        | InstKind::HttpUploadClose { .. }
         | InstKind::HttpRouteMatch { .. } => BrowserSupport::Excluded,
         InstKind::HttpGet { .. }
         | InstKind::HttpRequest { .. }

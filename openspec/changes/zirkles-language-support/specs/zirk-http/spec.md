@@ -63,3 +63,34 @@ A route SHALL read, as bytes, text, JSON, form or multipart, any body that `max_
 
 - **WHEN** a server reads its `fullchain.pem`
 - **THEN** `valid_until()` is the end of its own certificate, not of the ones that signed it
+
+### Requirement: An unknown content encoding has its own answer
+
+A server SHALL answer 415 to a request whose `Content-Encoding` it does not decode, through the function of `on_rejection` when the router has one, and 400 to a body that does not match a known encoding.
+
+#### Scenario: A body in zstd
+
+- **WHEN** a client sends `Content-Encoding: zstd` to a router with `on_rejection`
+- **THEN** that function receives a rejection with the status 415 and an empty body
+- **AND** without the function the client receives 415
+
+## MODIFIED Requirements
+
+### Requirement: Multipart form parsing is bounded and binary safe
+
+Servers SHALL parse `multipart/form-data` only when one valid content type and boundary are present. Parsing SHALL preserve part order, names, valid optional media metadata, and payload bytes; it SHALL reject malformed or duplicate part media headers and bound total body bytes, part count, boundary length, and per-part header bytes. Text before the first boundary SHALL be ignored. A submitted filename SHALL remain untrusted metadata and SHALL NOT be interpreted as a filesystem path. Parsing SHALL NOT write to the disk. Filename-bearing parts SHALL offer bounded offset reads and an explicit idempotent close, with no limit on files other than the part count.
+
+#### Scenario: A multipart upload contains binary data and a path-like filename
+- **WHEN** an approved route parses a bounded multipart request
+- **THEN** it receives the exact binary bytes and original filename metadata in wire order
+- **AND** no file is created
+
+#### Scenario: A managed multipart upload is closed with its task
+- **WHEN** a route reads a filename-bearing part through `read_temporary_upload`
+- **THEN** each read is bounded and uses an explicit offset
+- **AND** after an explicit close, which can be repeated, a read returns `HTTPError.BodyConsumed`
+- **AND** nothing remains to clean when the task ends
+
+#### Scenario: Multipart framing or limits are invalid
+- **WHEN** a body has malformed framing, invalid disposition metadata, or exceeds a configured bound
+- **THEN** parsing returns a typed protocol or limit error without exposing partial parts

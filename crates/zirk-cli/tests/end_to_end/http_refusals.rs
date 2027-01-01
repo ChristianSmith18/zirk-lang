@@ -56,11 +56,12 @@ const HOOK: &str = r#"router.on_rejection((request: HTTPRequest, rejection: HTTP
         );
     });"#;
 
-const REQUESTS: [(&str, &str, &str); 4] = [
+const REQUESTS: [(&str, &str, &str); 5] = [
     ("/notes/1", "", "12345678"),
     ("/notes/2", "", "123456789"),
     ("/other", "", "123456789"),
     ("/notes/3", "", "1"),
+    ("/notes/4", "content-encoding: zstd\r\n", "1"),
 ];
 
 #[test]
@@ -77,11 +78,13 @@ fn a_body_over_the_limit_is_answered_by_the_router() {
             (413, "/notes/:id|true||Request body too large"),
             (404, "not found"),
             (200, "read 1"),
+            (415, "/notes/:id|true||Unsupported content encoding"),
         ]
     );
     assert_eq!(
         printed,
-        "/notes/1 false 8 200\n/notes/2 true 0 413\n/other true 0 404\n/notes/3 false 1 200\n"
+        "/notes/1 false 8 200\n/notes/2 true 0 413\n/other true 0 404\n/notes/3 false 1 200\n\
+         /notes/4 true 0 415\n"
     );
 }
 
@@ -91,6 +94,7 @@ fn without_the_hook_no_code_of_the_program_sees_a_refused_body() {
     let (printed, answers) = serve("body_refused_plainly", &application, &REQUESTS);
     assert_eq!(answers[1], (413, "request body too large".to_owned()));
     assert_eq!(answers[2], (413, "request body too large".to_owned()));
+    assert_eq!(answers[4], (415, "unsupported content encoding".to_owned()));
     assert_eq!(printed, "/notes/1 false 8 200\n/notes/3 false 1 200\n");
 }
 

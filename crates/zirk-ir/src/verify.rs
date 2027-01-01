@@ -431,8 +431,6 @@ fn has_intrinsic_borrow_boundary(kind: &InstKind) -> bool {
             | InstKind::HttpResponseHeaderValues { .. }
             | InstKind::HttpFormParse { .. }
             | InstKind::HttpMultipartParse { .. }
-            | InstKind::HttpUploadRead { .. }
-            | InstKind::HttpUploadClose { .. }
             | InstKind::HttpServerControlCreate
             | InstKind::HttpServerControlRequestShutdown { .. }
             | InstKind::HttpServerApplyLimits { .. }
@@ -6773,50 +6771,6 @@ fn verify_instruction(
                 report(format!(
                     "{position}: HttpMultipartParse data class must have the seven bundled parallel lists"
                 ));
-            }
-        }
-        InstKind::HttpUploadRead {
-            handle,
-            offset,
-            max_bytes,
-            enum_id,
-        } => {
-            expect(
-                inst.ty,
-                IrType::Enum(*enum_id),
-                position,
-                "HttpUploadRead",
-                report,
-            );
-            for (label, operand) in [
-                ("handle", handle),
-                ("offset", offset),
-                ("max_bytes", max_bytes),
-            ] {
-                if type_of(operand) != Some(IrType::Int(IntWidth::U64)) {
-                    report(format!("{position}: HttpUploadRead {label} must be UInt64"));
-                }
-            }
-            if module
-                .enums
-                .get(*enum_id as usize)
-                .is_none_or(|layout| layout.name.rsplit('$').next() != Some("HTTPStreamChunk"))
-            {
-                report(format!(
-                    "{position}: HttpUploadRead must return HTTPStreamChunk"
-                ));
-            }
-        }
-        InstKind::HttpUploadClose { handle } => {
-            expect(
-                inst.ty,
-                IrType::Boolean,
-                position,
-                "HttpUploadClose",
-                report,
-            );
-            if type_of(handle) != Some(IrType::Int(IntWidth::U64)) {
-                report(format!("{position}: HttpUploadClose handle must be UInt64"));
             }
         }
         InstKind::HttpServerControlCreate => {
