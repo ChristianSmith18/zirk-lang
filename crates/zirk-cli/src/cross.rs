@@ -92,12 +92,7 @@ impl Pieces {
     pub fn link(&self, objects: &[PathBuf], executable: &Path) -> Result<(), Box<Diagnostic>> {
         let piece = |file: &&str| self.directory.join(file);
         let output = Command::new(&self.linker)
-            .args([
-                "-static",
-                "--gc-sections",
-                "--strip-all",
-                "--eh-frame-hdr",
-            ])
+            .args(["-static", "--gc-sections", "--strip-all", "--eh-frame-hdr"])
             .args(["-z", "noexecstack", "-z", "relro", "-z", "now"])
             .arg("-o")
             .arg(executable)

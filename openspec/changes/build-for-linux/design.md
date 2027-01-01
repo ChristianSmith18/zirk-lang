@@ -23,7 +23,7 @@ The runtime for macOS has 52 MB, so the one for Linux can surely be smaller.
 
 The first one was approved on 2027-01-01, with a request to try Alpine too. The trial changed the choice to the second one:
 
-- One file of 1.4 MB ran on Alpine, Debian 12, Ubuntu 22.04 and an empty image, for both processors. One target is enough.
+- One file of 1.4 MB ran on Alpine, Debian 12, Ubuntu 22.04 and, on ARM, an empty image. The one for x86_64 ran on the first three. One target is enough.
 - A server on Linux ARM, with 4 processors and 32 connections, answered 174,000 lists of 50 users per second with glibc 2.31, 83,000 with musl, and 207,000 with musl and mimalloc as the allocator. Its memory went from 13 MB with glibc to 21 MB.
 - The files that a link needs are smaller, and the license of musl (MIT) asks for less.
 
