@@ -197,6 +197,21 @@ fn json_codec_shape(
 /// The instance fields of each class with a generated codec, by class name.
 type JsonCodecFields = HashMap<String, Vec<FieldDecl>>;
 
+/// The fields of a class whose codec is generated. In one that is only data, a
+/// nullable field may be absent from a document, as it may from
+/// `Name(field: value)`.
+fn data_codec_fields(class: &ClassDecl, is_data: bool) -> (Vec<FieldDecl>, bool) {
+    let (mut fields, promotes) = json_codec_declared_fields(class);
+    if is_data {
+        for field in fields.iter_mut().filter(|field| !field.is_static) {
+            if field.ty.nullable && field.default.is_none() {
+                field.default = Some(Expr::Null(zirk_ast::NullLit { span: field.span }));
+            }
+        }
+    }
+    (fields, promotes)
+}
+
 /// The fields a generated codec reads. A class may declare them as promoted
 /// `construct` parameters, and the codec then builds it from all of them; that
 /// is the second result.
@@ -7410,6 +7425,7 @@ impl<'a> Checker<'a> {
         fn collect_fields(
             classes: &[ClassDecl],
             generated_types: &HashSet<String>,
+            data_classes: &HashSet<String>,
             found: &mut JsonCodecFields,
         ) {
             for class in classes {
@@ -7419,14 +7435,20 @@ impl<'a> Checker<'a> {
                     .iter()
                     .any(|method| matches!(method.name.name.as_str(), "decode" | "encode"));
                 if generated_types.contains(&class.name.name) && !by_hand {
-                    let (fields, _) = json_codec_declared_fields(class);
+                    let is_data = data_classes.contains(&class.name.name);
+                    let (fields, _) = data_codec_fields(class, is_data);
                     found.insert(class.name.name.clone(), fields);
                 }
-                collect_fields(&class.nested, generated_types, found);
+                collect_fields(&class.nested, generated_types, data_classes, found);
             }
         }
         let mut codec_fields = JsonCodecFields::new();
-        collect_fields(&program.classes, &generated_types, &mut codec_fields);
+        collect_fields(
+            &program.classes,
+            &generated_types,
+            &data_classes,
+            &mut codec_fields,
+        );
 
         let rules = self.json_rules(program, &codec_fields, &generated_enums);
 
@@ -7496,7 +7518,7 @@ impl<'a> Checker<'a> {
                     continue;
                 }
 
-                let (declared, promotes) = json_codec_declared_fields(class);
+                let (declared, promotes) = data_codec_fields(class, is_data);
                 let mut unsupported = None;
                 if promotes {
                     let parameters = &class.constructors[0].params;

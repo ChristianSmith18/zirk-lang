@@ -61,7 +61,7 @@ fn short(text: String): String {
 
 fn main(): Void {
     inmut city: String = "\{\"name\":\"Arica\"\}";
-    stdout.println(read("\{\"name\":\"lamp\",\"price\":2.5,\"note\":null,\"city\":" + city + "\}"));
+    stdout.println(read("\{\"name\":\"lamp\",\"price\":2.5,\"city\":" + city + "\}"));
     stdout.println(
         read(
         "\{\"name\":\"lamp\",\"price\":2.5,\"note\":\"new\",\"amount\":9,\"city\":\{\"name\":\"Iquique\",\"code\":8\},\"others\":[" + city + "]\}"
