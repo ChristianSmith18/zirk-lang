@@ -2932,6 +2932,8 @@ pub enum InstKind {
         handler_timeout_ms: Operand,
         /// 1 when the handler answers the requests whose body is refused.
         forward_refusals: Operand,
+        /// What all the bodies of the server may hold at the same time.
+        body_memory: Operand,
     },
     /// Parses one request from an accepted TCP stream, invokes a generated
     /// Zirk handler on the owning task stack, and serializes its response.
@@ -4838,6 +4840,7 @@ impl InstKind {
                 multipart_parts,
                 handler_timeout_ms,
                 forward_refusals,
+                body_memory,
             } => vec![
                 header_bytes,
                 header_count,
@@ -4845,6 +4848,7 @@ impl InstKind {
                 multipart_parts,
                 handler_timeout_ms,
                 forward_refusals,
+                body_memory,
             ],
             InstKind::HttpResponseText { body, .. } => vec![body],
             InstKind::HttpResponseHeaderValues { headers, name, .. } => vec![headers, name],

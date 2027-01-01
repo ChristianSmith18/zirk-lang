@@ -45,6 +45,7 @@ use crate::network_transport::{
     NegotiatedHttpProtocol, NetworkTransportError, TcpStream, TlsClientStream, TlsServerStream,
 };
 
+use crate::http_body_memory::BodyRoom;
 use crate::http_limits::{ServerLimits, handler_expired, rejection};
 use crate::http_waits::{Activity, BodyWatch, Expired, ResponseWait, TrackedBody, within_limit};
 
@@ -76,6 +77,8 @@ pub enum HttpRuntimeError {
     UnsupportedCoding,
     /// The server is receiving all the uploads that it admits.
     TooManyUploads,
+    /// The bodies that a server has leave no room for another one.
+    Overloaded,
     /// The certificate or the private key of a server cannot be used.
     InvalidServerIdentity,
     /// The private key is not the one of the certificate.
@@ -6708,6 +6711,7 @@ fn serve_http2_offloaded(
                     &limits,
                     &LastServer::default(),
                     None,
+                    &mut BodyRoom::default(),
                 )
                 .await
                 {
@@ -6956,6 +6960,7 @@ fn serve_http2_many_offloaded(
             let headers_tx = Arc::clone(&headers_tx);
             let last_admitted = Arc::clone(&last_admitted);
             let mut room = Http2BodyRoom::new(&bodies);
+            let mut memory = BodyRoom::new(reuse_for_service.as_ref().map(|reuse| &reuse.bodies));
             let reuse = reuse_for_service.clone();
             let stream = admissions.admit();
             let tracked = |response: Response<_>| {
@@ -7009,6 +7014,7 @@ fn serve_http2_many_offloaded(
                         &limits,
                         &last_server,
                         Some(&mut room),
+                        &mut memory,
                     )
                     .await
                     {
@@ -7103,7 +7109,7 @@ fn serve_http2_many_offloaded(
         // An upload whose program is slow keeps its part of the window.
         let uploads = limits
             .uploads
-            .map_or(0, |_| crate::http_upload::MOST_UPLOADS);
+            .map_or(0, |_| limits.uploads_at_once.min(most_streams as usize));
         let mut connection = Box::pin(
             builder
                 .max_concurrent_streams(Some(most_streams))
@@ -7572,6 +7578,8 @@ where
         let kept = kept_for_service.clone();
         let server = Arc::clone(&server);
         let in_flight = kept.as_ref().map(|kept| kept.arrive());
+        // Until the request has been answered.
+        let mut memory = BodyRoom::new(kept.as_ref().map(|kept| kept.bodies()));
         async move {
             let parsed = if oversized.load(std::sync::atomic::Ordering::Acquire) {
                 Err(HttpRuntimeError::HeadersTooLarge)
@@ -7584,6 +7592,7 @@ where
                     &limits,
                     &server,
                     None,
+                    &mut memory,
                 )
                 .await
             };
@@ -7952,6 +7961,7 @@ impl LastServer {
 /// answer. It covers the round trip of a peer that is still sending.
 pub(crate) const REFUSED_BODY_IDLE: Duration = Duration::from_millis(500);
 
+#[allow(clippy::too_many_arguments)]
 async fn parse_incoming_request(
     request: Request<hyper::body::Incoming>,
     secure: bool,
@@ -7960,6 +7970,7 @@ async fn parse_incoming_request(
     limits: &ServerLimits,
     server: &LastServer,
     mut room: Option<&mut Http2BodyRoom>,
+    memory: &mut BodyRoom,
 ) -> Result<HttpRequestValues, HttpRuntimeError> {
     let method = match request.method().as_str() {
         "GET" => zirk_runtime_core::http_values::HttpMethod::Get,
@@ -8021,9 +8032,14 @@ async fn parse_incoming_request(
     if let Some(routes) = limits.uploads {
         use crate::http_upload::NotReceived;
         let http2 = parts.version == hyper::Version::HTTP_2;
-        let most_parts = limits.multipart_parts;
-        body = match crate::http_upload::leave_pending(&mut parsed, body, http2, most_parts, routes)
-        {
+        body = match crate::http_upload::leave_pending(
+            &mut parsed,
+            body,
+            http2,
+            limits,
+            routes,
+            memory,
+        ) {
             Ok(Some(body)) => body,
             Ok(None) => return Ok(parsed),
             Err(refused) => {
@@ -8051,6 +8067,9 @@ async fn parse_incoming_request(
     } else {
         body_idle_timeout
     };
+    let is_coded = parsed.headers.get("content-encoding").is_some();
+    let announced = usize::try_from(body.size_hint().lower()).unwrap_or(usize::MAX);
+    memory.prepare(announced, is_coded, limits).await?;
     let mut received = 0_usize;
     let deadline = tokio::time::Instant::now() + body_timeout;
     let read = tokio::time::timeout_at(deadline, async {
@@ -8066,6 +8085,7 @@ async fn parse_incoming_request(
                     if let Some(room) = &mut room {
                         room.grow(received, limits).await?;
                     }
+                    memory.grow(received, limits).await?;
                     crate::memory::extend_body(&mut parsed.body, &data);
                 } else if received > MAX_HTTP_BUFFERED_BODY_BYTES {
                     break;
@@ -8091,6 +8111,9 @@ async fn parse_incoming_request(
         {
             room.decoding(limits).await;
         }
+        if is_coded {
+            memory.grow(limits.body_bytes, limits).await?;
+        }
         decode_request_content(&mut parsed, limits.body_bytes).await
     })
     .await
@@ -8111,6 +8134,7 @@ async fn parse_incoming_request(
     if let Some(room) = room {
         room.settle(parsed.body.len());
     }
+    memory.settle(parsed.body.len());
     Ok(parsed)
 }
 
