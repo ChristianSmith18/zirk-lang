@@ -52,11 +52,41 @@ Only a resource satisfying `TransferableResource` SHALL support `transfer()`. Tr
 - **THEN** compilation fails with a transferred-resource diagnostic
 
 ### Requirement: Resource lifetime and dependency are enforced
-Resources managed by a scope SHALL NOT escape through a return, collection, object, closure, or task unless explicitly transferred under a supported contract. Dependent resources SHALL not outlive parents. Provable abandonment SHALL be a compile-time error; dynamic closed/transferred misuse SHALL produce typed runtime failure rather than undefined behavior.
+Resources managed by a scope SHALL NOT escape through a return, collection, object, closure, or task unless explicitly transferred under a supported contract. Dependent resources SHALL not outlive parents. Dynamic closed/transferred misuse SHALL produce typed runtime failure rather than undefined behavior.
+
+The escape rule SHALL follow a managed resource through other names, functions that return or keep what they receive, constructors, variants such as `Ok(resource)`, collections, and function values that capture it. What cannot be followed, such as a call through a function value, is not reported.
+
+#### Scenario: Managed resource becomes the value of its match
+- **WHEN** an arm of `match ... with file` gives `file` or `Ok(file)` as its value, returns it, or stores it where it lasts longer than the arm
+- **THEN** compilation fails at that value and names the resource
+
+#### Scenario: Something read from the resource leaves
+- **WHEN** the arm gives `file.read_text()` as its value
+- **THEN** the program compiles
 
 #### Scenario: Resource projected from a container
 - **WHEN** code attempts ordinary projection-copy extraction of a non-cloneable resource
 - **THEN** compilation fails and suggests a responsibility-moving operation such as `take`
+
+### Requirement: A block closes the resource that nothing else closes
+When a block declares a new resource, or an arm of a `match` without `with` receives one, and the compiler can prove that the program neither closes it nor gives it to anyone, it SHALL report a warning at the name. The block or arm SHALL then close the resource once on every way out, after what it declared later, as `match ... with` does. When that close fails, the program SHALL write the name of the resource and the message of the failure to standard error, and continue. A resource that may have another owner, or whose class can hold another resource, SHALL NOT be reported nor closed.
+
+#### Scenario: Resource abandoned in a function
+- **WHEN** a function creates a resource, uses its methods, and returns without closing it
+- **THEN** compilation reports a warning at its name
+- **AND** the program closes it before the function returns, also when a method throws
+
+#### Scenario: The close of an abandoned resource fails
+- **WHEN** the `close()` that the block runs gives `Error`
+- **THEN** standard error receives a line with the name of the resource and the message of the error
+
+#### Scenario: Resource given to another owner
+- **WHEN** the resource is returned, stored, captured by a function value, or passed to a function
+- **THEN** no warning is reported and the block does not close it
+
+#### Scenario: Resource that wraps another
+- **WHEN** a function wraps a resource that it received in a new resource, and does not close the new one
+- **THEN** the received resource is still open when the function returns
 
 ### Requirement: Grouped match-with acquires left-to-right and unwinds right-to-left
 The language SHALL support `match r1 with ..., r2 with ...` and SHALL acquire the resources from left to right. If a later acquisition fails, the language SHALL close every earlier successful acquisition in reverse order before entering the error branch.
