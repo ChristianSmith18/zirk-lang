@@ -3803,12 +3803,20 @@ fn create_directories(path: &str) -> Result<(), FsError> {
         )
     })?;
     let scope = path_scope(&approved_root)?;
-    authorize_operation(
-        "filesystem.write",
-        &scope,
-        "directory.create_all",
-        FilesystemScopeExtent::Descendants,
-    )?;
+    let target = path_scope(&approved_root.join(&relative))?;
+    // A folder that a manifest names can be missing, with the ones above it.
+    let authorize = || {
+        if crate::permissions::folder_covers_creation(&target) {
+            return Ok(());
+        }
+        authorize_operation(
+            "filesystem.write",
+            &scope,
+            "directory.create_all",
+            FilesystemScopeExtent::Descendants,
+        )
+    };
+    authorize()?;
     let mut current = open_directory_chain(&approved_root)?;
     for component in relative.components() {
         let Component::Normal(name) = component else {
@@ -3819,12 +3827,7 @@ fn create_directories(path: &str) -> Result<(), FsError> {
         };
         // Revalidate the operation scope immediately before each possible
         // directory creation, rather than relying on the initial prompt.
-        authorize_operation(
-            "filesystem.write",
-            &scope,
-            "directory.create_all",
-            FilesystemScopeExtent::Descendants,
-        )?;
+        authorize()?;
         match current.create_dir(name) {
             Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
@@ -4020,7 +4023,9 @@ pub(crate) fn declared_path_from(
     directory: Option<&std::path::Path>,
     path: &str,
 ) -> Option<String> {
-    let mut path = host_path(path).ok()?;
+    use zirk_runtime_core::permission_grant::{FOLDER_SUFFIX, real_folder};
+    let folder = path.strip_suffix(FOLDER_SUFFIX);
+    let mut path = host_path(folder.unwrap_or(path)).ok()?;
     if path.is_relative()
         && let Some(directory) = directory
     {
@@ -4035,6 +4040,10 @@ pub(crate) fn declared_path_from(
         .is_some()
     {
         return None;
+    }
+    if folder.is_some() {
+        let folder = path_scope(&real_folder(&absolute)?).ok()?;
+        return Some(format!("{folder}{FOLDER_SUFFIX}"));
     }
     let text = path_scope(&absolute).ok()?;
     match resolve_path(&text, true) {

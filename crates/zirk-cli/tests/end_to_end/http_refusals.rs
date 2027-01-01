@@ -182,3 +182,41 @@ main();
          dates InvalidServerIdentity\n"
     );
 }
+
+/// The engine creates the request that arrives through a port, and not its
+/// constructor: what a route asks of it cannot count on one.
+#[test]
+fn a_step_before_the_routes_runs_for_what_arrives_through_a_port() {
+    let application = r#"
+import { HTTPMethod, HTTPModuleStep, HTTPNext, HTTPRequest, HTTPResponse, HTTPRouteParameters, HTTPRouteStage, HTTPRouter, HTTPServer } from std.http;
+import { stdout } from std.io;
+
+class Guard { construct() {} }
+fn main(): Void {
+    inmut router = HTTPRouter();
+    _ = router.add_route_step(
+        HTTPModuleStep.create(Guard, (request: HTTPRequest, next: HTTPNext): HTTPResponse => {
+            stdout.println("before " + request.path());
+            return next.proceed(request);
+        }),
+        HTTPRouteStage.Before,
+    );
+    _ = router.route(
+        HTTPMethod.Post,
+        "/notes/:id",
+        (request: HTTPRequest, parameters: HTTPRouteParameters): HTTPResponse =>
+            HTTPResponse.from_text(200, "read " + request.body().length.to_string()),
+    );
+    match HTTPServer.bind("tcp://ADDRESS") {
+        Error(error) => stdout.println(error.to_string());
+        Ok(listener) => { _ = router.serve_and_close(listener, REQUESTS); }
+    }
+}
+main();
+"#;
+    let requests = [("/notes/1", "", "123"), ("/other", "", "")];
+    let (printed, answers) = serve("step_before_routes", application, &requests);
+    assert_eq!(answers[0], (200, "read 3".to_owned()));
+    assert_eq!(answers[1].0, 404);
+    assert_eq!(printed, "before /notes/1\n");
+}

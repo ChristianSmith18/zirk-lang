@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use zirk_runtime_core::display::escape_display;
 use zirk_runtime_core::permission_grant::{
-    APPLICATION_REQUESTER, DeclaredPermission, PermissionHistoryAction,
+    APPLICATION_REQUESTER, DeclaredPermission, FOLDER_SUFFIX, PermissionHistoryAction, real_folder,
 };
 use zirk_runtime_core::program_permissions::{
     Approval, Approved, Parts, ProgramList, ServerPermissions, file_hash, path_identity,
@@ -141,7 +141,7 @@ fn find_list(contents: &[u8]) -> Result<ProgramList, ApprovalError> {
         .map(|(place, _)| place + mark.len());
     let Some(start) = places.next() else {
         return Err(ApprovalError(
-            "this is not a Zirk program that asks for permissions; build it again with `zirk build` if it should"
+            "there is nothing to approve in this file: no manifest of the program asks for a permission, or `zirk build` did not write it"
                 .into(),
         ));
     };
@@ -220,8 +220,9 @@ fn lock(security: &Path) -> Result<std::fs::File, ApprovalError> {
 /// The file that `path` names from `directory`, as the runtime finds it. What
 /// it finds otherwise when the program starts is not approved.
 fn file_named(directory: &Path, path: &str) -> Option<String> {
+    let folder = path.strip_suffix(FOLDER_SUFFIX);
     let mut absolute = PathBuf::new();
-    for component in directory.join(path).components() {
+    for component in directory.join(folder.unwrap_or(path)).components() {
         match component {
             std::path::Component::CurDir => {}
             std::path::Component::ParentDir => {
@@ -229,6 +230,10 @@ fn file_named(directory: &Path, path: &str) -> Option<String> {
             }
             component => absolute.push(component),
         }
+    }
+    if folder.is_some() {
+        let folder = real_folder(&absolute)?;
+        return Some(format!("{}{FOLDER_SUFFIX}", folder.to_str()?));
     }
     let real = absolute.canonicalize().ok().or_else(|| {
         let parent = absolute.parent()?.canonicalize().ok()?;
@@ -278,7 +283,7 @@ fn changes(before: &Parts, now: &ProgramList) -> Vec<String> {
             None => format!("{} {} is new", name(requester), part.version),
             Some(old) if old == part => continue,
             Some(old) if old.version == part.version => {
-                format!("the code of {} changed", name(requester))
+                format!("the code or the manifest of {} changed", name(requester))
             }
             Some(old) => format!(
                 "{} went from {} to {}",
@@ -647,7 +652,7 @@ mod tests {
             changes(&before, &edited),
             [
                 "the package acme.web went from 1 to 2",
-                "the code of the application changed",
+                "the code or the manifest of the application changed",
             ]
         );
         assert_eq!(
