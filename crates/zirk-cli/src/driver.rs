@@ -1929,7 +1929,7 @@ pub fn run_with_runtime_grant(
     token: Option<&str>,
     json_diagnostics: bool,
 ) -> Result<i32, Box<Diagnostic>> {
-    run_with_runtime_permissions(executable, token, false, json_diagnostics, None)
+    run_with_runtime_permissions(executable, &[], token, false, json_diagnostics, None)
 }
 
 /// Runs with the authenticated grant and project identity issued by the
@@ -1938,12 +1938,14 @@ pub fn run_with_runtime_grant(
 /// this run asks for, and saves nothing.
 pub fn run_with_runtime_permissions(
     executable: &Path,
+    arguments: &[String],
     token: Option<&str>,
     allow_all: bool,
     json_diagnostics: bool,
     runtime_environment: Option<&std::collections::BTreeMap<String, String>>,
 ) -> Result<i32, Box<Diagnostic>> {
     let mut command = runtime_command(executable, token, runtime_environment);
+    command.args(arguments);
     if allow_all {
         command.env("ZIRK_ALLOW_ALL", "1");
     }

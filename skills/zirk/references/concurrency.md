@@ -97,7 +97,7 @@ println(doubled);
 [2, 4, 6, 8]
 ```
 
-<!-- zirk:reject E0482 -->
+<!-- zirk:reject E0612 -->
 ```zirk
 inmut values: List<Int32> = [1, 2];
 inmut doubled = Concurrent.each(values, (v: Int32): Int32 => v * 2, 2);

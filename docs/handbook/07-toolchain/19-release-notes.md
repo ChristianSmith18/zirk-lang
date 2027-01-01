@@ -48,6 +48,27 @@ Classes and collections:
   `list[next()] += 1` with each part of the place. They ran twice.
 - A value of a contract, or of a type parameter bound to one, gives access to the
   members the contract inherits.
+- A concrete class that extends an abstract class implements all its abstract
+  methods. Missing ones were only found when implementing, and crashed the
+  compiler when extending.
+- A class without a constructor keeps the values that its base constructor gives
+  the inherited fields; they were reset to their defaults. The base constructor
+  runs after the defaults of the subclass, also when it is further up.
+- A constructor cannot call a method, a base constructor, or a function that
+  reads a field of an object type before that field has a value.
+
+Resources:
+
+- A resource that `match ... with` closes cannot leave its arm: returning it,
+  giving it as the value of the `match`, or storing it where it lasts longer is
+  an error (`E0464`). Return what you read, or use `transfer`.
+- A resource that nothing closes is a warning (`W0499`), and its block closes it
+  on every way out. A failure of that close is written to standard error.
+
+Modules:
+
+- An import of a name that the other file does not declare or does not `share` is
+  an error even when the name is not used.
 
 Concurrency:
 
@@ -105,6 +126,12 @@ Commands and permissions:
   generated, is gone. A library or framework maps its own entities.
 - `zirk migrate` is gone, and so is the older line-based form of `.zkinit` and
   `zirk.lock`.
+- Everything after `--` in `zirk run file -- 90 4` goes to the program.
+- Errors that shared a code have their own: `E0610` for a resource moved inside a
+  loop, `E0611` for one moved by a function value that can run again, `E0612` for
+  a value that cannot cross to another task, `E0613` for a wait inside
+  `Concurrent.protect`, and `E0106` for too many diagnostics. `E0477`, `E0478`,
+  `E0482`, `E0483`, and `E0101` keep their other meaning.
 - A program whose `main` is declared and never called is reported as `W0467`.
 - Importing `print` or `println` from `std.io` is reported at the import; import
   them from `std.io::stdout`.
@@ -160,6 +187,11 @@ Commands and permissions:
   about 20% faster when the values are in no order and few repeat.
 - Loops over arrays and lists, integer arithmetic, and field access compile to
   much shorter machine code, with overflow and index checks in place.
+- `zirk check` and `zirk build` check only the part that a program uses of
+  `std.fs`, `std.http`, `std.json`, and `std.net`, instead of the whole module.
+- A program with many routes or decorators is checked in much less time: the
+  code of the decorators is verified once, and not once for each place they are
+  in, and so is the code that the routes share.
 
 ### Type algebra and narrowing
 

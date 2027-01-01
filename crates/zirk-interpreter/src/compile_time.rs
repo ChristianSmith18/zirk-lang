@@ -408,19 +408,92 @@ fn static_callable_targets_for_function(function: &zirk_ir::Function) -> StaticC
 /// contract. Every new IR instruction remains excluded until the interpreter
 /// explicitly classifies it as direct or runtime-core deterministic behavior.
 pub fn preflight_compile_time(module: &Module, entry: &str) -> Result<(), Vec<CapabilityFailure>> {
-    preflight_compile_time_functions(module, entry).map(|_| ())
+    let (reachable, failures) = reach(module, &Callees::of(module), entry)?;
+    verified(module, &reachable, failures)
 }
 
-fn preflight_compile_time_functions(
+/// What the calls of a module can reach, which is the same for every entry.
+struct Callees<'module> {
+    functions: HashMap<&'module str, usize>,
+    externs: HashSet<&'module str>,
+    callables: Vec<StaticCallableTargets>,
+    closures: HashMap<u32, HashSet<&'module str>>,
+}
+
+impl<'module> Callees<'module> {
+    fn of(module: &'module Module) -> Self {
+        let mut closures = HashMap::<u32, HashSet<&str>>::new();
+        for function in &module.functions {
+            for instruction in function.blocks.iter().flat_map(|block| &block.instructions) {
+                if let InstKind::MakeClosure { id, target, .. } = &instruction.kind {
+                    closures.entry(*id).or_default().insert(target.as_str());
+                }
+            }
+        }
+        Self {
+            functions: module
+                .functions
+                .iter()
+                .enumerate()
+                .map(|(index, function)| (function.name.as_str(), index))
+                .collect(),
+            externs: module
+                .externs
+                .iter()
+                .map(|external| external.name.as_str())
+                .collect(),
+            callables: module
+                .functions
+                .iter()
+                .map(static_callable_targets_for_function)
+                .collect(),
+            closures,
+        }
+    }
+}
+
+/// Verifies the functions that an entry reaches, and adds what it finds to the
+/// other failures.
+fn verified(
     module: &Module,
+    reachable: &HashSet<String>,
+    mut failures: Vec<CapabilityFailure>,
+) -> Result<(), Vec<CapabilityFailure>> {
+    if let Err(errors) = zirk_ir::verify_functions(module, reachable) {
+        failures.extend(errors.into_iter().map(|error| CapabilityFailure {
+            code: "ZCT001".into(),
+            message: format!("compile-time IR verification failed: {error}"),
+            span: None,
+        }));
+    }
+    failures.sort_by_key(|failure| {
+        (
+            failure.span.map(|span| span.file.0).unwrap_or(u32::MAX),
+            failure.span.map(|span| span.start).unwrap_or(u32::MAX),
+            failure.code.clone(),
+        )
+    });
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(failures)
+    }
+}
+
+/// The functions that `entry` reaches, and the operations among them that
+/// compile-time code does not have.
+#[allow(clippy::type_complexity)] // Both parts are needed together, once.
+fn reach(
+    module: &Module,
+    callees: &Callees<'_>,
     entry: &str,
-) -> Result<HashSet<String>, Vec<CapabilityFailure>> {
-    let functions = module
-        .functions
-        .iter()
-        .enumerate()
-        .map(|(index, function)| (function.name.as_str(), index))
-        .collect::<HashMap<_, _>>();
+) -> Result<(HashSet<String>, Vec<CapabilityFailure>), Vec<CapabilityFailure>> {
+    let Callees {
+        functions,
+        externs,
+        callables: static_callable_targets,
+        closures: closure_targets,
+    } = callees;
     let Some(&entry_index) = functions.get(entry) else {
         return Err(vec![CapabilityFailure {
             code: "ZCT002".into(),
@@ -428,27 +501,6 @@ fn preflight_compile_time_functions(
             span: None,
         }]);
     };
-    let externs = module
-        .externs
-        .iter()
-        .map(|external| (external.name.as_str(), external))
-        .collect::<HashMap<_, _>>();
-    let static_callable_targets = module
-        .functions
-        .iter()
-        .map(static_callable_targets_for_function)
-        .collect::<Vec<_>>();
-    let mut closure_targets = HashMap::<u32, HashSet<&str>>::new();
-    for function in &module.functions {
-        for instruction in function.blocks.iter().flat_map(|block| &block.instructions) {
-            if let InstKind::MakeClosure { id, target, .. } = &instruction.kind {
-                closure_targets
-                    .entry(*id)
-                    .or_default()
-                    .insert(target.as_str());
-            }
-        }
-    }
     let mut reachable = HashSet::new();
     let mut pending = vec![entry_index];
     let mut failures = Vec::new();
@@ -523,9 +575,8 @@ fn preflight_compile_time_functions(
                             continue;
                         } else if let Some(&target) = functions.get(callee.as_str()) {
                             pending.push(target);
-                        } else if !externs
-                            .get(callee.as_str())
-                            .is_some_and(|_| is_browser_intrinsic(callee))
+                        } else if !(externs.contains(callee.as_str())
+                            && is_browser_intrinsic(callee))
                         {
                             failures.push(failure(
                                 "ZCT006",
@@ -634,26 +685,8 @@ fn preflight_compile_time_functions(
     let reachable_functions = reachable
         .iter()
         .map(|index| module.functions[*index].name.clone())
-        .collect::<HashSet<_>>();
-    if let Err(errors) = zirk_ir::verify_functions(module, &reachable_functions) {
-        failures.extend(errors.into_iter().map(|error| CapabilityFailure {
-            code: "ZCT001".into(),
-            message: format!("compile-time IR verification failed: {error}"),
-            span: None,
-        }));
-    }
-    failures.sort_by_key(|failure| {
-        (
-            failure.span.map(|span| span.file.0).unwrap_or(u32::MAX),
-            failure.span.map(|span| span.start).unwrap_or(u32::MAX),
-            failure.code.clone(),
-        )
-    });
-    if failures.is_empty() {
-        Ok(reachable_functions)
-    } else {
-        Err(failures)
-    }
+        .collect();
+    Ok((reachable_functions, failures))
 }
 
 /// Executes one verified function in a fresh interpreter arena for every
@@ -662,7 +695,6 @@ fn preflight_compile_time_functions(
 pub struct CompileTimeExecutor {
     module: Arc<Module>,
     entry: String,
-    verified_functions: HashSet<String>,
     limits: CompileTimeLimits,
     budget: CompileTimeBudget,
 }
@@ -691,14 +723,56 @@ impl CompileTimeExecutor {
         limits
             .interpreter_limits()
             .map_err(|message| vec![failure("ZCT008", message, None)])?;
-        let verified_functions = preflight_compile_time_functions(&module, &entry)?;
+        preflight_compile_time(&module, &entry)?;
         Ok(Self {
             module,
             entry,
-            verified_functions,
             limits,
             budget,
         })
+    }
+
+    /// Constructs one executor for each entry of the same module, in their
+    /// order. What they share is verified once.
+    pub fn for_entries(
+        module: &Arc<Module>,
+        entries: &[String],
+        limits: CompileTimeLimits,
+        budget: &CompileTimeBudget,
+    ) -> Vec<Result<Self, Vec<CapabilityFailure>>> {
+        let callees = Callees::of(module);
+        let reached: Vec<_> = entries
+            .iter()
+            .map(|entry| {
+                limits
+                    .interpreter_limits()
+                    .map_err(|message| vec![failure("ZCT008", message, None)])?;
+                reach(module, &callees, entry)
+            })
+            .collect();
+        let all = reached
+            .iter()
+            .flatten()
+            .flat_map(|(functions, _)| functions.iter().cloned())
+            .collect();
+        let all_verified = zirk_ir::verify_functions(module, &all).is_ok();
+        entries
+            .iter()
+            .zip(reached)
+            .map(|(entry, reached)| {
+                let (functions, failures) = reached?;
+                // With an error in some function, each entry answers for its own.
+                if !all_verified || !failures.is_empty() {
+                    verified(module, &functions, failures)?;
+                }
+                Ok(Self {
+                    module: module.clone(),
+                    entry: entry.clone(),
+                    limits,
+                    budget: budget.clone(),
+                })
+            })
+            .collect()
     }
 
     pub fn execute(&self, arguments: Vec<Value>) -> ExecutionResult {
@@ -766,25 +840,24 @@ impl CompileTimeExecutor {
             };
         interpreter_limits.instructions = reserved_fuel;
         interpreter_limits.heap_bytes = reserved_allocations;
-        let mut interpreter = match Interpreter::new_with_verified_functions(
-            &self.module,
-            interpreter_limits,
-            &self.verified_functions,
-        ) {
-            Ok(interpreter) => interpreter,
-            Err(failure) => {
-                self.budget.refund(
-                    reserved_fuel,
-                    reserved_allocations,
-                    reserved_builder_operations,
-                );
-                return CompileTimeExecution {
-                    result: ExecutionResult::InternalFailure(failure),
-                    detached_result: None,
-                    intrinsics: Vec::new(),
-                };
-            }
-        };
+        // Every way to construct an executor verifies what its entry reaches,
+        // and nothing can change the module after that.
+        let mut interpreter =
+            match Interpreter::new_already_verified(&self.module, interpreter_limits) {
+                Ok(interpreter) => interpreter,
+                Err(failure) => {
+                    self.budget.refund(
+                        reserved_fuel,
+                        reserved_allocations,
+                        reserved_builder_operations,
+                    );
+                    return CompileTimeExecution {
+                        result: ExecutionResult::InternalFailure(failure),
+                        detached_result: None,
+                        intrinsics: Vec::new(),
+                    };
+                }
+            };
         interpreter.compile_time_profile = true;
         interpreter.compile_time_builder_operation_limit = reserved_builder_operations;
         let result = (|| {
