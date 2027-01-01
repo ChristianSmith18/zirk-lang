@@ -518,6 +518,7 @@ pub fn compiler_binding_for_network_member(module: &str, name: &str) -> Option<&
     match name {
         "operation_native" => return Some("std.net.operation"),
         "dns_native" => return Some("std.net.dns_operation"),
+        "tls_native" => return Some("std.net.tls_operation"),
         "tls_configuration_native" => return Some("std.net.tls_configuration_operation"),
         _ => {}
     }
@@ -649,10 +650,12 @@ pub fn compiler_binding_for_http_member(name: &str) -> Option<&'static str> {
         "close_native" => Some("std.http.response_stream_close"),
         "parse_native" => Some("std.http.url_normalize"),
         "resolve_native" => Some("std.http.url_resolve"),
-        "cookie_operation_native"
-        | "attach_operation_native"
-        | "identity_operation_native"
-        | "client_operation_native" => Some("std.http.value_operation"),
+        // As in `std.net`, each name is its own runtime entry point.
+        "cookie_operation_native" => Some("std.http.cookie_operation"),
+        "attach_operation_native" | "identity_operation_native" | "client_operation_native" => {
+            Some("std.http.client_operation")
+        }
+        "server_operation_native" => Some("std.http.server_operation"),
         "text_native" => Some("std.http.response_text"),
         "header_values_native" => Some("std.http.response_header_values"),
         "request_header_values_native" => Some("std.http.request_header_values"),

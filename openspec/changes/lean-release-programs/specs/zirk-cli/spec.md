@@ -7,6 +7,10 @@
 - **WHEN** a person builds with `--release` a program that only prints a text
 - **THEN** the program does not contain the network, HTTP or encryption
 
+#### Scenario: A server without a certificate
+- **WHEN** a person builds with `--release` a server that only listens over `tcp`
+- **THEN** the program does not contain encryption, cookies, regular expressions or the HTTP client
+
 #### Scenario: A function of a library that nothing calls
 - **WHEN** a program imports one function of a library that has others
 - **THEN** the program does not contain the others

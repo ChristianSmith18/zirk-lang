@@ -1246,6 +1246,15 @@ class HTTPValueNative {
         return Error(HTTPError.Transport);
     }
 
+    static server_operation_native(
+        op: Int32,
+        handle: UInt64,
+        text: String,
+        data: Array<Byte>,
+    ): Result<String, HTTPError> {
+        return Error(HTTPError.Transport);
+    }
+
     static identity_operation_native(
         op: Int32,
         handle: UInt64,
@@ -3851,7 +3860,7 @@ share class HTTPUpload {
     // or an empty text.
     static _pending(): String {
         mut data: Array<Byte> = Array(0);
-        return match HTTPValueNative.client_operation_native(26, 0, "", data) {
+        return match HTTPValueNative.server_operation_native(26, 0, "", data) {
             Ok(value) => value;
             Error(_) => "";
         };
@@ -3874,7 +3883,7 @@ share class HTTPUpload {
     // For the router, before it serves.
     static _announce(routes: String): Void {
         mut data: Array<Byte> = Array(0);
-        _ = HTTPValueNative.client_operation_native(25, 0, routes, data);
+        _ = HTTPValueNative.server_operation_native(25, 0, routes, data);
     }
 
     // For the router, before it serves: asks for the permission to write in the
@@ -3882,12 +3891,12 @@ share class HTTPUpload {
     static _prepare(owner: String, folder: String): Void {
         mut data: Array<Byte> = Array(0);
         inmut asked = owner + HTTPValueNative.separator(31) + folder;
-        _ = HTTPValueNative.client_operation_native(32, 0, asked, data);
+        _ = HTTPValueNative.server_operation_native(32, 0, asked, data);
     }
     // A name for the one that is declaring a route.
     static _owner(): String {
         mut data: Array<Byte> = Array(0);
-        return match HTTPValueNative.client_operation_native(33, 0, "", data) {
+        return match HTTPValueNative.server_operation_native(33, 0, "", data) {
             Ok(name) => name;
             Error(_) => "";
         };
@@ -3912,7 +3921,7 @@ share class HTTPUpload {
             ));
         }
         mut data: Array<Byte> = Array(0);
-        return match HTTPValueNative.client_operation_native(27, this.handle, "", data) {
+        return match HTTPValueNative.server_operation_native(27, this.handle, "", data) {
             Error(error) => Error<HTTPUploadPart?, HTTPError>(error);
             Ok(text) => {
                 inmut fields = text.split(HTTPValueNative.separator(31));
@@ -3949,7 +3958,7 @@ share class HTTPUpload {
     _store(folder: String): Result<HTTPStoredFile, HTTPError> {
         mut data: Array<Byte> = Array(0);
         return HTTPStoredFile._described(
-            HTTPValueNative.client_operation_native(28, this.handle, folder, data),
+            HTTPValueNative.server_operation_native(28, this.handle, folder, data),
         );
     }
 
@@ -4101,7 +4110,7 @@ share class HTTPStoredFile {
 
     static _of_bytes(body: Array<Byte>, folder: String): Result<HTTPStoredFile, HTTPError> {
         return HTTPStoredFile._described(
-            HTTPValueNative.client_operation_native(29, 0, folder, body),
+            HTTPValueNative.server_operation_native(29, 0, folder, body),
         );
     }
 
@@ -4133,7 +4142,7 @@ share class HTTPStoredFile {
     // With 0, every file that the current request has.
     static _keep(handle: UInt64): Void {
         mut data: Array<Byte> = Array(0);
-        _ = HTTPValueNative.client_operation_native(31, handle, "", data);
+        _ = HTTPValueNative.server_operation_native(31, handle, "", data);
     }
 
     _bytes(): Array<Byte> {
@@ -4151,7 +4160,7 @@ share class HTTPStoredFile {
         }
         if offset == this.size_value { return HTTPStreamChunk.End; }
         mut data: Array<Byte> = Array(0);
-        _ = HTTPValueNative.client_operation_native(30, 0, offset.to_string(), data);
+        _ = HTTPValueNative.server_operation_native(30, 0, offset.to_string(), data);
         return HTTPResponse._read_body(this.handle, max_bytes);
     }
 }
@@ -4818,7 +4827,7 @@ share class HTTPServerOptions {
     // For the server, right before it starts.
     _keep_connections(): Void {
         mut data: Array<Byte> = Array(0);
-        _ = HTTPValueNative.client_operation_native(34, 0, this.idle_timeout.to_string(), data);
+        _ = HTTPValueNative.server_operation_native(34, 0, this.idle_timeout.to_string(), data);
     }
 }
 

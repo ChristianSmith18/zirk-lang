@@ -15041,7 +15041,11 @@ impl<'a> FunctionLowering<'a> {
                         }
                         binding @ ("std.net.operation"
                         | "std.net.dns_operation"
-                        | "std.net.tls_configuration_operation") => {
+                        | "std.net.tls_operation"
+                        | "std.net.tls_configuration_operation"
+                        | "std.http.cookie_operation"
+                        | "std.http.client_operation"
+                        | "std.http.server_operation") => {
                             let IrType::Enum(enum_id) = returns else {
                                 unreachable!("network operations return a typed Result enum")
                             };
@@ -15058,7 +15062,11 @@ impl<'a> FunctionLowering<'a> {
                                         "std.net.tls_configuration_operation" => {
                                             NetworkEntry::TlsConfiguration
                                         }
-                                        _ => NetworkEntry::General,
+                                        "std.net.tls_operation" => NetworkEntry::Tls,
+                                        "std.http.cookie_operation" => NetworkEntry::HttpCookies,
+                                        "std.http.client_operation" => NetworkEntry::HttpClient,
+                                        "std.http.server_operation" => NetworkEntry::HttpServer,
+                                        _ => NetworkEntry::Addresses,
                                     },
                                     op,
                                     handle,
@@ -17153,28 +17161,6 @@ impl<'a> FunctionLowering<'a> {
                                 InstKind::HttpUrlResolve {
                                     base,
                                     reference,
-                                    enum_id,
-                                },
-                                returns,
-                                span,
-                            )
-                        }
-                        "std.http.value_operation" => {
-                            let IrType::Enum(enum_id) = returns else {
-                                unreachable!("HTTP value operations return a typed Result enum")
-                            };
-                            let op =
-                                self.lower_expr_as(&e.args[0].value, IrType::Int(IntWidth::I32));
-                            let handle =
-                                self.lower_expr_as(&e.args[1].value, IrType::Int(IntWidth::U64));
-                            let text = self.lower_expr_as(&e.args[2].value, IrType::String);
-                            let data = self.lower_expr(&e.args[3].value);
-                            self.emit(
-                                InstKind::HttpValueOperation {
-                                    op,
-                                    handle,
-                                    text,
-                                    data,
                                     enum_id,
                                 },
                                 returns,
