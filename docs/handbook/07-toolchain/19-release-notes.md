@@ -16,6 +16,8 @@ Errors and nullability:
 - An index, slice, or insertion out of range is a catchable error. A slice with
   a step of zero raises `InvalidStepError`.
 - An uncaught error names its class and message.
+- `"{text}"` is a new text, as every other interpolation is: a change to it does
+  not reach `text`.
 
 Classes and collections:
 

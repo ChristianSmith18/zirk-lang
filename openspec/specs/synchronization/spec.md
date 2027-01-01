@@ -34,7 +34,7 @@ SHALL name `RwLock<T>` or a redesign.
 - **THEN** compilation fails
 
 #### Scenario: a copy of a text leaves the lock
-- **WHEN** a closure over a `Mutex<String>` or an `RwLock<String>` returns `view.clone()`, or a text that joins the view with something else
+- **WHEN** a closure over a `Mutex<String>` or an `RwLock<String>` returns `view.clone()` or a text that interpolates the view
 - **THEN** it compiles, and the result is a text of its own
 
 #### Scenario: awaiting under a mutex is rejected

@@ -36334,14 +36334,10 @@ impl<'a> Checker<'a> {
                 }
                 _ => false,
             },
-            Expr::Interpolated(text) => match &text.parts[..] {
-                // `"{view}"` is the view itself: nothing is put together.
-                [InterpolatedPart::Expr(only)] => is_text(only) && !is_string(only),
-                parts => parts.iter().all(|part| match part {
-                    InterpolatedPart::Expr(part) => is_text(part),
-                    _ => true,
-                }),
-            },
+            Expr::Interpolated(text) => text.parts.iter().all(|part| match part {
+                InterpolatedPart::Expr(part) => is_text(part),
+                _ => true,
+            }),
             _ => false,
         }
     }

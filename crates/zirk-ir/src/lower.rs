@@ -25075,6 +25075,20 @@ impl<'a> FunctionLowering<'a> {
             .expect("the checker selected the base constructor");
         let params = self.checked.classes[base as usize].constructors[index].clone();
 
+        // The compiler writes these classes: their constructor only keeps the
+        // reason, and has no body to call.
+        if self.is_native_failure_class(base) {
+            let value = self.lower_args_for_params(call, &params)[0];
+            let object = self.emit(InstKind::Load(this_slot), this_ty, span);
+            let store = InstKind::StoreField {
+                object,
+                index: 0,
+                value,
+            };
+            self.emit_effect(store, span);
+            return Some(self.emit(InstKind::ConstBool(false), IrType::Boolean, span));
+        }
+
         let receiver = self.emit(InstKind::Load(this_slot), this_ty, span);
         let mut args = vec![receiver];
         args.extend(self.lower_args_for_params(call, &params));
@@ -26749,6 +26763,21 @@ impl<'a> FunctionLowering<'a> {
         true
     }
 
+    /// Whether the text of an error of this type is its `message()`: it has
+    /// one, and no text of its own.
+    fn says_its_message(&self, ty: IrType) -> bool {
+        let has = |name: &str| match ty {
+            IrType::Object(id) => (self.checked.classes.get(id as usize))
+                .and_then(|class| class.method(name))
+                .is_some_and(|method| method.params.is_empty()),
+            IrType::Contract(id) => (self.checked.contracts.get(id as usize))
+                .and_then(|contract| contract.method(name))
+                .is_some_and(|method| method.params.is_empty()),
+            _ => false,
+        };
+        has("message") && !has("to_string")
+    }
+
     /// What the failed `Result` in `held` raises: its error when that is a
     /// `Throwable`, and a `NativeError` with its text when it is not.
     fn result_exception(&mut self, held: SlotId, enum_id: u32, error: Type, span: Span) -> Operand {
@@ -26777,7 +26806,18 @@ impl<'a> FunctionLowering<'a> {
                 .expect("Result statement propagation uses the Throwable hierarchy")
                 .native_error;
             let message = if let Some(error_value) = error_value {
-                self.lower_to_string(error_value, error_ty, span)
+                if self.says_its_message(error_ty) {
+                    let slot = self.spill(error_value, error_ty, span);
+                    let name = "<error>";
+                    self.scopes.push(HashMap::from([(name.to_string(), slot)]));
+                    // No checker table has an entry for this place.
+                    let call = Self::method_call(name, "message", Span::empty(0));
+                    let message = self.lower_expr(&call);
+                    self.scopes.pop();
+                    message
+                } else {
+                    self.lower_to_string(error_value, error_ty, span)
+                }
             } else {
                 self.const_string("Result failed", span)
             };
@@ -28762,7 +28802,15 @@ impl<'a> FunctionLowering<'a> {
             unreachable!("checked by is_native_to_string_call")
         };
         let receiver = self.lower_render_operand(&field.object, span);
-        Some(self.lower_to_string_expr(&field.object, receiver, span))
+        // A character is its own text: without a copy, a change to the text
+        // would change the character.
+        let is_char = self.type_of_operand(receiver) == IrType::Char;
+        let text = self.lower_to_string_expr(&field.object, receiver, span);
+        Some(if is_char {
+            self.copy_text(text, span)
+        } else {
+            text
+        })
     }
 
     /// The operand a `to_string` render reads — `null` has no `IrType` and
@@ -44729,6 +44777,17 @@ impl<'a> FunctionLowering<'a> {
                 }
             })
             .collect();
+        // Alone, a text or a character would be the value itself, and a change
+        // to one would reach the other.
+        if let ([ast::InterpolatedPart::Expr(inner)], [Some(text)]) =
+            (&expr.parts[..], &lowered[..])
+            && matches!(
+                self.type_of(inner, inner.span()),
+                IrType::String | IrType::Char
+            )
+        {
+            return self.copy_text(*text, span);
+        }
         let pieces = expr
             .parts
             .iter()
@@ -44743,6 +44802,15 @@ impl<'a> FunctionLowering<'a> {
             .collect();
 
         self.concat_pieces(pieces, span)
+    }
+
+    /// A new `String` with the content of `text`.
+    fn copy_text(&mut self, text: Operand, span: Span) -> Operand {
+        let copy = InstKind::Call {
+            callee: "zirk_str_clone".to_string(),
+            args: vec![text],
+        };
+        self.emit(copy, IrType::String, span)
     }
 
     /// One `String` holding `pieces` in order.
