@@ -10383,15 +10383,57 @@ impl<'a> FunctionLowering<'a> {
     fn lower_block(&mut self, block: &ast::Block) {
         self.scopes.push(HashMap::new());
         self.watch_scopes.push(Vec::new());
+        let frames = self.try_stack.len();
         for stmt in &block.statements {
             self.lower_stmt(stmt);
+            self.close_with_block(stmt);
         }
+        self.leave_closed_by_block(frames);
         if !self.is_terminated(self.current) {
             let depth = self.watch_scopes.len().saturating_sub(1);
             self.close_watch_scopes_from(depth, block.span);
         }
         self.watch_scopes.pop();
         self.scopes.pop();
+    }
+
+    /// Makes every way out of the block that `statement` is in close the
+    /// resource that it declares, when nothing else does.
+    fn close_with_block(&mut self, statement: &ast::Stmt) {
+        if let ast::Stmt::Let(s) = statement
+            && let ast::Pattern::Binding(name) = &s.pattern
+            && self.checked.closed_by_block.contains_key(&name.span)
+        {
+            self.push_finally(Self::resource_close_block(&name.name, name.span));
+        }
+    }
+
+    /// Opens a frame that runs `finally` on every way out.
+    fn push_finally(&mut self, finally: ast::Block) {
+        let pushed_at = self.new_scope_seq();
+        self.try_stack.push(TryFrame {
+            catches: Vec::new(),
+            finally: Some(finally),
+            names: self.scopes.clone(),
+            watch_scope_depth: self.watch_scopes.len(),
+            releases_shutdown: false,
+            closes: None,
+            leaves_iterator: None,
+            pushed_at,
+        });
+    }
+
+    /// Ends the frames of [`Self::close_with_block`] above the first `frames`,
+    /// and closes what they hold when the block reaches its end.
+    fn leave_closed_by_block(&mut self, frames: usize) {
+        while self.try_stack.len() > frames {
+            let frame = self.try_stack.pop();
+            if !self.is_terminated(self.current)
+                && let Some(frame) = frame
+            {
+                self.lower_finally_block(&frame.finally);
+            }
+        }
     }
 
     /// Closes subscriptions from the selected lexical scope on this control
@@ -23446,22 +23488,15 @@ impl<'a> FunctionLowering<'a> {
             // closes it on a propagating exception — this only has to build
             // the frame and run it once more on the fall-through path,
             // exactly as `lower_try` does for a real `finally`.
-            let resource_finally = expr.with_binding.as_ref().and_then(|binding| {
-                Self::pattern_binds(&arm.pattern, &binding.name)
-                    .then(|| Self::resource_close_block(&binding.name, arm.span))
-            });
-            if let Some(finally) = &resource_finally {
-                let pushed_at = self.new_scope_seq();
-                self.try_stack.push(TryFrame {
-                    catches: Vec::new(),
-                    finally: Some(finally.clone()),
-                    names: self.scopes.clone(),
-                    watch_scope_depth: self.watch_scopes.len(),
-                    releases_shutdown: false,
-                    closes: None,
-                    leaves_iterator: None,
-                    pushed_at,
+            let resource_finally = (expr.with_binding.as_ref())
+                .filter(|binding| Self::pattern_binds(&arm.pattern, &binding.name))
+                .map(|binding| Self::resource_close_block(&binding.name, arm.span))
+                .or_else(|| {
+                    let name = self.closed_by_arm(&arm.pattern)?;
+                    Some(Self::resource_close_block(&name.name, name.span))
                 });
+            if let Some(finally) = &resource_finally {
+                self.push_finally(finally.clone());
             }
 
             let value = match &arm.body {
@@ -23524,6 +23559,19 @@ impl<'a> FunctionLowering<'a> {
             // keeps the signature of `lower_expr` total.
             None => self.emit(InstKind::ConstInt(0), IrType::Int(IntWidth::I32), span),
         }
+    }
+
+    /// The resource that an arm receives and nothing else closes.
+    fn closed_by_arm<'e>(&self, pattern: &'e ast::Pattern) -> Option<&'e ast::Ident> {
+        let ast::Pattern::Variant(variant) = pattern else {
+            return None;
+        };
+        variant.bindings.iter().find_map(|part| match part {
+            ast::Pattern::Binding(name) => {
+                (self.checked.closed_by_block.contains_key(&name.span)).then_some(name)
+            }
+            _ => None,
+        })
     }
 
     /// The enum object a variant arm destructures, with its module layout id
@@ -27050,10 +27098,14 @@ impl<'a> FunctionLowering<'a> {
     /// `self.scopes` — no checker-side table is consulted, since none was
     /// built for this synthetic node.
     fn resource_close_call(name: &str, span: Span) -> ast::Expr {
+        Self::method_call(name, "close", span)
+    }
+
+    fn method_call(name: &str, method: &str, span: Span) -> ast::Expr {
         let object = ast::Expr::Path(ast::Ident::new(name.to_string(), span));
         let callee = ast::Expr::Field(ast::FieldExpr {
             object: Box::new(object),
-            name: ast::Ident::new("close".to_string(), span),
+            name: ast::Ident::new(method.to_string(), span),
             safe: false,
             access: ast::FieldAccess::Dot,
             span,
@@ -27555,9 +27607,74 @@ impl<'a> FunctionLowering<'a> {
     }
 
     fn lower_finally_block(&mut self, finally: &Option<ast::Block>) {
-        if let Some(block) = finally {
-            self.lower_block(block);
+        let Some(block) = finally else {
+            return;
+        };
+        match self.checked.closed_by_block.get(&block.span) {
+            Some(name) => self.close_unattended(name, block.span),
+            None => self.lower_block(block),
         }
+    }
+
+    /// Closes the resource `name`, which the program never closes. Nothing in
+    /// it can receive a failure, so that goes to standard error.
+    fn close_unattended(&mut self, name: &str, span: Span) {
+        self.scopes.push(HashMap::new());
+        let result = self.lower_expr(&Self::resource_close_call(name, span));
+        let result_ty = self.type_of_operand(result);
+        if let IrType::Enum(id) = result_ty {
+            let held = self.spill(result, result_ty, span);
+            let value = self.emit(InstKind::Load(held), result_ty, span);
+            let i32_ty = IrType::Int(IntWidth::I32);
+            let variant = self.emit(InstKind::Discriminant(value), i32_ty, span);
+            let ok = self.emit(InstKind::ConstInt(0), i32_ty, span);
+            let closed = self.emit(
+                InstKind::Binary {
+                    op: BinaryOp::Eq,
+                    left: variant,
+                    right: ok,
+                },
+                IrType::Boolean,
+                span,
+            );
+            let failed = self.new_block();
+            let done = self.new_block();
+            self.terminate(Terminator::Branch {
+                condition: closed,
+                then_block: done,
+                else_block: failed,
+            });
+
+            self.current = failed;
+            let layout = &self.module.enums[id as usize];
+            let index = layout.variants[1][0];
+            let error_ty = layout.fields[index as usize].ty;
+            let mut line = format!("`{name}` could not be closed");
+            let mut parts = Vec::new();
+            if matches!(error_ty, IrType::Object(_) | IrType::Contract(_)) {
+                let object = self.emit(InstKind::Load(held), result_ty, span);
+                let error = self.emit(InstKind::LoadField { object, index }, error_ty, span);
+                let slot = self.declare_slot("<close failure>", error_ty, span);
+                self.emit_effect(InstKind::Store(slot, error), span);
+                // No checker table has an entry for this place.
+                let nowhere = Span::empty(0);
+                let call = Self::method_call("<close failure>", "message", nowhere);
+                let message = self.lower_expr(&call);
+                let message = self.spill(message, IrType::String, span);
+                line.push_str(": ");
+                parts.push(self.report_text(&line, span));
+                parts.push(self.emit(InstKind::Load(message), IrType::String, span));
+            }
+            let text = if parts.is_empty() {
+                self.report_text(&line, span)
+            } else {
+                self.emit(InstKind::ConcatParts(parts), IrType::String, span)
+            };
+            self.emit_effect(InstKind::PrintlnStderr(text), span);
+            self.terminate(Terminator::Jump(done));
+            self.current = done;
+        }
+        self.scopes.pop();
     }
 
     /// The `finally` of a frame being left from somewhere inside it.
@@ -36776,30 +36893,10 @@ impl<'a> FunctionLowering<'a> {
         // constructor symbol exists for it, so allocation is its whole body.
         if self.checked.classes[id as usize].constructors.is_empty() {
             let mut object = self.emit(InstKind::Alloc(id), IrType::Object(id), span);
-            // A synthesized subclass constructor delegates to a written
-            // zero-argument base constructor.  An implicit base has no
-            // symbol; its defaults are handled by the allocation path below.
-            if let Some(base) = self.checked.classes[id as usize].base
-                && let Some(index) = self.checked.classes[base as usize]
-                    .constructors
-                    .iter()
-                    .position(|params| params.is_empty())
-            {
-                let name = self.module.objects[base as usize].name.clone();
-                let slot = self.spill(object, IrType::Object(id), span);
-                let argument = self.emit(InstKind::Load(slot), IrType::Object(id), span);
-                let call = self.emit(
-                    InstKind::Call {
-                        callee: constructor_symbol(&name, index),
-                        args: vec![argument],
-                    },
-                    IrType::Void,
-                    span,
-                );
-                self.lower_throws_check(call, IrType::Void, span);
-                object = self.emit(InstKind::Load(slot), IrType::Object(id), span);
-            }
-            let fields: Vec<(IrType, Option<ast::Expr>)> = self.module.objects[id as usize]
+            // The nearest base with a written constructor gives its own fields
+            // their values, and those of the classes that it extends.
+            let base = self.checked.base_with_constructor(id);
+            let fields: Vec<(u32, IrType, Option<ast::Expr>)> = self.module.objects[id as usize]
                 .fields
                 .iter()
                 .map(|field| field.ty)
@@ -36807,13 +36904,17 @@ impl<'a> FunctionLowering<'a> {
                     self.checked.classes[id as usize]
                         .fields
                         .iter()
-                        .filter(|field| !field.is_static)
-                        .map(|field| field.default.clone()),
+                        .filter(|field| !field.is_static),
                 )
+                .zip(0..)
+                .filter(|((_, field), _)| {
+                    base.is_none_or(|base| !self.checked.extends_or_is(base, field.owner))
+                })
+                .map(|((ty, field), index)| (index, ty, field.default.clone()))
                 .collect();
-            for (index, (ty, default)) in fields.into_iter().enumerate() {
+            for (index, ty, default) in fields {
                 let value = match default {
-                    Some(expr) => self.lower_declared_default(&expr, ty),
+                    Some(expr) => self.lower_field_default(&expr, ty, id),
                     None => match self.default_value(ty, span) {
                         Some(value) => value,
                         None => continue,
@@ -36822,11 +36923,38 @@ impl<'a> FunctionLowering<'a> {
                 self.emit_effect(
                     InstKind::StoreField {
                         object,
-                        index: index as u32,
+                        index,
                         value,
                     },
                     span,
                 );
+            }
+            // It runs last: it may call a method that reads those defaults.
+            if let Some(base) = base
+                && let Some((index, params)) = self.checked.classes[base as usize]
+                    .constructors
+                    .iter()
+                    .position(|params| zirk_sema::admits_arity(params, 0))
+                    .map(|index| {
+                        let params = &self.checked.classes[base as usize].constructors[index];
+                        (index, params.clone())
+                    })
+            {
+                let name = self.module.objects[base as usize].name.clone();
+                let slot = self.spill(object, IrType::Object(id), span);
+                let rest = self.lower_args_for_params(call, &params);
+                let mut args = vec![self.emit(InstKind::Load(slot), IrType::Object(id), span)];
+                args.extend(rest);
+                let call = self.emit(
+                    InstKind::Call {
+                        callee: constructor_symbol(&name, index),
+                        args,
+                    },
+                    IrType::Void,
+                    span,
+                );
+                self.lower_throws_check(call, IrType::Void, span);
+                object = self.emit(InstKind::Load(slot), IrType::Object(id), span);
             }
             return object;
         }
@@ -42578,11 +42706,13 @@ impl<'a> FunctionLowering<'a> {
             .split_last()
             .expect("a verified block used as a value is not empty");
 
+        let frames = self.try_stack.len();
         for stmt in rest {
             self.lower_stmt(stmt);
+            self.close_with_block(stmt);
         }
 
-        let value = match last {
+        let mut value = match last {
             ast::Stmt::Expr(e) => match wanted {
                 Some(ty) => self.lower_expr_as(&e.expr, ty),
                 None => self.lower_expr(&e.expr),
@@ -42595,6 +42725,17 @@ impl<'a> FunctionLowering<'a> {
             _ => unreachable!("a verified block used as a value ends in an expression"),
         };
 
+        if self.try_stack.len() > frames {
+            // Closing adds blocks, and a value does not cross them.
+            let ty = self.type_of_operand(value);
+            if self.is_terminated(self.current) || ty == IrType::Void {
+                self.leave_closed_by_block(frames);
+            } else {
+                let held = self.spill(value, ty, block.span);
+                self.leave_closed_by_block(frames);
+                value = self.emit(InstKind::Load(held), ty, block.span);
+            }
+        }
         self.scopes.pop();
         value
     }
@@ -44885,6 +45026,25 @@ impl<'a> FunctionLowering<'a> {
         let evaluating = std::mem::replace(&mut self.scopes, vec![HashMap::new()]);
         let value = self.lower_expr_as(default, ty);
         self.scopes = evaluating;
+        value
+    }
+
+    /// Lowers the default of a field of the class `id` outside its bodies. In
+    /// one of a generic class, `T` is what this instance gives it.
+    fn lower_field_default(&mut self, default: &ast::Expr, ty: IrType, id: u32) -> Operand {
+        let instance = id
+            .checked_sub(self.instance_base)
+            .and_then(|index| self.checked.generic_instances.get(index as usize));
+        let Some(instance) = instance else {
+            return self.lower_declared_default(default, ty);
+        };
+        let substitution = class_instance_substitution(self.checked, instance);
+        let outer = std::mem::replace(&mut self.type_substitution, substitution);
+        // The same default has another type in the next instance.
+        let outer_types = self.call_types.take();
+        let value = self.lower_declared_default(default, ty);
+        self.type_substitution = outer;
+        self.call_types.replace(outer_types);
         value
     }
 

@@ -70,7 +70,8 @@ zirk permissions approve build/shop
 `approve` reads from the file what the manifests name, without running the
 program, and asks once. It needs a terminal. The approval is for that path and
 that exact file, and relative paths start at the directory where you approved.
-A copy, or a file with one byte changed, is not approved.
+A copy, or a file with one byte changed, is not approved, and to approve it is to
+answer the whole question again.
 
 After `zirk build` writes the program again:
 
@@ -79,9 +80,12 @@ After `zirk build` writes the program again:
 | Nothing in the code | nothing: `zirk build` notes the new file |
 | A manifest names another resource | what the changed part names |
 | The code of a package | what is for that package |
-| The code of the application | what is for the application, and what it shares with its packages |
+| The code or the manifest of the application | what is for the application, and what it shares with its packages |
 
-`zirk permissions inspect`, `history` and `revoke` take the program too. A
+The question also lists what stays approved for the new file. `zirk permissions
+inspect`, `history` and `revoke` take the program too, and `revoke` also one
+that was deleted. A resource that the manifests stop naming is not allowed any
+more. A
 capability without a resource cannot be approved before it is used.
 
 ### On a server
@@ -109,7 +113,9 @@ ignored, everything is denied, and the log says why. It is for one program, and
 it has the hash of the application and of each package: a part with other code
 loses its permissions, and the log names it. Relative paths start at the
 directory where the program starts, and a link in a path counts only if it
-belongs to root.
+belongs to root. A `ConfigMap` or a `Secret` that Kubernetes mounts as a
+directory is made of links, so its file is ignored: put the file in the image,
+or mount it alone with `subPath`.
 
 Build, approve and export together for each version: the code of the application
 is part of what was approved.
@@ -118,10 +124,12 @@ is part of what was approved.
 
 `zirk run . --allow-all`, or `ZIRK_ALLOW_ALL=1` for a compiled program, allows
 all that the program and its packages ask for. It lasts for that process, saves
-nothing, and writes one line that says so. The variable is gone before any code
+nothing, and writes one line that says so. `zirk run` does not read the
+variable. The variable is gone before any code
 of the program runs, so a process that the program starts does not inherit it.
-The directory of the approvals, `/etc/zirk`, and the addresses that Zirk never
-connects to stay closed.
+The directory of the approvals, `/etc/zirk`, the addresses where a cloud
+machine gives its credentials (such as `169.254.169.254`), and private addresses behind a name
+stay closed.
 
 ### What it protects from
 

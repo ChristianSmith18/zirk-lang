@@ -282,3 +282,12 @@ fn a_program_that_needs_the_system_frameworks_is_linked_once() {
     assert_eq!(build("one"), 2, "the linker has to be asked the first time");
     assert_eq!(build("two"), 1);
 }
+
+#[test]
+fn what_follows_two_dashes_belongs_to_the_program() {
+    let project = Project::new("arguments");
+    for args in [&["run", "--", "90", "4"][..], &["run", "--", "--help"]] {
+        let output = output(&mut project.command(args));
+        assert_eq!(output, "one\n");
+    }
+}

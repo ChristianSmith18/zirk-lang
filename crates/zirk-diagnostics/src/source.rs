@@ -681,6 +681,21 @@ pub struct SourceMap {
     /// The manifest name of the project being built, whose own files are
     /// identified as `local`. Absent for a file outside any project.
     pub project_name: Option<String>,
+    /// The imports that name what the imported file does not offer. Only the
+    /// loader knows which file an import reads.
+    pub refused_imports: Vec<RefusedImport>,
+}
+
+/// A name that an `import` cannot bring in.
+#[derive(Debug, Clone)]
+pub struct RefusedImport {
+    /// The name, where the import writes it.
+    pub span: Span,
+    /// The file that the import reads.
+    pub target: FileId,
+    /// What the name is there and where it is declared, when it is there but
+    /// without `share`.
+    pub private: Option<(&'static str, Span)>,
 }
 
 impl SourceMap {

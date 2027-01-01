@@ -184,8 +184,10 @@ do not implement ordinary `Clone`; fallible `duplicate`, `split`, or equivalent
 type APIs create separately closable handles. Dependent resources cannot
 outlive parents. A non-cloneable resource stored in a container is extracted by
 an explicit moving operation such as `take`, not ordinary indexing.
-Provable leaks, duplicate close, escape, and use-after-transfer are compile
-errors; dynamic closed/transferred misuse raises typed runtime failure. Runtime
+A resource that the program provably never closes and gives to nobody is a
+compile-time warning, and the block that declares it closes it on every way out.
+A failure of that close is written to standard error.
+Duplicate close, escape, and use-after-transfer are compile errors; dynamic closed/transferred misuse raises typed runtime failure. Runtime
 leak reporting is defense, never successful cleanup.
 
 Crossing a task, channel, or thread boundary also requires the compiler-derived
