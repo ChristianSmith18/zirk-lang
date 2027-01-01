@@ -47,9 +47,9 @@ Zirk permission request
   Project: shop
   Requested by: shop (application)
     environment.read: PORT
-      also for the package shop -> zirkles
+      also for the package zirkles
     network.listen: 127.0.0.1:8080
-      also for the package shop -> zirkles
+      also for the package zirkles
     secrets.read: DATABASE_URL
 Allow these 3 exact operations? [y/N]
 ```

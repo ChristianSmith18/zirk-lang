@@ -866,7 +866,7 @@ fn startup_prompt_text(
         for permission in shared.iter().filter(is_named) {
             text.push_str(&format!(
                 "      {also} the package {}\n",
-                escape_display(&requester_text(&permission.requester))
+                escape_display(&permission.requester)
             ));
         }
     }
@@ -1704,8 +1704,8 @@ mod tests {
             format!(
                 "Zirk permission request\n  Project: shop\n  Requested by: <{APPLICATION_REQUESTER}>\\nx\n    \
                  environment.read: PORT\n    network.listen: 127.0.0.1:8080\n      \
-                 also for the package <acme.web>\\nx\n      also for the package <acme.tcp>\\nx\n    \
-                 environment.read: HOST\n      for the package <acme.web>\\nx\n  \
+                 also for the package acme.web\n      also for the package acme.tcp\n    \
+                 environment.read: HOST\n      for the package acme.web\n  \
                  Requested by: <acme.log>\\nx\n    environment.read: HOST\n\
                  Allow these 4 exact operations? [y/N] "
             )

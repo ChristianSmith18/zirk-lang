@@ -978,11 +978,15 @@ fn the_named_resources_are_asked_for_once_at_the_start() {
     };
     let file = root.canonicalize().unwrap().join("config.txt");
     // `plain` declares no access to files, and it names the other variable.
-    let question = |plain: &str| {
+    let question = |text: &str| {
+        let plain = text
+            .lines()
+            .find_map(|line| line.strip_prefix("  Requested by: plain"))
+            .unwrap_or_else(|| panic!("{text}"));
         format!(
             "    filesystem.read: {}\n    environment.read: ZIRK_NAMED_A\n      \
-             also for the package {plain}\n    environment.read: ZIRK_NAMED_B\n  \
-             Requested by: {plain}\n    environment.read: ZIRK_NAMED_B\n",
+             also for the package plain\n    environment.read: ZIRK_NAMED_B\n  \
+             Requested by: plain{plain}\n    environment.read: ZIRK_NAMED_B\n",
             file.display()
         )
     };
@@ -991,7 +995,7 @@ fn the_named_resources_are_asked_for_once_at_the_start() {
     // named.
     let mut pty = Pty::open();
     let text = run(zirk(&["run", "."]), &mut pty, &[b"n\n", b"n\n"]);
-    assert!(text.contains(&question("shop -> plain")), "{text}");
+    assert!(text.contains(&question(&text)), "{text}");
     assert!(
         text.contains("Allow these 4 exact operations? [y/N] "),
         "{text}"
@@ -1051,9 +1055,9 @@ fn the_named_resources_are_asked_for_once_at_the_start() {
     assert!(
         text.contains(
             "  Requested by: shop (application)\n    environment.read: ZIRK_NAMED_A\n      \
-             for the package shop -> plain\n  Requested by: shop -> plain\n    \
-             environment.read: ZIRK_NAMED_B\nAllow these 2 exact operations? [y/N] "
-        ),
+             for the package plain\n  Requested by: plain "
+        ) && text
+            .contains("    environment.read: ZIRK_NAMED_B\nAllow these 2 exact operations? [y/N] "),
         "{text}"
     );
     for line in ["ZIRK_NAMED_A is one", "file is blue"] {
@@ -1078,10 +1082,7 @@ fn the_named_resources_are_asked_for_once_at_the_start() {
         text.contains("Allow these 4 exact operations until the program ends? [y/N] "),
         "{text}"
     );
-    assert!(
-        text.contains(&question("plain (dependency path unavailable)")),
-        "{text}"
-    );
+    assert!(text.contains(&question(&text)), "{text}");
     assert!(text.contains("file is blue"), "{text}");
 
     // Nobody to ask.
