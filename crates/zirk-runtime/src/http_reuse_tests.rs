@@ -64,6 +64,7 @@ fn serve_with<T: Send + 'static>(
                         budget,
                         phase: updates,
                         streams: Arc::new(tokio::sync::Semaphore::new(256)),
+                        bodies: crate::http_body_memory::BodyMemory::new(&ServerLimits::default()),
                     },
                     move |request: HttpRequestValues| {
                         calls
@@ -199,6 +200,7 @@ fn requests_that_follow_closely_share_a_task_and_nothing_else() {
                         budget,
                         phase: updates,
                         streams: Arc::new(tokio::sync::Semaphore::new(256)),
+                        bodies: crate::http_body_memory::BodyMemory::new(&ServerLimits::default()),
                     },
                     move |_: HttpRequestValues| {
                         let task = crate::executor::current_task();
@@ -491,6 +493,7 @@ fn outlasts_a_second_of_pieces(size: usize) -> bool {
             budget: Budget::new(u64::MAX),
             phase,
             streams: Arc::new(tokio::sync::Semaphore::new(256)),
+            bodies: crate::http_body_memory::BodyMemory::new(&ServerLimits::default()),
         };
         let connection = KeptConnection::new(reuse, BOUND, BOUND, Duration::from_millis(300));
         let pieces = async {

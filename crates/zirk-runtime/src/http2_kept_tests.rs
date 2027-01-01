@@ -486,3 +486,75 @@ fn tells_the_protocols_apart_whatever_the_pieces() {
     });
     assert!(served.is_ok());
 }
+
+/// Sends `bytes` over a connection of its own and returns the status.
+async fn send_body(address: SocketAddr, http2: bool, bytes: usize) -> u16 {
+    if http2 {
+        let (client, _connection) = connect(address).await;
+        let mut client = client.ready().await.unwrap();
+        let request = Request::post("http://localhost/upload").body(()).unwrap();
+        let (response, mut body) = client.send_request(request, false).unwrap();
+        let mut left = bytes;
+        while left > 0 {
+            body.reserve_capacity(left);
+            let room = std::future::poll_fn(|context| body.poll_capacity(context)).await;
+            let size = room.unwrap().unwrap().min(left);
+            left -= size;
+            body.send_data(vec![b'x'; size].into(), left == 0).unwrap();
+        }
+        return response.await.unwrap().status().as_u16();
+    }
+    let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+    let head =
+        format!("POST /upload HTTP/1.1\r\nhost: localhost\r\ncontent-length: {bytes}\r\n\r\n");
+    stream.write_all(head.as_bytes()).await.unwrap();
+    stream.write_all(&vec![b'x'; bytes]).await.unwrap();
+    let mut status = [0; 12];
+    stream.read_exact(&mut status).await.unwrap();
+    String::from_utf8_lossy(&status[9..]).parse().unwrap()
+}
+
+/// The bodies of all the connections share the memory of the server: here,
+/// only one of the large ones fits.
+#[test]
+fn large_bodies_wait_for_each_other_and_small_ones_do_not() {
+    const LARGE: usize = 1024 * 1024;
+    for http2 in [false, true] {
+        let running = Arc::new(AtomicUsize::new(0));
+        let most = Arc::new(AtomicUsize::new(0));
+        let small = Arc::new(AtomicUsize::new(0));
+        let (seen, small_seen) = (Arc::clone(&most), Arc::clone(&small));
+        let handler = move |request: HttpRequestValues| {
+            if request.body.len() < LARGE {
+                small.fetch_add(1, Ordering::SeqCst);
+                crate::executor::sleep(20_000_000);
+                return echo(request);
+            }
+            most.fetch_max(running.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+            crate::executor::sleep(20_000_000);
+            running.fetch_sub(1, Ordering::SeqCst);
+            echo(request)
+        };
+        let bounds = Limits {
+            max_connections: 32,
+            server: ServerLimits {
+                body_bytes: LARGE,
+                body_memory: LARGE,
+                ..ServerLimits::default()
+            },
+            ..limits()
+        };
+        let (served, ()) = serve(bounds, handler, async move |address, _| {
+            let sent: Vec<_> = (0..12)
+                .map(|index| if index % 2 == 0 { LARGE } else { 1_000 })
+                .map(|bytes| tokio::spawn(send_body(address, http2, bytes)))
+                .collect();
+            for answer in sent {
+                assert_eq!(answer.await.unwrap(), 200);
+            }
+        });
+        assert_eq!(served.unwrap(), 12);
+        assert_eq!(seen.load(Ordering::SeqCst), 1);
+        assert_eq!(small_seen.load(Ordering::SeqCst), 6);
+    }
+}
