@@ -39108,7 +39108,10 @@ impl<'a> FunctionLowering<'a> {
                     span,
                 ));
             }
-            return if matches!(name, "value" | "code") || is_http_status_class_property(name) {
+            return if name == "value" && self.checked.enums[enum_id as usize].has_text_values() {
+                let text = variant.text_value().to_owned();
+                Some(self.const_string(&text, span))
+            } else if matches!(name, "value" | "code") || is_http_status_class_property(name) {
                 let code = match variant.mapping {
                     Some(zirk_sema::VariantMapping::Int(value)) => value as i128,
                     _ => discriminant as i128,
@@ -39152,9 +39155,7 @@ impl<'a> FunctionLowering<'a> {
                     && !self.checked.enums[enum_id as usize]
                         .variants
                         .iter()
-                        .any(|variant| {
-                            matches!(variant.mapping, Some(zirk_sema::VariantMapping::Int(_)))
-                        })
+                        .any(|variant| variant.mapping.is_some())
                 {
                     return Some(receiver);
                 }
@@ -39162,9 +39163,11 @@ impl<'a> FunctionLowering<'a> {
             }
             _ => unreachable!("an enum value lowers to IrType::Enum or its Int32 discriminant"),
         };
+        let text_value = name == "value" && self.checked.enums[enum_id as usize].has_text_values();
+        let is_number = matches!(name, "value" | "code") && !text_value;
         let result_ty = if is_http_status_class_property(name) || is_http_method_property(name) {
             IrType::Boolean
-        } else if matches!(name, "value" | "code") {
+        } else if is_number {
             IrType::Int(IntWidth::I32)
         } else {
             IrType::String
@@ -39211,7 +39214,9 @@ impl<'a> FunctionLowering<'a> {
                     IrType::Boolean,
                     span,
                 )
-            } else if matches!(name, "value" | "code") || is_http_status_class_property(name) {
+            } else if text_value {
+                self.const_string(variant.text_value(), span)
+            } else if is_number || is_http_status_class_property(name) {
                 match variant.mapping {
                     Some(zirk_sema::VariantMapping::Int(value)) => self.emit(
                         InstKind::ConstInt(value as i128),
@@ -39264,7 +39269,7 @@ impl<'a> FunctionLowering<'a> {
             current = next;
         }
         self.current = current;
-        let fallback = if matches!(name, "value" | "code") {
+        let fallback = if is_number {
             self.emit(InstKind::ConstInt(0), IrType::Int(IntWidth::I32), span)
         } else if is_http_status_class_property(name) || is_http_method_property(name) {
             self.emit(InstKind::ConstBool(false), IrType::Boolean, span)
@@ -39274,17 +39279,7 @@ impl<'a> FunctionLowering<'a> {
         self.emit_effect(InstKind::Store(result, fallback), span);
         self.terminate(Terminator::Jump(continue_block));
         self.current = continue_block;
-        Some(self.emit(
-            InstKind::Load(result),
-            if matches!(name, "value" | "code") {
-                IrType::Int(IntWidth::I32)
-            } else if is_http_status_class_property(name) || is_http_method_property(name) {
-                IrType::Boolean
-            } else {
-                IrType::String
-            },
-            span,
-        ))
+        Some(self.emit(InstKind::Load(result), result_ty, span))
     }
 
     fn lower_http_status_class(&mut self, code: Operand, property: &str, span: Span) -> Operand {
@@ -39791,16 +39786,19 @@ impl<'a> FunctionLowering<'a> {
             return IrType::Int(IntWidth::I32);
         }
         if matches!(expr.name.name.as_str(), "name" | "value" | "to_string")
-            && self
-                .checked
-                .expr_types
-                .get(&expr.object.span())
-                .is_some_and(|ty| matches!(ty.base, Base::Enum(_) | Base::EnumInstance(_)))
+            && let Some(ty) = self.checked.expr_types.get(&expr.object.span())
+            && let Base::Enum(id) | Base::EnumInstance(id) = ty.base
         {
-            return match expr.name.name.as_str() {
-                "name" | "to_string" => IrType::String,
-                "value" => IrType::Int(IntWidth::I32),
-                _ => unreachable!(),
+            let id = match ty.base {
+                Base::EnumInstance(_) => self.checked.enum_instances[id as usize].enum_id,
+                _ => id,
+            };
+            return if expr.name.name == "value"
+                && !self.checked.enums[id as usize].has_text_values()
+            {
+                IrType::Int(IntWidth::I32)
+            } else {
+                IrType::String
             };
         }
 
