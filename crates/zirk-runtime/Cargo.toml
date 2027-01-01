@@ -66,6 +66,11 @@ notify.workspace = true
 [target.'cfg(any(all(target_arch = "x86_64", any(target_os = "linux", target_os = "macos", target_os = "windows")), all(target_arch = "aarch64", any(target_os = "linux", target_os = "macos"))))'.dependencies]
 corosensei = "0.3"
 
+# The allocator of musl has one lock for every thread, and a server with many
+# connections answers half as much with it.
+[target.'cfg(target_env = "musl")'.dependencies]
+mimalloc = { version = "0.1.52", default-features = false }
+
 [target.'cfg(unix)'.dependencies]
 resolv-conf.workspace = true
 

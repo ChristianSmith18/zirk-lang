@@ -51,6 +51,7 @@ pub mod locale;
 pub mod network_policy;
 pub mod permission_grant;
 pub mod platform;
+pub mod program_permissions;
 pub mod provider_scope;
 pub mod range;
 pub mod regex;
