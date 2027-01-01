@@ -160,6 +160,8 @@ Commands and permissions:
   about 20% faster when the values are in no order and few repeat.
 - Loops over arrays and lists, integer arithmetic, and field access compile to
   much shorter machine code, with overflow and index checks in place.
+- `zirk check` and `zirk build` check only the part of the standard library
+  that a program uses, instead of the whole module it imports from.
 
 ### Type algebra and narrowing
 

@@ -43,6 +43,7 @@ mod registry_http;
 #[cfg(all(feature = "backend", unix))]
 mod replace;
 pub mod scaffold;
+mod used_library;
 pub mod zpkg;
 
 #[cfg(all(feature = "backend", unix))]

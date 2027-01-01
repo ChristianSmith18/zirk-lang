@@ -551,6 +551,22 @@ requires { network.listen; }
         server.session.interrupt();
     }
 
+    /// A program has only what it uses of the library, and can use more later.
+    #[test]
+    fn a_server_can_use_more_of_the_library() {
+        let mut server = Server::start("library");
+        assert_eq!(server.count("hello ", ".label"), 1);
+        let stringify = "try { return JSON.stringify([count]); } \
+                         catch Throwable(error) { return error.message(); }";
+        let program = Server::program(server.address, stringify, LABEL);
+        server
+            .session
+            .write(&format!("import {{ JSON }} from std.json;\n{program}"));
+        server.session.wait_for("listening");
+        assert_eq!(server.count("[", "]label"), 1);
+        server.session.interrupt();
+    }
+
     /// What ran before the server answered would not run again.
     #[test]
     fn a_server_starts_again_when_its_start_changes() {

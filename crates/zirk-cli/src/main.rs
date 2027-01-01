@@ -825,7 +825,7 @@ fn check(args: &[String]) -> i32 {
         // reports what the checker managed to resolve.
         frontend::run_frontend_lenient(&path, &mut sink)
     } else {
-        frontend::run_frontend(&path, &mut sink)
+        frontend::run_frontend_to_build(&path, &|_, _| {}, &mut sink)
     };
 
     if !sink.is_empty() {
