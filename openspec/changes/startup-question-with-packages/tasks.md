@@ -12,4 +12,4 @@
 ## 2. Close
 
 - [x] 2.1 Document it in the handbook, with what belongs in `secrets.read`.
-- [ ] 2.2 Run the full suite and `openspec validate --strict`.
+- [x] 2.2 Run the full suite and `openspec validate --strict`.
