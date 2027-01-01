@@ -27,6 +27,17 @@ pub(super) enum Exit {
     Jumps,
 }
 
+/// How a loop is left without a `break`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Turns {
+    /// Before any turn, or after one.
+    Any,
+    /// After a turn.
+    AtLeastOne,
+    /// It is not.
+    Endless,
+}
+
 /// A `wait()` or a `transfer` written inside a loop.
 #[derive(Clone)]
 struct Consumed {
@@ -45,6 +56,8 @@ pub(super) struct LoopFrame {
     continues: Vec<FlowState>,
     /// What was moved on the `break`s and `continue`s that a join left out.
     left_moves: Vec<MoveSnapshot>,
+    /// The same for every `break`.
+    break_moves: Vec<MoveSnapshot>,
     /// What had been moved where another turn follows.
     turn_moves: Vec<MoveSnapshot>,
     /// What the body consumes.
@@ -125,6 +138,7 @@ impl Checker<'_> {
     pub(super) fn check_turns<R>(
         &mut self,
         span: Span,
+        turns: Turns,
         mut turn: impl FnMut(&mut Self) -> R,
     ) -> (R, Vec<FlowState>) {
         let mut header = self.flow_state.checkpoint();
@@ -180,6 +194,17 @@ impl Checker<'_> {
         let mut moves = vec![self.scopes.move_snapshot()];
         moves.extend(frame.left_moves);
         self.scopes.join_moves(&moves);
+        let mut ends = frame.break_moves;
+        match turns {
+            Turns::Any => ends.push(entry),
+            Turns::AtLeastOne => ends.extend(frame.turn_moves),
+            Turns::Endless => {}
+        }
+        // Nothing follows a loop without an end.
+        if ends.is_empty() {
+            ends.extend(moves);
+        }
+        self.scopes.join_values(&ends);
 
         // The ways out of the loop carry what was written to the loops
         // around it. A loop may run no turn at all.
@@ -271,6 +296,9 @@ impl Checker<'_> {
                 frame.turn_moves.push(moves);
             }
         }
+        // The step, or the next turn, follows every one of them.
+        let ends = &self.loops.last().expect("checked above").turn_moves;
+        self.scopes.join_values(ends);
         let back_edge = (!edges.is_empty()).then(|| self.join_written(&edges, span));
         // What holds there is what holds on each of those paths.
         let frame = self.loops.last().expect("checked above");
@@ -308,6 +336,7 @@ impl Checker<'_> {
         if let Some(frame) = self.loops.last_mut() {
             if leaves_loop {
                 frame.breaks.push(state);
+                frame.break_moves.push(moves);
             } else {
                 frame.continues.push(state);
                 frame.turn_moves.push(moves);
