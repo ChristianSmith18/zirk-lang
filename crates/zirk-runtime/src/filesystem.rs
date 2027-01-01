@@ -3873,7 +3873,10 @@ pub(crate) fn declared_path(path: &str) -> Option<String> {
 }
 
 /// Like [`declared_path`], with the directory where a relative path starts.
-pub(crate) fn declared_path_from(directory: Option<&Path>, path: &str) -> Option<String> {
+pub(crate) fn declared_path_from(
+    directory: Option<&std::path::Path>,
+    path: &str,
+) -> Option<String> {
     let mut path = host_path(path).ok()?;
     if path.is_relative()
         && let Some(directory) = directory

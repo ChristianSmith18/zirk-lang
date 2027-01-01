@@ -1321,7 +1321,7 @@ fn what_runs_as_the_application_is_in_its_hash() {
         (
             tool.join(".zkinit"),
             "project { name: \"tool\"; version: \"0.1.0\"; type: package; \
-             entry: \"src/inner/package.zrk\"; }\n",
+             root: \"src/inner/package.zrk\"; }\n",
         ),
         (
             tool.join("src/inner/package.zrk"),
@@ -1350,8 +1350,8 @@ fn what_runs_as_the_application_is_in_its_hash() {
         let (_, parts) = list.split_once("\"parts\"").unwrap();
         let (local, tool) = parts.split_once("\"tool\"").unwrap();
         let hash = |part: &str| {
-            let (_, hash) = part.split_once("sha256:").unwrap();
-            hash[..64].to_owned()
+            let (_, hash) = part.split_once("\"hash\":\"").unwrap();
+            hash.split_once('"').unwrap().0.to_owned()
         };
         (hash(local), hash(tool))
     };
@@ -1360,4 +1360,32 @@ fn what_runs_as_the_application_is_in_its_hash() {
     let after = parts();
     assert_ne!(before.0, after.0, "the application");
     assert_ne!(before.1, after.1, "the package");
+}
+
+/// `zirk permissions diff . | head -1` ends without a word when `head` does.
+#[test]
+fn a_closed_reader_ends_the_commands_that_write_permissions() {
+    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("streams_closed_reader");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(
+        root.join(".zkinit"),
+        "project { name: \"closed\"; version: \"0.1.0\"; type: application; }\n\
+         requires { environment.read: \"ZIRK_NAMED_A\"; }\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("src/main.zrk"), "fn main(): Void {}\n").unwrap();
+    for command in ["inspect", "diff", "history"] {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let output = Command::new(env!("CARGO_BIN_EXE_zirk"))
+            .args(["permissions", command, "."])
+            .current_dir(&root)
+            .env("HOME", root.join("home"))
+            .stdout(writer)
+            .output()
+            .unwrap();
+        let errors = String::from_utf8_lossy(&output.stderr);
+        assert!(errors.is_empty(), "{command}: {errors}");
+    }
 }

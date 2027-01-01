@@ -384,7 +384,7 @@ fn finish(
     }
     // A program that changes while it runs is never approved as a file, and its
     // start must not change with its code.
-    let hashed = (product != Product::Objects).then_some((inputs.as_slice(), sources));
+    let hashed = (product != Product::Objects).then_some((inputs.as_slice(), &*sources));
     let list = declared_permissions(module_roots, project.as_ref(), hashed);
     let encoded = list.and_then(|list| {
         let encoded = list.as_ref().map(crate::program_approvals::embedded);

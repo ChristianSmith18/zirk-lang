@@ -38,6 +38,16 @@ fn main() {
     std::process::exit(zirk_cli::on_compiler_stack(|| dispatch(&args)));
 }
 
+/// A command that only writes text ends, as any other tool does, when whoever
+/// reads it stops reading, as `head` does.
+fn end_with_the_reader() {
+    #[cfg(unix)]
+    // SAFETY: it gives the signal the action that every process starts with.
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
+}
+
 fn dispatch(args: &[String]) -> i32 {
     if let Some((command, rest)) = args.split_first()
         // `zirk watch` says more about itself.
@@ -47,6 +57,9 @@ fn dispatch(args: &[String]) -> i32 {
     {
         print!("{help}");
         return 0;
+    }
+    if let Some("permissions" | "info" | "api") = args.first().map(String::as_str) {
+        end_with_the_reader();
     }
     match args.first().map(String::as_str) {
         Some("check") => check(&args[1..]),
