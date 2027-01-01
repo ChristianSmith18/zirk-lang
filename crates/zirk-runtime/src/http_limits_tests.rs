@@ -258,6 +258,51 @@ fn a_peer_that_expects_100_continue_is_refused_before_it_sends_the_body() {
     assert_eq!((status(&response), seen.len()), ("413", 0), "{response}");
 }
 
+#[test]
+fn a_handler_that_asks_for_them_answers_the_refused_bodies() {
+    let limits = ServerLimits {
+        body_bytes: 1024,
+        multipart_parts: 2,
+        forward_refusals: true,
+        ..limits()
+    };
+    let waiting =
+        b"POST / HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\nContent-Length: 1025\r\n\r\n";
+    let coded = post("Content-Encoding: gzip\r\n", &gzip(&[b'a'; 1025]));
+    for (request, reason) in [
+        (post("", &[b'a'; 1025]), "Request body too large"),
+        (
+            post("", &vec![b'a'; 20 * 1024 * 1024]),
+            "Request body too large",
+        ),
+        (waiting.to_vec(), "Request body too large"),
+        (coded, "Request body too large"),
+        (multipart(3), "Too many multipart parts"),
+    ] {
+        let seen = Arc::new(Mutex::new(None));
+        let report = Arc::clone(&seen);
+        let (_, response) = serve(
+            false,
+            limits,
+            move |request| {
+                *report.lock().unwrap() = Some((request.refusal, request.body.len()));
+                simple_response(422, b"refused here")
+            },
+            move |address| exchange(address, &request),
+        );
+        assert_eq!(seen.lock().unwrap().take(), Some((Some(reason), 0)));
+        // The rest of a body over the fixed bound is not read, so the peer can
+        // lose the answer. In every other case it arrives, and nothing follows.
+        if !response.is_empty() {
+            assert_eq!(status(&response), "422", "{response}");
+            assert!(response.contains("connection: close"), "{response}");
+        }
+    }
+    // What is not about the body keeps the answer of the server.
+    let (response, seen) = answer(limits, post("Content-Encoding: gzip\r\n", b"not gzip"));
+    assert_eq!((status(&response), seen.len()), ("400", 0), "{response}");
+}
+
 fn gzip(body: &[u8]) -> Vec<u8> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .build()

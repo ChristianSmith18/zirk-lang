@@ -13863,6 +13863,7 @@ mod tests {
                 body_bytes: value,
                 multipart_parts: value,
                 handler_timeout_ms: value,
+                forward_refusals: value,
             },
             InstKind::HttpServerWebSocketServeHttp3Once {
                 endpoint: value,

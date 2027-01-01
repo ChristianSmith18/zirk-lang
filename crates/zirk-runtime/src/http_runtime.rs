@@ -68,6 +68,10 @@ pub enum HttpRuntimeError {
     HeadersTooLarge,
     /// A served multipart body has more parts than allowed.
     TooManyParts,
+    /// The certificate or the private key of a server cannot be used.
+    InvalidServerIdentity,
+    /// The private key is not the one of the certificate.
+    KeyMismatch,
     BodyConsumed,
     InvalidText,
     InvalidJson,
@@ -83,6 +87,8 @@ impl From<NetworkTransportError> for HttpRuntimeError {
             }
             NetworkTransportError::Timeout => Self::Timeout,
             NetworkTransportError::Cancelled => Self::Cancelled,
+            NetworkTransportError::InvalidServerIdentity => Self::InvalidServerIdentity,
+            NetworkTransportError::KeyMismatch => Self::KeyMismatch,
             _ => Self::Transport,
         }
     }
@@ -7371,6 +7377,8 @@ where
                 },
                 Err(error) => return Ok(to_hyper_response(rejection(error))),
             };
+            // What is left of a refused body is not the next request.
+            let refused = request.refusal.is_some();
             let (response_tx, response_rx) = tokio::sync::oneshot::channel();
             let cancellation = Arc::new(RequestTaskCancellation::default());
             let expired = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -7403,7 +7411,8 @@ where
                     b"request handler cancelled",
                 )));
             };
-            let keep = !expired.load(std::sync::atomic::Ordering::Acquire)
+            let keep = !refused
+                && !expired.load(std::sync::atomic::Ordering::Acquire)
                 && kept.is_some_and(|kept| kept.admit_another());
             Ok(to_hyper_response_keeping(response, keep)
                 .map(|body| crate::http_reuse::KeptBody::new(body, in_flight).boxed_unsync()))
@@ -7752,12 +7761,13 @@ async fn parse_incoming_request(
         headers,
         body: Vec::new(),
         client: None,
+        refusal: None,
     };
     parsed
         .validate_query()
         .map_err(|_| HttpRuntimeError::InvalidRequest)?;
     if refused_before_sending {
-        return Err(HttpRuntimeError::BodyTooLarge);
+        return refuse_body(parsed, HttpRuntimeError::BodyTooLarge, limits);
     }
     // Nothing is left to wait for, so no limit has to be watched.
     if body.is_end_stream() && parsed.headers.get("content-encoding").is_none() {
@@ -7789,23 +7799,43 @@ async fn parse_incoming_request(
     })
     .await;
     if received > limits.body_bytes {
-        return Err(HttpRuntimeError::BodyTooLarge);
+        return refuse_body(parsed, HttpRuntimeError::BodyTooLarge, limits);
     }
     read.map_err(|_| HttpRuntimeError::Timeout)??;
-    tokio::time::timeout_at(
+    // Decoding takes the headers, which a forwarded refusal still has.
+    let coded = limits.forward_refusals && parsed.headers.get("content-encoding").is_some();
+    let as_received = coded.then(|| parsed.headers.clone());
+    let decoded = tokio::time::timeout_at(
         deadline,
         decode_request_content(&mut parsed, limits.body_bytes),
     )
     .await
-    .map_err(|_| HttpRuntimeError::Timeout)??;
+    .map_err(|_| HttpRuntimeError::Timeout)?;
+    if let Err(error) = decoded {
+        if let Some(headers) = as_received {
+            parsed.headers = headers;
+        }
+        return refuse_body(parsed, error, limits);
+    }
     let content_type = parsed
         .headers
         .get("content-type")
         .map(|value| value.as_bytes());
     if limits.parts_exceed(content_type, &parsed.body) {
-        return Err(HttpRuntimeError::TooManyParts);
+        return refuse_body(parsed, HttpRuntimeError::TooManyParts, limits);
     }
     Ok(parsed)
+}
+
+/// The request without its body when the handler answers for it, or the error.
+fn refuse_body(
+    mut request: HttpRequestValues,
+    error: HttpRuntimeError,
+    limits: &ServerLimits,
+) -> Result<HttpRequestValues, HttpRuntimeError> {
+    request.refusal = Some(limits.forwarded(error).ok_or(error)?);
+    request.body = Vec::new();
+    Ok(request)
 }
 
 async fn decode_request_content(

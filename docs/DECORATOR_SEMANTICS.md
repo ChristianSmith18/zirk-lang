@@ -236,7 +236,7 @@ request and an `HTTPRejection`:
 |---|---|
 | `status` | 400, 413 or 415 |
 | `source` | `HTTPRejectionSource`: `Path`, `Query`, `Header`, `Cookie` or `Body` |
-| `name` | The name of the value, or the parameter that receives the body |
+| `name` | The name of the value, or the parameter that receives the body. Empty when the server refused the body |
 | `message` | The text that the route answers by default |
 | `issues` | The rules that failed, each with `path`, `rule` and `message` |
 
@@ -252,6 +252,10 @@ A body has issues when its class uses the rules of `std.data`. The message of
 any other error that reading it throws is not given to the function, because it
 can have details that are not for the client. Guards answer before the values
 are read, so what they refuse is not a rejection.
+
+The function also answers when the server refuses a body for its size, before the
+route can read it. Then `name` and `issues` are empty, and the guards of the
+route do not run. The handbook explains it in the limits of `std.http`.
 
 A class without a codec is refused when writing its fields could show more than
 its type declares: a subclass that adds public fields, a field whose class has

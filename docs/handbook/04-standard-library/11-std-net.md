@@ -511,8 +511,12 @@ The current preview exposes authenticated `TLSStream.connect` and
 `TLSStream.connect_with_trust_roots` operations. The default uses system trust
 roots, validates the certificate chain and host name, sends SNI, and negotiates
 TLS 1.3. TLS 1.2 can be enabled only through the explicit trust-root overload.
-Server-side TLS uses `TLSListener.bind` with caller-supplied DER identity
-material. `TLSListener.bind` creates a general TLS listener without advertising
+Server-side TLS uses `TLSListener.bind` with the certificate chain and the
+private key that the caller supplies. Each one is a DER value or the bytes of a
+PEM file, and one PEM file can hold the whole chain. A key protected with a
+password is not accepted. `TLSError.InvalidServerIdentity` says that the
+certificate or the key cannot be used, and `TLSError.KeyMismatch` that the key
+belongs to another certificate. `TLSListener.bind` creates a general TLS listener without advertising
 an application protocol. For an HTTP server, use
 `TLSListener.bind_for_http(endpoint, certificate_chain_der, private_key_der,
 allow_tls12)`: it advertises `h2` and `http/1.1` through ALPN so

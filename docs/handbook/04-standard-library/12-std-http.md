@@ -1060,7 +1060,11 @@ listener ownership with the caller. `router.serve_and_close(listener,
 max_requests)` and `router.serve_tls_and_close(listener, max_connections)` close
 their listeners after the configured bound or a serving error. Use
 `HTTPServer.bind_tls(endpoint, chain, key)` to create an HTTP-aware TLS
-listener; ALPN negotiates HTTP/2 and falls back to HTTP/1.1. `serve_tls` and
+listener; ALPN negotiates HTTP/2 and falls back to HTTP/1.1. The chain and the
+key are DER values or the bytes of PEM files, such as `fullchain.pem` and
+`privkey.pem`: `HTTPServer.bind_tls(endpoint, [chain], key)`. A certificate or a
+key that cannot be used is `HTTPError.InvalidServerIdentity`, and a key that
+belongs to another certificate is `HTTPError.KeyMismatch`. `serve_tls` and
 `serve_tls_once` handle one request per accepted connection. For HTTP/2-only
 operation on an accepted TLS stream, use `router.serve_tls_many(stream,
 max_requests)`: it admits the requested number of streams on one connection,
@@ -1790,7 +1794,8 @@ up to one hour, after which a stuck handler still frees its place.
   the header list, 16 KiB by default.
 - The body limit applies to the body as received and to the decoded body. A
   request over it, compressed or not, receives `413` and the handler does not
-  run.
+  run. A router with `on_rejection` writes that answer itself; see
+  [Refused bodies](#refused-bodies).
 - A `multipart/form-data` request with more parts than a lowered limit
   receives `413` before the handler runs. With the default of 256, the
   handler's own multipart parsing reports `TooManyFields`.
@@ -1807,6 +1812,23 @@ up to one hour, after which a stuck handler still frees its place.
 - A WebSocket method applies only the header limits, to the upgrade request. A
   session has no handler time limit, and `max_body_bytes`,
   `max_multipart_parts` and `handler_timeout_ms` do not apply to it.
+
+#### Refused bodies
+
+When a router has `on_rejection`, the server gives it the requests whose body is
+over `max_body_bytes` or has more parts than `max_multipart_parts`. The
+middleware of the router runs, and so do the steps of `add_step`. Then the
+function of `on_rejection` answers, in place of the handler. Its `HTTPRejection`
+has the status 413, the source `Body` and no name, and `request.route()` is the
+route that the client asked for. A path without a route still gets `404`.
+
+The body of such a request is not kept: `request.body()` is empty, and
+`request.body_refused()` is true. A middleware that reads the body, for example
+to check its signature, looks at `body_refused()` first.
+
+Without `on_rejection`, the server answers `413` with a short text, and no code
+of the program sees the request. The same is true for what a router does not
+serve, and for a request with too many headers.
 
 No wait that depends on the peer is left open, with or without
 `HTTPServerLimits`:

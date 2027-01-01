@@ -110,7 +110,7 @@ fn refused(name: &str, application: &str) -> String {
 
 /// Runs the application for these requests, one after the other. Returns what
 /// it printed and the status and the body of each answer.
-fn serve(
+pub(super) fn serve(
     name: &str,
     application: &str,
     requests: &[(&str, &str, &str)],

@@ -606,6 +606,37 @@ fn request_content_is_decoded_within_the_body_limit() {
 }
 
 #[test]
+fn a_handler_that_asks_for_them_answers_the_refused_bodies() {
+    let limits = ServerLimits {
+        body_bytes: 1024,
+        forward_refusals: true,
+        ..ServerLimits::default()
+    };
+    let handler = |request: http::Request<Vec<u8>>| {
+        let refusal = request.extensions().get::<BodyRefusal>();
+        let text = refusal.map_or("kept", |refusal| refusal.0);
+        assert_eq!(refusal.is_some(), request.body().is_empty());
+        http::Response::new(Http3ResponseBody::Buffered(text.into()))
+    };
+    let (handled, _, answers) = serve_handler(limits, None, handler, |mut requests| async move {
+        let coded = [("content-encoding", "gzip".to_owned())];
+        vec![
+            exchange(&mut requests, &[], vec![b'a'; 1024]).await,
+            exchange(&mut requests, &[], vec![b'a'; 1025]).await,
+            exchange(&mut requests, &coded, gzip(vec![b'a'; 1025])).await,
+            exchange(&mut requests, &coded, b"not gzip".to_vec()).await,
+            exchange(&mut requests, &[], vec![b'a'; 1]).await,
+        ]
+    });
+    let refused = b"Request body too large".to_vec();
+    assert_eq!(codes(&answers), [200, 200, 200, 400, 200]);
+    assert_eq!(answers[0].1, b"kept");
+    assert_eq!(answers[1].1, refused);
+    assert_eq!(answers[2].1, refused);
+    assert_eq!(handled, 4);
+}
+
+#[test]
 fn multipart_parts_are_limited_after_decoding() {
     let limits = ServerLimits {
         multipart_parts: 2,

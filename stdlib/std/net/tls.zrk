@@ -25,6 +25,8 @@ share enum TLSError {
     Closed,
     WrongOwner,
     InvalidConfiguration,
+    // The private key is not the one of the certificate.
+    KeyMismatch,
 }
 
 share enum TLSReadResult<T> {
@@ -575,7 +577,9 @@ share class TLSStream implements Resource<TLSResourceError> {
     private static unit(): Void { return; }
 }
 
-// TLS server identities are explicit DER bytes. Binding uses the separate
+// The identity of a server is its certificate, followed by the ones that signed
+// it, and its private key. Each one is a DER value or the bytes of a PEM file,
+// which can hold the whole chain. Binding uses the separate
 // `network.listen.addresses` grant for the underlying numeric TCP address.
 share class TLSListener implements Resource<TLSResourceError> {
     private inmut handle: UInt64;

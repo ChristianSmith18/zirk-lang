@@ -87,6 +87,11 @@ A generated route that cannot use a value of the request SHALL answer with what 
 - **WHEN** the codec of a body throws an error with a message
 - **THEN** the function receives no issue and not that message
 
+#### Scenario: The server refuses a body for its size
+
+- **WHEN** a body is over the limit of the server and the router has `on_rejection`
+- **THEN** the middleware receives the request without its body, and the function writes the answer with the status 413
+
 ### Requirement: An application can be tested without a server
 
 `HTTPRequest.create` SHALL make a request that `HTTPRouter.dispatch` accepts, and MUST refuse a target, a body or a `QUERY` that the server would refuse. `HTTPModule.service` SHALL return the application object of a class, the same one that the routes receive, and MUST throw `InvalidArgumentError` when there is none.

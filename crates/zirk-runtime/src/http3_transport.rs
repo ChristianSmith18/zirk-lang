@@ -1043,6 +1043,10 @@ fn serve_connection(
     Ok(served)
 }
 
+/// Why the body of a request that the handler receives was not kept.
+#[derive(Clone, Copy)]
+pub(crate) struct BodyRefusal(pub &'static str);
+
 type Http3ServerRequest = (
     Request<Vec<u8>>,
     tokio::sync::oneshot::Sender<QueuedHttp3ServerResponse>,
@@ -1268,13 +1272,19 @@ async fn serve_h3_request_stream(
         stream.stop_sending(h3::error::Code::H3_NO_ERROR);
         return Ok(false);
     }
+    let mut refusal = None;
     if received > limits.body_bytes {
-        let refusal = rejection(super::http_runtime::HttpRuntimeError::BodyTooLarge);
-        answer_h3_stream(&mut stream, refusal, admission.transfer_timeout).await?;
-        stream.stop_sending(h3::error::Code::H3_NO_ERROR);
-        return Ok(false);
+        let error = super::http_runtime::HttpRuntimeError::BodyTooLarge;
+        refusal = limits.forwarded(error);
+        if refusal.is_none() {
+            answer_h3_stream(&mut stream, rejection(error), admission.transfer_timeout).await?;
+            stream.stop_sending(h3::error::Code::H3_NO_ERROR);
+            return Ok(false);
+        }
+        (body, held) = (Vec::new(), None);
+    } else {
+        read.map_err(|_| super::http_runtime::HttpRuntimeError::Timeout)??;
     }
-    read.map_err(|_| super::http_runtime::HttpRuntimeError::Timeout)??;
 
     // Only a complete request takes one of the places all connections share,
     // so a stalled upload keeps nobody else out.
@@ -1299,7 +1309,9 @@ async fn serve_h3_request_stream(
         return Ok(false);
     }
 
-    let refused = {
+    let refused = if refusal.is_some() {
+        None
+    } else {
         let decoded = tokio::time::timeout_at(
             deadline,
             decode_h3_content(&mut parts.headers, &mut body, limits.body_bytes),
@@ -1320,9 +1332,13 @@ async fn serve_h3_request_stream(
         }
     };
     if let Some(error) = refused {
-        answer_h3_stream(&mut stream, rejection(error), admission.transfer_timeout).await?;
-        stream.stop_sending(h3::error::Code::H3_NO_ERROR);
-        return Ok(false);
+        refusal = limits.forwarded(error);
+        if refusal.is_none() {
+            answer_h3_stream(&mut stream, rejection(error), admission.transfer_timeout).await?;
+            stream.stop_sending(h3::error::Code::H3_NO_ERROR);
+            return Ok(false);
+        }
+        (body, held) = (Vec::new(), None);
     }
 
     // Decoding can make a body larger. Its place among the handlers bounds the
@@ -1347,6 +1363,9 @@ async fn serve_h3_request_stream(
 
     let mut incoming = Request::from_parts(parts, body);
     *incoming.version_mut() = Version::HTTP_3;
+    if let Some(refusal) = refusal {
+        incoming.extensions_mut().insert(BodyRefusal(refusal));
+    }
     let (response_tx, response_rx) = tokio::sync::oneshot::channel();
     let cancellation = Arc::new(RequestTaskCancellation::default());
     let expired = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1444,6 +1463,9 @@ async fn serve_h3_request_stream(
         },
     }
     write_h3!(stream.finish(), admission.transfer_timeout)?;
+    if refusal.is_some() {
+        stream.stop_sending(h3::error::Code::H3_NO_ERROR);
+    }
     Ok(true)
 }
 
