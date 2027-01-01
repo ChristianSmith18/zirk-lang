@@ -26,7 +26,7 @@ fn ask(router: HTTPRouter, path: String, method: HTTPMethod = HTTPMethod.Get): V
 
 fn main(): Void {
     inmut router = HTTPRouter();
-    for index in 0..300 { add(router, HTTPMethod.Get, "/many/r" + index.to_string() + "/:id"); }
+    for index in 0 .. 300 { add(router, HTTPMethod.Get, "/many/r" + index.to_string() + "/:id"); }
     add(router, HTTPMethod.Get, "/");
     add(router, HTTPMethod.Get, "/items");
     add(router, HTTPMethod.Get, "/items/:id");

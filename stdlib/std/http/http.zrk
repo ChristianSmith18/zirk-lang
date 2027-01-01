@@ -5550,12 +5550,10 @@ class HTTPRouteIndex {
         return found;
     }
 
-    // The routes that share some path with a pattern, in the order of their
-    // declaration.
+    // The routes that share some path with a pattern.
     overlapping(pattern: String): List<UInt64> {
         mut found: List<UInt64> = List();
         this.collect_overlapping(HTTPRouteIndex.segments(pattern), 0, found);
-        found.sort();
         return found;
     }
 
@@ -5667,12 +5665,17 @@ class HTTPRoutePatterns {
             for route in this.encoded { found.add(route); }
             others = found;
         }
+        mut first = this.patterns.length;
+        mut found_problem: Int32 = 0;
         for route in others {
-            if this.methods[route] != method { continue; }
+            if route >= first || this.methods[route] != method { continue; }
             inmut problem = HTTPRouteMatcher.conflict(method, this.patterns[route], pattern);
-            if problem != 0 { return problem; }
+            if problem != 0 {
+                first = route;
+                found_problem = problem;
+            }
         }
-        return 0;
+        return found_problem;
     }
 
     private every(): List<UInt64> {
