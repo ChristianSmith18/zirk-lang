@@ -203,7 +203,9 @@ fn describe(
             ),
             application.application_span,
             cause,
-            Some("use constant text, numbers, booleans, class names, or lists of them"),
+            Some(
+                "use constant text, numbers, booleans, class names, cases of an enum, or lists of them",
+            ),
         ))
     };
     let declaration = program
@@ -222,7 +224,7 @@ fn describe(
     .map_err(|failure| unreadable(failure.cause.as_deref().unwrap_or(&failure.message)))?
     .iter()
     .map(|(parameter, value)| {
-        argument(resolved, parameter, value).ok_or_else(|| {
+        argument(program, resolved, parameter, value).ok_or_else(|| {
             unreadable(&format!(
                 "the value of `{}` has no text form",
                 parameter.name.name
@@ -251,7 +253,37 @@ fn describe(
     })
 }
 
+/// Whether an expression is the case of an enum, or a list with one.
+pub(super) fn names_enum_case(program: &Program, value: &Expr) -> bool {
+    match value {
+        Expr::Collection(list) => list.elements.iter().any(|element| {
+            matches!(element, CollectionElement::Scalar(value) if enum_case(program, value).is_some())
+        }),
+        value => enum_case(program, value).is_some(),
+    }
+}
+
+/// The text of the case of an enum: the value it has, or else its name.
+fn enum_case(program: &Program, value: &Expr) -> Option<String> {
+    let Expr::Field(access) = value else {
+        return None;
+    };
+    let Expr::Path(name) = access.object.as_ref() else {
+        return None;
+    };
+    let case = (program.enums.iter())
+        .find(|declared| declared.name.name == name.name)?
+        .variants
+        .iter()
+        .find(|case| case.name.name == access.name.name && case.associated.is_empty())?;
+    match &case.mapping {
+        Some(value) => constant_text(value),
+        None => Some(case.name.name.clone()),
+    }
+}
+
 fn argument(
+    program: &Program,
     resolved: &CheckedProgram,
     parameter: &Param,
     value: &Expr,
@@ -262,7 +294,10 @@ fn argument(
             let mut identity = resolved.class_values.get(&name.span)?.split('|');
             Some((identity.next()?.to_owned(), identity.next()?.to_owned()))
         }
-        value => Some((constant_text(value)?, String::new())),
+        value => {
+            let text = enum_case(program, value).or_else(|| constant_text(value));
+            Some((text?, String::new()))
+        }
     };
     let (text, values) = match value {
         Expr::Null(_) => (Default::default(), Vec::new()),

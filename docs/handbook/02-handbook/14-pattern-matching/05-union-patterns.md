@@ -2,19 +2,26 @@
 
 A union value can be narrowed by matching each member type or value form.
 
-> **Implementation status:** `match` cannot select a union member yet. Narrow
-> with `is` instead: `if value is String { return value; }`.
+> **Implementation status:** `match` cannot select a union member yet. Until
+> then, narrow the value with `is`:
 
 ```zirk
 fn render(value: String | Int32): String {
-    return match value {
-        String(text) => text;
-        Int32(number) => "{number}";
-    };
+    if value is String { return value; }
+    return value.to_string();
 }
 ```
 
-The expression is exhaustive because both union members are covered. If a union later widens, the compiler identifies matches that lack the new alternative.
+When `match` can select a member, each one will have its own branch:
+
+```text
+return match value {
+    String(text) => text;
+    Int32(number) => "{number}";
+};
+```
+
+That expression will be exhaustive because both union members are covered. If a union later widens, the compiler will identify matches that lack the new alternative.
 
 Avoid a wildcard when each union member deserves distinct domain behavior; explicit branches preserve the reason the union exists.
 

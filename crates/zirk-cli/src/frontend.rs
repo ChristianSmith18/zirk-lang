@@ -99,6 +99,9 @@ pub(crate) struct ReadBodies {
     pub used: Vec<zirk_diagnostics::Span>,
     /// And every body that writes a field with one of these names.
     pub writing: Vec<String>,
+    /// The parameters with a rule, which is a statement before those of the
+    /// body, once for each rule.
+    pub rules_of_parameters: Vec<zirk_diagnostics::Span>,
 }
 
 /// The check of a program that nothing else will change.
@@ -187,6 +190,7 @@ fn run_frontend_checking(
             &framework_metadata,
             package_framework_metadata.clone(),
             &checked,
+            &program,
             sink,
         )?;
     let mut program = checked.expanded_program.clone().unwrap_or(program);
@@ -309,6 +313,7 @@ pub fn run_frontend_lenient_with_overlay(
             &framework_metadata,
             package_framework_metadata.clone(),
             &checked,
+            &program,
             sink,
         )?;
     let mut program = checked.expanded_program.clone().unwrap_or(program);
@@ -494,6 +499,7 @@ pub fn run_frontend_ide_with_overlay_cancellable(
             &framework_metadata,
             package_framework_metadata.clone(),
             &checked,
+            &program,
             sink,
         )?;
     let mut program = checked.expanded_program.clone().unwrap_or(program);
@@ -623,6 +629,7 @@ fn aggregate_framework_metadata_graph(
     local: &[zirk_decorators::TargetMetadataEmission],
     mut package_records: Vec<crate::zpkg::PortableFrameworkRecord>,
     checked: &zirk_sema::CheckedProgram,
+    program: &zirk_ast::Program,
     sink: &mut DiagnosticSink,
 ) -> Option<(
     Vec<crate::zpkg::PortableFrameworkRecord>,
@@ -686,7 +693,13 @@ fn aggregate_framework_metadata_graph(
     let contracts = crate::contract_providers::ContractProviders::new(&package_records, checked);
     let route_parameter_bindings =
         match crate::zpkg::build_portable_route_parameter_bindings(&package_records, &contracts) {
-            Ok(bindings) => bindings,
+            Ok(mut bindings) => {
+                crate::zpkg::resolve_type_aliases(
+                    checked.expanded_program.as_ref().unwrap_or(program),
+                    &mut bindings,
+                );
+                bindings
+            }
             Err(error) => {
                 sink.emit(
                     zirk_diagnostics::Diagnostic::error(
@@ -3318,6 +3331,7 @@ fn check_and_expand_decorators(
         ReadBodies {
             used: result.used_by_decorators,
             writing: result.fields_with_rules,
+            rules_of_parameters: result.rules_of_parameters,
         },
     ))
 }

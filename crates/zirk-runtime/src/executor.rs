@@ -23,7 +23,7 @@
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::panic::AssertUnwindSafe;
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -528,6 +528,9 @@ pub struct Executor {
     host_shutdown_signal: Option<i32>,
     /// Tasks parked until a shutdown signal arrives.
     signal_waiters: Vec<TaskId>,
+    /// Asks each running server to stop. The cancellation that a shutdown
+    /// brings waits until the last one has ended.
+    servers: Vec<(u64, tokio::sync::watch::Sender<bool>)>,
     services: ServiceSupervisor,
     service_callbacks: HashMap<ServiceId, ServiceCallback>,
     service_tasks: HashMap<TaskId, ServiceId>,
@@ -668,6 +671,7 @@ impl Executor {
             background_shutdown_deadline: None,
             host_shutdown_signal: None,
             signal_waiters: Vec::new(),
+            servers: Vec::new(),
             services: ServiceSupervisor::new(),
             service_callbacks: HashMap::new(),
             service_tasks: HashMap::new(),
@@ -1559,6 +1563,10 @@ impl Executor {
     }
 
     fn begin_service_shutdown(&mut self) {
+        // The requests that a server finishes may still need the services.
+        if self.host_shutdown_signal.is_some() && !self.servers.is_empty() {
+            return;
+        }
         let Some(root) = self.root else { return };
         if self.host_shutdown_signal.is_none()
             && !self
@@ -1852,6 +1860,19 @@ impl Executor {
         self.host_shutdown_signal = Some(signal);
         LAST_HOST_SHUTDOWN_SIGNAL.store(signal as usize, Ordering::Release);
         self.background_shutdown_deadline = Some(Instant::now() + self.background_shutdown_grace);
+        for waiter in std::mem::take(&mut self.signal_waiters) {
+            self.make_ready(waiter);
+        }
+        for (_, stop) in &self.servers {
+            stop.send_replace(true);
+        }
+        if self.servers.is_empty() {
+            self.cancel_for_shutdown();
+        }
+    }
+
+    /// Cancels everything that still runs when the program has to end.
+    fn cancel_for_shutdown(&mut self) {
         let _ = self.background.begin_drain();
         self.begin_service_shutdown();
 
@@ -1868,9 +1889,18 @@ impl Executor {
         for task in tasks {
             self.request_cancel(task);
         }
-        for waiter in std::mem::take(&mut self.signal_waiters) {
-            self.make_ready(waiter);
-        }
+    }
+
+    /// What is left of the shutdown bound for the work that is finishing,
+    /// without the last part, which is for the cleanup of what has to be cut.
+    fn shutdown_time_left(&self) -> Option<Duration> {
+        self.host_shutdown_signal?;
+        let cleanup = (self.background_shutdown_grace / 10).min(Duration::from_millis(500));
+        Some(
+            self.background_shutdown_deadline?
+                .saturating_duration_since(Instant::now())
+                .saturating_sub(cleanup),
+        )
     }
 
     /// How long to wait for an event of another thread: until the first timer
@@ -3135,6 +3165,55 @@ pub fn try_sleep(delay_nanos: i64) -> Result<(), crate::timer::TimerError> {
     })?;
     suspend_current(WaitReason::Timer(timer.to_bits()));
     Ok(())
+}
+
+/// A server that runs in the current executor, until it is dropped.
+pub(crate) struct RunningServer {
+    executor: u64,
+    id: u64,
+}
+
+impl RunningServer {
+    /// A shutdown signal sets `stop`, and cancels the tasks of the program only
+    /// once the server has ended or the shutdown bound runs out.
+    pub(crate) fn new(stop: tokio::sync::watch::Sender<bool>) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        with_exec(|exec| {
+            if exec.host_shutdown_signal.is_some() {
+                stop.send_replace(true);
+            }
+            exec.servers.push((id, stop));
+            Self {
+                executor: exec.id,
+                id,
+            }
+        })
+    }
+}
+
+impl Drop for RunningServer {
+    fn drop(&mut self) {
+        // The executor itself may be what ends.
+        if EXEC.get().is_null() {
+            return;
+        }
+        with_exec(|exec| {
+            if exec.id != self.executor {
+                return;
+            }
+            exec.servers.retain(|(id, _)| *id != self.id);
+            if exec.servers.is_empty() && exec.host_shutdown_signal.is_some() {
+                exec.cancel_for_shutdown();
+            }
+        });
+    }
+}
+
+/// How long the work that is finishing may go on after a shutdown signal.
+/// `None` without a signal.
+pub(crate) fn shutdown_time_left() -> Option<Duration> {
+    with_exec(|exec| exec.shutdown_time_left())
 }
 
 /// Waits for the shutdown signal, holding off the cancellation it brings until

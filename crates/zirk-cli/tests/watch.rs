@@ -188,11 +188,131 @@ fn a_comment_leaves_the_program_running() {
     session.interrupt();
 }
 
+/// Files of the program and of a package next to it, one that did not exist,
+/// and the project itself.
+#[test]
+fn every_file_of_the_program_is_watched() {
+    let manifest = |package: &str| {
+        format!(
+            "project {{ name: \"uses\"; version: \"0.1.0\"; type: application; \
+             entry: \"program.zrk\"; }}\n\
+             dependencies {{ words: {{ from: \"path:{package}\"; }} }}\n"
+        )
+    };
+    let install = |directory: &Path| {
+        let output = Command::new(env!("CARGO_BIN_EXE_zirk"))
+            .arg("install")
+            .current_dir(directory)
+            .env("HOME", directory)
+            .output()
+            .expect("run zirk install");
+        assert!(output.status.success(), "{output:?}");
+    };
+    let word = |text: &str| format!("share fn word(): String {{ return \"{text}\"; }}\n");
+    let program = "import { println } from std.io::stdout;\nimport { word } from words;\n";
+    let mut session = Session::start_prepared(
+        "uses",
+        &format!("{program}println(word());\n"),
+        Some(&manifest("one")),
+        |directory| {
+            for (package, text) in [("one", "first"), ("two", "another package")] {
+                let package = directory.join(package);
+                std::fs::create_dir_all(package.join("src")).expect("create");
+                let project = "project { name: \"words\"; version: \"0.1.0\"; type: package; \
+                               root: \"src/package.zrk\"; }\n";
+                std::fs::write(package.join(".zkinit"), project).expect("write");
+                std::fs::write(package.join("src/package.zrk"), word(text)).expect("write");
+            }
+            install(directory);
+        },
+    );
+    let write = |file: &str, text: &str| {
+        let file = std::env::temp_dir()
+            .join(format!("zirk-watch-uses-{}", std::process::id()))
+            .join(file);
+        std::fs::write(file, text).expect("write");
+    };
+    session.wait_for("first");
+
+    // The lock has the digest of a package, as for `zirk run`.
+    write("one/src/package.zrk", &word("second"));
+    install(&session.directory);
+    session.wait_for("second");
+
+    // Several files at once, and one of them is new.
+    write("extra.zrk", &word("new file").replace("word", "extra"));
+    write("one/src/package.zrk", &word("third"));
+    session.write(&format!(
+        "{program}import {{ extra }} from \"./extra\";\nprintln(word() + \" and \" + extra());\n"
+    ));
+    install(&session.directory);
+    session.wait_for("third and new file");
+
+    write("extra.zrk", &word("changed").replace("word", "extra"));
+    session.wait_for("third and changed");
+
+    write(".zkinit", &manifest("two"));
+    install(&session.directory);
+    session.wait_for("another package and changed");
+    session.interrupt();
+}
+
+/// The last text wins wherever the build before it was.
+#[test]
+fn a_change_during_a_build_is_not_lost() {
+    let mut session = Session::start("during", &says("first"));
+    session.wait_for("the program ended");
+    for wait in [5, 20, 40, 60, 90, 130, 180, 250] {
+        session.write(&says(&format!("early {wait}")));
+        std::thread::sleep(Duration::from_millis(wait));
+        session.write(&says(&format!("late {wait}")));
+        session.wait_for(&format!("late {wait}"));
+        session.wait_for("the program ended");
+        let after = session.lines.recv_timeout(Duration::from_millis(300));
+        assert!(after.is_err(), "{after:?}");
+    }
+    session.interrupt();
+}
+
+#[test]
+fn no_program_is_left_behind() {
+    let waits = |text: &str| {
+        format!(
+            "import {{ Timer }} from std.time;\n{}Timer.sleep(600000ms);\n",
+            says(text)
+        )
+    };
+    let mut session = Session::start("left", &waits("first"));
+    let child = |session: &Session| {
+        let output = Command::new("pgrep")
+            .args(["-P", &session.child.id().to_string()])
+            .output()
+            .expect("run pgrep");
+        let text = String::from_utf8(output.stdout).expect("numbers");
+        text.trim().parse::<libc::pid_t>().expect("one program")
+    };
+    // SAFETY: signal 0 only asks whether the process exists.
+    let lives = |process| unsafe { libc::kill(process, 0) } == 0;
+    session.wait_for("first");
+    let first = child(&session);
+    session.write(&waits("second"));
+    session.wait_for("second");
+    let second = child(&session);
+    assert_ne!(first, second);
+    assert!(!lives(first) && lives(second));
+    assert_eq!(session.interrupt(), Some(130));
+    assert!(!lives(second));
+}
+
 /// Errors cross the runtime, recursion reaches the limit of the stack, and
 /// tasks and objects behave as in an executable.
 #[test]
 fn a_loaded_program_does_what_an_executable_does() {
-    for name in ["recursion_levels", "task_stack_large_frames"] {
+    for name in [
+        "recursion_levels",
+        "task_stack_large_frames",
+        "collections_callback_throws_parallel",
+    ] {
         let source = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("tests/corpus/valid")
             .join(name)
@@ -358,6 +478,16 @@ main();
         }
 
         fn start(name: &str) -> Self {
+            let program = |address| Self::program(address, GREETING, LABEL);
+            Self::start_with(name, program, |_| {})
+        }
+
+        /// A server that says `listening` right before it does.
+        fn start_with(
+            name: &str,
+            program: impl Fn(std::net::SocketAddr) -> String,
+            prepare: impl FnOnce(&Path),
+        ) -> Self {
             let address = std::net::TcpListener::bind("127.0.0.1:0")
                 .and_then(|free| free.local_addr())
                 .expect("a free port");
@@ -369,12 +499,11 @@ main();
 }
 requires { network.listen; }
 ";
-            let session = Session::start_prepared(
-                name,
-                &Self::program(address, GREETING, LABEL),
-                Some(manifest),
-                |home| server::allow_listening(&home.join("program.zrk"), home, address, "local"),
-            );
+            let session =
+                Session::start_prepared(name, &program(address), Some(manifest), |home| {
+                    prepare(home);
+                    server::allow_listening(&home.join("program.zrk"), home, address, "local");
+                });
             let server = Self { session, address };
             server.session.wait_for("listening");
             server
@@ -611,6 +740,75 @@ class Visits"
             .write(&limited("\"a longer one \" + value.to_string()"));
         server.session.wait_for(APPLIED);
         assert_eq!(server.count("hello ", ".a longer one 3"), 2);
+        server.session.interrupt();
+    }
+
+    /// The rules of a route run in a method of their own when something wraps
+    /// the route, and the class has it in its table.
+    #[test]
+    fn a_route_with_a_rule_changes_without_starting_again() {
+        let program = |address: std::net::SocketAddr, text: &str| {
+            r#"import { App, Controlled, Controller, Get, Injectable, Module, Path, Wrap } from "./framework";
+import { HTTPNext, HTTPRequest, HTTPResponse, HTTPRouteStep } from std.http;
+import { Min } from std.data::validate;
+import { println } from std.io::stdout;
+
+@Injectable() share class Marker implements HTTPRouteStep {
+    construct() {}
+    run(request: HTTPRequest, next: HTTPNext): HTTPResponse { return next.proceed(request); }
+}
+@Controller("/a") share class Numbers implements Controlled {
+    construct() {}
+    @Wrap(Marker) @Get("/first/:id") first(@Path("id") @Min(2) id: Int32): String { return TEXT; }
+    @Wrap(Marker) @Get("/second/:id") second(@Path("id") @Min(5) id: Int32): String { return "second " + id.to_string(); }
+}
+@Module([Numbers], [], [Marker], []) share class AppModule implements Controlled { construct() {} }
+
+fn main(): Void {
+    try {
+        inmut app: App = App.create(AppModule);
+        println("listening");
+        app.listen("ADDRESS", 1000);
+    } catch Throwable(_) { println("not started"); }
+}
+main();
+"#
+            .replace("TEXT", text)
+            .replace("ADDRESS", &address.to_string())
+        };
+        let mut server = Server::start_with(
+            "route",
+            |address| program(address, "\"one \" + id.to_string()"),
+            |directory| {
+                let framework = include_str!("support/framework.zrk");
+                std::fs::write(directory.join("framework.zrk"), framework).expect("write");
+            },
+        );
+        let asked = |server: &Server, path: &str| {
+            let request = format!(
+                "POST /a/{path} HTTP/1.1\r\nhost: localhost\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+            );
+            let start = Instant::now();
+            loop {
+                if let Some(answer) = server::ask(server.address, &request) {
+                    return answer.rsplit("\r\n").next().expect("a body").to_owned();
+                }
+                assert!(start.elapsed() < PATIENCE, "no answer");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        assert_eq!(asked(&server, "first/3"), "one 3");
+        for (text, answer) in [
+            ("\"a longer one \" + id.to_string()", "a longer one 3"),
+            ("id.to_string()", "3"),
+        ] {
+            server.session.write(&program(server.address, text));
+            server.session.wait_for(APPLIED);
+            assert_eq!(asked(&server, "first/3"), answer);
+            assert_eq!(asked(&server, "first/1"), "Invalid route parameter");
+            assert_eq!(asked(&server, "second/5"), "second 5");
+            assert_eq!(asked(&server, "second/3"), "Invalid route parameter");
+        }
         server.session.interrupt();
     }
 

@@ -66,6 +66,15 @@ pub fn verified_grant() -> Option<&'static VerifiedPermissionGrant> {
     VERIFIED_GRANT.get_or_init(load_verified_grant).as_ref()
 }
 
+/// The project and the manifest that the launcher signed for, both empty in a
+/// program that runs without it. It tells apart what belongs to each project
+/// and grants nothing.
+pub(crate) fn project_identity() -> (&'static str, &'static str) {
+    verified_grant().map_or(("", ""), |grant| {
+        (grant.project_id(), grant.manifest_digest())
+    })
+}
+
 /// Builds a network policy from the signed approvals of the active requester
 /// only. Transports keep it, so redirects, DNS answers and reconnects are
 /// checked against the same requester.
@@ -429,7 +438,7 @@ fn missing_permissions(
         if is_canonical_resource(capability, resource)
             && !reaches_approval_store(capability, resource, None)
             && !scope_contains(&scopes.of(&permission.requester), capability, resource)
-            && !missing.contains(&permission)
+            && !missing.iter().any(|other| other.is_same(&permission))
         {
             missing.push(permission);
         }
@@ -826,8 +835,55 @@ fn startup_prompt_text(
         "Zirk permission request\n  Project: {}\n",
         escape_display(project)
     );
+    // What the application shares with a package goes under the resource that
+    // it named, which can be approved already.
+    let (shared, own): (Vec<_>, Vec<_>) = missing.iter().partition(|item| item.shared);
+    let mut named: Vec<(&str, &str)> = Vec::new();
+    for permission in own
+        .iter()
+        .filter(|item| item.requester == APPLICATION_REQUESTER)
+        .chain(&shared)
+    {
+        let resource = (&*permission.capability, &*permission.resource);
+        if !named.contains(&resource) {
+            named.push(resource);
+        }
+    }
+    if !named.is_empty() {
+        text.push_str(&format!(
+            "  Requested by: {}\n",
+            escape_display(&requester_text(APPLICATION_REQUESTER))
+        ));
+    }
+    for (capability, resource) in &named {
+        text.push_str(&format!(
+            "    {}: {}\n",
+            escape_display(capability),
+            escape_display(resource)
+        ));
+        let is_named = |item: &&&DeclaredPermission| {
+            (&*item.capability, &*item.resource) == (*capability, *resource)
+        };
+        let also = if own
+            .iter()
+            .any(|item| item.requester == APPLICATION_REQUESTER && is_named(&item))
+        {
+            "also for"
+        } else {
+            "for"
+        };
+        for permission in shared.iter().filter(is_named) {
+            text.push_str(&format!(
+                "      {also} the package {}\n",
+                escape_display(&permission.requester)
+            ));
+        }
+    }
+    let own = (own.into_iter())
+        .filter(|item| item.requester != APPLICATION_REQUESTER)
+        .collect::<Vec<_>>();
     let mut requesters: Vec<&str> = Vec::new();
-    for permission in missing {
+    for permission in &own {
         if !requesters.contains(&permission.requester.as_str()) {
             requesters.push(&permission.requester);
         }
@@ -837,7 +893,7 @@ fn startup_prompt_text(
             "  Requested by: {}\n",
             escape_display(&requester_text(requester))
         ));
-        for permission in missing.iter().filter(|item| item.requester == requester) {
+        for permission in own.iter().filter(|item| item.requester == requester) {
             text.push_str(&format!(
                 "    {}: {}\n",
                 escape_display(&permission.capability),
@@ -850,7 +906,7 @@ fn startup_prompt_text(
     } else {
         ""
     };
-    text.push_str(&match missing.len() {
+    text.push_str(&match named.len() + own.len() {
         1 => format!("Allow this exact operation{duration}? [y/N] "),
         count => format!("Allow these {count} exact operations{duration}? [y/N] "),
     });
@@ -1624,6 +1680,11 @@ mod tests {
             requester: requester.into(),
             capability: capability.into(),
             resource: resource.into(),
+            shared: false,
+        };
+        let shared = |requester: &str, capability: &str, resource: &str| DeclaredPermission {
+            shared: true,
+            ..named(requester, capability, resource)
         };
         let mut scopes = PermissionScopes::default();
         add_scope(
@@ -1640,6 +1701,10 @@ mod tests {
                 named(APPLICATION_REQUESTER, "process.shell", "ls"),
                 // The approval of the application is not for a package.
                 named("acme.log", "environment.read", "HOST"),
+                shared("acme.log", "environment.read", "HOST"),
+                shared("acme.web", "environment.read", "HOST"),
+                shared("acme.web", "network.listen", "127.0.0.1:8080"),
+                shared("acme.tcp", "network.listen", "127.0.0.1:8080"),
             ],
             &scopes,
         );
@@ -1647,9 +1712,11 @@ mod tests {
             startup_prompt_text("shop", &missing, |name| format!("<{name}>\nx"), false),
             format!(
                 "Zirk permission request\n  Project: shop\n  Requested by: <{APPLICATION_REQUESTER}>\\nx\n    \
-                 environment.read: PORT\n    network.listen: 127.0.0.1:8080\n  \
+                 environment.read: PORT\n    network.listen: 127.0.0.1:8080\n      \
+                 also for the package acme.web\n      also for the package acme.tcp\n    \
+                 environment.read: HOST\n      for the package acme.web\n  \
                  Requested by: <acme.log>\\nx\n    environment.read: HOST\n\
-                 Allow these 3 exact operations? [y/N] "
+                 Allow these 4 exact operations? [y/N] "
             )
         );
         assert!(
