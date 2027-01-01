@@ -170,6 +170,11 @@ Body success plus close failure produces `Close`. Body `Result.Error` plus
 close failure produces `BodyAndClose`. During exception propagation the close
 failure becomes suppressed on the primary throwable.
 
+Where no `error` arm can receive the failure, because the `match` has none or
+because `return`, `break`, or `continue` leaves the body, it is raised as a
+failed `Result` in statement position is. Every other resource of the group
+still closes, and what those fail with is suppressed on the first failure.
+
 Resources cannot escape a managed scope through return, object, collection,
 closure, or task unless explicitly transferred by a type satisfying
 `TransferableResource`:

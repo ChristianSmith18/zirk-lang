@@ -64,6 +64,10 @@ Resources:
   an error (`E0464`). Return what you read, or use `transfer`.
 - A resource that nothing closes is a warning (`W0499`), and its block closes it
   on every way out. A failure of that close is written to standard error.
+- A resource that `match ... with` cannot close is not silent any more. The
+  failure is raised, as `resource.close();` raises it. When an exception is
+  already leaving, that one carries it in `suppressed()`. A group gives it to
+  its `error` arm, when it has one and the body reached its end.
 
 Modules:
 

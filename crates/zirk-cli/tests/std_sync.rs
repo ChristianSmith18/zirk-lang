@@ -244,3 +244,74 @@ fn an_inferred_closure_result_stays_inside_its_lock() {
         );
     }
 }
+
+#[test]
+fn a_task_can_end_waiting_at_a_barrier() {
+    let output = zirk(
+        "run",
+        "sync_barrier_ends_task",
+        Some(
+            "import { Barrier } from std.sync;\n\
+             import { println } from std.io::stdout;\n\
+             inmut::strict gate = Barrier(2);\n\
+             concurrent {\n\
+                 spawn { println(\"a\"); gate.wait(); };\n\
+                 spawn { println(\"b\"); gate.wait(); };\n\
+             }\n\
+             concurrent {\n\
+                 inmut job = spawn { inmut half = 20; half + 1; };\n\
+                 inmut other = spawn { if job.wait() > 20 { \"more\" } else { \"less\" } };\n\
+             }\n\
+             println(other);\n",
+        ),
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n"),
+        "a\nb\nmore\n"
+    );
+}
+
+#[test]
+fn a_lock_gives_a_copy_of_the_text_it_protects() {
+    let output = zirk(
+        "run",
+        "sync_mutex_text",
+        Some(
+            "import { Mutex, RwLock } from std.sync;\n\
+             import { println } from std.io::stdout;\n\
+             inmut::strict name: Mutex<String> = Mutex(\"one\");\n\
+             inmut copy = name.with((value: String): String => value.clone());\n\
+             name.with((value: String): Void => { value = \"two\"; });\n\
+             inmut shown = name.with((value: String): String => \"<{value}>\");\n\
+             println(\"{copy} {shown}\");\n\
+             inmut::strict title: RwLock<String> = RwLock(\"read\");\n\
+             println(title.read((value: String): String => value.clone()));\n",
+        ),
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n"),
+        "one <two>\nread\n"
+    );
+}
+
+#[test]
+fn the_text_a_lock_protects_does_not_leave_it() {
+    let source = "import { Mutex } from std.sync;\n\
+                  fn read(name: Mutex<String>): String {\n\
+                      return name.with((value: String): String => value);\n\
+                  }\n";
+    let output = zirk("check", "sync_mutex_text_leaves", Some(source));
+    let errors = String::from_utf8_lossy(&output.stderr);
+    assert!(errors.contains("error[E0485]"), "{errors}");
+    assert!(errors.contains("with `.clone()`"), "{errors}");
+}

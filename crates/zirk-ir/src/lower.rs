@@ -6831,18 +6831,32 @@ struct FunctionLowering<'a> {
 /// expression's or a `concurrent` binding's initializer.
 enum BranchBody<'b> {
     Expr(&'b ast::Expr),
+    /// A block that gives a value with `return`.
     Block(&'b ast::Block),
+    /// A block that gives the value of its last expression.
+    Value(&'b ast::Block),
+}
+
+/// What a frame runs on every way out of it. It owns its block rather than
+/// borrow it: threading the `'a` lifetime of the tree through every
+/// statement-lowering call would touch far more of this file than the clone
+/// costs.
+#[derive(Clone)]
+enum Cleanup {
+    /// The `finally` that the program wrote.
+    Written(ast::Block),
+    /// The resources that a `match ... with` holds, in the order to close them.
+    Managed(Vec<String>, Span),
+    /// A resource that the program never closes.
+    Unattended(String, Span),
 }
 
 /// One active `try`'s catches and `finally`, as [`FunctionLowering::try_stack`]
-/// tracks it (roadmap Phase 4b). `finally` is a clone of the AST block
-/// rather than a borrow: threading its `'a` lifetime through every
-/// statement-lowering call in the recursive descent this frame is pushed
-/// across would touch far more of this file than the clone costs.
+/// tracks it (roadmap Phase 4b).
 #[derive(Clone)]
 struct TryFrame {
     catches: Vec<CatchFrame>,
-    finally: Option<ast::Block>,
+    finally: Option<Cleanup>,
     /// The names `finally` is written among. A cleanup can run from a place
     /// that sees others: a default evaluated inside the `try` body.
     names: Vec<HashMap<String, SlotId>>,
@@ -10404,12 +10418,12 @@ impl<'a> FunctionLowering<'a> {
             && let ast::Pattern::Binding(name) = &s.pattern
             && self.checked.closed_by_block.contains_key(&name.span)
         {
-            self.push_finally(Self::resource_close_block(&name.name, name.span));
+            self.push_finally(Cleanup::Unattended(name.name.clone(), name.span));
         }
     }
 
     /// Opens a frame that runs `finally` on every way out.
-    fn push_finally(&mut self, finally: ast::Block) {
+    fn push_finally(&mut self, finally: Cleanup) {
         let pushed_at = self.new_scope_seq();
         self.try_stack.push(TryFrame {
             catches: Vec::new(),
@@ -10431,7 +10445,7 @@ impl<'a> FunctionLowering<'a> {
             if !self.is_terminated(self.current)
                 && let Some(frame) = frame
             {
-                self.lower_finally_block(&frame.finally);
+                self.lower_cleanup(&frame.finally, None);
             }
         }
     }
@@ -13314,7 +13328,7 @@ impl<'a> FunctionLowering<'a> {
                     if frame.releases_shutdown {
                         self.release_shutdown(span);
                     }
-                    self.lower_frame_finally(frame);
+                    self.lower_frame_cleanup(frame, None);
                     if let Some(slot) = frame.closes {
                         self.close_scope_on_exit(slot, span);
                     }
@@ -20102,12 +20116,18 @@ impl<'a> FunctionLowering<'a> {
                     Terminator::Return(Some(value))
                 });
             }
+            BranchBody::Block(b) | BranchBody::Value(b) if returns == IrType::Void => {
+                inner.lower_block(b);
+                inner.terminate(Terminator::Return(None));
+            }
             BranchBody::Block(b) => {
                 inner.lower_block(b);
-                if returns == IrType::Void {
-                    inner.terminate(Terminator::Return(None));
-                } else {
-                    inner.terminate(Terminator::Unreachable);
+                inner.terminate(Terminator::Unreachable);
+            }
+            BranchBody::Value(b) => {
+                let value = inner.lower_block_value(b, Some(returns));
+                if !inner.is_terminated(inner.current) {
+                    inner.terminate(Terminator::Return(Some(value)));
                 }
             }
         }
@@ -20151,7 +20171,7 @@ impl<'a> FunctionLowering<'a> {
     fn lower_spawn(&mut self, expr: &ast::SpawnExpr) -> Operand {
         let body = match &expr.body {
             ast::SpawnBody::Expr(inner) => BranchBody::Expr(inner),
-            ast::SpawnBody::Block(block) => BranchBody::Block(block),
+            ast::SpawnBody::Block(block) => BranchBody::Value(block),
         };
         self.lower_branch_start(expr.span, body, BranchKind::Spawn, None, expr.span)
     }
@@ -23489,10 +23509,10 @@ impl<'a> FunctionLowering<'a> {
             // exactly as `lower_try` does for a real `finally`.
             let resource_finally = (expr.with_binding.as_ref())
                 .filter(|binding| Self::pattern_binds(&arm.pattern, &binding.name))
-                .map(|binding| Self::resource_close_block(&binding.name, arm.span))
+                .map(|binding| Cleanup::Managed(vec![binding.name.clone()], arm.span))
                 .or_else(|| {
                     let name = self.closed_by_arm(&arm.pattern)?;
-                    Some(Self::resource_close_block(&name.name, name.span))
+                    Some(Cleanup::Unattended(name.name.clone(), name.span))
                 });
             if let Some(finally) = &resource_finally {
                 self.push_finally(finally.clone());
@@ -23526,7 +23546,7 @@ impl<'a> FunctionLowering<'a> {
             if resource_finally.is_some() {
                 self.try_stack.pop();
                 if self.block_mut(self.current).terminator.is_none() {
-                    self.lower_finally_block(&resource_finally);
+                    self.lower_cleanup(&resource_finally, None);
                 }
             }
             self.scopes.pop();
@@ -24355,21 +24375,15 @@ impl<'a> FunctionLowering<'a> {
 
         // All acquisitions succeeded: run the body with a `finally` that closes
         // every acquired resource right-to-left on every exit.
-        let mut finally_stmts = Vec::new();
-        for a in expr.acquisitions.iter().rev() {
-            let close = Self::resource_close_block(&a.binding.name, span);
-            finally_stmts.extend(close.statements.clone());
-        }
-        let finally = Some(ast::Block {
-            statements: finally_stmts,
-            span,
-        });
+        let acquired_last_first: Vec<String> = (expr.acquisitions.iter().rev())
+            .map(|a| a.binding.name.clone())
+            .collect();
 
         self.current = body_block;
         let pushed_at = self.new_scope_seq();
         self.try_stack.push(TryFrame {
             catches: Vec::new(),
-            finally: finally.clone(),
+            finally: Some(Cleanup::Managed(acquired_last_first.clone(), span)),
             names: self.scopes.clone(),
             watch_scope_depth: self.watch_scopes.len(),
             releases_shutdown: false,
@@ -24395,14 +24409,14 @@ impl<'a> FunctionLowering<'a> {
         self.try_stack.pop();
         if !self.is_terminated(self.current) {
             // Normal body completion: close with cancellation/result checks so a
-            // close failure can be merged into `ResourceFailure.Close`.
-            for a in expr.acquisitions.iter().rev() {
-                self.lower_resource_cleanup(
-                    &a.binding.name,
-                    close_error_slot,
-                    close_failed_slot,
-                    span,
-                );
+            // close failure can be merged into `ResourceFailure.Close`. With no
+            // `error` arm to receive it, it is raised.
+            if failure_info.is_some() {
+                for name in &acquired_last_first {
+                    self.lower_resource_cleanup(name, close_error_slot, close_failed_slot, span);
+                }
+            } else {
+                self.close_managed(&acquired_last_first, span, None);
             }
             if let Some((failure_module_id, failure_type)) = failure_info {
                 let close_failed =
@@ -26677,13 +26691,27 @@ impl<'a> FunctionLowering<'a> {
         }
         let error_semantic_ty = instance.args[1];
 
-        let IrType::Enum(enum_id) = self.ir_type(source_ty) else {
+        let source_ir = self.ir_type(source_ty);
+        let (IrType::Enum(enum_id) | IrType::Nullable(Nullable::Enum(enum_id))) = source_ir else {
             unreachable!("a Result expression has an enum IR representation")
         };
-        let layout = &self.module.enums[enum_id as usize];
-        let error_field = layout.variants[1][0];
-        let error_ty = self.ir_type(error_semantic_ty);
-        let result = self.lower_expr(expr);
+        let mut result = self.lower_expr(expr);
+        // `value?.method()` has no Result when there was no value.
+        let absent_done = source_ty.nullable.then(|| self.new_block());
+        if let Some(done) = absent_done {
+            let held = self.spill(result, source_ir, span);
+            let value = self.emit(InstKind::Load(held), source_ir, span);
+            let absent = self.emit(InstKind::IsNull(value), IrType::Boolean, span);
+            let present = self.new_block();
+            self.terminate(Terminator::Branch {
+                condition: absent,
+                then_block: done,
+                else_block: present,
+            });
+            self.current = present;
+            let value = self.emit(InstKind::Load(held), source_ir, span);
+            result = self.emit(InstKind::Unwrap(value), IrType::Enum(enum_id), span);
+        }
         let result_slot = self.spill(result, IrType::Enum(enum_id), span);
         let stored = self.emit(InstKind::Load(result_slot), IrType::Enum(enum_id), span);
         let discriminant = self.emit(
@@ -26703,7 +26731,7 @@ impl<'a> FunctionLowering<'a> {
         );
         let success = self.new_block();
         let failure = self.new_block();
-        let done = self.new_block();
+        let done = absent_done.unwrap_or_else(|| self.new_block());
         self.terminate(Terminator::Branch {
             condition: succeeded,
             then_block: success,
@@ -26711,7 +26739,23 @@ impl<'a> FunctionLowering<'a> {
         });
 
         self.current = failure;
-        let result_value = self.emit(InstKind::Load(result_slot), IrType::Enum(enum_id), span);
+        let exception = self.result_exception(result_slot, enum_id, error_semantic_ty, span);
+        self.lower_throw_value(exception, span);
+        self.terminate(Terminator::Jump(done));
+
+        self.current = success;
+        self.terminate(Terminator::Jump(done));
+        self.current = done;
+        true
+    }
+
+    /// What the failed `Result` in `held` raises: its error when that is a
+    /// `Throwable`, and a `NativeError` with its text when it is not.
+    fn result_exception(&mut self, held: SlotId, enum_id: u32, error: Type, span: Span) -> Operand {
+        let layout = &self.module.enums[enum_id as usize];
+        let error_field = layout.variants[1][0];
+        let error_ty = self.ir_type(error);
+        let result_value = self.emit(InstKind::Load(held), IrType::Enum(enum_id), span);
         let error_value = (error_ty != IrType::Void).then(|| {
             self.emit(
                 InstKind::LoadField {
@@ -26722,8 +26766,7 @@ impl<'a> FunctionLowering<'a> {
                 span,
             )
         });
-        let exception = if let (Some(error_value), Base::Class(class_id)) =
-            (error_value, error_semantic_ty.base)
+        if let (Some(error_value), Base::Class(class_id)) = (error_value, error.base)
             && self.is_throwable_class(class_id)
         {
             error_value
@@ -26756,14 +26799,7 @@ impl<'a> FunctionLowering<'a> {
                 span,
             );
             exception
-        };
-        self.lower_throw_value(exception, span);
-        self.terminate(Terminator::Jump(done));
-
-        self.current = success;
-        self.terminate(Terminator::Jump(done));
-        self.current = done;
-        true
+        }
     }
 
     /// After *every* call (roadmap Phase 4b, design D1; unconditional since
@@ -26930,7 +26966,7 @@ impl<'a> FunctionLowering<'a> {
         // (D11, `fase-4d-runtimeerror`: *every* call now runs this same
         // dispatch after it, not only a `throws`-declared one — a
         // `Resource<E>`'s own `close()` call, synthesized by
-        // `Self::resource_close_block`, is exactly such a call and declares
+        // `Self::close_managed`, is exactly such a call and declares
         // no `throws` of its own) would still see this same frame — not yet
         // actually popped from the live stack at this point — as active,
         // re-enter it, and lower its `finally` again, forever: found via
@@ -27023,7 +27059,7 @@ impl<'a> FunctionLowering<'a> {
                     if frame.releases_shutdown {
                         self.release_shutdown(span);
                     }
-                    self.lower_frame_finally(frame);
+                    self.lower_frame_cleanup(frame, Some(holder));
                     if let Some(slot) = frame.closes {
                         // What is being thrown stays the failure of the scope;
                         // what its branches fail with is attached to it.
@@ -27115,16 +27151,6 @@ impl<'a> FunctionLowering<'a> {
             args: Vec::new(),
             span,
         })
-    }
-
-    /// Synthesizes `binding.close();` as a one-statement block (roadmap
-    /// Phase 4c) for `finally` clean-up paths where the result is not merged.
-    fn resource_close_block(name: &str, span: Span) -> ast::Block {
-        let call = Self::resource_close_call(name, span);
-        ast::Block {
-            statements: vec![ast::Stmt::Expr(ast::ExprStmt { expr: call, span })],
-            span,
-        }
     }
 
     /// Lowers one resource `close()` and, on the first close error, stores the
@@ -27605,14 +27631,80 @@ impl<'a> FunctionLowering<'a> {
         }
     }
 
-    fn lower_finally_block(&mut self, finally: &Option<ast::Block>) {
-        let Some(block) = finally else {
+    ///
+    /// `thrown` holds the exception that is leaving, if that is the exit.
+    fn lower_cleanup(&mut self, cleanup: &Option<Cleanup>, thrown: Option<SlotId>) {
+        match cleanup {
+            None => {}
+            Some(Cleanup::Written(block)) => self.lower_block(block),
+            Some(Cleanup::Managed(resources, span)) => {
+                self.close_managed(resources, *span, thrown);
+            }
+            Some(Cleanup::Unattended(name, span)) => self.close_unattended(name, *span),
+        }
+    }
+
+    /// Closes `resources` in order, all of them whatever fails. The first
+    /// failure is raised and carries the others, unless an exception is already
+    /// leaving: then that one carries them all.
+    fn close_managed(&mut self, resources: &[String], span: Span, thrown: Option<SlotId>) {
+        let Some((name, rest)) = resources.split_first() else {
             return;
         };
-        match self.checked.closed_by_block.get(&block.span) {
-            Some(name) => self.close_unattended(name, block.span),
-            None => self.lower_block(block),
+        let result = self.lower_expr(&Self::resource_close_call(name, span));
+        let result_ty = self.type_of_operand(result);
+        let IrType::Enum(id) = result_ty else {
+            return self.close_managed(rest, span, thrown);
+        };
+        let held = self.spill(result, result_ty, span);
+        let value = self.emit(InstKind::Load(held), result_ty, span);
+        let i32_ty = IrType::Int(IntWidth::I32);
+        let variant = self.emit(InstKind::Discriminant(value), i32_ty, span);
+        let ok = self.emit(InstKind::ConstInt(0), i32_ty, span);
+        let closed = self.emit(
+            InstKind::Binary {
+                op: BinaryOp::Eq,
+                left: variant,
+                right: ok,
+            },
+            IrType::Boolean,
+            span,
+        );
+        let failed = self.new_block();
+        let others = self.new_block();
+        let done = self.new_block();
+        self.terminate(Terminator::Branch {
+            condition: closed,
+            then_block: others,
+            else_block: failed,
+        });
+
+        self.current = failed;
+        let semantic = self.checked.enum_instances[(id - self.enum_instance_base) as usize].args[1];
+        let failure = self.result_exception(held, id, semantic, span);
+        if let Some(slot) = thrown {
+            let exception = self.emit(InstKind::Load(slot), self.slot_type(slot), span);
+            self.emit_effect(
+                InstKind::SetSuppressed {
+                    exception,
+                    suppressed: failure,
+                },
+                span,
+            );
+            self.terminate(Terminator::Jump(others));
+        } else {
+            let failure_ty = self.type_of_operand(failure);
+            let slot = self.spill(failure, failure_ty, span);
+            self.close_managed(rest, span, Some(slot));
+            let failure = self.emit(InstKind::Load(slot), failure_ty, span);
+            self.lower_throw_value(failure, span);
+            self.terminate(Terminator::Jump(done));
         }
+
+        self.current = others;
+        self.close_managed(rest, span, thrown);
+        self.terminate(Terminator::Jump(done));
+        self.current = done;
     }
 
     /// Closes the resource `name`, which the program never closes. Nothing in
@@ -27677,9 +27769,9 @@ impl<'a> FunctionLowering<'a> {
     }
 
     /// The `finally` of a frame being left from somewhere inside it.
-    fn lower_frame_finally(&mut self, frame: &TryFrame) {
+    fn lower_frame_cleanup(&mut self, frame: &TryFrame, thrown: Option<SlotId>) {
         let leaving = std::mem::replace(&mut self.scopes, frame.names.clone());
-        self.lower_finally_block(&frame.finally);
+        self.lower_cleanup(&frame.finally, thrown);
         self.scopes = leaving;
     }
 
@@ -28256,10 +28348,11 @@ impl<'a> FunctionLowering<'a> {
             })
             .collect();
 
+        let finally = stmt.finally.clone().map(Cleanup::Written);
         let pushed_at = self.new_scope_seq();
         self.try_stack.push(TryFrame {
             catches: catches.clone(),
-            finally: stmt.finally.clone(),
+            finally: finally.clone(),
             names: self.scopes.clone(),
             watch_scope_depth: self.watch_scopes.len(),
             releases_shutdown: false,
@@ -28270,7 +28363,7 @@ impl<'a> FunctionLowering<'a> {
         self.lower_block(&stmt.body);
         self.try_stack.pop();
         if self.block_mut(self.current).terminator.is_none() {
-            self.lower_finally_block(&stmt.finally);
+            self.lower_cleanup(&finally, None);
             self.terminate(Terminator::Jump(continue_block));
         }
 
@@ -28289,7 +28382,7 @@ impl<'a> FunctionLowering<'a> {
             self.current_catch = previous_catch;
             self.scopes.pop();
             if self.block_mut(self.current).terminator.is_none() {
-                self.lower_finally_block(&stmt.finally);
+                self.lower_cleanup(&finally, None);
                 self.terminate(Terminator::Jump(continue_block));
             }
         }
