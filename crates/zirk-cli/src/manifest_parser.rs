@@ -7,8 +7,8 @@ use std::path::{Component, Path, PathBuf};
 
 use crate::project::{
     Capability, Dependency, DependencySource, GeneratorConfigValue, GeneratorDeclaration,
-    GeneratorResourceBudget, GlobalVariable, ManifestSpan, ManifestSpans, ProjectError,
-    ProjectKind, ProjectManifest,
+    GeneratorResourceBudget, GlobalVariable, MAX_MANIFEST_BYTES, ManifestSpan, ManifestSpans,
+    ProjectError, ProjectKind, ProjectManifest,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -23,6 +23,8 @@ struct Token {
     kind: TokenKind,
     start: usize,
     end: usize,
+    line: usize,
+    column: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,10 +42,13 @@ struct Member {
     value: Value,
 }
 
-struct Parser<'a> {
-    source: &'a str,
+/// How deep arrays and objects may nest.
+const MAX_VALUE_DEPTH: usize = 32;
+
+struct Parser {
     tokens: Vec<Token>,
     cursor: usize,
+    depth: usize,
 }
 
 fn both_forms(capability: &str) -> String {
@@ -71,9 +76,9 @@ fn declared_resource_problem(capability: Capability, resource: &str) -> Option<S
 pub fn parse_manifest(source: &str) -> Result<ProjectManifest, ProjectError> {
     let tokens = tokenize(source)?;
     let mut parser = Parser {
-        source,
         tokens,
         cursor: 0,
+        depth: 0,
     };
     let mut project = None;
     let mut source_roots = Vec::new();
@@ -687,7 +692,7 @@ pub(crate) fn is_package_name(name: &str) -> bool {
     })
 }
 
-fn parse_dependency(parser: &Parser<'_>, member: &Member) -> Result<Dependency, ProjectError> {
+fn parse_dependency(parser: &Parser, member: &Member) -> Result<Dependency, ProjectError> {
     if !is_package_name(&member.key) {
         return Err(parser.error_at(
             member.key_span,
@@ -811,10 +816,7 @@ fn parse_dependency(parser: &Parser<'_>, member: &Member) -> Result<Dependency, 
     })
 }
 
-fn parse_generator(
-    parser: &Parser<'_>,
-    member: &Member,
-) -> Result<GeneratorDeclaration, ProjectError> {
+fn parse_generator(parser: &Parser, member: &Member) -> Result<GeneratorDeclaration, ProjectError> {
     let Value::Object(fields) = &member.value else {
         return Err(parser.error_at(member.key_span, "generator declaration must be an object"));
     };
@@ -1009,7 +1011,7 @@ fn parse_generator(
 }
 
 fn parse_generator_config_value(
-    parser: &Parser<'_>,
+    parser: &Parser,
     value: &Value,
     span: ManifestSpan,
 ) -> Result<GeneratorConfigValue, ProjectError> {
@@ -1046,7 +1048,7 @@ fn parse_generator_config_value(
 }
 
 fn validate_generator_path(
-    parser: &Parser<'_>,
+    parser: &Parser,
     path: &str,
     display: &str,
     span: ManifestSpan,
@@ -1066,7 +1068,7 @@ fn validate_generator_path(
 }
 
 fn parse_source_locator(
-    parser: &Parser<'_>,
+    parser: &Parser,
     locator: &str,
     span: ManifestSpan,
 ) -> Result<DependencySource, ProjectError> {
@@ -1097,7 +1099,7 @@ fn parse_source_locator(
     Err(parser.error_at(span, format!("unsupported dependency source `{locator}`")))
 }
 
-fn parse_global(parser: &Parser<'_>, member: &Member) -> Result<GlobalVariable, ProjectError> {
+fn parse_global(parser: &Parser, member: &Member) -> Result<GlobalVariable, ProjectError> {
     match &member.value {
         Value::Atom(type_name) => Ok(GlobalVariable {
             type_name: type_name.clone(),
@@ -1163,7 +1165,7 @@ fn parse_global(parser: &Parser<'_>, member: &Member) -> Result<GlobalVariable, 
 }
 
 fn optional_string_member(
-    parser: &Parser<'_>,
+    parser: &Parser,
     fields: &BTreeMap<&str, &Member>,
     name: &str,
     display_name: &str,
@@ -1175,7 +1177,7 @@ fn optional_string_member(
 }
 
 fn string_member(
-    parser: &Parser<'_>,
+    parser: &Parser,
     field: &Member,
     display_name: &str,
 ) -> Result<String, ProjectError> {
@@ -1186,7 +1188,7 @@ fn string_member(
 }
 
 fn atom_member(
-    parser: &Parser<'_>,
+    parser: &Parser,
     field: &Member,
     display_name: &str,
 ) -> Result<String, ProjectError> {
@@ -1200,7 +1202,7 @@ fn atom_member(
 }
 
 fn take_string_field(
-    parser: &Parser<'_>,
+    parser: &Parser,
     fields: &mut BTreeMap<String, Value>,
     spans: &BTreeMap<String, ManifestSpan>,
     name: &str,
@@ -1216,7 +1218,7 @@ fn take_string_field(
 }
 
 fn take_atom_field(
-    parser: &Parser<'_>,
+    parser: &Parser,
     fields: &mut BTreeMap<String, Value>,
     spans: &BTreeMap<String, ManifestSpan>,
     name: &str,
@@ -1232,7 +1234,7 @@ fn take_atom_field(
 }
 
 fn take_string_array_field(
-    parser: &Parser<'_>,
+    parser: &Parser,
     fields: &mut BTreeMap<String, Value>,
     spans: &BTreeMap<String, ManifestSpan>,
     name: &str,
@@ -1291,7 +1293,7 @@ fn valid_sha256_integrity(value: &str) -> bool {
 }
 
 fn parse_kind(
-    parser: &Parser<'_>,
+    parser: &Parser,
     value: &str,
     span: Option<ManifestSpan>,
 ) -> Result<ProjectKind, ProjectError> {
@@ -1369,7 +1371,7 @@ impl Value {
     }
 }
 
-impl Parser<'_> {
+impl Parser {
     fn is_eof(&self) -> bool {
         self.cursor >= self.tokens.len()
     }
@@ -1384,20 +1386,11 @@ impl Parser<'_> {
     }
 
     fn span(&self, token: &Token) -> ManifestSpan {
-        let prefix = &self.source[..token.start.min(self.source.len())];
-        let line = prefix.bytes().filter(|byte| *byte == b'\n').count() + 1;
-        let column = prefix
-            .rsplit('\n')
-            .next()
-            .unwrap_or_default()
-            .chars()
-            .count()
-            + 1;
         ManifestSpan {
             start: token.start,
             end: token.end,
-            line,
-            column,
+            line: token.line,
+            column: token.column,
         }
     }
 
@@ -1531,6 +1524,18 @@ impl Parser<'_> {
     }
 
     fn value(&mut self) -> Result<Value, ProjectError> {
+        if self.depth == MAX_VALUE_DEPTH {
+            return Err(ProjectError(format!(
+                "a manifest value has more than {MAX_VALUE_DEPTH} nested levels"
+            )));
+        }
+        self.depth += 1;
+        let value = self.nested_value();
+        self.depth -= 1;
+        value
+    }
+
+    fn nested_value(&mut self) -> Result<Value, ProjectError> {
         let token = self
             .tokens
             .get(self.cursor)
@@ -1566,6 +1571,30 @@ impl Parser<'_> {
 }
 
 fn tokenize(source: &str) -> Result<Vec<Token>, ProjectError> {
+    if source.len() > MAX_MANIFEST_BYTES {
+        return Err(ProjectError(format!(
+            "`.zkinit` is larger than {MAX_MANIFEST_BYTES} bytes"
+        )));
+    }
+    let mut tokens = split_tokens(source)?;
+    // One pass over the text gives every token its position.
+    let (mut offset, mut line, mut column) = (0, 1, 1);
+    for token in &mut tokens {
+        for character in source[offset..token.start].chars() {
+            if character == '\n' {
+                line += 1;
+                column = 1;
+            } else {
+                column += 1;
+            }
+        }
+        offset = token.start;
+        (token.line, token.column) = (line, column);
+    }
+    Ok(tokens)
+}
+
+fn split_tokens(source: &str) -> Result<Vec<Token>, ProjectError> {
     let bytes = source.as_bytes();
     let mut tokens = Vec::new();
     let mut index = 0;
@@ -1609,6 +1638,8 @@ fn tokenize(source: &str) -> Result<Vec<Token>, ProjectError> {
                 kind: TokenKind::String(value),
                 start,
                 end: index,
+                line: 0,
+                column: 0,
             });
             continue;
         }
@@ -1622,6 +1653,8 @@ fn tokenize(source: &str) -> Result<Vec<Token>, ProjectError> {
                 kind: TokenKind::Symbol(symbol),
                 start,
                 end: index,
+                line: 0,
+                column: 0,
             });
             continue;
         }
@@ -1644,6 +1677,8 @@ fn tokenize(source: &str) -> Result<Vec<Token>, ProjectError> {
             kind: TokenKind::Atom(source[start..index].into()),
             start,
             end: index,
+            line: 0,
+            column: 0,
         });
     }
     Ok(tokens)
@@ -1664,9 +1699,9 @@ pub(crate) fn section_layout(
     section: &str,
 ) -> Result<Option<SectionLayout>, ProjectError> {
     let mut parser = Parser {
-        source,
         tokens: tokenize(source)?,
         cursor: 0,
+        depth: 0,
     };
     let mut depth = 0usize;
     while !parser.is_eof() {

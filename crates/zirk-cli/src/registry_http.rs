@@ -116,10 +116,7 @@ impl CredentialProvider for ConfiguredProvider {
 pub(crate) fn configured_credential_provider(
     registry_name: &str,
 ) -> Result<Arc<dyn CredentialProvider>, ProjectError> {
-    let Some(config_root) = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
-    else {
+    let Some(config_root) = crate::project::user_config_root() else {
         return Ok(Arc::new(AnonymousCredentialProvider));
     };
     let path = config_root.join("zirk/registry-credentials.json");
@@ -517,10 +514,7 @@ fn configured_root_certs(registry_name: &str) -> Result<Option<RootCerts>, Proje
             "invalid registry name for TLS configuration".into(),
         ));
     }
-    let Some(config_root) = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
-    else {
+    let Some(config_root) = crate::project::user_config_root() else {
         return Ok(None);
     };
     let path = config_root
