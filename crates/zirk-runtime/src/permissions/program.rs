@@ -185,14 +185,8 @@ mod server {
                     );
                 };
                 let real = follow(named, ROOT).map_err(ignored).ok()?;
-                let file = crate::filesystem::declared_path_from(None, named)?;
-                // Somebody else can change the links meanwhile.
-                let same = crate::filesystem::declared_path_from(None, real.to_str()?)?;
-                if file != same {
-                    ignored("its links changed".into());
-                    return None;
-                }
-                Some(file)
+                // The path that was checked, without following anything again.
+                crate::filesystem::paths::spelled(&real).ok()
             },
         ))
     }

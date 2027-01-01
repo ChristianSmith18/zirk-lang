@@ -738,7 +738,7 @@ fn declared_permissions(
         let hash = match (inputs, project) {
             (None, _) => String::new(),
             (Some(inputs), Some(project)) if name == APPLICATION_REQUESTER => {
-                application_hash(project, roots, inputs)
+                application_hash(project, roots, &manifests[1..], inputs)
             }
             _ => {
                 let hash = content.map_or_else(String::new, |content| content.content.clone());
@@ -766,20 +766,41 @@ fn declared_permissions(
     Ok(Some(list))
 }
 
-/// The hash of the code of the application: its manifest and each of its files
-/// that the build read. The files of its packages have their own.
+/// The hash of the code of the application: its manifest and each file that the
+/// build read and that the hash of no package covers.
 fn application_hash(
     project: &crate::modules::ProjectContext,
     roots: &crate::modules::ModuleRoots,
+    manifests: &[(String, crate::project::ProjectManifest)],
     inputs: &[crate::reuse::Input],
 ) -> String {
+    use crate::project::ProjectManifest;
+
     let real = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
     let root = real(&project.root);
-    let packages: Vec<PathBuf> = (roots.packages.values())
-        .filter_map(|directory| crate::project::discover(directory))
-        .filter_map(|manifest| manifest.parent().map(real))
-        .filter(|directory| *directory != root)
+    // What `package_integrity_hash` reads.
+    let covers = |root: &Path, manifest: &ProjectManifest, path: &Path| {
+        path == root.join(".zkinit")
+            || path == real(&root.join(&manifest.entry))
+            || (manifest.source_roots.iter())
+                .any(|sources| path.starts_with(real(&root.join(sources))))
+    };
+    let packages: Vec<(PathBuf, &ProjectManifest, bool)> = (manifests.iter())
+        .filter_map(|(name, manifest)| {
+            let found = crate::project::discover(roots.packages.get(name)?)?;
+            let verified = roots.precompiled.contains_key(name);
+            // Without a hash of its own, its files belong to the application.
+            let unhashed = roots.contents.get(name)?.content.is_empty();
+            (!unhashed).then(|| (real(found.parent().unwrap_or(&found)), manifest, verified))
+        })
         .collect();
+    let of_a_package = |path: &Path| {
+        // What both could call theirs counts for both.
+        !covers(&root, &project.manifest, path)
+            && packages.iter().any(|(root, manifest, verified)| {
+                *verified && path.starts_with(root) || covers(root, manifest, path)
+            })
+    };
     let files: std::collections::BTreeMap<String, &str> = inputs
         .iter()
         .filter(|input| {
@@ -789,7 +810,7 @@ fn application_hash(
         })
         .filter_map(|input| {
             let path = real(input.path());
-            if packages.iter().any(|package| path.starts_with(package)) {
+            if of_a_package(&path) {
                 return None;
             }
             // A file of elsewhere that the program uses is its code too.
