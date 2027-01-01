@@ -251,6 +251,7 @@ impl RequestDispatch {
         if timeout.is_zero() || !crate::executor::in_executor_task() {
             return Err(HttpRuntimeError::InvalidRequest);
         }
+        crate::network_future::load::request();
         let response = crate::network_future::answer_time::of(|| handler(request));
         // The protocol side reads the clock.
         if self.expired.load(std::sync::atomic::Ordering::Acquire) {
@@ -3965,19 +3966,19 @@ fn response_connection_closes(headers: &Headers) -> bool {
 
 #[allow(dead_code)] // Internal server adapter until compiler-owned bindings land.
 pub(crate) enum HttpServerIo {
-    Plain(tokio::net::TcpStream),
+    Plain(crate::network_future::MovingStream),
     Tls(Box<tokio_rustls::server::TlsStream<tokio::net::TcpStream>>),
 }
 
 impl HttpServerIo {
     /// The address of the other end, which is a proxy's when there is one.
     pub(crate) fn client(&self) -> Option<std::net::IpAddr> {
-        let stream = match self {
-            Self::Plain(stream) => stream,
-            Self::Tls(stream) => stream.get_ref().0,
+        let address = match self {
+            Self::Plain(stream) => stream.peer_addr(),
+            Self::Tls(stream) => stream.get_ref().0.peer_addr(),
         };
         // An IPv4 client of an IPv6 socket is shown as IPv4.
-        (stream.peer_addr().ok()).map(|address| address.ip().to_canonical())
+        address.ok().map(|address| address.ip().to_canonical())
     }
 
     fn negotiated_http2(&self) -> bool {
@@ -3991,13 +3992,13 @@ impl HttpServerIo {
 
 impl From<TcpStream> for HttpServerIo {
     fn from(stream: TcpStream) -> Self {
-        Self::Plain(stream.into_inner())
+        Self::Plain(stream.into_inner().into())
     }
 }
 
 impl From<tokio::net::TcpStream> for HttpServerIo {
     fn from(stream: tokio::net::TcpStream) -> Self {
-        Self::Plain(stream)
+        Self::Plain(stream.into())
     }
 }
 
@@ -4014,7 +4015,7 @@ impl AsyncRead for HttpServerIo {
         buffer: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         match self.get_mut() {
-            Self::Plain(stream) => Pin::new(stream).poll_read(cx, buffer),
+            Self::Plain(stream) => stream.here()?.poll_read(cx, buffer),
             Self::Tls(stream) => Pin::new(stream.as_mut()).poll_read(cx, buffer),
         }
     }
@@ -4443,21 +4444,21 @@ impl AsyncWrite for HttpServerIo {
         bytes: &[u8],
     ) -> Poll<io::Result<usize>> {
         match self.get_mut() {
-            Self::Plain(stream) => Pin::new(stream).poll_write(cx, bytes),
+            Self::Plain(stream) => stream.here()?.poll_write(cx, bytes),
             Self::Tls(stream) => Pin::new(stream.as_mut()).poll_write(cx, bytes),
         }
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         match self.get_mut() {
-            Self::Plain(stream) => Pin::new(stream).poll_flush(cx),
+            Self::Plain(stream) => stream.here()?.poll_flush(cx),
             Self::Tls(stream) => Pin::new(stream.as_mut()).poll_flush(cx),
         }
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         match self.get_mut() {
-            Self::Plain(stream) => Pin::new(stream).poll_shutdown(cx),
+            Self::Plain(stream) => stream.here()?.poll_shutdown(cx),
             Self::Tls(stream) => Pin::new(stream.as_mut()).poll_shutdown(cx),
         }
     }
@@ -6047,16 +6048,10 @@ fn serve_kept_http1(
     reuse: crate::http_reuse::Reuse,
     handler: impl Fn(HttpRequestValues) -> HttpResponseValues + Clone + Send + 'static,
 ) -> Result<(), HttpRuntimeError> {
-    let (place, stream) = match stream {
-        HttpServerIo::Plain(stream) => {
-            let place = ConnectionPlace::take();
-            let stream = place
-                .adopt(stream)
-                .map_err(|_| HttpRuntimeError::Transport)?;
-            (place, HttpServerIo::Plain(stream))
-        }
+    let place = match stream {
+        HttpServerIo::Plain(_) => ConnectionPlace::moving(),
         // Its handshake is over, so it is left where it began.
-        tls => (ConnectionPlace::first(), tls),
+        HttpServerIo::Tls(_) => ConnectionPlace::first(),
     };
     serve_http1_requests(
         &place,

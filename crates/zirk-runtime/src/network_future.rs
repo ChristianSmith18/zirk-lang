@@ -39,8 +39,8 @@ fn runtime() -> &'static tokio::runtime::Runtime {
 
 pub(crate) use relief::{drive_while_idle, settle, wake_driver};
 
-/// Operations that whoever runs the first reactor polls by itself, instead of
-/// giving them to Tokio's scheduler. That one asks the system for news between
+/// Operations that whoever runs a reactor polls by itself, instead of giving
+/// them to Tokio's scheduler. That one asks the system for news between
 /// any task and the end of the wait of the program, which on macOS puts the
 /// thread to sleep for longer than a whole request takes.
 mod beside {
@@ -48,7 +48,7 @@ mod beside {
     use std::future::Future;
     use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::pin::Pin;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
     use std::task::{Context, Poll, Wake, Waker};
 
@@ -63,33 +63,34 @@ mod beside {
         runner: Option<Waker>,
     }
 
-    static WOKEN: Mutex<Woken> = Mutex::new(Woken {
-        operations: VecDeque::new(),
-        runner: None,
-    });
+    /// One for each reactor.
+    static WOKEN: [Mutex<Woken>; 2] = [const {
+        Mutex::new(Woken {
+            operations: VecDeque::new(),
+            runner: None,
+        })
+    }; 2];
 
-    fn woken() -> MutexGuard<'static, Woken> {
-        WOKEN.lock().unwrap_or_else(PoisonError::into_inner)
+    fn woken(reactor: usize) -> MutexGuard<'static, Woken> {
+        WOKEN[reactor]
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     struct Operation {
         future: Mutex<Option<Pin<Box<dyn Future<Output = ()> + Send>>>>,
         queued: AtomicBool,
         stopped: AtomicBool,
+        /// The reactor that polls it.
+        reactor: AtomicUsize,
+        /// The sharing it last took its reactor from, or `None` when it stays.
+        sharing: Option<AtomicUsize>,
     }
 
     impl Wake for Operation {
         fn wake(self: Arc<Self>) {
-            if self.queued.swap(true, Ordering::AcqRel) {
-                return;
-            }
-            let runner = {
-                let mut woken = woken();
-                woken.operations.push_back(self);
-                woken.runner.take()
-            };
-            if let Some(runner) = runner {
-                runner.wake();
+            if !self.queued.swap(true, Ordering::AcqRel) {
+                self.enqueue();
             }
         }
 
@@ -101,7 +102,35 @@ mod beside {
     }
 
     impl Operation {
-        fn poll(self: Arc<Self>) {
+        fn enqueue(self: Arc<Self>) {
+            let runner = {
+                let mut woken = woken(self.reactor.load(Ordering::Acquire));
+                woken.operations.push_back(self);
+                woken.runner.take()
+            };
+            if let Some(runner) = runner {
+                runner.wake();
+            }
+        }
+
+        /// The reactor that has to poll it now.
+        fn place(&self) -> usize {
+            if let Some(known) = &self.sharing {
+                let sharing = super::SHARING.load(Ordering::Acquire);
+                if known.swap(sharing, Ordering::Relaxed) != sharing {
+                    self.reactor
+                        .store(super::reactor_in(sharing), Ordering::Release);
+                }
+            }
+            self.reactor.load(Ordering::Relaxed)
+        }
+
+        fn poll(self: Arc<Self>, reactor: usize) {
+            if self.place() != reactor {
+                // It is still queued, so nobody else moves it.
+                self.enqueue();
+                return;
+            }
             self.queued.store(false, Ordering::Release);
             let mut future = self.future.lock().unwrap_or_else(PoisonError::into_inner);
             let Some(running) = future.as_mut() else {
@@ -122,11 +151,12 @@ mod beside {
         }
     }
 
-    /// Polls every woken operation. `context` is woken when there are more.
-    pub(super) fn poll(context: &Context<'_>) {
+    /// Polls every woken operation of `reactor`. `context` is woken when there
+    /// are more.
+    pub(super) fn poll(reactor: usize, context: &Context<'_>) {
         for _ in 0..ROUNDS {
             let operations = {
-                let mut woken = woken();
+                let mut woken = woken(reactor);
                 if woken.operations.is_empty() {
                     woken.runner = Some(context.waker().clone());
                     return;
@@ -134,15 +164,15 @@ mod beside {
                 std::mem::take(&mut woken.operations)
             };
             for operation in operations {
-                operation.poll();
+                operation.poll(reactor);
             }
         }
         context.waker().wake_by_ref();
     }
 
-    /// Nobody runs the reactor from now on, so nobody has to be woken.
+    /// Nobody runs the first reactor from now on, so nobody has to be woken.
     pub(super) fn leave() {
-        woken().runner = None;
+        woken(0).runner = None;
     }
 
     pub(super) struct Handle<T> {
@@ -150,7 +180,9 @@ mod beside {
         result: oneshot::Receiver<T>,
     }
 
-    pub(super) fn spawn<F>(future: F) -> Handle<F::Output>
+    /// Starts an operation on the first reactor. One that `moves` changes to the
+    /// second and back with the load.
+    pub(super) fn spawn<F>(future: F, moves: bool) -> Handle<F::Output>
     where
         F: Future + Send + 'static,
         F::Output: Send + 'static,
@@ -162,6 +194,8 @@ mod beside {
             })))),
             queued: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
+            reactor: AtomicUsize::new(0),
+            sharing: moves.then(|| AtomicUsize::new(0)),
         });
         Arc::clone(&operation).wake();
         Handle { operation, result }
@@ -187,8 +221,7 @@ mod beside {
 
 /// Who runs the first reactor. The thread of the program does while it has
 /// nothing else to run, so a request and its response do not cross threads.
-/// A crowd of connections is left to the native threads: then the program has
-/// enough to do with their requests.
+/// When the requests fill it, the connections are left to the native threads.
 /// Whenever it stays away for longer than [`relief::PATIENCE`], as a handler
 /// that computes does, a native thread takes its place until it returns.
 mod relief {
@@ -231,7 +264,7 @@ mod relief {
     async fn until(notice: &Notify) {
         let mut notice = pin!(notice.notified());
         poll_fn(|context| {
-            super::beside::poll(context);
+            super::beside::poll(0, context);
             notice.as_mut().poll(context)
         })
         .await;
@@ -308,7 +341,7 @@ mod relief {
         runtime.block_on(async {
             for _ in 0..LAST_TURNS {
                 poll_fn(|context| {
-                    super::beside::poll(context);
+                    super::beside::poll(0, context);
                     std::task::Poll::Ready(())
                 })
                 .await;
@@ -378,15 +411,6 @@ mod relief {
     }
 }
 
-fn new_reactor(name: &str) -> std::io::Result<tokio::runtime::Runtime> {
-    tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(1)
-        .enable_io()
-        .enable_time()
-        .thread_name(name)
-        .build()
-}
-
 pub(crate) fn processors() -> usize {
     static PROCESSORS: OnceLock<usize> = OnceLock::new();
     *PROCESSORS.get_or_init(|| std::thread::available_parallelism().map_or(1, usize::from))
@@ -395,79 +419,137 @@ pub(crate) fn processors() -> usize {
 /// The program, both reactors, and one for everything else.
 const PROCESSORS_FOR_TWO: usize = 4;
 
-/// The reactor that shares the connections of a busy server, or `None` where
-/// it would only take time from the thread that runs the program.
-fn second_runtime() -> Option<&'static tokio::runtime::Runtime> {
-    static SECOND: OnceLock<Option<tokio::runtime::Runtime>> = OnceLock::new();
-    SECOND
-        .get_or_init(|| {
-            (processors() >= PROCESSORS_FOR_TWO)
-                .then(|| new_reactor("zirk-network-reactor-2").ok())
-                .flatten()
-        })
-        .as_ref()
+/// Starts the reactor that shares the connections of a busy server. There is
+/// none where it would only take time from the thread that runs the program.
+fn has_second_reactor() -> bool {
+    static STARTED: OnceLock<bool> = OnceLock::new();
+    *STARTED.get_or_init(|| {
+        processors() >= PROCESSORS_FOR_TWO
+            && tokio::runtime::Builder::new_current_thread()
+                .enable_io()
+                .enable_time()
+                .build()
+                .and_then(|reactor| {
+                    std::thread::Builder::new()
+                        .name("zirk-network-reactor-2".to_owned())
+                        .spawn(move || {
+                            REACTOR.set(1);
+                            reactor.block_on(std::future::poll_fn(|context| {
+                                beside::poll(1, context);
+                                Poll::<()>::Pending
+                            }));
+                        })
+                })
+                .is_ok()
+    })
 }
 
-/// Connections that each reactor serves.
-static SERVED: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
+thread_local! {
+    /// The reactor that this thread runs, when it runs one.
+    static REACTOR: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Odd while the native threads share the connections. It changes every time
+/// that they start or stop, so each connection knows that it has to move.
+static SHARING: AtomicUsize = AtomicUsize::new(0);
+
+/// The reactor for the next connection that moves. They take turns as they
+/// become active, so the idle ones do not count.
+fn reactor_in(sharing: usize) -> usize {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    if sharing % 2 == 1 && has_second_reactor() {
+        NEXT.fetch_add(1, Ordering::Relaxed) % 2
+    } else {
+        0
+    }
+}
+
+/// A stream that follows its connection from one reactor to the other.
+pub(crate) struct MovingStream {
+    /// Empty only after a move that failed.
+    stream: Option<tokio::net::TcpStream>,
+    reactor: usize,
+}
+
+impl From<tokio::net::TcpStream> for MovingStream {
+    fn from(stream: tokio::net::TcpStream) -> Self {
+        Self {
+            stream: Some(stream),
+            reactor: 0,
+        }
+    }
+}
+
+impl MovingStream {
+    pub(crate) fn peer_addr(&self) -> std::io::Result<std::net::SocketAddr> {
+        self.stream.as_ref().ok_or_else(lost_stream)?.peer_addr()
+    }
+
+    /// The stream, registered with the reactor that this thread runs.
+    pub(crate) fn here(&mut self) -> std::io::Result<Pin<&mut tokio::net::TcpStream>> {
+        let reactor = REACTOR.get();
+        if self.reactor != reactor {
+            let stream = self.stream.take().ok_or_else(lost_stream)?.into_std()?;
+            self.stream = Some(tokio::net::TcpStream::from_std(stream)?);
+            self.reactor = reactor;
+        }
+        self.stream.as_mut().map(Pin::new).ok_or_else(lost_stream)
+    }
+}
+
+fn lost_stream() -> std::io::Error {
+    std::io::ErrorKind::NotConnected.into()
+}
 
 /// Server connections open now.
+static OPEN: AtomicUsize = AtomicUsize::new(0);
+
 pub(crate) fn open_connections() -> usize {
-    SERVED
-        .iter()
-        .map(|served| served.load(Ordering::Relaxed))
-        .sum()
+    OPEN.load(Ordering::Relaxed)
 }
 
-/// Whether the first reactor has more connections than the thread of the
-/// program serves by itself faster than with help.
+/// Whether the native threads have the connections, because the thread of the
+/// program cannot serve them all by itself.
 static CROWDED: AtomicBool = AtomicBool::new(false);
 
-/// The place of a server connection on one reactor, where it stays: reactors
-/// that passed work to each other would wake one another at every request. The
-/// second one is used only once the first has several connections.
+/// The place of a server connection: the first reactor while the thread of the
+/// program can serve every request, and either of them when it is full.
 pub(crate) struct ConnectionPlace {
-    second: Option<&'static tokio::runtime::Runtime>,
+    moves: bool,
 }
 
 impl ConnectionPlace {
     /// Connections that the thread of the program serves faster alone.
     const FEW: usize = 4;
 
-    pub(crate) fn take() -> Self {
-        let [first, second] = [0, 1].map(|index: usize| SERVED[index].load(Ordering::Relaxed));
-        let second = Self::belongs_on_second(first, second)
-            .then(second_runtime)
-            .flatten();
-        Self::on(second)
+    /// For a connection over a [`MovingStream`].
+    pub(crate) fn moving() -> Self {
+        Self::new(true)
     }
 
     /// The reactor where every stream begins.
     pub(crate) fn first() -> Self {
-        Self::on(None)
+        Self::new(false)
     }
 
-    fn on(second: Option<&'static tokio::runtime::Runtime>) -> Self {
-        SERVED[usize::from(second.is_some())].fetch_add(1, Ordering::Relaxed);
+    fn new(moves: bool) -> Self {
+        OPEN.fetch_add(1, Ordering::Relaxed);
         Self::count();
-        Self { second }
-    }
-
-    /// Where a connection goes when the reactors serve this many.
-    fn belongs_on_second(first: usize, second: usize) -> bool {
-        first >= Self::FEW && second < first
+        Self { moves }
     }
 
     fn count() {
-        let served = open_connections();
         let before = CROWDED.load(Ordering::Relaxed);
-        let now = match processors() {
-            1 => false,
-            2..PROCESSORS_FOR_TWO => answer_time::is_long() && Self::crowded(before, served),
-            _ => Self::crowded(before, served),
-        };
-        if now != before {
-            CROWDED.store(now, Ordering::Relaxed);
+        let now = processors() > 1
+            && load::is_full()
+            && Self::crowded(before, open_connections())
+            && (processors() >= PROCESSORS_FOR_TWO || answer_time::is_long());
+        if now != before
+            && CROWDED
+                .compare_exchange(before, now, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+        {
+            SHARING.fetch_add(1, Ordering::AcqRel);
             relief::hurry();
         }
     }
@@ -478,44 +560,186 @@ impl ConnectionPlace {
         served > if before { Self::FEW / 2 } else { Self::FEW }
     }
 
-    /// Moves an accepted stream to this place.
-    pub(crate) fn adopt(
-        &self,
-        stream: tokio::net::TcpStream,
-    ) -> std::io::Result<tokio::net::TcpStream> {
-        let Some(second) = self.second else {
-            return Ok(stream);
-        };
-        let stream = stream.into_std()?;
-        let _entered = second.handle().enter();
-        tokio::net::TcpStream::from_std(stream)
-    }
-
     pub(crate) fn spawn<F>(&self, future: F) -> ReactorTask<F::Output>
     where
         F: Future + Send + 'static,
         F::Output: Send + 'static,
     {
-        match self.second {
-            Some(second) => ReactorTask(Running::Tokio(second.spawn(future))),
-            None => {
-                runtime();
-                ReactorTask(Running::Beside(beside::spawn(future)))
-            }
-        }
+        runtime();
+        ReactorTask(Running::Beside(beside::spawn(future, self.moves)))
     }
 }
 
 impl Drop for ConnectionPlace {
     fn drop(&mut self) {
-        SERVED[usize::from(self.second.is_some())].fetch_sub(1, Ordering::Relaxed);
+        OPEN.fetch_sub(1, Ordering::Relaxed);
         Self::count();
+    }
+}
+
+/// Whether the requests fill the thread of the program.
+///
+/// Sharing them answers about a third more, and takes twice the processor time
+/// for each one. So it waits until that thread has no time left, and ends when
+/// the thread has plenty again.
+pub(crate) mod load {
+    use super::*;
+    use std::cell::RefCell;
+    use std::time::{Duration, Instant};
+
+    /// Requests from one look at the clock to the next.
+    const EVERY: u32 = 8;
+    /// The least time that is measured at once. Windows counts the processor
+    /// time of a thread in steps of 16 ms.
+    const WINDOW: Duration = Duration::from_millis(if cfg!(windows) { 125 } else { 10 });
+    /// Measurements in a row that have to agree before sharing.
+    const AGREE: u32 = 2;
+    /// Part of its time that a full thread works.
+    pub(super) const FULL: f64 = 0.9;
+    /// The same while the others help, when it could do everything alone.
+    pub(super) const LIGHT: f64 = 0.35;
+    /// How long the load has to be light before the help ends.
+    pub(super) const HOLD: Duration = Duration::from_millis(50);
+    const LONGEST_HOLD: Duration = Duration::from_secs(10);
+
+    static IS_FULL: AtomicBool = AtomicBool::new(false);
+
+    pub(super) fn is_full() -> bool {
+        IS_FULL.load(Ordering::Relaxed)
+    }
+
+    /// What is known of the load of one thread.
+    pub(super) struct Watch {
+        pub(super) full: bool,
+        agreed: u32,
+        light_since: Option<Instant>,
+        ended: Option<Instant>,
+        hold: Duration,
+    }
+
+    impl Watch {
+        pub(super) const fn new() -> Self {
+            Self {
+                full: false,
+                agreed: 0,
+                light_since: None,
+                ended: None,
+                hold: HOLD,
+            }
+        }
+
+        /// Adds that the thread worked this part of the time from `start` to
+        /// `end`. Help that is soon needed again lasts longer each time, so a
+        /// load near the limit does not spend its time changing.
+        pub(super) fn measured(&mut self, start: Instant, end: Instant, worked: f64) {
+            if !self.full {
+                self.agreed = if worked >= FULL { self.agreed + 1 } else { 0 };
+                if self.agreed >= AGREE {
+                    let soon = self.ended.is_some_and(|ended| end - ended < self.hold * 4);
+                    self.hold = if soon {
+                        (self.hold * 2).min(LONGEST_HOLD)
+                    } else {
+                        HOLD
+                    };
+                    self.full = true;
+                    self.light_since = None;
+                }
+            } else if worked >= LIGHT {
+                self.light_since = None;
+            } else if end - *self.light_since.get_or_insert(start) >= self.hold {
+                self.full = false;
+                self.agreed = 0;
+                self.ended = Some(end);
+            }
+        }
+    }
+
+    struct Window {
+        requests: u32,
+        start: Option<(Instant, Duration)>,
+        watch: Watch,
+    }
+
+    thread_local! {
+        static NOW: RefCell<Window> = const {
+            RefCell::new(Window { requests: 0, start: None, watch: Watch::new() })
+        };
+    }
+
+    /// Notes a request that the thread of the program is about to answer.
+    pub(crate) fn request() {
+        if processors() < 2 {
+            return;
+        }
+        NOW.with_borrow_mut(|window| {
+            window.requests = window.requests.wrapping_add(1);
+            if !window.requests.is_multiple_of(EVERY) {
+                return;
+            }
+            let now = Instant::now();
+            if (window.start).is_some_and(|(start, _)| now - start < WINDOW) {
+                return;
+            }
+            let Some(worked) = thread_time() else {
+                return;
+            };
+            if let Some((start, before)) = window.start.replace((now, worked)) {
+                let part =
+                    worked.saturating_sub(before).as_secs_f64() / (now - start).as_secs_f64();
+                let was_full = window.watch.full;
+                window.watch.measured(start, now, part);
+                if window.watch.full != was_full {
+                    IS_FULL.store(window.watch.full, Ordering::Relaxed);
+                    ConnectionPlace::count();
+                }
+            }
+        });
+    }
+
+    /// Processor time that this thread has used.
+    #[cfg(unix)]
+    pub(super) fn thread_time() -> Option<Duration> {
+        let mut time = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: `time` is valid for writing.
+        let read = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut time) };
+        (read == 0).then(|| {
+            Duration::from_secs(time.tv_sec as u64) + Duration::from_nanos(time.tv_nsec as u64)
+        })
+    }
+
+    #[cfg(windows)]
+    pub(super) fn thread_time() -> Option<Duration> {
+        use windows_sys::Win32::Foundation::FILETIME;
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadTimes};
+        let zero = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        let [mut created, mut ended, mut system, mut user] = [zero; 4];
+        // SAFETY: the handle is this thread's, and the rest is valid for writing.
+        let read = unsafe {
+            GetThreadTimes(
+                GetCurrentThread(),
+                &mut created,
+                &mut ended,
+                &mut system,
+                &mut user,
+            )
+        };
+        (read != 0).then(|| {
+            let steps = [system, user]
+                .map(|time| u64::from(time.dwHighDateTime) << 32 | u64::from(time.dwLowDateTime));
+            Duration::from_nanos((steps[0] + steps[1]) * 100)
+        })
     }
 }
 
 /// How long the program takes to answer a request, apart from the network.
 ///
-/// With few processors a crowd has a single reactor. Handing it each request
+/// With few processors only the first reactor helps. Handing it each request
 /// costs more than it saves when the program has almost nothing to do.
 pub(crate) mod answer_time {
     use super::*;
@@ -1071,51 +1295,153 @@ mod tests {
     }
 
     #[test]
-    fn a_few_connections_stay_on_one_reactor_and_more_are_shared() {
-        let (mut first, mut second) = (0, 0);
-        for _ in 0..ConnectionPlace::FEW {
-            assert!(!ConnectionPlace::belongs_on_second(first, second));
-            first += 1;
+    fn only_a_full_thread_gets_help_and_keeps_it_while_it_is_busy() {
+        use load::{FULL, HOLD, LIGHT, Watch};
+        use std::time::Duration;
+        let start = std::time::Instant::now();
+        let step = Duration::from_millis(10);
+        let mut at = 0;
+        let mut measure = |watch: &mut Watch, worked: f64| {
+            at += 1;
+            watch.measured(start + step * (at - 1), start + step * at, worked);
+            watch.full
+        };
+        let mut watch = Watch::new();
+        // One measurement alone, or a thread with time left, is not enough.
+        for worked in [1.0, FULL - 0.01, 1.0, 0.5] {
+            assert!(!measure(&mut watch, worked));
         }
-        for _ in 0..100 {
-            if ConnectionPlace::belongs_on_second(first, second) {
-                second += 1;
-            } else {
-                first += 1;
+        assert!(!measure(&mut watch, 1.0));
+        assert!(measure(&mut watch, 1.0));
+        // Neither is a short rest enough to end it.
+        let rest = HOLD.as_millis() / step.as_millis();
+        for _ in 0..3 {
+            for _ in 1..rest {
+                assert!(measure(&mut watch, LIGHT - 0.01));
             }
+            assert!(measure(&mut watch, LIGHT));
         }
-        assert!(first.abs_diff(second) <= 1, "{first} and {second}");
+        for _ in 1..rest {
+            assert!(measure(&mut watch, 0.0));
+        }
+        assert!(!measure(&mut watch, 0.0));
+        // Needed again at once, it lasts twice as long.
+        assert!(!measure(&mut watch, 1.0));
+        assert!(measure(&mut watch, 1.0));
+        for _ in 1..rest * 2 {
+            assert!(measure(&mut watch, 0.0));
+        }
+        assert!(!measure(&mut watch, 0.0));
     }
 
     #[test]
-    fn a_connection_moves_to_the_second_reactor_and_is_served_there() {
+    fn the_time_of_a_thread_counts_what_it_works_and_not_what_it_sleeps() {
+        use std::time::{Duration, Instant};
+        let before = load::thread_time().unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        let slept = load::thread_time().unwrap() - before;
+        let started = Instant::now();
+        while load::thread_time().unwrap() - before - slept < Duration::from_millis(60) {
+            assert!(started.elapsed() < Duration::from_secs(20));
+        }
+        assert!(slept < Duration::from_millis(50), "{slept:?}");
+    }
+
+    #[test]
+    fn a_stream_follows_its_connection_to_the_second_reactor_and_back() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let Some(second) = second_runtime() else {
+        if !has_second_reactor() {
             return;
-        };
-        let outcome = Executor::new().run_with_root(|| {
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            let mut peer = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-            let (stream, _) = listener.accept().unwrap();
-            stream.set_nonblocking(true).unwrap();
-            let place = ConnectionPlace::on(Some(second));
-            let stream = {
-                let _entered = runtime().handle().enter();
-                tokio::net::TcpStream::from_std(stream).unwrap()
-            };
-            let mut stream = place.adopt(stream).unwrap();
-            let served = place.spawn(async move {
-                let mut byte = [0];
-                stream.read_exact(&mut byte).await.unwrap();
-                stream.write_all(&[byte[0] + 1]).await.unwrap();
-                std::thread::current().name().map(str::to_owned)
-            });
-            std::io::Write::write_all(&mut peer, &[7]).unwrap();
-            let thread = block_on_current(served).unwrap().unwrap();
-            assert_eq!(thread.as_deref(), Some("zirk-network-reactor-2"));
-            let mut byte = [0];
-            std::io::Read::read_exact(&mut peer, &mut byte).unwrap();
-            assert_eq!(byte, [8]);
+        }
+        struct Stream(MovingStream);
+        impl tokio::io::AsyncRead for Stream {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                context: &mut Context<'_>,
+                buffer: &mut tokio::io::ReadBuf<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                self.0.here()?.poll_read(context, buffer)
+            }
+        }
+        impl tokio::io::AsyncWrite for Stream {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                context: &mut Context<'_>,
+                bytes: &[u8],
+            ) -> Poll<std::io::Result<usize>> {
+                self.0.here()?.poll_write(context, bytes)
+            }
+            fn poll_flush(
+                mut self: Pin<&mut Self>,
+                context: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                self.0.here()?.poll_flush(context)
+            }
+            fn poll_shutdown(
+                mut self: Pin<&mut Self>,
+                context: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                self.0.here()?.poll_shutdown(context)
+            }
+        }
+
+        const CONNECTIONS: usize = 4;
+        const ROUNDS: u8 = 60;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        // Each byte comes back one higher, whoever serves it.
+        let peers: Vec<_> = (0..CONNECTIONS)
+            .map(|number| {
+                let mut peer = std::net::TcpStream::connect(address).unwrap();
+                let (served, _) = listener.accept().unwrap();
+                served.set_nonblocking(true).unwrap();
+                let asks = std::thread::spawn(move || {
+                    let limit = Some(std::time::Duration::from_secs(20));
+                    peer.set_read_timeout(limit).unwrap();
+                    for round in 0..ROUNDS {
+                        // The sharing starts and ends while they wait and ask.
+                        if number == 0 && round % 10 == 9 {
+                            SHARING.fetch_add(1, Ordering::AcqRel);
+                        }
+                        std::io::Write::write_all(&mut peer, &[round]).unwrap();
+                        let mut byte = [0];
+                        std::io::Read::read_exact(&mut peer, &mut byte).unwrap();
+                        assert_eq!(byte, [round + 1]);
+                    }
+                });
+                (served, asks)
+            })
+            .collect();
+        let outcome = Executor::new().run_with_root(move || {
+            let (streams, asks): (Vec<_>, Vec<_>) = peers.into_iter().unzip();
+            let served: Vec<_> = streams
+                .into_iter()
+                .map(|stream| {
+                    let stream = {
+                        let _entered = runtime().handle().enter();
+                        tokio::net::TcpStream::from_std(stream).unwrap()
+                    };
+                    ConnectionPlace::moving().spawn(async move {
+                        let mut stream = Stream(stream.into());
+                        let mut reactors = [false; 2];
+                        let mut byte = [0];
+                        while stream.read_exact(&mut byte).await.is_ok() {
+                            reactors[REACTOR.get()] = true;
+                            stream.write_all(&[byte[0] + 1]).await.unwrap();
+                        }
+                        reactors
+                    })
+                })
+                .collect();
+            let mut reactors = [false; 2];
+            for task in served {
+                let used = block_on_current(task).unwrap().unwrap();
+                reactors = [0, 1].map(|index| reactors[index] || used[index]);
+            }
+            assert_eq!(reactors, [true; 2]);
+            for peer in asks {
+                peer.join().unwrap();
+            }
             0
         });
         assert!(matches!(outcome, crate::task::TaskOutcome::Value(0)));
