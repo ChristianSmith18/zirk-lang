@@ -8074,35 +8074,55 @@ impl<'a> Checker<'a> {
                     });
                 // With `std.data`, what the rules find goes to the list of the
                 // document. Without an object there is nothing else to read.
-                let failed_rules = rules.map_or(String::new(), |rules| {
-                    let after = if implicit_constructor || only_declares_fields {
-                        String::new()
-                    } else {
-                        format!("{order_issues}throw {}(__json_issues); ", rules.json_error)
-                    };
-                    format!(
-                        " catch {}(__json_error) {{ for __json_issue in __json_error.issues() {{ __json_issues.add(__json_issue); }} {after}}}",
-                        rules.error
-                    )
-                });
+                let failed_rules = |stops: bool| {
+                    rules.map_or(String::new(), |rules| {
+                        let after = if stops {
+                            format!("{order_issues}throw {}(__json_issues); ", rules.json_error)
+                        } else {
+                            String::new()
+                        };
+                        format!(
+                            " catch {}(__json_error) {{ for __json_issue in __json_error.issues() {{ __json_issues.add(__json_issue); }} {after}}}",
+                            rules.error
+                        )
+                    })
+                };
                 let construct_instance = if class
                     .constructors
                     .iter()
                     .any(|constructor| constructor.throws.is_some())
                 {
-                    let created = format!("mut __json_instance: {} = ", class.name.name);
+                    let name = &class.name.name;
+                    let created = format!("mut __json_instance: {name} = ");
                     let (before, after) = construct_instance
                         .split_once(&created)
                         .expect("every form of the codec creates the instance this way");
-                    format!(
-                        "{before}mut __json_instance: {name};\ntry {{\n__json_instance = {after}\n{validate}}}{failed_rules} catch JsonConversionError(__json_error) {{ throw __json_error; }} catch Throwable(__json_error) {{ throw JsonConversionError(__json_error.message()); }}",
-                        name = class.name.name,
-                        validate = if validations.is_empty() {
-                            ""
+                    let validate = if validations.is_empty() {
+                        ""
+                    } else {
+                        "__json_instance.__json_validate();\n"
+                    };
+                    let attempt = |body: &str, stops: bool| {
+                        let failed_rules = failed_rules(stops);
+                        format!(
+                            "try {{\n{body}}}{failed_rules} catch JsonConversionError(__json_error) {{ throw __json_error; }} catch Throwable(__json_error) {{ throw JsonConversionError(__json_error.message()); }}\n"
+                        )
+                    };
+                    let steps = if implicit_constructor || only_declares_fields {
+                        // The object exists when its rules are checked, so the
+                        // rest of the document is read after they fail.
+                        let (create, rest) = after.split_once(");").expect("a call");
+                        let rest = format!("{rest}\n{validate}");
+                        let create = attempt(&format!("__json_instance = {create});\n"), true);
+                        if rest.trim().is_empty() {
+                            create
                         } else {
-                            "__json_instance.__json_validate();\n"
-                        },
-                    )
+                            create + &attempt(&rest, false)
+                        }
+                    } else {
+                        attempt(&format!("__json_instance = {after}\n{validate}"), true)
+                    };
+                    format!("{before}mut __json_instance: {name};\n{steps}")
                 } else {
                     construct_instance
                 };
@@ -27371,7 +27391,7 @@ impl<'a> Checker<'a> {
         // loop wrote for the loops around it.
         let written = self.flow_state.written().clone();
 
-        let has_break = self.contains_break(&stmt.body);
+        let has_break = !breaks.is_empty();
         // The next turn starts from the end of this one, if anything gets
         // there, and what follows the loop from each `break` too.
         let turns = !body_flow.is_dead();
@@ -27442,31 +27462,6 @@ impl<'a> Checker<'a> {
         // unreachable, which is what lets a function end on one without a
         // `return`. A conditional loop may run zero times.
         stmt.condition.is_none() && !has_break && body_returns
-    }
-
-    /// Whether a block can leave its loop through `break`.
-    ///
-    /// Nested loops are skipped: their `break` belongs to them.
-    fn contains_break(&self, block: &Block) -> bool {
-        fn in_stmt(stmt: &Stmt) -> bool {
-            match stmt {
-                Stmt::Break(_) => true,
-                Stmt::Block(b) => b.statements.iter().any(in_stmt),
-                Stmt::If(i) => {
-                    i.then_branch.statements.iter().any(in_stmt)
-                        || match &i.else_branch {
-                            Some(ElseBranch::Block(b)) => b.statements.iter().any(in_stmt),
-                            Some(ElseBranch::If(nested)) => in_stmt(&Stmt::If((**nested).clone())),
-                            None => false,
-                        }
-                }
-                // A `break` inside a nested loop exits that one, not this.
-                Stmt::Loop(_) | Stmt::ForIn(_) => false,
-                _ => false,
-            }
-        }
-
-        block.statements.iter().any(in_stmt)
     }
 
     fn check_for_in(&mut self, stmt: &ForInStmt) {
@@ -34271,7 +34266,6 @@ impl<'a> Checker<'a> {
         if self.in_constructor
             && matches!(&*expr.object, Expr::This(_))
             && let Some(field) = self.scopes.resolve(&field_name(&expr.name.name))
-            && !field.captured
             && !field.binding.initialized
         {
             self.read_without_value(&expr.name, field.binding.span);
