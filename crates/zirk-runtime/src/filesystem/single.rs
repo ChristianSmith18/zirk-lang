@@ -559,7 +559,6 @@ mod identity {
         FsError, authorize, map_io, open_directory_chain, open_verified_parent, path_scope,
         requested_path, unresolved_scope, win32,
     };
-    use super::io;
 
     /// The identity of one object, held open so its file index cannot be
     /// reused before the comparison.
