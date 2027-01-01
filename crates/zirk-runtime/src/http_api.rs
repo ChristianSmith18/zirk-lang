@@ -1459,6 +1459,7 @@ fn http_server_error_code(error: crate::http_runtime::HttpRuntimeError) -> i32 {
         crate::http_runtime::HttpRuntimeError::InvalidJson => 9,
         crate::http_runtime::HttpRuntimeError::InvalidServerIdentity => 17,
         crate::http_runtime::HttpRuntimeError::KeyMismatch => 18,
+        crate::http_runtime::HttpRuntimeError::AddressInUse => 19,
     }
 }
 
@@ -2480,6 +2481,7 @@ fn error_code(error: crate::http_runtime::HttpRuntimeError) -> i32 {
         E::UnsupportedMethod => 14,
         E::InvalidServerIdentity => 17,
         E::KeyMismatch => 18,
+        E::AddressInUse => 19,
     }
 }
 

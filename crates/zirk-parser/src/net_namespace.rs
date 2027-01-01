@@ -87,6 +87,7 @@ const MEMBERS: &[(&str, &[&str])] = &[
     (
         "tls",
         &[
+            "TLSCertificate",
             "TLSConfiguration",
             "TLSError",
             "TLSListener",

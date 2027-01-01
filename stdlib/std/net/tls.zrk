@@ -80,6 +80,57 @@ share enum TLSVersion {
     Tls13,
 }
 
+// When a certificate starts and stops being valid. A server starts with an
+// expired one, and its clients are the ones that refuse it.
+share class TLSCertificate {
+    private inmut from_value: Instant;
+    private inmut until_value: Instant;
+
+    private construct(first: Instant, last: Instant) {
+        this.from_value = first;
+        this.until_value = last;
+    }
+
+    // Reads a DER value or the bytes of a PEM file. Of a file with the whole
+    // chain, it reads the first certificate, which is the one of the server.
+    static read(file: Array<Byte>): Result<TLSCertificate, TLSError> {
+        return match TLSCertificate.tls_configuration_native(101, 0 as UInt64, "", file) {
+            Error(error) => Error<TLSCertificate, TLSError>(error);
+            Ok(dates) => {
+                inmut fields = dates.split(" ");
+                inmut first = TLSCertificate.instant(fields[0]);
+                inmut last = TLSCertificate.instant(fields[1]);
+                if first == null || last == null {
+                    return Error(TLSError.InvalidServerIdentity);
+                }
+                Ok<TLSCertificate, TLSError>(TLSCertificate(first, last));
+            }
+        };
+    }
+
+    valid_from(): Instant { return this.from_value; }
+    valid_until(): Instant { return this.until_value; }
+
+    private static instant(seconds: String): Instant? {
+        return match Int64.parse(seconds) {
+            Ok(value) => match Instant.from_unix_seconds(value) {
+                Ok(at) => at;
+                Error(_) => null;
+            };
+            Error(_) => null;
+        };
+    }
+
+    private static tls_configuration_native(
+        op: Int32,
+        handle: UInt64,
+        text: String,
+        data: Array<Byte>,
+    ): Result<String, TLSError> {
+        return Error(TLSError.Closed);
+    }
+}
+
 share class TLSConfiguration implements Stringifiable {
     private inmut settings_value: String;
     private inmut data_value: Array<Byte>;

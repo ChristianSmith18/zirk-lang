@@ -1248,8 +1248,42 @@ pub(crate) fn client_tls_config_with_identity(
     Ok(Arc::new(config))
 }
 
-/// Reads the identity of a server. Each element of the chain, and the key, is
-/// one DER value or the text of a PEM file, which can hold the whole chain.
+/// The certificates of an identity. Each element is one DER value or the text
+/// of a PEM file, which can hold the whole chain.
+fn identity_chain(
+    elements: Vec<Vec<u8>>,
+) -> Option<Vec<tokio_rustls::rustls::pki_types::CertificateDer<'static>>> {
+    use tokio_rustls::rustls::pki_types::{CertificateDer, pem::PemObject};
+
+    const MAX_CERTIFICATES: usize = 64;
+    let mut certificates = Vec::with_capacity(elements.len());
+    for element in elements {
+        if !is_pem(&element) {
+            certificates.push(CertificateDer::from(element));
+            continue;
+        }
+        let before = certificates.len();
+        for certificate in CertificateDer::pem_slice_iter(&element) {
+            certificates.push(certificate.ok()?);
+        }
+        if certificates.len() == before {
+            return None;
+        }
+    }
+    (certificates.len() <= MAX_CERTIFICATES).then_some(certificates)
+}
+
+/// The private key of an identity, as a DER value or the text of a PEM file.
+fn identity_key(key: &[u8]) -> Option<tokio_rustls::rustls::pki_types::PrivateKeyDer<'static>> {
+    use tokio_rustls::rustls::pki_types::{PrivateKeyDer, pem::PemObject};
+    if is_pem(key) {
+        PrivateKeyDer::from_pem_slice(key).ok()
+    } else {
+        Some(PrivateKeyDer::try_from(key).ok()?.clone_key())
+    }
+}
+
+/// Reads the identity of a server.
 fn server_identity(
     chain: Vec<Vec<u8>>,
     private_key: &[u8],
@@ -1260,40 +1294,14 @@ fn server_identity(
     ),
     NetworkTransportError,
 > {
-    use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
-
-    const MAX_CERTIFICATES: usize = 64;
-    const INVALID: NetworkTransportError = NetworkTransportError::InvalidServerIdentity;
-    let mut certificates = Vec::with_capacity(chain.len());
-    for element in chain {
-        if !is_pem(&element) {
-            certificates.push(CertificateDer::from(element));
-            continue;
-        }
-        let before = certificates.len();
-        for certificate in CertificateDer::pem_slice_iter(&element) {
-            certificates.push(certificate.map_err(|_| INVALID)?);
-        }
-        if certificates.len() == before {
-            return Err(INVALID);
-        }
-    }
-    if certificates.len() > MAX_CERTIFICATES {
-        return Err(INVALID);
-    }
-    let key = if is_pem(private_key) {
-        PrivateKeyDer::from_pem_slice(private_key).map_err(|_| INVALID)?
-    } else {
-        PrivateKeyDer::try_from(private_key)
-            .map_err(|_| INVALID)?
-            .clone_key()
-    };
-    Ok((certificates, key))
+    identity_chain(chain)
+        .zip(identity_key(private_key))
+        .ok_or(NetworkTransportError::InvalidServerIdentity)
 }
 
 /// PEM is text with a mark, after any other text. DER is not valid UTF-8 in
 /// practice: a key or a signature has random bytes.
-fn is_pem(bytes: &[u8]) -> bool {
+pub(crate) fn is_pem(bytes: &[u8]) -> bool {
     const MARK: &[u8] = b"-----BEGIN ";
     std::str::from_utf8(bytes).is_ok() && bytes.windows(MARK.len()).any(|part| part == MARK)
 }
@@ -1325,7 +1333,6 @@ pub(crate) fn client_identity_resolver(
     certificate_chain_der: Vec<Vec<u8>>,
     private_key_der: &[u8],
 ) -> Result<Arc<dyn tokio_rustls::rustls::client::ResolvesClientCert>, ClientIdentityError> {
-    use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
     use tokio_rustls::rustls::server::ParsedCertificate;
     use tokio_rustls::rustls::{Error, InconsistentKeys, RootCertStore, client::ClientConfig};
 
@@ -1340,17 +1347,14 @@ pub(crate) fn client_identity_resolver(
     {
         return Err(ClientIdentityError::TooLarge);
     }
-    let chain: Vec<_> = certificate_chain_der
-        .into_iter()
-        .map(CertificateDer::from)
-        .collect();
+    let chain =
+        identity_chain(certificate_chain_der).ok_or(ClientIdentityError::InvalidCertificate)?;
     for certificate in &chain {
         ParsedCertificate::try_from(certificate)
             .map_err(|_| ClientIdentityError::InvalidCertificate)?;
     }
-    let private_key = PrivateKeyDer::try_from(private_key_der)
-        .map_err(|_| ClientIdentityError::InvalidPrivateKey)?
-        .clone_key();
+    let private_key =
+        identity_key(private_key_der).ok_or(ClientIdentityError::InvalidPrivateKey)?;
     let config = ClientConfig::builder()
         .with_root_certificates(RootCertStore::empty())
         .with_client_auth_cert(chain, private_key)
@@ -3442,6 +3446,13 @@ mod tests {
         );
         assert_eq!(
             TlsServerConfig::from_der(vec![certificate], vec![0, 1, 2], false).err(),
+            Some(NetworkTransportError::InvalidServerIdentity)
+        );
+        // An RSA key of 1024 bits, which rustls does not take.
+        let weak = include_bytes!("../testdata/tls-weak-rsa-cert.der").to_vec();
+        let weak_key = include_bytes!("../testdata/tls-weak-rsa-key.der").to_vec();
+        assert_eq!(
+            TlsServerConfig::from_der(vec![weak], weak_key, false).err(),
             Some(NetworkTransportError::InvalidServerIdentity)
         );
     }

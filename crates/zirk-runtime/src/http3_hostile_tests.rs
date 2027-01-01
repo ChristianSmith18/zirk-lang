@@ -618,12 +618,13 @@ fn a_handler_that_asks_for_them_answers_the_refused_bodies() {
         assert_eq!(refusal.is_some(), request.body().is_empty());
         http::Response::new(Http3ResponseBody::Buffered(text.into()))
     };
+    let expanding = gzip(vec![b'a'; 1025]);
     let (handled, _, answers) = serve_handler(limits, None, handler, |mut requests| async move {
         let coded = [("content-encoding", "gzip".to_owned())];
         vec![
             exchange(&mut requests, &[], vec![b'a'; 1024]).await,
             exchange(&mut requests, &[], vec![b'a'; 1025]).await,
-            exchange(&mut requests, &coded, gzip(vec![b'a'; 1025])).await,
+            exchange(&mut requests, &coded, expanding).await,
             exchange(&mut requests, &coded, b"not gzip".to_vec()).await,
             exchange(&mut requests, &[], vec![b'a'; 1]).await,
         ]

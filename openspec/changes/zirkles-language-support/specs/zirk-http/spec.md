@@ -31,3 +31,35 @@ A listener with TLS SHALL accept its certificate chain and its private key as DE
 
 - **WHEN** the key is valid and is not the one of the certificate
 - **THEN** the error is `HTTPError.KeyMismatch`
+
+### Requirement: The server limits the body that a route reads
+
+A route SHALL read, as bytes, text, JSON, form or multipart, any body that `max_body_bytes` accepts. A body whose announced length is over that limit SHALL be refused without waiting for a peer that sends nothing.
+
+#### Scenario: Two megabytes in JSON
+
+- **WHEN** the limit is 16 MiB and a client sends 2 MB of JSON
+- **THEN** the route receives the value
+
+#### Scenario: A peer that announces and does not send
+
+- **WHEN** `Content-Length` is over the limit and the body does not arrive
+- **THEN** the client receives 413 in about half a second
+
+### Requirement: A port that is taken has its own error
+
+`HTTPServer.bind`, `bind_tls` and `serve_http3` SHALL answer `HTTPError.AddressInUse` when the operating system says that the address is in use.
+
+#### Scenario: Two listeners
+
+- **WHEN** a program binds the same port twice
+- **THEN** the second result is `HTTPError.AddressInUse`
+
+### Requirement: A program can read the dates of a certificate
+
+`TLSCertificate.read` SHALL give the start and the end of the validity of the first certificate of a DER value or a PEM file, and an error for anything else.
+
+#### Scenario: Warn before the end
+
+- **WHEN** a server reads its `fullchain.pem`
+- **THEN** `valid_until()` is the end of its own certificate, not of the ones that signed it

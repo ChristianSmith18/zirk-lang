@@ -1066,7 +1066,10 @@ listener; ALPN negotiates HTTP/2 and falls back to HTTP/1.1. The chain and the
 key are DER values or the bytes of PEM files, such as `fullchain.pem` and
 `privkey.pem`: `HTTPServer.bind_tls(endpoint, [chain], key)`. A certificate or a
 key that cannot be used is `HTTPError.InvalidServerIdentity`, and a key that
-belongs to another certificate is `HTTPError.KeyMismatch`. `serve_tls` and
+belongs to another certificate is `HTTPError.KeyMismatch`. `bind`, `bind_tls`
+and `serve_http3` answer `HTTPError.AddressInUse` when another program has the
+port. An expired certificate is not an error: read its dates with
+`TLSCertificate`, in `std.net::tls`. `serve_tls` and
 `serve_tls_once` handle one request per accepted connection. For HTTP/2-only
 operation on an accepted TLS stream, use `router.serve_tls_many(stream,
 max_requests)`: it admits the requested number of streams on one connection,
@@ -1796,8 +1799,9 @@ up to one hour, after which a stuck handler still frees its place.
   the header list, 16 KiB by default.
 - The body limit applies to the body as received and to the decoded body. A
   request over it, compressed or not, receives `413` and the handler does not
-  run. A router with `on_rejection` writes that answer itself; see
-  [Refused bodies](#refused-bodies).
+  run. When `Content-Length` already says so, the answer waits only while the
+  body keeps arriving. A router with `on_rejection` writes that answer itself;
+  see [Refused bodies](#refused-bodies).
 - A `multipart/form-data` request with more parts than a lowered limit
   receives `413` before the handler runs. With the default of 256, the
   handler's own multipart parsing reports `TooManyFields`.

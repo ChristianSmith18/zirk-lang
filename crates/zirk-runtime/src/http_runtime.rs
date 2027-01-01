@@ -72,6 +72,7 @@ pub enum HttpRuntimeError {
     InvalidServerIdentity,
     /// The private key is not the one of the certificate.
     KeyMismatch,
+    AddressInUse,
     BodyConsumed,
     InvalidText,
     InvalidJson,
@@ -7708,6 +7709,10 @@ impl LastServer {
     }
 }
 
+/// How long a body that its length already refuses may stop arriving before the
+/// answer. It covers the round trip of a peer that is still sending.
+pub(crate) const REFUSED_BODY_IDLE: Duration = Duration::from_millis(500);
+
 async fn parse_incoming_request(
     request: Request<hyper::body::Incoming>,
     secure: bool,
@@ -7734,11 +7739,10 @@ async fn parse_incoming_request(
     }
     // A peer that waits for `100 Continue` has sent no body yet, so it can be
     // refused before it does.
-    let refused_before_sending = request
-        .headers()
-        .get(hyper::header::EXPECT)
-        .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"100-continue"))
-        && request.body().size_hint().lower() > limits.body_bytes as u64;
+    let announced_too_large = request.body().size_hint().lower() > limits.body_bytes as u64;
+    let refused_before_sending = announced_too_large
+        && (request.headers().get(hyper::header::EXPECT))
+            .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"100-continue"));
     let authority = request_authority(request.uri(), request.headers())
         .ok_or(HttpRuntimeError::InvalidRequest)?;
     let uri = request.uri();
@@ -7774,7 +7778,13 @@ async fn parse_incoming_request(
         return Ok(parsed);
     }
     // A body over the limit is still read, and thrown away, up to the fixed
-    // bound: closing with unread data could lose the 413.
+    // bound: closing with unread data could lose the 413. When its length says
+    // so from the start, only what keeps arriving is waited for.
+    let body_idle_timeout = if announced_too_large {
+        body_idle_timeout.min(REFUSED_BODY_IDLE)
+    } else {
+        body_idle_timeout
+    };
     let mut received = 0_usize;
     let deadline = tokio::time::Instant::now() + body_timeout;
     let read = tokio::time::timeout_at(deadline, async {
@@ -7798,7 +7808,8 @@ async fn parse_incoming_request(
         Ok::<_, HttpRuntimeError>(())
     })
     .await;
-    if received > limits.body_bytes {
+    if announced_too_large || received > limits.body_bytes {
+        parsed.body = Vec::new();
         return refuse_body(parsed, HttpRuntimeError::BodyTooLarge, limits);
     }
     read.map_err(|_| HttpRuntimeError::Timeout)??;

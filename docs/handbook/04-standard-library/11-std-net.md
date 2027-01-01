@@ -516,7 +516,22 @@ private key that the caller supplies. Each one is a DER value or the bytes of a
 PEM file, and one PEM file can hold the whole chain. A key protected with a
 password is not accepted. `TLSError.InvalidServerIdentity` says that the
 certificate or the key cannot be used, and `TLSError.KeyMismatch` that the key
-belongs to another certificate. `TLSListener.bind` creates a general TLS listener without advertising
+belongs to another certificate.
+
+A server starts with an expired certificate, and its clients refuse it.
+`TLSCertificate.read(file)` reads the first certificate of a DER value or a PEM
+file, and `valid_from()` and `valid_until()` are `Instant` values:
+
+```zirk
+match TLSCertificate.read(chain) {
+    Ok(certificate) => {
+        if certificate.valid_until() < Instant.now() { println("expired"); }
+    }
+    Error(error) => println(error);
+}
+```
+
+`TLSListener.bind` creates a general TLS listener without advertising
 an application protocol. For an HTTP server, use
 `TLSListener.bind_for_http(endpoint, certificate_chain_der, private_key_der,
 allow_tls12)`: it advertises `h2` and `http/1.1` through ALPN so
