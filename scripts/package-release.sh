@@ -30,7 +30,9 @@ done
 [ "$(uname -s)" = Darwin ] || fail "only macOS is packaged for now"
 arch="$(uname -m)"
 
+own_build=0
 if [ -z "$bin_dir" ]; then
+    own_build=1
     # The folder is named by the commit, so what is built must be that commit.
     if [ -e "$root/.git" ]; then
         git -C "$root" diff --quiet HEAD -- ||
@@ -121,6 +123,8 @@ done
 # What a program weighs at least. It grows when something that every program
 # uses starts to name a part that only some need.
 most=480000
+# What `--bin-dir` gives may not be optimized, as in the tests.
+[ "$own_build" = 1 ] || most=800000
 smallest="$(mktemp -d)"
 printf 'import { stdout } from std.io;\n\nstdout.println("ok");\n' >"$smallest/hello.zrk"
 (cd "$smallest" && "$folder/bin/zirk" build --release hello.zrk >/dev/null)
