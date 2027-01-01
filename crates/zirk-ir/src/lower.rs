@@ -38033,8 +38033,10 @@ impl<'a> FunctionLowering<'a> {
             let value = self.lower_expr_unprojected(value_expr);
             (value, self.type_of_operand(value))
         } else {
+            // The type of the value, and not the one that the expression has
+            // alone: a lookup that finds nothing is a `Result` there.
             let value = self.lower_expr(value_expr);
-            (value, self.type_of(value_expr, value_expr.span()))
+            (value, self.type_of_operand(value))
         };
         let is_null = if matches!(ty, IrType::Nullable(_)) {
             self.emit(InstKind::IsNull(value), IrType::Boolean, span)
