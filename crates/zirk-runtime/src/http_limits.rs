@@ -1,9 +1,10 @@
 //! The configurable limits of a served request: header count and size, body
 //! size, multipart parts and handler time.
 //!
-//! Every limit on a size can only be lowered from its default, so the memory a
-//! connection can hold is never above what the fixed limits allowed. Handler
-//! time can also be raised, up to an hour like the other server timeouts.
+//! Every limit on the size of a request can only be lowered from its default,
+//! so the memory a connection can hold is never above what the fixed limits
+//! allowed. Handler time can also be raised, up to an hour like the other server
+//! timeouts, and so can the memory of all the bodies together.
 
 use std::cell::Cell;
 use std::time::Duration;
@@ -27,6 +28,8 @@ pub(crate) struct ServerLimits {
     pub header_count: usize,
     /// Bytes of a body, both as received and after its content codings.
     pub body_bytes: usize,
+    /// Bytes of all the bodies that the server has at the same time.
+    pub body_memory: usize,
     pub multipart_parts: usize,
     pub handler_timeout: Duration,
     /// Whether the handler answers the requests whose body is refused, which
@@ -40,6 +43,7 @@ impl Default for ServerLimits {
             header_bytes: MAX_HTTP_HEADER_BYTES,
             header_count: MAX_HTTP_HEADER_COUNT,
             body_bytes: MAX_HTTP_BUFFERED_BODY_BYTES,
+            body_memory: crate::http_body_memory::DEFAULT_BYTES,
             multipart_parts: MAX_MULTIPART_PARTS,
             handler_timeout: DEFAULT_HTTP_SERVER_HANDLER_TIMEOUT,
             forward_refusals: false,
@@ -68,6 +72,7 @@ impl ServerLimits {
             multipart_parts: bounded(multipart_parts, 1, MAX_MULTIPART_PARTS)?,
             handler_timeout: Duration::from_millis(handler_timeout_ms),
             forward_refusals: false,
+            ..Self::default()
         })
     }
 
@@ -127,6 +132,11 @@ pub(crate) fn rejection(error: HttpRuntimeError) -> HttpResponseValues {
         HttpRuntimeError::UnsupportedCoding => {
             simple_response(415, b"unsupported content encoding")
         }
+        HttpRuntimeError::Overloaded => {
+            let mut answer = simple_response(503, b"too many request bodies");
+            let _ = answer.headers.insert("retry-after", b"5");
+            answer
+        }
         HttpRuntimeError::Timeout => simple_response(408, b"request body timed out"),
         _ => simple_response(400, b"invalid request"),
     }
@@ -157,6 +167,7 @@ pub extern "C-unwind" fn zirk_http_server_apply_limits(
     multipart_parts: u64,
     handler_timeout_ms: u64,
     forward_refusals: u64,
+    body_memory: u64,
 ) -> i32 {
     let limits = ServerLimits::new(
         header_bytes,
@@ -167,6 +178,7 @@ pub extern "C-unwind" fn zirk_http_server_apply_limits(
     )
     .map(|limits| ServerLimits {
         forward_refusals: forward_refusals != 0,
+        body_memory: usize::try_from(body_memory).unwrap_or(usize::MAX),
         ..limits
     });
     PENDING.set(limits);

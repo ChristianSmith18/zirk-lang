@@ -112,3 +112,10 @@
 
 - [x] 15.1 Answer simultaneous requests over one kept HTTP/2 connection, with TLS and by prior knowledge; verify more requests than handlers, a cancelled one, bodies past the share of the connection, a shutdown and full connections.
 - [x] 15.2 Run the full suite and `openspec validate --strict`.
+
+## 16. Many requests at the same time
+
+- [ ] 16.1 Judge a route by the fields and collections it shares and by the functions that a function value can be; verify routes that only look safe, in `http_routes`.
+- [ ] 16.2 Bound the memory of all the bodies of a server with `max_body_memory_bytes`; verify HTTP/1.1 and HTTP/2 with more large bodies than fit.
+- [ ] 16.3 Accept 1,024 connections and handlers without configuration.
+- [ ] 16.4 Run the full suite and `openspec validate --strict`.
