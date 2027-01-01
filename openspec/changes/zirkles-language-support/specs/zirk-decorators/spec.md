@@ -183,3 +183,42 @@ The argument of another decorator SHALL give, for the case of an enum without as
 
 - **WHEN** a test gives an object of a class that extends `Clock` for `Clock`
 - **THEN** every object that needs `Clock` receives it
+
+### Requirement: A step knows the route of its request
+`HTTPRequest.route` SHALL give a step the method, the declared path and the `route_metadata` of the route that answers the request, and null until the router chooses one. What a method says under a name SHALL replace what its class says. Two records of the same target with one name SHALL be an error. A step that passes on another request MUST NOT lose the route.
+
+#### Scenario: A guard reads roles
+- **WHEN** a route has the roles `Reader` and `Admin` and the request has neither
+- **THEN** a guard of the whole application refuses it before its parameters are read
+
+#### Scenario: A program without modules
+- **WHEN** a route of a program without modules has `route_metadata`
+- **THEN** its steps read it in the same way
+
+### Requirement: An application adds steps to every route
+`HTTPRouter.add_route_step` SHALL run a step in every route, before its parameters are read or around its handler once they are valid, and not when no route answers.
+
+#### Scenario: A rejected request
+- **WHEN** a parameter is not valid
+- **THEN** the steps around the handlers do not run
+
+### Requirement: A module can carry its API document
+A `route_document` record on a module SHALL put in the program the OpenAPI document of the routes that the module reaches. No route SHALL serve it by itself.
+
+#### Scenario: A module that does not ask for it
+- **WHEN** a module has no `route_document`
+- **THEN** `HTTPModule.document` returns null and the program does not contain the document
+
+### Requirement: Fields read together fail together
+The fields of a class whose initializers name the same `together` function SHALL all be read before any of them gets its value, and the constructor SHALL throw the one error that the function makes of all that failed.
+
+#### Scenario: Several variables are missing
+- **WHEN** three fields of a configuration cannot be read
+- **THEN** the constructor throws one error that can name the three
+
+### Requirement: A parameter can be the body as it was sent
+The binding `body` SHALL give a `String` or an `Array<Byte>` with the body of any media type. Text that is not UTF-8 SHALL be rejected.
+
+#### Scenario: The signature of a message
+- **WHEN** a route receives JSON in a parameter `Array<Byte>` with the binding `body`
+- **THEN** it gets the same bytes that the client sent

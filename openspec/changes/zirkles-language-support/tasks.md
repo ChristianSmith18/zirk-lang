@@ -61,3 +61,13 @@
 - [x] 10.7 Add `HTTPResponseEditor`, `HTTPResponse.set_status` and `HTTPResponse.set_header`; verify a handler that returns an object, `Void` and an `HTTPResponse`, and a status without content.
 - [x] 10.8 Run the full suite again.
 - [x] 10.9 Read the case of an enum as an argument of another decorator, and the alias of the type of a route parameter.
+
+## 11. Names, and what a step knows about its route
+
+- [ ] 11.1 Let a package declare in one file a name that another of its files imports from a library.
+- [ ] 11.2 Give `.value` of a case mapped to text the type of the text.
+- [ ] 11.3 Add `route_metadata`, `HTTPRequest.route` and `HTTPRouter.add_route_step`; verify a guard and a step around every handler, also with a request that a step replaces, and a program without modules.
+- [ ] 11.4 Add `route_document` and `HTTPModule.document`; verify that only the routes of the module are in it.
+- [ ] 11.5 Let a constructor read several fields before one error; verify one, several, and an error of another kind.
+- [ ] 11.6 Add the binding `body`; verify text, bytes and a refused type.
+- [ ] 11.7 Run the full suite and `openspec validate --strict`.
