@@ -33,6 +33,10 @@ SHALL name `RwLock<T>` or a redesign.
 - **WHEN** a `mutex.with` closure returns or stores the writable view
 - **THEN** compilation fails
 
+#### Scenario: a copy of a text leaves the lock
+- **WHEN** a closure over a `Mutex<String>` or an `RwLock<String>` returns `view.clone()` or a text that interpolates the view
+- **THEN** it compiles, and the result is a text of its own
+
 #### Scenario: awaiting under a mutex is rejected
 - **WHEN** a `mutex.with` closure calls `Timer.sleep` or a channel receive
 - **THEN** compilation fails and names `RwLock<T>` or a redesign

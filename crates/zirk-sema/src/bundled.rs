@@ -36,6 +36,15 @@ pub fn packages() -> impl Iterator<Item = &'static str> {
         .filter_map(|(path, _)| path.strip_suffix("/package.zrk"))
 }
 
+/// The files that publish the modules of `package` that only an import of their
+/// own name loads, such as `environment/file_package.zrk`.
+pub fn separate_modules(package: &str) -> impl Iterator<Item = &'static str> {
+    SOURCES.iter().filter_map(move |(path, _)| {
+        let file = path.strip_prefix(package)?.strip_prefix('/')?;
+        (file.ends_with("_package.zrk") && !file.contains('/')).then_some(*path)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

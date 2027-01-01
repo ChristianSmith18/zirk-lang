@@ -181,9 +181,9 @@ native backend is delivered.
 | Feature | Lexer | Parsed | Sema | Lowered | Runtime | CLI | Notes |
 |---|---|---|---|---|---|---|---|
 | `match ... with` | yes | yes | yes | yes | yes | yes | Single-resource and grouped `match ... with` parse, type-check, and lower; left-to-right acquisition and right-to-left cleanup are implemented. |
-| `Resource<E>` contract | yes | yes | yes | yes | yes | yes | `register_native_resource_contract`; the base `Resource<E>` contract is fully usable. Result-based `ResourceFailure` merging and cancellation-aware cleanup are implemented end-to-end; automatic suppression of a close failure while another exception propagates remains specified. |
+| `Resource<E>` contract | yes | yes | yes | yes | yes | yes | `register_native_resource_contract`; the base `Resource<E>` contract is fully usable. Result-based `ResourceFailure` merging and cancellation-aware cleanup are implemented end-to-end. A close failure that no `error` arm receives is raised, and one that happens while an exception propagates is suppressed on it. |
 | Single-resource cleanup | yes | yes | yes | yes | yes | yes | `fase-4c-recursos`. |
-| Grouped acquisition / transfer | yes | yes | yes | yes | yes | yes | Grouped `match ... with` acquisition/transfer parses, type-checks, lowers, and runs end-to-end. `transfer(r)` works with `TransferableResource`; use-after-transfer is rejected at compile time. Result-based `ResourceFailure` merging and cancellation-aware cleanup are implemented; automatic close-error suppression during a propagating exception remains specified. |
+| Grouped acquisition / transfer | yes | yes | yes | yes | yes | yes | Grouped `match ... with` acquisition/transfer parses, type-checks, lowers, and runs end-to-end. `transfer(r)` works with `TransferableResource`; use-after-transfer is rejected at compile time. Result-based `ResourceFailure` merging and cancellation-aware cleanup are implemented, and a close failure during a propagating exception is suppressed on it. |
 
 ## Phase 4d — Callable and binding completion
 

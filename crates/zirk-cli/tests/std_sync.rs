@@ -244,3 +244,106 @@ fn an_inferred_closure_result_stays_inside_its_lock() {
         );
     }
 }
+
+#[test]
+fn a_task_can_end_waiting_at_a_barrier() {
+    let output = zirk(
+        "run",
+        "sync_barrier_ends_task",
+        Some(
+            "import { Barrier } from std.sync;\n\
+             import { println } from std.io::stdout;\n\
+             inmut::strict gate = Barrier(2);\n\
+             concurrent {\n\
+                 spawn { println(\"a\"); gate.wait(); };\n\
+                 spawn { println(\"b\"); gate.wait(); };\n\
+             }\n\
+             concurrent {\n\
+                 inmut job = spawn { inmut half = 20; half + 1; };\n\
+                 inmut got = job.wait();\n\
+             }\n\
+             println(\"{got}\");\n",
+        ),
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n"),
+        "a\nb\n21\n"
+    );
+}
+
+#[test]
+fn a_lock_gives_a_copy_of_the_text_it_protects() {
+    let output = zirk(
+        "run",
+        "sync_mutex_text",
+        Some(
+            "import { Mutex, RwLock } from std.sync;\n\
+             import { println } from std.io::stdout;\n\
+             inmut::strict name: Mutex<String> = Mutex(\"one\");\n\
+             inmut copy = name.with((value: String): String => value.clone());\n\
+             name.with((value: String): Void => { value = \"two\"; });\n\
+             inmut shown = name.with((value: String): String => \"<{value}>\");\n\
+             println(\"{copy} {shown}\");\n\
+             inmut::strict title: RwLock<String> = RwLock(\"read\");\n\
+             inmut alone = title.read((value: String): String => \"{value}\");\n\
+             inmut kept = title.read((value: String): String => value.clone());\n\
+             println(\"{alone} {kept}\");\n",
+        ),
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n"),
+        "one <two>\nread read\n"
+    );
+}
+
+#[test]
+fn the_text_a_lock_protects_does_not_leave_it() {
+    for (name, call) in [
+        ("value", "name.with((value: String): String => value)"),
+        ("read", "title.read((value: String): String => value)"),
+    ] {
+        let source = format!(
+            "import {{ Mutex, RwLock }} from std.sync;\n\
+             fn read(name: Mutex<String>, title: RwLock<String>): String {{\n\
+                 return {call};\n\
+             }}\n"
+        );
+        let output = zirk("check", &format!("sync_text_leaves_{name}"), Some(&source));
+        let errors = String::from_utf8_lossy(&output.stderr);
+        assert!(errors.contains("error[E0485]"), "{errors}");
+        assert!(errors.contains("with `.clone()`"), "{errors}");
+    }
+}
+
+#[test]
+fn a_text_made_from_one_value_is_a_new_text() {
+    let output = zirk(
+        "run",
+        "sync_lone_interpolation",
+        Some(
+            "import { println } from std.io::stdout;\n\
+             inmut letter = 'a';\n\
+             mut made = \"{letter}\";\n\
+             made[0] = 'b';\n\
+             mut told = letter.to_string();\n\
+             told[0] = 'c';\n\
+             inmut word = \"xy\";\n\
+             mut other = \"{word}\";\n\
+             other[0] = 'z';\n\
+             println(\"{letter} {made} {told} {word} {other}\");\n",
+        ),
+    );
+    let printed = String::from_utf8_lossy(&output.stdout);
+    let errors = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(printed.trim_end(), "a b c xy zy", "{errors}");
+}

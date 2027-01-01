@@ -353,3 +353,105 @@ fn a_block_does_not_close_what_a_resource_borrowed() {
     );
     assert!(!outcome.stderr.contains("W0499"), "{}", outcome.stderr);
 }
+
+const STUCK: &str = r#"import { println } from std.io::stdout;
+class Jam implements Error {
+    construct(private inmut place: String) { }
+    message(): String { return this.place + " is jammed"; }
+    code(): String { return "JAM"; }
+    suppressed(): List<Error> { return []; }
+    cause(): Error? { return null; }
+}
+class Hatch implements Resource<Error> {
+    construct(private inmut place: String) { }
+    close(): Result<Void, Error> {
+        println("closing " + this.place);
+        inmut jam: Error = Jam(this.place);
+        return Error(jam);
+    }
+    is_closed(): Boolean { return false; }
+}
+fn open(place: String): Result<Hatch, Error> { return Ok(Hatch(place)); }
+fn report(failure: Throwable): Void {
+    println(failure.message());
+    inmut other = failure.suppressed();
+    if other != null { println("and " + other.message()); }
+}
+"#;
+
+fn stuck(name: &str, source: &str) -> Outcome {
+    let main = format!("{STUCK}{source}");
+    zirk(
+        &format!("resource_stuck_{name}"),
+        "run",
+        &[("main.zrk", &main)],
+        &[],
+    )
+}
+
+#[test]
+fn a_managed_resource_that_cannot_be_closed_fails_its_match() {
+    stuck(
+        "ends",
+        "try {\n\
+             match open(\"A\") with hatch { Ok(hatch) => { println(\"in\"); } Error(e) => { } }\n\
+             println(\"never\");\n\
+         } catch Throwable(failure) { report(failure); }\n",
+    )
+    .prints("in\nclosing A\nA is jammed\n");
+    stuck(
+        "returns",
+        "fn visit(): Int32 {\n\
+             match open(\"A\") with hatch { Ok(hatch) => { return 1; } Error(e) => { return 2; } }\n\
+         }\n\
+         try { println(\"{visit()}\"); } catch Throwable(failure) { report(failure); }\n",
+    )
+    .prints("closing A\nA is jammed\n");
+}
+
+#[test]
+fn an_exception_carries_what_could_not_be_closed() {
+    stuck(
+        "throws",
+        "fn visit(): Void {\n\
+             match open(\"A\") with first {\n\
+                 Ok(first) => {\n\
+                     match open(\"B\") with second {\n\
+                         Ok(second) => { inmut zero = 0; println(\"{1 / zero}\"); }\n\
+                         Error(e) => { }\n\
+                     }\n\
+                 }\n\
+                 Error(e) => { }\n\
+             }\n\
+         }\n\
+         try { visit(); } catch Throwable(failure) { report(failure); }\n",
+    )
+    .prints("closing B\nclosing A\ndivision by zero\nand B is jammed\n");
+}
+
+#[test]
+fn a_group_closes_every_resource_whatever_fails() {
+    stuck(
+        "group",
+        "fn visit(): Void {\n\
+             match open(\"A\") with first, open(\"B\") with second {\n\
+                 return;\n\
+             } error {\n\
+                 _ => { println(\"never\"); }\n\
+             }\n\
+         }\n\
+         try { visit(); } catch Throwable(failure) { report(failure); }\n",
+    )
+    .prints("closing B\nclosing A\nB is jammed\nand A is jammed\n");
+}
+
+#[test]
+fn a_safe_call_raises_the_failure_of_the_value_that_is_there() {
+    stuck(
+        "safe_call",
+        "fn end(hatch: Hatch?): Void { hatch?.close(); println(\"nothing to close\"); }\n\
+         end(null);\n\
+         try { end(Hatch(\"A\")); } catch Throwable(failure) { report(failure); }\n",
+    )
+    .prints("nothing to close\nclosing A\nA is jammed\n");
+}
