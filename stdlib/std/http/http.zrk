@@ -2855,7 +2855,7 @@ share class HTTPRequest {
     private inmut target_value: String;
     private inmut header_data: Array<Byte>;
     private inmut body_value: Array<Byte>;
-    private inmut client_value: String;
+    private mut client_value: String;
     // Why the server did not keep the body.
     private mut refusal_value: String?;
     private mut scope_value: HTTPRequestScope?;
@@ -3071,6 +3071,36 @@ share class HTTPRequest {
     client_address(): String? {
         if this.client_value == "" { return null; }
         return this.client_value;
+    }
+
+    // For a server that is reached only through `proxies` of them, such as the
+    // load balancer of a cloud: `client_address()` is then the one that the first
+    // of them saw. Each proxy adds to the end of `X-Forwarded-For` who called it,
+    // and the client can write anything before, so it is counted from the end.
+    // Without that many addresses nothing changes.
+    trust_proxies(proxies: UInt64 = 1): Void {
+        inmut seen = this.headers().get_all("x-forwarded-for").join(",").split(",");
+        if proxies == 0 || seen.length < proxies { return; }
+        inmut address = HTTPRequest._address_in(seen[seen.length - proxies].trim());
+        if address != "" { this.client_value = address; }
+    }
+    // `203.0.113.7`, `203.0.113.7:4711`, `2001:db8::7` or `[2001:db8::7]:4711`
+    // without the port, and nothing when it is not an address.
+    static _address_in(text: String): String {
+        mut address = text;
+        if text.starts_with("[") {
+            address = text.split("]")[0].replace("[", "");
+        } else if text.contains(".") && text.split(":").length == 2 {
+            address = text.split(":")[0];
+        }
+        if address.length < 2 || address.length > 45 { return ""; }
+        if !address.contains(".") && !address.contains(":") { return ""; }
+        for code in address.bytes() {
+            inmut is_digit = code >= 48 && code <= 58;
+            inmut is_letter = (code >= 97 && code <= 102) || (code >= 65 && code <= 70);
+            if !is_digit && !is_letter && code != 46 { return ""; }
+        }
+        return address;
     }
 
     // Never the query values, headers, cookies or body.

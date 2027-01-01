@@ -1210,10 +1210,13 @@ because `HTTPHeaders` does not accept it. `Content-Encoding` is not accepted
 either, because the body is the one that the handler reads.
 
 `request.client_address()` is the address of the other end of the connection,
-without its port. Behind a proxy it is the one of the proxy: read the header
-that your proxy writes, and only if every request goes through it, because a
-client can send that header too. Here it is null, unless `client_address` gives
-one.
+without its port. Behind a proxy, such as the load balancer of a cloud, it is the
+one of the proxy. When every request goes through it, call
+`request.trust_proxies()`, or `trust_proxies(2)` with two of them: then it is the
+address that the first one saw, from `X-Forwarded-For`. Without that many
+addresses in the header nothing changes. Never call it in a server that clients
+can reach directly, because they can write the header. Here it is null, unless
+`client_address` gives one.
 
 ### Receiving large files
 
