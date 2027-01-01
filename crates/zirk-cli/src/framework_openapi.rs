@@ -96,19 +96,27 @@ fn generate_document(
             if binding.is_variadic || !binding.binding.is_sent() {
                 continue;
             }
+            let required =
+                !binding.is_optional && !binding.has_default && !binding.type_name.ends_with('?');
             if binding.binding == RouteParameterBinding::Body {
                 // The bytes have no schema of their own: the media type says it.
-                let content = if binding.type_name == "String" {
+                let content = if binding.type_name.trim_end_matches('?') == "String" {
                     let schema = apply_validators(serde_json::json!({ "type": "string" }), binding);
                     serde_json::json!({ "text/plain": { "schema": schema } })
                 } else {
                     serde_json::json!({ "application/octet-stream": {} })
                 };
-                request_body = Some(serde_json::json!({ "required": true, "content": content }));
+                request_body =
+                    Some(serde_json::json!({ "required": required, "content": content }));
                 continue;
             }
+            // A form has no null: without one there is no body.
+            let type_name = match binding.binding {
+                RouteParameterBinding::FormBody => binding.type_name.trim_end_matches('?'),
+                _ => &binding.type_name,
+            };
             let schema = schemas
-                .schema_for(&binding.type_name, Direction::Read)
+                .schema_for(type_name, Direction::Read)
                 .ok_or_else(|| OpenApiError {
                     route: route.target.declaration.clone(),
                     type_name: binding.type_name.clone(),
@@ -116,8 +124,6 @@ fn generate_document(
                     source: route.target_source.clone(),
                 })?;
             let schema = apply_validators(schema, binding);
-            let required =
-                !binding.is_optional && !binding.has_default && !binding.type_name.ends_with('?');
             match binding.binding {
                 RouteParameterBinding::Path
                 | RouteParameterBinding::Query

@@ -774,7 +774,10 @@ fn a_framework_writes_the_answer_to_what_a_route_rejects() {
              |tag Length must have at least 2 characters",
         ),
         (200, "lamp"),
-        (422, "/items/new|body|data|Invalid JSON request body"),
+        (
+            422,
+            "/items/new|body|data|Invalid JSON request body|name Required is required",
+        ),
         (422, "/items/new|body|data|Invalid JSON request body"),
         (415, "/items/new|body|data|Unsupported media type"),
         (422, "/items/manual|body|data|Invalid JSON request body"),
@@ -1259,8 +1262,8 @@ fn a_route_declares_its_status_its_headers_and_other_parameters() {
             r#"200 (application/json) {"name":"Ana","amount":5,"e_mail":null,"gift":false,"price":null,"color":"Red","tags":[],"sizes":[]}"#,
             "\n",
             "422 (text/plain; charset=utf-8) /a/form|body|order|Invalid form|amount Min must be at least 1\n",
-            "422 (text/plain; charset=utf-8) /a/form|body|order|Invalid form\n",
-            "422 (text/plain; charset=utf-8) /a/form|body|order|Invalid form\n",
+            "422 (text/plain; charset=utf-8) /a/form|body|order|Invalid form|amount Type must be an integer\n",
+            "422 (text/plain; charset=utf-8) /a/form|body|order|Invalid form|amount Type must be an integer\n",
             "422 (text/plain; charset=utf-8) /a/form|body|order|Invalid form\n",
             "415 (text/plain; charset=utf-8) /a/form|body|order|Unsupported media type\n",
             "200 (text/plain; charset=utf-8) 1-3-\n",
@@ -1271,6 +1274,285 @@ fn a_route_declares_its_status_its_headers_and_other_parameters() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+/// Bodies of every form, with what each one can have wrong.
+const BODIES: &str = r#"
+import { App, Body, Controlled, Controller, From, Get, Length, Min, Module } from "./framework";
+import { HTTPFormData, HTTPHeaders, HTTPMethod, HTTPRequest } from std.http;
+import { JSON, JSONCodec, JsonConversionError } from std.json;
+import { ValidationError } from std.data::validate;
+import { stdout } from std.io;
+
+share enum Color { Red, Green }
+share class Place { city: String; zip: Int32; }
+share class Item { @Length(2) name: String; amount: Int32 = 1; place: Place?; color: Color = Color.Red; tags: List<String> = List(); }
+share class Plain { name: String; small: Int8 = 0; places: List<Place> = List(); }
+share class Manual { public mut text: String; construct(text: String) { this.text = text; } }
+share class ManualCodec implements JSONCodec<Manual> {
+    construct() {}
+    decode(value: Dynamic): Manual throws JsonConversionError {
+        if value is String { return Manual(value); }
+        throw JsonConversionError("private detail");
+    }
+    encode(value: Manual): Dynamic { return value.text; }
+}
+@Controller("/a") share class Bodies implements Controlled {
+    construct() {}
+    @Get("/one") one(@Body() data: Item): String { return data.name; }
+    @Get("/plain") plain(@Body() data: Plain): String { return data.name + " " + data.places.length.to_string(); }
+    @Get("/many") many(@Body() data: List<Item>): List<Item> { return data; }
+    @Get("/plains") plains(@Body() data: List<Plain>): String { return data.length.to_string(); }
+    @Get("/manuals") manuals(@Body() data: List<Manual>): String { mut all: String = ""; for one in data { all += one.text; } return all; }
+    @Get("/count") count(@Body() data: Int32): String { return data.to_string(); }
+    @Get("/maybe") maybe(@Body() data: Item?): String { if data != null { return data.name; } return "nothing"; }
+    @Get("/maybe/many") maybe_many(@Body() data: List<Item>?): String { if data != null { return data.length.to_string(); } return "nothing"; }
+    @Get("/maybe/count") maybe_count(@Body() data: Int32 = 5): String { return data.to_string(); }
+    @Get("/maybe/text") maybe_text(@From("body", "", "required") data: String?): String { if data != null { return data; } return "nothing"; }
+    @Get("/maybe/bytes") maybe_bytes(@From("body", "", "required") data: Array<Byte>?): String { if data != null { return data.length.to_string(); } return "nothing"; }
+    @Get("/maybe/form") maybe_form(@From("form_body", "", "required") data: Place?): String { if data != null { return data.city; } return "nothing"; }
+    @Get("/maybe/fields") maybe_fields(@From("form_body", "", "required") data: HTTPFormData?): String { if data != null { return (data.get("city") ?? "-"); } return "nothing"; }
+}
+@Module([Bodies], [], [], []) share class AppModule implements Controlled { construct() {} }
+
+fn bytes(text: String): Array<Byte> {
+    inmut read = text.bytes();
+    mut all: Array<Byte> = Array(read.length);
+    mut at: UInt64 = 0;
+    while at < read.length { all[at] = read[at]; at += 1; }
+    return all;
+}
+fn show(app: App, target: String, body: String = "", media: String = "application/json"): Void {
+    mut headers = HTTPHeaders.create();
+    if media != "" { _ = headers.add("Content-Type", media); }
+    match HTTPRequest.create(HTTPMethod.Post, "/a" + target, headers, bytes(body)) {
+        Error(_) => { stdout.println("refused"); }
+        Ok(request) => {
+            inmut answer = app.answer(request);
+            stdout.println(answer.status_code().to_string() + " " + (match answer.text() { Ok(text) => text; Error(_) => "-"; }));
+        }
+    }
+}
+fn main(): Void {
+    try {
+        inmut app: App = App.create(AppModule).explaining();
+        CALLS
+    } catch Throwable(error) { stdout.println("failed " + error.message()); }
+}
+main();
+"#;
+
+#[test]
+fn a_route_reads_lists_and_optional_bodies_and_names_what_is_wrong() {
+    const FORM: &str = "application/x-www-form-urlencoded";
+    let json = "application/json";
+    let calls = [
+        ("/one", r#"{"name":"lamp"}"#, json, "200 lamp"),
+        // Every field that is missing or has another type.
+        (
+            "/one",
+            r#"{"amount":"2","place":{"city":"x"},"color":"Blue","tags":["a",1]}"#,
+            json,
+            "422 /a/one|body|data|Invalid JSON request body\
+             |name Required is required\
+             |amount Type must be an integer\
+             |color OneOf must be one of: Red, Green\
+             |tags[1] Type must be text",
+        ),
+        // Then the ones of what it holds, from the start of the body.
+        (
+            "/one",
+            r#"{"name":"lamp","place":{"city":7}}"#,
+            json,
+            "422 /a/one|body|data|Invalid JSON request body\
+             |place.city Type must be text|place.zip Required is required",
+        ),
+        (
+            "/one",
+            r#"{"name":"lamp","amount":3000000000}"#,
+            json,
+            "422 /a/one|body|data|Invalid JSON request body\
+             |amount Type must be an integer between -2147483648 and 2147483647",
+        ),
+        (
+            "/one",
+            "[]",
+            json,
+            "422 /a/one|body|data|Invalid JSON request body| Type must be an object",
+        ),
+        (
+            "/one",
+            "{",
+            json,
+            "422 /a/one|body|data|Invalid JSON request body",
+        ),
+        (
+            "/one",
+            "",
+            json,
+            "422 /a/one|body|data|Invalid JSON request body",
+        ),
+        (
+            "/plain",
+            r#"{"name":"a","places":[{"city":"x","zip":1}]}"#,
+            json,
+            "200 a 1",
+        ),
+        (
+            "/plain",
+            r#"{"name":"a","small":200}"#,
+            json,
+            "422 /a/plain|body|data|Invalid JSON request body\
+             |small Type must be an integer between -128 and 127",
+        ),
+        (
+            "/plain",
+            r#"{"name":"a","places":[{"city":"x","zip":1},{"city":"y","zip":null}]}"#,
+            json,
+            "422 /a/plain|body|data|Invalid JSON request body\
+             |places[1].zip Type must be an integer",
+        ),
+        ("/many", "[]", json, "200 []"),
+        (
+            "/many",
+            r#"[{"name":"lamp"},{"name":"desk","tags":["a"]}]"#,
+            json,
+            r#"200 [{"name":"lamp","amount":1,"place":null,"color":"Red","tags":[]},{"name":"desk","amount":1,"place":null,"color":"Red","tags":["a"]}]"#,
+        ),
+        // Of every item: what has another type, and the rules that fail.
+        (
+            "/many",
+            r#"[{"name":"lamp"},{"name":"x"},{"name":7},{"name":"desk","place":{"city":"x"}},3]"#,
+            json,
+            "422 /a/many|body|data|Invalid JSON request body\
+             |[1].name Length must have a length of at least 2\
+             |[2].name Type must be text\
+             |[3].place.zip Required is required\
+             |[4] Type must be an object",
+        ),
+        (
+            "/many",
+            r#"{"name":"lamp"}"#,
+            json,
+            "422 /a/many|body|data|Invalid JSON request body| Type must be a list",
+        ),
+        (
+            "/many",
+            "[",
+            json,
+            "422 /a/many|body|data|Invalid JSON request body",
+        ),
+        (
+            "/many",
+            "[]",
+            "text/plain",
+            "415 /a/many|body|data|Unsupported media type",
+        ),
+        ("/plains", r#"[{"name":"a"},{"name":"b"}]"#, json, "200 2"),
+        ("/manuals", r#"["a","b"]"#, json, "200 ab"),
+        // What the program wrote in its own error stays in the server.
+        (
+            "/manuals",
+            r#"["a",1]"#,
+            json,
+            "422 /a/manuals|body|data|Invalid JSON request body",
+        ),
+        ("/count", "7", json, "200 7"),
+        (
+            "/count",
+            r#""7""#,
+            json,
+            "422 /a/count|body|data|Invalid JSON scalar\
+             | Type must be an integer between -2147483648 and 2147483647",
+        ),
+        ("/maybe", "", "", "200 nothing"),
+        ("/maybe", "", "text/plain", "200 nothing"),
+        ("/maybe", " null ", json, "200 nothing"),
+        ("/maybe", r#"{"name":"lamp"}"#, json, "200 lamp"),
+        (
+            "/maybe",
+            "{}",
+            json,
+            "422 /a/maybe|body|data|Invalid JSON request body|name Required is required",
+        ),
+        (
+            "/maybe",
+            "{",
+            json,
+            "422 /a/maybe|body|data|Invalid JSON request body",
+        ),
+        (
+            "/maybe",
+            " ",
+            json,
+            "422 /a/maybe|body|data|Invalid JSON request body",
+        ),
+        (
+            "/maybe",
+            "{}",
+            "",
+            "415 /a/maybe|body|data|Unsupported media type",
+        ),
+        ("/maybe/many", "", "", "200 nothing"),
+        ("/maybe/many", r#"[{"name":"lamp"}]"#, json, "200 1"),
+        (
+            "/maybe/many",
+            "[{}]",
+            json,
+            "422 /a/maybe/many|body|data|Invalid JSON request body|[0].name Required is required",
+        ),
+        ("/maybe/count", "", "", "200 5"),
+        ("/maybe/count", "8", json, "200 8"),
+        (
+            "/maybe/count",
+            "null",
+            json,
+            "422 /a/maybe/count|body|data|Invalid JSON scalar\
+             | Type must be an integer between -2147483648 and 2147483647",
+        ),
+        ("/maybe/text", "", "", "200 nothing"),
+        ("/maybe/text", "null", "text/plain", "200 null"),
+        ("/maybe/bytes", "", "", "200 nothing"),
+        ("/maybe/bytes", "abc", "image/png", "200 3"),
+        ("/maybe/form", "", "", "200 nothing"),
+        ("/maybe/form", "city=x&zip=1", FORM, "200 x"),
+        (
+            "/maybe/form",
+            "city=x&zip=y",
+            FORM,
+            "422 /a/maybe/form|body|data|Invalid form|zip Type must be an integer",
+        ),
+        ("/maybe/fields", "", "", "200 nothing"),
+        ("/maybe/fields", "city=x", FORM, "200 x"),
+    ];
+    let quoted = |text: &str| {
+        let text = text
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('{', "\\{");
+        format!("\"{text}\"")
+    };
+    let application = BODIES.replace(
+        "CALLS",
+        &calls
+            .iter()
+            .map(|(target, body, media, _)| {
+                format!("show(app, \"{target}\", {}, \"{media}\");\n", quoted(body))
+            })
+            .collect::<String>(),
+    );
+    let project = write_quiet_project("bodies", &application);
+    let output = TestCommand::new(compiler())
+        .args(["run", "."])
+        .current_dir(&project)
+        .output()
+        .unwrap();
+    let errors = String::from_utf8_lossy(&output.stderr);
+    let printed = normalize(&String::from_utf8_lossy(&output.stdout));
+    assert_eq!(printed.lines().count(), calls.len(), "{printed}{errors}");
+    for (line, (target, body, _, expected)) in printed.lines().zip(calls) {
+        assert_eq!(line, expected, "{target} {body}");
+    }
 }
 
 /// Bodies over 1 MiB: only the server limits their size.

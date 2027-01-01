@@ -660,6 +660,19 @@ fn json_codec_row_code(
     Some(())
 }
 
+/// The least and the greatest value of an integer type.
+fn json_codec_integer_range(name: &str) -> (i128, i128) {
+    let is_signed = name.starts_with('I');
+    let bits: u32 = (name.trim_start_matches(|c: char| !c.is_ascii_digit()))
+        .parse()
+        .expect("an integer type of a codec has a width");
+    if is_signed {
+        (-(1 << (bits - 1)), (1 << (bits - 1)) - 1)
+    } else {
+        (0, (1 << bits) - 1)
+    }
+}
+
 /// Writes the statements that declare `target` from the JSON value at `node`, a
 /// variable with its position in `__json_document`. The value was already found
 /// to have the shape of `reference`.
@@ -859,13 +872,14 @@ fn json_codec_decode_code(
         }
         "Int8" | "Int16" | "Int32" | "Int64" | "UInt8" | "UInt16" | "UInt32" | "UInt64" => {
             let width = reference.name.to_ascii_lowercase();
+            let (low, high) = json_codec_integer_range(&reference.name);
             output.push_str(&format!(
-                "if !JSON.__codec_fits_{width}(__json_document, {node}) {{ throw JsonConversionError(\"field `{field_name}` has an invalid numeric value\"); }}\n"
+                "if !JSON.__codec_fits_{width}(__json_document, {node}) {{ JSON.__codec_refuse(__json_document, {node}, \"=must be an integer between {low} and {high}\", \"field `{field_name}` has an invalid numeric value\"); }}\n"
             ));
             format!("JSON.__codec_{width}(__json_document, {node})")
         }
         "BigInt" | "Float32" | "Float64" | "Float128" | "Decimal" => format!(
-            "match {name}.parse(JSON.__codec_text(__json_document, {node})) {{ Ok(parsed) => parsed; Error(_) => {{ throw JsonConversionError(\"field `{field_name}` has an invalid numeric value\"); 0 as {name}; }} }}",
+            "match {name}.parse(JSON.__codec_text(__json_document, {node})) {{ Ok(parsed) => parsed; Error(_) => {{ JSON.__codec_refuse(__json_document, {node}, \"=must be a number\", \"field `{field_name}` has an invalid numeric value\"); 0 as {name}; }} }}",
             name = reference.name
         ),
         "String" => format!("JSON.__codec_text(__json_document, {node})"),
@@ -874,7 +888,7 @@ fn json_codec_decode_code(
         "Char" => {
             let raw = format!("__json_character_{id}");
             output.push_str(&format!(
-                "inmut {raw}: String = JSON.__codec_text(__json_document, {node});\nif {raw}.length != 1 {{ throw JsonConversionError(\"field `{field_name}` is not a single character\"); }}\n"
+                "inmut {raw}: String = JSON.__codec_text(__json_document, {node});\nif {raw}.length != 1 {{ JSON.__codec_refuse(__json_document, {node}, \"=must be a single character\", \"field `{field_name}` is not a single character\"); }}\n"
             ));
             format!("{raw}[0]")
         }
@@ -8286,7 +8300,7 @@ impl<'a> Checker<'a> {
                      }}\n\
                      {decode_all}\
                      static {decode_signature}: {name} throws JsonConversionError {{\n\
-                         if !JSON.__codec_matches(__json_document, __json_node, \"{shape}\") {{ throw JsonConversionError(\"JSON value does not match the declared `{name}` fields\"); }}\n\
+                         if !JSON.__codec_matches(__json_document, __json_node, \"{shape}\") {{ JSON.__codec_refuse(__json_document, __json_node, \"{shape}\", \"JSON value does not match the declared `{name}` fields\"); }}\n\
                          {unknown_fields}\
                          {count_issues}\n\
                          {decode_field_bindings}\n\

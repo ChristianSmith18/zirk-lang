@@ -713,6 +713,7 @@ pub fn compiler_binding_for_json_member(name: &str) -> Option<&'static str> {
         "__codec_value" => Some("std.json.tape.value"),
         "__codec_index" => Some("std.json.tape.index"),
         "__codec_matches" => Some("std.json.tape.matches"),
+        "__codec_explain" => Some("std.json.tape.explain"),
         "__codec_field" => Some("std.json.tape.field"),
         "__codec_child" => Some("std.json.tape.child"),
         "__codec_next" => Some("std.json.tape.next"),

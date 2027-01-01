@@ -237,6 +237,23 @@ pub unsafe extern "C" fn zirk_rt_json_tape_matches(
     i32::from(matches)
 }
 
+/// What of the node does not have the shape, as three lines for each
+/// difference. Empty for none.
+///
+/// # Safety
+/// `document` must be null or a live Zirk Dynamic and `shape` a live String.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zirk_rt_json_tape_explain(
+    document: *mut c_void,
+    node: u64,
+    shape: *mut c_void,
+) -> *mut c_void {
+    let shape = unsafe { (*crate::string::payload_ptr(shape)).as_str() };
+    let text =
+        unsafe { tape(document) }.map_or_else(String::new, |tape| tape.explanation(node, shape));
+    crate::string::alloc_owned(&text)
+}
+
 /// # Safety
 /// `document` must be null or a live Zirk Dynamic and `name` a live String.
 #[unsafe(no_mangle)]

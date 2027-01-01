@@ -3002,10 +3002,16 @@ share class HTTPRequest {
         );
     }
 
-    static _issues_of(error: JsonConversionError): List<String> {
-        if error is JsonIssuesError { return error._issues(); }
+    // For the generated code of a route: the path, the rule and the message of
+    // each failure. `place` is where the part that failed is in the body.
+    static _issues_of(error: JsonConversionError, place: String = ""): List<String> {
+        if error is JsonIssuesError {
+            if place == "" { return error._issues(); }
+            return error._issues_at(place);
+        }
         return List();
     }
+
     _reject(
         status: Int32,
         source: String,

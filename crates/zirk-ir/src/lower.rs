@@ -47279,6 +47279,7 @@ fn json_tape_op(binding: &str) -> JsonTapeOp {
         "value" => JsonTapeOp::Value(0),
         "index" => JsonTapeOp::Index,
         "matches" => JsonTapeOp::Matches,
+        "explain" => JsonTapeOp::Explain,
         "field" => JsonTapeOp::Field,
         "child" => JsonTapeOp::Child,
         "next" => JsonTapeOp::Next,

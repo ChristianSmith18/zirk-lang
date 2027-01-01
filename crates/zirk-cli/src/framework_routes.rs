@@ -135,6 +135,9 @@ pub(crate) fn routes_without_a_handler(records: &[PortableFrameworkRecord]) -> V
 const MAX_QUERY_BYTES: usize = 16 * 1024;
 const MAX_FIELDS: usize = 128;
 const MAX_SCALAR_BYTES: usize = 8 * 1024;
+/// A list with this many texts about its failures, three for each, is not read
+/// further.
+const MAX_ISSUE_TEXTS: usize = 300;
 
 /// What the client receives when the handler throws `type_name`.
 struct ErrorMapping {
@@ -2433,30 +2436,15 @@ fn resolve_argument(
         | RouteParameterBinding::Body
             if may_be_absent =>
         {
-            Err((
-                "is an optional body".to_owned(),
-                "make the parameter required".to_owned(),
-            ))
-        }
-        RouteParameterBinding::JsonBody => {
-            let rejection = Rejection::new(binding, 400, "JSON body validation failed");
-            imports.insert("import { JSON } from std.json;".to_owned());
-            if binding.type_name == "Int32" {
-                push_json_scalar(binding, &parameter, prelude);
-            } else {
-                push_json_class(context, binding, &parameter, prelude, imports)?;
-            }
-            push_validators(binding, &parameter, &rejection, prelude)?;
+            push_optional_body(context, binding, default, &parameter, prelude, imports)?;
             Ok(parameter)
         }
-        RouteParameterBinding::Body => {
-            push_body(binding, &parameter, prelude)?;
-            let rejection = Rejection::new(binding, 400, "Request body validation failed");
-            push_validators(binding, &parameter, &rejection, prelude)?;
-            Ok(parameter)
-        }
-        RouteParameterBinding::FormBody => {
-            push_form(context, binding, &parameter, prelude, imports)?;
+        RouteParameterBinding::JsonBody
+        | RouteParameterBinding::FormBody
+        | RouteParameterBinding::Body => {
+            let body = read_body(context, binding, &parameter, imports)?;
+            prelude.extend(body.text);
+            prelude.extend(body.value);
             Ok(parameter)
         }
         RouteParameterBinding::Request | RouteParameterBinding::Created if may_be_absent => Err((
@@ -2687,7 +2675,81 @@ fn default_literal(
     }
 }
 
-/// Decodes the body into a class through the codec the program declares.
+/// The statements that declare a parameter with what a body has.
+struct BodyRead {
+    /// Read the JSON document into `{parameter}_text`. Empty for other bodies.
+    text: Vec<String>,
+    value: Vec<String>,
+}
+
+fn read_body(
+    context: &RouteContext<'_>,
+    binding: &PortableRouteParameterBinding,
+    parameter: &str,
+    imports: &mut BTreeSet<String>,
+) -> Result<BodyRead, ArgumentFailure> {
+    let (mut text, mut value) = (Vec::new(), Vec::new());
+    let problem = match binding.binding {
+        RouteParameterBinding::FormBody => {
+            push_form(context, binding, parameter, &mut value, imports)?;
+            return Ok(BodyRead { text, value });
+        }
+        RouteParameterBinding::JsonBody => {
+            imports.insert("import { JSON } from std.json;".to_owned());
+            push_json_text(binding, parameter, &mut text);
+            if binding.type_name == "Int32" {
+                push_json_scalar(binding, parameter, &mut value);
+            } else {
+                push_json_class(context, binding, parameter, &mut value, imports)?;
+            }
+            "JSON body validation failed"
+        }
+        _ => {
+            push_body(binding, parameter, &mut value)?;
+            "Request body validation failed"
+        }
+    };
+    let rejection = Rejection::new(binding, 400, problem);
+    push_validators(binding, parameter, &rejection, &mut value)?;
+    Ok(BodyRead { text, value })
+}
+
+/// Reads a body that the client may leave out. Without one the parameter is
+/// null, or its default value; any other body is read as a required one.
+fn push_optional_body(
+    context: &RouteContext<'_>,
+    binding: &PortableRouteParameterBinding,
+    default: Option<&zirk_ast::Expr>,
+    parameter: &str,
+    prelude: &mut Vec<String>,
+    imports: &mut BTreeSet<String>,
+) -> Result<(), ArgumentFailure> {
+    let initial = match default {
+        Some(default) => default_literal(context, default)?,
+        None => "null".to_owned(),
+    };
+    let mut sent = binding.clone();
+    let may_be_null = sent.type_name.ends_with('?');
+    sent.type_name = scalar_type(binding).to_owned();
+    let value = format!("{parameter}_sent");
+    let body = read_body(context, &sent, &value, imports)?;
+    let mut read = format!("{} {parameter} = {value};", body.value.join(" "));
+    // The JSON `null` is a value of the type.
+    if may_be_null && binding.binding == RouteParameterBinding::JsonBody {
+        read = format!(
+            "if {value}_text.trim() == \"null\" {{ {parameter} = null; }} else {{ {read} }}"
+        );
+    }
+    prelude.push(format!(
+        "mut {parameter}: {} = {initial}; if request.body().length != 0 {{ {} {read} }}",
+        binding.type_name,
+        body.text.join(" ")
+    ));
+    Ok(())
+}
+
+/// Decodes the body into a class, or a list of one, through the codec the
+/// program declares.
 fn push_json_class(
     context: &RouteContext<'_>,
     binding: &PortableRouteParameterBinding,
@@ -2695,9 +2757,27 @@ fn push_json_class(
     prelude: &mut Vec<String>,
     imports: &mut BTreeSet<String>,
 ) -> Result<(), ArgumentFailure> {
-    let type_name = &binding.type_name;
+    let element = (binding.type_name.strip_prefix("List<")).and_then(|name| name.strip_suffix('>'));
+    let is_list = element.is_some();
+    let type_name = element.unwrap_or(&binding.type_name);
     let checked = context.checked;
+    // What reads one item of a list whose class has its own codec.
+    let mut read_item = None;
     let decode = match body_codec(checked, context.sources, type_name) {
+        Ok(BodyCodec::Generated) if is_list => {
+            let own = checked.classes.iter().find(|class| class.name == type_name);
+            let by_hand = own.is_some_and(|class| {
+                class.method("decode_json").is_some() && class.method("__decode_node").is_none()
+            });
+            read_item = Some(if by_hand {
+                format!(
+                    "{type_name}.decode_json(JSON.__codec_value({parameter}_document, {parameter}_node))"
+                )
+            } else {
+                format!("{type_name}.__decode_node({parameter}_document, {parameter}_node)")
+            });
+            String::new()
+        }
         Ok(BodyCodec::Generated) => {
             format!("{type_name}.decode_json(JSON.parse({parameter}_text))")
         }
@@ -2710,7 +2790,8 @@ fn push_json_class(
                 )
             })?);
             format!(
-                "JSON.decode<{type_name}>({parameter}_text, {}())",
+                "JSON.{}<{type_name}>({parameter}_text, {}())",
+                if is_list { "decode_list" } else { "decode" },
                 codec.name
             )
         }
@@ -2735,15 +2816,36 @@ fn push_json_class(
             )
         })?;
     imports.insert(import);
-    push_json_text(binding, parameter, prelude);
     // A codec written by hand can fail with any error, and none of them may
     // reach the client.
     let rejection = Rejection::new(binding, 400, "Invalid JSON request body");
     // Only the rules of `std.data` say what failed: they are written for who
     // sent the values.
     let with_issues = rejection.with("HTTPRequest._issues_of(failed)");
+    let failures = format!(
+        "catch JsonConversionError(failed) {{ return {with_issues}; }} catch Throwable(_) {{ return {rejection}; }}"
+    );
+    let Some(read_item) = read_item else {
+        prelude.push(format!(
+            "mut {parameter}: {}; try {{ {parameter} = {decode}; }} {failures}",
+            binding.type_name
+        ));
+        return Ok(());
+    };
+    // Each item says what it has wrong, so that the client can correct all.
+    imports.insert("import { JsonIssuesError } from std.json;".to_owned());
     prelude.push(format!(
-        "mut {parameter}: {type_name}; try {{ {parameter} = {decode}; }} catch JsonConversionError(failed) {{ return {with_issues}; }} catch Throwable(_) {{ return {rejection}; }}"
+        "mut {parameter}: {list} = List(); mut {parameter}_found: List<String> = List(); \
+         try {{ inmut {parameter}_document: Dynamic = JSON.__codec_read({parameter}_text); \
+         if JSON.__codec_kind({parameter}_document, 0) != 5 {{ JSON.__codec_refuse({parameter}_document, 0, \"=must be a list\", \"\"); }} \
+         mut {parameter}_node: UInt64 = JSON.__codec_child({parameter}_document, 0); mut {parameter}_at: UInt64 = 0; \
+         while {parameter}_node != 0 && {parameter}_found.length < {MAX_ISSUE_TEXTS} {{ \
+         try {{ {parameter}.add({read_item}); }} catch JsonIssuesError(failed) {{ \
+         for text in HTTPRequest._issues_of(failed, \"[\" + {parameter}_at.to_string() + \"]\") {{ {parameter}_found.add(text); }} }} \
+         {parameter}_at += 1; {parameter}_node = JSON.__codec_next({parameter}_document, {parameter}_node); }} }} {failures} \
+         if {parameter}_found.length > 0 {{ return {found}; }}",
+        list = binding.type_name,
+        found = rejection.with(&format!("{parameter}_found")),
     ));
     Ok(())
 }
@@ -2928,7 +3030,7 @@ pub(crate) fn body_codec<'a>(
     type_name: &str,
 ) -> Result<BodyCodec<'a>, &'static str> {
     let Some(own) = checked.classes.iter().find(|class| class.name == type_name) else {
-        return Err("which is neither `Int32` nor a class of the program");
+        return Err("which is neither `Int32`, a class of the program nor a list of one");
     };
     let implementing = json_codecs(checked, sources, type_name);
     if implementing.is_empty() && checked.data_classes.contains(type_name) {
@@ -2998,8 +3100,11 @@ fn push_json_scalar(
     prelude: &mut Vec<String>,
 ) {
     let bad_json = Rejection::new(binding, 400, "Malformed JSON request body");
-    let bad_scalar = Rejection::new(binding, 400, "Invalid JSON scalar");
-    push_json_text(binding, parameter, prelude);
+    let bad_scalar = Rejection::new(binding, 400, "Invalid JSON scalar").with(&format!(
+        "[\"\", \"Type\", \"must be an integer between {} and {}\"]",
+        i32::MIN,
+        i32::MAX
+    ));
     prelude.push(format!(
         "mut {parameter}_json: Dynamic = JSON.null_value(); try {{ {parameter}_json = JSON.parse({parameter}_text); }} catch JsonConversionError(_) {{ return {bad_json}; }}"
     ));
