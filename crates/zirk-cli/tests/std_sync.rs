@@ -4,6 +4,15 @@ use std::path::PathBuf;
 use std::process::{Command, Output};
 
 fn zirk(command: &str, source: &str, contents: Option<&str>) -> Output {
+    zirk_with(command, source, contents, &[])
+}
+
+fn zirk_with(
+    command: &str,
+    source: &str,
+    contents: Option<&str>,
+    variables: &[(&str, &str)],
+) -> Output {
     let directory = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("std_sync_{source}"));
     let _ = std::fs::remove_dir_all(&directory);
     std::fs::create_dir_all(&directory).unwrap();
@@ -19,6 +28,7 @@ fn zirk(command: &str, source: &str, contents: Option<&str>) -> Output {
         .arg(command)
         .arg(&file)
         .current_dir(&directory)
+        .envs(variables.iter().copied())
         .output()
         .unwrap()
 }
@@ -413,16 +423,25 @@ concurrent {
 println(numbers.with((v: List<Int32>): UInt64 => v.length));
 "#
     );
-    let output = zirk("run", "sync_writable_view", Some(&source));
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert_eq!(
-        String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n"),
-        "[2, 7, 9] 3 true 2\n18\n3\n7\n40 3 5\n8\n[1, 2]\nraised\ntrue\n24\n"
-    );
+    // The second run collects at every allocation.
+    for (name, variables) in [
+        ("sync_writable_view", &[][..]),
+        (
+            "sync_writable_view_collected",
+            &[("ZIRK_GC_THRESHOLD", "1"), ("ZIRK_GC_STRESS", "1")],
+        ),
+    ] {
+        let output = zirk_with("run", name, Some(&source), variables);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n"),
+            "[2, 7, 9] 3 true 2\n18\n3\n7\n40 3 5\n8\n[1, 2]\nraised\ntrue\n24\n"
+        );
+    }
 }
 
 #[test]
@@ -461,6 +480,43 @@ fn no_part_of_what_a_lock_protects_leaves_it() {
              {call}\n"
         );
         let output = zirk("check", &format!("sync_part_leaves_{name}"), Some(&source));
+        let errors = String::from_utf8_lossy(&output.stderr);
+        assert!(errors.contains("error[E0485]"), "{name}: {errors}");
+    }
+}
+
+/// Code of a class that runs on the protected value without being named as one
+/// that keeps it: an inner object, a `clone` of its own, and an operator.
+#[test]
+fn what_a_class_runs_on_its_own_does_not_take_a_part_out() {
+    for (name, classes, lock, call) in [
+        (
+            "inner",
+            "class Outer { mut n: Int32; construct() { this.n = 0; } inner class Part { f: Int32; construct(f: Int32) { this.f = f; } } leak(held: Held): Void { inmut part = Part(1); held.of = part; } }\nclass Held { mut of: Object?; construct() { this.of = null; } }\ninmut held = Held();",
+            "Mutex<Outer> = Mutex(Outer())",
+            "(v: Outer): Void => { v.leak(held); }",
+        ),
+        (
+            "declared_clone",
+            "class Same { mut n: Int32; construct() { this.n = 0; } clone(): Same { return this; } }",
+            "Mutex<List<Same>> = Mutex([Same()])",
+            "(v: List<Same>): List<Same> => v.clone()",
+        ),
+        (
+            "identity_keys",
+            "class Key { mut n: Int32; construct() { this.n = 0; } }",
+            "Mutex<Map<Key, Int32>> = Mutex(Map((Key(), 1)))",
+            "(v: Map<Key, Int32>): Map<Key, Int32> => v.clone()",
+        ),
+        (
+            "operator_in_a_method",
+            "class Seen { mut of: List<Kept>; construct() { this.of = []; } }\nclass Kept { mut n: Int32; mut seen: Seen; construct(seen: Seen) { this.n = 0; this.seen = seen; } _equals(other: Kept): Boolean { this.seen.of.add(other); return this.n == other.n; } }\nclass Store { mut all: List<Kept>; construct() { this.all = []; } has(seen: Seen): Boolean { return this.all.contains(Kept(seen)); } }\ninmut seen = Seen();",
+            "Mutex<Store> = Mutex(Store())",
+            "(v: Store): Boolean => v.has(seen)",
+        ),
+    ] {
+        let source = format!("{classes}\ninmut::strict lock: {lock};\n_ = lock.with({call});\n");
+        let output = zirk("check", &format!("sync_runs_{name}"), Some(&source));
         let errors = String::from_utf8_lossy(&output.stderr);
         assert!(errors.contains("error[E0485]"), "{name}: {errors}");
     }

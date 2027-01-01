@@ -2634,6 +2634,8 @@ impl<'a, 'p> Walk<'a, 'p> {
                     if let Some((ty, name)) = builtin_method
                         && let Some(view) = self.view_given(ty, name, &argument.value)
                     {
+                        // What a read view reaches is held strict.
+                        self.strict |= matches!(view, View::Read(_));
                         for param in &lambda.params {
                             let node = self.graph.node(Key::Binding(param.name.span));
                             self.guarded.insert(node, view.clone());

@@ -227,7 +227,8 @@ impl Checker<'_> {
         if let Base::Class(class) = receiver.base {
             if self.classes[class as usize].method(method).is_none() {
                 // The copy that the compiler writes is a deep one.
-                return (method == "clone").then_some(new_value);
+                return (method == "clone" && self.copies_whole(receiver, &mut Vec::new()))
+                    .then_some(new_value);
             }
             self.lock_view_calls.push(LockViewCall {
                 span: call.span,
@@ -239,19 +240,15 @@ impl Checker<'_> {
         if !is_runtime_receiver(receiver.base) {
             return None;
         }
-        // The runtime compares elements with what their class declares.
-        let mut elements = BTreeSet::new();
-        self.classes_held(receiver, &mut elements);
-        for class in elements {
-            for operator in ["_equals", "_less", "_greater"] {
-                if self.classes[class as usize].method(operator).is_some() {
-                    self.lock_view_calls.push(LockViewCall {
-                        span: call.span,
-                        class,
-                        method: operator.to_string(),
-                    });
-                }
-            }
+        if method == "clone" && !self.copies_whole(receiver, &mut Vec::new()) {
+            return None;
+        }
+        for (class, operator) in self.operators_run(receiver) {
+            self.lock_view_calls.push(LockViewCall {
+                span: call.span,
+                class,
+                method: operator.to_string(),
+            });
         }
         let plain_result = self
             .result_type_arguments(ty)
@@ -262,6 +259,71 @@ impl Checker<'_> {
             _ => TAKES_OUT.contains(&method) || plain_result,
         };
         Some(if detached { new_value } else { held })
+    }
+
+    /// Whether `clone()` of a value of this type gives a copy that shares no
+    /// object with it. A `clone` that a class declares may give anything, and
+    /// what a map or a set matches by identity stays shared.
+    fn copies_whole(&self, ty: Type, open: &mut Vec<Base>) -> bool {
+        if self.is_plain(ty) || open.contains(&ty.base) {
+            return true;
+        }
+        open.push(ty.base);
+        match ty.base {
+            Base::Date
+            | Base::Time
+            | Base::DateTime
+            | Base::Instant
+            | Base::Period
+            | Base::TimeShift
+            | Base::TimeZone
+            | Base::ZonedDateTime => true,
+            Base::Array(id) => self.copies_whole(self.array_types[id as usize], open),
+            Base::List(id) => self.copies_whole(self.list_types[id as usize], open),
+            Base::Map(id) => {
+                let map = &self.map_types[id as usize];
+                self.is_plain(map.key) && self.copies_whole(map.value, open)
+            }
+            Base::Tuple(id) => (self.tuple_types[id as usize].elements.iter())
+                .all(|element| self.copies_whole(*element, open)),
+            Base::Union(id) => (self.unions[id as usize].iter())
+                .all(|member| self.copies_whole(Type::of(*member), open)),
+            Base::Enum(id) => (self.enums[id as usize].variants.iter())
+                .flat_map(|variant| &variant.associated)
+                .all(|field| self.copies_whole(field.ty, open)),
+            Base::Class(class) => (0..self.classes.len() as u32)
+                .filter(|candidate| lineage(&self.classes, *candidate).any(|base| base == class))
+                .all(|candidate| {
+                    self.classes[candidate as usize].method("clone").is_none()
+                        && lineage(&self.classes, candidate).all(|class| {
+                            (self.classes[class as usize].fields.iter())
+                                .all(|field| field.is_static || self.copies_whole(field.ty, open))
+                        })
+                }),
+            _ => false,
+        }
+    }
+
+    /// The operators that the runtime may run on the elements of a collection
+    /// of type `ty`, with the class that declares each one.
+    fn operators_run(&self, ty: Type) -> Vec<(u32, &'static str)> {
+        let mut classes = BTreeSet::new();
+        self.classes_held(ty, &mut classes);
+        let declared = classes.into_iter().flat_map(|class| {
+            ["_equals", "_less", "_greater"]
+                .into_iter()
+                .filter(move |operator| self.runs_operator(class, operator))
+                .map(move |operator| (class, operator))
+        });
+        declared.collect()
+    }
+
+    /// Whether `class`, or one that extends it, declares `operator`.
+    fn runs_operator(&self, class: u32, operator: &str) -> bool {
+        (0..self.classes.len() as u32).any(|candidate| {
+            self.classes[candidate as usize].method(operator).is_some()
+                && lineage(&self.classes, candidate).any(|base| base == class)
+        })
     }
 
     /// The classes of what a collection of type `ty` holds.
@@ -470,6 +532,10 @@ impl Keeps<'_, '_, '_, '_> {
             }
         }
         match &*call.callee {
+            // An object of an inner class keeps the one that makes it.
+            Expr::Path(_) if self.checker.inner_constructions.contains_key(&call.span) => {
+                Some(true)
+            }
             Expr::Path(name) => (!self.views.contains(&name.name)).then_some(false),
             Expr::Field(field) => {
                 if !self.value(&field.object)? {
@@ -483,14 +549,31 @@ impl Keeps<'_, '_, '_, '_> {
                             .method(method)
                             .is_none()
                         {
-                            return (method == "clone").then_some(false);
+                            return (method == "clone"
+                                && self.checker.copies_whole(receiver, &mut Vec::new()))
+                            .then_some(false);
                         }
                         self.checker
                             .method_keeps_nothing(class, method, self.bodies, self.seen)
                             .then_some(true)
                     }
                     base if is_runtime_receiver(base) => {
-                        Some(method != "clone" && !TAKES_OUT.contains(&method))
+                        if method == "clone" {
+                            let whole = self.checker.copies_whole(receiver, &mut Vec::new());
+                            return whole.then_some(false);
+                        }
+                        let operators = self.checker.operators_run(receiver);
+                        operators
+                            .into_iter()
+                            .all(|(class, operator)| {
+                                self.checker.method_keeps_nothing(
+                                    class,
+                                    operator,
+                                    self.bodies,
+                                    self.seen,
+                                )
+                            })
+                            .then_some(!TAKES_OUT.contains(&method))
                     }
                     _ => None,
                 }
