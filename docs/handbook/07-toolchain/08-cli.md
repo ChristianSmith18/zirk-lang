@@ -1,7 +1,7 @@
 # CLI
 
 The implemented CLI includes `init`, `new`, `add`, `remove`, `lint`, `doc`, `run`, `build`,
-`check`, `test`, `bench`, `format`, `migrate`,
+`check`, `test`, `bench`, `format`,
 `package create|verify`, `publish`, dependency resolution commands, and
 `permissions inspect|diff|approve|revoke|history`.
 Other documented Zirk 1.x commands remain subject to the feature status

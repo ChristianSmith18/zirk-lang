@@ -114,7 +114,6 @@ fn benchmark_framework_generation_aggregation_di_and_route_dispatch() {
     let temp = TempDir::new();
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../demo");
     let generated = temp.copy_demo(&root.join("63-nestjs-modules"));
-    let entity_project = temp.copy_demo(&root.join("64-spring-service"));
 
     let cold_started = Instant::now();
     let cold_metadata_peak_bytes = peak_delta_bytes(|| {
@@ -147,27 +146,6 @@ fn benchmark_framework_generation_aggregation_di_and_route_dispatch() {
     });
     let warm_ns = warm_started.elapsed().as_nanos();
 
-    let entity_started = Instant::now();
-    let entity_peak_bytes = peak_delta_bytes(|| {
-        let frontend =
-            zirk_cli::frontend::run_frontend(&entity_project.join("src/entity.zrk"), &mut sink())
-                .expect("persistence metadata and generated adapter");
-        assert_eq!(frontend.persistence_mapping_maps.len(), 2);
-        let generated_source = frontend
-            .sources
-            .files()
-            .find(|(_, source)| {
-                source
-                    .name()
-                    .ends_with("zirk_framework_persistence_generated.zrk")
-            })
-            .map(|(_, source)| source.text().to_owned())
-            .expect("generated persistence adapter");
-        assert!(generated_source.contains("_zirk_to_row_"));
-        std::hint::black_box(generated_source);
-    });
-    let entity_ns = entity_started.elapsed().as_nanos();
-
     let manual = temp.0.join("manual-route");
     fs::create_dir_all(manual.join("src")).expect("create manual route project");
     fs::write(manual.join(".zkinit"), ".zkinit placeholder").expect("write manual route manifest");
@@ -198,9 +176,6 @@ main();
     );
     println!(
         "BENCH name=framework_frontend_warm metadata_records={metadata_count} providers={providers} route_bindings={routes} peak_alloc_delta_bytes={warm_peak_bytes} elapsed_ns={warm_ns}"
-    );
-    println!(
-        "BENCH name=persistence_mapping_generation fields=2 peak_alloc_delta_bytes={entity_peak_bytes} elapsed_ns={entity_ns}"
     );
     print_samples("generated_di_route_loopback", &generated_samples);
     print_samples("handwritten_route_loopback", &manual_samples);

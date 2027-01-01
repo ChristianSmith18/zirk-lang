@@ -5,10 +5,7 @@ use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::project::{
-    EnvironmentPermissions, NetworkPermissions, ProjectKind, ProjectManifest, format_manifest,
-    parse_manifest,
-};
+use crate::project::{ProjectKind, ProjectManifest, format_manifest, parse_manifest};
 
 static NEXT_TEMP_FILE: AtomicU64 = AtomicU64::new(0);
 
@@ -124,8 +121,6 @@ fn prompt_manifest<R: BufRead, W: Write>(
         requires: Default::default(),
         resources: Default::default(),
         spans: Default::default(),
-        environment_permissions: EnvironmentPermissions::default(),
-        network_permissions: NetworkPermissions::default(),
     })
 }
 
@@ -213,8 +208,6 @@ fn application_manifest(name: String, version: String, entry: PathBuf) -> Projec
         requires: Default::default(),
         resources: Default::default(),
         spans: Default::default(),
-        environment_permissions: EnvironmentPermissions::default(),
-        network_permissions: NetworkPermissions::default(),
     }
 }
 

@@ -5,10 +5,6 @@
 Compiler-time and runtime consent are not split into separate manifest
 sections.
 
-When migrating an older project, `zirk migrate --check` previews how legacy
-permission declarations become capability requirements. Applying the
-migration does not create consent or broaden the user's saved approval.
-
 See [Runtime consent](07-runtime-permissions.md) for how a concrete protected
 operation obtains user approval.
 
