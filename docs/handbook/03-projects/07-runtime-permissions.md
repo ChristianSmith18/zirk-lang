@@ -59,7 +59,9 @@ It is asked for once, and again only when the manifest names another folder.
 `filesystem.write` is to create the folder itself, and to create, write, replace
 and remove what is in it. `filesystem.read` is to read it, and does not include
 writing; `filesystem.write` does not include reading. Links, locks and watchers
-are still asked for apart, and so is removing or moving the folder itself.
+are still asked for apart, and so is removing or moving the folder itself. Moving
+a file out of the folder takes both, because it could be read in the other
+place.
 
 The path can start with `../` or be absolute, when it is written that way in the
 manifest. It always uses `/`, also in Windows. The question shows the real path,

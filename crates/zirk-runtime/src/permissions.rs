@@ -550,9 +550,15 @@ fn missing_permissions(
     missing
 }
 
-/// Whether an approval can be for what a manifest names, `resource`.
+/// Whether an approval can be for what a manifest names, `resource`. The folder
+/// of `./**` is the whole disk for a program that starts at its root.
 fn can_declare(capability: &str, resource: &str) -> bool {
-    let path = named_folder(capability, resource).unwrap_or(resource);
+    let folder = named_folder(capability, resource);
+    let is_root = |folder| paths::host_path(folder).is_ok_and(|path| path.parent().is_none());
+    if folder.is_some_and(is_root) {
+        return false;
+    }
+    let path = folder.unwrap_or(resource);
     is_canonical_resource(capability, path) && !reaches_approval_store(capability, path, None)
 }
 
@@ -640,6 +646,12 @@ fn folder_contains(
             false,
         ),
     };
+    // Moved to a folder that the program can read, it could be read there.
+    if operation.is_some_and(|operation| operation.ends_with(".move.source"))
+        && !folder_contains(scopes, requester, "filesystem.read", resource, None)
+    {
+        return false;
+    }
     covered
         && folders(scopes, requester, capability).any(|folder| {
             filesystem_resource_starts_with(resource, folder)
@@ -2252,10 +2264,13 @@ mod tests {
                 },
             )
         };
+        for name in ["directory.move.source", "file.move.source"] {
+            assert!(!operation(name, "/srv/covers/old"), "{name}");
+        }
         for name in [
             "file.remove",
             "directory.remove_all",
-            "directory.move.source",
+            "file.move.destination",
         ] {
             assert!(operation(name, "/srv/covers/old"), "{name}");
             assert!(!operation(name, "/srv/covers"), "{name}");
@@ -2271,6 +2286,20 @@ mod tests {
         ] {
             assert!(!operation(name, "/srv/covers/1"), "{name}");
         }
+
+        // Moving it out is also a way to read it.
+        let mut both = scopes.clone();
+        add_declared(&mut both, "local", "filesystem.read", "/srv/covers/**");
+        assert!(folder_contains(
+            &both,
+            "local",
+            "filesystem.write",
+            "/srv/covers/1.png",
+            Some("file.move.source")
+        ));
+        assert!(!can_declare("filesystem.write", "//**"));
+        assert!(!can_declare("filesystem.write", "/**"));
+        assert!(can_declare("filesystem.write", "/srv/**"));
 
         // A file with that name is a file.
         let mut file = PermissionScopes::default();
