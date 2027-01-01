@@ -16,6 +16,9 @@ pending until a later run succeeds or it is cleaned. Use --discard when the
 work will not continue.
 
 Nothing in use by a live process is ever removed.
+
+A target directory that is missing starts with the external libraries another
+worktree compiled. See scripts/shared_libraries.py.
 """
 
 import argparse
@@ -32,6 +35,8 @@ import time
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
+
+import shared_libraries
 
 
 def git(*args):
@@ -182,6 +187,15 @@ def say(message):
     print(f"[artifacts] {message}", file=sys.stderr, flush=True)
 
 
+def libraries(action, *arguments):
+    """The shared libraries only save time, so a problem with them stops nothing."""
+    try:
+        return action(*arguments)
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        say(f"shared libraries: {error}")
+        return 0
+
+
 def current_target(worktree):
     value = os.environ.get("CARGO_TARGET_DIR")
     return (Path.cwd() / value).resolve() if value else worktree / "target"
@@ -205,6 +219,12 @@ def finish(state, record, path, code, args):
         busy = used_by_process(target) or any(
             r["live"] and r["target"] == str(target) for r in others
         )
+        if not failed and not busy and is_target(target):
+            added = libraries(shared_libraries.collect, state, Path(worktree), target)
+            if added:
+                say(f"{added} external libraries kept for the other worktrees")
+                libraries(shared_libraries.trim, state, size,
+                          lambda store: set_aside(state, store))
         if keep_cache:
             record["state"] = "pending"
             record["reason"] = args.keep or f"failed with exit code {code}"
@@ -265,6 +285,9 @@ def run(args):
     }
     with state_lock(state):
         save(path, record)
+        given = libraries(shared_libraries.provide, state, worktree, Path(record["target"]))
+    if given:
+        say(f"{given} external libraries taken from another worktree")
 
     child = None
 
@@ -357,6 +380,8 @@ def status(_args):
     for tree in worktrees():
         if is_target(tree / "target"):
             print(f"{human(size(tree / 'target')):<13}{tree / 'target'}")
+    for store in shared_libraries.stores(state_dir()):
+        print(f"{human(size(store)):<13}{store}  (external libraries, shared)")
     return 0
 
 
