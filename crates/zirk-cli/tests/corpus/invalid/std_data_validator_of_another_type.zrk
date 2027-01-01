@@ -1,0 +1,14 @@
+import { Validate, ValidationError, Validator } from std.data::validate;
+
+class Short implements Validator<String> {
+    construct() { }
+
+    check(value: String): String? { return value.length < 5 ? null : "too long"; }
+}
+
+class Item {
+    @Validate(Short)
+    price: Int32;
+}
+
+try { _ = Item(price: 3); } catch ValidationError(_) { }

@@ -36,6 +36,7 @@ struct ApprovalContext {
     project_id: String,
     manifest_digest: String,
     direct_requires: BTreeSet<crate::project::Capability>,
+    direct_resources: NamedResources,
     effective_requires: BTreeSet<crate::project::Capability>,
     requirement_tree: Vec<RequirementNode>,
 }
@@ -48,6 +49,21 @@ struct RequirementNode {
     integrity: String,
     path: Vec<String>,
     requires: BTreeSet<crate::project::Capability>,
+    resources: NamedResources,
+}
+
+/// The exact resources that `requires` names.
+type NamedResources = BTreeMap<crate::project::Capability, BTreeSet<String>>;
+
+fn print_requirement(
+    indent: &str,
+    capability: crate::project::Capability,
+    resources: &NamedResources,
+) {
+    println!("{indent}{}", capability.as_str());
+    for resource in resources.get(&capability).into_iter().flatten() {
+        println!("{indent}  {}", escape_display(resource));
+    }
 }
 
 enum Record {
@@ -91,6 +107,7 @@ fn context(start: &Path) -> Result<ApprovalContext, ApprovalError> {
         None => manifest.clone(),
     };
     identity_manifest.requires.clear();
+    identity_manifest.resources.clear();
     digest_field(
         &mut fingerprint,
         project::format_manifest(&identity_manifest).as_bytes(),
@@ -113,6 +130,7 @@ fn context(start: &Path) -> Result<ApprovalContext, ApprovalError> {
         project_id,
         manifest_digest,
         direct_requires: manifest.requires,
+        direct_resources: manifest.resources,
         effective_requires,
         requirement_tree,
     })
@@ -235,6 +253,7 @@ fn collect_package_requirements_from_lock(
             integrity: entry.hash.clone(),
             path: dependency_path.clone(),
             requires: package_manifest.requires.clone(),
+            resources: package_manifest.resources.clone(),
         });
         if path.contains(&package_manifest.name) {
             continue;
@@ -366,7 +385,7 @@ pub fn inspect(start: &Path) -> Result<(), ApprovalError> {
         println!("  (none)");
     }
     for capability in &context.direct_requires {
-        println!("  {}", capability.as_str());
+        print_requirement("  ", *capability, &context.direct_resources);
     }
     println!("Dependency requirements:");
     if context.requirement_tree.is_empty() {
@@ -384,7 +403,7 @@ pub fn inspect(start: &Path) -> Result<(), ApprovalError> {
             println!("    (none)");
         }
         for capability in &node.requires {
-            println!("    {}", capability.as_str());
+            print_requirement("    ", *capability, &node.resources);
         }
     }
     println!("Effective requires:");
@@ -1068,6 +1087,7 @@ fn standalone_manifest(script: &Path) -> Result<(PathBuf, ProjectManifest), Appr
         dev_dependencies: BTreeMap::new(),
         globals: BTreeMap::new(),
         requires: BTreeSet::new(),
+        resources: BTreeMap::new(),
         generators: BTreeMap::new(),
         spans: Default::default(),
         environment_permissions: Default::default(),
@@ -1090,6 +1110,7 @@ fn standalone_script(start: &Path, root: &Path, manifest: &ProjectManifest) -> O
     // The directory can have been renamed since.
     generated.name.clone_from(&manifest.name);
     generated.requires.clone_from(&manifest.requires);
+    generated.resources.clone_from(&manifest.resources);
     if project::format_manifest(&generated) != project::format_manifest(manifest) {
         return None;
     }

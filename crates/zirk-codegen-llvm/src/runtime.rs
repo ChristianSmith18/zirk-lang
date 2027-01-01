@@ -138,6 +138,7 @@ pub mod symbols {
     /// Registers a joinable branch with a scope.
     pub const BRANCH_REGISTER: &str = "zirk_rt_branch_register";
     /// Registers how an uncaught Throwable is worded.
+    pub const ASK_DECLARED_PERMISSIONS: &str = "zirk_rt_ask_declared_permissions";
     pub const SET_FAILURE_REPORT: &str = "zirk_rt_set_failure_report";
     /// Why the service callback that just returned should not have.
     pub const SERVICE_RETURNED_CURRENT: &str = "zirk_rt_service_returned_current";
@@ -748,7 +749,7 @@ pub mod symbols {
     pub const JSON_POINTER_ERROR_KIND_DYNAMIC: &str = "zirk_rt_json_pointer_error_kind_dynamic";
     pub const JSONPATH_DYNAMIC: &str = "zirk_rt_jsonpath_dynamic";
     pub const JSONPATH_ERROR_KIND_DYNAMIC: &str = "zirk_rt_jsonpath_error_kind_dynamic";
-    pub const JSON_TAPE: [&str; 26] = [
+    pub const JSON_TAPE: [&str; 27] = [
         "zirk_rt_json_tape_read",
         "zirk_rt_json_tape_index",
         "zirk_rt_json_tape_matches",
@@ -775,6 +776,7 @@ pub mod symbols {
         "zirk_rt_json_tape_read_with_limits",
         "zirk_rt_json_tape_value",
         "zirk_rt_json_tape_read_rows",
+        "zirk_rt_json_tape_key",
     ];
     pub const JSON_SCHEMA_VALIDATE_DYNAMIC: &str = "zirk_rt_json_schema_validate_dynamic";
     /// `zirk_rt_set_new_with_layout(element_offsets, count, element_size,
@@ -904,6 +906,7 @@ pub struct Runtime<'ctx> {
     pub branch_register: FunctionValue<'ctx>,
     pub job_discard: FunctionValue<'ctx>,
     pub offer_pending_exception: FunctionValue<'ctx>,
+    pub ask_declared_permissions: FunctionValue<'ctx>,
     pub set_failure_report: FunctionValue<'ctx>,
     pub service_returned_current: FunctionValue<'ctx>,
     pub cancel: FunctionValue<'ctx>,
@@ -1676,6 +1679,11 @@ pub fn declare<'ctx>(context: &'ctx Context, module: &Module<'ctx>, loaded: bool
     let branch_register = module.add_function(
         symbols::BRANCH_REGISTER,
         void.fn_type(&[i64.into(), i64.into()], false),
+        external,
+    );
+    let ask_declared_permissions = module.add_function(
+        symbols::ASK_DECLARED_PERMISSIONS,
+        void.fn_type(&[ptr.into()], false),
         external,
     );
     let set_failure_report = module.add_function(
@@ -3971,6 +3979,7 @@ pub fn declare<'ctx>(context: &'ctx Context, module: &Module<'ctx>, loaded: bool
                 ],
                 false,
             ),
+            ptr.fn_type(&[ptr.into(), i64.into()], false),
         ];
         std::array::from_fn(|index| {
             module.add_function(symbols::JSON_TAPE[index], types[index], external)
@@ -4505,6 +4514,7 @@ pub fn declare<'ctx>(context: &'ctx Context, module: &Module<'ctx>, loaded: bool
         branch_register,
         job_discard,
         offer_pending_exception,
+        ask_declared_permissions,
         set_failure_report,
         service_returned_current,
         cancel,

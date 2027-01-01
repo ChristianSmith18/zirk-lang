@@ -1,0 +1,161 @@
+import { stdout } from std.io;
+import { Date } from std.time;
+import { validate } from std.data;
+import {
+    Alpha, Alphanumeric, Ascii, Base64, Contains, Domain, Email, Future, Hex, Ip, Length, Matches,
+    Max, Min, MultipleOf, Negative, NoneOf, NotContains, NotEmpty, OneOf, Past, Positive, SemVer,
+    Unique, Url, Uuid, Validate, ValidationError, Validator
+} from std.data::validate;
+
+class ValidSku implements Validator<String> {
+    construct() { }
+
+    check(value: String): String? {
+        return value.starts_with("SKU-") ? null : "must start with SKU-";
+    }
+}
+
+class SamePassword implements Validator<Account> {
+    construct() { }
+
+    check(value: Account): String? {
+        return value.password == value.repeated ? null : "the passwords are different";
+    }
+}
+
+@Validate(SamePassword)
+class Account {
+    @Length(3)
+    password: String;
+    repeated: String;
+}
+
+class Texts {
+    @Length(2, 4) length: String;
+    @NotEmpty not_empty: String;
+    @OneOf("a", "b") one_of: String;
+    @NoneOf("a", "b") none_of: String;
+    @Contains("x") contains: String;
+    @NotContains("x") not_contains: String;
+    @Matches("[a-z]+") matches: String;
+    @Alpha alpha: String;
+    @Alphanumeric alphanumeric: String;
+    @Ascii ascii: String;
+    @Email(message: "write a valid email") email: String;
+    @Url url: String;
+    @Uuid uuid: String;
+    @Ip ip: String;
+    @Domain domain: String;
+    @Base64 base64: String;
+    @Hex hex: String;
+    @SemVer version: String;
+    @Validate(ValidSku) sku: String;
+}
+
+class Numbers {
+    @Min(1900) @Max(2100) year: Int32?;
+    @Positive positive: Float64;
+    @Negative negative: Int64;
+    @MultipleOf(5) multiple: Int32;
+    @OneOf(1, 2, 3) one_of: Int32;
+    @Past past: Date;
+    @Future future: Date;
+}
+
+class Lists {
+    @Length(1, 2) few: List<Int32>;
+    @Unique unique: List<String>;
+    @Contains(7) contains: List<Int32>;
+    @Length(2, each: true) @Lowered each: List<String>;
+    @Validate(ValidSku, each: true) skus: List<String>;
+    @NotEmpty map: Map<String, Int32>;
+}
+
+fn dec Lowered() {
+    attribute(target) {
+        match target.transform {
+            Augment(builder) => { builder.require_that("text", "$value == $value.to_lowercase()", "must be in lower case", "", true); }
+            _ => { }
+        }
+    }
+}
+
+class City {
+    @Length(3) name: String;
+}
+
+class Person {
+    city: City;
+    other: City?;
+    cities: List<City>;
+    @Length(1, 3) tags: List<String>;
+}
+
+// A field that the constructor declares has each rule once.
+class Inline {
+    construct(
+        @Length(3) public mut name: String,
+        @Min(1) @Max(9) public mut count: Int32 = 5
+    ) { }
+}
+
+fn show(error: ValidationError): Void {
+    for issue in error.issues() { stdout.println("{issue.path} [{issue.rule}] {issue.message}"); }
+}
+
+try {
+    inmut good = Texts(
+        length: "abc", not_empty: "a", one_of: "b", none_of: "c", contains: "axb", not_contains: "ab",
+        matches: "abc", alpha: "año", alphanumeric: "a1", ascii: "a~", email: "ana@example.com",
+        url: "https://example.com/a?b=1", uuid: "123e4567-e89b-12d3-a456-426614174000", ip: "::1",
+        domain: "example.com", base64: "YWJj", hex: "00fF", version: "1.2.3-rc.1", sku: "SKU-1"
+    );
+    stdout.println("good", good.sku);
+    _ = Texts(
+        length: "abcde", not_empty: "", one_of: "c", none_of: "a", contains: "ab", not_contains: "axb",
+        matches: "abc1", alpha: "a1", alphanumeric: "a-1", ascii: "ñ", email: "ana@", url: "example",
+        uuid: "123", ip: "1.2.3.400", domain: "example", base64: "YWJ", hex: "xyz", version: "1.2",
+        sku: "1"
+    );
+} catch ValidationError(error) { show(error); }
+
+try {
+    inmut good = Numbers(
+        positive: 0.5, negative: -1, multiple: 10, one_of: 2, past: Date(2000, 1, 1), future: Date(2999, 1, 1)
+    );
+    stdout.println("good", good.multiple);
+    _ = Numbers(
+        year: 1800, positive: 0.0, negative: 0, multiple: 7, one_of: 4, past: Date(2999, 1, 1),
+        future: Date(2000, 1, 1)
+    );
+} catch ValidationError(error) { show(error); }
+
+try {
+    _ = Lists(
+        few: [1, 2, 3], unique: ["a", "a"], contains: [1], each: ["ab", "C"], skus: ["SKU-1", "x"],
+        map: Map()
+    );
+} catch ValidationError(error) { show(error); }
+
+try {
+    _ = Account(password: "secret", repeated: "other");
+} catch ValidationError(error) { show(error); stdout.println(error.message()); }
+
+try {
+    _ = Account(password: "s", repeated: "other");
+} catch ValidationError(error) { show(error); }
+
+try {
+    mut person = Person(city: City(name: "Lima"), cities: [City(name: "Cusco")], tags: ["a"]);
+    stdout.println(validate.check(person).length);
+    person.tags.add("b");
+    person.tags.add("c");
+    person.tags.add("d");
+    for issue in validate.check(person) { stdout.println(issue.path, issue.message); }
+    person.city.name = "x";
+} catch ValidationError(error) { show(error); }
+
+try {
+    stdout.println(Inline("lamp").count);
+    _ = Inline("a", 10);
+} catch ValidationError(error) { show(error); }

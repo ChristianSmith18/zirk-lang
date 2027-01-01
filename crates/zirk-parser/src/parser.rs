@@ -82,6 +82,80 @@ fn rename_identifiers(tokens: &mut [Token], renames: &Renames) {
 /// driver, not here.
 const MAX_NESTING: u32 = 48;
 
+/// What a file calls `std.data::transform`, whose functions read the class they
+/// name: `transform.from_json<User>(text)` is `User.__from_json(text)`.
+#[derive(Debug, Clone, Default)]
+struct Readers {
+    modules: Vec<String>,
+    functions: Vec<(String, &'static str)>,
+}
+
+const READERS: [(&str, &str); 3] = [
+    ("from_json", "__from_json"),
+    ("list_from_json", "__list_from_json"),
+    ("from_object", "__from_object"),
+];
+
+impl Readers {
+    fn named(name: &str) -> Option<&'static str> {
+        READERS
+            .iter()
+            .find(|(reader, _)| *reader == name)
+            .map(|(_, method)| *method)
+    }
+
+    fn add(&mut self, import: &ImportDecl) {
+        let ImportSource::Package { path, .. } = &import.source else {
+            return;
+        };
+        for name in &import.names {
+            let declared = zirk_ast::declared_name(&name.name.name);
+            let bound = name.bound_name().name.clone();
+            match path.as_str() {
+                "std.data" if declared == "transform" => self.modules.push(bound),
+                "std.data::transform" => {
+                    if let Some(method) = Self::named(declared) {
+                        self.functions.push((bound, method));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// The function of the class that a call reads with, and the class.
+    fn of(&self, callee: &Expr, type_args: &[TypeRef]) -> Option<(Expr, Ident)> {
+        let (method, at) = match callee {
+            Expr::Path(name) => {
+                let function = self.functions.iter().find(|(bound, _)| *bound == name.name);
+                (function?.1, name.span)
+            }
+            Expr::Field(field) => match field.object.as_ref() {
+                Expr::Path(module) if self.modules.contains(&module.name) => {
+                    (Self::named(&field.name.name)?, field.name.span)
+                }
+                _ => return None,
+            },
+            _ => return None,
+        };
+        let [class] = type_args else {
+            return None;
+        };
+        if class.nullable || !class.arguments.is_empty() || !class.union_with.is_empty() {
+            return None;
+        }
+        let class = Ident::new(class.name.clone(), class.span);
+        let reader = Expr::Field(FieldExpr {
+            span: callee.span(),
+            object: Box::new(Expr::Path(class.clone())),
+            name: Ident::new(method, at),
+            safe: false,
+            access: FieldAccess::Dot,
+        });
+        Some((reader, class))
+    }
+}
+
 struct Parser<'a> {
     source: &'a SourceFile,
     tokens: &'a [Token],
@@ -91,6 +165,9 @@ struct Parser<'a> {
     decorator_syntax_spans: Vec<Span>,
     json_requests: Vec<Ident>,
     named_calls: Vec<Ident>,
+    /// The names that this file gives to `std.data::transform` and to the
+    /// functions of it that read a class.
+    readers: Readers,
     /// How many expressions and blocks enclose the one being parsed.
     depth: u32,
     /// What is left of a `>>`, `>>=` or `>=` token after [`Self::eat_gt`] has
@@ -144,6 +221,7 @@ impl<'a> Parser<'a> {
             decorator_syntax_spans: Vec::new(),
             json_requests: Vec::new(),
             named_calls: Vec::new(),
+            readers: Readers::default(),
             depth: 0,
             pending_gt: None,
             block_follows: 0,
@@ -578,6 +656,7 @@ impl<'a> Parser<'a> {
                     );
                 }
                 if let Some(i) = self.parse_import() {
+                    self.readers.add(&i);
                     imports.push(i);
                 }
                 continue;
@@ -899,6 +978,7 @@ impl<'a> Parser<'a> {
             decorator_syntax_spans: self.decorator_syntax_spans,
             json_requests: self.json_requests,
             named_calls: self.named_calls,
+            data_options: Vec::new(),
             type_aliases,
             externs,
             body,
@@ -1006,7 +1086,7 @@ impl<'a> Parser<'a> {
         self.eat_keyword(Keyword::Dec);
         let name = self.expect_identifier("after `fn dec`")?;
         self.expect(&TokenKind::LParen, "after the decorator name");
-        let parameters = self.parse_params(false, false);
+        let parameters = self.parse_decorator_params();
         self.expect(&TokenKind::RParen, "to close the decorator parameter list");
 
         let mut dependencies = Vec::new();
@@ -1261,7 +1341,9 @@ impl<'a> Parser<'a> {
         let end = self.peek_span();
         let eof_span = Span::empty_in(start.file, end.start);
         body_tokens.push(Token::new(TokenKind::Eof, eof_span));
-        let body = Parser::new(self.source, &body_tokens, self.sink).parse_program();
+        let mut body = Parser::new(self.source, &body_tokens, self.sink);
+        body.readers.clone_from(&self.readers);
+        let body = body.parse_program();
         self.decorator_syntax_spans
             .extend(body.decorator_syntax_spans.iter().copied());
         self.json_requests
@@ -2499,7 +2581,22 @@ impl<'a> Parser<'a> {
     /// Parameters, with the optional, default and variadic forms of
     /// `ZIRK_LANGUAGE_SPEC.md` section 6.
     fn parse_params(&mut self, allow_promotion: bool, allow_inference: bool) -> Vec<Param> {
-        let mut params = Vec::new();
+        self.parse_param_list(allow_promotion, allow_inference, false)
+    }
+
+    /// Those of a decorator, which may have parameters with a default after the
+    /// variadic one. An application gives them by name.
+    fn parse_decorator_params(&mut self) -> Vec<Param> {
+        self.parse_param_list(false, false, true)
+    }
+
+    fn parse_param_list(
+        &mut self,
+        allow_promotion: bool,
+        allow_inference: bool,
+        named_after_variadic: bool,
+    ) -> Vec<Param> {
+        let mut params: Vec<Param> = Vec::new();
         let mut variadic_at: Option<Span> = None;
 
         while !matches!(self.peek(), TokenKind::RParen) && !self.at_eof() {
@@ -2514,7 +2611,11 @@ impl<'a> Parser<'a> {
 
             // A variadic that is not last would make the remaining parameters
             // unreachable by position.
-            if let Some(previous) = variadic_at {
+            let by_name = named_after_variadic
+                && params
+                    .last()
+                    .is_some_and(|last| last.variadic || last.default.is_some());
+            if let Some(previous) = variadic_at.filter(|_| !by_name) {
                 self.error(
                     codes::VARIADIC_NOT_LAST,
                     previous,
@@ -2596,6 +2697,15 @@ impl<'a> Parser<'a> {
             };
 
             let end = default.as_ref().map_or(ty.span, |d| d.span());
+            if let Some(previous) = variadic_at.filter(|_| variadic || default.is_none()) {
+                self.error(
+                    codes::VARIADIC_NOT_LAST,
+                    previous,
+                    "only parameters with a default can follow the variadic one",
+                    "an application gives them by name, and the positional values go to the variadic",
+                    Some(format!("give `{}` a default, or move `...` to the end", name.name)),
+                );
+            }
             if variadic {
                 variadic_at = Some(start.to(end));
             }
@@ -6126,6 +6236,7 @@ impl<'a> Parser<'a> {
 
                     let mut sub = Parser::new(self.source, &sub_tokens, self.sink);
                     sub.renames = self.renames;
+                    sub.readers.clone_from(&self.readers);
                     let expr = sub.parse_expr()?;
                     self.json_requests.append(&mut sub.json_requests);
                     self.named_calls.append(&mut sub.named_calls);
@@ -6524,6 +6635,16 @@ impl<'a> Parser<'a> {
                     let args = self.parse_args(None)?;
                     let end = self.peek_span();
                     self.expect(&TokenKind::RParen, "to close the argument list");
+                    if let Some((reader, class)) = self.readers.of(&object, &type_args) {
+                        self.json_requests.push(class);
+                        object = Expr::Call(CallExpr {
+                            span: object.span().to(end),
+                            callee: Box::new(reader),
+                            type_args: Vec::new(),
+                            args,
+                        });
+                        continue;
+                    }
 
                     object = Expr::Call(CallExpr {
                         span: object.span().to(end),
@@ -6668,6 +6789,7 @@ impl<'a> Parser<'a> {
             decorator_syntax_spans: Vec::new(),
             json_requests: Vec::new(),
             named_calls: Vec::new(),
+            readers: Readers::default(),
             depth: self.depth,
             pending_gt: None,
             block_follows: self.block_follows,

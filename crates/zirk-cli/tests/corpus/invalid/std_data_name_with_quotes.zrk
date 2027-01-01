@@ -1,0 +1,10 @@
+import { transform } from std.data;
+import { ValidationError } from std.data::validate;
+import { Name } from std.data::transform;
+
+class User {
+    @Name("a\"b")
+    label: String;
+}
+
+try { _ = transform.from_json<User>("\{\}"); } catch ValidationError(_) { }

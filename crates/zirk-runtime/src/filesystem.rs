@@ -3705,6 +3705,33 @@ fn resolve_authorized(
     }
 }
 
+/// The resource of a path that a manifest names: what an operation on it asks
+/// for. A relative path starts at the project or, without one, at the current
+/// directory.
+pub(crate) fn declared_path(path: &str) -> Option<String> {
+    let mut path = host_path(path).ok()?;
+    if path.is_relative()
+        && let Some(root) = std::env::var_os("ZIRK_RUNTIME_PROJECT_ROOT")
+    {
+        path = PathBuf::from(root).join(path);
+    }
+    let absolute = lexical_absolute(&path).ok()?;
+    // Looking up a network path already contacts its server.
+    #[cfg(windows)]
+    if absolute
+        .to_str()
+        .and_then(paths::windows_network_share)
+        .is_some()
+    {
+        return None;
+    }
+    let text = path_scope(&absolute).ok()?;
+    match resolve_path(&text, true) {
+        Ok(resolved) => path_scope(&resolved.canonical).ok(),
+        Err(_) => Some(text),
+    }
+}
+
 fn open_resolved(
     resolved: &ResolvedPath,
     read: bool,

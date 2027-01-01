@@ -46,6 +46,28 @@ struct Parser<'a> {
     cursor: usize,
 }
 
+fn both_forms(capability: &str) -> String {
+    format!(
+        "`{capability}` is written with and without a resource; the one without it already covers every resource"
+    )
+}
+
+/// Why `requires` cannot name this resource, if it cannot.
+fn declared_resource_problem(capability: Capability, resource: &str) -> Option<String> {
+    let name = capability.as_str();
+    match capability {
+        Capability::FilesystemRead
+        | Capability::FilesystemWrite
+        | Capability::FilesystemMetadata => (resource.is_empty() || resource.contains('\0'))
+            .then(|| format!("the resource of `{name}` must be the path of a file")),
+        Capability::ProcessExecute | Capability::ProcessShell => Some(format!(
+            "`{name}` cannot name a resource; write it alone and the program asks when it uses it"
+        )),
+        _ => zirk_runtime_core::permission_grant::resource_problem(name, resource)
+            .map(|form| format!("the resource of `{name}` must be {form}")),
+    }
+}
+
 pub fn parse_manifest(source: &str) -> Result<ProjectManifest, ProjectError> {
     let tokens = tokenize(source)?;
     let mut parser = Parser {
@@ -70,6 +92,7 @@ pub fn parse_manifest(source: &str) -> Result<ProjectManifest, ProjectError> {
     let mut globals_section_span = None;
     let mut requirements = BTreeSet::new();
     let mut requirement_spans = BTreeMap::new();
+    let mut resources = BTreeMap::<Capability, BTreeSet<String>>::new();
     let mut manifest_field_spans = BTreeMap::new();
     let mut seen = HashMap::<String, ManifestSpan>::new();
 
@@ -189,10 +212,28 @@ pub fn parse_manifest(source: &str) -> Result<ProjectManifest, ProjectError> {
                     let capability = Capability::parse(name).ok_or_else(|| {
                         parser.error_at(span, format!("unknown capability `{name}`"))
                     })?;
-                    if !requirements.insert(capability) {
+                    let known = requirements.contains(&capability);
+                    if parser.next_is_symbol(':') {
+                        parser.expect_symbol(':')?;
+                        let (resource, span) = parser.take_string()?;
+                        if let Some(problem) = declared_resource_problem(capability, &resource) {
+                            return Err(parser.error_at(span, problem));
+                        }
+                        if known && !resources.contains_key(&capability) {
+                            return Err(parser.error_at(span, both_forms(name)));
+                        }
+                        if !resources.entry(capability).or_default().insert(resource) {
+                            return Err(
+                                parser.error_at(span, format!("duplicate resource of `{name}`"))
+                            );
+                        }
+                    } else if resources.contains_key(&capability) {
+                        return Err(parser.error_at(span, both_forms(name)));
+                    } else if known {
                         return Err(parser.error_at(span, format!("duplicate capability `{name}`")));
                     }
-                    requirement_spans.insert(capability, span);
+                    requirements.insert(capability);
+                    requirement_spans.entry(capability).or_insert(span);
                     parser.optional_symbol(';');
                     parser.optional_symbol(',');
                 }
@@ -417,6 +458,7 @@ pub fn parse_manifest(source: &str) -> Result<ProjectManifest, ProjectError> {
         dev_dependencies,
         globals,
         requires: requirements,
+        resources,
         generators,
         spans,
         environment_permissions: Default::default(),
@@ -552,7 +594,18 @@ pub fn format_manifest(manifest: &ProjectManifest) -> String {
     if !manifest.requires.is_empty() {
         output.push_str("\nrequires {\n");
         for capability in &manifest.requires {
-            output.push_str(&format!("    {};\n", capability.as_str()));
+            match manifest.resources.get(capability) {
+                Some(resources) => {
+                    for resource in resources {
+                        output.push_str(&format!(
+                            "    {}: {};\n",
+                            capability.as_str(),
+                            quote(resource)
+                        ));
+                    }
+                }
+                None => output.push_str(&format!("    {};\n", capability.as_str())),
+            }
         }
         output.push_str("}\n");
     }

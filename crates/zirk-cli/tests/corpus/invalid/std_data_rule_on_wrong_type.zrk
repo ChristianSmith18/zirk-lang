@@ -1,0 +1,8 @@
+import { Email } from std.data::validate;
+
+class User {
+    @Email
+    age: Int32;
+}
+
+_ = User(age: 3);

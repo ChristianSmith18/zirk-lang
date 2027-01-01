@@ -15,6 +15,7 @@ const S: Span = Span::new(0, 1);
 /// A module with one function, built from the given blocks.
 fn module_with(blocks: Vec<Block>, return_type: IrType, slots: Vec<Slot>) -> Module {
     Module {
+        declared_permissions: None,
         observes_liveness: false,
         called_from_outside: None,
         equality_functions: Default::default(),
@@ -2933,6 +2934,7 @@ fn an_instruction_declaring_the_wrong_type_is_rejected() {
 #[test]
 fn a_binary_operation_between_different_types_is_rejected() {
     let module = Module {
+        declared_permissions: None,
         observes_liveness: false,
         called_from_outside: None,
         equality_functions: Default::default(),

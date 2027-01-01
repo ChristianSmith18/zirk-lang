@@ -35,6 +35,10 @@ backslash appears as `\\`.
 
 ## First use
 
+When `requires` names exact resources, the ones without an approval are asked
+for together when the program starts. See
+[capability requirements](07-runtime-permissions.md).
+
 At an unapproved protected operation, an interactive terminal displays the
 project, operation, capability, concrete resource, requesting package, and
 dependency path, then asks for `y` or `n`. `y` persists only that exact scope
