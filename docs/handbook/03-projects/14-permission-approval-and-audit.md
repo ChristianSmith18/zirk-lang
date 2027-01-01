@@ -127,8 +127,8 @@ all that the program and its packages ask for. It lasts for that process, saves
 nothing, and writes one line that says so. `zirk run` does not read the
 variable. The variable is gone before any code
 of the program runs, so a process that the program starts does not inherit it.
-The directory of the approvals, `/etc/zirk`, the address where a cloud machine
-gives its credentials (`169.254.169.254`), and private addresses behind a name
+The directory of the approvals, `/etc/zirk`, the addresses where a cloud
+machine gives its credentials (such as `169.254.169.254`), and private addresses behind a name
 stay closed.
 
 ### What it protects from

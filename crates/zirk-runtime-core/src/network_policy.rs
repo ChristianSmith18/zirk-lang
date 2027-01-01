@@ -612,9 +612,24 @@ pub fn validate_local_endpoint(value: &str) -> Result<(), NetworkPolicyError> {
 /// No approval reaches it, however its address is written.
 fn is_cloud_credentials_address(address: IpAddr) -> bool {
     match address {
-        IpAddr::V4(ip) => ip == Ipv4Addr::new(169, 254, 169, 254),
+        IpAddr::V4(ip) => [
+            // Most clouds.
+            Ipv4Addr::new(169, 254, 169, 254),
+            // The containers of Amazon ECS and EKS.
+            Ipv4Addr::new(169, 254, 170, 2),
+            Ipv4Addr::new(169, 254, 170, 23),
+            // Alibaba Cloud.
+            Ipv4Addr::new(100, 100, 100, 200),
+        ]
+        .contains(&ip),
         IpAddr::V6(ip) => {
-            ip == Ipv6Addr::new(0xfd00, 0xec2, 0, 0, 0, 0, 0, 0x254)
+            // The same ones in Amazon and in Google Cloud.
+            [
+                Ipv6Addr::new(0xfd00, 0xec2, 0, 0, 0, 0, 0, 0x254),
+                Ipv6Addr::new(0xfd00, 0xec2, 0, 0, 0, 0, 0, 0x23),
+                Ipv6Addr::new(0xfd20, 0xce, 0, 0, 0, 0, 0, 0x254),
+            ]
+            .contains(&ip)
                 || ip
                     .to_ipv4_mapped()
                     .is_some_and(|ip| is_cloud_credentials_address(IpAddr::V4(ip)))
@@ -866,7 +881,12 @@ mod tests {
                 "http://[::ffff:169.254.169.254]:80",
                 "[::ffff:169.254.169.254]:80",
             ),
+            ("http://169.254.170.2:80", "169.254.170.2:80"),
+            ("http://169.254.170.23:80", "169.254.170.23:80"),
+            ("http://100.100.100.200:80", "100.100.100.200:80"),
             ("http://[fd00:ec2::254]:80", "[fd00:ec2::254]:80"),
+            ("http://[fd00:ec2::23]:80", "[fd00:ec2::23]:80"),
+            ("http://[fd20:ce::254]:80", "[fd20:ce::254]:80"),
         ] {
             let grant = EffectiveNetworkGrant::from_verified_scopes([origin.into()], []).unwrap();
             assert_eq!(
