@@ -64,18 +64,18 @@
 
 ## 11. Names, and what a step knows about its route
 
-- [ ] 11.1 Let a package declare in one file a name that another of its files imports from a library.
-- [ ] 11.2 Give `.value` of a case mapped to text the type of the text.
-- [ ] 11.3 Add `route_metadata`, `HTTPRequest.route` and `HTTPRouter.add_route_step`; verify a guard and a step around every handler, also with a request that a step replaces, and a program without modules.
-- [ ] 11.4 Add `route_document` and `HTTPModule.document`; verify that only the routes of the module are in it.
-- [ ] 11.5 Let a constructor read several fields before one error; verify one, several, and an error of another kind.
-- [ ] 11.6 Add the binding `body`; verify text, bytes and a refused type.
-- [ ] 11.7 Make the OpenAPI document follow what `std.data` says about each field; verify renamed, hidden and answer-only fields, and a strict class.
+- [x] 11.1 Let a package declare in one file a name that another of its files imports from a library.
+- [x] 11.2 Give `.value` of a case mapped to text the type of the text.
+- [x] 11.3 Add `route_metadata`, `HTTPRequest.route` and `HTTPRouter.add_route_step`; verify a guard and a step around every handler, also with a request that a step replaces, and a program without modules.
+- [x] 11.4 Add `route_document` and `HTTPModule.document`; verify that only the routes of the module are in it.
+- [x] 11.5 Let a constructor read several fields before one error; verify one, several, and an error of another kind.
+- [x] 11.6 Add the binding `body`; verify text, bytes and a refused type.
+- [x] 11.7 Make the OpenAPI document follow what `std.data` says about each field; verify renamed, hidden and answer-only fields, and a strict class.
 - [ ] 11.8 Write the objects of a list in one writer instead of one text for each; measure a route that answers a list.
 - [ ] 11.9 Run the full suite and `openspec validate --strict`.
 
 ## 12. What the first version of Zirkles found
 
-- [ ] 12.1 Give every target its own decorators in `target.decorators`, without reading the ones of its members.
-- [ ] 12.2 Move a triple-quoted text with its opening delimiter when formatting.
+- [x] 12.1 Give every target its own decorators in `target.decorators`, without reading the ones of its members.
+- [x] 12.2 Move a triple-quoted text with its opening delimiter when formatting.
 - [ ] 12.3 Run the full suite and `openspec validate --strict`.
