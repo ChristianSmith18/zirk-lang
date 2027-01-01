@@ -64,13 +64,13 @@ share class JsonIssuesError extends JsonConversionError {
 share class JsonItems {
     private inmut document: Dynamic;
     private mut node: UInt64;
-    private mut position: UInt64;
+    private mut index: UInt64;
     private mut found: List<String>;
 
     private construct(document: Dynamic) {
         this.document = document;
         this.node = JSON.__codec_child(document, 0);
-        this.position = 0;
+        this.index = 0;
         this.found = List();
     }
 
@@ -138,11 +138,11 @@ share class JsonItems {
 
     _advance(): Void {
         this.node = JSON.__codec_next(this.document, this.node);
-        this.position += 1;
+        this.index += 1;
     }
 
     _fail(error: JsonIssuesError): Void {
-        for text in error._issues_at("[" + this.position.to_string() + "]") { this.found.add(text); }
+        for text in error._issues_at("[" + this.index.to_string() + "]") { this.found.add(text); }
     }
     _issues(): List<String> { return this.found; }
 }

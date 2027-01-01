@@ -121,6 +121,13 @@ mod collection_pipeline_tests {
         assert!(uses_collection_pipeline("list./* a */sort();"));
         assert!(uses_collection_pipeline("list. // a\n sort();"));
     }
+
+    #[test]
+    fn a_program_with_json_does_not_load_the_pipeline() {
+        assert!(!uses_collection_pipeline(include_str!(
+            "../../../stdlib/std/json/json.zrk"
+        )));
+    }
 }
 
 pub fn standard_module(path: &str) -> Option<StandardModule> {
