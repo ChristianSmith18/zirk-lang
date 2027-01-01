@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -530,6 +530,7 @@ pub fn build_portable_api(
         &[],
         &mut declarations,
     );
+    let own_names = own_names(&frontend.program);
     let module_imports = frontend
         .program
         .imports
@@ -549,9 +550,27 @@ pub fn build_portable_api(
                     let mut names = import
                         .names
                         .iter()
-                        .map(|name| PortableImportName {
-                            name: name.name.name.clone(),
-                            alias: name.alias.as_ref().map(|alias| alias.name.clone()),
+                        .filter_map(|name| {
+                            let original = name.name.name.clone();
+                            let alias = name.alias.as_ref().map(|alias| alias.name.clone());
+                            // `Net.Port` is an import under a name that no source
+                            // can write. Signatures call it by the original one,
+                            // which the package can have given to something else.
+                            if alias
+                                .as_deref()
+                                .is_some_and(|it| !valid_zirk_identifier(it))
+                            {
+                                return (!own_names.contains(original.as_str())).then_some(
+                                    PortableImportName {
+                                        name: original,
+                                        alias: None,
+                                    },
+                                );
+                            }
+                            Some(PortableImportName {
+                                name: original,
+                                alias,
+                            })
                         })
                         .collect::<Vec<_>>();
                     names.sort_by(|left, right| {
@@ -563,6 +582,7 @@ pub fn build_portable_api(
         })
         .collect::<Vec<_>>();
     let mut module_imports = module_imports;
+    module_imports.retain(|import| !import.names.is_empty());
     module_imports.sort_by(|left, right| {
         (
             &left.source_file,
@@ -668,6 +688,16 @@ pub fn build_portable_api(
         declaration.generated_by.sort();
         declaration.generated_by.dedup();
     }
+    if let Some(initializer) = (declarations.iter()).find(|declaration| {
+        declaration
+            .name
+            .starts_with(zirk_ast::MODULE_INITIALIZER_PREFIX)
+    }) {
+        return Err(ProjectError(format!(
+            "`{}` has statements or variables outside of every function, which a package cannot run; move them into a function or a class",
+            package_relative_api_path(&initializer.source.file, package)?
+        )));
+    }
     let fingerprint = typed_api_fingerprint(&module_reexports, &declarations)?;
     Ok(PortableApi {
         schema_version: 1,
@@ -678,6 +708,21 @@ pub fn build_portable_api(
         module_reexports,
         declarations,
     })
+}
+
+/// The names that a program gives to its classes, contracts, enums and
+/// functions, and those that its imports write.
+fn own_names(program: &zirk_ast::Program) -> BTreeSet<&str> {
+    let imported = (program.imports.iter())
+        .flat_map(|import| &import.names)
+        .map(|name| name.alias.as_ref().unwrap_or(&name.name));
+    (program.classes.iter().map(|it| &it.name))
+        .chain(program.contracts.iter().map(|it| &it.name))
+        .chain(program.enums.iter().map(|it| &it.name))
+        .chain(program.functions.iter().map(|it| &it.name))
+        .chain(imported)
+        .map(|name| name.name.as_str())
+        .collect()
 }
 
 fn package_relative_api_path(path: &str, package: &str) -> Result<String, ProjectError> {
@@ -1470,6 +1515,8 @@ pub fn create_from_project(root: &Path, output: &Path) -> Result<VerifiedArtifac
         schema_version: 1,
         files: source_files,
     };
+    // What nobody could install is refused here, to whoever can correct it.
+    generate_api_shims(&api, &source_map, None)?;
     let source_map_bytes = serde_json::to_vec(&source_map)
         .map_err(|error| ProjectError(format!("could not encode source map: {error}")))?;
     entries.insert(
@@ -4712,6 +4759,22 @@ fn portable_literal_expr(expression: &zirk_ast::Expr) -> Option<String> {
                 .replace('\r', "\\r")
                 .replace('\t', "\\t");
             format!("'{escaped}'")
+        }
+        // A record that a decorator adds. Whoever reads the interface checks
+        // that it is one.
+        zirk_ast::Expr::Call(call) if call.type_args.is_empty() => {
+            let zirk_ast::Expr::Path(name) = &*call.callee else {
+                return None;
+            };
+            let arguments = (call.args.iter())
+                .map(|argument| {
+                    let literal = !matches!(argument.value, zirk_ast::Expr::Call(_))
+                        && argument.name.is_none()
+                        && !argument.is_spread;
+                    literal.then(|| portable_literal_expr(&argument.value))?
+                })
+                .collect::<Option<Vec<_>>>()?;
+            format!("{}({})", name.name, arguments.join(", "))
         }
         zirk_ast::Expr::Unary(unary)
             if matches!(unary.op, zirk_ast::UnaryOp::Neg)
