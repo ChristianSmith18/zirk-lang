@@ -374,6 +374,47 @@ of the class run before the steps of the method, and then in source order. An
 error of a step gets its answer as an error of the route does, except that
 `route_error` does not apply to it.
 
+#### What a step knows about its route
+
+`request.route()` gives a step the route that answers the request, with its
+`method()` and its `path()` as it is declared. A `route_metadata` record adds
+text that a step can read by name, such as the roles that a route asks for:
+
+```zirk
+class RouteMetadataDescriptor {
+    construct(
+        public handler: String,
+        public name: String,
+        public values: Array<String>,
+    ) { }
+}
+```
+
+`handler` works as in a `route_step`. `route.metadata(name)` returns the values,
+or null when no record has that name. What a method says under a name replaces
+what its class says, and two records of the same target with one name are an
+error. A framework can emit a record for each decorator that `member.decorators`
+shows, so that an application declares its own:
+
+```zirk
+share fn dec Roles(...roles: Role) implements RouteDecorator { method(target) { } }
+
+share class RolesGuard implements HTTPRouteStep {
+    construct() { }
+
+    run(request: HTTPRequest, next: HTTPNext): HTTPResponse {
+        inmut roles = request.route()?.metadata("Roles");
+        if roles == null || has_one_of(request, roles) { return next.proceed(request); }
+        return HTTPResponse.from_text(403, "Forbidden");
+    }
+}
+```
+
+`request.route()` is null until the router chooses the route, so a step of
+`HTTPRouter.add_step` reads it only after it calls `next.proceed(request)`. A
+guard for the whole application that depends on the route needs
+`HTTPRouter.add_route_step`.
+
 #### Routes of a module
 
 A `route_group` record on a class makes it a module: it lists the classes that
@@ -407,6 +448,13 @@ once and keeps them. Any package can call it, also with a parameter of type
   answers. `AppModule` must have the class in its `providers` or receive it from
   a module it imports, as a class or from a function; otherwise it throws
   `InvalidArgumentError`, which names the class and the module.
+
+`HTTPRouter.add_route_step(step, stage)` runs the same kind of step in every
+route, and not when none answers. With `HTTPRouteStage.Before` it runs before the
+parameters are read; with `HTTPRouteStage.Around` it runs around the handler,
+once they are valid, so it does not see a rejected request. They are outside the
+steps of the route. A route added by hand runs them too, and reads its own
+parameters inside both.
 
 Both calls take an observer, `(event: HTTPModuleEvent): Void => { ... }`, that
 runs while the application starts. A module is announced after the ones it

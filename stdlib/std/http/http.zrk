@@ -2816,6 +2816,8 @@ share class HTTPRequest {
     // Without this, the next one is not set.
     private mut has_writer: Boolean;
     private mut rejection_writer: Fn(HTTPRequest, HTTPRejection) => HTTPResponse;
+    private mut route_value: HTTPRouteInfo?;
+    private mut route_steps: List<HTTPModuleStep>?;
 
     private construct(
         method: String,
@@ -2832,6 +2834,8 @@ share class HTTPRequest {
         this.scope_value = null;
         this.has_writer = false;
         this.rejection_writer = HTTPRejection._plain_answer();
+        this.route_value = null;
+        this.route_steps = null;
     }
 
     // A request that did not arrive from a client, to give it to
@@ -2891,6 +2895,48 @@ share class HTTPRequest {
         this.rejection_writer = writer;
         this.has_writer = true;
     }
+
+    // The route that answers this request, or null before the router chooses
+    // one: in a middleware and in `HTTPRouter.add_step`, until they call
+    // `next.proceed(request)`.
+    route(): HTTPRouteInfo? { return this.route_value; }
+
+    // For the router and the generated code of a route. `steps` run around the
+    // handler, once its parameters are valid.
+    _enter_route(route: HTTPRouteInfo, steps: List<HTTPModuleStep>?): Void {
+        this.route_value = route;
+        this.route_steps = steps;
+    }
+    // A step can pass on another request, which is still for the same route.
+    _keep_route(from: HTTPRequest): Void {
+        this.route_value = from.route_value;
+        this.route_steps = from.route_steps;
+    }
+    _has_route_steps(): Boolean { return this.route_steps != null; }
+    _around(
+        request: HTTPRequest,
+        handler: Fn(HTTPRequest) => HTTPResponse,
+    ): HTTPResponse {
+        inmut steps = this.route_steps;
+        if steps == null { return handler(request); }
+        return HTTPRequest._run_steps(steps, 0, request, handler);
+    }
+    static _run_steps(
+        steps: List<HTTPModuleStep>,
+        index: UInt64,
+        request: HTTPRequest,
+        last: Fn(HTTPRequest) => HTTPResponse,
+    ): HTTPResponse {
+        if index >= steps.length { return last(request); }
+        return steps[index].run(
+            request,
+            HTTPNext.create((passed: HTTPRequest): HTTPResponse => {
+            passed._keep_route(request);
+            return HTTPRequest._run_steps(steps, index + 1, passed, last);
+        }),
+        );
+    }
+
     static _issues_of(error: JsonConversionError): List<String> {
         if error is JsonIssuesError { return error._issues(); }
         return List();
@@ -4669,12 +4715,62 @@ share class HTTPRouteParameters {
     }
 }
 
+// What a step can know about the route of a request, with
+// `request.route()`.
+share class HTTPRouteInfo {
+    private inmut method_value: String;
+    private inmut path_value: String;
+    private inmut names: List<String>;
+    private inmut values: List<List<String>>;
+
+    private construct(
+        method: String,
+        path: String,
+        names: List<String>,
+        values: List<List<String>>,
+    ) {
+        this.method_value = method;
+        this.path_value = path;
+        this.names = names;
+        this.values = values;
+    }
+
+    method(): String { return this.method_value; }
+
+    // As it is declared, such as `/items/:id`.
+    path(): String { return this.path_value; }
+
+    // What the decorators of the route say under a name, or null when none
+    // does. What the method says replaces what its class does.
+    metadata(name: String): List<String>? {
+        mut at: UInt64 = 0;
+        while at < this.names.length {
+            if this.names[at] == name { return [...this.values[at]]; }
+            at += 1;
+        }
+        return null;
+    }
+
+    static _of(
+        method: String,
+        path: String,
+        names: List<String>,
+        values: List<List<String>>,
+    ): HTTPRouteInfo {
+        return HTTPRouteInfo(method, path, names, values);
+    }
+}
+
 share class HTTPRouteHandler {
     private inmut method_value: String;
     private inmut pattern_value: String;
     private inmut specificity_value: Int32;
     private inmut callback: Fn(HTTPRequest, HTTPRouteParameters) => HTTPResponse;
     private inmut lifecycle_close: Fn() => Void;
+    private inmut info_value: HTTPRouteInfo;
+    // Whether the callback runs the steps around its handler by itself, which
+    // the code of a module does once the parameters are valid.
+    private inmut runs_steps_value: Boolean;
 
     private construct(
         method: String,
@@ -4682,12 +4778,32 @@ share class HTTPRouteHandler {
         specificity: Int32,
         callback: Fn(HTTPRequest, HTTPRouteParameters) => HTTPResponse,
         lifecycle_close: Fn() => Void,
+        info: HTTPRouteInfo,
+        runs_steps: Boolean,
     ) {
         this.method_value = method;
         this.pattern_value = pattern;
         this.specificity_value = specificity;
         this.callback = callback;
         this.lifecycle_close = lifecycle_close;
+        this.info_value = info;
+        this.runs_steps_value = runs_steps;
+    }
+
+    info(): HTTPRouteInfo { return this.info_value; }
+    _runs_steps(): Boolean { return this.runs_steps_value; }
+
+    // For the generated code of a module.
+    _of_module(names: List<String>, values: List<List<String>>): HTTPRouteHandler {
+        return HTTPRouteHandler(
+            this.method_value,
+            this.pattern_value,
+            this.specificity_value,
+            this.callback,
+            this.lifecycle_close,
+            HTTPRouteInfo._of(this.method_value, this.pattern_value, names, values),
+            true,
+        );
     }
 
     method_name(): String { return this.method_value; }
@@ -4715,6 +4831,8 @@ share class HTTPRouteHandler {
             specificity,
             this.callback,
             this.lifecycle_close,
+            this.info_value,
+            this.runs_steps_value,
         );
     }
 
@@ -4724,7 +4842,13 @@ share class HTTPRouteHandler {
         specificity: Int32,
         callback: Fn(HTTPRequest, HTTPRouteParameters) => HTTPResponse,
     ): HTTPRouteHandler {
-        return HTTPRouteHandler(method, pattern, specificity, callback, (): Void => {});
+        return HTTPRouteHandler.create_with_lifecycle(
+            method,
+            pattern,
+            specificity,
+            callback,
+            (): Void => {},
+        );
     }
 
     static create_with_lifecycle(
@@ -4734,7 +4858,15 @@ share class HTTPRouteHandler {
         callback: Fn(HTTPRequest, HTTPRouteParameters) => HTTPResponse,
         lifecycle_close: Fn() => Void,
     ): HTTPRouteHandler {
-        return HTTPRouteHandler(method, pattern, specificity, callback, lifecycle_close);
+        return HTTPRouteHandler(
+            method,
+            pattern,
+            specificity,
+            callback,
+            lifecycle_close,
+            HTTPRouteInfo._of(method, pattern, [], []),
+            false,
+        );
     }
 }
 
@@ -5081,6 +5213,14 @@ fn _zirk_http_module<T>(
     throw InvalidArgumentError("the class is not a module of this program");
 }
 
+// When `HTTPRouter.add_route_step` runs a step.
+share enum HTTPRouteStage {
+    // Before the route reads its parameters, as a guard does.
+    Before,
+    // Around the handler, once the parameters are valid, as an interceptor does.
+    Around,
+}
+
 share class HTTPMiddleware {
     private inmut callback: Fn(HTTPRequest, HTTPNext) => HTTPResponse;
 
@@ -5105,6 +5245,8 @@ share class HTTPRouter {
     private inmut route_patterns: List<String>;
     private inmut route_methods: List<String>;
     private inmut middleware: List<HTTPMiddleware>;
+    private inmut steps_before: List<HTTPModuleStep>;
+    private inmut steps_around: List<HTTPModuleStep>;
     private mut has_rejection_writer: Boolean;
     private mut rejection_writer: Fn(HTTPRequest, HTTPRejection) => HTTPResponse;
 
@@ -5117,6 +5259,8 @@ share class HTTPRouter {
         this.route_patterns = patterns;
         this.route_methods = methods;
         this.middleware = middleware;
+        this.steps_before = List();
+        this.steps_around = List();
         this.has_rejection_writer = false;
         this.rejection_writer = HTTPRejection._plain_answer();
     }
@@ -5325,7 +5469,24 @@ share class HTTPRouter {
         }
         mut selected: HTTPRouteHandler = this.routes[selected_index as UInt64];
         if this.has_rejection_writer { request._answer_rejections(this.rejection_writer); }
-        return selected.invoke(request, selected_values);
+        inmut info = selected.info();
+        if this.steps_before.length == 0 && this.steps_around.length == 0 {
+            request._enter_route(info, null);
+            return selected.invoke(request, selected_values);
+        }
+        request._enter_route(info, this.steps_around.length == 0 ? null : this.steps_around);
+        return HTTPRequest._run_steps(
+            this.steps_before,
+            0,
+            request,
+            (passed: HTTPRequest): HTTPResponse => {
+            if selected._runs_steps() { return selected.invoke(passed, selected_values); }
+            return passed._around(
+                passed,
+                (last: HTTPRequest): HTTPResponse => selected.invoke(last, selected_values),
+            );
+        },
+        );
     }
 
     add_middleware(callback: Fn(HTTPRequest, HTTPNext) => HTTPResponse): Result<Void, HTTPRouteError> {
@@ -5340,6 +5501,16 @@ share class HTTPRouter {
         return this.add_middleware(
             (request: HTTPRequest, next: HTTPNext): HTTPResponse => step.run(request, next),
         );
+    }
+
+    // Runs an injected class in every route, and only when one answers the
+    // request. Such a step can read `request.route()`. The ones of the router
+    // are outside the ones of a route, in the order in which they are added.
+    add_route_step(step: HTTPModuleStep, stage: HTTPRouteStage): Result<Void, HTTPRouteError> {
+        inmut steps = stage == HTTPRouteStage.Before ? this.steps_before : this.steps_around;
+        if steps.length >= 256 { return HTTPRouter.middleware_limit_error(); }
+        steps.add(step);
+        return HTTPRouter.route_ok();
     }
 
     // A failed middleware result terminates this request with a generic 500;

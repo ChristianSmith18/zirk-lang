@@ -5,9 +5,10 @@ use super::*;
 use std::net::SocketAddr;
 
 const FRAMEWORK: &str = r#"
-import { HTTPModule, HTTPModuleEvent, HTTPModuleEventKind, HTTPModuleObject, HTTPNext, HTTPRejection, HTTPRejectionSource, HTTPRequest, HTTPResponder, HTTPResponse, HTTPRouter, HTTPRouteStep, HTTPServer, HTTPStatus } from std.http;
+import { HTTPMethod, HTTPModule, HTTPModuleEvent, HTTPModuleEventKind, HTTPModuleObject, HTTPNext, HTTPRouteParameters, HTTPRejection, HTTPRejectionSource, HTTPRequest, HTTPResponder, HTTPResponse, HTTPRouter, HTTPRouteStage, HTTPRouteStep, HTTPServer, HTTPStatus } from std.http;
 import { stdout } from std.io;
 
+class RouteMetadataDescriptor { construct(public handler: String, public name: String, public values: Array<String>) {} }
 class RouteDescriptor { construct(public method: String, public path: String, public handler: String, public response_type: String, public media_types: String, public status: String, public headers: Array<String>) {} }
 class RouteParameterDescriptor { construct(public parameter: String, public position: String, public label: String, public type_name: String, public binding: String, public key: String, public validators: Array<String>) {} }
 class ProviderDescriptor { construct(public token: String, public qualifier: String, public implementation: String, public factory: String, public scope: String, public dependencies: Array<String>) {} }
@@ -42,6 +43,8 @@ share fn dec Status(code: Int32) { method(target) { } }
 share fn dec Code(code: HTTPStatus = HTTPStatus.Ok) { method(target) { } }
 share repeatable fn dec Header(name: String, value: String) { method(target) { } }
 share fn dec Guards(guard: Class<Guard>) { method(target) { } }
+// A decorator of the application can be of this family, to be read by a step.
+share contract Marker {}
 share fn dec Wrap(step: Class<HTTPRouteStep>) { method(target) { } }
 share fn dec Path(key: String) { parameter(target) { match target.transform { Augment(builder) => { builder.emit_metadata("route_parameter", RouteParameterDescriptor(target.name, target.position, target.name, target.type_name, "path", key, no_strings())); } _ => {} } } }
 share fn dec From(source: String, key: String, rule: String) { parameter(target) { match target.transform { Augment(builder) => { builder.emit_metadata("route_parameter", RouteParameterDescriptor(target.name, target.position, target.name, target.type_name, source, key, [rule])); } _ => {} } } }
@@ -66,6 +69,7 @@ share fn dec Controller(prefix: String) { class(target) { match target.transform
         for applied in member.decorators { for argument in applied.arguments {
             if applied.name == "Get" { builder.emit_metadata("route", RouteDescriptor("POST", prefix + argument.value, member.name, member.type_name, "text/plain", status, headers)); }
             if applied.name == "Guards" { builder.emit_metadata("route_step", RouteStepDescriptor(member.name, argument.value, "before", 0)); }
+            for family in applied.families { if family.name == "Marker" { builder.emit_metadata("route_metadata", RouteMetadataDescriptor(member.name, applied.name, argument.values)); } }
             if applied.name == "Wrap" { builder.emit_metadata("route_step", RouteStepDescriptor(member.name, argument.value, "around", 0)); }
         } }
     }
@@ -120,6 +124,14 @@ share class App {
     service<S>(service: Class<S>): S throws InvalidArgumentError { return this.application.service(service); }
     everywhere<S>(step: Class<S>): App throws Throwable {
         _ = this.router.add_step(this.application.step(step));
+        return this;
+    }
+    in_routes<S>(step: Class<S>, stage: HTTPRouteStage): App throws Throwable {
+        _ = this.router.add_route_step(this.application.step(step), stage);
+        return this;
+    }
+    by_hand(): App {
+        _ = this.router.route(HTTPMethod.Post, "/by/hand", (request: HTTPRequest, values: HTTPRouteParameters): HTTPResponse => HTTPResponse.from_text(200, "by hand"));
         return this;
     }
     listen(address: String, requests: UInt64): Void {
@@ -509,6 +521,143 @@ fn steps_of_the_application_share_the_objects_of_the_request() {
         printed,
         "`Outside` is not a step that `AppModule` has in its `providers` or receives from the modules it imports\n\
          open\nclose ada\nopen\nclose nobody\nopen\nclose bob\nopen\nclose eve\n"
+    );
+}
+
+/// Steps of the application that know the route: a guard reads `@Roles`, and a
+/// step around every handler runs only for valid requests.
+const KNOWN_ROUTES: &str = r#"
+import { App, Controlled, Controller, From, Get, Guard, Guards, Injectable, Marker, Module, Refused, Wrap } from "./framework";
+import { HTTPHeaders, HTTPMethod, HTTPNext, HTTPRequest, HTTPResponse, HTTPRouteStage, HTTPRouteStep } from std.http;
+import { Min } from std.data::validate;
+import { stdout } from std.io;
+
+enum Role { Reader, Admin -> "boss" }
+share fn dec Roles(...roles: Role) implements Marker { method(target) { } }
+
+fn role_of(request: HTTPRequest): String {
+    return match request.header_values("x-role") { Ok(values) => values.length == 1 ? values[0] : ""; Error(_) => ""; };
+}
+fn text_of(response: HTTPResponse): String {
+    return match response.text() { Ok(text) => text; Error(_) => "?"; };
+}
+fn listed(names: List<String>): String {
+    mut text = "";
+    for name in names { text += (text == "" ? "" : ",") + name; }
+    return text;
+}
+fn describe(request: HTTPRequest): String {
+    inmut route = request.route();
+    if route == null { return "none"; }
+    return route.method() + " " + route.path();
+}
+
+@Injectable() share class RolesGuard implements Guard {
+    construct() {}
+    #override allows(request: HTTPRequest): Boolean throws Refused {
+        inmut roles = request.route()?.metadata("Roles");
+        if roles == null { return true; }
+        stdout.println("needs " + listed(roles));
+        for role in roles { if role_of(request) == role { return true; } }
+        return false;
+    }
+}
+// Passes on another request, which is still of the same route.
+@Injectable() share class Renewed implements Guard {
+    construct() {}
+    #override allows(request: HTTPRequest): Boolean throws Refused { return true; }
+    #override run(request: HTTPRequest, next: HTTPNext): HTTPResponse throws Refused {
+        mut headers = HTTPHeaders.create();
+        _ = headers.add("x-role", role_of(request));
+        return match HTTPRequest.create(HTTPMethod.Post, request.target(), headers) {
+            Ok(renewed) => next.proceed(renewed);
+            Error(_) => HTTPResponse.from_text(500, "no request");
+        };
+    }
+}
+@Injectable() share class Outside implements HTTPRouteStep {
+    construct() {}
+    run(request: HTTPRequest, next: HTTPNext): HTTPResponse {
+        inmut first = describe(request);
+        inmut response = next.proceed(request);
+        stdout.println(first + ", then " + describe(request));
+        return response;
+    }
+}
+@Injectable() share class Timing implements HTTPRouteStep {
+    construct() {}
+    run(request: HTTPRequest, next: HTTPNext): HTTPResponse {
+        stdout.println("around " + describe(request));
+        inmut response = next.proceed(request);
+        return HTTPResponse.from_text(response.status_code(), "<" + (text_of(response)) + ">");
+    }
+}
+@Injectable() share class Inner implements HTTPRouteStep {
+    construct() {}
+    run(request: HTTPRequest, next: HTTPNext): HTTPResponse {
+        inmut response = next.proceed(request);
+        return HTTPResponse.from_text(response.status_code(), "(" + (text_of(response)) + ")");
+    }
+}
+
+@Controller("/items") share class Items implements Controlled {
+    construct() {}
+    @Get("/open") open(): String { return "open"; }
+    @Roles(Role.Reader, Role.Admin) @Get("/read") read(): String { return "read"; }
+    @Guards(Renewed) @Roles(Role.Admin) @Wrap(Inner) @Get("/:id") show(@From("path", "id", "required") @Min(5) id: Int32): String throws Refused {
+        if id == 9 { throw Refused(); }
+        return "item " + id.to_string();
+    }
+}
+@Module([Items], [], [RolesGuard, Renewed, Outside, Timing, Inner], []) share class AppModule implements Controlled { construct() {} }
+
+fn main(): Void {
+    try {
+        App.create(AppModule).everywhere(Outside).in_routes(RolesGuard, HTTPRouteStage.Before).in_routes(Timing, HTTPRouteStage.Around).by_hand().listen("ADDRESS", REQUESTS);
+    } catch Throwable(error) { stdout.println(error.message()); }
+}
+main();
+"#;
+
+#[test]
+fn a_step_of_the_application_reads_the_route_and_runs_around_every_handler() {
+    let requests = [
+        ("/items/open", "", ""),
+        ("/items/read", "", ""),
+        ("/items/read", "X-Role: Reader\r\n", ""),
+        ("/items/7", "X-Role: Reader\r\n", ""),
+        ("/items/7", "X-Role: boss\r\n", ""),
+        ("/items/9", "X-Role: boss\r\n", ""),
+        ("/items/2", "X-Role: boss\r\n", ""),
+        ("/by/hand", "", ""),
+        ("/nothing", "", ""),
+    ];
+    let (printed, answers) = serve("known_routes", KNOWN_ROUTES, &requests);
+    let expected = [
+        (200, "<open>"),
+        (403, "refused"),
+        (200, "<read>"),
+        (403, "refused"),
+        (200, "<(item 7)>"),
+        (403, "<(refused)>"),
+        (400, "Invalid route parameter"),
+        (200, "<by hand>"),
+        (404, "Not Found"),
+    ];
+    for ((answer, expected), request) in answers.iter().zip(expected).zip(requests) {
+        assert_eq!((answer.0, answer.1.as_str()), expected, "{request:?}");
+    }
+    assert_eq!(
+        printed,
+        "around POST /items/open\nnone, then POST /items/open\n\
+         needs Reader,boss\nnone, then POST /items/read\n\
+         needs Reader,boss\naround POST /items/read\nnone, then POST /items/read\n\
+         needs boss\nnone, then POST /items/:id\n\
+         needs boss\naround POST /items/:id\nnone, then POST /items/:id\n\
+         needs boss\naround POST /items/:id\nnone, then POST /items/:id\n\
+         needs boss\nnone, then POST /items/:id\n\
+         around POST /by/hand\nnone, then POST /by/hand\n\
+         none, then none\n"
     );
 }
 

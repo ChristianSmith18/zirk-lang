@@ -68,6 +68,12 @@ pub fn framework_metadata_record_schema(
             ("stage", "String"),
             ("order", "Int32"),
         ],
+        // What a step reads with `request.route()`, under `name`.
+        "RouteMetadataDescriptor" => &[
+            ("handler", "String"),
+            ("name", "String"),
+            ("values", "Array<String>"),
+        ],
         "RouteGroupDescriptor" => &[
             ("controllers", "Array<String>"),
             ("imports", "Array<String>"),
@@ -121,6 +127,7 @@ pub fn framework_metadata_schema_record_type(schema: &str) -> Option<&'static st
         "route_parameter" => Some("RouteParameterDescriptor"),
         "route_error" => Some("RouteErrorDescriptor"),
         "route_step" => Some("RouteStepDescriptor"),
+        "route_metadata" => Some("RouteMetadataDescriptor"),
         "route_group" => Some("RouteGroupDescriptor"),
         "provider" => Some("ProviderDescriptor"),
         "component" => Some("ComponentDescriptor"),

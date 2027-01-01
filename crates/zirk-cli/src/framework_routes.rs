@@ -612,6 +612,8 @@ struct ResolvedRoute<'a> {
     before: Vec<ResolvedStep>,
     /// The steps that run around the call, once the parameters are valid.
     around: Vec<ResolvedStep>,
+    /// What its steps can read about it: each name with its values.
+    metadata: Vec<(String, Vec<String>)>,
     /// Where the name of the class that declares the route is written.
     controller: Option<Span>,
 }
@@ -1609,6 +1611,7 @@ fn resolve_route<'a>(
         .map_err(|(cause, help)| fail(cause, &help))?;
     let around = resolve_steps(context, record, "around", &mut imports)
         .map_err(|(cause, help)| fail(cause, &help))?;
+    let metadata = resolve_metadata(context, record).map_err(|(cause, help)| fail(cause, &help))?;
 
     Ok(ResolvedRoute {
         method,
@@ -1616,7 +1619,7 @@ fn resolve_route<'a>(
         imports,
         rules: rejects
             .as_ref()
-            .filter(|_| !around.is_empty())
+            .filter(|_| !around.is_empty() || context.serves_modules)
             .and(handler.rules),
         callee: handler.callee,
         rejects,
@@ -1631,6 +1634,7 @@ fn resolve_route<'a>(
         has_unmapped_error,
         before,
         around,
+        metadata,
         controller: find_method(context, record).map(|(class, _)| class.name.span),
     })
 }
@@ -1790,25 +1794,18 @@ fn integer_field(record: &PortableFrameworkRecord, name: &str) -> Option<i64> {
     }
 }
 
-/// The steps of one stage of a route: the ones of its class and its own, by
-/// their order.
-/// With the same order, the ones of the class run first.
-fn resolve_steps(
-    context: &RouteContext<'_>,
+/// The records of `schema` that are about a route, in source order, and whether
+/// each one is about every route of its class.
+fn records_of_route<'a>(
+    context: &RouteContext<'a>,
     route: &PortableFrameworkRecord,
-    stage: &str,
-    imports: &mut BTreeSet<String>,
-) -> Result<Vec<ResolvedStep>, ArgumentFailure> {
+    schema: &str,
+) -> Vec<(bool, &'a PortableFrameworkRecord)> {
     let controller = find_method(context, route).map(|(class, _)| class.span);
-    let mut records = context
+    context
         .metadata_graph
         .iter()
-        .filter(|record| record.schema == "route_step")
-        .filter(|record| {
-            portable_component_field(&record.descriptor, "stage")
-                .and_then(portable_framework_string)
-                == Some(stage)
-        })
+        .filter(|record| record.schema == schema)
         .filter_map(|record| {
             let of_class = match decorated_class(context, record) {
                 Some(class) => {
@@ -1824,8 +1821,66 @@ fn resolve_steps(
                 None if record.target.id == route.target.id => false,
                 None => return None,
             };
-            Some((integer_field(record, "order"), !of_class, record))
+            Some((of_class, record))
         })
+        .collect()
+}
+
+/// What the steps of a route can read about it. What the route says under a
+/// name replaces what its class does.
+fn resolve_metadata(
+    context: &RouteContext<'_>,
+    route: &PortableFrameworkRecord,
+) -> Result<Vec<(String, Vec<String>)>, ArgumentFailure> {
+    let mut found: Vec<(bool, String, Vec<String>)> = Vec::new();
+    for (of_class, record) in records_of_route(context, route, "route_metadata") {
+        let name = portable_component_field(&record.descriptor, "name")
+            .and_then(portable_framework_string)
+            .unwrap_or_default();
+        let values = match portable_component_field(&record.descriptor, "values") {
+            Some(PortableFrameworkValue::Sequence(values)) => values
+                .iter()
+                .filter_map(portable_framework_string)
+                .map(str::to_owned)
+                .collect(),
+            _ => Vec::new(),
+        };
+        match found.iter_mut().find(|(_, known, _)| known == name) {
+            // Choosing one of them could open a route.
+            Some((known, ..)) if *known == of_class => {
+                return Err((
+                    format!("its metadata has `{name}` twice"),
+                    "give all its values in one record".to_owned(),
+                ));
+            }
+            Some(known) if !of_class => *known = (of_class, name.to_owned(), values),
+            Some(_) => {}
+            None => found.push((of_class, name.to_owned(), values)),
+        }
+    }
+    Ok(found
+        .into_iter()
+        .map(|(_, name, values)| (name, values))
+        .collect())
+}
+
+/// The steps of one stage of a route: the ones of its class and its own, by
+/// their order.
+/// With the same order, the ones of the class run first.
+fn resolve_steps(
+    context: &RouteContext<'_>,
+    route: &PortableFrameworkRecord,
+    stage: &str,
+    imports: &mut BTreeSet<String>,
+) -> Result<Vec<ResolvedStep>, ArgumentFailure> {
+    let mut records = records_of_route(context, route, "route_step")
+        .into_iter()
+        .filter(|(_, record)| {
+            portable_component_field(&record.descriptor, "stage")
+                .and_then(portable_framework_string)
+                == Some(stage)
+        })
+        .map(|(of_class, record)| (integer_field(record, "order"), !of_class, record))
         .collect::<Vec<_>>();
     records.sort_by_key(|(order, of_route, _)| (*order, *of_route));
     records
@@ -1889,7 +1944,7 @@ fn steps_without_a_method(context: &RouteContext<'_>) -> Vec<RouteFailure> {
     context
         .metadata_graph
         .iter()
-        .filter(|record| record.schema == "route_step")
+        .filter(|record| matches!(record.schema.as_str(), "route_step" | "route_metadata"))
         .filter_map(|record| {
             let class = decorated_class(context, record)?;
             let handler = portable_component_field(&record.descriptor, "handler")
@@ -1903,7 +1958,7 @@ fn steps_without_a_method(context: &RouteContext<'_>) -> Vec<RouteFailure> {
                 subject: "route",
                 route: handler.to_owned(),
                 cause: format!(
-                    "a step names it, and `{}` has no such method",
+                    "a decorator names it, and `{}` has no such method",
                     class.name.name
                 ),
                 help: "name a method of the class, or leave `handler` empty for every route"
@@ -3009,6 +3064,7 @@ fn handler_body(
         body.push_str("mut response: HTTPResponse = HTTPResponse.from_text(500, \"handler cancelled\"); try { ");
     }
     body.push_str(&route.prelude.join(" "));
+    body.push_str(&application_steps(context, route, "request"));
     if route.throws {
         if !closes_request {
             body.push_str(&format!("mut response: HTTPResponse = {INTERNAL_ERROR}; "));
@@ -3071,6 +3127,37 @@ fn call_body(route: &ResolvedRoute<'_>) -> String {
     )
 }
 
+/// Runs the steps that the application put around every route, if there are
+/// some, and then the ones of the route and its handler. `entered` is the
+/// request that the router passed.
+fn application_steps(
+    context: &RouteContext<'_>,
+    route: &ResolvedRoute<'_>,
+    entered: &str,
+) -> String {
+    if !context.serves_modules {
+        return String::new();
+    }
+    // The steps of the route already need the rules, before this.
+    let rules = if route.around.is_empty() {
+        check_rules(route)
+    } else {
+        String::new()
+    };
+    format!(
+        "if {entered}._has_route_steps() {{ {rules}return {entered}._around(request, (request_application: HTTPRequest): HTTPResponse => {{ {} }}); }} ",
+        around_call(route, "request_application")
+    )
+}
+
+/// The steps of a route around its handler, which receive the request `first`.
+fn around_call(route: &ResolvedRoute<'_>, first: &str) -> String {
+    let requests = std::iter::once(first.to_owned())
+        .chain((1..=route.around.len()).map(|level| format!("request_around_{level}")))
+        .collect::<Vec<_>>();
+    run_steps(&route.around, "around", &requests, call_body(route))
+}
+
 /// The body that runs `steps`, the first one outermost, and then `inner`.
 /// Each step receives the request that the one before passes on: `requests`
 /// has their names and, last, the name that `inner` can read.
@@ -3078,10 +3165,12 @@ fn run_steps(steps: &[ResolvedStep], stage: &str, requests: &[String], inner: St
     let mut body = inner;
     for (level, step) in steps.iter().enumerate().rev() {
         let call = format!(
-            "{}.run({}, HTTPNext.create(({}: HTTPRequest): HTTPResponse => {{ {body} }}))",
+            "{}.run({}, HTTPNext.create(({}: HTTPRequest): HTTPResponse => {{ {}._keep_route({}); {body} }}))",
             step.instance,
             requests[level],
             requests[level + 1],
+            requests[level + 1],
+            requests[level],
         );
         body = if step.errors.any() {
             let response = format!("response_{stage}_{level}");
@@ -3112,18 +3201,20 @@ fn steps_body(
 ) -> (String, String) {
     // The parameters are read from `request`, the one the last step before
     // them passes on.
-    let around = std::iter::once("request".to_owned())
-        .chain((1..=route.around.len()).map(|level| format!("request_around_{level}")))
-        .collect::<Vec<_>>();
     let before = (0..route.before.len())
         .map(|level| format!("request_before_{level}"))
         .chain(std::iter::once("request".to_owned()))
         .collect::<Vec<_>>();
     let inner = format!(
-        "{} {}{}",
+        "{} {}{}{}",
         route.prelude.join(" "),
-        check_rules(route),
-        run_steps(&route.around, "around", &around, call_body(route))
+        if route.around.is_empty() {
+            String::new()
+        } else {
+            check_rules(route)
+        },
+        application_steps(context, route, &before[0]),
+        around_call(route, "request")
     );
     let mut body = run_steps(&route.before, "before", &before, inner);
     if closes_request {
@@ -3153,15 +3244,30 @@ fn route_handler(context: &RouteContext<'_>, route: &ResolvedRoute<'_>) -> Strin
     // source as encoded text.
     let method = zirk_string_literal(route.method);
     let path = zirk_string_literal(route.path);
+    let list = |values: &mut dyn Iterator<Item = String>| {
+        format!("[{}]", values.collect::<Vec<_>>().join(", "))
+    };
+    let of_module =
+        if context.serves_modules {
+            format!(
+                "._of_module({}, {})",
+                list(&mut (route.metadata.iter()).map(|(name, _)| zirk_string_literal(name))),
+                list(&mut (route.metadata.iter()).map(|(_, values)| list(
+                    &mut values.iter().map(|text| zirk_string_literal(text))
+                )))
+            )
+        } else {
+            String::new()
+        };
     if context
         .application
         .as_ref()
         .is_some_and(|scope| scope.holds_resources)
     {
         format!(
-            "HTTPRouteHandler.create_with_lifecycle({method}, {path}, -1, {callback}, (): Void => {{ application.close(); }})"
+            "HTTPRouteHandler.create_with_lifecycle({method}, {path}, -1, {callback}, (): Void => {{ application.close(); }}){of_module}"
         )
     } else {
-        format!("HTTPRouteHandler.create({method}, {path}, -1, {callback})")
+        format!("HTTPRouteHandler.create({method}, {path}, -1, {callback}){of_module}")
     }
 }

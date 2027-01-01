@@ -219,11 +219,13 @@ pub fn parameter_rules_name(handler: &str, start: u32) -> String {
     format!("__zirk_internal_rules_{handler}_{start}")
 }
 
-/// The handlers of the routes, in a program with steps around a call.
+/// The handlers of the routes, in a program with steps around a call. The
+/// application of a module can add them while it runs.
 fn handlers_with_steps(emissions: &[TargetMetadataEmission]) -> Vec<Span> {
     let has_steps = emissions.iter().any(|emission| {
-        emission.schema == "route_step"
-            && metadata_string_field(emission, "stage") == Some("around")
+        emission.schema == "route_group"
+            || emission.schema == "route_step"
+                && metadata_string_field(emission, "stage") == Some("around")
     });
     (emissions.iter())
         .filter(|emission| has_steps && emission.schema == "route")
@@ -7679,7 +7681,7 @@ fn decode_framework_metadata_emission(
         ));
     }
     let misplaced = match schema.as_str() {
-        "route_step"
+        "route_step" | "route_metadata"
             if !matches!(
                 target_kind,
                 DecoratorTargetKind::Function
@@ -7688,7 +7690,7 @@ fn decode_framework_metadata_emission(
             ) =>
         {
             Some((
-                "a step runs around the routes of a function, a method or a class",
+                "it belongs to the routes of a function, a method or a class",
                 "apply the decorator to a route handler or to the class that declares the routes",
             ))
         }
