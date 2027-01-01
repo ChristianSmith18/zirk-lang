@@ -365,7 +365,7 @@ fn a_second_importer_integrity_value_is_checked() {
     let root = workspace("integrity");
     library(&root, "open", "open", "", "", "\"one\"");
     let pinned = format!(
-        "acme.open: {{ from: \"path:../open\"; version: \"^1.0\"; integrity: \"sha256:{}\"; }}",
+        "acme.open: {{ from: \"path:../open\"; version: \"^1.0\"; integrity: \"sha256-v2:{}\"; }}",
         "0".repeat(64)
     );
     two_importers(
@@ -424,7 +424,7 @@ fn other_content_than_an_artifact_was_built_against_is_refused_at_install() {
     fs::remove_file(root.join("app/zirk.lock")).unwrap();
     refused(
         zirk(&root, "app", &["install"]),
-        &["`acme.closed` was built against `acme.open` 1.0.0 (content sha256:"],
+        &["`acme.closed` was built against `acme.open` 1.0.0 (content sha256-v2:"],
     );
 }
 
@@ -456,7 +456,7 @@ fn other_content_than_an_artifact_was_built_against_is_refused_at_build() {
     let mut lock = zirk_cli::project::read_lockfile(&path).unwrap();
     let locked = lock.packages.get_mut("acme.open").unwrap();
     locked.revision = Some(second);
-    locked.hash = format!("sha256:{hash}");
+    locked.hash = hash;
     fs::write(&path, zirk_cli::project::format_lockfile(&lock)).unwrap();
     refused(
         zirk(&root, "app", &["run", "."]),

@@ -317,10 +317,20 @@ impl LocalListener {
                 .as_mut()
                 .ok_or(NetworkTransportError::CapacityExceeded)?;
             block_on(async {
-                tokio::time::timeout(timeout, server.connect())
-                    .await
-                    .map_err(|_| NetworkTransportError::Timeout)?
-                    .map_err(map_io_error)
+                tokio::time::timeout(timeout, async {
+                    while let Err(error) = server.connect().await {
+                        // Left as it is, the instance would refuse every later
+                        // client as well.
+                        let _ = server.disconnect();
+                        if error.raw_os_error() != Some(PIPE_CLIENT_LEFT) {
+                            return Err(map_io_error(error));
+                        }
+                        tokio::task::yield_now().await;
+                    }
+                    Ok(())
+                })
+                .await
+                .map_err(|_| NetworkTransportError::Timeout)?
             })?;
             let server = self
                 .listener
@@ -417,6 +427,31 @@ fn stat_entry_at(
     Ok(unsafe { metadata.assume_init() })
 }
 
+/// `ERROR_NO_DATA`: a client connected and left before it was accepted.
+#[cfg(windows)]
+const PIPE_CLIENT_LEFT: i32 = 232;
+
+/// How long an endpoint that may be stale has to answer.
+#[cfg(unix)]
+const STALE_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Whether somebody listens on `path`. One whose queue is full does, and must
+/// not hold up the thread that asks.
+#[cfg(unix)]
+fn endpoint_is_live(path: &std::path::Path) -> Result<bool, NetworkTransportError> {
+    block_on(async {
+        let probe = tokio::net::UnixStream::connect(path);
+        match tokio::time::timeout(STALE_PROBE_TIMEOUT, probe).await {
+            Err(_) | Ok(Ok(_)) => Ok(true),
+            Ok(Err(error)) => match error.kind() {
+                std::io::ErrorKind::WouldBlock => Ok(true),
+                std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound => Ok(false),
+                _ => Err(map_io_error(error)),
+            },
+        }
+    })
+}
+
 #[cfg(unix)]
 fn prepare_unix_endpoint(
     path: &std::path::Path,
@@ -442,14 +477,8 @@ fn prepare_unix_endpoint(
     {
         return Err(NetworkTransportError::Io);
     }
-    match std::os::unix::net::UnixStream::connect(path) {
-        Ok(_) => return Err(NetworkTransportError::AddressNotAllowed),
-        Err(error)
-            if matches!(
-                error.kind(),
-                std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound
-            ) => {}
-        Err(error) => return Err(map_io_error(error)),
+    if endpoint_is_live(path)? {
+        return Err(NetworkTransportError::AddressNotAllowed);
     }
     let current = stat_entry_at(parent.as_raw_fd(), &name)?;
     if current.st_mode & libc::S_IFMT != libc::S_IFSOCK
