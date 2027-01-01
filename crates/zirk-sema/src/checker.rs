@@ -3471,6 +3471,9 @@ struct Checker<'a> {
     only_declared_contracts: bool,
     contracts: Vec<ContractType>,
     invalid_json_codec_implementations: HashSet<Span>,
+    /// The classes without a written constructor, and the fields that the one
+    /// the compiler adds gives a value to.
+    implicit_constructors: HashMap<u32, HashSet<String>>,
     /// The classes that a codec can be generated for without asking for it.
     data_classes: HashSet<String>,
     fn_types: Vec<FnType>,
@@ -4829,6 +4832,7 @@ impl<'a> Checker<'a> {
             contracts: Vec::new(),
             invalid_json_codec_implementations: HashSet::new(),
             data_classes: HashSet::new(),
+            implicit_constructors: HashMap::new(),
             fn_types: Vec::new(),
             job_types: Vec::new(),
             lambdas: HashMap::new(),
@@ -13880,6 +13884,15 @@ impl<'a> Checker<'a> {
             });
         }
 
+        if decl.constructors.is_empty() {
+            self.implicit_constructors.insert(id, HashSet::new());
+        }
+        for constructor in &decl.constructors {
+            if self.is_implicit_constructor(constructor) {
+                self.implicit_constructors
+                    .insert(id, assigned_fields(&constructor.body));
+            }
+        }
         let constructors: Vec<Vec<ParamInfo>> = decl
             .constructors
             .iter()
@@ -15893,6 +15906,75 @@ impl<'a> Checker<'a> {
         self.current_class_body = previous_class_body;
     }
 
+    /// Whether the compiler wrote this `construct()` for a class that has
+    /// none: to hold the rules of its decorators, or next to the one that a
+    /// generated codec adds.
+    fn is_implicit_constructor(&self, constructor: &ConstructDecl) -> bool {
+        constructor.params.is_empty()
+            && (constructor.span == constructor.body.span
+                || self.in_generated_codec(constructor.span))
+    }
+
+    /// Reports a class built without arguments whose implicit constructor
+    /// leaves a field with no value, which would fail when it is read.
+    fn require_implicit_values(&mut self, id: u32, at: Span) {
+        let Some(assigned) = self.implicit_constructors.get(&id) else {
+            return;
+        };
+        let class = &self.classes[id as usize];
+        let missing = class
+            .fields
+            .iter()
+            .filter(|field| {
+                !field.is_static
+                    && !matches!(
+                        field.ty.base,
+                        // Zero is a value of these, and a type parameter may
+                        // be any of them.
+                        Base::Void
+                            | Base::Null
+                            | Base::Char
+                            | Base::Enum(_)
+                            | Base::EnumInstance(_)
+                            | Base::Duration
+                            | Base::Instant
+                            | Base::Period
+                            | Base::TimeShift
+                            | Base::Date
+                            | Base::Time
+                            | Base::DateTime
+                            | Base::Dynamic
+                            | Base::Param(_)
+                    )
+                    && !field.ty.has_default()
+                    && field.default.is_none()
+                    && !assigned.contains(&field.name)
+            })
+            .filter(|field| {
+                !(field.name == "outer" && self.classes[field.owner as usize].enclosing.is_some())
+            })
+            // A base with a constructor gives its own fields a value.
+            .filter(|field| self.implicit_constructors.contains_key(&field.owner))
+            .map(|field| field.name.clone())
+            .collect::<Vec<_>>();
+        let Some(first) = missing.first() else {
+            return;
+        };
+        let class_name = zirk_ast::declared_name(&class.name).to_owned();
+        self.error(
+            codes::UNINITIALIZED_FIELD,
+            at,
+            format!(
+                "`{}` has no value in this `{class_name}`",
+                missing.join("`, `")
+            ),
+            "the class has no constructor, and the type of the field has no default value",
+            Some(format!(
+                "give `{first}` a value in `{class_name}`, or receive it in a `construct(...)`"
+            )),
+        );
+    }
+
     /// Every field without a default must be written by the constructor.
     ///
     /// An object whose fields were never set would hand out whatever the
@@ -15910,9 +15992,8 @@ impl<'a> Checker<'a> {
         let Some(id) = self.class_decl_id(decl) else {
             return;
         };
-        // The implicit constructor, written down next to a generated codec,
-        // leaves what it always did.
-        if constructor.params.is_empty() && self.in_generated_codec(constructor.span) {
+        // Checked where the program uses it.
+        if self.is_implicit_constructor(constructor) {
             return;
         }
 
@@ -36701,6 +36782,9 @@ impl<'a> Checker<'a> {
             return Type::UNKNOWN;
         }
 
+        if expr.args.is_empty() {
+            self.require_implicit_values(id, expr.span);
+        }
         if constructors.is_empty() {
             if expr.args.is_empty() {
                 if !type_params.is_empty() {

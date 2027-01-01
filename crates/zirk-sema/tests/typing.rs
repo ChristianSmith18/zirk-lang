@@ -15551,3 +15551,37 @@ fn a_program_can_declare_its_own_class_named_class() {
         "class Class<T> { value: T? = null; }\nfn main(): Void { inmut held: Class<Int32> = Class<Int32>(); }",
     );
 }
+
+#[test]
+fn an_implicit_constructor_cannot_leave_an_object_without_value() {
+    let build = |field: &str| {
+        format!(
+            "class Address {{ city: String; }}\n\
+             class Item {{ name: String; {field} }}\n\
+             fn main(): Void {{ let item = Item(); }}"
+        )
+    };
+    for field in [
+        "address: Address;",
+        "tags: List<String>;",
+        "counts: Map<String, Int32>;",
+        "label: Fn() => String;",
+    ] {
+        let (_, sink) = parse_and_check(&build(field));
+        assert!(
+            sink.diagnostics()
+                .iter()
+                .any(|diagnostic| diagnostic.code == codes::UNINITIALIZED_FIELD),
+            "{field}"
+        );
+    }
+    for field in [
+        "",
+        "address: Address?;",
+        "address: Address = Address();",
+        "tags: List<String> = [];",
+        "amount: Int32;",
+    ] {
+        assert!(!parse_and_check(&build(field)).1.has_errors(), "{field}");
+    }
+}
