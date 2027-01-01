@@ -7019,7 +7019,12 @@ fn runtime_wrapper_parameter_bindings(
                 "the decorator parameter receives multiple values",
             ));
         }
-        if zirk_sema::decorators::takes_classes(&declaration.parameters[index].ty) {
+        // Who reads another decorator receives the text of a case, so the
+        // case itself is enough.
+        if zirk_sema::decorators::takes_classes(&declaration.parameters[index].ty)
+            || (variadics == Variadics::Listed
+                && member_decorators::names_enum_case(program, &argument.expression))
+        {
             let value = argument.expression.clone();
             if declaration.parameters[index].variadic {
                 repeated.push(CollectionElement::Scalar(value));
@@ -7095,7 +7100,13 @@ fn runtime_wrapper_parameter_bindings(
                     span: application.application_span,
                 }),
                 None => match parameter.default.as_ref() {
-                    Some(default) if zirk_sema::decorators::takes_classes(&parameter.ty) => default.clone(),
+                    Some(default)
+                        if zirk_sema::decorators::takes_classes(&parameter.ty)
+                            || (variadics == Variadics::Listed
+                                && member_decorators::names_enum_case(program, default)) =>
+                    {
+                        default.clone()
+                    }
                     Some(default) => {
                         let mut budget =
                             zirk_sema::type_budget::TypeComputationBudget::default();
@@ -15839,15 +15850,33 @@ mod tests {
         );
     }
 
-    /// An enum value has no text form, so describing it is an error.
+    #[test]
+    fn a_decorator_reads_the_case_of_an_enum_as_its_value_or_its_name() {
+        let source = "enum Mode { Fast, Slow }\n\
+            enum Code { Accepted -> 202, Gone -> 410 }\n\
+            fn dec Status(code: Code, mode: Mode = Mode.Slow, others: List<Mode> = [Mode.Fast, Mode.Slow]) { method(target) {} }\n\
+            fn dec Get() { method(target) { for applied in target.decorators { for argument in applied.arguments {\n\
+                mut text: String = argument.value;\n\
+                for one in argument.values { text = text + \"+\" + one; }\n\
+                target.error(argument.name + \" \" + text);\n\
+            } } } }\n\
+            class Items { construct() {} @Get @Status(Code.Accepted) show(): Void {} }";
+        let (mut sources, program, mut sink) = parsed(source);
+        assert!(expand(&mut sources, &program, &mut sink).is_none());
+        let rendered = sink.render(zirk_diagnostics::RenderStyle::Human);
+        for expected in ["code 202", "mode Slow", "others +Fast+Slow"] {
+            assert!(rendered.contains(expected), "{expected}: {rendered}");
+        }
+    }
+
+    /// A duration has no text form, so describing it is an error.
     #[test]
     fn parameter_decorators_are_described_only_for_the_decorators_that_read_them() {
         let program = |body: &str| {
             format!(
-                "enum Mode {{ Fast, Slow }}\n\
-                fn dec Tuned(mode: Mode) {{ parameter(target) {{}} }}\n\
+                "fn dec Tuned(time: Duration) {{ parameter(target) {{}} }}\n\
                 fn dec Reader() {{ class(target) {{ {body} }} }}\n\
-                @Reader class Items {{ construct(@Tuned(Mode.Fast) speed: Int32) {{}} }}"
+                @Reader class Items {{ construct(@Tuned(5s) speed: Int32) {{}} }}"
             )
         };
         let expands = |body: &str| {

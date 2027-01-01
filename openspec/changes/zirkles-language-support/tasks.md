@@ -60,3 +60,4 @@
 - [x] 10.6 Run the full suite and `openspec validate --strict`.
 - [x] 10.7 Add `HTTPResponseEditor`, `HTTPResponse.set_status` and `HTTPResponse.set_header`; verify a handler that returns an object, `Void` and an `HTTPResponse`, and a status without content.
 - [ ] 10.8 Run the full suite again.
+- [x] 10.9 Read the case of an enum as an argument of another decorator, and the alias of the type of a route parameter.

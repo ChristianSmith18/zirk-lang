@@ -166,8 +166,10 @@ the application). There is one argument per parameter, with defaults applied:
 `value` is its text, and `values` holds the elements of a list or of a variadic
 parameter. For a class, given to a `Class<T>` parameter, the text is its
 declared name, and `package_name` (`package_names` in a list) is the package
-that declares it. Arguments must be constant text, numbers, booleans, class
-names, or lists of them; another value is an
+that declares it. For a case of an enum the text is the value that it declares,
+such as `202` for `HTTPStatus.Accepted`, or its name when it declares none.
+Arguments must be constant text, numbers, booleans, class names, cases of an
+enum without associated values, or lists of them; another value is an
 error at the application, only for classes whose decorator reads them. The
 members of other classes are not visible.
 
@@ -326,6 +328,9 @@ share class Reply implements HTTPResponseEditor {
 
 The steps of `"around"` see the changed response. It does not run when the
 handler returns an `HTTPResponse`, fails or is not called.
+
+A type alias counts as the type that it names, so with
+`share type Request = HTTPRequest;` a `request` parameter can be a `Request`.
 
 A form sends only text. Its class has text, numbers, booleans, enums without
 values, and lists of them, and its decorators of `std.data` apply as in JSON. The

@@ -152,6 +152,20 @@ The rules of the parameters of a handler SHALL run before the `"around"` steps o
 - **WHEN** a route with an `"around"` step receives `1` for a parameter with `@Min(2)`
 - **THEN** it answers 400 and the step does not run
 
+### Requirement: Cases of enums and aliases in a route
+
+The argument of another decorator SHALL give, for the case of an enum without associated values, the value that the case declares, or its name when it declares none. An alias in the type of a route parameter SHALL count as the type that it names.
+
+#### Scenario: Status by name
+
+- **WHEN** a route has `@Status(HTTPStatus.Accepted)` and its controller reads that argument
+- **THEN** it reads `202`
+
+#### Scenario: Another name for the request
+
+- **WHEN** a program declares `type Request = HTTPRequest` and a handler takes the request as `Request`
+- **THEN** the handler receives the request
+
 ### Requirement: A decorator of a method knows its class
 
 `target.owner_decorators` SHALL list the decorators of the class that declares the method, so that a decorator can refuse a method of another class.
