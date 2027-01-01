@@ -26,8 +26,10 @@ class Item {
 class Options { retries: Int32 = 3; }
 
 fn show(item: Item): Void {
-    stdout.println(item.name + " " + item.price.to_string() + " "
-        + (item.city?.name ?? "-") + " " + item.tags.length.to_string());
+    stdout.println(
+        item.name + " " + item.price.to_string() + " "
+        + (item.city?.name ?? "-") + " " + item.tags.length.to_string(),
+    );
 }
 
 fn main(): Void {
