@@ -15,7 +15,7 @@ pub struct Binding {
     pub mutability: Mutability,
     /// Where it was declared, so a diagnostic can point back at it.
     pub span: Span,
-    /// Whether the variable already holds a value.
+    /// Whether the variable holds a value on every path that gets here.
     ///
     /// Flow analysis prevents reading one that is not yet available
     /// (`LANGUAGE_SPEC` section 2).
@@ -51,10 +51,24 @@ pub struct Scopes {
     sealed: Vec<usize>,
 }
 
-/// Move flags for the currently visible bindings, used to conservatively join
+/// What can have happened to one binding on the paths that get somewhere.
+#[derive(Debug, Clone, Copy, Default)]
+struct State {
+    moved: bool,
+    /// Some path gives it no value.
+    empty: bool,
+}
+
+/// The state of the currently visible bindings, used to conservatively join
 /// control-flow branches without rolling back diagnostics or captures.
 #[derive(Debug, Clone)]
-pub(crate) struct MoveSnapshot(Vec<Vec<bool>>);
+pub(crate) struct MoveSnapshot(Vec<Vec<State>>);
+
+impl MoveSnapshot {
+    fn at(&self, level: usize, binding: usize) -> Option<State> {
+        self.0.get(level)?.get(binding).copied()
+    }
+}
 
 /// The outcome of resolving a name.
 #[derive(Debug, Clone)]
@@ -165,7 +179,9 @@ impl Scopes {
 
     /// Every binding a name written here could be taken for.
     pub(crate) fn visible(&self) -> impl Iterator<Item = &Binding> {
-        self.levels.iter().flat_map(|level| &level.bindings)
+        (self.levels.iter())
+            .flat_map(|level| &level.bindings)
+            .filter(|binding| !is_field(&binding.name))
     }
 
     /// The parameters and locals in scope of the function being checked.
@@ -174,6 +190,7 @@ impl Scopes {
         self.levels[body.unwrap_or(0)..]
             .iter()
             .flat_map(|level| &level.bindings)
+            .filter(|binding| !is_field(&binding.name))
     }
 
     /// Looks a name up, reporting whether reaching it crossed a function body.
@@ -207,6 +224,19 @@ impl Scopes {
         }
     }
 
+    /// The fields that the constructor being checked can leave without a value
+    /// here. One inside a closure is not asked.
+    pub(crate) fn empty_fields(&self) -> Vec<String> {
+        let body = self.levels.iter().rposition(|level| level.barrier);
+        self.levels[body.unwrap_or(0)..]
+            .iter()
+            .flat_map(|level| &level.bindings)
+            .filter(|binding| !binding.initialized)
+            .filter_map(|binding| binding.name.strip_prefix("this."))
+            .map(str::to_owned)
+            .collect()
+    }
+
     /// Marks a binding as moved or restores it after a reassignment.
     pub fn mark_moved(&mut self, name: &str, moved: bool) {
         for level in self.levels.iter_mut().rev() {
@@ -221,15 +251,41 @@ impl Scopes {
         MoveSnapshot(
             self.levels
                 .iter()
-                .map(|level| level.bindings.iter().map(|binding| binding.moved).collect())
+                .map(|level| {
+                    let state = |binding: &Binding| State {
+                        moved: binding.moved,
+                        empty: !binding.initialized,
+                    };
+                    level.bindings.iter().map(state).collect()
+                })
                 .collect(),
         )
     }
 
     pub(crate) fn restore_moves(&mut self, snapshot: &MoveSnapshot) {
-        for (level, moved) in self.levels.iter_mut().zip(&snapshot.0) {
-            for (binding, moved) in level.bindings.iter_mut().zip(moved) {
-                binding.moved = *moved;
+        for (level, states) in self.levels.iter_mut().zip(&snapshot.0) {
+            for (binding, state) in level.bindings.iter_mut().zip(states) {
+                binding.moved = state.moved;
+                binding.initialized = !state.empty;
+            }
+        }
+    }
+
+    /// Goes back to what had a value in `snapshot`; what was moved stays so.
+    pub(crate) fn restore_values(&mut self, snapshot: &MoveSnapshot) {
+        self.join_values(std::slice::from_ref(snapshot));
+    }
+
+    /// A binding has a value where several paths meet if each gives it one.
+    pub(crate) fn join_values(&mut self, paths: &[MoveSnapshot]) {
+        for (level_index, level) in self.levels.iter_mut().enumerate() {
+            for (binding_index, binding) in level.bindings.iter_mut().enumerate() {
+                let mut states = (paths.iter())
+                    .filter_map(|snapshot| snapshot.at(level_index, binding_index))
+                    .peekable();
+                if states.peek().is_some() {
+                    binding.initialized = !states.any(|state| state.empty);
+                }
             }
         }
     }
@@ -244,40 +300,35 @@ impl Scopes {
                 let binding = scope.bindings.iter().rposition(|b| b.name == name)?;
                 Some((level, binding))
             })
-            .and_then(|(level, binding)| snapshot.0.get(level)?.get(binding))
-            .copied()
-            .unwrap_or(false)
+            .and_then(|(level, binding)| snapshot.at(level, binding))
+            .is_some_and(|state| state.moved)
     }
 
     /// Keeps what was moved in `before`, plus what has been moved since `mid`.
+    /// What had a value in `before`, or has got one since, has it.
     pub(crate) fn keep_moves_since(&mut self, before: &MoveSnapshot, mid: &MoveSnapshot) {
         for (level_index, level) in self.levels.iter_mut().enumerate() {
             for (binding_index, binding) in level.bindings.iter_mut().enumerate() {
                 let at = |snapshot: &MoveSnapshot| {
-                    snapshot
-                        .0
-                        .get(level_index)
-                        .and_then(|bindings| bindings.get(binding_index))
-                        .copied()
+                    (snapshot.at(level_index, binding_index)).unwrap_or_default()
                 };
-                let since = binding.moved && !at(mid).unwrap_or(false);
-                binding.moved = since || at(before).unwrap_or(false);
+                let since = binding.moved && !at(mid).moved;
+                binding.moved = since || at(before).moved;
+                binding.initialized |= !at(before).empty;
             }
         }
     }
 
     /// Joins alternative paths conservatively: a binding is moved after the
-    /// join if any path may have transferred it.
+    /// join if any path may have transferred it, and has a value if every one
+    /// gives it one.
     pub(crate) fn join_moves(&mut self, alternatives: &[MoveSnapshot]) {
+        self.join_values(alternatives);
         for (level_index, level) in self.levels.iter_mut().enumerate() {
             for (binding_index, binding) in level.bindings.iter_mut().enumerate() {
                 binding.moved = alternatives.iter().any(|snapshot| {
-                    snapshot
-                        .0
-                        .get(level_index)
-                        .and_then(|bindings| bindings.get(binding_index))
-                        .copied()
-                        .unwrap_or(binding.moved)
+                    (snapshot.at(level_index, binding_index))
+                        .map_or(binding.moved, |state| state.moved)
                 });
             }
         }
@@ -314,6 +365,16 @@ impl Scopes {
     pub fn is_pinned(&self, name: &str) -> bool {
         self.resolve(name).is_some_and(|r| r.binding.pinned)
     }
+}
+
+/// The name that follows whether a constructor gave `field` a value. No source
+/// can write it.
+pub(crate) fn field_name(field: &str) -> String {
+    format!("this.{field}")
+}
+
+fn is_field(name: &str) -> bool {
+    name.starts_with("this.")
 }
 
 /// A function signature, for checking calls.
