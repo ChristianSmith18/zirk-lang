@@ -66,14 +66,15 @@ class Promoted {
     construct(
         @Name("first") @Trim public inmut name: String,
         @InputOnly public inmut token: String,
-        @OutputOnly public inmut kind: String = "promoted"
+        @OutputOnly public inmut kind: String = "promoted",
     ) { }
 }
 
 // A password stays out of every text of its object.
 class Login {
     user: String;
-    @InputOnly password: String;
+    @InputOnly
+    password: String;
     private attempts: Int32 = 3;
 
     tries(): Int32 { return this.attempts; }

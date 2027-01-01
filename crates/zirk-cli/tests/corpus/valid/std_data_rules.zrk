@@ -31,72 +31,111 @@ class Account {
 }
 
 class Texts {
-    @Length(2, 4) length: String;
-    @NotEmpty not_empty: String;
-    @OneOf("a", "b") one_of: String;
-    @NoneOf("a", "b") none_of: String;
-    @Contains("x") contains: String;
-    @NotContains("x") not_contains: String;
-    @Matches("[a-z]+") matches: String;
-    @Alpha alpha: String;
-    @Alphanumeric alphanumeric: String;
-    @Ascii ascii: String;
-    @Email(message: "write a valid email") email: String;
-    @Url url: String;
-    @Uuid uuid: String;
-    @Ip ip: String;
-    @Domain domain: String;
-    @Base64 base64: String;
-    @Hex hex: String;
-    @SemVer version: String;
-    @Validate(ValidSku) sku: String;
+    @Length(2, 4)
+    length: String;
+    @NotEmpty
+    not_empty: String;
+    @OneOf("a", "b")
+    one_of: String;
+    @NoneOf("a", "b")
+    none_of: String;
+    @Contains("x")
+    contains: String;
+    @NotContains("x")
+    not_contains: String;
+    @Matches("[a-z]+")
+    matches: String;
+    @Alpha
+    alpha: String;
+    @Alphanumeric
+    alphanumeric: String;
+    @Ascii
+    ascii: String;
+    @Email(message: "write a valid email")
+    email: String;
+    @Url
+    url: String;
+    @Uuid
+    uuid: String;
+    @Ip
+    ip: String;
+    @Domain
+    domain: String;
+    @Base64
+    base64: String;
+    @Hex
+    hex: String;
+    @SemVer
+    version: String;
+    @Validate(ValidSku)
+    sku: String;
 }
 
 class Numbers {
-    @Min(1900) @Max(2100) year: Int32?;
-    @Positive positive: Float64;
-    @Negative negative: Int64;
-    @MultipleOf(5) multiple: Int32;
-    @OneOf(1, 2, 3) one_of: Int32;
-    @Past past: Date;
-    @Future future: Date;
+    @Min(1900)
+    @Max(2100)
+    year: Int32?;
+    @Positive
+    positive: Float64;
+    @Negative
+    negative: Int64;
+    @MultipleOf(5)
+    multiple: Int32;
+    @OneOf(1, 2, 3)
+    one_of: Int32;
+    @Past
+    past: Date;
+    @Future
+    future: Date;
 }
 
 class Lists {
-    @Length(1, 2) few: List<Int32>;
-    @Unique unique: List<String>;
-    @Contains(7) contains: List<Int32>;
-    @Length(2, each: true) @Lowered each: List<String>;
-    @Validate(ValidSku, each: true) skus: List<String>;
-    @NotEmpty map: Map<String, Int32>;
+    @Length(1, 2)
+    few: List<Int32>;
+    @Unique
+    unique: List<String>;
+    @Contains(7)
+    contains: List<Int32>;
+    @Length(2, each: true)
+    @Lowered
+    each: List<String>;
+    @Validate(ValidSku, each: true)
+    skus: List<String>;
+    @NotEmpty
+    map: Map<String, Int32>;
 }
 
 fn dec Lowered() {
     attribute(target) {
         match target.transform {
-            Augment(builder) => { builder.require_that("text", "$value == $value.to_lowercase()", "must be in lower case", "", true); }
+            Augment(builder) => { builder.require_that(
+                    "text",
+                    "$value == $value.to_lowercase()",
+                    "must be in lower case",
+                    "",
+                    true,
+                ); }
             _ => { }
         }
     }
 }
 
 class City {
-    @Length(3) name: String;
+    @Length(3)
+    name: String;
 }
 
 class Person {
     city: City;
     other: City?;
     cities: List<City>;
-    @Length(1, 3) tags: List<String>;
+    @Length(1, 3)
+    tags: List<String>;
 }
 
 // A field that the constructor declares has each rule once.
 class Inline {
-    construct(
-        @Length(3) public mut name: String,
-        @Min(1) @Max(9) public mut count: Int32 = 5
-    ) { }
+    construct(@Length(3) public mut name: String, @Min(1) @Max(9) public mut count: Int32 = 5) { }
 }
 
 fn show(error: ValidationError): Void {
@@ -121,7 +160,11 @@ try {
 
 try {
     inmut good = Numbers(
-        positive: 0.5, negative: -1, multiple: 10, one_of: 2, past: Date(2000, 1, 1), future: Date(2999, 1, 1)
+        positive: 0.5, negative: -1, multiple: 10, one_of: 2, past: Date(2000, 1, 1), future: Date(
+        2999,
+        1,
+        1,
+    )
     );
     stdout.println("good", good.multiple);
     _ = Numbers(
