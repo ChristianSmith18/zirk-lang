@@ -1200,6 +1200,68 @@ that your proxy writes, and only if every request goes through it, because a
 client can send that header too. Here it is null, unless `client_address` gives
 one.
 
+### Receiving large files
+
+A route receives its body whole, up to the `max_body_bytes` of the server.
+`route_upload` is for the files that are too large for that: its handler reads a
+`multipart/form-data` body part by part, while it arrives.
+
+```zirk
+import { HTTPError, HTTPMethod, HTTPRequest, HTTPResponse, HTTPRouteParameters, HTTPRouter, HTTPStreamChunk, HTTPUpload } from std.http;
+
+fn receive_video(
+    request: HTTPRequest,
+    parameters: HTTPRouteParameters,
+    upload: HTTPUpload,
+): Result<HTTPResponse, HTTPError> {
+    mut size: UInt64 = 0;
+    while true {
+        inmut part = match upload.next_part() {
+            Ok(value) => value;
+            Error(error) => { return Error(error); }
+        };
+        if part == null { break; }
+        mut more = true;
+        while more {
+            match part.read() {
+                HTTPStreamChunk.Bytes(bytes) => { size += bytes.length; }
+                HTTPStreamChunk.End => { more = false; }
+                HTTPStreamChunk.Error(error) => { return Error(error); }
+            }
+        }
+    }
+    return Ok(HTTPResponse.from_text(201, size.to_string()));
+}
+
+fn main(): Void {
+    mut router = HTTPRouter();
+    _ = router.route_upload(HTTPMethod.Post, "/videos", 2147483648, receive_video);
+}
+```
+
+- The third value is the largest body of that route, in bytes. It replaces
+  `max_body_bytes`, which still holds for the other routes. A value of 0 is
+  `HTTPRouteError.InvalidUploadLimit`.
+- Middleware and the steps of `add_step` run before any of the body is received,
+  so that a request without permission is refused first. `request.body()` is
+  empty in such a route.
+- Only what is being read is in memory. Nothing more is asked of the client until
+  the handler reads, so a slow handler slows the client down.
+- The parts come in the order of the form, and only the last one can be read: an
+  earlier one gives `HTTPError.BodyConsumed`. What is not read of a part is
+  skipped. `part.filename()` is what the client wrote, and never a path.
+- A handler that gives an error is answered with 413 for a body or a number of
+  parts over the limit, 408 for a client that stops, 400 for a form that is not
+  valid or ends early, and 500 for any other. With `on_rejection`, its function
+  writes that answer.
+- A client may send nothing for 30 seconds at the most, and must keep an average
+  of 1 KiB per second. `handler_timeout_ms` counts only the time that the handler
+  takes between two reads, not the time that the client takes to send.
+- A server receives 16 of these bodies at the same time; the next one is answered
+  with 503. A body with a `Content-Encoding` is answered with 415.
+- In a request of `HTTPRequest.create`, the body is already in memory and the
+  handler reads it in the same way.
+
 ## Response construction
 
 The current public constructors are:

@@ -299,10 +299,42 @@ fn open_websocket(client: u64, text: &str) -> Result<String, i32> {
         .map(|handle| handle.to_string())
 }
 
+/// The `HTTPError` of a body that the program receives by parts.
+pub(crate) fn upload_error(failure: crate::http_upload::ReadFailure) -> i32 {
+    use crate::http_upload::{ReadFailure, UploadError};
+    match failure {
+        ReadFailure::Upload(UploadError::Disconnected) => HTTP_TRANSPORT,
+        ReadFailure::Upload(UploadError::Invalid) => 3,
+        ReadFailure::Upload(UploadError::TooLarge) => HTTP_BODY_TOO_LARGE,
+        ReadFailure::Upload(UploadError::Timeout) => 6,
+        ReadFailure::Cancelled => HTTP_CANCELLED,
+        ReadFailure::Closed => 8,
+        ReadFailure::Upload(UploadError::TooManyParts) => 13,
+        ReadFailure::Busy => 15,
+    }
+}
+
+/// The next part of a body: its name, its file name and its type. Each of the
+/// last two begins with `1` when it is there. Empty after the last part.
+fn next_upload_part(handle: u64) -> Result<String, i32> {
+    let optional = |value: Option<String>| value.map_or(String::new(), |value| format!("1{value}"));
+    let part = crate::http_upload::next_part(handle & !crate::http_api::UPLOAD_HANDLE)
+        .map_err(upload_error)?;
+    Ok(part.map_or(String::new(), |part| {
+        // The headers of a part have no control text.
+        [
+            part.name,
+            optional(part.filename),
+            optional(part.content_type),
+        ]
+        .join("\u{1f}")
+    }))
+}
+
 /// The error for a text that cannot be read, in the enum `op` reports.
 fn unreadable_text(op: i32) -> i32 {
     match op {
-        20 | 22..=24 => HTTP_INVALID_TEXT,
+        20 | 22..=27 => HTTP_INVALID_TEXT,
         21 => INVALID_ORIGIN,
         8 => INVALID_DOCUMENT,
         _ => INVALID_NAME_OR_VALUE,
@@ -315,7 +347,7 @@ fn check_text_length(op: i32, text: &str) -> Result<(), i32> {
         return Ok(());
     }
     Err(match op {
-        20 | 22..=24 => HTTP_BODY_TOO_LARGE,
+        20 | 22..=27 => HTTP_BODY_TOO_LARGE,
         21 => IDENTITY_TOO_LARGE,
         _ => TOO_LARGE,
     })
@@ -323,7 +355,7 @@ fn check_text_length(op: i32, text: &str) -> Result<(), i32> {
 
 /// Runs one jar or client operation. Operations 1–9 use jars and report
 /// `HTTPCookieError`; 20 attaches a jar and 22 opens a WebSocket, reporting
-/// `HTTPError`; 23 reads a `Retry-After` value; 21 sets a client identity and
+/// `HTTPError`; 25 to 27 receive a request body by parts; 23 reads a `Retry-After` value; 21 sets a client identity and
 /// reports `HTTPIdentityError`.
 ///
 /// # Safety
@@ -369,6 +401,17 @@ pub unsafe extern "C" fn zirk_http_value_operation(
                         _ => HTTP_TRANSPORT,
                     })
             }
+            25 => crate::http_upload::UploadRoutes::of(&text)
+                .map(|routes| {
+                    crate::http_limits::set_uploads(routes);
+                    String::new()
+                })
+                .ok_or(HTTP_INVALID_URL),
+            // Empty when the request has its body, or none.
+            26 => Ok(crate::http_upload::of_current_task()
+                .map(|number| (number | crate::http_api::UPLOAD_HANDLE).to_string())
+                .unwrap_or_default()),
+            27 => next_upload_part(handle),
             // Empty when the field is absent or unreadable.
             23 => Ok(zirk_runtime_core::http_values::retry_after_delay(
                 &text,

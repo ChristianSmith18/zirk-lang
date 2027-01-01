@@ -1760,6 +1760,11 @@ share class HTTPResponse {
         return HTTPResponse.read_chunk_native(this.stream_handle, max_bytes);
     }
 
+    // For `HTTPUpload`.
+    static _read_body(handle: UInt64, max_bytes: UInt64): HTTPStreamChunk {
+        return HTTPResponse.read_chunk_native(handle, max_bytes);
+    }
+
     // Reads one complete event from a text/event-stream response. Success is
     // flattened to four fields for the managed wrapper below; an empty list
     // marks end-of-stream.
@@ -3714,6 +3719,185 @@ share class HTTPMultipartData {
     }
 }
 
+// What a route of `HTTPRouter.route_upload` receives: the parts of a form, one
+// after the other, while they arrive. Only what is being read is in memory, and
+// a slow reader slows the client down.
+share class HTTPUpload {
+    // 0 when the whole body is in `buffered`.
+    private inmut handle: UInt64;
+    private inmut buffered: HTTPMultipartData?;
+    // How many parts were asked for. Only the last one can be read.
+    private mut asked: UInt64;
+
+    private construct(handle: UInt64, buffered: HTTPMultipartData?) {
+        this.handle = handle;
+        this.buffered = buffered;
+        this.asked = 0;
+    }
+
+    // For the router: the body of the request that this task is answering. A
+    // request of `HTTPRequest.create` has it whole.
+    static _of(request: HTTPRequest, max_body_bytes: UInt64): Result<HTTPUpload, HTTPError> {
+        mut data: Array<Byte> = Array(0);
+        mut number: String = match HTTPValueNative.client_operation_native(26, 0, "", data) {
+            Ok(value) => value;
+            Error(_) => "";
+        };
+        match UInt64.parse(number) {
+            Ok(handle) => { return Ok(HTTPUpload(handle, null)); }
+            Error(_) => {}
+        }
+        if request.body().length > max_body_bytes { return Error(HTTPError.BodyTooLarge); }
+        return match HTTPMultipartData.parse(request) {
+            Error(error) => Error<HTTPUpload, HTTPError>(error);
+            Ok(parts) => Ok<HTTPUpload, HTTPError>(HTTPUpload(0, parts));
+        };
+    }
+
+    // For the router, before it serves.
+    static _announce(routes: String): Void {
+        mut data: Array<Byte> = Array(0);
+        _ = HTTPValueNative.client_operation_native(25, 0, routes, data);
+    }
+
+    // Waits for the next part, past what was not read of the current one. Null
+    // after the last one.
+    next_part(): Result<HTTPUploadPart?, HTTPError> {
+        inmut index = this.asked;
+        this.asked += 1;
+        inmut buffered = this.buffered;
+        if buffered != null {
+            inmut part = buffered.part(index as Int32);
+            if part == null { return Ok(null); }
+            return Ok(HTTPUploadPart._of(
+                this,
+                this.asked,
+                part.name(),
+                part.filename(),
+                part.content_type(),
+                part.bytes(),
+            ));
+        }
+        mut data: Array<Byte> = Array(0);
+        return match HTTPValueNative.client_operation_native(27, this.handle, "", data) {
+            Error(error) => Error<HTTPUploadPart?, HTTPError>(error);
+            Ok(text) => {
+                inmut fields = text.split(HTTPValueNative.separator(31));
+                if fields.length != 3 {
+                    Ok<HTTPUploadPart?, HTTPError>(null)
+                } else {
+                    Ok<HTTPUploadPart?, HTTPError>(HTTPUploadPart._of(
+                        this,
+                        this.asked,
+                        fields[0],
+                        HTTPUpload.optional(fields[1]),
+                        HTTPUpload.optional(fields[2]),
+                        data,
+                    ))
+                }
+            }
+        };
+    }
+
+    private static optional(text: String): String? {
+        if text == "" { return null; }
+        return text.substring(1, text.length);
+    }
+
+    _is_current(asked: UInt64): Boolean { return this.asked == asked; }
+    _is_buffered(): Boolean { return this.buffered != null; }
+    _read(max_bytes: UInt64): HTTPStreamChunk {
+        return HTTPResponse._read_body(this.handle, max_bytes);
+    }
+
+    // For the router: the status of the answer when a handler gives an error.
+    static _status(error: HTTPError): Int32 {
+        return match error {
+            HTTPError.BodyTooLarge => 413;
+            HTTPError.TooManyParts => 413;
+            HTTPError.Timeout => 408;
+            HTTPError.Protocol => 400;
+            HTTPError.Transport => 400;
+            _ => 500;
+        };
+    }
+    static _message(status: Int32): String {
+        return match status {
+            413 => "Request body too large";
+            408 => "Request body timed out";
+            400 => "Invalid form";
+            _ => "Internal Server Error";
+        };
+    }
+}
+
+// One part of an `HTTPUpload`. `filename()` is what the client wrote, and never
+// a path.
+share class HTTPUploadPart {
+    private inmut upload: HTTPUpload;
+    private inmut asked: UInt64;
+    private inmut name_value: String;
+    private inmut filename_value: String?;
+    private inmut content_type_value: String?;
+    private inmut body: Array<Byte>;
+    private mut offset: UInt64;
+
+    private construct(
+        upload: HTTPUpload,
+        asked: UInt64,
+        name: String,
+        filename: String?,
+        content_type: String?,
+        body: Array<Byte>,
+    ) {
+        this.upload = upload;
+        this.asked = asked;
+        this.name_value = name;
+        this.filename_value = filename;
+        this.content_type_value = content_type;
+        this.body = body;
+        this.offset = 0;
+    }
+
+    static _of(
+        upload: HTTPUpload,
+        asked: UInt64,
+        name: String,
+        filename: String?,
+        content_type: String?,
+        body: Array<Byte>,
+    ): HTTPUploadPart {
+        return HTTPUploadPart(upload, asked, name, filename, content_type, body);
+    }
+
+    name(): String { return this.name_value; }
+    filename(): String? { return this.filename_value; }
+    content_type(): String? { return this.content_type_value; }
+
+    // Waits for the next bytes of this part, 64 KiB at most. Once the next part
+    // was asked for, this one cannot be read.
+    read(max_bytes: UInt64 = 65536): HTTPStreamChunk {
+        if max_bytes == 0 || max_bytes > 65536 {
+            return HTTPStreamChunk.Error(HTTPError.InvalidArgument);
+        }
+        if !this.upload._is_current(this.asked) {
+            return HTTPStreamChunk.Error(HTTPError.BodyConsumed);
+        }
+        if !this.upload._is_buffered() { return this.upload._read(max_bytes); }
+        mut length = this.body.length - this.offset;
+        if length == 0 { return HTTPStreamChunk.End; }
+        if length > max_bytes { length = max_bytes; }
+        mut chunk: Array<Byte> = Array(length);
+        mut at: UInt64 = 0;
+        while at < length {
+            chunk[at] = this.body[this.offset + at];
+            at += 1;
+        }
+        this.offset += length;
+        return HTTPStreamChunk.Bytes(chunk);
+    }
+}
+
 // A bounded binary-safe multipart/form-data request builder. It retains
 // payload bytes in managed memory and never treats filenames as paths.
 share class HTTPMultipartBuilder {
@@ -4914,6 +5098,8 @@ share enum HTTPRouteError {
     AmbiguousRoute,
     RouteLimit,
     MiddlewareLimit,
+    // The largest body of `route_upload` is 0.
+    InvalidUploadLimit,
 }
 
 share class HTTPRouteParameters {
@@ -5520,6 +5706,10 @@ share class HTTPRouter {
     private inmut surround: Fn(HTTPRequest, Fn(HTTPRequest) => HTTPResponse) => HTTPResponse;
     private mut has_rejection_writer: Boolean;
     private mut rejection_writer: Fn(HTTPRequest, HTTPRejection) => HTTPResponse;
+    // A function that only `route_upload` changes, so that a program without
+    // such routes does not carry what receives them.
+    private mut announce_uploads: Fn(List<HTTPRouteHandler>) => Void;
+    private inmut upload_limits: List<String>;
 
     construct() {
         mut empty: List<HTTPRouteHandler> = List();
@@ -5536,6 +5726,8 @@ share class HTTPRouter {
         this.surround = HTTPRequest._surrounding(around);
         this.has_rejection_writer = false;
         this.rejection_writer = HTTPRejection._plain_answer();
+        this.announce_uploads = (routes: List<HTTPRouteHandler>): Void => {};
+        this.upload_limits = List();
     }
 
     // Writes the answer of every route declared with decorators when it cannot
@@ -5584,6 +5776,66 @@ share class HTTPRouter {
         this.route_patterns.add(pattern);
         this.route_methods.add(method_name);
         return HTTPRouter.route_ok();
+    }
+
+    // A route that receives a `multipart/form-data` body while it arrives, and
+    // not whole before the handler, so that the body can be larger than the
+    // memory of the server: up to `max_body_bytes`, whatever the limits of the
+    // server say. Middleware and steps run before any of it is received. When
+    // the handler gives an error, the answer is the one of `on_rejection`.
+    route_upload(
+        method: HTTPMethod,
+        pattern: String,
+        max_body_bytes: UInt64,
+        handler: Fn(HTTPRequest, HTTPRouteParameters, HTTPUpload) => Result<HTTPResponse, HTTPError>,
+    ): Result<Void, HTTPRouteError> {
+        if max_body_bytes == 0 { return Error(HTTPRouteError.InvalidUploadLimit); }
+        inmut added = this.route(
+            method,
+            pattern,
+            (request: HTTPRequest, parameters: HTTPRouteParameters): HTTPResponse => {
+            inmut answer = match HTTPUpload._of(request, max_body_bytes) {
+                Error(error) => Error<HTTPResponse, HTTPError>(error);
+                Ok(upload) => handler(request, parameters, upload);
+            };
+            return match answer {
+                Ok(response) => response;
+                Error(error) => {
+                    inmut status = HTTPUpload._status(error);
+                    request._reject(status, "body", "", HTTPUpload._message(status))
+                }
+            };
+        },
+        );
+        match added {
+            Error(_) => {}
+            Ok(_) => {
+                inmut limits = this.upload_limits;
+                limits.add(HTTP.method_name(method));
+                limits.add(pattern);
+                limits.add(max_body_bytes.to_string());
+                this.announce_uploads = (routes: List<HTTPRouteHandler>): Void =>
+                    HTTPRouter._announce_uploads(routes, limits);
+            }
+        }
+        return added;
+    }
+
+    // The server needs every route: the most specific one answers.
+    static _announce_uploads(routes: List<HTTPRouteHandler>, limits: List<String>): Void {
+        mut lines = "";
+        for route in routes {
+            mut most = "0";
+            mut at: UInt64 = 0;
+            while at < limits.length {
+                if limits[at] == route.method_name() && limits[at + 1] == route.pattern() {
+                    most = limits[at + 2];
+                }
+                at += 3;
+            }
+            lines += route.method_name() + " " + most + " " + route.pattern() + "\n";
+        }
+        HTTPUpload._announce(lines);
     }
 
     // Adds a compiler-generated static route table through the same checked
@@ -5750,7 +6002,11 @@ share class HTTPRouter {
         if refusal != null {
             // The route has nothing to read, so its handler is not called.
             inmut message: String = refusal;
-            inmut status = message == "Unsupported content encoding" ? 415 : 413;
+            inmut status = match message {
+                "Unsupported content encoding" => 415;
+                "Too many uploads at the same time" => 503;
+                _ => 413;
+            };
             return HTTPRequest._run_steps(
                 this.steps_before,
                 0,
@@ -6048,6 +6304,8 @@ share class HTTPRouter {
     }
 
     private serving_limits(limits: HTTPServerLimits): HTTPServerLimits {
+        inmut announce = this.announce_uploads;
+        announce(this.routes);
         return this.has_rejection_writer ? limits._forwarding_refusals() : limits;
     }
 

@@ -22,7 +22,7 @@ use crate::task::TaskId;
 
 static NETWORK_RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
 
-fn runtime() -> &'static tokio::runtime::Runtime {
+pub(crate) fn runtime() -> &'static tokio::runtime::Runtime {
     NETWORK_RUNTIME.get_or_init(|| {
         let reactor = tokio::runtime::Builder::new_current_thread()
             .enable_io()

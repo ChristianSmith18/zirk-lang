@@ -70,6 +70,8 @@ pub enum HttpRuntimeError {
     TooManyParts,
     /// A body has a content coding that nothing here decodes.
     UnsupportedCoding,
+    /// The server is receiving all the uploads that it admits.
+    TooManyUploads,
     /// The certificate or the private key of a server cannot be used.
     InvalidServerIdentity,
     /// The private key is not the one of the certificate.
@@ -217,6 +219,8 @@ impl RequestDispatch {
         }
         let timeout = self.limits.handler_timeout;
         let answered = match deadline {
+            // Only the protocol side knows whose turn it is.
+            _ if request.pending.is_some() => self.run_handler(request, handler, timeout),
             HandlerDeadline::Watchdog => {
                 run_server_handler_with_deadline(request, handler, timeout)
             }
@@ -418,13 +422,21 @@ async fn await_handler_response(
     mut cancellation: RequestCancellationGuard,
     expired: &std::sync::atomic::AtomicBool,
     handler_timeout: Duration,
+    upload: Option<&crate::http_upload::Progress>,
 ) -> Option<HttpResponseValues> {
-    match tokio::time::timeout(handler_timeout, response_rx).await {
-        Ok(response) => {
+    let overdue = async {
+        match upload {
+            Some(upload) => upload.overdue(handler_timeout).await,
+            None => tokio::time::sleep(handler_timeout).await,
+        }
+    };
+    tokio::select! {
+        biased;
+        response = response_rx => {
             cancellation.disarm();
             response.ok()
         }
-        Err(_) => {
+        () = overdue => {
             expired.store(true, std::sync::atomic::Ordering::Release);
             Some(handler_expired())
         }
@@ -6797,6 +6809,7 @@ fn serve_http2_offloaded(
                         )));
                     }
                 };
+                let upload = crate::http_upload::Progress::of(&request);
                 let (response_tx, response_rx) = tokio::sync::oneshot::channel();
                 let cancellation = Arc::new(RequestTaskCancellation::default());
                 let expired = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -6820,6 +6833,7 @@ fn serve_http2_offloaded(
                     RequestCancellationGuard::for_request(owner_executor, cancellation),
                     &expired,
                     limits.handler_timeout,
+                    upload.as_deref(),
                 )
                 .await;
                 // An expired request leaves the shutdown to the guard, since
@@ -7119,6 +7133,7 @@ fn serve_http2_many_offloaded(
                             }
                         }
                     };
+                    let upload = crate::http_upload::Progress::of(&request);
                     let (response_tx, response_rx) = tokio::sync::oneshot::channel();
                     let request_cancellation = Arc::new(RequestTaskCancellation::default());
                     let expired = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -7148,6 +7163,7 @@ fn serve_http2_many_offloaded(
                         RequestCancellationGuard::for_request(owner_executor, request_cancellation),
                         &expired,
                         limits.handler_timeout,
+                        upload.as_deref(),
                     )
                     .await
                     .unwrap_or_else(|| simple_response(500, b"request handler cancelled"));
@@ -7170,6 +7186,10 @@ fn serve_http2_many_offloaded(
         if let Some(size) = http2_header_list_size(&limits) {
             builder.max_header_list_size(size);
         }
+        // An upload whose program is slow keeps its part of the window.
+        let uploads = limits
+            .uploads
+            .map_or(0, |_| crate::http_upload::MOST_UPLOADS);
         let mut connection = Box::pin(
             builder
                 .max_concurrent_streams(Some(most_streams))
@@ -7177,7 +7197,7 @@ fn serve_http2_many_offloaded(
                 // ones that have it.
                 .initial_stream_window_size(HTTP2_STREAM_WINDOW_BYTES)
                 .initial_connection_window_size(
-                    HTTP2_STREAM_WINDOW_BYTES * (HTTP2_WAITING_BODIES as u32 + 2),
+                    HTTP2_STREAM_WINDOW_BYTES * (HTTP2_WAITING_BODIES + 2 + uploads) as u32,
                 )
                 .serve_connection(TokioIo::new(stream), service),
         );
@@ -7666,6 +7686,7 @@ where
             };
             // What is left of a refused body is not the next request.
             let refused = request.refusal.is_some();
+            let upload = crate::http_upload::Progress::of(&request);
             let (response_tx, response_rx) = tokio::sync::oneshot::channel();
             let cancellation = Arc::new(RequestTaskCancellation::default());
             let expired = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -7690,6 +7711,7 @@ where
                 RequestCancellationGuard::for_request(owner_executor, cancellation),
                 &expired,
                 limits.handler_timeout,
+                upload.as_deref(),
             )
             .await;
             let Some(response) = response else {
@@ -7699,6 +7721,7 @@ where
                 )));
             };
             let keep = !refused
+                && upload.is_none_or(|upload| upload.is_complete())
                 && !expired.load(std::sync::atomic::Ordering::Acquire)
                 && kept.is_some_and(|kept| kept.admit_another());
             Ok(to_hyper_response_keeping(response, keep)
@@ -8069,10 +8092,29 @@ async fn parse_incoming_request(
         body: Vec::new(),
         client: None,
         refusal: None,
+        pending: None,
     };
     parsed
         .validate_query()
         .map_err(|_| HttpRuntimeError::InvalidRequest)?;
+    if let Some(routes) = limits.uploads {
+        use crate::http_upload::NotReceived;
+        let http2 = parts.version == hyper::Version::HTTP_2;
+        let most_parts = limits.multipart_parts;
+        body = match crate::http_upload::leave_pending(&mut parsed, body, http2, most_parts, routes)
+        {
+            Ok(Some(body)) => body,
+            Ok(None) => return Ok(parsed),
+            Err(refused) => {
+                let error = match refused {
+                    NotReceived::TooLarge => HttpRuntimeError::BodyTooLarge,
+                    NotReceived::Coded => HttpRuntimeError::UnsupportedCoding,
+                    NotReceived::Busy => HttpRuntimeError::TooManyUploads,
+                };
+                return refuse_body(parsed, error, limits);
+            }
+        };
+    }
     if refused_before_sending {
         return refuse_body(parsed, HttpRuntimeError::BodyTooLarge, limits);
     }

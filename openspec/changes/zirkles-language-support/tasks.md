@@ -112,3 +112,11 @@
 
 - [x] 15.1 Answer simultaneous requests over one kept HTTP/2 connection, with TLS and by prior knowledge; verify more requests than handlers, a cancelled one, bodies past the share of the connection, a shutdown and full connections.
 - [x] 15.2 Run the full suite and `openspec validate --strict`.
+
+## 16. Bodies larger than the memory
+
+- [ ] 16.1 Receive a form by parts in a route, with its own limit; verify 2 GB, a body without length, a slow client, a silent one, one that leaves, a refusal before reading, many at once, and HTTP/2.
+- [ ] 16.2 The same over HTTP/3.
+- [ ] 16.3 Keep the files of a form on disk.
+- [ ] 16.4 Send a large body by parts from the client.
+- [ ] 16.5 Run the full suite and `openspec validate --strict`.
