@@ -351,7 +351,7 @@ pub unsafe extern "C" fn zirk_http_form_parse(
             return text_failure(0);
         }
         let body_len = unsafe { crate::array::zirk_rt_array_length(rooted_body) };
-        if body_len > zirk_runtime_core::http_form::MAX_FORM_BODY_BYTES {
+        if body_len > zirk_runtime_core::http_values::MAX_HTTP_BUFFERED_BODY_BYTES {
             return text_failure(4);
         }
         let mut bytes = Vec::with_capacity(body_len);
@@ -485,7 +485,7 @@ pub unsafe extern "C" fn zirk_http_multipart_parse(
             return HttpMultipartOut::failure(0);
         }
         let body_len = unsafe { crate::array::zirk_rt_array_length(rooted_body) };
-        if body_len > zirk_runtime_core::http_form::MAX_FORM_BODY_BYTES {
+        if body_len > zirk_runtime_core::http_values::MAX_HTTP_BUFFERED_BODY_BYTES {
             return HttpMultipartOut::failure(4);
         }
         let mut body_bytes = Vec::with_capacity(body_len);

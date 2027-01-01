@@ -135,7 +135,6 @@ pub(crate) fn routes_without_a_handler(records: &[PortableFrameworkRecord]) -> V
 const MAX_QUERY_BYTES: usize = 16 * 1024;
 const MAX_FIELDS: usize = 128;
 const MAX_SCALAR_BYTES: usize = 8 * 1024;
-const MAX_BODY_BYTES: usize = 1024 * 1024;
 
 /// What the client receives when the handler throws `type_name`.
 struct ErrorMapping {
@@ -2801,7 +2800,6 @@ fn push_form(
 ) -> Result<(), ArgumentFailure> {
     let type_name = &binding.type_name;
     let bad_form = Rejection::new(binding, 400, "Invalid form");
-    let too_large = Rejection::new(binding, 413, "Request body too large");
     let bad_media = Rejection::new(binding, 415, "Unsupported media type");
     imports.insert("import { HTTPError, HTTPFormData } from std.http;".to_owned());
     let form = if type_name == "HTTPFormData" {
@@ -2810,7 +2808,7 @@ fn push_form(
         format!("{parameter}_form")
     };
     let read = format!(
-        "mut {parameter}_content_types: List<String> = List(); match request.header_values(\"content-type\") {{ Ok(values) => {{ {parameter}_content_types = values; }} Error(_) => {{ return {bad_media}; }} }} if {parameter}_content_types.length != 1 || {parameter}_content_types[0].split(\";\")[0].trim().to_lowercase() != \"application/x-www-form-urlencoded\" {{ return {bad_media}; }} if request.body().length > {MAX_BODY_BYTES} {{ return {too_large}; }} mut {form}: HTTPFormData = HTTPFormData.create(); match HTTPFormData.parse(request) {{ Ok(fields) => {{ {form} = fields; }} Error(_) => {{ return {bad_form}; }} }}"
+        "mut {parameter}_content_types: List<String> = List(); match request.header_values(\"content-type\") {{ Ok(values) => {{ {parameter}_content_types = values; }} Error(_) => {{ return {bad_media}; }} }} if {parameter}_content_types.length != 1 || {parameter}_content_types[0].split(\";\")[0].trim().to_lowercase() != \"application/x-www-form-urlencoded\" {{ return {bad_media}; }} mut {form}: HTTPFormData = HTTPFormData.create(); match HTTPFormData.parse(request) {{ Ok(fields) => {{ {form} = fields; }} Error(_) => {{ return {bad_form}; }} }}"
     );
     if type_name == "HTTPFormData" {
         prelude.push(read);
@@ -2958,7 +2956,6 @@ fn push_json_text(
     prelude: &mut Vec<String>,
 ) {
     let bad_text = Rejection::new(binding, 400, "Invalid UTF-8 request body");
-    let too_large = Rejection::new(binding, 413, "Request body too large");
     let bad_media = Rejection::new(binding, 415, "Unsupported media type");
     prelude.push(format!(
         "mut {parameter}_content_types: List<String> = List(); match request.header_values(\"content-type\") {{ Ok(values) => {{ {parameter}_content_types = values; }} Error(_) => {{ return {bad_media}; }} }} if {parameter}_content_types.length != 1 {{ return {bad_media}; }}"
@@ -2968,7 +2965,7 @@ fn push_json_text(
         "inmut {parameter}_media: String = {parameter}_content_types[0].split(\";\")[0].trim().to_lowercase(); if {parameter}_media != \"application/json\" && !({parameter}_media.starts_with(\"application/\") && {parameter}_media.ends_with(\"+json\")) {{ return {bad_media}; }}"
     ));
     prelude.push(format!(
-        "if request.body().length > {MAX_BODY_BYTES} {{ return {too_large}; }} mut {parameter}_text: String = \"\"; match request.text_body() {{ Ok(value) => {{ {parameter}_text = value; }} Error(_) => {{ return {bad_text}; }} }}"
+        "mut {parameter}_text: String = \"\"; match request.text_body() {{ Ok(value) => {{ {parameter}_text = value; }} Error(_) => {{ return {bad_text}; }} }}"
     ));
 }
 
@@ -2978,7 +2975,6 @@ fn push_body(
     parameter: &str,
     prelude: &mut Vec<String>,
 ) -> Result<(), ArgumentFailure> {
-    let too_large = Rejection::new(binding, 413, "Request body too large");
     let bad_text = Rejection::new(binding, 400, "Invalid UTF-8 request body");
     let read = match binding.type_name.as_str() {
         "String" => format!(
@@ -2992,9 +2988,7 @@ fn push_body(
             ));
         }
     };
-    prelude.push(format!(
-        "if request.body().length > {MAX_BODY_BYTES} {{ return {too_large}; }} {read}"
-    ));
+    prelude.push(format!("{read}"));
     Ok(())
 }
 

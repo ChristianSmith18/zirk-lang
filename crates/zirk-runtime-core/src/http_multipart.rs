@@ -5,6 +5,7 @@
 //! resource layer.
 
 use crate::http_form::{MAX_FORM_BODY_BYTES, MAX_FORM_FIELDS};
+use crate::http_values::MAX_HTTP_BUFFERED_BODY_BYTES;
 
 pub const MAX_MULTIPART_BOUNDARY_BYTES: usize = 70;
 pub const MAX_MULTIPART_PART_HEADER_BYTES: usize = 16 * 1024;
@@ -144,7 +145,7 @@ type DispositionParameters = Vec<(Vec<u8>, Vec<u8>)>;
 /// block are independently bounded.
 pub fn parse_multipart(body: &[u8], boundary: &str) -> Result<Vec<MultipartPart>, MultipartError> {
     let boundary = boundary.as_bytes();
-    if body.len() > MAX_FORM_BODY_BYTES {
+    if body.len() > MAX_HTTP_BUFFERED_BODY_BYTES {
         return Err(MultipartError::BodyTooLarge);
     }
     if !valid_boundary(boundary) {
@@ -535,7 +536,7 @@ mod tests {
     #[test]
     fn enforces_total_body_and_part_count_bounds() {
         assert_eq!(
-            parse_multipart(&vec![b'x'; MAX_FORM_BODY_BYTES + 1], "b"),
+            parse_multipart(&vec![b'x'; MAX_HTTP_BUFFERED_BODY_BYTES + 1], "b"),
             Err(MultipartError::BodyTooLarge)
         );
         let mut body = Vec::new();

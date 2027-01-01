@@ -933,7 +933,8 @@ form)` performs the encoding and supplies that content type automatically.
 `HTTPFormData.parse(request)` parses URL-encoded form bodies. It
 requires one `application/x-www-form-urlencoded` content type, accepts UTF-8,
 decodes `+` and percent escapes strictly, preserves repeated fields in order,
-and caps the body at 1 MiB and the field count at 256. Invalid media types,
+and caps the field count at 256. The body is as large as the server accepts
+(`max_body_bytes`). Invalid media types,
 escapes, and UTF-8 return `HTTPError.Protocol`; excess body size returns
 `HTTPError.BodyTooLarge`, and excess fields return `HTTPError.TooManyFields`.
 
@@ -968,7 +969,8 @@ using its `boundary` parameter. It preserves part order and binary payload
 bytes. `part_count()` reports the number of parts and `part(index)` returns an
 optional `HTTPMultipartPart` with `name()`, optional `filename()` and
 `content_type()`, and `bytes()`.
-The parser caps the whole body at 1 MiB, the part count at 256, each part's
+The whole body is as large as the server accepts (`max_body_bytes`). The parser
+caps the part count at 256, each part's
 header block at 16 KiB, and the boundary at 70 bytes. Header framing,
 per-part media types, and disposition parameters are validated strictly. A
 filename is untrusted metadata; Zirk does not interpret it as a path. Parts with a

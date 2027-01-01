@@ -3053,9 +3053,6 @@ share class HTTPRequest {
     // Strictly decodes a bounded request body as UTF-8 for typed JSON and
     // text bindings. Invalid byte sequences remain a typed client error.
     text_body(): Result<String, HTTPError> {
-        if this.body_value.length > 1048576 {
-            return Error(HTTPError.BodyTooLarge);
-        }
         return HTTPRequest.decode_body_text_native(this.body_value);
     }
 
@@ -3527,8 +3524,8 @@ share class HTTPMultipartPart {
     private static close_upload_native(handle: UInt64): Boolean { return true; }
 }
 
-// Strict, bounded multipart/form-data parts. The native parser caps the
-// request body at 1 MiB and the list at 256 parts; compatibility byte arrays
+// Strict, bounded multipart/form-data parts. The limits of the server cap the
+// request body, and the native parser the list at 256 parts; compatibility byte arrays
 // remain available while filename-bearing parts also own temporary resources.
 share class HTTPMultipartData {
     private inmut names: List<String>;
