@@ -4135,6 +4135,9 @@ impl AsyncRead for FramingGuardIo {
                     // the block that is checked must start after them too.
                     let blank = leading_blank_lines(&self.probe);
                     self.probe.drain(..blank);
+                    if let Some(kept) = self.kept.as_ref().filter(|_| !self.probe.is_empty()) {
+                        kept.connection.begins();
+                    }
                     let end = self.probe.windows(4).position(|bytes| bytes == b"\r\n\r\n");
                     let block = end.map_or(self.probe.len(), |end| end + 4);
                     if block > zirk_runtime_core::http_values::MAX_HTTP_HEADER_BYTES {
@@ -5999,7 +6002,7 @@ pub(crate) fn serve_kept_connection(
         HttpTimeouts {
             response_headers: header_timeout,
             // As long as HTTP/1.1 waits for the next request.
-            response_idle: header_timeout,
+            response_idle: limits.idle.unwrap_or(header_timeout),
             ..DEFAULT_HTTP_SERVER_TIMEOUTS
         },
         HTTP_SERVER_TRANSFER_TIMEOUT,
@@ -6038,6 +6041,7 @@ fn serve_kept_http1(
         Some(crate::http_reuse::KeptConnection::new(
             reuse,
             header_timeout,
+            limits.idle.unwrap_or(header_timeout),
             transfer_timeout,
         )),
         &http2,
@@ -7049,7 +7053,7 @@ fn serve_http2_many_offloaded(
             }
             // Requests and responses alone keep the connection open, not
             // control frames.
-            expired = activity.expired(timeouts.response_idle, transfer_timeout) => match expired {
+            expired = activity.expired(timeouts.response_headers, timeouts.response_idle, transfer_timeout) => match expired {
                 // Like an idle keep-alive connection.
                 Expired::Quiet => {
                     connection.as_mut().graceful_shutdown();

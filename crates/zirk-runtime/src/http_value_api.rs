@@ -412,7 +412,7 @@ fn described(number: u64, file: &crate::http_upload_disk::StoredFile) -> String 
 /// The error for a text that cannot be read, in the enum `op` reports.
 fn unreadable_text(op: i32) -> i32 {
     match op {
-        20 | 22..=33 => HTTP_INVALID_TEXT,
+        20 | 22..=34 => HTTP_INVALID_TEXT,
         21 => INVALID_ORIGIN,
         8 => INVALID_DOCUMENT,
         _ => INVALID_NAME_OR_VALUE,
@@ -511,6 +511,10 @@ pub unsafe extern "C" fn zirk_http_value_operation(
             }
             32 => prepare_folder(&text),
             33 => own_route(),
+            34 => {
+                crate::http_limits::set_idle(text.parse().map_err(|_| HTTP_INVALID_TEXT)?);
+                Ok(String::new())
+            }
             31 => {
                 let handles = crate::http_api::UPLOAD_HANDLE | crate::http_api::STORED_HANDLE;
                 crate::http_upload::keep_stored(handle & !handles);

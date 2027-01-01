@@ -24,6 +24,17 @@ fn serve<T: Send + 'static>(
     answer: usize,
     peer: impl FnOnce(TcpStream) -> T + Send + 'static,
 ) -> (T, Seen, u64) {
+    let limits = ServerLimits::default();
+    serve_with(limits, header_timeout, transfer_timeout, answer, peer)
+}
+
+fn serve_with<T: Send + 'static>(
+    limits: ServerLimits,
+    header_timeout: Duration,
+    transfer_timeout: Duration,
+    answer: usize,
+    peer: impl FnOnce(TcpStream) -> T + Send + 'static,
+) -> (T, Seen, u64) {
     let _gc_guard = crate::collector::test_support::test_guard();
     within(2 * BOUND, move || {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -48,7 +59,7 @@ fn serve<T: Send + 'static>(
                     false,
                     header_timeout,
                     transfer_timeout,
-                    ServerLimits::default(),
+                    limits,
                     Reuse {
                         budget,
                         phase: updates,
@@ -331,6 +342,49 @@ fn a_refused_request_ends_the_connection() {
     }
 }
 
+/// A load balancer keeps its connections for longer than a peer may take to send
+/// the headers of a request.
+#[test]
+fn an_idle_connection_has_a_time_of_its_own() {
+    let (headers, idle) = (Duration::from_millis(300), Duration::from_millis(1500));
+    let limits = ServerLimits {
+        idle: Some(idle),
+        ..ServerLimits::default()
+    };
+    let (cut, seen, _) = serve_with(limits, headers, BOUND, 2, move |mut stream| {
+        for _ in 0..2 {
+            stream.write_all(GET.as_bytes()).unwrap();
+            read_one(&mut stream).unwrap();
+            std::thread::sleep(3 * headers);
+        }
+        // Part of a request: now the time of the headers counts.
+        stream.write_all(&GET.as_bytes()[..5]).unwrap();
+        let started = Instant::now();
+        assert!(read_one(&mut stream).is_none());
+        started.elapsed()
+    });
+    assert_eq!(seen.len(), 2);
+    assert!(cut >= headers / 2 && cut < idle, "{cut:?}");
+
+    let (waited, seen, _) = serve_with(limits, headers, BOUND, 2, move |mut stream| {
+        stream.write_all(GET.as_bytes()).unwrap();
+        read_one(&mut stream).unwrap();
+        let started = Instant::now();
+        assert!(read_one(&mut stream).is_none());
+        started.elapsed()
+    });
+    assert_eq!(seen.len(), 1);
+    assert!(waited >= idle * 9 / 10 && waited < 10 * idle, "{waited:?}");
+
+    // Before its first request there is only the time of the headers.
+    let (waited, _, _) = serve_with(limits, headers, BOUND, 2, move |mut stream| {
+        let started = Instant::now();
+        assert!(read_one(&mut stream).is_none());
+        started.elapsed()
+    });
+    assert!(waited < idle, "{waited:?}");
+}
+
 #[test]
 fn an_idle_or_trickling_peer_is_disconnected() {
     let limit = Duration::from_millis(400);
@@ -404,7 +458,7 @@ fn outlasts_a_second_of_pieces(size: usize) -> bool {
             phase,
             streams: Arc::new(tokio::sync::Semaphore::new(256)),
         };
-        let connection = KeptConnection::new(reuse, BOUND, Duration::from_millis(300));
+        let connection = KeptConnection::new(reuse, BOUND, BOUND, Duration::from_millis(300));
         let pieces = async {
             for _ in 0..20 {
                 connection.writing();

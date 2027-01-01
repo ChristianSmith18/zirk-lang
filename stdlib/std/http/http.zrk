@@ -4698,6 +4698,7 @@ share class HTTPServerOptions {
     private inmut response_queue_bytes: UInt64;
     private inmut drain_timeout: UInt64;
     private inmut header_timeout: UInt64;
+    private inmut idle_timeout: UInt64;
 
     private construct(
         connections: UInt64,
@@ -4708,6 +4709,7 @@ share class HTTPServerOptions {
         queued_response_bytes: UInt64,
         drain_timeout_ms: UInt64,
         header_timeout_ms: UInt64,
+        idle_timeout_ms: UInt64,
     ) {
         this.connection_limit = connections;
         this.handshake_limit = handshakes;
@@ -4717,6 +4719,7 @@ share class HTTPServerOptions {
         this.response_queue_bytes = queued_response_bytes;
         this.drain_timeout = drain_timeout_ms;
         this.header_timeout = header_timeout_ms;
+        this.idle_timeout = idle_timeout_ms;
     }
 
     static create(
@@ -4728,6 +4731,7 @@ share class HTTPServerOptions {
         max_queued_response_bytes: UInt64 = 67108864,
         drain_timeout_ms: UInt64 = 30000,
         header_timeout_ms: UInt64 = 10000,
+        idle_timeout_ms: UInt64 = 75000,
     ): Result<HTTPServerOptions, HTTPError> {
         if max_connections < 1 || max_connections > 1024 ||
         max_handshakes < 1 || max_handshakes > 256 ||
@@ -4736,7 +4740,8 @@ share class HTTPServerOptions {
         max_streams_per_connection < 1 || max_streams_per_connection > 1024 ||
         max_queued_response_bytes < 65536 || max_queued_response_bytes > 134217728 ||
         drain_timeout_ms > 3600000 ||
-        header_timeout_ms < 1 || header_timeout_ms > 3600000 {
+        header_timeout_ms < 1 || header_timeout_ms > 3600000 ||
+        idle_timeout_ms < 1 || idle_timeout_ms > 3600000 {
             return Error<HTTPServerOptions, HTTPError>(HTTPError.InvalidArgument);
         }
         return Ok<HTTPServerOptions, HTTPError>(HTTPServerOptions(
@@ -4748,11 +4753,12 @@ share class HTTPServerOptions {
             max_queued_response_bytes,
             drain_timeout_ms,
             header_timeout_ms,
+            idle_timeout_ms,
         ));
     }
 
     static defaults(): HTTPServerOptions {
-        return HTTPServerOptions(128, 16, 65536, 128, 16, 67108864, 30000, 10000);
+        return HTTPServerOptions(128, 16, 65536, 128, 16, 67108864, 30000, 10000, 75000);
     }
 
     max_connections(): UInt64 { return this.connection_limit; }
@@ -4763,6 +4769,15 @@ share class HTTPServerOptions {
     max_queued_response_bytes(): UInt64 { return this.response_queue_bytes; }
     drain_timeout_ms(): UInt64 { return this.drain_timeout; }
     header_timeout_ms(): UInt64 { return this.header_timeout; }
+    // How long a connection stays open between two requests. It is longer than the
+    // 60 seconds that load balancers usually keep theirs, so that a server never
+    // closes one that is about to be used.
+    idle_timeout_ms(): UInt64 { return this.idle_timeout; }
+    // For the server, right before it starts.
+    _keep_connections(): Void {
+        mut data: Array<Byte> = Array(0);
+        _ = HTTPValueNative.client_operation_native(34, 0, this.idle_timeout.to_string(), data);
+    }
 }
 
 // What a serving call accepts from each request and gives its handler. The
@@ -5029,6 +5044,7 @@ share class HTTPServer {
         limits: HTTPServerLimits = HTTPServerLimits.defaults(),
     ): Result<UInt64, HTTPError> {
         mut limits_applied: Boolean = limits.activate();
+        options._keep_connections();
         mut outcome: Result<UInt64, HTTPError> = HTTPServer.serve_listener_native(
             listener,
             control.listener_shutdown_handle(),
@@ -5059,6 +5075,7 @@ share class HTTPServer {
         limits: HTTPServerLimits = HTTPServerLimits.defaults(),
     ): Result<UInt64, HTTPError> {
         mut limits_applied: Boolean = limits.activate();
+        options._keep_connections();
         mut outcome: Result<UInt64, HTTPError> = HTTPServer.serve_tls_listener_native(
             listener,
             control.listener_shutdown_handle(),
@@ -5377,6 +5394,7 @@ share class HTTPServer {
         options: HTTPServerOptions = HTTPServerOptions.defaults(),
     ): Result<UInt64, HTTPError> {
         mut limits_applied: Boolean = limits.activate();
+        options._keep_connections();
         return HTTPServer.serve_listener_native(
             listener,
             0,
@@ -5398,6 +5416,7 @@ share class HTTPServer {
         options: HTTPServerOptions = HTTPServerOptions.defaults(),
     ): Result<UInt64, HTTPError> {
         mut limits_applied: Boolean = limits.activate();
+        options._keep_connections();
         return HTTPServer.serve_tls_listener_native(
             listener,
             0,

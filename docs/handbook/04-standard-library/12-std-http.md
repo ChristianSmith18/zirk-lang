@@ -1880,8 +1880,11 @@ request ends only its own stream. The connection stops taking requests after
 1000, when `max_requests` has none left and at a shutdown, and closes once the
 ones in flight are answered.
 
-An idle connection closes when the next request's headers have not arrived
-within the header time (`header_timeout_ms`, 10 seconds by default). A shutdown
+An idle connection closes when no other request begins within the idle time
+(`idle_timeout_ms`, 75 seconds by default), which is longer than the 60 seconds
+that load balancers usually keep theirs. Once a request begins, its headers have
+the header time (`header_timeout_ms`, 10 seconds by default), and so does the
+first request of a connection. A shutdown
 closes idle connections at once. While `max_connections` connections are open, a
 connection that has been quiet for 50 milliseconds gives up its place, and a
 busy one does so after 64 requests, so kept connections do not lock other

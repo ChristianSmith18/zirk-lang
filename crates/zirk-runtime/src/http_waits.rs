@@ -145,13 +145,19 @@ impl Activity {
     }
 
     /// Resolves once the connection has had no stream in flight for `idle`, or
-    /// a peer has left a response untaken for `transfer`.
-    pub(crate) async fn expired(&self, idle: Duration, transfer: Duration) -> Expired {
+    /// for `first` when it never had one, or a peer has left a response untaken for `transfer`.
+    pub(crate) async fn expired(
+        &self,
+        first: Duration,
+        idle: Duration,
+        transfer: Duration,
+    ) -> Expired {
         loop {
             let (deadline, reason) = {
                 let streams = self.streams();
                 if streams.in_flight.is_empty() {
-                    (Some(streams.last_progress + idle), Expired::Quiet)
+                    let limit = if streams.next == 0 { first } else { idle };
+                    (Some(streams.last_progress + limit), Expired::Quiet)
                 } else {
                     let first = streams
                         .in_flight
@@ -166,7 +172,7 @@ impl Activity {
                 return reason;
             }
             // A stream admitted or blocked meanwhile is seen in time.
-            let next = now + idle.min(transfer);
+            let next = now + first.min(idle).min(transfer);
             tokio::time::sleep_until(deadline.map_or(next, |deadline| deadline.min(next))).await;
         }
     }
@@ -526,7 +532,7 @@ mod tests {
             .build()
             .unwrap();
         runtime.block_on(async {
-            tokio::time::timeout(wait, activity.expired(idle, LIMIT))
+            tokio::time::timeout(wait, activity.expired(idle, idle, LIMIT))
                 .await
                 .ok()
         })
