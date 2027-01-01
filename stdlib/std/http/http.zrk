@@ -5659,6 +5659,28 @@ share class HTTPRouteHandler {
         );
     }
 
+    // The same route, with a body of `most` bytes at the most when it keeps files
+    // on disk or reads one while it arrives, unless it declares its own limit.
+    limiting_files(most: UInt64): HTTPRouteHandler {
+        inmut info = this.info_value;
+        inmut limit = HTTPRouteHandler._body_limit();
+        inmut by_parts = info.metadata(HTTPRouteHandler._on_disk()) != null
+            || info.metadata(HTTPRouteHandler._live()) != null;
+        if !by_parts || most == 0 || info.metadata(limit) != null { return this; }
+        return HTTPRouteHandler(
+            this.method_value,
+            this.pattern_value,
+            this.specificity_value,
+            this.callback,
+            this.lifecycle_close,
+            info._with([limit], [[most.to_string()]]),
+            this.runs_steps_value,
+            this.has_own_body,
+            this.announce_bodies,
+            this.folder_owner,
+        );
+    }
+
     // The server needs every route: the most specific one answers. `usual` is
     // the largest body of the server.
     static _announce(routes: List<HTTPRouteHandler>, usual: UInt64): Void {
