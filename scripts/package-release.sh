@@ -1,10 +1,14 @@
 #!/usr/bin/env bash
 # Puts together the installable Zirk folder for this Mac, and its archive.
 #
-#   ./scripts/artifacts.py run -- ./scripts/package-release.sh [--out DIR]
+#   ./scripts/artifacts.py run -- ./scripts/package-release.sh [--out DIR] [--linux]
+#
+# With --linux, the package also builds programs for Linux, without anything
+# else installed: it has the pieces of `build-linux-pieces.sh`, which needs
+# Docker, and a linker.
 #
 # With --bin-dir, the binaries already built there are packaged as they are and
-# nothing is compiled. Nothing is installed, downloaded or published.
+# nothing is compiled, except with --linux. Nothing is installed, downloaded or published.
 #
 # The layout is what `zirk uninstall` recognizes: bin/ (the tools and, beside
 # them, the runtime library), lib/ (libraries macOS does not provide),
@@ -19,10 +23,12 @@ fail() {
 root="$(cd "$(dirname "$0")/.." && pwd -P)"
 out="$root/dist"
 bin_dir=""
+linux=""
 while [ $# -gt 0 ]; do
     case "$1" in
     --out) out="${2:?--out needs a directory}" && shift 2 ;;
     --bin-dir) bin_dir="${2:?--bin-dir needs a directory}" && shift 2 ;;
+    --linux) linux=1 && shift ;;
     *) fail "unknown argument \`$1\`" ;;
     esac
 done
@@ -133,6 +139,29 @@ weight="$(stat -f %z "$smallest/build/hello")"
 rm -rf "$smallest"
 [ "$weight" -le "$most" ] || fail "the smallest program weighs $weight bytes, more than $most"
 printf 'smallest program: %s bytes\n' "$weight" >&2
+
+if [ -n "$linux" ]; then
+    # The one of Rust: unlike the one of Homebrew, it loads only what macOS has.
+    lld="$(cd "$root" && rustc --print sysroot)/lib/rustlib/$(rustc -vV | sed -n 's/^host: //p')/bin/rust-lld"
+    [ -x "$lld" ] || fail "no rust-lld in the toolchain"
+    outside="$(otool -L "$lld" | tail -n +2 | awk '$1 !~ "^(/usr/lib|/System)/" {print $1}')"
+    [ -z "$outside" ] || fail "$lld loads $outside from outside macOS"
+    for target in x86_64-linux aarch64-linux; do
+        "$root/scripts/build-linux-pieces.sh" "$target" "$folder/bin/targets"
+        built_for="$(cat "$folder/bin/targets/$target/commit")"
+        [ "$built_for" = "$commit" ] ||
+            fail "the pieces are for commit $built_for, and the compiler is $commit"
+    done
+    cp "$lld" "$folder/bin/targets/ld.lld"
+    chmod u+w "$folder/bin/targets/ld.lld"
+    strip "$folder/bin/targets/ld.lld" 2>/dev/null
+    codesign --force --sign - "$folder/bin/targets/ld.lld" 2>/dev/null
+    cp "$root/scripts/licenses/musl.txt" "$folder/licenses/musl.txt"
+    # Cargo downloaded it to build the pieces.
+    mimalloc="$(find "$root/target/linux-pieces/cargo/registry/src" -path '*/libmimalloc-sys-*/c_src/mimalloc/v3/LICENSE' | head -n 1)"
+    [ -n "$mimalloc" ] || fail "no license found for mimalloc"
+    cp "$mimalloc" "$folder/licenses/mimalloc.txt"
+fi
 
 cat >"$folder/manifest.json" <<EOF
 {

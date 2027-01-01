@@ -9,9 +9,7 @@ use zirk_runtime_core::program_permissions::{
     Approval, Approved, Parts, ProgramList, file_hash, record_name,
 };
 
-use super::{
-    add_scope, approval_key_path, is_canonical_resource, reaches_approval_store, read_approval_key,
-};
+use super::{add_declared, approval_key_path, can_declare, read_approval_key};
 use crate::private_storage;
 
 /// Where the administrator of a server approves a program.
@@ -104,11 +102,10 @@ fn scopes(
         } else {
             approved.resource.clone()
         };
-        if is_canonical_resource(&approved.capability, &resource)
-            && !reaches_approval_store(&approved.capability, &resource, None)
-        {
-            add_scope(
-                scopes.of_mut(&approved.requester),
+        if can_declare(&approved.capability, &resource) {
+            add_declared(
+                &mut scopes,
+                &approved.requester,
                 &approved.capability,
                 &resource,
             );
@@ -141,6 +138,7 @@ mod server {
     use std::path::{Component, Path, PathBuf};
 
     use super::*;
+    use zirk_runtime_core::permission_grant::FOLDER_SUFFIX;
     use zirk_runtime_core::program_permissions::ServerPermissions;
 
     const ROOT: u32 = 0;
@@ -191,9 +189,14 @@ mod server {
                         escape_display(&why)
                     );
                 };
-                let real = follow(named, ROOT).map_err(ignored).ok()?;
+                let folder = named.strip_suffix(FOLDER_SUFFIX);
+                let real = follow(folder.unwrap_or(named), ROOT)
+                    .map_err(ignored)
+                    .ok()?;
                 // The path that was checked, without following anything again.
-                crate::filesystem::paths::spelled(&real).ok()
+                let real = crate::filesystem::paths::spelled(&real).ok()?;
+                let suffix = folder.map_or("", |_| FOLDER_SUFFIX);
+                Some(format!("{real}{suffix}"))
             },
         ))
     }

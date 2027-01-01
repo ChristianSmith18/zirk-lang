@@ -2973,7 +2973,8 @@ impl<'a> Parser<'a> {
                     end,
                     "expected `)` to close grouped type",
                     format!("found {}", self.peek().description()),
-                    None,
+                    matches!(self.peek(), TokenKind::Comma)
+                        .then(|| "write the type of a tuple as `Tuple<A, B>`".into()),
                 );
                 self.leave();
                 return None;

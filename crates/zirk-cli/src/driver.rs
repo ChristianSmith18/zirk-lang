@@ -1665,13 +1665,20 @@ pub(crate) fn wire_portable_package_imports(
     module
         .functions
         .retain(|function| !linked_functions.contains(&function.name));
+    // What a module says about its program is not part of its text.
     let requester = module.requester.take();
+    let declared_permissions = module.declared_permissions.take();
+    let observes_liveness = module.observes_liveness;
+    let called_from_outside = module.called_from_outside.take();
     let mut value = serde_json::to_value(&*module)
         .map_err(|error| format!("could not rewrite portable package imports: {error}"))?;
     crate::zpkg::rewrite_ir_symbol_values(&mut value, &rewrite);
     *module = serde_json::from_value(value)
         .map_err(|error| format!("could not decode rewritten package imports: {error}"))?;
     module.requester = requester;
+    module.declared_permissions = declared_permissions;
+    module.observes_liveness = observes_liveness;
+    module.called_from_outside = called_from_outside;
     module.externs.extend(externs);
     Ok(())
 }
