@@ -437,6 +437,8 @@ share enum HTTPError {
     InvalidServerIdentity,
     // The private key is not the one of the certificate.
     KeyMismatch,
+    // Another program, or another listener, has the port.
+    AddressInUse,
 }
 
 share enum HTTPStreamChunk {
@@ -3983,6 +3985,7 @@ share class HTTPMultipartBuilder {
     private static unit(): Void { return; }
 }
 
+import { NetworkCause } from std.net::cause;
 import { DNSResolver } from std.net::dns;
 import { TCPError, TCPListener, TCPResourceError, TCPStream } from std.net::tcp;
 import { TLSError, TLSListener, TLSResourceError, TLSStream } from std.net::tls;
@@ -4254,7 +4257,11 @@ share class HTTPServer {
     static bind(endpoint: String): Result<TCPListener, HTTPError> {
         return match TCPListener.bind(endpoint) {
             Ok(listener) => HTTPServer.bind_ok(listener);
-            Error(error) => HTTPServer.bind_error(HTTPServer.map_accept_error_value(error));
+            Error(error) => HTTPServer.bind_error(
+                error == TCPError.Io
+                    ? HTTPServer.bind_io_error()
+                    : HTTPServer.map_accept_error_value(error),
+            );
         };
     }
 
@@ -4295,7 +4302,18 @@ share class HTTPServer {
             TLSError.Cancelled => HTTPError.Cancelled;
             TLSError.InvalidServerIdentity => HTTPError.InvalidServerIdentity;
             TLSError.KeyMismatch => HTTPError.KeyMismatch;
+            TLSError.Io => HTTPServer.bind_io_error();
             _ => HTTPError.Transport;
+        };
+    }
+
+    // What the operating system said when it refused to listen.
+    private static bind_io_error(): HTTPError {
+        return match NetworkCause.last() {
+            null => HTTPError.Transport;
+            found => found.category() == "address_in_use"
+                ? HTTPError.AddressInUse
+                : HTTPError.Transport;
         };
     }
 

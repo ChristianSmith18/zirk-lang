@@ -457,7 +457,7 @@ fn dns_operation(op: i32, text: &str, data: *mut c_void) -> Result<String, i32> 
 }
 
 /// `TLSConfiguration`: 96 to 98 as [`configured`] says; 100 is a new value's
-/// identifier.
+/// identifier. 101 is when a certificate starts and stops being valid.
 fn configuration_operation(
     op: i32,
     handle: u64,
@@ -476,6 +476,15 @@ fn configuration_operation(
                 .map(zeroize::Zeroizing::new)
                 .map_err(tls_error_code)?;
             configured(op, handle, text, &data).map_err(tls_error_code)
+        }
+        101 => {
+            let data = super::copy_zirk_bytes_limited(data, MAX_CONFIGURATION_BYTES)
+                .map_err(tls_error_code)?;
+            crate::certificate::validity(&data)
+                .map(|(from, until)| format!("{from} {until}"))
+                .ok_or_else(|| {
+                    tls_error_code(transport(NetworkTransportError::InvalidServerIdentity))
+                })
         }
         _ => Err(INVALID_ADDRESS),
     }

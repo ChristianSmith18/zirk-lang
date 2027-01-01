@@ -117,7 +117,7 @@ fn a_server_identity_can_be_pem_and_says_what_is_wrong() {
     let other_key = include_bytes!("../../../zirk-runtime/testdata/mtls-client-key.der");
     let application = r#"
 import { HTTPServer } from std.http;
-import { TLSListener } from std.net::tls;
+import { TLSCertificate, TLSListener } from std.net::tls;
 import { stdout } from std.io;
 
 fn attempt(name: String, chain: Array<Byte>, key: Array<Byte>): Void {
@@ -137,6 +137,25 @@ fn main(): Void {
         Ok(_) => stdout.println("tls bound");
         Error(error) => stdout.println("tls " + error.to_string());
     }
+    match HTTPServer.bind("tcp://ADDRESS") {
+        Error(error) => stdout.println("bind " + error.to_string());
+        Ok(listener) => {
+            match HTTPServer.bind("tcp://ADDRESS") {
+                Ok(_) => stdout.println("bound twice");
+                Error(error) => stdout.println("taken " + error.to_string());
+            }
+            attempt("taken", chain, key);
+            _ = listener.close();
+        }
+    }
+    match TLSCertificate.read(chain) {
+        Error(error) => stdout.println("dates " + error.to_string());
+        Ok(read) => stdout.println(read.valid_from().unix_seconds.to_string() + " " + read.valid_until().unix_seconds.to_string());
+    }
+    match TLSCertificate.read(key) {
+        Ok(_) => stdout.println("a key has dates");
+        Error(error) => stdout.println("dates " + error.to_string());
+    }
 }
 main();
 "#
@@ -154,6 +173,8 @@ main();
     assert_eq!(
         printed,
         "pem bound\nanother key KeyMismatch\nswapped InvalidServerIdentity\n\
-         password InvalidServerIdentity\ntls KeyMismatch\n"
+         password InvalidServerIdentity\ntls KeyMismatch\n\
+         taken AddressInUse\ntaken AddressInUse\n1792063580 2656063580\n\
+         dates InvalidServerIdentity\n"
     );
 }

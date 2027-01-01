@@ -3090,7 +3090,7 @@ fn push_body(
             ));
         }
     };
-    prelude.push(format!("{read}"));
+    prelude.push(read);
     Ok(())
 }
 

@@ -259,6 +259,23 @@ fn a_peer_that_expects_100_continue_is_refused_before_it_sends_the_body() {
 }
 
 #[test]
+fn a_body_announced_over_the_limit_is_refused_without_waiting_for_it() {
+    let limits = ServerLimits {
+        body_bytes: 8,
+        ..limits()
+    };
+    // The peer sends a part that fits, and then nothing.
+    let head = b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 9000\r\n\r\nabcd".to_vec();
+    let handler = |_| simple_response(200, b"handled");
+    let (_, (response, took)) = serve(false, limits, handler, move |address| {
+        let started = std::time::Instant::now();
+        (exchange(address, &head), started.elapsed())
+    });
+    assert_eq!(status(&response), "413", "{response}");
+    assert!(took < Duration::from_secs(4), "{took:?}");
+}
+
+#[test]
 fn a_handler_that_asks_for_them_answers_the_refused_bodies() {
     let limits = ServerLimits {
         body_bytes: 1024,

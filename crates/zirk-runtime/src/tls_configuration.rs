@@ -12,7 +12,8 @@ use tokio_rustls::rustls::pki_types::{CertificateDer, ServerName};
 use tokio_rustls::rustls::{RootCertStore, SupportedProtocolVersion, version};
 
 use crate::network_transport::{
-    NetworkTransportError, TlsServerConfig, client_identity_resolver, validate_tls_alpn_protocols,
+    ClientIdentityError, NetworkTransportError, TlsServerConfig, client_identity_resolver,
+    validate_tls_alpn_protocols,
 };
 
 const MAX_CERTIFICATES: usize = 64;
@@ -162,8 +163,12 @@ impl Settings {
         .with_no_client_auth();
         if !self.chain.is_empty() {
             config.client_auth_cert_resolver =
-                client_identity_resolver(self.chain.clone(), &self.key)
-                    .map_err(|_| NetworkTransportError::InvalidTlsConfiguration)?;
+                client_identity_resolver(self.chain.clone(), &self.key).map_err(
+                    |error| match error {
+                        ClientIdentityError::KeyMismatch => NetworkTransportError::KeyMismatch,
+                        _ => NetworkTransportError::InvalidTlsConfiguration,
+                    },
+                )?;
         }
         config.alpn_protocols = self.protocols.clone();
         config.enable_early_data = false;
