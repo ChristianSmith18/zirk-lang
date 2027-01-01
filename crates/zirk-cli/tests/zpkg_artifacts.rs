@@ -67,172 +67,6 @@ fn forget_built_against(path: &std::path::Path) {
 }
 
 #[test]
-fn persistence_mapping_provenance_is_portable_and_source_free() {
-    let root = workspace().join("persistence-mapping-provenance");
-    let package = root.join("package");
-    std::fs::create_dir_all(package.join("src")).unwrap();
-    std::fs::write(
-        package.join(".zkinit"),
-        "project { name: \"acme.persistence\"; version: \"1.0.0\"; type: package; root: \"src/main.zrk\"; }\nsource \"src\";\n",
-    )
-    .unwrap();
-    std::fs::write(
-        package.join("src/main.zrk"),
-        r#"package acme.persistence;
-class PersistenceFieldDescriptor { construct(public field: String, public column: String, public codec: String, public key: Boolean, public relation: String) {} }
-class PersistenceConstraintDescriptor { construct(public name: String, public kind: String, public fields: Array<String>) {} }
-class PersistenceDescriptor { construct(public entity: String, public table: String, public fields: List<PersistenceFieldDescriptor>, public constraints: List<PersistenceConstraintDescriptor>) {} }
-fn no_constraints(): List<PersistenceConstraintDescriptor> { return List(); }
-fn user_fields(): List<PersistenceFieldDescriptor> { mut fields: List<PersistenceFieldDescriptor> = List(); fields.add(PersistenceFieldDescriptor("id", "user_id", "int32", true, "")); fields.add(PersistenceFieldDescriptor("name", "display_name", "string", false, "")); return fields; }
-fn dec Entity() { class(target) { match target.transform { Augment(builder) => { builder.emit_metadata("persistence", PersistenceDescriptor(target.name, "users", user_fields(), no_constraints())); } _ => {} } } }
-@Entity share class User { public inmut id: Int32; public inmut name: String; }
-"#,
-    )
-    .unwrap();
-    let installed_package = Command::new(compiler())
-        .args(["install"])
-        .current_dir(&package)
-        .output()
-        .unwrap();
-    assert!(
-        installed_package.status.success(),
-        "package install failed:\n{}",
-        String::from_utf8_lossy(&installed_package.stderr)
-    );
-    let artifact_path = root.join("persistence.zpkg");
-    let created = Command::new(compiler())
-        .args(["package", "create"])
-        .arg(&package)
-        .arg("--output")
-        .arg(&artifact_path)
-        .output()
-        .unwrap();
-    assert!(
-        created.status.success(),
-        "package creation failed:\n{}",
-        String::from_utf8_lossy(&created.stderr)
-    );
-    let verified = zirk_cli::zpkg::read(&artifact_path).unwrap();
-    zirk_cli::zpkg::verify_payload(&verified).unwrap();
-    let metadata: serde_json::Value =
-        serde_json::from_slice(&verified.entries["framework-metadata.json"]).unwrap();
-    let mappings = metadata["persistence_mappings"].as_array().unwrap();
-    assert_eq!(mappings.len(), 2);
-    assert!(mappings.iter().all(|mapping| {
-        mapping["generated_file"] == "src/zirk_framework_persistence_generated.zrk"
-            && mapping["source"]["file"] == "acme.persistence/src/main.zrk"
-            && mapping["generated_line"]
-                .as_u64()
-                .is_some_and(|line| line > 0)
-    }));
-    let mut tampered = verified.clone();
-    let mut metadata: serde_json::Value =
-        serde_json::from_slice(&tampered.entries["framework-metadata.json"]).unwrap();
-    metadata["persistence_mappings"][0]["source"]["file"] = serde_json::json!("../escape.zrk");
-    tampered.entries.insert(
-        "framework-metadata.json".into(),
-        serde_json::to_vec(&metadata).unwrap(),
-    );
-    assert!(
-        zirk_cli::zpkg::verify_payload(&tampered)
-            .unwrap_err()
-            .0
-            .contains("persistence mapping source")
-    );
-    let public_api: serde_json::Value =
-        serde_json::from_slice(&verified.entries["public.api.json"]).unwrap();
-    assert!(
-        public_api["declarations"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|declaration| {
-                declaration["name"]
-                    .as_str()
-                    .is_some_and(|name| name.starts_with("_zirk_to_row_"))
-                    && declaration["module_path"]
-                        == serde_json::json!(["zirk_framework_persistence_generated"])
-            })
-    );
-    assert!(
-        public_api["module_reexports"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|reexport| { reexport["name"] == "zirk_framework_persistence_generated" })
-    );
-    assert!(
-        public_api["module_imports"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|import| {
-                import["source_file"] == "src/zirk_framework_persistence_generated.zrk"
-                    && import["names"]
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .any(|name| name["name"] == "User")
-            }),
-        "module imports: {}",
-        public_api["module_imports"]
-    );
-    std::fs::remove_dir_all(package.join("src")).unwrap();
-
-    let app = root.join("consumer");
-    std::fs::create_dir_all(app.join("src")).unwrap();
-    std::fs::write(
-        app.join(".zkinit"),
-        "project { name: \"demo.persistence-consumer\"; version: \"1.0.0\"; type: application; entry: \"src/main.zrk\"; }\ndependencies { acme.persistence: { from: \"path:../persistence.zpkg\"; version: \"=1.0.0\"; } }\n",
-    )
-    .unwrap();
-    std::fs::write(app.join("src/main.zrk"), "fn main(): Void {}\n").unwrap();
-    let installed = Command::new(compiler())
-        .args(["install"])
-        .current_dir(&app)
-        .output()
-        .unwrap();
-    assert!(
-        installed.status.success(),
-        "artifact install failed:\n{}",
-        String::from_utf8_lossy(&installed.stderr)
-    );
-    let api =
-        serde_json::from_slice::<zirk_cli::zpkg::PortableApi>(&verified.entries["public.api.json"])
-            .unwrap();
-    let adapter = api
-        .declarations
-        .iter()
-        .find(|declaration| declaration.name.starts_with("_zirk_to_row_"))
-        .unwrap();
-    let main = format!(
-        "import {{ User }} from acme.persistence;\nimport {{ {} }} from acme.persistence::zirk_framework_persistence_generated;\nfn main(): Void {{ mut user = User(id: 1, name: \"Ana\"); mut row = {}(user); }}\n",
-        adapter.name, adapter.name
-    );
-    std::fs::write(app.join("src/main.zrk"), main).unwrap();
-    let checked = Command::new(compiler())
-        .args(["check", "."])
-        .current_dir(&app)
-        .output()
-        .unwrap();
-    assert!(
-        checked.status.success(),
-        "source-free consumer check failed:\n{}",
-        String::from_utf8_lossy(&checked.stderr)
-    );
-    let ran = Command::new(compiler())
-        .args(["run", "."])
-        .current_dir(&app)
-        .output()
-        .unwrap();
-    assert!(
-        ran.status.success(),
-        "source-free persistence adapter failed at runtime:\n{}",
-        String::from_utf8_lossy(&ran.stderr)
-    );
-}
-
-#[test]
 fn decorated_zpkg_is_created_verified_locked_imported_and_run_natively() {
     let root = workspace();
     let package = root.join("package");
@@ -1444,5 +1278,79 @@ share fn first_over(source: Iterator<Int32>, limit: Int32): Int32 {
             format!("0\n1\nclose app\nclose doubled\nclose package\n4\n{expected}")
         );
     }
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// `fixtures/package-of-ade41245.zpkg` is a real package, created with the
+/// Zirk of that commit: `share fn hello(): String { return "hello"; }`. When
+/// the format changes on purpose, this must become an error that says what to
+/// do.
+fn package_of_an_earlier_zirk() -> Vec<u8> {
+    include_bytes!("fixtures/package-of-ade41245.zpkg").to_vec()
+}
+
+#[test]
+fn a_package_created_before_table_mappings_were_removed_still_installs() {
+    let root = workspace().join("earlier-package");
+    let app = root.join("app");
+    std::fs::create_dir_all(app.join("src")).unwrap();
+    std::fs::write(root.join("plain.zpkg"), package_of_an_earlier_zirk()).unwrap();
+    std::fs::write(
+        app.join(".zkinit"),
+        "project { name: \"demo.app\"; version: \"1.0.0\"; type: application; entry: \"src/main.zrk\"; }\ndependencies { acme.plain: { from: \"path:../plain.zpkg\"; version: \"=1.0.0\"; } }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        app.join("src/main.zrk"),
+        "import { hello } from acme.plain;\nimport { stdout } from std.io;\nstdout.println(hello());\n",
+    )
+    .unwrap();
+    install_project(&app);
+    let ran = Command::new(compiler())
+        .args(["run", "."])
+        .current_dir(&app)
+        .output()
+        .unwrap();
+    assert!(
+        ran.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ran.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&ran.stdout), "hello\n");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_package_with_table_mappings_says_what_to_do() {
+    let root = workspace().join("table-mappings");
+    std::fs::create_dir_all(&root).unwrap();
+    let path = root.join("plain.zpkg");
+    std::fs::write(&path, package_of_an_earlier_zirk()).unwrap();
+    let artifact = zirk_cli::zpkg::read(&path).unwrap();
+    let error_with = |field: &str, value: serde_json::Value| {
+        let mut changed = artifact.clone();
+        let entry = changed.entries.get_mut("framework-metadata.json").unwrap();
+        let mut metadata: serde_json::Value = serde_json::from_slice(entry).unwrap();
+        assert_eq!(metadata["persistence_mappings"], serde_json::json!([]));
+        metadata[field] = value;
+        *entry = serde_json::to_vec(&metadata).unwrap();
+        zirk_cli::zpkg::verify_payload(&changed).unwrap_err().0
+    };
+
+    let mapped = error_with(
+        "persistence_mappings",
+        serde_json::json!([{ "field": "id" }]),
+    );
+    assert!(
+        mapped.contains("`persistence`, which Zirk no longer has"),
+        "{mapped}"
+    );
+    assert!(mapped.contains("create it again"), "{mapped}");
+
+    let unknown = error_with("other_mappings", serde_json::json!([]));
+    assert!(
+        unknown.contains("unknown field `other_mappings`"),
+        "{unknown}"
+    );
     let _ = std::fs::remove_dir_all(root);
 }

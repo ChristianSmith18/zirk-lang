@@ -20,8 +20,7 @@ mod written_rule;
 pub use cache::DecoratorCacheStats;
 pub use framework_metadata::{
     DeclarationIdentity, DeclarationReference, FRAMEWORK_METADATA_SCHEMA_VERSION,
-    FrameworkDescriptor, FrameworkMetadata, HttpMethod, MetadataError, PersistenceConstraint,
-    PersistenceConstraintKind, PersistenceDescriptor, PersistenceField, ProviderConstructionStep,
+    FrameworkDescriptor, FrameworkMetadata, HttpMethod, MetadataError, ProviderConstructionStep,
     ProviderDependency, ProviderDescriptor, ProviderGraphError, ProviderGraphOverlay,
     ProviderOverlayError, ProviderPlan, ProviderQualifier, ProviderScope, ProviderToken,
     ResolvedProviderDependency, RouteDescriptor, RouteParameterBinding, RouteParameterDescriptor,
@@ -1229,6 +1228,31 @@ fn prepare_compile_time_callable(
     })
 }
 
+/// Prepares several entries of one module, in their order.
+fn prepare_compile_time_callables(
+    module: &Arc<zirk_ir::Module>,
+    checked: &CheckedProgram,
+    entries: &[String],
+    limits: CompileTimeLimits,
+    budget: &CompileTimeBudget,
+) -> Vec<Result<PreparedCompileTimeCallable, Vec<CapabilityFailure>>> {
+    entries
+        .iter()
+        .zip(CompileTimeExecutor::for_entries(
+            module, entries, limits, budget,
+        ))
+        .map(|(entry, executor)| {
+            Ok(PreparedCompileTimeCallable {
+                helper_dependencies: compile_time_helper_dependencies(module, entry)?,
+                executor: executor?,
+                entry: entry.clone(),
+                application_metadata: None,
+                class_values: checked.class_values.clone(),
+            })
+        })
+        .collect()
+}
+
 /// Type-checks and lowers one decorator target body as an isolated callable.
 ///
 /// This body-only form is useful for validation and helper dependency review.
@@ -1550,19 +1574,16 @@ fn synthesize_decorator_callable(
         declaration.name.name,
         decorator_target_name(target_kind)
     );
+    // The file counts: two files can have an application at the same place.
+    let named = |kind: &str, at: Span| format!("{body_entry}.{kind}.{}.{}", at.file.0, at.start);
     let entry = application_group.map_or_else(
         || {
             application.map_or_else(
                 || body_entry.clone(),
-                |application| format!("{body_entry}.apply.{}", application.application_span.start),
+                |application| named("apply", application.application_span),
             )
         },
-        |group| {
-            format!(
-                "{body_entry}.group.{}",
-                group.applications[0].application_span.start
-            )
-        },
+        |group| named("group", group.applications[0].application_span),
     );
     if let Some(application) = application
         && (application.decorator_name != decorator_name || application.target_kind != target_kind)
@@ -5943,7 +5964,7 @@ fn validate_framework_metadata_collisions(
     }
     for emission in emissions
         .iter()
-        .filter(|emission| matches!(emission.schema.as_str(), "provider" | "persistence"))
+        .filter(|emission| emission.schema == "provider")
     {
         let key = match emission.schema.as_str() {
             "provider" => metadata_string_field(emission, "token").map(|token| {
@@ -5952,8 +5973,6 @@ fn validate_framework_metadata_collisions(
                     metadata_string_field(emission, "qualifier").unwrap_or("")
                 )
             }),
-            "persistence" => metadata_string_field(emission, "table")
-                .map(|table| format!("persistence table {table}")),
             _ => None,
         };
         let Some(key) = key else {
@@ -7653,9 +7672,7 @@ fn decode_framework_metadata_emission(
             ),
             intrinsic.span,
             "framework metadata emission accepts `(schema: String, descriptor: typed-record)`",
-            Some(
-                "use one of `route`, `provider`, `component`, or `persistence` with its matching descriptor record",
-            ),
+            Some("use `route` or `provider` with its matching descriptor record"),
         ));
     };
     if framework_metadata_schema_record_type(schema) != Some(type_name.as_str()) {
@@ -7667,9 +7684,7 @@ fn decode_framework_metadata_emission(
             ),
             intrinsic.span,
             "framework metadata uses closed version-1 schemas and each schema has one matching nominal descriptor type",
-            Some(
-                "match `route` with `RouteDescriptor`, `provider` with `ProviderDescriptor`, `component` with `ComponentDescriptor`, or `persistence` with `PersistenceDescriptor`",
-            ),
+            Some("match `route` with `RouteDescriptor`, or `provider` with `ProviderDescriptor`"),
         ));
     }
     if !framework_metadata_record_matches_schema(value, schema) {
@@ -15581,6 +15596,43 @@ mod tests {
         assert!(result.checked.decorator_applications.is_empty());
         assert!(result.program.functions[0].decorators.is_empty());
         assert_eq!(result.resolved.decorator_applications.len(), 1);
+    }
+
+    #[test]
+    fn decorators_at_the_same_place_of_two_files_are_prepared_together() {
+        let declaration =
+            "share fn dec Named(name: String) { class(target) { target.warning(name); } }\n";
+        let (mut sources, mut program, mut sink) =
+            parsed(&format!("{declaration}@Named(\"a\") class A {{}}"));
+        let import = "import { Named } from \"./decorator-expansion\";";
+        let other = sources.add(SourceFile::new(
+            "other.zrk",
+            format!(
+                "{import:width$}@Named(\"b\") class B {{}}",
+                width = declaration.len()
+            ),
+        ));
+        let tokens = tokenize(sources.file(other), &mut sink);
+        let second = parse(sources.file(other), &tokens, &mut sink);
+        program.imports.extend(second.imports);
+        program.classes.extend(second.classes);
+        program
+            .decorator_syntax_spans
+            .extend(second.decorator_syntax_spans);
+        let resolved = check_for_decorator_expansion(&mut sources, &program, &mut sink);
+        assert!(
+            !sink.has_errors(),
+            "{}",
+            sink.render(zirk_diagnostics::RenderStyle::Human)
+        );
+        let budget = default_compile_time_budget(CompileTimeLimits::default(), None)
+            .unwrap_or_else(|_| panic!("the default limits are valid"));
+        let mut prepared = together::prepare(&mut sources, &program, &resolved, &None, &budget)
+            .expect("not cancelled");
+        for group in &resolved.decorator_application_groups {
+            let application = group.applications.first();
+            assert!(prepared.take(group, application, "Inspect").is_some());
+        }
     }
 
     #[test]

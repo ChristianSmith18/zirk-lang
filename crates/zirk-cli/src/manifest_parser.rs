@@ -404,8 +404,6 @@ pub fn parse_manifest(source: &str) -> Result<ProjectManifest, ProjectError> {
         requires: requirements,
         resources,
         spans,
-        environment_permissions: Default::default(),
-        network_permissions: Default::default(),
     })
 }
 

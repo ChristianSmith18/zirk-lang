@@ -26444,6 +26444,77 @@ impl<'a> FunctionLowering<'a> {
         self.emit(InstKind::Binary { op, left, right }, result_type, span)
     }
 
+    /// Whether the last instruction gave `value` as the length of a collection,
+    /// which is never more than an `Int64` holds.
+    fn is_length(&self, value: Operand) -> bool {
+        let last = (self.blocks.iter())
+            .find(|block| block.id == self.current)
+            .and_then(|block| block.instructions.last());
+        last.is_some_and(|instruction| {
+            instruction.result == Some(value.0)
+                && instruction.ty == IrType::Int(IntWidth::U64)
+                && matches!(
+                    instruction.kind,
+                    InstKind::ArrayLength(_)
+                        | InstKind::ListLength(_)
+                        | InstKind::DequeLength(_)
+                        | InstKind::PriorityQueueLength(_)
+                        | InstKind::MapLength(_)
+                        | InstKind::SetLength(_)
+                )
+        })
+    }
+
+    /// Converts an integer to a type that may not hold it, and throws
+    /// `ArithmeticOverflowError` when it does not. Only the bounds that `from`
+    /// can pass are compared.
+    fn checked_int_conversion(
+        &mut self,
+        value: Operand,
+        literal: Option<i128>,
+        from: IntWidth,
+        to: IntWidth,
+        span: Span,
+    ) -> Operand {
+        // The bits that the largest value takes.
+        let magnitude = |width: IntWidth| width.bits() - u32::from(width.signed());
+        let (from_min, _) = sema_int_width(from).literal_range();
+        let (to_min, to_max) = sema_int_width(to).literal_range();
+        let (from_ty, to_ty) = (IrType::Int(from), IrType::Int(to));
+        let bounds = [
+            (from_min < to_min).then_some((BinaryOp::Lt, to_min)),
+            (magnitude(from) > magnitude(to)).then_some((BinaryOp::Gt, to_max)),
+        ];
+        let fits = literal.is_some_and(|value| (to_min..=to_max).contains(&value))
+            || (magnitude(to) >= 63 && self.is_length(value));
+        if fits || bounds == [None, None] {
+            return self.emit(InstKind::IntCast(value), to_ty, span);
+        }
+        let slot = self.spill(value, from_ty, span);
+        let fail = self.new_block();
+        for (op, bound) in bounds.into_iter().flatten() {
+            let left = self.emit(InstKind::Load(slot), from_ty, span);
+            let right = self.const_int_at(bound, from_ty, span);
+            let outside = self.emit(InstKind::Binary { op, left, right }, IrType::Boolean, span);
+            let inside = self.new_block();
+            self.terminate(Terminator::Branch {
+                condition: outside,
+                then_block: fail,
+                else_block: inside,
+            });
+            self.current = inside;
+        }
+        let inside = self.current;
+        self.current = fail;
+        let native = (self.checked.native_exceptions)
+            .expect("a program with integer conversions registered the exception hierarchy");
+        let message = format!("the value does not fit in `{}`", to.as_str());
+        self.throw_native_failure(native.arithmetic_overflow, &message, span);
+        self.current = inside;
+        let value = self.emit(InstKind::Load(slot), from_ty, span);
+        self.emit(InstKind::IntCast(value), to_ty, span)
+    }
+
     /// Emits a binary operation, guarded by whichever of the six native
     /// checks `fase-4d-runtimeerror` and `fase-4b-excepciones` moved into
     /// `zirk-ir` applies to it: division/remainder, shift and integer
@@ -36607,7 +36678,9 @@ impl<'a> FunctionLowering<'a> {
             return operand;
         }
         match (actual, target) {
-            (IrType::Int(_), IrType::Int(_)) => self.emit(InstKind::IntCast(operand), target, span),
+            (IrType::Int(from), IrType::Int(to)) => {
+                self.checked_int_conversion(operand, literal_integer(expr), from, to, span)
+            }
             (IrType::Float(_), IrType::Float(_)) => {
                 self.emit(InstKind::FloatCast(operand), target, span)
             }
@@ -37276,8 +37349,9 @@ impl<'a> FunctionLowering<'a> {
             return value;
         }
 
-        if let (IrType::Int(_), IrType::Int(_)) = (actual_ty, target_ty) {
-            return self.emit(InstKind::IntCast(value), target_ty, span);
+        if let (IrType::Int(from), IrType::Int(to)) = (actual_ty, target_ty) {
+            let literal = literal_integer(&expr.expr);
+            return self.checked_int_conversion(value, literal, from, to, span);
         }
         if let (IrType::Float(_), IrType::Float(_)) = (actual_ty, target_ty) {
             return self.emit(InstKind::FloatCast(value), target_ty, span);
@@ -47084,6 +47158,17 @@ impl<'a> FunctionLowering<'a> {
             .get(&operand.0)
             .copied()
             .expect("every emitted value records its type")
+    }
+}
+
+/// The value of an integer that is written in the source.
+fn literal_integer(expr: &ast::Expr) -> Option<i128> {
+    match expr {
+        ast::Expr::Int(literal) => Some(literal.value),
+        ast::Expr::Unary(unary) if unary.op == ast::UnaryOp::Neg => {
+            literal_integer(&unary.operand).map(|value| -value)
+        }
+        _ => None,
     }
 }
 

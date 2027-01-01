@@ -662,8 +662,13 @@ fn write_launch_declarations(
 /// storing or displaying secret values.
 pub fn history(start: &Path) -> Result<(), ApprovalError> {
     let context = context(start)?;
-    let events = read_history(&context, &data_root()?)?;
-    println!("Project: {}", escape_display(&context.project_name));
+    print_history(&context.project_name, &context.project_id)
+}
+
+/// Prints the events of `project_id`, which is called `name`.
+pub(crate) fn print_history(name: &str, project_id: &str) -> Result<(), ApprovalError> {
+    let events = read_history(project_id, &data_root()?)?;
+    println!("Project: {}", escape_display(name));
     if events.is_empty() {
         println!("Permission history: (none)");
         return Ok(());
@@ -863,8 +868,8 @@ fn requester_label<'a>(project_name: &str, requester: &'a str) -> Cow<'a, str> {
     }
 }
 
-fn read_history(
-    context: &ApprovalContext,
+pub(crate) fn read_history(
+    project_id: &str,
     security_directory: &Path,
 ) -> Result<Vec<VerifiedPermissionHistoryEvent>, ApprovalError> {
     let key_path = security_directory.join("permissions.key");
@@ -877,7 +882,7 @@ fn read_history(
             )));
         }
     };
-    let path = history_path(security_directory, &context.project_id);
+    let path = history_path(security_directory, project_id);
     let metadata = match std::fs::symlink_metadata(&path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -908,7 +913,7 @@ fn read_history(
                 line_number + 1
             ))
         })?;
-        if event.project_id() == context.project_id {
+        if event.project_id() == project_id {
             events.push(event);
         }
     }
@@ -916,9 +921,12 @@ fn read_history(
     Ok(events)
 }
 
-fn append_history_event(
+/// Notes what was approved or revoked for one version of a project, or for one
+/// file of a program.
+#[allow(clippy::too_many_arguments)] // One for each field of the event.
+pub(crate) fn append_history_event(
     security_directory: &Path,
-    context: &ApprovalContext,
+    (project_id, manifest_digest): (&str, &str),
     action: PermissionHistoryAction,
     capability: &str,
     resource: &str,
@@ -933,8 +941,8 @@ fn append_history_event(
         .map_err(|error| ApprovalError(format!("system clock is invalid: {error}")))?
         .as_millis();
     let event = SignedPermissionHistoryEvent::sign(
-        context.project_id.clone(),
-        context.manifest_digest.clone(),
+        project_id,
+        manifest_digest,
         timestamp_unix_ms,
         action,
         capability,
@@ -952,7 +960,7 @@ fn append_history_event(
     );
     let directory = history_directory(security_directory);
     ensure_private_directory(&directory)?;
-    let path = history_path(security_directory, &context.project_id);
+    let path = history_path(security_directory, project_id);
     let mut options = OpenOptions::new();
     options.create(true).append(true);
     #[cfg(unix)]
@@ -975,7 +983,7 @@ fn history_path(security_directory: &Path, project_id: &str) -> PathBuf {
     history_directory(security_directory).join(format!("{project_id}.jsonl"))
 }
 
-fn ensure_private_directory(path: &Path) -> Result<(), ApprovalError> {
+pub(crate) fn ensure_private_directory(path: &Path) -> Result<(), ApprovalError> {
     private_storage::create_dir_all(path)
         .map_err(|error| ApprovalError(format!("could not create permission storage: {error}")))?;
     let metadata = std::fs::symlink_metadata(path)
@@ -1146,8 +1154,6 @@ fn standalone_manifest(script: &Path) -> Result<(PathBuf, ProjectManifest), Appr
         requires: BTreeSet::new(),
         resources: BTreeMap::new(),
         spans: Default::default(),
-        environment_permissions: Default::default(),
-        network_permissions: Default::default(),
     };
     Ok((root, manifest))
 }
@@ -1247,46 +1253,15 @@ fn script_id(script: &Path) -> String {
     format!("{:x}", identity.finalize())
 }
 
-#[cfg(test)]
-fn scopes(manifest: &ProjectManifest) -> PermissionScopes {
-    let application = ResourceScopes {
-        filesystem_read: Default::default(),
-        filesystem_write: Default::default(),
-        filesystem_metadata: Default::default(),
-        environment_read: manifest.environment_permissions.read_names.clone(),
-        environment_secrets: manifest.environment_permissions.secret_names.clone(),
-        environment_list_names: manifest.environment_permissions.list_names,
-        network_connect: manifest.network_permissions.connect_origins.clone(),
-        network_listen: manifest.network_permissions.listen_addresses.clone(),
-        network_udp_destinations: manifest.network_permissions.udp_destinations.clone(),
-        network_udp_listen: manifest.network_permissions.udp_listen_addresses.clone(),
-        network_udp_broadcast_destinations: manifest
-            .network_permissions
-            .udp_broadcast_destinations
-            .clone(),
-        network_udp_multicast_groups: manifest.network_permissions.udp_multicast_groups.clone(),
-        network_local_connect: manifest.network_permissions.local_connect_endpoints.clone(),
-        network_local_listen: manifest.network_permissions.local_listen_endpoints.clone(),
-        network_inspect_interfaces: manifest.network_permissions.inspect_interfaces,
-        process_execute: Default::default(),
-        process_shell: Default::default(),
-        native_call: false,
-    };
-    PermissionScopes {
-        requesters: [(APPLICATION_REQUESTER.to_owned(), application)].into(),
-        ..PermissionScopes::default()
-    }
-}
-
 fn project_error(error: ProjectError) -> ApprovalError {
     ApprovalError(error.to_string())
 }
 
 /// Blanket approval was replaced by a resource-specific prompt at the
-/// protected operation. Keep this entry point for a clear migration message.
+/// protected operation. Keep this entry point for a clear message.
 pub fn approve(_start: &Path) -> Result<(), ApprovalError> {
     Err(ApprovalError(
-        "blanket permission approval was removed; run the project and answer y/n when a protected operation requests an exact resource".into(),
+        "blanket permission approval was removed; run the project and answer y/n when a protected operation requests an exact resource. A compiled program is approved with `zirk permissions approve <program>`".into(),
     ))
 }
 
@@ -1343,7 +1318,7 @@ pub fn revoke_in(start: &Path, security_directory: &Path) -> Result<(), Approval
             for entry in revoked {
                 if let Err(error) = append_history_event(
                     security_directory,
-                    &context,
+                    (&context.project_id, &context.manifest_digest),
                     PermissionHistoryAction::Revoked,
                     &entry.capability,
                     &entry.resource,
@@ -1455,7 +1430,7 @@ pub fn revoke_only_in(
     for entry in revoked {
         if let Err(error) = append_history_event(
             security_directory,
-            &context,
+            (&context.project_id, &context.manifest_digest),
             PermissionHistoryAction::Revoked,
             &entry.capability,
             &entry.resource,
@@ -1567,13 +1542,13 @@ pub fn print_scopes(project_name: &str, scopes: &PermissionScopes) {
     }
 }
 
-fn current_user() -> String {
+pub(crate) fn current_user() -> String {
     std::env::var("USER")
         .or_else(|_| std::env::var("USERNAME"))
         .unwrap_or_else(|_| "current user".into())
 }
 
-fn data_root() -> Result<PathBuf, ApprovalError> {
+pub(crate) fn data_root() -> Result<PathBuf, ApprovalError> {
     #[cfg(windows)]
     let root = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
@@ -1587,7 +1562,7 @@ fn data_root() -> Result<PathBuf, ApprovalError> {
     Ok(root.join("security"))
 }
 
-fn read_secure_key(path: &Path) -> Result<Vec<u8>, ApprovalError> {
+pub(crate) fn read_secure_key(path: &Path) -> Result<Vec<u8>, ApprovalError> {
     let metadata = std::fs::symlink_metadata(path)
         .map_err(|error| ApprovalError(format!("could not inspect approval key: {error}")))?;
     if !metadata.file_type().is_file() {
@@ -1731,26 +1706,6 @@ mod tests {
         let error =
             approve(Path::new("unused")).expect_err("blanket approval must not mint a grant");
         assert!(error.to_string().contains("exact resource"));
-    }
-
-    #[test]
-    fn manifest_permission_scopes_are_exact() {
-        let manifest = project::parse_legacy_manifest(
-            "project \"app\"\nkind application\npermissions {\nenvironment {\nread: { names: [\"APP_MODE\"]; during: runtime; }\nsecrets: { names: [\"DB_PASSWORD\"]; during: runtime; }\nlist_names: { during: runtime; }\n}\nnetwork {\nconnect: { origins: [\"https://api.example:443\"]; during: runtime; }\nlisten: { addresses: [\"127.0.0.1:8080\"]; during: runtime; }\n}\n}\n",
-        )
-        .unwrap();
-        let scopes = scopes(&manifest).of(APPLICATION_REQUESTER);
-        assert_eq!(scopes.environment_read, ["APP_MODE".to_owned()].into());
-        assert_eq!(
-            scopes.environment_secrets,
-            ["DB_PASSWORD".to_owned()].into()
-        );
-        assert!(scopes.environment_list_names);
-        assert_eq!(
-            scopes.network_connect,
-            ["https://api.example:443".to_owned()].into()
-        );
-        assert_eq!(scopes.network_listen, ["127.0.0.1:8080".to_owned()].into());
     }
 
     #[test]
@@ -2211,7 +2166,7 @@ mod tests {
             load_consent_state(&context, &security).unwrap(),
             ConsentState::Missing
         ));
-        let events = read_history(&context, &security).unwrap();
+        let events = read_history(&context.project_id, &security).unwrap();
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].action(), PermissionHistoryAction::Revoked);
         assert_eq!(events[0].capability(), "network.connect");

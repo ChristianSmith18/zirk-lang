@@ -101,6 +101,10 @@ Commands and permissions:
 - `zirk generate`, the `generators` section of `.zkinit`, and the `component`
   metadata schema with its HTML templates are gone. To write source files from
   other files, run your own program before the build.
+- The `persistence` metadata schema, with the row classes and adapters it
+  generated, is gone. A library or framework maps its own entities.
+- `zirk migrate` is gone, and so is the older line-based form of `.zkinit` and
+  `zirk.lock`.
 - A program whose `main` is declared and never called is reported as `W0467`.
 - Importing `print` or `println` from `std.io` is reported at the import; import
   them from `std.io::stdout`.
@@ -156,6 +160,11 @@ Commands and permissions:
   about 20% faster when the values are in no order and few repeat.
 - Loops over arrays and lists, integer arithmetic, and field access compile to
   much shorter machine code, with overflow and index checks in place.
+- `zirk check` and `zirk build` check only the part that a program uses of
+  `std.fs`, `std.http`, `std.json`, and `std.net`, instead of the whole module.
+- A program with many routes or decorators is checked in much less time: the
+  code of the decorators is verified once, and not once for each place they are
+  in, and so is the code that the routes share.
 
 ### Type algebra and narrowing
 

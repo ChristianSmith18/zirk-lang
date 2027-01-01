@@ -92,6 +92,11 @@ impl Input {
         &self.path
     }
 
+    /// The SHA-256 of the file, if there is one.
+    pub(crate) fn digest(&self) -> Option<&str> {
+        self.digest.as_deref()
+    }
+
     pub(crate) fn read(path: &Path) -> Option<Self> {
         Self::read_with_content(path).map(|(input, _)| input)
     }

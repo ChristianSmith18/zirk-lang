@@ -38,6 +38,28 @@ fn main() {
     std::process::exit(zirk_cli::on_compiler_stack(|| dispatch(&args)));
 }
 
+/// A command that only writes text ends without a word when whoever reads it
+/// stops reading, as `head` does.
+fn end_with_the_reader() {
+    let report = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |panic| {
+        // What `print!` says: `EPIPE`, and the two names it has in Windows.
+        let text = panic.payload().downcast_ref::<String>();
+        let closed = if cfg!(windows) {
+            ["(os error 109)", "(os error 232)"].as_slice()
+        } else {
+            &["(os error 32)"]
+        };
+        if text.is_some_and(|text| {
+            text.starts_with("failed printing to stdout")
+                && closed.iter().any(|error| text.ends_with(error))
+        }) {
+            std::process::exit(1);
+        }
+        report(panic);
+    }));
+}
+
 fn dispatch(args: &[String]) -> i32 {
     if let Some((command, rest)) = args.split_first()
         // `zirk watch` says more about itself.
@@ -48,13 +70,15 @@ fn dispatch(args: &[String]) -> i32 {
         print!("{help}");
         return 0;
     }
+    if let Some("permissions" | "info" | "api") = args.first().map(String::as_str) {
+        end_with_the_reader();
+    }
     match args.first().map(String::as_str) {
         Some("check") => check(&args[1..]),
         Some("openapi") => openapi(&args[1..]),
         Some("info") => zirk_cli::query::info(&args[1..]),
         Some("api") => zirk_cli::query::api(&args[1..]),
         Some("format") => format(&args[1..]),
-        Some("migrate") => migrate(&args[1..]),
         Some("init") => init(&args[1..]),
         Some("install") if args.len() == 1 => install(false),
         Some("update") if args.len() == 1 => install(true),
@@ -309,103 +333,6 @@ fn format(args: &[String]) -> i32 {
         }
     }
     i32::from(failed || drift)
-}
-
-fn migrate(args: &[String]) -> i32 {
-    let apply = args.iter().any(|arg| arg == "--apply");
-    let check = args.iter().any(|arg| arg == "--check");
-    let paths: Vec<_> = args.iter().filter(|arg| !arg.starts_with("--")).collect();
-    if (apply && check)
-        || paths.len() > 1
-        || args
-            .iter()
-            .any(|arg| arg.starts_with("--") && arg != "--apply" && arg != "--check")
-    {
-        return fail(
-            codes::INVALID_USAGE,
-            "invalid `zirk migrate` arguments",
-            "migration accepts one manifest path and either `--check` or `--apply`",
-            Some("run `zirk migrate --check [project-or-.zkinit]` before `zirk migrate --apply`"),
-        );
-    }
-
-    let provided = paths
-        .first()
-        .map(|value| std::path::Path::new(value.as_str()));
-    let manifest = match provided {
-        Some(path) if path.is_dir() => path.join(".zkinit"),
-        Some(path) => path.to_path_buf(),
-        None => std::path::PathBuf::from(".zkinit"),
-    };
-    match zirk_cli::project::migrate_manifest_file(&manifest, apply) {
-        Ok((original, _converted)) if apply => {
-            println!("Migrated {}", manifest.display());
-            println!("Recoverable original: {}.pre-migrate", manifest.display());
-            if legacy_entry_defines_main(&manifest, &original) {
-                println!(
-                    "Source note: the legacy entry defines `fn main`; migration did not rewrite or invoke it. Review the new top-level entry behavior separately."
-                );
-            }
-            0
-        }
-        Ok((original, converted)) => {
-            print_manifest_diff(&original, &converted);
-            println!(
-                "Preview only. Run `zirk migrate --apply {}` to write this conversion.",
-                manifest.display()
-            );
-            if legacy_entry_defines_main(&manifest, &original) {
-                println!(
-                    "Source note: the legacy entry defines `fn main`; migration will not rewrite or invoke it."
-                );
-            }
-            0
-        }
-        Err(error) => fail(
-            codes::INVALID_USAGE,
-            "could not migrate `.zkinit`",
-            &error.to_string(),
-            Some("run `zirk migrate --check` and resolve the reported legacy fields"),
-        ),
-    }
-}
-
-fn print_manifest_diff(original: &str, converted: &str) {
-    println!("--- .zkinit (legacy)");
-    println!("+++ .zkinit (canonical preview)");
-    for line in original.lines() {
-        println!("-{line}");
-    }
-    for line in converted.lines() {
-        println!("+{line}");
-    }
-}
-
-fn legacy_entry_defines_main(manifest_path: &std::path::Path, source: &str) -> bool {
-    let Some(parent) = manifest_path.parent() else {
-        return false;
-    };
-    let Ok(manifest) = zirk_cli::project::parse_legacy_manifest(source) else {
-        return false;
-    };
-    if manifest.kind != zirk_cli::project::ProjectKind::Application {
-        return false;
-    }
-    let Ok(entry) = std::fs::read_to_string(parent.join(manifest.entry)) else {
-        return false;
-    };
-    let entry_path = manifest_path
-        .parent()
-        .unwrap_or_else(|| std::path::Path::new("."))
-        .join("<legacy-entry>");
-    let source_file = zirk_diagnostics::SourceFile::new(entry_path.to_string_lossy(), &entry);
-    let mut sink = zirk_diagnostics::DiagnosticSink::new();
-    let tokens = zirk_lexer::tokenize(&source_file, &mut sink);
-    let program = zirk_parser::parse(&source_file, &tokens, &mut sink);
-    program
-        .functions
-        .iter()
-        .any(|function| function.name.name == "main")
 }
 
 fn init(args: &[String]) -> i32 {
@@ -923,7 +850,7 @@ fn check(args: &[String]) -> i32 {
         // reports what the checker managed to resolve.
         frontend::run_frontend_lenient(&path, &mut sink)
     } else {
-        frontend::run_frontend(&path, &mut sink)
+        frontend::run_frontend_to_build(&path, &|_, _| {}, &mut sink)
     };
 
     if !sink.is_empty() {
@@ -1071,6 +998,15 @@ fn openapi(args: &[String]) -> i32 {
 fn compile(args: &[String], action: Action) -> i32 {
     let json = args.iter().any(|a| a == "--json");
     let debug_info = args.iter().any(|a| a == "--debug-info");
+    let allow_all = args.iter().any(|a| a == "--allow-all");
+    if allow_all && action != Action::Run {
+        return fail(
+            codes::INVALID_USAGE,
+            "`--allow-all` is only for `zirk run`",
+            "a program is not built with permissions; they are given when it starts",
+            Some("to start a compiled program this way, set `ZIRK_ALLOW_ALL=1`"),
+        );
+    }
     let optimization = if args.iter().any(|a| a == "--release") {
         driver::CodegenOptimizationLevel::Default
     } else {
@@ -1133,7 +1069,7 @@ fn compile(args: &[String], action: Action) -> i32 {
                     codes::INVALID_PROJECT,
                     "could not read the project manifest",
                     &error.to_string(),
-                    Some("repair `.zkinit` or run `zirk migrate --check`"),
+                    Some("repair `.zkinit`"),
                 );
             }
         };
@@ -1168,18 +1104,43 @@ fn compile(args: &[String], action: Action) -> i32 {
                 );
             }
         };
-        if let Some(target) = selected
+        let others = selected
             .iter()
-            .find(|target| target.as_str() != host_target)
+            .filter(|target| target.as_str() != host_target)
+            .collect::<Vec<_>>();
+        if let Some(target) = others
+            .iter()
+            .find(|target| !["x86_64-linux", "aarch64-linux"].contains(&target.as_str()))
         {
             return fail(
                 codes::NOT_IMPLEMENTED,
                 &format!("native linking for `{target}` is not available in this installation"),
-                "the compiler can emit objects for this target, but a matching Zirk runtime archive and linker sysroot are not configured",
-                Some(
-                    "build for the host target or install the matching cross-compilation toolchain and runtime",
-                ),
+                "from another system, programs can be built for `x86_64-linux` and `aarch64-linux`",
+                Some("build on that system, with `zirk build`"),
             );
+        }
+        if debug_info && !others.is_empty() {
+            return fail(
+                codes::NOT_IMPLEMENTED,
+                "`--debug-info` is only for the system of the compiler",
+                "a program for another system cannot be debugged here",
+                Some("remove `--debug-info` or `--target`"),
+            );
+        }
+        for target in &others {
+            let target = zirk_codegen_llvm::target_by_name(target).expect("a selected target");
+            let output_dir = PathBuf::from(OUTPUT_DIR).join(target.name);
+            let compilation = driver::compile_for_target(&path, &output_dir, optimization, target);
+            if !compilation.sink.is_empty() {
+                eprint!("{}", frontend::render(&compilation.sink, json, color));
+            }
+            let Some(executable) = compilation.executable else {
+                return 1;
+            };
+            println!("{}", executable.display());
+        }
+        if others.len() == selected.len() {
+            return 0;
         }
     }
 
@@ -1194,7 +1155,7 @@ fn compile(args: &[String], action: Action) -> i32 {
         .flatten();
     if let Some(reused) = launch.as_ref().and_then(zirk_cli::reuse::Launch::reuse) {
         eprint!("{}", reused.diagnostics);
-        return start(&path, &reused.executable, json, color);
+        return start(&path, &reused.executable, allow_all, json, color);
     }
     let compilation = if debug_info {
         driver::compile_with_debug_info(&path, &output_dir, optimization)
@@ -1221,7 +1182,7 @@ fn compile(args: &[String], action: Action) -> i32 {
             println!("{}", executable.display());
             0
         }
-        Action::Run => start(&path, &executable, json, color),
+        Action::Run => start(&path, &executable, allow_all, json, color),
     }
 }
 
@@ -1358,6 +1319,7 @@ fn watch(_args: &[String]) -> i32 {
 fn start(
     path: &std::path::Path,
     executable: &std::path::Path,
+    allow_all: bool,
     json: bool,
     color: zirk_diagnostics::Color,
 ) -> i32 {
@@ -1378,6 +1340,7 @@ fn start(
     match driver::run_with_runtime_permissions(
         executable,
         grant.as_deref(),
+        allow_all,
         json,
         runtime_environment.as_ref(),
     ) {
@@ -1489,6 +1452,30 @@ fn fail(code: zirk_diagnostics::Code, message: &str, cause: &str, help: Option<&
 
 #[cfg(not(target_arch = "wasm32"))]
 fn permissions(args: &[String]) -> i32 {
+    use zirk_cli::program_approvals as programs;
+
+    if let [command, program] = args
+        && programs::is_program(std::path::Path::new(program))
+    {
+        let program = std::path::Path::new(program);
+        let result = match command.as_str() {
+            "approve" => Some(programs::approve(program)),
+            "inspect" => Some(programs::inspect(program)),
+            "history" => Some(programs::history(program)),
+            "revoke" => Some(programs::revoke(program)),
+            "export" => Some(programs::export(program)),
+            _ => None,
+        };
+        if let Some(result) = result {
+            return match result {
+                Ok(()) => 0,
+                Err(error) => {
+                    eprintln!("ERROR: {error}");
+                    1
+                }
+            };
+        }
+    }
     match args {
         [command, project] if command == "inspect" => {
             match zirk_cli::approvals::inspect(std::path::Path::new(project)) {
@@ -1546,7 +1533,7 @@ fn permissions(args: &[String]) -> i32 {
             "invalid permissions command",
             "requirements and exact consent can be inspected or diffed; approval is requested at protected operations and recorded in history",
             Some(
-                "write `zirk permissions inspect|diff|history|revoke <project-directory, .zkinit, or script.zrk>`; `revoke <project> --only <name>` is for the project alone or one of its packages",
+                "write `zirk permissions inspect|diff|history|revoke <project-directory, .zkinit, or script.zrk>`; `revoke <project> --only <name>` is for the project alone or one of its packages; `approve`, `inspect`, `history`, `revoke` and `export` take a compiled program",
             ),
         ),
     }
@@ -1733,9 +1720,6 @@ fn help_text() -> String {
     line!("  doc [project]      write the API page to build/doc (--all, --out)");
     line!("  openapi [project-or-source] [--output FILE]  emit checked route API metadata");
     line!("  format [--check] [--diff] <target>...  canonicalize Zirk source files");
-    line!(
-        "  migrate --check|--apply [project-or-.zkinit]  preview or apply legacy manifest migration"
-    );
     line!("  init [-y]          create a canonical `.zkinit` manifest");
     line!("  install            resolve dependencies and write `zirk.lock`");
     line!("  update             refresh locked dependency selections");
@@ -1753,6 +1737,10 @@ fn help_text() -> String {
     line!(
         "  permissions inspect|diff|history|revoke <project>  review requirements and saved consent"
     );
+    #[cfg(not(target_arch = "wasm32"))]
+    line!(
+        "  permissions approve|inspect|history|revoke|export <program>  the same for a compiled program"
+    );
     line!("  uninstall          remove the managed per-user Zirk installation");
     #[cfg(feature = "backend")]
     {
@@ -1762,6 +1750,7 @@ fn help_text() -> String {
         line!("      --release      optimize the generated code");
         line!("  run [file]         compile and run");
         line!("      --release      optimize the generated code");
+        line!("      --allow-all    allow everything in this run, without questions");
         line!("  watch [file]       run, and apply every change");
     }
     line!("  new <name>         create an application with a test");
@@ -1799,7 +1788,6 @@ fn list_targets() {
 
 #[cfg(test)]
 mod tests {
-    use super::dispatch;
 
     #[cfg(feature = "backend")]
     #[test]
@@ -1817,30 +1805,5 @@ mod tests {
             super::select_build_targets(None, &[], "x86_64-macos").unwrap(),
             ["x86_64-macos"]
         );
-    }
-
-    #[test]
-    fn migrate_check_and_apply_have_explicit_write_boundary() {
-        let root = std::env::temp_dir().join(format!("zirk-cli-migrate-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).unwrap();
-        let manifest = root.join(".zkinit");
-        let legacy = "project \"cli.migrate\"\nkind application\n";
-        std::fs::write(&manifest, legacy).unwrap();
-        let path = manifest.to_string_lossy().to_string();
-
-        assert_eq!(
-            dispatch(&["migrate".into(), "--check".into(), path.clone()]),
-            0
-        );
-        assert_eq!(std::fs::read_to_string(&manifest).unwrap(), legacy);
-        assert_eq!(dispatch(&["migrate".into(), "--apply".into(), path]), 0);
-        let converted = std::fs::read_to_string(&manifest).unwrap();
-        assert!(converted.contains("type: application"));
-        assert_eq!(
-            std::fs::read_to_string(root.join(".zkinit.pre-migrate")).unwrap(),
-            legacy
-        );
-        std::fs::remove_dir_all(root).unwrap();
     }
 }

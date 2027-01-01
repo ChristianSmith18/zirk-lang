@@ -6,7 +6,7 @@
 #[cfg(target_os = "macos")]
 mod server;
 
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{Receiver, channel};
@@ -44,28 +44,25 @@ impl Session {
             std::fs::write(directory.join(".zkinit"), manifest).expect("write");
         }
         prepare(&directory);
-        let mut child = Command::new(env!("CARGO_BIN_EXE_zirk"))
+        // One pipe for both, or what the program wrote could be read after the
+        // notice that it ended.
+        let (output, stdout) = std::io::pipe().expect("pipe");
+        let stderr = stdout.try_clone().expect("pipe");
+        let child = Command::new(env!("CARGO_BIN_EXE_zirk"))
             .args(["watch", "program.zrk"])
             .current_dir(&directory)
             .env("HOME", &directory)
             .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stdout(stdout)
+            .stderr(stderr)
             .spawn()
             .expect("start zirk watch");
         let (send, lines) = channel();
-        let streams: [Box<dyn Read + Send>; 2] = [
-            Box::new(child.stdout.take().expect("stdout")),
-            Box::new(child.stderr.take().expect("stderr")),
-        ];
-        for stream in streams {
-            let send = send.clone();
-            std::thread::spawn(move || {
-                for line in BufReader::new(stream).lines().map_while(Result::ok) {
-                    let _ = send.send(line);
-                }
-            });
-        }
+        std::thread::spawn(move || {
+            for line in BufReader::new(output).lines().map_while(Result::ok) {
+                let _ = send.send(line);
+            }
+        });
         Self {
             directory,
             child,
@@ -548,6 +545,22 @@ requires { network.listen; }
         server.write(throws, LABEL);
         server.session.wait_for("program.zrk changed");
         assert!(server.count("thrown ", "?label") >= 1);
+        server.session.interrupt();
+    }
+
+    /// A program has only what it uses of the library, and can use more later.
+    #[test]
+    fn a_server_can_use_more_of_the_library() {
+        let mut server = Server::start("library");
+        assert_eq!(server.count("hello ", ".label"), 1);
+        let stringify = "try { return JSON.stringify([count]); } \
+                         catch Throwable(error) { return error.message(); }";
+        let program = Server::program(server.address, stringify, LABEL);
+        server
+            .session
+            .write(&format!("import {{ JSON }} from std.json;\n{program}"));
+        server.session.wait_for("listening");
+        assert_eq!(server.count("[", "]label"), 1);
         server.session.interrupt();
     }
 

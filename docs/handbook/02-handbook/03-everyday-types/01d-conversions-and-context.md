@@ -12,6 +12,18 @@ inmut byte = UInt8(wide); // explicit, range checked
 inmut whole = Int32(3.8); // explicit, documented truncation/check
 ```
 
+An integer that does not fit in the target integer type throws
+`ArithmeticOverflowError`. The conversion never keeps only part of the number:
+
+```zirk
+mut total: Int32 = 300;
+try {
+    inmut small = Int8(total);
+} catch ArithmeticOverflowError(error) {
+    stdout.println(error.message()); // the value does not fit in `Int8`
+}
+```
+
 Mixed integer/Decimal arithmetic evaluates in the Decimal domain:
 
 ```zirk

@@ -24,7 +24,7 @@ project's approval record; a later operation must request or receive consent
 again. With `--only <name>` it removes only the approvals of one package, or the
 ones of the application when it is the name of the project. `zirk permissions approve` no longer creates a project-wide grant; it
 reports that consent is requested for the exact resource when code reaches the
-operation.
+operation. It approves a [compiled program](#a-compiled-program).
 
 `inspect` also lists the `extern` functions declared by the application and by
 each package. `diff` reports the native functions added or removed since the
@@ -48,7 +48,8 @@ operation. Text typed before the question appears does not answer it. A
 non-interactive run, or one whose standard error is redirected so that the
 question would not be visible, denies the operation immediately and does not
 hang or infer approval. For a compiled program started directly, `y` lasts until
-the program ends and is neither saved nor recorded in the history.
+the program ends and is neither saved nor recorded in the history; the next
+section says how to approve it once.
 
 Consent belongs to the requester named in the prompt. Approving an environment
 variable for your application does not let a dependency read it, and approving
@@ -56,6 +57,80 @@ it for one dependency does not authorize another one or your application.
 Closures and callbacks act for the package that wrote them, wherever they are
 called. Approval records created before requesters were stored grant nothing,
 so Zirk asks once more.
+
+## A compiled program
+
+A program that you start directly, without `zirk run`, has its own approval:
+
+```text
+zirk build
+zirk permissions approve build/shop
+```
+
+`approve` reads from the file what the manifests name, without running the
+program, and asks once. It needs a terminal. The approval is for that path and
+that exact file, and relative paths start at the directory where you approved.
+A copy, or a file with one byte changed, is not approved.
+
+After `zirk build` writes the program again:
+
+| What changed | What is asked |
+| --- | --- |
+| Nothing in the code | nothing: `zirk build` notes the new file |
+| A manifest names another resource | what the changed part names |
+| The code of a package | what is for that package |
+| The code of the application | what is for the application, and what it shares with its packages |
+
+`zirk permissions inspect`, `history` and `revoke` take the program too. A
+capability without a resource cannot be approved before it is used.
+
+### On a server
+
+Nobody answers questions on a server, so the approval travels as a file:
+
+```text
+zirk build --release --target x86_64-linux
+zirk permissions approve build/x86_64-linux/shop
+zirk permissions export build/x86_64-linux/shop > permissions
+```
+
+```dockerfile
+FROM alpine
+COPY permissions /etc/zirk/permissions
+COPY build/x86_64-linux/shop /shop
+USER nobody
+CMD ["/shop"]
+```
+
+The program reads `/etc/zirk/permissions` when it starts without a saved
+approval. The file counts only if it, `/etc/zirk` and the directories above
+belong to root, are not links, and nobody else can write them. Otherwise it is
+ignored, everything is denied, and the log says why. It is for one program, and
+it has the hash of the application and of each package: a part with other code
+loses its permissions, and the log names it. Relative paths start at the
+directory where the program starts, and a link in a path counts only if it
+belongs to root.
+
+Build, approve and export together for each version: the code of the application
+is part of what was approved.
+
+### Yes to everything
+
+`zirk run . --allow-all`, or `ZIRK_ALLOW_ALL=1` for a compiled program, allows
+all that the program and its packages ask for. It lasts for that process, saves
+nothing, and writes one line that says so. The variable is gone before any code
+of the program runs, so a process that the program starts does not inherit it.
+The directory of the approvals, `/etc/zirk`, and the addresses that Zirk never
+connects to stay closed.
+
+### What it protects from
+
+The hashes show a change that nobody reviewed, in your code or in a package.
+They do not protect from who can replace the program or the file of the server:
+another program does not have to ask at all. Run the program as a user that is
+not root, and decide who can change the image and its variables.
+
+## Where it is kept
 
 The approval record is user-owned, private to the operating-system user, and
 authenticated with a local signing key. Scope changes and requester graph
