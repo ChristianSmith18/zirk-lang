@@ -107,6 +107,33 @@ pub enum FilesystemScopeExtent {
     Descendants,
 }
 
+/// The operation of the scope of a folder that a manifest names with everything
+/// in it. No program can ask for an operation with this name.
+pub const FOLDER_OPERATION: &str = "*";
+/// How a manifest writes everything in a folder, after its path.
+pub const FOLDER_SUFFIX: &str = "/**";
+
+/// The folder of a resource that a manifest names with everything in it, such as
+/// `covers` for `covers/**`. Only for what a manifest names: the resource of an
+/// operation is always one path, whatever its characters are.
+pub fn named_folder<'a>(capability: &str, resource: &'a str) -> Option<&'a str> {
+    if !capability.starts_with("filesystem.") {
+        return None;
+    }
+    resource.strip_suffix(FOLDER_SUFFIX)
+}
+
+/// The folder that `absolute` is: without links in the part that exists, and
+/// followed by what does not exist yet. `None` for the root of a disk.
+pub fn real_folder(absolute: &std::path::Path) -> Option<std::path::PathBuf> {
+    let (real, rest) = absolute.ancestors().find_map(|directory| {
+        let real = directory.canonicalize().ok()?;
+        Some((real, absolute.strip_prefix(directory).ok()?))
+    })?;
+    let folder: std::path::PathBuf = real.components().chain(rest.components()).collect();
+    folder.parent().is_some().then_some(folder)
+}
+
 /// Authority for a specific filesystem operation, independent of ordinary
 /// exact-path read/write grants.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]

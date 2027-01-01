@@ -33,11 +33,39 @@ when the program uses it, and so is any resource that is not named.
 
 Each resource has the same form as in the question: a variable name, an address
 with its port, an origin such as `https://example.com:443`. There are no
-patterns. A file path can be relative to the project; in a compiled program that
+patterns, except for a folder with everything in it, as the next section shows.
+A file path can be relative to the project; in a compiled program that
 you start directly, it is relative to the current directory. A capability is
 written either with resources or without one. `process.execute` and
 `process.shell` cannot name theirs. A package can name its own resources: the
 question shows which package asks, and the approval is only for it.
+
+### A folder with everything in it
+
+A program that saves files with new names, such as the ones that people upload,
+names their folder followed by `/**`:
+
+```text
+requires {
+    filesystem.write: "covers/**";
+}
+```
+
+```text
+    filesystem.write: the folder /home/ana/shop/covers and everything in it
+```
+
+It is asked for once, and again only when the manifest names another folder.
+`filesystem.write` is to create the folder itself, and to create, write, replace
+and remove what is in it. `filesystem.read` is to read it, and does not include
+writing; `filesystem.write` does not include reading. Links, locks and watchers
+are still asked for apart, and so is removing or moving the folder itself.
+
+The path can start with `../` or be absolute, when it is written that way in the
+manifest. It always uses `/`, also in Windows. The question shows the real path,
+and each operation is checked against it: neither `..` nor a link leads out of
+the folder. `"covers"`, without `/**`, is for that path alone, and the root of a
+disk cannot be named with everything in it.
 
 What the application names is also for its packages that need it. The question
 shows them under each resource:

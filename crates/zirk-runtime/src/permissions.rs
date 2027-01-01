@@ -11,9 +11,10 @@ use std::sync::{Mutex, OnceLock, RwLock};
 use zirk_runtime_core::display::escape_display;
 use zirk_runtime_core::network_policy::{EffectiveNetworkGrant, NetworkPolicyError};
 use zirk_runtime_core::permission_grant::{
-    APPLICATION_REQUESTER, DeclaredPermission, FilesystemOperationScope, FilesystemScopeExtent,
-    NATIVE_RESOURCE, PermissionHistoryAction, PermissionScopes, ResourceScopes,
-    SignedPermissionGrant, SignedPermissionHistoryEvent, VerifiedPermissionGrant, resource_problem,
+    APPLICATION_REQUESTER, DeclaredPermission, FOLDER_OPERATION, FilesystemOperationScope,
+    FilesystemScopeExtent, NATIVE_RESOURCE, PermissionHistoryAction, PermissionScopes,
+    ResourceScopes, SignedPermissionGrant, SignedPermissionHistoryEvent, VerifiedPermissionGrant,
+    named_folder, resource_problem,
 };
 
 use zirk_runtime_core::program_permissions::{ProgramList, requests_text};
@@ -345,7 +346,9 @@ fn request_resource_for(identity: &str, capability: &str, resource: &str) -> boo
         return true;
     }
     let current = current_scopes();
-    if scope_contains(&current.of(identity), capability, resource) {
+    if scope_contains(&current.of(identity), capability, resource)
+        || folder_contains(&current, identity, capability, resource, None)
+    {
         return true;
     }
     if was_refused(identity, capability, resource) {
@@ -357,7 +360,9 @@ fn request_resource_for(identity: &str, capability: &str, resource: &str) -> boo
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let current = current_scopes();
-    if scope_contains(&current.of(identity), capability, resource) {
+    if scope_contains(&current.of(identity), capability, resource)
+        || folder_contains(&current, identity, capability, resource, None)
+    {
         return true;
     }
     if !can_ask(io::stdin().is_terminal(), io::stderr().is_terminal()) {
@@ -414,7 +419,22 @@ fn was_refused(identity: &str, capability: &str, resource: &str) -> bool {
         refused.iter().any(|permission| {
             permission.requester == identity
                 && permission.capability == capability
-                && permission.resource == resource
+                && match named_folder(capability, &permission.resource) {
+                    Some(folder) => filesystem_resource_starts_with(resource, folder),
+                    None => permission.resource == resource,
+                }
+        })
+    })
+}
+
+/// Whether the person said no to a folder that `resource` is in.
+fn folder_was_refused(identity: &str, capability: &str, resource: &str) -> bool {
+    REFUSED.get().is_some_and(|refused| {
+        refused.iter().any(|permission| {
+            permission.requester == identity
+                && permission.capability == capability
+                && named_folder(capability, &permission.resource)
+                    .is_some_and(|folder| filesystem_resource_starts_with(resource, folder))
         })
     })
 }
@@ -478,8 +498,9 @@ pub unsafe extern "C" fn zirk_rt_ask_declared_permissions(declared: *const c_cha
     let mut updated = scopes;
     for permission in missing {
         let add = |scopes: &mut PermissionScopes| {
-            add_scope(
-                scopes.of_mut(&permission.requester),
+            add_declared(
+                scopes,
+                &permission.requester,
                 &permission.capability,
                 &permission.resource,
             );
@@ -519,15 +540,126 @@ fn missing_permissions(
             permission.resource = path;
         }
         let (capability, resource) = (&permission.capability, &permission.resource);
-        if is_canonical_resource(capability, resource)
-            && !reaches_approval_store(capability, resource, None)
-            && !scope_contains(&scopes.of(&permission.requester), capability, resource)
+        if can_declare(capability, resource)
+            && !holds_declared(scopes, &permission.requester, capability, resource)
             && !missing.iter().any(|other| other.is_same(&permission))
         {
             missing.push(permission);
         }
     }
     missing
+}
+
+/// Whether an approval can be for what a manifest names, `resource`.
+fn can_declare(capability: &str, resource: &str) -> bool {
+    let path = named_folder(capability, resource).unwrap_or(resource);
+    is_canonical_resource(capability, path) && !reaches_approval_store(capability, path, None)
+}
+
+/// Approves what a manifest names.
+fn add_declared(scopes: &mut PermissionScopes, requester: &str, capability: &str, resource: &str) {
+    match named_folder(capability, resource) {
+        Some(folder) => {
+            scopes
+                .filesystem_operations
+                .insert(FilesystemOperationScope {
+                    capability: capability.to_owned(),
+                    operation: FOLDER_OPERATION.to_owned(),
+                    requester: requester.to_owned(),
+                    resource: folder.to_owned(),
+                    extent: FilesystemScopeExtent::Descendants,
+                });
+        }
+        None => add_scope(scopes.of_mut(requester), capability, resource),
+    }
+}
+
+/// Whether what a manifest names is approved already.
+fn holds_declared(
+    scopes: &PermissionScopes,
+    requester: &str,
+    capability: &str,
+    resource: &str,
+) -> bool {
+    match named_folder(capability, resource) {
+        Some(folder) => folders(scopes, requester, capability)
+            .any(|approved| filesystem_resource_starts_with(folder, approved)),
+        None => {
+            scope_contains(&scopes.of(requester), capability, resource)
+                || folder_contains(scopes, requester, capability, resource, None)
+        }
+    }
+}
+
+/// The folders that are approved with everything in them. Reading a file
+/// includes seeing its metadata.
+fn folders<'a>(
+    scopes: &'a PermissionScopes,
+    requester: &'a str,
+    capability: &'a str,
+) -> impl Iterator<Item = &'a str> {
+    (scopes.filesystem_operations.iter())
+        .filter(move |saved| {
+            saved.operation == FOLDER_OPERATION
+                && saved.extent == FilesystemScopeExtent::Descendants
+                && saved.requester == requester
+                && (saved.capability == capability
+                    || capability == "filesystem.metadata" && saved.capability == "filesystem.read")
+        })
+        .map(|saved| saved.resource.as_str())
+}
+
+/// Whether an approved folder covers `operation` on `resource`, or the plain use
+/// of a file. The folder itself can be created and read, and only what is in it
+/// can be removed or moved. A link could lead outside, and a lock or a watcher
+/// is for more than the contents, so each one is still asked for.
+fn folder_contains(
+    scopes: &PermissionScopes,
+    requester: &str,
+    capability: &str,
+    resource: &str,
+    operation: Option<&str>,
+) -> bool {
+    let (covered, on_itself) = match operation {
+        None => (true, false),
+        Some(
+            "directory.create"
+            | "directory.create_all"
+            | "directory.entries"
+            | "directory.is_empty"
+            | "directory.size"
+            | "directory.walk"
+            | "directory.copy.source"
+            | "directory.copy.destination"
+            | "upload.store",
+        ) => (true, true),
+        Some(operation) => (
+            operation != "directory.watch"
+                && !operation.starts_with("file.lock.")
+                && (operation.starts_with("directory.") || operation.starts_with("file.")),
+            false,
+        ),
+    };
+    covered
+        && folders(scopes, requester, capability).any(|folder| {
+            filesystem_resource_starts_with(resource, folder)
+                && (on_itself || !filesystem_resource_starts_with(folder, resource))
+        })
+}
+
+/// Whether the active requester may create `directory`, which can be missing
+/// with the ones above it, because it is an approved folder or is in one.
+pub(crate) fn folder_covers_creation(directory: &str) -> bool {
+    const OPERATION: &str = "directory.create_all";
+    is_canonical_resource("filesystem.write", directory)
+        && !reaches_approval_store("filesystem.write", directory, Some(OPERATION))
+        && folder_contains(
+            &current_scopes(),
+            &active_requester(),
+            "filesystem.write",
+            directory,
+            Some(OPERATION),
+        )
 }
 
 /// Requests one operation-specific filesystem scope. These approvals are
@@ -584,7 +716,8 @@ pub fn request_filesystem_operation(
         return true;
     }
     let requester = requester_text(&active_requester());
-    if !can_ask(io::stdin().is_terminal(), io::stderr().is_terminal()) {
+    let refused = folder_was_refused(&requested.requester, capability, resource);
+    if refused || !can_ask(io::stdin().is_terminal(), io::stderr().is_terminal()) {
         warn_scoped_denial(capability, resource, operation, extent, &requester);
         return false;
     }
@@ -645,7 +778,13 @@ fn filesystem_operation_scope_contains(
     scopes: &PermissionScopes,
     requested: &FilesystemOperationScope,
 ) -> bool {
-    scopes.filesystem_operations.iter().any(|saved| {
+    folder_contains(
+        scopes,
+        &requested.requester,
+        &requested.capability,
+        &requested.resource,
+        Some(&requested.operation),
+    ) || scopes.filesystem_operations.iter().any(|saved| {
         if saved.capability != requested.capability
             || saved.operation != requested.operation
             || saved.requester != requested.requester
@@ -2075,6 +2214,92 @@ mod tests {
         };
         assert!(filesystem_operation_scope_contains(&subtree, &child));
         assert!(!filesystem_operation_scope_contains(&subtree, &sibling));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_named_folder_covers_what_is_in_it_and_nothing_else() {
+        let mut scopes = PermissionScopes::default();
+        add_declared(&mut scopes, "local", "filesystem.write", "/srv/covers/**");
+        add_declared(&mut scopes, "local", "filesystem.read", "/srv/books/**");
+        let plain = |requester: &str, capability: &str, resource: &str| {
+            folder_contains(&scopes, requester, capability, resource, None)
+        };
+        assert!(plain("local", "filesystem.write", "/srv/covers/1.png"));
+        assert!(plain("local", "filesystem.write", "/srv/covers/2026/1.png"));
+        assert!(plain("local", "filesystem.metadata", "/srv/books/1"));
+        for (requester, capability, resource) in [
+            ("local", "filesystem.write", "/srv/covers"),
+            ("local", "filesystem.write", "/srv/covers-old/1.png"),
+            ("local", "filesystem.write", "/srv/1.png"),
+            ("local", "filesystem.read", "/srv/covers/1.png"),
+            ("local", "filesystem.metadata", "/srv/covers/1.png"),
+            ("local", "filesystem.write", "/srv/books/1"),
+            ("acme.web", "filesystem.write", "/srv/covers/1.png"),
+        ] {
+            assert!(!plain(requester, capability, resource), "{resource}");
+        }
+
+        let operation = |operation: &str, resource: &str| {
+            filesystem_operation_scope_contains(
+                &scopes,
+                &FilesystemOperationScope {
+                    capability: "filesystem.write".into(),
+                    operation: operation.into(),
+                    requester: "local".into(),
+                    resource: resource.into(),
+                    extent: FilesystemScopeExtent::Exact,
+                },
+            )
+        };
+        for name in [
+            "file.remove",
+            "directory.remove_all",
+            "directory.move.source",
+        ] {
+            assert!(operation(name, "/srv/covers/old"), "{name}");
+            assert!(!operation(name, "/srv/covers"), "{name}");
+        }
+        for name in ["directory.create", "directory.create_all", "upload.store"] {
+            assert!(operation(name, "/srv/covers"), "{name}");
+            assert!(!operation(name, "/srv"), "{name}");
+        }
+        for name in [
+            "link.create.destination",
+            "file.lock.exclusive",
+            "directory.watch",
+        ] {
+            assert!(!operation(name, "/srv/covers/1"), "{name}");
+        }
+
+        // A file with that name is a file.
+        let mut file = PermissionScopes::default();
+        add_scope(file.of_mut("local"), "filesystem.write", "/srv/covers/**");
+        assert!(!folder_contains(
+            &file,
+            "local",
+            "filesystem.write",
+            "/srv/covers/1",
+            None
+        ));
+        assert!(holds_declared(
+            &scopes,
+            "local",
+            "filesystem.write",
+            "/srv/covers/new/**"
+        ));
+        assert!(!holds_declared(
+            &scopes,
+            "local",
+            "filesystem.write",
+            "/srv/**"
+        ));
+        assert!(!holds_declared(
+            &file,
+            "local",
+            "filesystem.write",
+            "/srv/covers/**"
+        ));
     }
 
     #[test]

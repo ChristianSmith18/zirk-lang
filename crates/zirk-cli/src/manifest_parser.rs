@@ -62,8 +62,23 @@ fn declared_resource_problem(capability: Capability, resource: &str) -> Option<S
     match capability {
         Capability::FilesystemRead
         | Capability::FilesystemWrite
-        | Capability::FilesystemMetadata => (resource.is_empty() || resource.contains('\0'))
-            .then(|| format!("the resource of `{name}` must be the path of a file")),
+        | Capability::FilesystemMetadata => {
+            use zirk_runtime_core::permission_grant::named_folder;
+            let folder = named_folder(name, resource);
+            let path = folder.unwrap_or(resource);
+            if path.split(['/', '\\']).any(|part| part == "**")
+                // The root, or the one of a disk of Windows.
+                || folder.is_some_and(|folder| {
+                    folder.trim_end_matches('/').is_empty() || folder.ends_with(':')
+                })
+            {
+                return Some(format!(
+                    "`**` in the resource of `{name}` is for everything in one folder, after its path, such as `covers/**`"
+                ));
+            }
+            (path.is_empty() || path.contains('\0'))
+                .then(|| format!("the resource of `{name}` must be the path of a file"))
+        }
         Capability::ProcessExecute | Capability::ProcessShell => Some(format!(
             "`{name}` cannot name a resource; write it alone and the program asks when it uses it"
         )),
