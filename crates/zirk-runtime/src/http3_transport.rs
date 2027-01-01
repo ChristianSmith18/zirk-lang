@@ -688,7 +688,7 @@ pub(crate) fn serve_endpoint_with_limits(
         || max_handshakes == 0
         || max_handshakes > MAX_HTTP3_SERVER_CONNECTIONS
         || max_handler_tasks == 0
-        || max_handler_tasks > 64
+        || max_handler_tasks > super::http_serve::MOST_AT_ONCE as usize
         || max_streams_per_connection == 0
         || max_streams_per_connection > MAX_HTTP3_REQUESTS_PER_CONNECTION
         || !(crate::http_api::MAX_HTTP_SERVER_PRODUCER_CHUNK_BYTES..=128 * 1024 * 1024)
@@ -849,7 +849,9 @@ pub(crate) fn serve_endpoint_with_limits(
     let drain_deadline = std::time::Instant::now() + drain_timeout;
     while let Some(task) = connection_tasks.pop_front() {
         while !crate::executor::task_is_terminal(task) {
-            if std::time::Instant::now() >= drain_deadline {
+            if std::time::Instant::now() >= drain_deadline
+                || crate::executor::shutdown_time_left().is_some_and(|left| left.is_zero())
+            {
                 admission.cancel_active_handlers();
             }
             crate::executor::yield_now();

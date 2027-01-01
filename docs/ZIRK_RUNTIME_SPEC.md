@@ -387,12 +387,17 @@ The stdlib translates supported signals (`SIGINT`, `SIGTERM` or equivalents)
 into shutdown events. The root supervisor:
 
 1. marks the shutdown state;
-2. requests cancellation of root scopes;
-3. wakes cancellable waits;
-4. closes resources in reverse acquisition order;
-5. joins managed threads;
-6. flushes `stdout`/`stderr` within a bound;
-7. terminates with an exit code.
+2. asks the running HTTP servers to stop, and waits for the requests that they
+   have in progress;
+3. requests cancellation of root scopes;
+4. wakes cancellable waits;
+5. closes resources in reverse acquisition order;
+6. joins managed threads;
+7. flushes `stdout`/`stderr` within a bound;
+8. terminates with an exit code.
+
+The bound starts with the signal and covers all of it. A server cancels what it
+still has in progress shortly before the bound, so that the other steps have time.
 
 A second signal or an exhausted bound forces a controlled exit. A signal that
 arrives within 250 ms of the first is the same request, because a terminal

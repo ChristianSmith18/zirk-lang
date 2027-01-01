@@ -29,8 +29,12 @@ const POLL: Duration = Duration::from_millis(2);
 /// Wait before accepting again when descriptors or buffers are exhausted.
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
 
-/// Handlers running at the same time in a server that does not say how many.
-pub(crate) const DEFAULT_HANDLERS: usize = 4;
+/// Handlers running at the same time in a server that does not say how many: as
+/// many as its connections. One that waits holds memory and no processor.
+pub(crate) const DEFAULT_HANDLERS: usize = 128;
+/// The most connections, and the most handlers, that a server may ask for. Each
+/// connection takes up to two of the tasks that a program may have.
+pub(crate) const MOST_AT_ONCE: u64 = 1_024;
 
 /// A listener the serving loop can admit connections from.
 pub(crate) enum Listener {
@@ -285,7 +289,10 @@ where
     // deadlines.
     let deadline = (*shutdown.borrow()).then(|| Instant::now() + limits.drain_timeout);
     while tasks.iter().any(|&task| is_live(task)) {
-        if cancelled || deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+        // The bound of the whole program ends the drain too.
+        let late = deadline.is_some_and(|deadline| Instant::now() >= deadline)
+            || crate::executor::shutdown_time_left().is_some_and(|left| left.is_zero());
+        if cancelled || late {
             for &task in tasks.iter().filter(|&&task| is_live(task)) {
                 crate::executor::cancel_current(task);
             }
