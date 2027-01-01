@@ -2829,8 +2829,12 @@ share class HTTPRequest {
     // Without this, the next one is not set.
     private mut has_writer: Boolean;
     private mut rejection_writer: Fn(HTTPRequest, HTTPRejection) => HTTPResponse;
-    private mut route_value: HTTPRouteInfo?;
-    private mut route_steps: List<HTTPModuleStep>?;
+    // Functions, and not what they give: a request that held the lists of its
+    // router would make every handler reach all the other routes.
+    private mut has_route: Boolean;
+    private mut route_info: Fn() => HTTPRouteInfo;
+    private mut has_steps: Boolean;
+    private mut route_steps: Fn(HTTPRequest, Fn(HTTPRequest) => HTTPResponse) => HTTPResponse;
 
     private construct(
         method: String,
@@ -2847,8 +2851,10 @@ share class HTTPRequest {
         this.scope_value = null;
         this.has_writer = false;
         this.rejection_writer = HTTPRejection._plain_answer();
-        this.route_value = null;
-        this.route_steps = null;
+        this.has_route = false;
+        this.route_info = HTTPRouteInfo._unknown();
+        this.has_steps = false;
+        this.route_steps = HTTPRequest._no_steps();
     }
 
     // A request that did not arrive from a client, to give it to
@@ -2912,27 +2918,40 @@ share class HTTPRequest {
     // The route that answers this request, or null before the router chooses
     // one: in a middleware and in `HTTPRouter.add_step`, until they call
     // `next.proceed(request)`.
-    route(): HTTPRouteInfo? { return this.route_value; }
+    route(): HTTPRouteInfo? {
+        if !this.has_route { return null; }
+        inmut info = this.route_info;
+        return info();
+    }
 
-    // For the router and the generated code of a route. `steps` run around the
-    // handler, once its parameters are valid.
-    _enter_route(route: HTTPRouteInfo, steps: List<HTTPModuleStep>?): Void {
-        this.route_value = route;
+    // For the router and the generated code of a route.
+    _enter_route(info: Fn() => HTTPRouteInfo): Void {
+        this.route_info = info;
+        this.has_route = true;
+    }
+    // `steps` run around the handler, once its parameters are valid.
+    _surround(steps: Fn(HTTPRequest, Fn(HTTPRequest) => HTTPResponse) => HTTPResponse): Void {
         this.route_steps = steps;
+        this.has_steps = true;
     }
     // A step can pass on another request, which is still for the same route.
     _keep_route(earlier: HTTPRequest): Void {
-        this.route_value = earlier.route_value;
-        this.route_steps = earlier.route_steps;
+        if earlier.has_route { this._enter_route(earlier.route_info); }
+        if earlier.has_steps { this._surround(earlier.route_steps); }
     }
-    _has_route_steps(): Boolean { return this.route_steps != null; }
+    _has_route_steps(): Boolean { return this.has_steps; }
     _around(
         request: HTTPRequest,
         handler: Fn(HTTPRequest) => HTTPResponse,
     ): HTTPResponse {
         inmut steps = this.route_steps;
-        if steps == null { return handler(request); }
-        return HTTPRequest._run_steps(steps, 0, request, handler);
+        return steps(request, handler);
+    }
+    static _no_steps(): Fn(HTTPRequest, Fn(HTTPRequest) => HTTPResponse) => HTTPResponse {
+        return (
+            request: HTTPRequest,
+            handler: Fn(HTTPRequest) => HTTPResponse,
+        ): HTTPResponse => handler(request);
     }
     static _run_steps(
         steps: List<HTTPModuleStep>,
@@ -4764,6 +4783,10 @@ share class HTTPRouteInfo {
         return null;
     }
 
+    static _unknown(): Fn() => HTTPRouteInfo {
+        return (): HTTPRouteInfo => HTTPRouteInfo("", "", [], []);
+    }
+
     static _of(
         method: String,
         path: String,
@@ -4781,6 +4804,7 @@ share class HTTPRouteHandler {
     private inmut callback: Fn(HTTPRequest, HTTPRouteParameters) => HTTPResponse;
     private inmut lifecycle_close: Fn() => Void;
     private inmut info_value: HTTPRouteInfo;
+    private inmut info_source: Fn() => HTTPRouteInfo;
     // Whether the callback runs the steps around its handler by itself, which
     // the code of a module does once the parameters are valid.
     private inmut runs_steps_value: Boolean;
@@ -4800,10 +4824,12 @@ share class HTTPRouteHandler {
         this.callback = callback;
         this.lifecycle_close = lifecycle_close;
         this.info_value = info;
+        this.info_source = (): HTTPRouteInfo => info;
         this.runs_steps_value = runs_steps;
     }
 
     info(): HTTPRouteInfo { return this.info_value; }
+    _info_source(): Fn() => HTTPRouteInfo { return this.info_source; }
     _runs_steps(): Boolean { return this.runs_steps_value; }
 
     // For the generated code of a route.
@@ -5278,6 +5304,7 @@ share class HTTPRouter {
     private inmut middleware: List<HTTPMiddleware>;
     private inmut steps_before: List<HTTPModuleStep>;
     private inmut steps_around: List<HTTPModuleStep>;
+    private inmut surround: Fn(HTTPRequest, Fn(HTTPRequest) => HTTPResponse) => HTTPResponse;
     private mut has_rejection_writer: Boolean;
     private mut rejection_writer: Fn(HTTPRequest, HTTPRejection) => HTTPResponse;
 
@@ -5291,7 +5318,12 @@ share class HTTPRouter {
         this.route_methods = methods;
         this.middleware = middleware;
         this.steps_before = List();
-        this.steps_around = List();
+        inmut around: List<HTTPModuleStep> = List();
+        this.steps_around = around;
+        this.surround = (
+            request: HTTPRequest,
+            handler: Fn(HTTPRequest) => HTTPResponse,
+        ): HTTPResponse => HTTPRequest._run_steps(around, 0, request, handler);
         this.has_rejection_writer = false;
         this.rejection_writer = HTTPRejection._plain_answer();
     }
@@ -5500,12 +5532,11 @@ share class HTTPRouter {
         }
         mut selected: HTTPRouteHandler = this.routes[selected_index as UInt64];
         if this.has_rejection_writer { request._answer_rejections(this.rejection_writer); }
-        inmut info = selected.info();
+        request._enter_route(selected._info_source());
         if this.steps_before.length == 0 && this.steps_around.length == 0 {
-            request._enter_route(info, null);
             return selected.invoke(request, selected_values);
         }
-        request._enter_route(info, this.steps_around.length == 0 ? null : this.steps_around);
+        if this.steps_around.length > 0 { request._surround(this.surround); }
         return HTTPRequest._run_steps(
             this.steps_before,
             0,
