@@ -302,6 +302,31 @@ comes from:
 | `client_address` | `request.client_address()` | `String?`, or `String`, empty when it is not known |
 | `created` | A new object for each request | A shared class with a constructor without parameters |
 
+A class of a `created` parameter that implements `HTTPResponseEditor` of
+`std.http` takes part in the answer. The route calls its `edit_response` with the
+response that it made from what the handler returned, with the declared status and
+headers, and sends the one that it returns. For a `Void` handler that response is
+empty, so the object can return the one that the handler prepared:
+
+```zirk
+share class Reply implements HTTPResponseEditor {
+    private mut code: Int32?;
+
+    construct() { this.code = null; }
+
+    status(code: Int32): Void { this.code = code; }
+
+    edit_response(response: HTTPResponse): HTTPResponse {
+        inmut code = this.code;
+        if code != null { _ = response.set_status(code); }
+        return response;
+    }
+}
+```
+
+The steps of `"around"` see the changed response. It does not run when the
+handler returns an `HTTPResponse`, fails or is not called.
+
 A form sends only text. Its class has text, numbers, booleans, enums without
 values, and lists of them, and its decorators of `std.data` apply as in JSON. The
 text `5` is accepted for a number, `on` and `off` for a `Boolean`, and an empty

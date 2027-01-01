@@ -896,13 +896,17 @@ fn a_test_file_uses_a_body_class_and_an_error_of_the_language() {
 /// A class whose decorators of `std.data` say how it is read and written, and
 /// a parameter with one of its rules.
 const DATA: &str = r#"
-import { App, Body, Controlled, Controller, Get, Injectable, Module, Path, Wrap } from "./framework";
-import { HTTPHeaders, HTTPMethod, HTTPNext, HTTPRequest, HTTPResponse, HTTPRouteStep } from std.http;
+import { App, Body, Controlled, Controller, From, Get, Injectable, Module, Path, Wrap } from "./framework";
+import { HTTPHeaders, HTTPMethod, HTTPNext, HTTPRequest, HTTPResponse, HTTPResponseEditor, HTTPRouteStep } from std.http;
 import { transform } from std.data;
 import { Ignore, InputOnly, Name, OutputOnly, Strict, Trim } from std.data::transform;
 import { Email, Min, ValidationError } from std.data::validate;
 import { stdout } from std.io;
 
+share class Made implements HTTPResponseEditor {
+    construct() { }
+    edit_response(response: HTTPResponse): HTTPResponse { _ = response.set_status(201); return response; }
+}
 @Strict share class NewUser {
     @Trim name: String;
     @Name("e_mail") @Email email: String;
@@ -930,7 +934,7 @@ fn twice(@Min(2) id: Int32): Int32 { return id * 2; }
     }
     @Get("/own") own(): String throws ValidationError { return twice(1).to_string(); }
     @Get("/:id") one(@Path("id") @Min(2) id: Int32): String { return id.to_string(); }
-    @Wrap(Marker) @Get("/wrapped/:id") wrapped(@Path("id") @Min(2) id: Int32): String { return id.to_string(); }
+    @Wrap(Marker) @Get("/wrapped/:id") wrapped(@Path("id") @Min(2) id: Int32, @From("created", "", "required") made: Made): String { return id.to_string(); }
 }
 @Module([Users], [], [Marker], []) share class AppModule implements Controlled { construct() {} }
 
@@ -989,7 +993,7 @@ fn the_decorators_of_std_data_work_in_the_routes() {
         format!(
             "200 {user}\n400 Invalid JSON request body\n400 Invalid JSON request body\n200 [{user}]\n\
              200 {{\"name\":\"Ana\",\"e_mail\":\"a@b.cl\",\"id\":9}}\n\
-             200 3\n400 Invalid route parameter\n400 Invalid route parameter\naround /users/wrapped/2\n200 2\n500 Internal Server Error\n{user}\n"
+             200 3\n400 Invalid route parameter\n400 Invalid route parameter\naround /users/wrapped/2\n201 2\n500 Internal Server Error\n{user}\n"
         ),
         "{}",
         String::from_utf8_lossy(&output.stderr)
@@ -1000,7 +1004,7 @@ fn the_decorators_of_std_data_work_in_the_routes() {
 /// of the path.
 const ANSWERS: &str = r#"
 import { App, Controlled, Controller, From, Get, Header, Module, Path, Status } from "./framework";
-import { HTTPFormData, HTTPHeaders, HTTPMethod, HTTPRequest, HTTPResponse } from std.http;
+import { HTTPFormData, HTTPHeaders, HTTPMethod, HTTPRequest, HTTPResponse, HTTPResponseEditor } from std.http;
 import { Min } from std.data::validate;
 import { Name, Trim } from std.data::transform;
 import { stdout } from std.io;
@@ -1022,8 +1026,35 @@ share class Draft {
     with_code(code: Int32): Draft { this.code = code; return this; }
     text(value: String): HTTPResponse { return HTTPResponse.from_text(this.code, value); }
 }
+share class Shown { construct(public code: Int32) { } }
+// Changes the answer that the route creates, or gives another one.
+share class Reply implements HTTPResponseEditor {
+    private mut code: Int32?;
+    private mut sent: HTTPResponse?;
+    construct() { this.code = null; this.sent = null; }
+    status(code: Int32): Reply { this.code = code; return this; }
+    send(value: String): Void { this.sent = HTTPResponse.from_text(this.code ?? 200, value); }
+    edit_response(response: HTTPResponse): HTTPResponse {
+        inmut sent = this.sent;
+        if sent != null { return sent; }
+        inmut code = this.code;
+        if code != null { match response.set_status(code) { Ok(_) => { } Error(_) => { _ = response.set_header("X-Two", "refused"); } } }
+        _ = response.set_header("x-one", "edited");
+        return response;
+    }
+}
 
 @Controller("/a") share class Answers implements Controlled {
+    @Header("X-One", "declared") @Get("/edited/:code") edited(@Path("code") @Min(100) code: Int32, @From("created", "", "required") reply: Reply): Shown {
+        reply.status(code);
+        return Shown(code);
+    }
+    @Get("/sent") sent(@From("created", "", "required") reply: Reply): Void { reply.status(202).send("sent"); }
+    @Get("/nothing") nothing(@From("created", "", "required") reply: Reply): Void { }
+    @Get("/whole") whole(@From("created", "", "required") reply: Reply): HTTPResponse {
+        reply.status(202);
+        return HTTPResponse.from_text(203, "whole");
+    }
     construct() {}
     @Status(201) @Header("X-One", "1") @Header("X-Two", "two words") @Get("/text") text(): String { return "made"; }
     @Status(202) @Header("Content-Type", "application/problem+json") @Get("/list") list(): List<Order> { return []; }
@@ -1079,6 +1110,12 @@ fn main(): Void {
         show(app, "/a/address");
         show(app, "/a/address", "", "text/plain", "10.0.0.9");
         show(app, "/a/draft");
+        show(app, "/a/edited/201");
+        show(app, "/a/edited/204");
+        show(app, "/a/edited/7");
+        show(app, "/a/sent");
+        show(app, "/a/nothing");
+        show(app, "/a/whole");
         show(app, "/a/form", "name=+Ana+&amount=5&e_mail=a%40b.cl&gift=on&price=2.5&color=Blue&tags=x&tags=y&sizes=1&sizes=2");
         show(app, "/a/form", "name=Ana&amount=5&price=");
         show(app, "/a/form", "name=Ana&amount=0");
@@ -1111,6 +1148,12 @@ fn a_route_declares_its_status_its_headers_and_other_parameters() {
             "200 (text/plain; charset=utf-8) [] true\n",
             "200 (text/plain; charset=utf-8) [10.0.0.9] false\n",
             "206 (text/plain; charset=utf-8) draft\n",
+            "201 (application/json) (edited) {\"code\":201}\n",
+            "200 (application/json) (edited) (refused) {\"code\":204}\n",
+            "422 (text/plain; charset=utf-8) /a/edited/7|path|code|Invalid route parameter| Min must be at least 100\n",
+            "202 (text/plain; charset=utf-8) sent\n",
+            "204 (edited) \n",
+            "203 (text/plain; charset=utf-8) whole\n",
             r#"200 (application/json) {"name":"Ana","amount":5,"e_mail":"a@b.cl","gift":true,"price":2.5,"color":"Blue","tags":["x","y"],"sizes":[1,2]}"#,
             "\n",
             r#"200 (application/json) {"name":"Ana","amount":5,"e_mail":null,"gift":false,"price":null,"color":"Red","tags":[],"sizes":[]}"#,

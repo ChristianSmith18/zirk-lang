@@ -510,15 +510,20 @@ impl Success {
 
 impl Answer {
     /// The statements that call the handler and hand over the response:
-    /// `target` is `return` or `response =`.
-    fn statement(&self, success: &Success, target: &str, call: &str) -> String {
+    /// `target` is `return` or `response =`, and each of `editors` can change
+    /// the response that the route creates.
+    fn statement(&self, success: &Success, editors: &[Editor], target: &str, call: &str) -> String {
         let value = "_zirk_route_value";
         let status = success.status.unwrap_or(match self {
             Self::Empty => 204,
             _ => 200,
         });
         let target = |response: &str| {
-            let response = success.with_headers(response, *self != Self::Response);
+            let creates = *self != Self::Response;
+            let mut response = success.with_headers(response, creates);
+            for editor in editors.iter().filter(|_| creates) {
+                response = format!("{}.edit_response({response})", editor.name);
+            }
             format!("{target} {response};")
         };
         // The codec that writes `item`, when the class has one.
@@ -593,6 +598,7 @@ struct ResolvedRoute<'a> {
     rules: Option<String>,
     prelude: Vec<String>,
     arguments: Vec<String>,
+    editors: Vec<Editor>,
     answer: Answer,
     success: Success,
     errors: Vec<ErrorMapping>,
@@ -604,6 +610,12 @@ struct ResolvedRoute<'a> {
     around: Vec<ResolvedStep>,
     /// Where the name of the class that declares the route is written.
     controller: Option<Span>,
+}
+
+/// An object created for the request that implements `HTTPResponseEditor`.
+struct Editor {
+    name: String,
+    create: String,
 }
 
 /// How a route answers when a parameter does not follow its rule.
@@ -625,7 +637,18 @@ impl Rejects {
 
 impl ResolvedRoute<'_> {
     fn statement(&self, target: &str, call: &str) -> String {
-        self.answer.statement(&self.success, target, call)
+        format!(
+            "{}{}",
+            self.create_editors(),
+            self.answer
+                .statement(&self.success, &self.editors, target, call)
+        )
+    }
+
+    fn create_editors(&self) -> String {
+        (self.editors.iter())
+            .map(|editor| format!("inmut {} = {}; ", editor.name, editor.create))
+            .collect()
     }
 
     fn has_steps(&self) -> bool {
@@ -1518,6 +1541,7 @@ fn resolve_route<'a>(
     bindings.sort_by_key(|binding| binding.position);
     let mut prelude = Vec::new();
     let mut arguments = Vec::with_capacity(handler.params.len());
+    let mut editors = Vec::new();
     for (position, parameter) in handler.params.iter().enumerate() {
         let mut at_position = bindings
             .iter()
@@ -1559,7 +1583,18 @@ fn resolve_route<'a>(
                     .unwrap_or_else(|| record.target_source.clone()),
             })
         })?;
-        arguments.push(value);
+        if binding.binding == RouteParameterBinding::Created
+            && class_implements(context, &binding.type_name, "HTTPResponseEditor")
+        {
+            let name = route_argument(index, binding);
+            arguments.push(name.clone());
+            editors.push(Editor {
+                name,
+                create: value,
+            });
+        } else {
+            arguments.push(value);
+        }
     }
 
     let rejects = reject_parameters(context, &thrown, &bindings, &mut imports);
@@ -1583,6 +1618,7 @@ fn resolve_route<'a>(
         rejects,
         prelude,
         arguments,
+        editors,
         answer,
         success,
         errors,
@@ -1651,7 +1687,8 @@ fn complete_error_mappings(
 ) -> Result<bool, ArgumentFailure> {
     let checked = context.checked;
     for error in thrown {
-        if !errors.iter().any(|mapping| mapping.type_name == *error) && is_responder(context, error)
+        if !errors.iter().any(|mapping| mapping.type_name == *error)
+            && class_implements(context, error, "HTTPResponder")
         {
             errors.push(ErrorMapping {
                 type_name: error.clone(),
@@ -2082,14 +2119,14 @@ fn resolve_error_mappings(
     Ok(mappings)
 }
 
-/// Whether a class implements `HTTPResponder` of `std.http`.
-fn is_responder(context: &RouteContext<'_>, type_name: &str) -> bool {
+/// Whether the class `type_name` implements a contract of `std.http`.
+fn class_implements(context: &RouteContext<'_>, type_name: &str, contract: &str) -> bool {
     let class = context
         .checked
         .classes
         .iter()
         .find(|class| class.name == type_name);
-    class.is_some_and(|class| implements_http_contract(context, class, "HTTPResponder"))
+    class.is_some_and(|class| implements_http_contract(context, class, contract))
 }
 
 /// Whether a class implements a contract of `std.http`, directly or through
@@ -2193,7 +2230,7 @@ fn resolve_argument(
         ));
     }
     let may_be_absent = binding.type_name.ends_with('?') || binding.has_default;
-    let parameter = format!("_zirk_route_{route_index}_arg_{}", binding.position);
+    let parameter = route_argument(route_index, binding);
     match binding.binding {
         RouteParameterBinding::Dependency | RouteParameterBinding::Path if may_be_absent => Err((
             "is optional or has a default value, and its source always has one".to_owned(),
@@ -2508,6 +2545,11 @@ fn push_json_class(
         "mut {parameter}: {type_name}; try {{ {parameter} = {decode}; }} catch JsonConversionError(failed) {{ return {with_issues}; }} catch Throwable(_) {{ return {rejection}; }}"
     ));
     Ok(())
+}
+
+/// The variable that holds the value of a parameter of a route.
+fn route_argument(route_index: usize, binding: &PortableRouteParameterBinding) -> String {
+    format!("_zirk_route_{route_index}_arg_{}", binding.position)
 }
 
 /// A new object of a class that needs nothing to be created.
@@ -3004,7 +3046,8 @@ fn check_rules(route: &ResolvedRoute<'_>) -> String {
         return String::new();
     };
     format!(
-        "mut refused: HTTPResponse? = null; try {{ try {{ {rules}({}); }} {} }} catch Throwable(_) {{ refused = {INTERNAL_ERROR}; }} if refused != null {{ return refused; }} ",
+        "mut refused: HTTPResponse? = null; try {{ try {{ {}{rules}({}); }} {} }} catch Throwable(_) {{ refused = {INTERNAL_ERROR}; }} if refused != null {{ return refused; }} ",
+        route.create_editors(),
         route.arguments.join(", "),
         rejects.clause("refused")
     )
