@@ -829,6 +829,7 @@ fn append_module_routes(
             "HTTPModule",
             "HTTPModuleEvent",
             "HTTPModuleEventKind",
+            "HTTPModuleObject",
             "HTTPModuleStart",
             "HTTPModuleStep",
             "HTTPNext",
@@ -853,9 +854,10 @@ fn append_module_routes(
             steps.extend(step.map(|step| format!("steps.add({step}); ")));
         }
         branches.push_str(&format!(
-            "if module == {} {{ {}mut routes: List<HTTPRouteHandler> = List(); {registrations}mut steps: List<HTTPModuleStep> = List(); {steps}return HTTPModule.of({}, routes, steps); }} ",
+            "if module == {} {{ {}mut routes: List<HTTPRouteHandler> = List(); {registrations}mut steps: List<HTTPModuleStep> = List(); {steps}mut services: List<HTTPModuleObject> = List(); {}return HTTPModule.of({}, routes, steps, services); }} ",
             module.class.name,
             start_module(context, &modules, module),
+            module_objects(context, &modules, module, imports),
             zirk_string_literal(zirk_ast::declared_name(&module.class.name))
         ));
     }
@@ -951,6 +953,44 @@ fn start_module(context: &RouteContext<'_>, modules: &[Module<'_>], root: &Modul
     format!(
         "mut modules: List<HTTPModuleEvent> = List(); {announced}mut objects: List<HTTPModuleEvent> = List(); mut before: List<UInt64> = List(); {created}mut start: HTTPModuleStart = HTTPModuleStart.of(observer, modules, objects, before); {create}start.finish(); "
     )
+}
+
+/// The statements that list the objects of a module and of every module it
+/// imports, each with its class.
+fn module_objects(
+    context: &RouteContext<'_>,
+    modules: &[Module<'_>],
+    root: &Module<'_>,
+    imports: &mut BTreeSet<String>,
+) -> String {
+    if context.application.is_none() {
+        return String::new();
+    }
+    let reached = import_order(modules, root);
+    let controllers = reachable_controllers(modules, root);
+    context
+        .steps
+        .iter()
+        .filter(|step| step.scope == ProviderScope::Application)
+        .filter_map(|step| {
+            let id = step.implementation.stable_id();
+            let name = context.value_types.get(id)?;
+            let class = context
+                .checked
+                .classes
+                .iter()
+                .find(|class| class.name == *name && class.shared)?;
+            let belongs = controllers.contains(&class.span)
+                || modules
+                    .iter()
+                    .any(|module| reached.contains(&module.class.span) && module.has(step));
+            let index = context.indices.get(id).filter(|_| belongs)?;
+            imports.insert(class_import(context, class)?);
+            Some(format!(
+                "services.add(HTTPModuleObject.create({name}, application.provider_{index}())); "
+            ))
+        })
+        .collect()
 }
 
 /// A module and every module it imports, once each, after the ones it imports.

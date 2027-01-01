@@ -28298,6 +28298,23 @@ impl<'a> Checker<'a> {
             self.require_unsafe(expr.span, "`.cast<U>()`");
         }
 
+        // The library finds an object by its class, and returns it as such.
+        if actual == Type::of(Base::Object)
+            && matches!(target.base, Base::Param(_))
+            && !target.nullable
+            && self
+                .sources
+                .file(expr.span.file)
+                .identity()
+                .is_some_and(|identity| identity.package.starts_with("std."))
+        {
+            return if expr.optional {
+                target.as_nullable()
+            } else {
+                target
+            };
+        }
+
         if !self.casts_are_related(actual, target) {
             let a = self.name(actual);
             let t = self.name(target);
