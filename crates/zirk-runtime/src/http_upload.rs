@@ -21,7 +21,7 @@ use zirk_runtime_core::http_router::HttpRouteTable;
 use zirk_runtime_core::http_values::{Headers, HttpMethod, HttpRequestValues, PendingBody};
 
 use crate::filesystem::UploadFolder;
-use crate::http_body_memory::BodyRoom;
+use crate::http_body_memory::{BodyRoom, FREE_BYTES};
 use crate::http_limits::ServerLimits;
 use crate::http_upload_disk::StoredFile;
 
@@ -609,6 +609,12 @@ impl PendingUpload {
                     .grow_up_to(reading.whole, reading.in_memory)
                     .await
                     .map_err(|_| UploadError::Overloaded)?;
+                if whole.capacity() < whole.len() + bytes.len() && whole.len() > FREE_BYTES {
+                    // The room is taken, so it grows once: each time would copy it
+                    // with both copies in memory.
+                    let left = reading.in_memory.max(reading.whole) - reading.whole;
+                    whole.reserve_exact((left + bytes.len()).min(most - whole.len()));
+                }
                 whole.extend_from_slice(&bytes);
             }
         })
