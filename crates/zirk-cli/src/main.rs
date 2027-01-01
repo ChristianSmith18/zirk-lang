@@ -1168,18 +1168,43 @@ fn compile(args: &[String], action: Action) -> i32 {
                 );
             }
         };
-        if let Some(target) = selected
+        let others = selected
             .iter()
-            .find(|target| target.as_str() != host_target)
+            .filter(|target| target.as_str() != host_target)
+            .collect::<Vec<_>>();
+        if let Some(target) = others
+            .iter()
+            .find(|target| !["x86_64-linux", "aarch64-linux"].contains(&target.as_str()))
         {
             return fail(
                 codes::NOT_IMPLEMENTED,
                 &format!("native linking for `{target}` is not available in this installation"),
-                "the compiler can emit objects for this target, but a matching Zirk runtime archive and linker sysroot are not configured",
-                Some(
-                    "build for the host target or install the matching cross-compilation toolchain and runtime",
-                ),
+                "from another system, programs can be built for `x86_64-linux` and `aarch64-linux`",
+                Some("build on that system, with `zirk build`"),
             );
+        }
+        if debug_info && !others.is_empty() {
+            return fail(
+                codes::NOT_IMPLEMENTED,
+                "`--debug-info` is only for the system of the compiler",
+                "a program for another system cannot be debugged here",
+                Some("remove `--debug-info` or `--target`"),
+            );
+        }
+        for target in &others {
+            let target = zirk_codegen_llvm::target_by_name(target).expect("a selected target");
+            let output_dir = PathBuf::from(OUTPUT_DIR).join(target.name);
+            let compilation = driver::compile_for_target(&path, &output_dir, optimization, target);
+            if !compilation.sink.is_empty() {
+                eprint!("{}", frontend::render(&compilation.sink, json, color));
+            }
+            let Some(executable) = compilation.executable else {
+                return 1;
+            };
+            println!("{}", executable.display());
+        }
+        if others.len() == selected.len() {
+            return 0;
         }
     }
 

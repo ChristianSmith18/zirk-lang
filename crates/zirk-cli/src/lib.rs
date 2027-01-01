@@ -21,6 +21,8 @@ pub mod build_record;
 pub mod bundled;
 pub mod codes;
 mod contract_providers;
+#[cfg(feature = "backend")]
+mod cross;
 pub mod dependencies;
 pub mod doc;
 pub mod format;

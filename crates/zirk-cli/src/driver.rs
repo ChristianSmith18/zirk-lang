@@ -13,7 +13,7 @@ use std::process::Command;
 use std::process::ExitStatus;
 pub use zirk_codegen_llvm::CodegenOptimizationLevel;
 use zirk_codegen_llvm::{
-    compile_to_object, compile_to_object_with_debug_info, compile_to_object_with_optimization,
+    ZirkTarget, compile_to_object_for_target, compile_to_object_with_debug_info, host_triple,
 };
 use zirk_diagnostics::{Diagnostic, DiagnosticSink};
 
@@ -108,6 +108,8 @@ enum Product {
     Debuggable,
     /// Objects for a running process to load.
     Objects,
+    /// An executable for another system.
+    For(&'static ZirkTarget),
 }
 
 impl Compilation {
@@ -152,6 +154,17 @@ pub fn compile_with_optimization(
         Product::Executable,
         &|_, _| {},
     )
+}
+
+/// Compiles a source file into an executable for a system that is not this one.
+pub fn compile_for_target(
+    path: &Path,
+    output_dir: &Path,
+    optimization: CodegenOptimizationLevel,
+    target: &'static ZirkTarget,
+) -> Compilation {
+    let product = Product::For(target);
+    compile_internal(path, output_dir, optimization, product, &|_, _| {})
 }
 
 /// Builds one program many times, as it changes.
@@ -318,6 +331,16 @@ fn finish(
     mut sink: DiagnosticSink,
 ) -> Compilation {
     let debug_info = product == Product::Debuggable;
+    let (triple, pieces) = match product {
+        Product::For(target) => match crate::cross::pieces(target) {
+            Ok(pieces) => (target.triple.to_owned(), Some(pieces)),
+            Err(diagnostic) => {
+                sink.emit(*diagnostic);
+                return Compilation::failed(sink);
+            }
+        },
+        _ => (host_triple(), None),
+    };
     let crate::frontend::FrontendResult {
         program,
         checked,
@@ -511,7 +534,10 @@ fn finish(
     }
 
     let object = output_dir.join(format!("{stem}{}", object_extension()));
-    let executable = output_dir.join(exe_name(&stem));
+    let executable = match product {
+        Product::For(_) => output_dir.join(&stem),
+        _ => output_dir.join(exe_name(&stem)),
+    };
 
     let mut link_objects = vec![object.clone()];
     let mut loaded_objects = Vec::new();
@@ -546,10 +572,8 @@ fn finish(
                 .map(|function| (stem.clone(), function.name.clone()))
                 .collect();
         })
-    } else if optimization == CodegenOptimizationLevel::None {
-        compile_to_object(&ir, &stem, &object)
     } else {
-        compile_to_object_with_optimization(&ir, &stem, &object, optimization)
+        compile_to_object_for_target(&ir, &stem, &triple, &object, optimization)
     };
     if let Err(diagnostic) = emission {
         sink.emit(*diagnostic);
@@ -570,12 +594,11 @@ fn finish(
                     let summary = code.modules[name].summary().clone();
                     loaded_code.modules.insert(name.clone(), summary);
                 })
-        } else if optimization == CodegenOptimizationLevel::None {
-            compile_to_object(&package.module, &package.object_stem, &package_object)
         } else {
-            compile_to_object_with_optimization(
+            compile_to_object_for_target(
                 &package.module,
                 &package.object_stem,
+                &triple,
                 &package_object,
                 optimization,
             )
@@ -596,7 +619,11 @@ fn finish(
             code: loaded_code,
         };
     }
-    if let Err(diagnostic) = link(&link_objects, &executable, debug_info) {
+    let linked = match &pieces {
+        Some(pieces) => pieces.link(&link_objects, &executable),
+        None => link(&link_objects, &executable, debug_info),
+    };
+    if let Err(diagnostic) = linked {
         sink.emit(*diagnostic);
         return Compilation::failed(sink);
     }
