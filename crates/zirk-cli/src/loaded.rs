@@ -8,6 +8,7 @@
 //! Permissions are the runtime's, as in an executable: it asks the same
 //! questions and reads the same approvals.
 
+use std::os::fd::RawFd;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, SystemTime};
@@ -101,8 +102,13 @@ fn remove_unused(directory: &Path) {
 }
 
 /// The arguments that make this compiler run `objects`.
-pub(crate) fn arguments(library: &Path, objects: &[Object]) -> std::io::Result<Vec<String>> {
-    let mut arguments = vec![SUBCOMMAND.to_owned(), utf8(library)?];
+/// It takes its changes from the descriptor `changes`.
+pub(crate) fn arguments(
+    library: &Path,
+    changes: RawFd,
+    objects: &[Object],
+) -> std::io::Result<Vec<String>> {
+    let mut arguments = vec![SUBCOMMAND.to_owned(), utf8(library)?, changes.to_string()];
     for object in objects {
         arguments.push(utf8(&object.path)?);
         arguments.push(object.digest.clone());
@@ -129,24 +135,37 @@ pub fn run(arguments: &[String]) -> i32 {
 }
 
 fn load(arguments: &[String]) -> Result<i32, String> {
-    let (library, objects) = arguments.split_first().ok_or("nothing to load")?;
+    let [library, changes, objects @ ..] = arguments else {
+        return Err("nothing to load".into());
+    };
+    let changes = changes.parse().map_err(|_| "no changes to take")?;
     let mut contents = Vec::new();
     for object in objects.chunks(2) {
         let [path, expected] = object else {
             return Err("an object has no digest".into());
         };
-        let bytes = std::fs::read(path).map_err(|error| format!("`{path}`: {error}"))?;
-        if digest(&bytes) != *expected {
-            return Err(format!("`{path}` changed after it was built"));
-        }
-        contents.push(bytes);
+        contents.push(read_object(path, expected)?);
     }
     restore_defaults();
     end_with_parent();
     // SAFETY: the library is the one `runtime_library` linked and verified, in
     // a directory only this user can write, and the objects are the ones the
     // compiler that started this process made, by their digest.
-    unsafe { zirk_codegen_llvm::loading::load_and_run(Path::new(library), &contents) }
+    let program = unsafe { zirk_codegen_llvm::loading::load(Path::new(library), &contents)? };
+    // Its code runs until the process ends.
+    let program = Box::leak(Box::new(program));
+    // SAFETY: this process was started with the descriptor for this.
+    unsafe { crate::replace::take_changes(program, changes) };
+    Ok(program.run())
+}
+
+/// The object at `path`, if it is the one with that digest.
+pub(crate) fn read_object(path: &str, expected: &str) -> Result<Vec<u8>, String> {
+    let bytes = std::fs::read(path).map_err(|error| format!("`{path}`: {error}"))?;
+    if digest(&bytes) != *expected {
+        return Err(format!("`{path}` changed after it was built"));
+    }
+    Ok(bytes)
 }
 
 /// Undoes what the start of this process set up for the compiler, so that the

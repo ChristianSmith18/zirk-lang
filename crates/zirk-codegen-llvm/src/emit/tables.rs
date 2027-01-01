@@ -26,9 +26,21 @@ pub(crate) struct Share<'a> {
     pub(crate) places: &'a HashMap<&'a str, usize>,
     /// The functions it defines.
     pub(crate) functions: &'a [usize],
+    /// What each of them says, when they have [`crate::doors`].
+    pub(crate) doors: Option<&'a [crate::scan::Hash]>,
     /// In the share that defines what is not a function: the classes whose
     /// descriptors it writes. It also has the entry of the program.
     pub(crate) shared: Option<&'a [u32]>,
+}
+
+/// The symbol of a function of `module` in its shares.
+pub(crate) fn symbol(module: &str, function: &str) -> String {
+    if zirk_ir::is_native_raiser(function) {
+        // Its name holds ids of this module only.
+        format!("{module}..{FUNCTION_PREFIX}{function}")
+    } else {
+        format!("{FUNCTION_PREFIX}{function}")
+    }
 }
 
 fn type_name(share: &Share<'_>, id: u32) -> String {
@@ -154,13 +166,9 @@ impl<'ctx, 'a> Tables<'ctx, 'a> {
         );
         if zirk_ir::is_native_raiser(&function.name) {
             keep_out_of_line(self.context, declared);
-            // Its name holds ids of this module only.
             let value = declared.as_global_value();
             match self.share {
-                Some(share) => {
-                    let own = value.get_name().to_string_lossy().into_owned();
-                    value.set_name(&format!("{}..{own}", share.name));
-                }
+                Some(share) => value.set_name(&symbol(share.name, &function.name)),
                 None => value.set_linkage(Linkage::Internal),
             }
         }
