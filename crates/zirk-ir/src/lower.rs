@@ -1783,6 +1783,11 @@ fn lower_everything(
             return_type: IrType::Boolean,
         },
         ExternFn {
+            name: "zirk_rt_zoned_datetime_to_string".to_string(),
+            params: vec![IrType::String],
+            return_type: IrType::String,
+        },
+        ExternFn {
             name: "zirk_rt_zoned_datetime_abbreviation".to_string(),
             params: vec![IrType::String],
             return_type: IrType::String,
@@ -39121,7 +39126,9 @@ impl<'a> FunctionLowering<'a> {
                 )),
                 _ => None,
             },
-            Base::TimeZone if member == "canonical_identifier" => Some(receiver),
+            Base::TimeZone if member == "canonical_identifier" => {
+                Some(self.copy_text(receiver, span))
+            }
             Base::ClassRef(_) if matches!(member, "name" | "package_name") => {
                 let part = self.lower_class_identity_part(receiver, false, span);
                 if member == "name" {
@@ -42603,7 +42610,8 @@ impl<'a> FunctionLowering<'a> {
 
     /// Finds a field projection rooted in a compiler-owned Mutex borrow and
     /// returns the root view slot, the already-resolved inline field path,
-    /// and the type at the end of that path.
+    /// and the type at the end of that path. An object is not inline: its
+    /// fields are read through the reference that the payload holds.
     fn borrowed_view_field_path(&self, expr: &ast::Expr) -> Option<(SlotId, Vec<u32>, IrType)> {
         match expr {
             ast::Expr::Path(path) => {
@@ -42611,18 +42619,15 @@ impl<'a> FunctionLowering<'a> {
                 let IrType::BorrowedView { mutex_type, .. } = self.slot_type(slot) else {
                     return None;
                 };
-                Some((
-                    slot,
-                    Vec::new(),
-                    self.module.mutex_types[mutex_type as usize],
-                ))
+                let payload = self.module.mutex_types[mutex_type as usize];
+                (!matches!(payload, IrType::Object(_))).then_some((slot, Vec::new(), payload))
             }
             ast::Expr::Field(field) => {
                 let (slot, mut path, object_ty) = self.borrowed_view_field_path(&field.object)?;
                 let (index, field_ty) =
                     self.field_position_for_ir_type(object_ty, &field.name.name)?;
                 path.push(index);
-                Some((slot, path, field_ty))
+                (!matches!(field_ty, IrType::Object(_))).then_some((slot, path, field_ty))
             }
             _ => None,
         }
@@ -44100,6 +44105,16 @@ impl<'a> FunctionLowering<'a> {
             zirk_sema::Base::Period => self.emit(
                 InstKind::Call {
                     callee: "zirk_rt_period_to_string".to_string(),
+                    args: vec![operand],
+                },
+                IrType::String,
+                span,
+            ),
+            // Its name, which the value itself also holds.
+            zirk_sema::Base::TimeZone => self.copy_text(operand, span),
+            zirk_sema::Base::ZonedDateTime => self.emit(
+                InstKind::Call {
+                    callee: "zirk_rt_zoned_datetime_to_string".to_string(),
                     args: vec![operand],
                 },
                 IrType::String,

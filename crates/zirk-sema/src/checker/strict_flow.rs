@@ -162,6 +162,15 @@ enum Key {
     Implicit(Span, u8),
 }
 
+/// What a lock's guarded view allows.
+#[derive(Clone)]
+enum View {
+    /// `with` and `write`: the synchronized way to write.
+    Write,
+    /// `RwLock.read`, whose closure shares the value with other readers.
+    Read(Arc<str>),
+}
+
 /// Code on other threads that reads a value.
 #[derive(Clone)]
 struct Reader {
@@ -241,8 +250,13 @@ struct Node {
     parent: usize,
     inner: Option<usize>,
     written: Option<Written>,
+    /// Written through a lock's guarded view.
+    guarded_write: Option<Written>,
     /// The `inmut::strict` holder of the value, by name.
     frozen: Option<Arc<str>>,
+    /// The `inmut::strict` lock that protects the value, by name. Only the
+    /// lock's guarded view may write it.
+    sealed: Option<Arc<str>>,
     /// A thread or region reads it.
     read_on_thread: Option<Reader>,
     /// A task can reach it.
@@ -308,6 +322,7 @@ impl Graph {
         let inner = self.fresh();
         self.nodes[inner].inner = Some(inner);
         self.nodes[inner].frozen = self.nodes[id].frozen.clone();
+        self.nodes[inner].sealed = self.nodes[id].sealed.clone();
         self.nodes[inner].read_on_thread = self.nodes[id].read_on_thread.clone();
         self.nodes[inner].in_task = self.nodes[id].in_task;
         self.nodes[inner].routes = self.nodes[id].routes.clone();
@@ -324,7 +339,9 @@ impl Graph {
             }
             self.changed = true;
             let written = self.nodes[right].written.take();
+            let guarded_write = self.nodes[right].guarded_write.take();
             let frozen = self.nodes[right].frozen.take();
+            let sealed = self.nodes[right].sealed.take();
             let inner = self.nodes[right].inner.take();
             let reader = self.nodes[right].read_on_thread.take();
             let task_written = self.nodes[right].task_written.take();
@@ -348,8 +365,16 @@ impl Graph {
             {
                 self.nodes[left].written = Some(new);
             }
+            if let Some(new) = guarded_write
+                && self.improves(&new, self.nodes[left].guarded_write.as_ref())
+            {
+                self.nodes[left].guarded_write = Some(new);
+            }
             if self.nodes[left].frozen.is_none() {
                 self.nodes[left].frozen = frozen;
+            }
+            if self.nodes[left].sealed.is_none() {
+                self.nodes[left].sealed = sealed;
             }
             match (self.nodes[left].inner, inner) {
                 (Some(a), Some(b)) => pending.push((a, b)),
@@ -359,14 +384,36 @@ impl Graph {
         }
     }
 
-    fn write(&mut self, id: usize, at: Span, how: impl FnOnce() -> String) {
+    /// `guarded` says the write goes through a lock's view.
+    fn write(&mut self, id: usize, at: Span, guarded: bool, how: impl FnOnce() -> String) {
         let id = self.find(id);
-        let replaces = self.nodes[id].written.as_ref().is_none_or(|old| {
+        let node = &mut self.nodes[id];
+        let written = if guarded {
+            &mut node.guarded_write
+        } else {
+            &mut node.written
+        };
+        let replaces = written.as_ref().is_none_or(|old| {
             self.library.contains(&old.at.file) && !self.library.contains(&at.file)
         });
         if replaces {
-            self.nodes[id].written = Some(Written { at, how: how() });
+            *written = Some(Written { at, how: how() });
             self.changed = true;
+        }
+    }
+
+    /// Marks what the lock `id` protects.
+    fn seal(&mut self, id: usize, holder: &Arc<str>) {
+        let payload = self.inner(id);
+        self.seal_value(payload, holder);
+    }
+
+    fn seal_value(&mut self, id: usize, holder: &Arc<str>) {
+        for id in [self.find(id), self.inner(id)] {
+            if self.nodes[id].sealed.is_none() {
+                self.nodes[id].sealed = Some(holder.clone());
+                self.changed = true;
+            }
         }
     }
 
@@ -444,6 +491,16 @@ impl Graph {
         let id = self.find(id);
         self.nodes[id].written.clone()
     }
+
+    fn guarded_write(&mut self, id: usize) -> Option<Written> {
+        let id = self.find(id);
+        self.nodes[id].guarded_write.clone()
+    }
+
+    fn sealed(&mut self, id: usize) -> Option<Arc<str>> {
+        let id = self.find(id);
+        self.nodes[id].sealed.clone()
+    }
 }
 
 enum ClassRef<'p, 'l> {
@@ -520,9 +577,10 @@ struct Walk<'a, 'p> {
     unsafe_depth: usize,
     /// What this round of the walk saw, for the rule on captures.
     flow: Flow,
-    /// Values that are a lock's guarded view: writing through them is the
-    /// synchronized way to write.
-    guarded: HashSet<usize>,
+    /// Values that are a lock's guarded view, and what it allows.
+    guarded: HashMap<usize, View>,
+    /// Writes through a view that only reads, with the name of the view.
+    read_only_writes: Vec<(Written, Arc<str>)>,
     /// A thread reads what a function value that a task may run receives, so
     /// what a call to an unknown function gives it may be read by a thread.
     thread_in_function_value: Option<Reader>,
@@ -696,7 +754,13 @@ impl<'a, 'p> Walk<'a, 'p> {
     /// Records a write, both on the value and in the body that makes it.
     fn write(&mut self, id: usize, at: Span, how: impl FnOnce() -> String) {
         let how = how();
-        if !self.guarded.contains(&id) {
+        let view = self.guarded.get(&id).cloned();
+        let guarded = view.is_some();
+        if let Some(View::Read(name)) = view {
+            let how = how.clone();
+            self.read_only_writes.push((Written { at, how }, name));
+        }
+        if !guarded {
             let written = Written {
                 at,
                 how: how.clone(),
@@ -707,25 +771,25 @@ impl<'a, 'p> Walk<'a, 'p> {
                 .or_default()
                 .push((id, written));
         }
-        self.graph.write(id, at, || how);
+        self.graph.write(id, at, guarded, || how);
     }
 
     /// What is reached through a guarded value is guarded too.
     fn through(&mut self, from: Option<usize>, to: usize) {
-        if from.is_some_and(|from| self.guarded.contains(&from)) {
-            self.guarded.insert(to);
+        if let Some(view) = from.and_then(|from| self.guarded.get(&from)).cloned() {
+            self.guarded.insert(to, view);
         }
     }
 
     /// The node of what is reached through `object`, at `at`.
     fn part(&mut self, object: usize, at: Span) -> usize {
         let inner = self.graph.inner(object);
-        if !self.guarded.contains(&object) {
+        let Some(view) = self.guarded.get(&object).cloned() else {
             return inner;
-        }
+        };
         let part = self.temp(at);
         self.graph.unify(part, inner);
-        self.guarded.insert(part);
+        self.guarded.insert(part, view);
         part
     }
 
@@ -771,10 +835,16 @@ impl<'a, 'p> Walk<'a, 'p> {
             .push(node);
     }
 
-    fn hold_strict(&mut self, name: &str, at: Span, node: usize) {
+    fn hold_strict(&mut self, name: &str, at: Span, node: usize, ty: Option<Type>) {
         self.strict = true;
         self.held_at.entry(name.to_owned()).or_insert(at);
-        self.graph.freeze(node, &Arc::from(name));
+        let holder = Arc::from(name);
+        // What a lock protects changes through its guarded view.
+        if ty.is_some_and(|ty| matches!(ty.base, Base::Mutex(_))) {
+            self.graph.seal(node, &holder);
+        } else {
+            self.graph.freeze(node, &holder);
+        }
     }
 
     fn bind(&mut self, mutability: Mutability, name: &Ident, init: Option<&Expr>) {
@@ -799,7 +869,8 @@ impl<'a, 'p> Walk<'a, 'p> {
             local.lambda = lambda;
         }
         if mutability == Mutability::Strict && !plain {
-            self.hold_strict(&name.name, name.span, node);
+            let ty = init.and_then(|init| self.ty(init));
+            self.hold_strict(&name.name, name.span, node, ty);
         }
     }
 
@@ -854,6 +925,10 @@ impl<'a, 'p> Walk<'a, 'p> {
 
     /// The class that declares a field, and its declaration.
     fn field_mutability(&self, object: &Expr, name: &str) -> Option<Mutability> {
+        self.field_info(object, name).map(|field| field.0)
+    }
+
+    fn field_info(&self, object: &Expr, name: &str) -> Option<(Mutability, Type)> {
         let ty = self.ty(object).or_else(|| match object {
             Expr::This(_) => self.class.map(|id| Type::of(Base::Class(id))),
             _ => None,
@@ -861,7 +936,7 @@ impl<'a, 'p> Walk<'a, 'p> {
         let id = self.class_of(ty)?;
         self.checker.classes[id as usize]
             .field(name)
-            .map(|field| field.mutability)
+            .map(|field| (field.mutability, field.ty))
     }
 
     fn class_of(&self, ty: Type) -> Option<u32> {
@@ -887,11 +962,11 @@ impl<'a, 'p> Walk<'a, 'p> {
                     });
                     self.keep(object, value);
                 }
-                if self.field_mutability(&field.object, &field.name.name)
-                    == Some(Mutability::Strict)
+                if let Some((Mutability::Strict, ty)) =
+                    self.field_info(&field.object, &field.name.name)
                     && let Some(value) = value
                 {
-                    self.hold_strict(&field.name.name, field.name.span, value);
+                    self.hold_strict(&field.name.name, field.name.span, value, Some(ty));
                 }
             }
             AssignTarget::Index(index) => {
@@ -961,7 +1036,7 @@ impl<'a, 'p> Walk<'a, 'p> {
                     if s.mutability == Mutability::Strict
                         && let Some(value) = value
                     {
-                        self.hold_strict("this destructuring", s.span, value);
+                        self.hold_strict("this destructuring", s.span, value, None);
                     }
                 }
             },
@@ -1154,11 +1229,13 @@ impl<'a, 'p> Walk<'a, 'p> {
     fn match_arm(&mut self, arm: &MatchArm, scrutinee: Option<usize>, result: usize) {
         self.scopes.push(HashMap::new());
         self.pattern(&arm.pattern, scrutinee);
-        if scrutinee.is_some_and(|value| self.guarded.contains(&value))
+        if let Some(view) = scrutinee
+            .and_then(|value| self.guarded.get(&value))
+            .cloned()
             && let Some(scope) = self.scopes.last()
         {
             let bound = scope.values().filter_map(|local| local.node);
-            self.guarded.extend(bound);
+            self.guarded.extend(bound.map(|node| (node, view.clone())));
         }
         self.arm_body(&arm.body, result);
         self.scopes.pop();
@@ -1221,7 +1298,8 @@ impl<'a, 'p> Walk<'a, 'p> {
                     == Some(Mutability::Strict)
                 {
                     let node = self.temp(field.span);
-                    self.hold_strict(&field.name.name, field.name.span, node);
+                    let ty = self.ty(expr);
+                    self.hold_strict(&field.name.name, field.name.span, node, ty);
                     return Some(node);
                 }
                 Some(self.part(object, field.span))
@@ -1596,14 +1674,16 @@ impl<'a, 'p> Walk<'a, 'p> {
             .enumerate()
             .flat_map(|(slot, &(formal, actual, _))| {
                 let formal_inner = self.graph.inner(formal);
-                let actual_inner = self.graph.inner(actual);
+                let actual_inner = self.part(actual, at);
                 [(formal, actual, slot), (formal_inner, actual_inner, slot)]
             })
             .collect();
         // Values kept in a file-level binding are reached through it.
         let outer: Vec<usize> = self.scopes[0].values().filter_map(|l| l.node).collect();
         for (position, &(formal, actual, slot)) in sides.iter().enumerate() {
-            if !initializing.contains(&Some(slot)) && self.graph.written(formal).is_some() {
+            let written =
+                self.graph.written(formal).is_some() || self.graph.guarded_write(formal).is_some();
+            if !initializing.contains(&Some(slot)) && written {
                 let what = slots[slot].2;
                 self.write(actual, at, || {
                     format!("`{name}` modifies {what} in this call")
@@ -1611,6 +1691,9 @@ impl<'a, 'p> Walk<'a, 'p> {
             }
             if let Some(holder) = self.graph.frozen(formal) {
                 self.graph.freeze(actual, &holder);
+            }
+            if let Some(holder) = self.graph.sealed(formal) {
+                self.graph.seal_value(actual, &holder);
             }
             self.graph.share_marks(formal, actual);
             for &(other_formal, other_actual, _) in &sides[position + 1..] {
@@ -1864,7 +1947,8 @@ impl<'a, 'p> Walk<'a, 'p> {
             if let Some(value) = value
                 && field.mutability == Mutability::Strict
             {
-                self.hold_strict(&field.name.name, field.name.span, value);
+                let ty = self.ty(default);
+                self.hold_strict(&field.name.name, field.name.span, value, ty);
             }
             if field.is_static {
                 let statics = self.graph.node(Key::Binding(class.name.span));
@@ -1986,9 +2070,32 @@ impl<'a, 'p> Walk<'a, 'p> {
         }
     }
 
+    /// The view that the closure of a lock receives.
+    fn view_given(&self, receiver: Type, method: &str, closure: &Expr) -> Option<View> {
+        if !matches!(receiver.base, Base::Mutex(_)) {
+            return None;
+        }
+        Some(match method {
+            "read" => View::Read(match closure {
+                Expr::Lambda(lambda) if !lambda.params.is_empty() => {
+                    Arc::from(lambda.params[0].name.name.as_str())
+                }
+                _ => Arc::from("read"),
+            }),
+            _ => View::Write,
+        })
+    }
+
     /// A function given to a built-in receives values reached through `source`.
-    /// `view` says the function receives a lock's guarded view.
-    fn feed(&mut self, argument: &Expr, source: usize, result: usize, collects: bool, view: bool) {
+    /// `view` is the lock's guarded view that the function receives, if any.
+    fn feed(
+        &mut self,
+        argument: &Expr,
+        source: usize,
+        result: usize,
+        collects: bool,
+        view: Option<View>,
+    ) {
         if !self
             .ty(argument)
             .is_some_and(|ty| matches!(ty.base, Base::Function(_)))
@@ -1997,10 +2104,10 @@ impl<'a, 'p> Walk<'a, 'p> {
             return;
         }
         let mut element = self.graph.inner(source);
-        if view {
+        if let Some(view) = &view {
             let part = self.temp(argument.span());
             self.graph.unify(part, element);
-            self.guarded.insert(part);
+            self.guarded.insert(part, view.clone());
             element = part;
         }
         let body = match argument {
@@ -2009,9 +2116,6 @@ impl<'a, 'p> Walk<'a, 'p> {
                 for param in &lambda.params {
                     let node = self.graph.node(Key::Binding(param.name.span));
                     self.graph.unify(node, element);
-                    if view {
-                        self.guarded.insert(node);
-                    }
                 }
                 let answered = self.graph.node(Key::Result(lambda.span));
                 if collects {
@@ -2269,6 +2373,14 @@ impl<'a, 'p> Walk<'a, 'p> {
             .iter()
             .map(|argument| match &argument.value {
                 Expr::Lambda(lambda) if runs_callbacks => {
+                    if let Some((ty, name)) = builtin_method
+                        && let Some(view) = self.view_given(ty, name, &argument.value)
+                    {
+                        for param in &lambda.params {
+                            let node = self.graph.node(Key::Binding(param.name.span));
+                            self.guarded.insert(node, view.clone());
+                        }
+                    }
                     self.lambda(lambda);
                     None
                 }
@@ -2324,7 +2436,7 @@ impl<'a, 'p> Walk<'a, 'p> {
             }
             let source = arguments.first().copied().flatten().unwrap_or(result);
             for argument in &call.args {
-                self.feed(&argument.value, source, result, true, false);
+                self.feed(&argument.value, source, result, true, None);
             }
         }
         if let Some((ty, name)) = builtin_method
@@ -2352,7 +2464,7 @@ impl<'a, 'p> Walk<'a, 'p> {
                     receiver,
                     result,
                     FROM_CALLBACK.contains(&name),
-                    matches!(ty.base, Base::Mutex(_)),
+                    self.view_given(ty, name, &argument.value),
                 );
             }
             if !string {
@@ -2376,12 +2488,20 @@ impl<'a, 'p> Walk<'a, 'p> {
             } else if NEW_CONTAINER.contains(&name) {
                 let elements = self.graph.inner(receiver);
                 self.keep(result, Some(elements));
+            } else if matches!(ty.base, Base::Mutex(_)) {
+                // It is what the closure answers, and a view never is.
+                for argument in &call.args {
+                    if let Expr::Lambda(lambda) = &argument.value {
+                        let answered = self.graph.node(Key::Result(lambda.span));
+                        self.graph.unify(result, answered);
+                    }
+                }
             } else if !FROM_CALLBACK.contains(&name) {
                 let element = self.graph.inner(receiver);
                 self.graph.unify(result, element);
             }
-            if self.guarded.contains(&receiver) {
-                self.guarded.insert(result);
+            if name != "clone" {
+                self.through(Some(receiver), result);
             }
         }
         Some(result)
@@ -2414,7 +2534,11 @@ impl<'a, 'p> Walk<'a, 'p> {
             {
                 self.keep(this, Some(node));
                 if promoted.mutability == Mutability::Strict {
-                    self.hold_strict(&param.name.name, param.name.span, node);
+                    let ty = self.class.and_then(|id| {
+                        let class = &self.checker.classes[id as usize];
+                        class.field(&param.name.name).map(|field| field.ty)
+                    });
+                    self.hold_strict(&param.name.name, param.name.span, node, ty);
                 }
             }
         }
@@ -2689,7 +2813,8 @@ impl Checker<'_> {
             boundaries: Vec::new(),
             unsafe_depth: 0,
             flow: Flow::default(),
-            guarded: HashSet::new(),
+            guarded: HashMap::new(),
+            read_only_writes: Vec::new(),
             thread_in_function_value: None,
             held_at: HashMap::new(),
             unknown_call: None,
@@ -2737,7 +2862,7 @@ impl Checker<'_> {
         let inside = walk.writes_in_regions();
         let mut graph = std::mem::take(&mut walk.graph);
         let mut beside = Vec::new();
-        let mut held = Vec::new();
+        let mut held = std::mem::take(&mut walk.read_only_writes);
         for node in 0..graph.nodes.len() {
             if graph.find(node) == node
                 && graph.nodes[node].in_task
@@ -2746,12 +2871,15 @@ impl Checker<'_> {
             {
                 beside.push((written, reader));
             }
-            let Some(name) = graph.frozen(node) else {
-                continue;
-            };
             let inner = graph.inner(node);
-            if let Some(written) = graph.written(node).or_else(|| graph.written(inner)) {
-                held.push((written, name));
+            let written = graph.written(node).or_else(|| graph.written(inner));
+            if let Some(name) = graph.frozen(node) {
+                let written = written
+                    .or_else(|| graph.guarded_write(node))
+                    .or_else(|| graph.guarded_write(inner));
+                held.extend(written.map(|written| (written, name)));
+            } else if let Some(name) = graph.sealed(node) {
+                held.extend(written.map(|written| (written, name)));
             }
         }
         // What shows only inside the library has its cause in the program: it

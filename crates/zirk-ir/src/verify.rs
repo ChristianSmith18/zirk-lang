@@ -462,25 +462,6 @@ fn has_intrinsic_borrow_boundary(kind: &InstKind) -> bool {
             | InstKind::ChannelDrain { .. }
             | InstKind::WeakFrom(_)
             | InstKind::WeakUpgrade(_)
-            | InstKind::Clone(_)
-            | InstKind::DequePopFront(_)
-            | InstKind::DequePopBack(_)
-            | InstKind::DequeClear(_)
-            | InstKind::MapKeys(_)
-            | InstKind::MapSortedKeys(_)
-            | InstKind::MapValues(_)
-            | InstKind::MapEntries(_)
-            | InstKind::ListRemove { .. }
-            | InstKind::ListRemoveValue { .. }
-            | InstKind::MapRemove { .. }
-            | InstKind::MapClear(_)
-            | InstKind::SetValues(_)
-            | InstKind::SetSortedElements(_)
-            | InstKind::SetRemove { .. }
-            | InstKind::SetClear(_)
-            | InstKind::SetOperation { .. }
-            | InstKind::ArraySlice { .. }
-            | InstKind::SliceAssign { .. }
     )
 }
 
@@ -552,12 +533,15 @@ fn may_suspend_or_spawn(kind: &InstKind, direct_effects: &HashMap<String, bool>)
 
 /// Calls that are harmless while a `BorrowedView` is live: the runtime leaves
 /// below, the functions that raise a native error such as an arithmetic
-/// overflow, and the copy of a text. The last two allocate what they give and
-/// nothing else, the collector never moves the cell that holds the payload, and
+/// overflow, the check of a slice's bounds, and the copy of a text. They allocate what they give and
+/// nothing else at most, the collector never moves the cell that holds the payload, and
 /// the caller keeps that cell rooted for the whole callback.
 fn is_borrow_safe_leaf(callee: &str) -> bool {
     callee.starts_with(crate::NATIVE_RAISER)
-        || callee == "zirk_str_clone"
+        || matches!(
+            callee,
+            "zirk_str_clone" | "zirk_rt_slice_outside" | "zirk_str_slice_outside"
+        )
         || is_non_safepoint_runtime_leaf(callee)
 }
 

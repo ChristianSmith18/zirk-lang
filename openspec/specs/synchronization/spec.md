@@ -33,6 +33,18 @@ SHALL name `RwLock<T>` or a redesign.
 - **WHEN** a `mutex.with` closure returns or stores the writable view
 - **THEN** compilation fails
 
+#### Scenario: the closure modifies what the lock protects
+- **WHEN** a `mutex.with` or `RwLock.write` closure adds to, removes from, sorts, or assigns through a list, a map, or an object that the lock protects, directly or through a method of its class
+- **THEN** it compiles, and later accesses observe the change
+
+#### Scenario: a part of the protected value cannot escape
+- **WHEN** a closure returns or stores an object held in the protected value, or calls a method that may keep the value or a part of it
+- **THEN** compilation fails and names the operation
+
+#### Scenario: a read view cannot modify any part
+- **WHEN** an `RwLock.read` closure writes the protected value or an object reached from it
+- **THEN** compilation fails
+
 #### Scenario: a copy of a text leaves the lock
 - **WHEN** a closure over a `Mutex<String>` or an `RwLock<String>` returns `view.clone()` or a text that interpolates the view
 - **THEN** it compiles, and the result is a text of its own

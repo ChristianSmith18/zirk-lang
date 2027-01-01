@@ -1,0 +1,27 @@
+import { println } from std.io::stdout;
+class Event { mut at: ZonedDateTime; mut zone: TimeZone; construct(at: ZonedDateTime, zone: TimeZone) { this.at = at; this.zone = zone; } }
+fn show(at: ZonedDateTime, zone: TimeZone): Void {
+println(at);
+println("at {at} in {zone}");
+println(at.to_string());
+println(zone);
+mut name = zone.to_string();
+name[0] = 'X';
+mut other = zone.canonical_identifier;
+other[0] = 'Y';
+println("{zone} {name} {other}");
+inmut all: List<ZonedDateTime> = [at, at];
+println(all);
+inmut maybe: ZonedDateTime? = at;
+println(maybe);
+inmut by: Map<String, ZonedDateTime> = Map(("a", at));
+println(by);
+println((1, at));
+println(Event(at, zone));
+inmut shifts: List<Date> = [Date(2026, 1, 2)];
+println(shifts);
+}
+match TimeZone.parse("America/New_York") {
+    Result.Ok(zone) => { match Instant.parse("2024-07-01T12:00:00.25Z") { Result.Ok(start) => { show(start.in_zone(zone), zone); } Result.Error(e) => { println("bad"); } } }
+    Result.Error(e) => { println("bad zone"); }
+}

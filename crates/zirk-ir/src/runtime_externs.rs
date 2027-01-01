@@ -379,6 +379,7 @@ const RUNTIME_EXTERNS: &[&str] = &[
     "zirk_rt_timezone_system_ok",
     "zirk_rt_timezone_system_value",
     "zirk_rt_zoned_datetime_abbreviation",
+    "zirk_rt_zoned_datetime_to_string",
     "zirk_rt_zoned_datetime_change_error_kind",
     "zirk_rt_zoned_datetime_change_value",
     "zirk_rt_zoned_datetime_format_locale_ok",

@@ -347,3 +347,143 @@ fn a_text_made_from_one_value_is_a_new_text() {
     let errors = String::from_utf8_lossy(&output.stderr);
     assert_eq!(printed.trim_end(), "a b c xy zy", "{errors}");
 }
+
+const PROTECTED_CLASSES: &str = "
+class Item {
+    mut n: Int32;
+    construct(n: Int32) { this.n = n; }
+    up(): Void { this.n += 1; }
+}
+class Box {
+    mut total: Int32;
+    mut items: List<Item>;
+    construct() { this.total = 0; this.items = [Item(1)]; }
+    add(n: Int32): Void { this.items.add(Item(n)); this.total += n; }
+    first(): Item { return this.items[0]; }
+    give(shelf: Shelf): Void { inmut item = this.items[0]; shelf.items.add(item); }
+}
+class Shelf {
+    mut items: List<Item>;
+    construct() { this.items = []; }
+}
+";
+
+#[test]
+fn a_lock_lends_a_writable_view_of_what_it_protects() {
+    let source = format!(
+        "import {{ RwLock }} from std.sync;\n\
+         import {{ println }} from std.io::stdout;\n\
+         {PROTECTED_CLASSES}{}",
+        r#"
+inmut::strict numbers: Mutex<List<Int32>> = Mutex([3, 1, 2]);
+numbers.with((v: List<Int32>): Void => { v.add(9); v[0] += 4; v.remove(1); v.sort(); });
+println(numbers.with((v: List<Int32>): String => "{v} {v.length} {v.contains(9)} {v[0:2].length}"));
+println(numbers.with((v: List<Int32>): Int32 => { mut sum = 0; for n in v { sum += n; } return sum; }));
+inmut copy = numbers.with((v: List<Int32>): List<Int32> => v.clone());
+copy.add(100);
+println(numbers.with((v: List<Int32>): UInt64 => v.length));
+
+inmut::strict ages: Mutex<Map<String, Int32>> = Mutex(Map(("ann", 1)));
+ages.with((v: Map<String, Int32>): Void => { v.set("ann", v["ann"] + 1); v.set("bob", 5); });
+println(ages.with((v: Map<String, Int32>): Int32 => { mut sum = 0; for k in v.keys() { sum += v[k]; } return sum; }));
+
+inmut::strict box: Mutex<Box> = Mutex(Box());
+box.with((v: Box): Void => { v.add(4); v.total *= 10; v.items[0].up(); for item in v.items { item.up(); } });
+println(box.with((v: Box): String => "{v.total} {v.items[0].n} {v.items[1].n}"));
+
+inmut::strict jobs: Mutex<Queue<Item>> = Mutex(Queue<Item>());
+jobs.with((v: Queue<Item>): Void => { v.enqueue(Item(8)); });
+inmut job = jobs.with((v: Queue<Item>): Result<Item, EmptyCollectionError> => v.dequeue());
+println(job?.n ?? 0);
+
+inmut::strict shared: RwLock<List<Int32>> = RwLock([1]);
+shared.write((v: List<Int32>): Void => { v.add(2); });
+println(shared.read((v: List<Int32>): String => "{v}"));
+
+try {
+    numbers.with((v: List<Int32>): Void => { v.add(50); v[90] = 1; });
+} catch IndexOutOfBoundsError(error) {
+    println("raised");
+}
+println(numbers.with((v: List<Int32>): Boolean => v.contains(50)));
+
+concurrent {
+    for i in 0..20 { spawn { numbers.with((v: List<Int32>): Void => { v.add(i); }); }; }
+}
+println(numbers.with((v: List<Int32>): UInt64 => v.length));
+"#
+    );
+    let output = zirk("run", "sync_writable_view", Some(&source));
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n"),
+        "[2, 7, 9] 3 true 2\n18\n3\n7\n40 3 5\n8\n[1, 2]\nraised\ntrue\n24\n"
+    );
+}
+
+#[test]
+fn no_part_of_what_a_lock_protects_leaves_it() {
+    for (name, call) in [
+        (
+            "element",
+            "inmut x = items.with((v: List<Item>): Item => v[0]);",
+        ),
+        ("method", "inmut x = box.with((v: Box): Item => v.first());"),
+        (
+            "stored",
+            "items.with((v: List<Item>): Void => { kept.add(v[0]); });",
+        ),
+        (
+            "looped",
+            "items.with((v: List<Item>): Void => { for x in v { kept.add(x); } });",
+        ),
+        ("given", "box.with((v: Box): Void => { v.give(shelf); });"),
+        (
+            "passed",
+            "items.with((v: List<Item>): Void => { take(v); });",
+        ),
+        (
+            "callback",
+            "items.with((v: List<Item>): Void => { v.for_each((x: Item): Void => { kept.add(x); }); });",
+        ),
+    ] {
+        let source = format!(
+            "{PROTECTED_CLASSES}\n\
+             fn take(items: List<Item>): Void {{ }}\n\
+             mut kept: List<Item> = [];\n\
+             inmut shelf = Shelf();\n\
+             inmut::strict items: Mutex<List<Item>> = Mutex([Item(1)]);\n\
+             inmut::strict box: Mutex<Box> = Mutex(Box());\n\
+             {call}\n"
+        );
+        let output = zirk("check", &format!("sync_part_leaves_{name}"), Some(&source));
+        let errors = String::from_utf8_lossy(&output.stderr);
+        assert!(errors.contains("error[E0485]"), "{name}: {errors}");
+    }
+}
+
+#[test]
+fn a_read_view_lends_nothing_to_write() {
+    for (name, call, code) in [
+        ("call", "v.add(Item(2));", "E0457"),
+        ("looped", "for x in v { x.n = 3; }", "E0430"),
+        ("local", "inmut x = v[0]; x.n = 3;", "E0430"),
+        ("method", "v[0].up();", "E0457"),
+    ] {
+        let source = format!(
+            "import {{ RwLock }} from std.sync;\n{PROTECTED_CLASSES}\n\
+             inmut items: RwLock<List<Item>> = RwLock([Item(1)]);\n\
+             items.read((v: List<Item>): Void => {{ {call} }});\n"
+        );
+        let output = zirk("check", &format!("sync_read_writes_{name}"), Some(&source));
+        let errors = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            errors.contains(&format!("error[{code}]")),
+            "{name}: {errors}"
+        );
+    }
+}
