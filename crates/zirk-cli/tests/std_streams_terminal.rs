@@ -893,6 +893,7 @@ fn main(): Void {
     }
     stdout.println(describe("ZIRK_NAMED_B"));
     stdout.println(describe("ZIRK_NAMED_A"));
+    stdout.println(describe("ZIRK_NAMED_C"));
     stdout.println("done");
 }
 
@@ -943,7 +944,8 @@ fn the_named_resources_are_asked_for_once_at_the_start() {
             .current_dir(&root)
             .env("HOME", &home)
             .env("ZIRK_NAMED_A", "one")
-            .env("ZIRK_NAMED_B", "two");
+            .env("ZIRK_NAMED_B", "two")
+            .env("ZIRK_NAMED_C", "three");
         command
     };
     let installed = zirk(&["install"]).output().unwrap();
@@ -975,17 +977,21 @@ fn the_named_resources_are_asked_for_once_at_the_start() {
         text
     };
     let file = root.canonicalize().unwrap().join("config.txt");
-    let question = format!(
-        "    filesystem.read: {}\n    environment.read: ZIRK_NAMED_A\n    \
-         environment.read: ZIRK_NAMED_B\n",
-        file.display()
-    );
+    // `plain` declares no access to files, and it names the other variable.
+    let question = |plain: &str| {
+        format!(
+            "    filesystem.read: {}\n    environment.read: ZIRK_NAMED_A\n      \
+             also for the package {plain}\n    environment.read: ZIRK_NAMED_B\n  \
+             Requested by: {plain}\n    environment.read: ZIRK_NAMED_B\n",
+            file.display()
+        )
+    };
 
     // No: nothing is saved and nothing is asked again, but for what was not
     // named.
     let mut pty = Pty::open();
     let text = run(zirk(&["run", "."]), &mut pty, &[b"n\n", b"n\n"]);
-    assert!(text.contains(&question), "{text}");
+    assert!(text.contains(&question("shop -> plain")), "{text}");
     assert!(
         text.contains("Allow these 4 exact operations? [y/N] "),
         "{text}"
@@ -1001,8 +1007,8 @@ fn the_named_resources_are_asked_for_once_at_the_start() {
     }
     assert_eq!(text.matches("[y/N]").count(), 2, "{text}");
 
-    // Yes: each requester gets what it named. The package did not name the
-    // variable of the application, so it has its own question.
+    // Yes: each requester gets what it named, and the package also what the
+    // application did. Nobody named the third variable, so it is asked for.
     let mut pty = Pty::open();
     let text = run(zirk(&["run", "."]), &mut pty, &[b"y\n", b"n\n"]);
     assert!(
@@ -1014,6 +1020,7 @@ fn the_named_resources_are_asked_for_once_at_the_start() {
         "ZIRK_NAMED_B is two",
         "file is blue",
         "plain read two",
+        "plain read one",
         "plain denied",
     ] {
         assert!(text.contains(read), "{text}");
@@ -1029,6 +1036,31 @@ fn the_named_resources_are_asked_for_once_at_the_start() {
     assert!(text.find("started") < text.find("[y/N]"), "{text}");
     assert_eq!(text.matches("[y/N]").count(), 1, "{text}");
 
+    // The approval of a package can be taken back alone, and then only that
+    // package is asked for.
+    let revoked = zirk(&["permissions", "revoke", ".", "--only", "plain"])
+        .output()
+        .unwrap();
+    assert!(revoked.status.success());
+    let unknown = zirk(&["permissions", "revoke", ".", "--only", "other"])
+        .output()
+        .unwrap();
+    assert!(!unknown.status.success());
+    let mut pty = Pty::open();
+    let text = run(zirk(&["run", "."]), &mut pty, &[b"n\n", b"n\n"]);
+    assert!(
+        text.contains(
+            "  Requested by: shop (application)\n    environment.read: ZIRK_NAMED_A\n      \
+             for the package shop -> plain\n  Requested by: shop -> plain\n    \
+             environment.read: ZIRK_NAMED_B\nAllow these 2 exact operations? [y/N] "
+        ),
+        "{text}"
+    );
+    for line in ["ZIRK_NAMED_A is one", "file is blue"] {
+        assert!(text.contains(line), "{text}");
+    }
+    assert_eq!(text.matches("plain denied").count(), 3, "{text}");
+
     // A compiled program asks for the same until it ends. Its relative paths
     // start at the current directory.
     let built = zirk(&["build", "."]).output().unwrap();
@@ -1038,14 +1070,18 @@ fn the_named_resources_are_asked_for_once_at_the_start() {
         .current_dir(&root)
         .env("HOME", &home)
         .env("ZIRK_NAMED_A", "one")
-        .env("ZIRK_NAMED_B", "two");
+        .env("ZIRK_NAMED_B", "two")
+        .env("ZIRK_NAMED_C", "three");
     let mut pty = Pty::open();
     let text = run(command, &mut pty, &[b"y\n", b"n\n"]);
     assert!(
         text.contains("Allow these 4 exact operations until the program ends? [y/N] "),
         "{text}"
     );
-    assert!(text.contains(&question), "{text}");
+    assert!(
+        text.contains(&question("plain (dependency path unavailable)")),
+        "{text}"
+    );
     assert!(text.contains("file is blue"), "{text}");
 
     // Nobody to ask.
