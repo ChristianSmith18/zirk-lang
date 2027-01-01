@@ -208,12 +208,19 @@ pub(crate) fn replace_body(program: &mut FrontendResult, path: &Path, text: &str
         trade(&mut unit.program, &place, old);
         return None;
     };
+    // The rules of its parameters are before what was written, and they do
+    // not depend on it. Without statements, one that a decorator put there
+    // could not be told from a rule.
+    let rules = (origin.read_bodies.rules_of_parameters.iter())
+        .filter(|rule| encloses(place.declaration, **rule) && rule.end <= place.body.start)
+        .count();
     let mut found = 0;
-    let mut as_written = true;
+    let mut as_written = rules == 0 || !old.statements.is_empty();
     each_body(&mut program.program, &mut |declared, body| {
         if declared.span == place.declaration {
             found += 1;
-            as_written &= *body == old;
+            as_written &= body.span == old.span
+                && (body.statements.get(rules..)).is_some_and(|own| own == old.statements);
         }
     });
     // A decorator may have changed the body, or put it somewhere else.
@@ -223,7 +230,9 @@ pub(crate) fn replace_body(program: &mut FrontendResult, path: &Path, text: &str
     }
     each_body(&mut program.program, &mut |declared, body| {
         if declared.span == place.declaration {
-            *body = new.clone();
+            body.statements.truncate(rules);
+            (body.statements).extend(new.statements.iter().cloned());
+            body.span = new.span;
         }
     });
     trade(&mut unit.program, &place, new);
@@ -475,6 +484,9 @@ mod tests {
         let mut out = String::with_capacity(text.len());
         let mut file = 0;
         let mut at = 0;
+        let written = (program.sources.files())
+            .find(|(_, file)| file.identity().is_some_and(|of| of.package == "local"))
+            .map(|(_, file)| file);
         while at < bytes.len() {
             let start = at;
             while at < bytes.len() && !bytes[at].is_ascii_digit() {
@@ -506,6 +518,12 @@ mod tests {
                 place(number - 1).map_or(number, |end| end + 1)
             } else if out.ends_with(&format!(".{file}.")) {
                 place(number).unwrap_or(number)
+            } else if out.ends_with('@') && bytes.get(at) == Some(&b'"') {
+                // The name that the errors of a parameter have for it.
+                written.map_or(number, |file| {
+                    let end = file.written().len() as u32;
+                    file.position_in_written(number).min(end)
+                })
             } else if bytes.get(at) == Some(&b'.')
                 && bytes.get(at + 1).is_some_and(u8::is_ascii_digit)
             {
@@ -1054,6 +1072,48 @@ mod tests {
             std::fs::write(&copy.entry, &other).expect("write");
             let fresh = copy.build().expect("a build from the start");
             assert_eq!(lowered(&program), lowered(&fresh));
+        });
+    }
+
+    #[test]
+    fn a_body_with_rules_in_its_parameters_keeps_them() {
+        const RULED: &str = "import { stdout } from std.io;
+import { ValidationError } from std.data;
+import { Max, Min } from std.data::validate;
+fn plain(value: Int32): Int32 { return value; }
+class Item {
+    construct() { }
+    twice(@Min(1) @Max(10) value: Int32, @Min(0) other: Int32): Int32 { return value * 2; }
+    nothing(@Min(1) value: Int32): Void { }
+}
+fn main(): Void {
+    try {
+        stdout.println(Item().twice(4, 1) + plain(1));
+        Item().nothing(1);
+        stdout.println(Item().twice(11, 1));
+    } catch ValidationError(error) { stdout.println(error.issues().length); }
+}
+main();
+";
+        crate::on_compiler_stack(|| {
+            let copy = Copy::written("ruled-parameters", RULED);
+            let mut program = copy.build().expect("the program");
+            for body in [
+                "return value * 3 + other;",
+                "inmut more = (one: Int32): Int32 => one + value; return more(other);",
+                "return 1;",
+                "if value > 3 { return 2; } return plain(value);",
+            ] {
+                let now = RULED.replace("return value * 2;", body);
+                replace_body(&mut program, &copy.entry, &now).expect(body);
+                assert!(checks(&mut program), "{body}");
+                std::fs::write(&copy.entry, &now).expect("write");
+                let fresh = copy.build().expect("a build from the start");
+                assert_eq!(lowered(&program), lowered(&fresh), "{body}");
+            }
+            let now = std::fs::read_to_string(&copy.entry).expect("read");
+            let now = now.replace("Void { }", "Void { stdout.println(1); }");
+            assert!(replace_body(&mut program, &copy.entry, &now).is_none());
         });
     }
 

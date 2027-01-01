@@ -213,10 +213,22 @@ impl GeneratedValidationRule {
 }
 
 /// The name of the function that only runs the rules of the parameters of the
-/// route handler `handler`, which starts at `start`. A route with steps around
-/// the call runs it before them.
-pub fn parameter_rules_name(handler: &str, start: u32) -> String {
-    format!("__zirk_internal_rules_{handler}_{start}")
+/// route handler `handler`, the one at `span` of `all`, which are the functions
+/// of the program or the methods of its class. A route with steps around the
+/// call runs it before them.
+///
+/// Several can have the same name, so it has the place among them, and not a
+/// position, which a change of the text before it would move.
+pub fn parameter_rules_name<'a>(
+    handler: &str,
+    span: Span,
+    all: impl Iterator<Item = (&'a str, Span)>,
+) -> String {
+    let before = all
+        .filter(|(name, _)| *name == handler)
+        .take_while(|(_, one)| *one != span)
+        .count();
+    format!("__zirk_internal_rules_{handler}_{before}")
 }
 
 /// The handlers of the routes, in a program with steps around a call.
@@ -656,6 +668,9 @@ pub struct ExpansionResult {
     /// The names of the fields that have a rule. What was generated depends on
     /// every body that writes one of them.
     pub fields_with_rules: Vec<String>,
+    /// The parameters that have a rule, once for each. It is a statement
+    /// before the ones that were written in the body.
+    pub rules_of_parameters: Vec<Span>,
 }
 
 /// Source identity retained for a verified compile-time helper dependency.
@@ -4856,6 +4871,7 @@ fn expand_inner_round(
             framework_metadata: Vec::new(),
             used_by_decorators: Vec::new(),
             fields_with_rules: Vec::new(),
+            rules_of_parameters: Vec::new(),
         });
     }
 
@@ -5656,6 +5672,10 @@ fn expand_inner_round(
         .filter_map(|validator| find_field(&program.classes, validator.target_span))
         .map(|field| field.name.to_owned())
         .collect::<Vec<_>>();
+    let mut rules_of_parameters = (staged_generated_validators.iter())
+        .filter(|validator| validator.is_on_parameter())
+        .map(|validator| validator.target_span)
+        .collect::<Vec<_>>();
     let complete = (leave_bodies && !staged_generated_validators.is_empty())
         .then(|| check_for_decorator_expansion_with_globals(sources, program, globals, sink));
     if !apply_staged_generated_validators(
@@ -5741,6 +5761,7 @@ fn expand_inner_round(
         next.resolved = resolved;
         next.used_by_decorators.extend(used_by_decorators);
         next.fields_with_rules.append(&mut fields_with_rules);
+        next.rules_of_parameters.append(&mut rules_of_parameters);
         return Some(next);
     }
     erase_program_decorators(&mut erased);
@@ -5802,6 +5823,7 @@ fn expand_inner_round(
         framework_metadata: staged_framework_metadata,
         used_by_decorators,
         fields_with_rules,
+        rules_of_parameters,
     })
 }
 
@@ -9022,6 +9044,7 @@ fn compose_wrapper_layers(
     wrappers: &[StagedGeneratedWrapper],
     target_name: &str,
     target_span: Span,
+    target_number: usize,
     sources: &SourceMap,
     template_files: &HashMap<Span, FileId>,
     sink: &mut DiagnosticSink,
@@ -9045,8 +9068,8 @@ fn compose_wrapper_layers(
     let is_void = returns == zirk_sema::Type::VOID;
     let callable_name = |index: usize| {
         format!(
-            "__zirk_internal_decorator_callable_{}_{}_{}",
-            target_span.file.0, target_span.start, index
+            "__zirk_internal_decorator_callable_{}_{target_number}_{index}",
+            target_span.file.0
         )
     };
     let mut layers = Vec::with_capacity(wrappers.len() + 1);
@@ -9567,7 +9590,7 @@ fn apply_staged_generated_wrappers(
 
     let mut valid = true;
     let mut template_files = HashMap::new();
-    for (_, mut wrappers) in targets {
+    for (number, (_, mut wrappers)) in targets.into_iter().enumerate() {
         wrappers.sort_by_key(|wrapper| {
             (
                 wrapper.application_span.file.0,
@@ -9690,6 +9713,7 @@ fn apply_staged_generated_wrappers(
                 &wrappers,
                 &target_name,
                 wrappers[0].target_span,
+                number,
                 sources,
                 &template_files,
                 sink,
@@ -10150,17 +10174,13 @@ fn add_parameter_rules(
             statements,
             span: at,
         };
-        let name = |handler_name: &str| {
-            Ident::new(
-                parameter_rules_name(handler_name, handler.start),
-                issues.place(at),
-            )
-        };
         let mut throws = None;
         include_throw_type(&mut throws, &issues.parameter_error, at);
         if let Some(function) = (program.functions.iter()).find(|item| item.span == *handler) {
+            let all = (program.functions.iter()).map(|item| (item.name.name.as_str(), item.span));
+            let name = parameter_rules_name(&function.name.name, *handler, all);
             let mut rules = function.clone();
-            rules.name = name(&function.name.name);
+            rules.name = Ident::new(name, issues.place(at));
             rules.params = plain(&function.params, issues, at);
             rules.return_type = Some(TypeRef::new("Void", at));
             rules.throws = throws;
@@ -10178,8 +10198,10 @@ fn add_parameter_rules(
         let Some(method) = class.methods.iter().find(|method| method.span == *handler) else {
             continue;
         };
+        let all = (class.methods.iter()).map(|item| (item.name.name.as_str(), item.span));
+        let name = parameter_rules_name(&method.name.name, *handler, all);
         let mut rules = method.clone();
-        rules.name = name(&method.name.name);
+        rules.name = Ident::new(name, issues.place(at));
         rules.params = plain(&method.params, issues, at);
         rules.return_type = Some(TypeRef::new("Void", at));
         rules.throws = throws;
