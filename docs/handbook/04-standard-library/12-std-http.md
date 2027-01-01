@@ -123,14 +123,18 @@ behavior belong in packages built on this module.
 > `h2` and otherwise falls back to HTTP/1.1; TLS/network permissions remain
 > enforced by `TLSListener`. `HTTPServer.serve_forever(listener, handler)`,
 > `HTTPRouter.serve_forever(listener)` and `serve_tls_forever(listener)` accept
-> connections until their owner task is cancelled. Each connection runs on its
+> connections until the program is asked to end or their owner task is
+> cancelled; see [Ending a server](#ending-a-server). Each connection runs on its
 > own task, TLS handshake included, so an idle or failing peer delays nobody
 > else. These methods, and those that take an `HTTPServerControl`, keep an
 > HTTP/1.1 connection open for further requests; see
 > [Kept connections](#kept-connections). The finite methods answer one request
 > per connection. Without `HTTPServerOptions`, at most 128
-> connections are open, 4 handlers run at once on the thread of the program, a peer has 10 seconds to send
-> its request headers, and a shutdown drains for 30 seconds. Handlers may
+> connections are open, up to 128 handlers are in progress at once, a peer has 10 seconds to send
+> its request headers, and a shutdown drains for 30 seconds. The `forever`
+> methods take `options:` to change this, except `max_requests`, which does not
+> apply to them. `max_connections` and `max_handler_tasks` go up to 1024; HTTP/3
+> takes up to 256 connections. Handlers may
 > interleave wherever they suspend, including when they share captured mutable
 > state; set `max_handler_tasks: 1` to run one handler at a time.
 > Cancellation releases the listener. `HTTPRouter.route(method, pattern, handler)` registers bounded,
@@ -1124,11 +1128,27 @@ this holds:
 Every other request is answered on the thread of the program, where a short one
 is faster. Answers, errors, and time limits are the same in both places.
 
-A server that sets no `HTTPServerOptions` does not count the handlers on other
-threads among the 4 that run at once. `max_handler_tasks` counts them all, so set
+`max_handler_tasks` counts the handlers on other threads too, so set
 it to 1 to run one handler at a time, or to at least the number of processors to
 use them all. Middleware always runs on the thread of the program. In a server
 that runs in a browser, so do all handlers.
+
+### Ending a server
+
+When the program receives `SIGINT` or `SIGTERM`, each of its servers stops
+accepting, closes the connections that are waiting for a request, and finishes
+the requests in progress. Only after the last server has ended are the tasks of
+the program cancelled, so a request can still use them. That includes the task
+that serves: put what has to run at the end in a `finally` block around the
+serving call.
+
+A request that is not finished within `drain_timeout_ms`, or shortly before the
+shutdown bound of the program, is cancelled and its connection closes. That bound
+is 5 seconds from the signal; `App.set_shutdown_grace(20s)` at the start of the
+program changes it. A second signal ends the program at once.
+
+`HTTPServerControl.request_shutdown()` does the same for one server without
+ending the program.
 
 ### Requests without a server
 

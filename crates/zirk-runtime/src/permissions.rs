@@ -66,6 +66,15 @@ pub fn verified_grant() -> Option<&'static VerifiedPermissionGrant> {
     VERIFIED_GRANT.get_or_init(load_verified_grant).as_ref()
 }
 
+/// The project and the manifest that the launcher signed for, both empty in a
+/// program that runs without it. It tells apart what belongs to each project
+/// and grants nothing.
+pub(crate) fn project_identity() -> (&'static str, &'static str) {
+    verified_grant().map_or(("", ""), |grant| {
+        (grant.project_id(), grant.manifest_digest())
+    })
+}
+
 /// Builds a network policy from the signed approvals of the active requester
 /// only. Transports keep it, so redirects, DNS answers and reconnects are
 /// checked against the same requester.
