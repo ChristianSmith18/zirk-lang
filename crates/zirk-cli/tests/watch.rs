@@ -188,11 +188,131 @@ fn a_comment_leaves_the_program_running() {
     session.interrupt();
 }
 
+/// Files of the program and of a package next to it, one that did not exist,
+/// and the project itself.
+#[test]
+fn every_file_of_the_program_is_watched() {
+    let manifest = |package: &str| {
+        format!(
+            "project {{ name: \"uses\"; version: \"0.1.0\"; type: application; \
+             entry: \"program.zrk\"; }}\n\
+             dependencies {{ words: {{ from: \"path:{package}\"; }} }}\n"
+        )
+    };
+    let install = |directory: &Path| {
+        let output = Command::new(env!("CARGO_BIN_EXE_zirk"))
+            .arg("install")
+            .current_dir(directory)
+            .env("HOME", directory)
+            .output()
+            .expect("run zirk install");
+        assert!(output.status.success(), "{output:?}");
+    };
+    let word = |text: &str| format!("share fn word(): String {{ return \"{text}\"; }}\n");
+    let program = "import { println } from std.io::stdout;\nimport { word } from words;\n";
+    let mut session = Session::start_prepared(
+        "uses",
+        &format!("{program}println(word());\n"),
+        Some(&manifest("one")),
+        |directory| {
+            for (package, text) in [("one", "first"), ("two", "another package")] {
+                let package = directory.join(package);
+                std::fs::create_dir_all(package.join("src")).expect("create");
+                let project = "project { name: \"words\"; version: \"0.1.0\"; type: package; \
+                               root: \"src/package.zrk\"; }\n";
+                std::fs::write(package.join(".zkinit"), project).expect("write");
+                std::fs::write(package.join("src/package.zrk"), word(text)).expect("write");
+            }
+            install(directory);
+        },
+    );
+    let write = |file: &str, text: &str| {
+        let file = std::env::temp_dir()
+            .join(format!("zirk-watch-uses-{}", std::process::id()))
+            .join(file);
+        std::fs::write(file, text).expect("write");
+    };
+    session.wait_for("first");
+
+    // The lock has the digest of a package, as for `zirk run`.
+    write("one/src/package.zrk", &word("second"));
+    install(&session.directory);
+    session.wait_for("second");
+
+    // Several files at once, and one of them is new.
+    write("extra.zrk", &word("new file").replace("word", "extra"));
+    write("one/src/package.zrk", &word("third"));
+    session.write(&format!(
+        "{program}import {{ extra }} from \"./extra\";\nprintln(word() + \" and \" + extra());\n"
+    ));
+    install(&session.directory);
+    session.wait_for("third and new file");
+
+    write("extra.zrk", &word("changed").replace("word", "extra"));
+    session.wait_for("third and changed");
+
+    write(".zkinit", &manifest("two"));
+    install(&session.directory);
+    session.wait_for("another package and changed");
+    session.interrupt();
+}
+
+/// The last text wins wherever the build before it was.
+#[test]
+fn a_change_during_a_build_is_not_lost() {
+    let mut session = Session::start("during", &says("first"));
+    session.wait_for("the program ended");
+    for wait in [5, 20, 40, 60, 90, 130, 180, 250] {
+        session.write(&says(&format!("early {wait}")));
+        std::thread::sleep(Duration::from_millis(wait));
+        session.write(&says(&format!("late {wait}")));
+        session.wait_for(&format!("late {wait}"));
+        session.wait_for("the program ended");
+        let after = session.lines.recv_timeout(Duration::from_millis(300));
+        assert!(after.is_err(), "{after:?}");
+    }
+    session.interrupt();
+}
+
+#[test]
+fn no_program_is_left_behind() {
+    let waits = |text: &str| {
+        format!(
+            "import {{ Timer }} from std.time;\n{}Timer.sleep(600000ms);\n",
+            says(text)
+        )
+    };
+    let mut session = Session::start("left", &waits("first"));
+    let child = |session: &Session| {
+        let output = Command::new("pgrep")
+            .args(["-P", &session.child.id().to_string()])
+            .output()
+            .expect("run pgrep");
+        let text = String::from_utf8(output.stdout).expect("numbers");
+        text.trim().parse::<libc::pid_t>().expect("one program")
+    };
+    // SAFETY: signal 0 only asks whether the process exists.
+    let lives = |process| unsafe { libc::kill(process, 0) } == 0;
+    session.wait_for("first");
+    let first = child(&session);
+    session.write(&waits("second"));
+    session.wait_for("second");
+    let second = child(&session);
+    assert_ne!(first, second);
+    assert!(!lives(first) && lives(second));
+    assert_eq!(session.interrupt(), Some(130));
+    assert!(!lives(second));
+}
+
 /// Errors cross the runtime, recursion reaches the limit of the stack, and
 /// tasks and objects behave as in an executable.
 #[test]
 fn a_loaded_program_does_what_an_executable_does() {
-    for name in ["recursion_levels", "task_stack_large_frames"] {
+    for name in [
+        "recursion_levels",
+        "task_stack_large_frames",
+        "collections_callback_throws_parallel",
+    ] {
         let source = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("tests/corpus/valid")
             .join(name)
