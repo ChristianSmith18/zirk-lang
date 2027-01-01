@@ -1910,9 +1910,18 @@ pub fn format_text(text: &str, tokens: &[zirk_lexer::Token]) -> String {
         output.replace_range(replace_start..end, &replacement);
     }
     let mut blank = false;
+    let mut triple_quoted = false;
     output
         .lines()
         .filter_map(|line| {
+            if triple_quoted {
+                let rest = line.find("'''").map(|end| &line[end + 3..]);
+                triple_quoted =
+                    rest.is_none_or(|rest| delimiter_deltas(rest, &mut Vec::new()).opens_triple);
+                blank = false;
+                return Some(line);
+            }
+            triple_quoted = delimiter_deltas(line, &mut Vec::new()).opens_triple;
             let line = line.trim_end();
             if line.is_empty() {
                 if blank {
@@ -1948,10 +1957,10 @@ fn canonical_literal(text: &str, start: usize, end: usize) -> String {
     // indentation is string content, not layout.
     let old_edge = prefix.chars().count();
     let body = &text[start + 3..end - 3];
-    let body = body
-        .rsplit_once('\n')
-        .map_or(body, |(v, _)| v)
-        .trim_matches('\n');
+    let body = body.rsplit_once('\n').map_or(body, |(v, _)| v);
+    // Only the line of the opening delimiter goes: the blank lines at either
+    // end are part of the text.
+    let body = body.strip_prefix('\n').unwrap_or(body);
     let content = body
         .lines()
         .map(|line| {
@@ -1994,6 +2003,11 @@ mod tests {
             formatted("fn page(): String {\n    return\n'''\na\n  b\n\n''';\n}\n"),
             "fn page(): String {\n    return\n        '''\n        a\n          b\n\n        ''';\n}\n"
         );
+        // The blank lines of a text, and the spaces at the end of its lines, are
+        // part of it.
+        let kept =
+            "fn page(): String {\n    return\n        '''\n\n\n        a  \n\n\n        ''';\n}\n";
+        assert_eq!(formatted(kept), kept);
         assert_eq!(
             formatted(
                 "fn page(): Void {\n    show(\n'''\na\n''');\n    inmut text =\n            '''\n            a\n            ''';\n}\n"

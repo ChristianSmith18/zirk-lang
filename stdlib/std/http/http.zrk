@@ -2953,6 +2953,14 @@ share class HTTPRequest {
             handler: Fn(HTTPRequest) => HTTPResponse,
         ): HTTPResponse => handler(request);
     }
+    static _surrounding(
+        steps: List<HTTPModuleStep>,
+    ): Fn(HTTPRequest, Fn(HTTPRequest) => HTTPResponse) => HTTPResponse {
+        return (
+            request: HTTPRequest,
+            handler: Fn(HTTPRequest) => HTTPResponse,
+        ): HTTPResponse => HTTPRequest._run_steps(steps, 0, request, handler);
+    }
     static _run_steps(
         steps: List<HTTPModuleStep>,
         index: UInt64,
@@ -4783,6 +4791,9 @@ share class HTTPRouteInfo {
         return null;
     }
 
+    static _giving(info: HTTPRouteInfo): Fn() => HTTPRouteInfo {
+        return (): HTTPRouteInfo => info;
+    }
     static _unknown(): Fn() => HTTPRouteInfo {
         return (): HTTPRouteInfo => HTTPRouteInfo("", "", [], []);
     }
@@ -4824,7 +4835,7 @@ share class HTTPRouteHandler {
         this.callback = callback;
         this.lifecycle_close = lifecycle_close;
         this.info_value = info;
-        this.info_source = (): HTTPRouteInfo => info;
+        this.info_source = HTTPRouteInfo._giving(info);
         this.runs_steps_value = runs_steps;
     }
 
@@ -5320,10 +5331,7 @@ share class HTTPRouter {
         this.steps_before = List();
         inmut around: List<HTTPModuleStep> = List();
         this.steps_around = around;
-        this.surround = (
-            request: HTTPRequest,
-            handler: Fn(HTTPRequest) => HTTPResponse,
-        ): HTTPResponse => HTTPRequest._run_steps(around, 0, request, handler);
+        this.surround = HTTPRequest._surrounding(around);
         this.has_rejection_writer = false;
         this.rejection_writer = HTTPRejection._plain_answer();
     }
