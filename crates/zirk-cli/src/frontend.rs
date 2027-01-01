@@ -3199,6 +3199,15 @@ pub(crate) fn is_framework_route_placeholder(
             .any(|(_, file)| file.name().ends_with(FRAMEWORK_ROUTE_PLACEHOLDER_FILE))
 }
 
+/// The program after its decorators ran, and what they left.
+type Expansion = (
+    zirk_ast::Program,
+    zirk_sema::CheckedProgram,
+    Vec<zirk_decorators::ExpansionOrigin>,
+    Vec<zirk_decorators::TargetMetadataEmission>,
+    ReadBodies,
+);
+
 fn check_and_expand_decorators(
     sources: &mut zirk_diagnostics::SourceMap,
     program: &zirk_ast::Program,
@@ -3207,13 +3216,7 @@ fn check_and_expand_decorators(
     cancellation: Option<Arc<AtomicBool>>,
     bodies: Bodies,
     sink: &mut DiagnosticSink,
-) -> Option<(
-    zirk_ast::Program,
-    zirk_sema::CheckedProgram,
-    Vec<zirk_decorators::ExpansionOrigin>,
-    Vec<zirk_decorators::TargetMetadataEmission>,
-    ReadBodies,
-)> {
+) -> Option<Expansion> {
     if program.decorator_syntax_spans.is_empty() && program.decorator_declarations.is_empty() {
         let checked = match cancellation {
             Some(cancellation) => zirk_sema::check_with_globals_cancellable(

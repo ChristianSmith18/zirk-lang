@@ -77,10 +77,7 @@ pub(crate) fn used_by_decorators(program: &Program) -> Vec<Span> {
 fn reachable(program: &Program, mut words: Vec<String>) -> HashSet<Declaration> {
     let mut declared = HashMap::<&str, Vec<Declaration>>::new();
     let mut declare = |name, declaration| {
-        declared
-            .entry(name)
-            .or_insert_with(Vec::new)
-            .push(declaration);
+        declared.entry(name).or_default().push(declaration);
     };
     for (index, class) in program.classes.iter().enumerate() {
         declare(class.name.name.as_str(), Declaration::Class(index));
