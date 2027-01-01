@@ -3944,3 +3944,29 @@ fn what_cannot_be_compiled_yet_is_said() {
         assert!(stderr.contains(expected), "missing `{expected}`:\n{stderr}");
     }
 }
+
+#[test]
+fn each_command_shows_its_own_help() {
+    for (arguments, expected) in [
+        (["add", "--help"], "--git URL --rev REV"),
+        (["add", "-h"], "add <package>"),
+        (["new", "--help"], "new <name>"),
+        (["info", "--help"], "--routes"),
+        (
+            ["uninstall", "--help"],
+            "remove the managed per-user Zirk installation",
+        ),
+        (["format", "--help"], "--check"),
+    ] {
+        let output = Command::new(compiler()).args(arguments).output().unwrap();
+        let shown = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{arguments:?}");
+        assert!(output.stderr.is_empty(), "{arguments:?}");
+        assert!(
+            shown.starts_with(&format!("Usage: zirk {}\n", arguments[0])),
+            "{shown}"
+        );
+        assert!(shown.contains(expected), "{shown}");
+        assert!(!shown.contains("Options:"), "{shown}");
+    }
+}

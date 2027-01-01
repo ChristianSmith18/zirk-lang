@@ -2042,6 +2042,38 @@ share class HTTPResponse {
         };
     }
 
+    // For the generated code of a route: adds the headers that it declares,
+    // the name and the value of each one. They replace the ones of a response
+    // that the route created; a handler that returns a response decides its own.
+    static _with_headers(
+        response: HTTPResponse,
+        headers: List<String>,
+        created: Boolean,
+    ): HTTPResponse {
+        mut kept: List<String> = List();
+        mut at: UInt64 = 0;
+        while at + 1 < headers.length {
+            inmut name = headers[at].to_lowercase();
+            if created {
+                if name == "content-type" { response.header_data = [0, 0, 0, 0]; }
+            } else {
+                match response.header_values(name) {
+                    Ok(values) => { if values.length > 0 { kept.add(name); } }
+                    Error(_) => { }
+                }
+            }
+            at += 2;
+        }
+        at = 0;
+        while at + 1 < headers.length {
+            if !kept.contains(headers[at].to_lowercase()) {
+                _ = response.add_header(headers[at], headers[at + 1]);
+            }
+            at += 2;
+        }
+        return response;
+    }
+
     // `block` holds one encoded field after its count of four bytes.
     private append_header_block(block: Array<Byte>): Result<Void, HTTPHeaderError> {
         mut existing = this.header_data;
@@ -2704,23 +2736,31 @@ share class HTTPRejection {
     }
 }
 
-// The server writes the first four fields itself, in this order, and leaves
+// The server writes the first five fields itself, in this order, and leaves
 // the rest null.
 share class HTTPRequest {
     private inmut method_value: String;
     private inmut target_value: String;
     private inmut header_data: Array<Byte>;
     private inmut body_value: Array<Byte>;
+    private inmut client_value: String;
     private mut scope_value: HTTPRequestScope?;
     // Without this, the next one is not set.
     private mut has_writer: Boolean;
     private mut rejection_writer: Fn(HTTPRequest, HTTPRejection) => HTTPResponse;
 
-    private construct(method: String, target: String, headers: Array<Byte>, body: Array<Byte>) {
+    private construct(
+        method: String,
+        target: String,
+        headers: Array<Byte>,
+        body: Array<Byte>,
+        client: String,
+    ) {
         this.method_value = method;
         this.target_value = target;
         this.header_data = headers;
         this.body_value = body;
+        this.client_value = client;
         this.scope_value = null;
         this.has_writer = false;
         this.rejection_writer = HTTPRejection._plain_answer();
@@ -2735,6 +2775,7 @@ share class HTTPRequest {
         target: String,
         headers: HTTPHeaders = HTTPHeaders.create(),
         body: Array<Byte> = Array(0),
+        client_address: String? = null,
     ): Result<HTTPRequest, HTTPError> {
         inmut shown = target.bytes();
         if shown.length == 0 || shown.length > 65534 || shown[0] != 47 {
@@ -2765,6 +2806,7 @@ share class HTTPRequest {
                     received,
                     headers.encode_for_transport(),
                     body,
+                    client_address ?? "",
                 ))
             }
         };
@@ -2812,6 +2854,14 @@ share class HTTPRequest {
 
     method(): String { return this.method_value; }
     target(): String { return this.target_value; }
+
+    // The address of the other end of the connection, without its port. Behind
+    // a proxy it is the one of the proxy. Null for a request of
+    // `HTTPRequest.create` without one.
+    client_address(): String? {
+        if this.client_value == "" { return null; }
+        return this.client_value;
+    }
 
     // Never the query values, headers, cookies or body.
     #override to_string(): String {
@@ -2983,6 +3033,100 @@ share class HTTPFormData {
 
     get_all(name: String): List<String> {
         return HTTPFormData.values_for_name(this.fields, name);
+    }
+
+    // For the generated code of a route: the fields as the JSON of a class.
+    // `known` has the kind and the name of each field that is not one text:
+    // `integer`, `unsigned`, `number`, `boolean` or `text`, with `?` when it can
+    // be null and `[]` when it is a list. A text that is not of its kind stays
+    // as text, so reading the class says which field is wrong.
+    _as_json(known: List<String>): String throws JsonConversionError {
+        inmut writer = JSON.__codec_write_new();
+        _ = JSON.__codec_write_open(writer, true);
+        mut names: List<String> = List();
+        mut at: UInt64 = 0;
+        while at + 1 < known.length {
+            inmut name = known[at + 1];
+            mut kind = known[at];
+            inmut values = this.get_all(name);
+            names.add(name);
+            at += 2;
+            if kind.ends_with("[]") {
+                // No box of a group of boxes is the empty list.
+                _ = JSON.__codec_write_key(writer, name);
+                kind = kind.replace("[]", "");
+                _ = JSON.__codec_write_open(writer, false);
+                for value in values { HTTPFormData.write_value(writer, kind, value); }
+                _ = JSON.__codec_write_close(writer, false);
+            } else {
+                this.write_field(writer, name, kind, values);
+            }
+        }
+        mut is_name: Boolean = true;
+        for field in this.fields {
+            if is_name && !names.contains(field) {
+                names.add(field);
+                this.write_field(writer, field, "text", this.get_all(field));
+            }
+            is_name = !is_name;
+        }
+        _ = JSON.__codec_write_close(writer, true);
+        return JSON.__codec_write_finish(writer);
+    }
+
+    private write_field(writer: Dynamic, name: String, kind: String, values: List<String>): Void {
+        if values.length == 0 { return; }
+        _ = JSON.__codec_write_key(writer, name);
+        if values.length == 1 {
+            HTTPFormData.write_value(writer, kind, values[0]);
+            return;
+        }
+        // Repeated where one value is expected: reading the class fails.
+        _ = JSON.__codec_write_open(writer, false);
+        for value in values { _ = JSON.__codec_write_text(writer, value); }
+        _ = JSON.__codec_write_close(writer, false);
+    }
+
+    private static write_value(writer: Dynamic, kind: String, value: String): Void {
+        mut shown = kind;
+        if kind.ends_with("?") {
+            // An input that nobody filled is sent empty.
+            if value == "" {
+                _ = JSON.__codec_write_null(writer);
+                return;
+            }
+            shown = kind.replace("?", "");
+        }
+        if shown == "integer" {
+            match Int64.parse(value) {
+                Ok(read) => { _ = JSON.__codec_write_signed(writer, read); return; }
+                Error(_) => { }
+            }
+        }
+        if shown == "unsigned" {
+            match UInt64.parse(value) {
+                Ok(read) => { _ = JSON.__codec_write_unsigned(writer, read); return; }
+                Error(_) => { }
+            }
+        }
+        if shown == "number" {
+            match Float64.parse(value) {
+                Ok(read) => { _ = JSON.__codec_write_float(writer, read); return; }
+                Error(_) => { }
+            }
+        }
+        // A box without a value of its own sends `on`.
+        if shown == "boolean" {
+            if value == "true" || value == "on" {
+                _ = JSON.__codec_write_boolean(writer, true);
+                return;
+            }
+            if value == "false" || value == "off" {
+                _ = JSON.__codec_write_boolean(writer, false);
+                return;
+            }
+        }
+        _ = JSON.__codec_write_text(writer, value);
     }
 
     private static decode_fields_native(
@@ -4644,13 +4788,21 @@ share class HTTPModuleStart {
     private mut announced: UInt64 = 0;
     private mut current: HTTPModuleEvent? = null;
     private mut started: Int64 = 0;
+    private inmut replacements: List<HTTPModuleObject>;
+    private inmut used: List<Boolean>;
+    private mut found: Object? = null;
 
     private construct(
         observer: Fn(HTTPModuleEvent) => Void,
         modules: List<HTTPModuleEvent>,
         objects: List<HTTPModuleEvent>,
         before: List<UInt64>,
+        replacements: List<HTTPModuleObject>,
     ) {
+        this.replacements = replacements;
+        mut used: List<Boolean> = List();
+        for _ in replacements { used.add(false); }
+        this.used = used;
         this.observer = observer;
         this.modules = modules;
         this.objects = objects;
@@ -4662,12 +4814,13 @@ share class HTTPModuleStart {
         modules: List<HTTPModuleEvent>,
         objects: List<HTTPModuleEvent>,
         before: List<UInt64>,
+        replacements: List<HTTPModuleObject>,
     ): HTTPModuleStart {
-        return HTTPModuleStart(observer, modules, objects, before);
+        return HTTPModuleStart(observer, modules, objects, before, replacements);
     }
 
     static silent(): HTTPModuleStart {
-        return HTTPModuleStart((event: HTTPModuleEvent): Void => {}, [], [], []);
+        return HTTPModuleStart((event: HTTPModuleEvent): Void => {}, [], [], [], []);
     }
 
     creating(index: UInt64): Void {
@@ -4687,7 +4840,41 @@ share class HTTPModuleStart {
         this.tell(HTTPModuleEvent(event.kind, event.name, event.module, event.global, elapsed));
     }
 
-    finish(): Void { this.announce(this.modules.length); }
+    // Whether the program gave an object for a class, which is then the next
+    // `replacement`. With two for the same class, the last one counts.
+    replaces<S>(service: Class<S>): Boolean {
+        this.found = null;
+        mut at: UInt64 = 0;
+        for known in this.replacements {
+            if known.provides(service) {
+                this.used[at] = true;
+                this.found = known.object();
+            }
+            at += 1;
+        }
+        return this.found != null;
+    }
+
+    // Only after `replaces` says that there is one.
+    replacement(): Object {
+        inmut found = this.found;
+        if found == null { return this; }
+        return found;
+    }
+
+    finish(): Void throws InvalidArgumentError {
+        mut at: UInt64 = 0;
+        for known in this.replacements {
+            if !this.used[at] {
+                throw InvalidArgumentError(
+                    "`" + known.service_name() + "` cannot be replaced: " +
+                    "it is not a provider of the application, or each request creates its own",
+                );
+            }
+            at += 1;
+        }
+        this.announce(this.modules.length);
+    }
 
     failed(error: Throwable): Throwable {
         inmut event = this.current;
@@ -4724,6 +4911,14 @@ share class HTTPModuleObject {
         return HTTPModuleObject(service, value);
     }
 
+    // The same with the type checked: the value is of the class or of one that
+    // extends it.
+    static of<S, V from S>(service: Class<S>, value: V): HTTPModuleObject {
+        return HTTPModuleObject(service, value as Object);
+    }
+
+    service_name(): String { return this.service.name; }
+
     provides<S>(service: Class<S>): Boolean { return this.service == service; }
     object(): Object { return this.value; }
 }
@@ -4754,15 +4949,18 @@ share class HTTPModule {
     static create<T>(
         module: Class<T>,
         observer: Fn(HTTPModuleEvent) => Void = (event: HTTPModuleEvent): Void => {},
+        // Objects to use in place of the ones of some providers, as in a test.
+        // `HTTPModuleObject.of(Clock, StoppedClock())` makes one.
+        replacements: List<HTTPModuleObject> = [],
     ): HTTPModule throws Throwable {
-        return _zirk_http_module(module, observer);
+        return _zirk_http_module(module, observer, replacements);
     }
 
     static of(
         name: String,
         routes: List<HTTPRouteHandler>,
         steps: List<HTTPModuleStep>,
-        objects: List<HTTPModuleObject>,
+        objects: List<HTTPModuleObject> = [],
     ): HTTPModule {
         return HTTPModule(name, routes, steps, objects);
     }
@@ -4810,6 +5008,7 @@ share class HTTPModuleRoutes {
 fn _zirk_http_module<T>(
     module: Class<T>,
     observer: Fn(HTTPModuleEvent) => Void,
+    replacements: List<HTTPModuleObject>,
 ): HTTPModule throws Throwable {
     throw InvalidArgumentError("the class is not a module of this program");
 }

@@ -212,6 +212,25 @@ impl GeneratedValidationRule {
     }
 }
 
+/// The name of the function that only runs the rules of the parameters of the
+/// route handler `handler`, which starts at `start`. A route with steps around
+/// the call runs it before them.
+pub fn parameter_rules_name(handler: &str, start: u32) -> String {
+    format!("__zirk_internal_rules_{handler}_{start}")
+}
+
+/// The handlers of the routes, in a program with steps around a call.
+fn handlers_with_steps(emissions: &[TargetMetadataEmission]) -> Vec<Span> {
+    let has_steps = emissions.iter().any(|emission| {
+        emission.schema == "route_step"
+            && metadata_string_field(emission, "stage") == Some("around")
+    });
+    (emissions.iter())
+        .filter(|emission| has_steps && emission.schema == "route")
+        .map(|emission| emission.target_span)
+        .collect()
+}
+
 /// How a `ParameterError` names the parameter that it is about.
 pub fn parameter_place(name: &str, start: u32) -> String {
     format!("{name}@{start}")
@@ -2881,6 +2900,8 @@ fn decorator_target_metadata_classes(name: &str, span: Span) -> Vec<ClassDecl> {
                 list_field("parameters", &parameter_name),
                 list_field("type_parameters", &type_parameter_name),
                 list_field("contracts", "String"),
+                // Last, because packages read the others by position.
+                list_field("owner_decorators", &decorator_name),
             ])
             .collect(),
         ),
@@ -3080,6 +3101,7 @@ fn decorator_target_metadata_input(
                 .map(CompileTimeInput::String)
                 .collect(),
         ),
+        member_decorators::of_owner(program, application),
     ])
 }
 
@@ -5619,6 +5641,7 @@ fn expand_inner_round(
         &mut erased,
         complete.as_ref().unwrap_or(&resolved),
         staged_generated_validators,
+        &handlers_with_steps(&staged_framework_metadata),
         sink,
     ) || sink.has_errors()
     {
@@ -5975,6 +5998,13 @@ fn emit_metadata_duplicate(
     first: &TargetMetadataEmission,
     key: &str,
 ) {
+    // The records go in the order of their identities, not of the source.
+    let (at, first_at) = (emission.application_span, first.application_span);
+    let (first, emission) = if at.file == first_at.file && at.start < first_at.start {
+        (emission, first)
+    } else {
+        (first, emission)
+    };
     let mut diagnostic = source_error(
         sources,
         Code::new("E0497"),
@@ -7708,10 +7738,8 @@ fn decode_framework_metadata_emission(
             }),
             _ => false,
         };
-        if !matches!(
-            binding,
-            Some("path" | "query" | "header" | "cookie" | "json_body" | "dependency")
-        ) || position.is_none()
+        if binding.and_then(RouteParameterBinding::from_name).is_none()
+            || position.is_none()
             || !validators
         {
             return Err(source_error(
@@ -7723,7 +7751,7 @@ fn decode_framework_metadata_emission(
                 intrinsic.span,
                 "route bindings require a supported source, a non-negative parameter position, and closed validators",
                 Some(
-                    "use path, query, header, cookie, json_body, or dependency with required, non_empty, min, max, min_length, or max_length validators",
+                    "use path, query, header, cookie, json_body, form_body, dependency, request, client_address, or created with required, non_empty, min, max, min_length, or max_length validators",
                 ),
             ));
         }
@@ -9857,6 +9885,7 @@ fn apply_staged_generated_validators(
     program: &mut Program,
     checked: &CheckedProgram,
     mut validators: Vec<StagedGeneratedValidator>,
+    handlers: &[Span],
     sink: &mut DiagnosticSink,
 ) -> bool {
     // A parameter that is also a field has the rule once, as a field: the
@@ -9968,67 +9997,164 @@ fn apply_staged_generated_validators(
         return false;
     }
 
+    // Before the rules go into the bodies, and with expressions of their own.
+    if let Some(issues) = &issues
+        && !add_parameter_rules(sources, program, &validators, handlers, issues)
+    {
+        return false;
+    }
+
     // Prefix operations are inserted in reverse so their runtime order stays
     // identical to source order. Constructor rules run after constructor
     // assignments, immediately before every normal exit.
     for validator in validators.iter().rev() {
-        match &validator.rule {
-            _ if !validator.is_on_parameter() => {}
-            GeneratedValidationRule::That(rule) => {
-                let (Some(issues), Some(ty)) = (&issues, &validator.ty) else {
-                    return false;
-                };
-                let name = &validator.target_name;
-                let Some(check) = rule.check(sources, validator, issues, name, name, ty) else {
-                    return false;
-                };
-                let at = validator.application_span;
-                let thrown = issues.throw_of_parameter(issues.found(at), validator);
-                let statement = issues.report_with(vec![check], thrown, at);
-                if !insert_parameter_validation(
-                    program,
-                    validator.target_span,
-                    validator.error(),
-                    validator.application_span,
-                    statement,
-                ) {
-                    return false;
-                }
-            }
-            GeneratedValidationRule::MinimumNumeric(bound)
-            | GeneratedValidationRule::MaximumNumeric(bound) => {
-                let Some(parameter_type) =
-                    parameter_validation_type(program, validator.target_span)
-                else {
-                    return false;
-                };
-                let mut statement = numeric_check(
-                    &validator.target_name,
-                    &validator.target_name,
-                    &parameter_type,
-                    bound,
-                    matches!(validator.rule, GeneratedValidationRule::MinimumNumeric(_)),
-                    &validator.decorator_name,
-                    validator.application_span,
-                );
-                if let Some(issues) = &issues {
-                    issues.report_one(&mut statement, validator, &validator.target_name);
-                }
-                if !insert_parameter_validation(
-                    program,
-                    validator.target_span,
-                    validator.error(),
-                    validator.application_span,
-                    statement,
-                ) {
-                    return false;
-                }
-            }
-            // Decoding accepts the other rules only for a field.
-            _ => return false,
+        if !validator.is_on_parameter() {
+            continue;
+        }
+        let Some(statement) = parameter_check(sources, program, validator, issues.as_deref())
+        else {
+            return false;
+        };
+        if !insert_parameter_validation(
+            program,
+            validator.target_span,
+            validator.error(),
+            validator.application_span,
+            statement,
+        ) {
+            return false;
         }
     }
     apply_constructor_field_validators(sources, program, &validators, issues.as_deref())
+}
+
+/// The statement that throws when a parameter does not follow its rule.
+fn parameter_check(
+    sources: &mut SourceMap,
+    program: &mut Program,
+    validator: &StagedGeneratedValidator,
+    issues: Option<&IssueClasses>,
+) -> Option<Stmt> {
+    let name = &validator.target_name;
+    match &validator.rule {
+        GeneratedValidationRule::That(rule) => {
+            let (issues, ty) = (issues?, validator.ty.as_ref()?);
+            let check = rule.check(sources, validator, issues, name, name, ty)?;
+            let at = validator.application_span;
+            let thrown = issues.throw_of_parameter(issues.found(at), validator);
+            Some(issues.report_with(vec![check], thrown, at))
+        }
+        GeneratedValidationRule::MinimumNumeric(bound)
+        | GeneratedValidationRule::MaximumNumeric(bound) => {
+            let parameter_type = parameter_validation_type(program, validator.target_span)?;
+            let mut statement = numeric_check(
+                name,
+                name,
+                &parameter_type,
+                bound,
+                matches!(validator.rule, GeneratedValidationRule::MinimumNumeric(_)),
+                &validator.decorator_name,
+                validator.application_span,
+            );
+            if let Some(issues) = issues {
+                issues.report_one(&mut statement, validator, name);
+            }
+            Some(statement)
+        }
+        // Decoding accepts the other rules only for a field.
+        _ => None,
+    }
+}
+
+/// Adds, next to each of `handlers` whose parameters have rules, the function
+/// that only runs them: see [`parameter_rules_name`].
+fn add_parameter_rules(
+    sources: &mut SourceMap,
+    program: &mut Program,
+    validators: &[StagedGeneratedValidator],
+    handlers: &[Span],
+    issues: &IssueClasses,
+) -> bool {
+    fn plain(params: &[Param], issues: &IssueClasses, at: Span) -> Vec<Param> {
+        (params.iter())
+            .map(|param| Param {
+                name: Ident::new(&param.name.name, issues.place(at)),
+                decorators: Vec::new(),
+                default: None,
+                span: issues.place(at),
+                ..param.clone()
+            })
+            .collect()
+    }
+
+    let mut done = HashSet::new();
+    for handler in handlers {
+        let of_handler = (validators.iter())
+            .filter(|rule| rule.is_on_parameter())
+            .filter(|rule| {
+                handler.file == rule.target_span.file
+                    && handler.start <= rule.target_span.start
+                    && rule.target_span.end <= handler.end
+            })
+            .collect::<Vec<_>>();
+        let Some(first) = of_handler.first() else {
+            continue;
+        };
+        if !done.insert((handler.file, handler.start)) {
+            continue;
+        }
+        let at = first.application_span;
+        let mut statements = Vec::new();
+        for validator in &of_handler {
+            let Some(check) = parameter_check(sources, program, validator, Some(issues)) else {
+                return false;
+            };
+            statements.push(check);
+        }
+        let body = Block {
+            statements,
+            span: at,
+        };
+        let name = |handler_name: &str| {
+            Ident::new(
+                parameter_rules_name(handler_name, handler.start),
+                issues.place(at),
+            )
+        };
+        let mut throws = None;
+        include_throw_type(&mut throws, &issues.parameter_error, at);
+        if let Some(function) = (program.functions.iter()).find(|item| item.span == *handler) {
+            let mut rules = function.clone();
+            rules.name = name(&function.name.name);
+            rules.params = plain(&function.params, issues, at);
+            rules.return_type = Some(TypeRef::new("Void", at));
+            rules.throws = throws;
+            rules.body = body;
+            rules.decorators = Vec::new();
+            rules.span = at;
+            program.functions.push(rules);
+            continue;
+        }
+        let Some(class) = (program.classes.iter_mut())
+            .find(|class| class.methods.iter().any(|method| method.span == *handler))
+        else {
+            continue;
+        };
+        let Some(method) = class.methods.iter().find(|method| method.span == *handler) else {
+            continue;
+        };
+        let mut rules = method.clone();
+        rules.name = name(&method.name.name);
+        rules.params = plain(&method.params, issues, at);
+        rules.return_type = Some(TypeRef::new("Void", at));
+        rules.throws = throws;
+        rules.body = Some(body);
+        rules.decorators = Vec::new();
+        rules.is_override = false;
+        rules.span = at;
+        class.methods.push(rules);
+    }
+    true
 }
 
 /// Checks the fields that have rules at the end of each constructor of their

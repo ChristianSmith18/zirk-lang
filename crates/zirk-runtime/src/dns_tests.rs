@@ -999,6 +999,7 @@ fn an_http_request_asks_the_clients_resolver() {
             url,
             headers: Headers::default(),
             body: Vec::new(),
+            client: None,
         };
         // Refused by the address policy, or by the transport, never answered.
         assert!(matches!(

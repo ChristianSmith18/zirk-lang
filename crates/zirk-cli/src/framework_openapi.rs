@@ -90,7 +90,7 @@ fn generate_document(
         let mut parameters = Vec::new();
         let mut request_body = None;
         for binding in route_bindings {
-            if binding.is_variadic || binding.binding == RouteParameterBinding::Dependency {
+            if binding.is_variadic || !binding.binding.is_sent() {
                 continue;
             }
             let schema = schemas
@@ -134,7 +134,13 @@ fn generate_document(
                     request_body =
                         Some(serde_json::json!({ "required": required, "content": content }));
                 }
-                RouteParameterBinding::Dependency => {}
+                RouteParameterBinding::FormBody => {
+                    request_body = Some(serde_json::json!({
+                        "required": required,
+                        "content": { "application/x-www-form-urlencoded": { "schema": schema } },
+                    }));
+                }
+                _ => {}
             }
         }
         let response_schema = if response_type == "Void" || response_type == "Unit" {
@@ -169,8 +175,13 @@ fn generate_document(
             PortableFrameworkValue::Record(fields)
                 if matches!(fields.get(2), Some(PortableFrameworkValue::String(name)) if name == "Void")
         );
-        let success = if returns_nothing { "204" } else { "200" };
-        responses.insert(success.to_owned(), serde_json::Value::Object(response));
+        let usual = if returns_nothing { 204 } else { 200 };
+        let success = crate::frontend::portable_component_field(&route.descriptor, "status")
+            .and_then(crate::frontend::portable_framework_string)
+            .and_then(|status| status.parse::<i128>().ok())
+            .filter(|status| (200..=399).contains(status))
+            .unwrap_or(usual);
+        responses.insert(success.to_string(), serde_json::Value::Object(response));
         for error in records
             .iter()
             .filter(|record| record.schema == "route_error" && record.target.id == route.target.id)

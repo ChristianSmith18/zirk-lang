@@ -652,6 +652,8 @@ pub struct HttpServerRequest {
     pub target: *mut c_void,
     pub headers: *mut c_void,
     pub body: *mut c_void,
+    /// The client's address, or an empty text.
+    pub client: *mut c_void,
 }
 
 /// Response fields written by the generated handler thunk. The returned
@@ -1308,6 +1310,7 @@ fn http3_request_values(
         .map_err(|_| crate::http_runtime::HttpRuntimeError::InvalidRequest)?;
     let mut values = HttpRequestValues::new(method, url);
     values.method_token = method_token;
+    values.client = request.extensions().get::<std::net::IpAddr>().copied();
     for (name, _) in request.headers().iter() {
         for value in request.headers().get_all(name).iter() {
             values
@@ -2058,8 +2061,12 @@ pub(crate) fn serve_once_with_callback(
     // The handler runs in a task of its own; the context stays rooted on this
     // caller's stack, which waits for it.
     let context = context as usize;
-    let handler =
-        move |request| invoke_http_server_callback(request, callback, context as *mut c_void);
+    let stream = stream.into();
+    let client = stream.client();
+    let handler = move |mut request: HttpRequestValues| {
+        request.client = client;
+        invoke_http_server_callback(request, callback, context as *mut c_void)
+    };
     if require_http2 {
         return crate::http_runtime::serve_http2_requests_with_limits(
             stream,
@@ -2069,7 +2076,6 @@ pub(crate) fn serve_once_with_callback(
             handler,
         );
     }
-    let stream = stream.into();
     crate::http_runtime::serve_connection(
         stream,
         secure,
@@ -2095,7 +2101,15 @@ pub(crate) fn invoke_http_server_callback(
     };
 
     // Rooted before the first allocation: each of these can collect.
-    let (mut rooted_method, mut rooted_target, mut rooted_headers, mut rooted_body) = (
+    let client = (request.client).map_or_else(String::new, |address| address.to_string());
+    let (
+        mut rooted_method,
+        mut rooted_target,
+        mut rooted_headers,
+        mut rooted_body,
+        mut rooted_client,
+    ) = (
+        std::ptr::null_mut(),
         std::ptr::null_mut(),
         std::ptr::null_mut(),
         std::ptr::null_mut(),
@@ -2106,17 +2120,20 @@ pub(crate) fn invoke_http_server_callback(
         (&mut rooted_target as *mut *mut c_void).cast(),
         (&mut rooted_headers as *mut *mut c_void).cast(),
         (&mut rooted_body as *mut *mut c_void).cast(),
+        (&mut rooted_client as *mut *mut c_void).cast(),
     ];
     unsafe { crate::zirk_rt_push_frame(roots.as_mut_ptr(), roots.len() as i64) };
     rooted_method = crate::string::alloc_owned(request.method.as_str());
     rooted_target = crate::string::alloc_owned(&target);
     rooted_headers = crate::array::alloc_byte_array(&encoded_headers);
     rooted_body = crate::array::alloc_byte_array(&request.body);
+    rooted_client = crate::string::alloc_owned(&client);
     let borrowed = HttpServerRequest {
         method: rooted_method,
         target: rooted_target,
         headers: rooted_headers,
         body: rooted_body,
+        client: rooted_client,
     };
     let mut response = HttpServerResponse {
         status: 500,

@@ -20,4 +20,4 @@
 ## 4. Close
 
 - [x] 4.1 Document both modules.
-- [ ] 4.2 Run the full suite and `openspec validate --strict`.
+- [x] 4.2 Run the full suite and `openspec validate --strict`.

@@ -124,6 +124,8 @@ pub struct HttpRequestValues {
     pub url: Url,
     pub headers: Headers,
     pub body: Vec<u8>,
+    /// The address that a server received the request from.
+    pub client: Option<std::net::IpAddr>,
 }
 
 impl HttpRequestValues {
@@ -134,6 +136,7 @@ impl HttpRequestValues {
             url,
             headers: Headers::new(),
             body: Vec::new(),
+            client: None,
         }
     }
 
@@ -1051,6 +1054,7 @@ mod tests {
             url: Url::parse("https://example.com/").unwrap(),
             headers,
             body: Vec::new(),
+            client: None,
         };
 
         let debug = format!("{request:?}");

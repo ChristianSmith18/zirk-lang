@@ -12,4 +12,4 @@
 ## 3. Close
 
 - [x] 3.1 Document it in the handbook.
-- [ ] 3.2 Run the full suite and `openspec validate --strict`.
+- [x] 3.2 Run the full suite and `openspec validate --strict`.

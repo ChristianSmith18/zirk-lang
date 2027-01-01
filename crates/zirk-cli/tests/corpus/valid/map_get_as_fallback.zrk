@@ -1,0 +1,17 @@
+import { stdout } from std.io;
+
+fn first(names: Map<String, String>, a: String, b: String): String? {
+    return names.get(a) ?? names.get(b);
+}
+
+fn main(): Void {
+    inmut names: Map<String, String> = Map();
+    names.set("b", "two");
+    stdout.println(first(names, "a", "b") ?? "none");
+    stdout.println(first(names, "b", "a") ?? "none");
+    stdout.println(first(names, "a", "c") ?? "none");
+    inmut counts: Map<String, Int32?> = Map();
+    counts.set("none", null);
+    stdout.println((counts.get("x") ?? counts.get("none") ?? 7).to_string());
+}
+main();

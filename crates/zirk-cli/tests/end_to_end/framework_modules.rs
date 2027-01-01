@@ -5,10 +5,10 @@ use super::*;
 use std::net::SocketAddr;
 
 const FRAMEWORK: &str = r#"
-import { HTTPModule, HTTPModuleEvent, HTTPModuleEventKind, HTTPNext, HTTPRejection, HTTPRejectionSource, HTTPRequest, HTTPResponder, HTTPResponse, HTTPRouter, HTTPRouteStep, HTTPServer } from std.http;
+import { HTTPModule, HTTPModuleEvent, HTTPModuleEventKind, HTTPModuleObject, HTTPNext, HTTPRejection, HTTPRejectionSource, HTTPRequest, HTTPResponder, HTTPResponse, HTTPRouter, HTTPRouteStep, HTTPServer } from std.http;
 import { stdout } from std.io;
 
-class RouteDescriptor { construct(public method: String, public path: String, public handler: String, public response_type: String, public media_types: String) {} }
+class RouteDescriptor { construct(public method: String, public path: String, public handler: String, public response_type: String, public media_types: String, public status: String, public headers: Array<String>) {} }
 class RouteParameterDescriptor { construct(public parameter: String, public position: String, public label: String, public type_name: String, public binding: String, public key: String, public validators: Array<String>) {} }
 class ProviderDescriptor { construct(public token: String, public qualifier: String, public implementation: String, public factory: String, public scope: String, public dependencies: Array<String>) {} }
 class RouteStepDescriptor { construct(public handler: String, public step: String, public stage: String, public order: Int32) {} }
@@ -33,7 +33,13 @@ share trait Guard implements HTTPRouteStep {
 
 share contract Controlled {}
 share fn no_strings(): Array<String> { return []; }
-share fn dec Get(path: String) { method(target) { } }
+share fn dec Get(path: String) { method(target) {
+    mut served: Boolean = false;
+    for applied in target.owner_decorators { if applied.name == "Controller" { served = true; } }
+    if !served { target.error("@Get needs a class with @Controller"); }
+} }
+share fn dec Status(code: Int32) { method(target) { } }
+share repeatable fn dec Header(name: String, value: String) { method(target) { } }
 share fn dec Guards(guard: Class<Guard>) { method(target) { } }
 share fn dec Wrap(step: Class<HTTPRouteStep>) { method(target) { } }
 share fn dec Path(key: String) { parameter(target) { match target.transform { Augment(builder) => { builder.emit_metadata("route_parameter", RouteParameterDescriptor(target.name, target.position, target.name, target.type_name, "path", key, no_strings())); } _ => {} } } }
@@ -50,8 +56,14 @@ share fn dec Controller(prefix: String) { class(target) { match target.transform
     mut needs: Array<String> = [];
     for member in target.members {
         if member.kind == "constructor" { for parameter in member.parameters { needs = [...needs, parameter.type_name]; } }
+        mut headers: Array<String> = [];
+        mut status: String = "";
         for applied in member.decorators { for argument in applied.arguments {
-            if applied.name == "Get" { builder.emit_metadata("route", RouteDescriptor("POST", prefix + argument.value, member.name, member.type_name, "text/plain")); }
+            if applied.name == "Header" { headers = [...headers, argument.value]; }
+            if applied.name == "Status" { status = argument.value; }
+        } }
+        for applied in member.decorators { for argument in applied.arguments {
+            if applied.name == "Get" { builder.emit_metadata("route", RouteDescriptor("POST", prefix + argument.value, member.name, member.type_name, "text/plain", status, headers)); }
             if applied.name == "Guards" { builder.emit_metadata("route_step", RouteStepDescriptor(member.name, argument.value, "before", 0)); }
             if applied.name == "Wrap" { builder.emit_metadata("route_step", RouteStepDescriptor(member.name, argument.value, "around", 0)); }
         } }
@@ -79,6 +91,9 @@ share class App {
         _ = this.router.register_route_table(application.routes());
     }
     static create<T>(module: Class<T>): App throws Throwable { return App(HTTPModule.create(module)); }
+    static create_with<T, S, V from S>(module: Class<T>, service: Class<S>, value: V): App throws Throwable {
+        return App(HTTPModule.create(module, replacements: [HTTPModuleObject.of(service, value)]));
+    }
     static create_loudly<T>(module: Class<T>): App throws Throwable {
         return App(HTTPModule.create(module, (event: HTTPModuleEvent): Void => {
             inmut kind = match event.kind { HTTPModuleEventKind.Module => "module "; HTTPModuleEventKind.Provider => "provider "; HTTPModuleEventKind.Controller => "controller "; };
@@ -116,7 +131,7 @@ share class App {
 "#;
 
 const APPLICATION: &str = r#"
-import { App, Body, Controlled, Controller, Get, Guard, Guards, Injectable, Length, Module, Path, Refused, Wrap } from "./framework";
+import { From, App, Body, Controlled, Controller, Get, Guard, Guards, Injectable, Length, Module, Path, Refused, Wrap } from "./framework";
 import { HTTPNext, HTTPRequest, HTTPResponse, HTTPRouteStep } from std.http;
 import { JSONCodec } from std.json;
 import { stdout } from std.io;
@@ -158,6 +173,7 @@ share class Draft { @Length(3) name: String; amount: Int32 = 1; note: String?; }
     @Wrap(Marker) @Get("/number/:id") number(@Path("id") id: Int32): String { return id.to_string(); }
     @Get("/new") create(@Body() item: NewItem): String { return item.name + " " + item.tag; }
     @Get("/draft") draft(@Body() item: Draft): String { return item.name + " " + item.amount.to_string() + " " + (item.note ?? "-"); }
+    @Get("/address") address(@From("client_address", "", "required") address: String): String { return address; }
 }
 @Controller("/hidden") share class Hidden implements Controlled { construct() {} @Get("/") show(): String { return "hidden"; } }
 @Module([], [], [Keys, KeyGuard], [KeyGuard]) share class KeysModule implements Controlled { construct() {} }
@@ -335,6 +351,7 @@ fn a_module_serves_guarded_routes_and_checks_the_body() {
         ),
         ("/items/draft", "", r#"{"name":"a"}"#),
         ("/items/draft", "", r#"{"amount":4}"#),
+        ("/items/address", "", ""),
         ("/hidden/", "", ""),
     ];
     let (printed, answers) = serve("guards", APPLICATION, &requests);
@@ -368,11 +385,12 @@ fn a_module_serves_guarded_routes_and_checks_the_body() {
         (200, "lamp 4 new"),
         (400, "Invalid JSON request body"),
         (400, "Invalid JSON request body"),
+        (200, "127.0.0.1"),
     ];
     for ((answer, expected), request) in answers.iter().zip(expected).zip(requests) {
         assert_eq!((answer.0, answer.1.as_str()), expected, "{request:?}");
     }
-    assert_eq!(answers[15].0, 404, "no module reaches `Hidden`");
+    assert_eq!(answers[16].0, 404, "no module reaches `Hidden`");
 }
 
 #[test]
@@ -898,7 +916,10 @@ fn twice(@Min(2) id: Int32): Int32 { return id * 2; }
 
 @Injectable() share class Marker implements HTTPRouteStep {
     construct() {}
-    run(request: HTTPRequest, next: HTTPNext): HTTPResponse { return next.proceed(request); }
+    run(request: HTTPRequest, next: HTTPNext): HTTPResponse {
+        stdout.println("around " + request.path());
+        return next.proceed(request);
+    }
 }
 @Controller("/users") share class Users implements Controlled {
     construct() {}
@@ -944,6 +965,7 @@ fn main(): Void {
         // The rule of the handler rejects the request, and the one of another
         // function is a failure of the program.
         show(app, "/users/1", "");
+        // Nothing runs around a call that does not happen.
         show(app, "/users/wrapped/1", "");
         show(app, "/users/wrapped/2", "");
         show(app, "/users/own", "");
@@ -967,8 +989,274 @@ fn the_decorators_of_std_data_work_in_the_routes() {
         format!(
             "200 {user}\n400 Invalid JSON request body\n400 Invalid JSON request body\n200 [{user}]\n\
              200 {{\"name\":\"Ana\",\"e_mail\":\"a@b.cl\",\"id\":9}}\n\
-             200 3\n400 Invalid route parameter\n400 Invalid route parameter\n200 2\n500 Internal Server Error\n{user}\n"
+             200 3\n400 Invalid route parameter\n400 Invalid route parameter\naround /users/wrapped/2\n200 2\n500 Internal Server Error\n{user}\n"
         ),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// What a route says about its answer, and the parameters that are not a part
+/// of the path.
+const ANSWERS: &str = r#"
+import { App, Controlled, Controller, From, Get, Header, Module, Path, Status } from "./framework";
+import { HTTPFormData, HTTPHeaders, HTTPMethod, HTTPRequest, HTTPResponse } from std.http;
+import { Min } from std.data::validate;
+import { Name, Trim } from std.data::transform;
+import { stdout } from std.io;
+
+share enum Color { Red, Blue }
+share class Order {
+    @Trim name: String;
+    @Min(1) amount: Int32;
+    @Name("e_mail") email: String?;
+    gift: Boolean = false;
+    price: Float64?;
+    color: Color = Color.Red;
+    tags: List<String>;
+    sizes: List<Int32>;
+}
+share class Draft {
+    private mut code: Int32;
+    construct() { this.code = 200; }
+    with_code(code: Int32): Draft { this.code = code; return this; }
+    text(value: String): HTTPResponse { return HTTPResponse.from_text(this.code, value); }
+}
+
+@Controller("/a") share class Answers implements Controlled {
+    construct() {}
+    @Status(201) @Header("X-One", "1") @Header("X-Two", "two words") @Get("/text") text(): String { return "made"; }
+    @Status(202) @Header("Content-Type", "application/problem+json") @Get("/list") list(): List<Order> { return []; }
+    @Status(201) @Get("/empty") empty(): Void { }
+    @Header("x-one", "route") @Header("x-two", "route") @Status(201) @Get("/own") own(): HTTPResponse {
+        inmut answer = HTTPResponse.from_text(203, "own");
+        _ = answer.add_header("X-One", "handler");
+        return answer;
+    }
+    @Get("/request/:id") request(@From("request", "", "required") request: HTTPRequest, @Path("id") id: Int32): String {
+        return request.method() + " " + request.path() + " " + id.to_string();
+    }
+    @Get("/address") address(
+        @From("client_address", "", "required") shown: String,
+        @From("client_address", "", "required") known: String?,
+    ): String { return "[" + shown + "] " + (known == null).to_string(); }
+    @Get("/draft") draft(@From("created", "", "required") draft: Draft): HTTPResponse { return draft.with_code(206).text("draft"); }
+    @Get("/form") form(@From("form_body", "", "required") order: Order): Order { return order; }
+    @Get("/fields") fields(@From("form_body", "", "required") form: HTTPFormData): String { mut all: String = ""; for one in form.get_all("a") { all = all + one + "-"; } return all; }
+}
+@Module([Answers], [], [], []) share class AppModule implements Controlled { construct() {} }
+
+fn bytes(text: String): Array<Byte> {
+    inmut read = text.bytes();
+    mut all: Array<Byte> = Array(read.length);
+    mut at: UInt64 = 0;
+    while at < read.length { all[at] = read[at]; at += 1; }
+    return all;
+}
+fn show(app: App, target: String, body: String = "", media: String = "application/x-www-form-urlencoded", client: String? = null): Void {
+    mut headers = HTTPHeaders.create();
+    _ = headers.add("Content-Type", media);
+    match HTTPRequest.create(HTTPMethod.Post, target, headers, bytes(body), client) {
+        Error(_) => { stdout.println("refused"); }
+        Ok(request) => {
+            inmut answer = app.answer(request);
+            mut shown = answer.status_code().to_string();
+            for name in ["content-type", "x-one", "x-two"] {
+                match answer.header_values(name) { Ok(values) => { for value in values { shown += " (" + value + ")"; } } Error(_) => { } }
+            }
+            stdout.println(shown + " " + (match answer.text() { Ok(text) => text; Error(_) => "-"; }));
+        }
+    }
+}
+fn main(): Void {
+    try {
+        inmut app: App = App.create(AppModule).explaining();
+        show(app, "/a/text");
+        show(app, "/a/list");
+        show(app, "/a/empty");
+        show(app, "/a/own");
+        show(app, "/a/request/7?x=1");
+        show(app, "/a/address");
+        show(app, "/a/address", "", "text/plain", "10.0.0.9");
+        show(app, "/a/draft");
+        show(app, "/a/form", "name=+Ana+&amount=5&e_mail=a%40b.cl&gift=on&price=2.5&color=Blue&tags=x&tags=y&sizes=1&sizes=2");
+        show(app, "/a/form", "name=Ana&amount=5&price=");
+        show(app, "/a/form", "name=Ana&amount=0");
+        show(app, "/a/form", "name=Ana&amount=five");
+        show(app, "/a/form", "name=Ana&amount=1&amount=2");
+        show(app, "/a/form", "name=%ZZ");
+        show(app, "/a/form", "name=Ana", "application/json");
+        show(app, "/a/fields", "a=1&b=2&a=3");
+    } catch Throwable(error) { stdout.println("failed " + error.message()); }
+}
+main();
+"#;
+
+#[test]
+fn a_route_declares_its_status_its_headers_and_other_parameters() {
+    let project = write_quiet_project("answers", ANSWERS);
+    let output = TestCommand::new(compiler())
+        .args(["run", "."])
+        .current_dir(&project)
+        .output()
+        .unwrap();
+    assert_eq!(
+        normalize(&String::from_utf8_lossy(&output.stdout)),
+        concat!(
+            "201 (text/plain; charset=utf-8) (1) (two words) made\n",
+            "202 (application/problem+json) []\n",
+            "201 \n",
+            "203 (text/plain; charset=utf-8) (handler) (route) own\n",
+            "200 (text/plain; charset=utf-8) POST /a/request/7 7\n",
+            "200 (text/plain; charset=utf-8) [] true\n",
+            "200 (text/plain; charset=utf-8) [10.0.0.9] false\n",
+            "206 (text/plain; charset=utf-8) draft\n",
+            r#"200 (application/json) {"name":"Ana","amount":5,"e_mail":"a@b.cl","gift":true,"price":2.5,"color":"Blue","tags":["x","y"],"sizes":[1,2]}"#,
+            "\n",
+            r#"200 (application/json) {"name":"Ana","amount":5,"e_mail":null,"gift":false,"price":null,"color":"Red","tags":[],"sizes":[]}"#,
+            "\n",
+            "422 (text/plain; charset=utf-8) /a/form|body|order|Invalid form|amount Min must be at least 1\n",
+            "422 (text/plain; charset=utf-8) /a/form|body|order|Invalid form\n",
+            "422 (text/plain; charset=utf-8) /a/form|body|order|Invalid form\n",
+            "422 (text/plain; charset=utf-8) /a/form|body|order|Invalid form\n",
+            "415 (text/plain; charset=utf-8) /a/form|body|order|Unsupported media type\n",
+            "200 (text/plain; charset=utf-8) 1-3-\n",
+        ),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn a_route_says_why_its_answer_or_its_parameter_is_not_possible() {
+    for (name, member, expected) in [
+        (
+            "status",
+            r#"@Status(404) @Get("/") run(): String { return ""; }"#,
+            "its status is 404",
+        ),
+        (
+            "no_content",
+            r#"@Status(204) @Get("/") run(): String { return ""; }"#,
+            "whose answer has no content",
+        ),
+        (
+            "cookie",
+            r#"@Header("Set-Cookie", "a=b") @Get("/") run(): String { return ""; }"#,
+            "its header `set-cookie` cannot be declared",
+        ),
+        (
+            "two_lines",
+            r#"@Header("X-A", "a\r\nX-B: b") @Get("/") run(): String { return ""; }"#,
+            "its header \"X-A\" is not valid",
+        ),
+        (
+            "request",
+            r#"@Get("/") run(@From("request", "", "required") id: Int32): String { return ""; }"#,
+            "declare it as `HTTPRequest`",
+        ),
+        (
+            "address",
+            r#"@Get("/") run(@From("client_address", "", "required") id: Int32): String { return ""; }"#,
+            "declare it as `String` or `String?`",
+        ),
+        (
+            "created",
+            r#"@Get("/") run(@From("created", "", "required") id: Needs): String { return ""; }"#,
+            "which cannot be created for each request",
+        ),
+        (
+            "form",
+            r#"@Get("/") run(@From("form_body", "", "required") id: Nested): String { return ""; }"#,
+            "has the field `inner` of type `Inner`, which a form cannot hold",
+        ),
+    ] {
+        let application = format!(
+            r#"import {{ App, Controlled, Controller, From, Get, Header, Module, Status }} from "./framework";
+share class Needs {{ construct(text: String) {{}} }}
+share class Inner {{ text: String; }}
+share class Nested {{ inner: Inner; }}
+@Controller("/a") share class Users implements Controlled {{ construct() {{}} {member} }}
+@Module([Users], [], [], []) share class AppModule implements Controlled {{ construct() {{}} }}
+fn main(): Void {{ try {{ _ = App.create(AppModule); }} catch Throwable(_) {{ }} }}
+main();
+"#
+        );
+        let project = write_quiet_project(&format!("answers_{name}"), &application);
+        let output = TestCommand::new(compiler())
+            .args(["check", "."])
+            .current_dir(&project)
+            .output()
+            .unwrap();
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{name}");
+        assert!(error.contains(expected), "{name}: {error}");
+    }
+}
+
+#[test]
+fn a_decorator_of_a_method_knows_the_ones_of_its_class() {
+    let application = r#"import { Controlled, Controller, Get } from "./framework";
+@Controller("/a") share class Served implements Controlled { construct() {} @Get("/") run(): String { return ""; } }
+share class Alone implements Controlled { construct() {} @Get("/") run(): String { return ""; } }
+"#;
+    let project = write_quiet_project("owner", application);
+    let output = TestCommand::new(compiler())
+        .args(["check", "."])
+        .current_dir(&project)
+        .output()
+        .unwrap();
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert_eq!(
+        error.matches("@Get needs a class with @Controller").count(),
+        1,
+        "{error}"
+    );
+    assert!(error.contains("main.zrk:3"), "{error}");
+}
+
+#[test]
+fn a_test_gives_an_object_in_place_of_a_provider() {
+    let application = r#"import { App, Controlled, Controller, Get, Injectable, Module } from "./framework";
+import { HTTPMethod, HTTPRequest } from std.http;
+import { stdout } from std.io;
+@Injectable() share class Clock { construct() { stdout.println("real clock"); } now(): String { return "now"; } }
+share class StoppedClock extends Clock { construct() { super(); } #override now(): String { return "noon"; } }
+@Injectable() share class Store { construct(private clock: Clock) {} last(): String { return "at " + this.clock.now(); } }
+@Injectable("request") share class Each { construct() {} }
+@Controller("/a") share class Times implements Controlled {
+    construct(private store: Store, private clock: Clock) {}
+    @Get("/time") time(): String { return this.store.last() + " " + this.clock.now(); }
+}
+@Module([Times], [], [Clock, Store, Each], []) share class AppModule implements Controlled { construct() {} }
+fn show(app: App): Void {
+    match HTTPRequest.create(HTTPMethod.Post, "/a/time") {
+        Ok(request) => { stdout.println(match app.answer(request).text() { Ok(text) => text; Error(_) => "-"; }); }
+        Error(_) => { }
+    }
+}
+fn main(): Void {
+    try {
+        show(App.create(AppModule));
+        inmut stopped = StoppedClock();
+        stdout.println("made");
+        show(App.create_with(AppModule, Clock, stopped));
+        _ = App.create_with(AppModule, Each, Each());
+    } catch Throwable(error) { stdout.println(error.message()); }
+}
+main();
+"#;
+    let project = write_quiet_project("replace", application);
+    let output = TestCommand::new(compiler())
+        .args(["run", "."])
+        .current_dir(&project)
+        .output()
+        .unwrap();
+    assert_eq!(
+        normalize(&String::from_utf8_lossy(&output.stdout)),
+        "real clock\nat now now\nreal clock\nmade\nat noon noon\nreal clock\n`Each` cannot be replaced: \
+         it is not a provider of the application, or each request creates its own\n",
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );

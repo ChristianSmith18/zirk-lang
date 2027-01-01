@@ -39,6 +39,15 @@ fn main() {
 }
 
 fn dispatch(args: &[String]) -> i32 {
+    if let Some((command, rest)) = args.split_first()
+        // `zirk watch` says more about itself.
+        && command != "watch"
+        && asks_for_help(rest)
+        && let Some(help) = help_of(command)
+    {
+        print!("{help}");
+        return 0;
+    }
     match args.first().map(String::as_str) {
         Some("check") => check(&args[1..]),
         Some("openapi") => openapi(&args[1..]),
@@ -96,7 +105,7 @@ fn dispatch(args: &[String]) -> i32 {
             )
         }
         Some("--help" | "-h") | None => {
-            help();
+            print!("{}", help_text());
             0
         }
 
@@ -1713,75 +1722,108 @@ fn uninstall_macos_user_installation() -> Result<(), String> {
     Ok(())
 }
 
-fn help() {
-    println!("zirk {VERSION}");
-    println!();
-    println!("Usage: zirk <subcommand> [file]");
-    println!();
-    println!("Subcommands:");
-    println!("  check [file]       validate the frontend only (the project without a file)");
-    println!("  info FILE:LINE:COLUMN [--references]  describe the symbol at a source position");
-    println!(
+/// Whether a subcommand is asked for its own help.
+fn asks_for_help(args: &[String]) -> bool {
+    args.iter()
+        .take_while(|argument| *argument != "--")
+        .any(|argument| matches!(argument.as_str(), "--help" | "-h"))
+}
+
+/// The lines of the help about `command`, or `None` when it is not one.
+fn help_of(command: &str) -> Option<String> {
+    let text = help_text();
+    let mut lines = Vec::new();
+    let mut inside = false;
+    for line in text.lines().skip_while(|line| *line != "Subcommands:") {
+        if line.is_empty() {
+            break;
+        }
+        if !line.starts_with("      ") {
+            inside = line.split_whitespace().next() == Some(command);
+        }
+        if inside {
+            lines.push(line);
+        }
+    }
+    (!lines.is_empty()).then(|| format!("Usage: zirk {command}\n\n{}\n", lines.join("\n")))
+}
+
+fn help_text() -> String {
+    use std::fmt::Write;
+    let mut text = String::new();
+    macro_rules! line {
+        ($($part:tt)*) => { let _ = writeln!(text, $($part)*); };
+    }
+    line!("zirk {VERSION}");
+    line!();
+    line!("Usage: zirk <subcommand> [file]");
+    line!();
+    line!("Subcommands:");
+    line!("  check [file]       validate the frontend only (the project without a file)");
+    line!("  info FILE:LINE:COLUMN [--references]  describe the symbol at a source position");
+    line!(
         "  info FILE --routes  tell which HTTP routes may run on several threads, and why the others may not"
     );
-    println!("  api <target> [name]  list the public API of a file, project, or std package");
-    println!("  lint [path]...     report likely mistakes (--json, --fail-on=error)");
-    println!("  doc [project]      write the API page to build/doc (--all, --out)");
-    println!("  openapi [project-or-source] [--output FILE]  emit checked route API metadata");
+    line!("  api <target> [name]  list the public API of a file, project, or std package");
+    line!("  lint [path]...     report likely mistakes (--json, --fail-on=error)");
+    line!("  doc [project]      write the API page to build/doc (--all, --out)");
+    line!("  openapi [project-or-source] [--output FILE]  emit checked route API metadata");
     #[cfg(feature = "backend")]
-    println!("  generate [project] [--check]  run locked project generators explicitly");
-    println!("  format [--check] [--diff] <target>...  canonicalize Zirk source files");
-    println!(
+    line!("  generate [project] [--check]  run locked project generators explicitly");
+    line!("  format [--check] [--diff] <target>...  canonicalize Zirk source files");
+    line!(
         "  migrate --check|--apply [project-or-.zkinit]  preview or apply legacy manifest migration"
     );
-    println!("  init [-y]          create a canonical `.zkinit` manifest");
-    println!("  install            resolve dependencies and write `zirk.lock`");
-    println!("  update             refresh locked dependency selections");
+    line!("  init [-y]          create a canonical `.zkinit` manifest");
+    line!("  install            resolve dependencies and write `zirk.lock`");
+    line!("  update             refresh locked dependency selections");
     #[cfg(feature = "backend")]
     {
-        println!("  package create [project] [--output FILE]  create a portable `.zpkg`");
-        println!("  package verify <FILE.zpkg>  verify artifact integrity and schemas");
-        println!(
+        line!("  package create [project] [--output FILE]  create a portable `.zpkg`");
+        line!("  package verify <FILE.zpkg>  verify artifact integrity and schemas");
+        line!(
             "  publish [--registry NAME] --key-id ID --signing-key FILE  publish a signed package"
         );
-        println!("  yank [--registry NAME] PACKAGE@VERSION  exclude a release from new resolution");
-        println!("  unyank [--registry NAME] PACKAGE@VERSION  restore a release to new resolution");
+        line!("  yank [--registry NAME] PACKAGE@VERSION  exclude a release from new resolution");
+        line!("  unyank [--registry NAME] PACKAGE@VERSION  restore a release to new resolution");
     }
     #[cfg(not(target_arch = "wasm32"))]
-    println!(
+    line!(
         "  permissions inspect|diff|history|revoke <project>  review requirements and saved consent"
     );
-    println!("  uninstall          remove the managed per-user Zirk installation");
+    line!("  uninstall          remove the managed per-user Zirk installation");
     #[cfg(feature = "backend")]
     {
-        println!(
-            "  build [file]       compile to a native executable (the project without a file)"
-        );
-        println!("      --debug-info   include source-level DWARF for native debugging");
-        println!("      --target NAME  select one supported build target");
-        println!("      --release      optimize the generated code");
-        println!("  run [file]         compile and run");
-        println!("      --release      optimize the generated code");
-        println!("  watch [file]       run, and apply every change");
+        line!("  build [file]       compile to a native executable (the project without a file)");
+        line!("      --debug-info   include source-level DWARF for native debugging");
+        line!("      --target NAME  select one supported build target");
+        line!("      --release      optimize the generated code");
+        line!("  run [file]         compile and run");
+        line!("      --release      optimize the generated code");
+        line!("  watch [file]       run, and apply every change");
     }
-    println!("  new <name>         create an application with a test");
-    println!("  add <package>      add a dependency and lock it (--dev)");
-    println!("  remove <package>   remove a dependency and lock the rest (--dev)");
+    line!("  new <name>         create an application with a test");
+    line!("  add <package>      add a dependency and lock it (--dev)");
+    line!("      --version REQ  accept these versions, as `<package>@REQ` does");
+    line!("      --registry NAME, --path DIR, --vendored PATH  take it from there");
+    line!("      --git URL --rev REV  take it from a Git revision");
+    line!("  remove <package>   remove a dependency and lock the rest (--dev)");
     #[cfg(all(feature = "backend", unix))]
-    println!("  test               run the project's `.spec.zrk` and `test/*.e2e.zrk` files");
+    line!("  test               run the project's `.spec.zrk` and `test/*.e2e.zrk` files");
     #[cfg(all(feature = "backend", unix))]
-    println!("  bench              measure the project's `.bench.zrk` files, optimized");
-    println!();
-    println!("Options:");
-    println!("      --json         emit diagnostics in structured form");
-    println!("      --color=<when> always, never or auto (default: auto)");
-    println!("  -V, --version      show the version");
-    println!("      --list-targets list the supported targets");
-    println!("  -h, --help         show this help");
-    println!();
-    println!("The `.zrk` extension is optional: `main` and `main.zrk` are equivalent.");
-    println!();
-    println!("Artifacts are written to `{OUTPUT_DIR}/`.");
+    line!("  bench              measure the project's `.bench.zrk` files, optimized");
+    line!();
+    line!("Options:");
+    line!("      --json         emit diagnostics in structured form");
+    line!("      --color=<when> always, never or auto (default: auto)");
+    line!("  -V, --version      show the version");
+    line!("      --list-targets list the supported targets");
+    line!("  -h, --help         show this help");
+    line!();
+    line!("The `.zrk` extension is optional: `main` and `main.zrk` are equivalent.");
+    line!();
+    line!("Artifacts are written to `{OUTPUT_DIR}/`.");
+    text
 }
 
 #[cfg(feature = "backend")]

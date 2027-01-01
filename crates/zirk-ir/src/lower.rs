@@ -17835,23 +17835,23 @@ impl<'a> FunctionLowering<'a> {
     /// value is absent: `a ?? expensive()` must not call `expensive` when `a`
     /// holds a value.
     fn lower_coalesce(&mut self, expr: &ast::BinaryExpr, span: Span) -> Operand {
-        let left_type = self
-            .checked
-            .result_projections
-            .get(&expr.left.span())
-            .and_then(|result_ty| {
-                let IrType::Enum(enum_id) = self.ir_type(*result_ty) else {
-                    return None;
-                };
-                let instance =
-                    &self.checked.enum_instances[(enum_id - self.enum_instance_base) as usize];
-                // A payload that may itself be null projects to its own type.
-                match self.ir_type(instance.args[0]) {
-                    payload @ IrType::Nullable(_) => Some(payload),
-                    payload => Nullable::of(payload).map(IrType::Nullable),
-                }
-            })
-            .unwrap_or_else(|| self.type_of(&expr.left, expr.left.span()));
+        let projected = |operand: &ast::Expr| {
+            (self.checked.result_projections.get(&operand.span()))
+                .and_then(|result_ty| {
+                    let IrType::Enum(enum_id) = self.ir_type(*result_ty) else {
+                        return None;
+                    };
+                    let instance =
+                        &self.checked.enum_instances[(enum_id - self.enum_instance_base) as usize];
+                    // A payload that may itself be null projects to its own type.
+                    match self.ir_type(instance.args[0]) {
+                        payload @ IrType::Nullable(_) => Some(payload),
+                        payload => Nullable::of(payload).map(IrType::Nullable),
+                    }
+                })
+                .unwrap_or_else(|| self.type_of(operand, operand.span()))
+        };
+        let left_type = projected(&expr.left);
         // A literal `null` fallback (`nullable ?? null`) has no type of its
         // own — `type_of` on `Expr::Null` is `unreachable!` on purpose,
         // because everywhere else a destination type supplies it first. Here
@@ -17860,7 +17860,7 @@ impl<'a> FunctionLowering<'a> {
         // already was, so this stands in for `type_of` instead of calling it.
         let right_type = match &*expr.right {
             ast::Expr::Null(_) => left_type,
-            _ => self.type_of(&expr.right, expr.right.span()),
+            _ => projected(&expr.right),
         };
         // The fallback decides: when it may itself be absent, so may the
         // result; otherwise the result always holds a value.
@@ -37020,8 +37020,9 @@ impl<'a> FunctionLowering<'a> {
     /// operand's type is always `IrType::Object` here.
     fn lower_cast(&mut self, expr: &ast::CastExpr, span: Span) -> Operand {
         let target_ty = self.ir_type_from_ref(&expr.target);
-        // Up to a contract the value implements, which cannot fail.
-        if let IrType::Contract(_) = target_ty
+        // Up to a contract the value implements, or to any object, which cannot
+        // fail.
+        if matches!(target_ty, IrType::Contract(_) | IrType::ObjectAny)
             && self
                 .alternative_type(expr.expr.span())
                 .is_none_or(|actual| actual.base != Base::Dynamic)

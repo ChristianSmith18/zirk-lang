@@ -420,11 +420,107 @@ fn only_declared_fields(
     Ok(())
 }
 
+/// What a route declares about the answer that it gives for a value.
+#[derive(Default)]
+struct Success {
+    status: Option<i64>,
+    /// The name and the value of each header, one after the other.
+    headers: Vec<String>,
+}
+
+impl Success {
+    /// Reads the descriptor of the route, which can come from a package.
+    fn of(record: &PortableFrameworkRecord, answer: &Answer) -> Result<Self, ArgumentFailure> {
+        let status = portable_component_field(&record.descriptor, "status")
+            .and_then(portable_framework_string)
+            .filter(|status| !status.is_empty())
+            .map(|status| status.parse::<i64>().map_err(|_| status))
+            .transpose()
+            .map_err(|status| {
+                (
+                    format!("its status {} is not a number", zirk_string_literal(status)),
+                    "use a status from 200 through 399".to_owned(),
+                )
+            })?;
+        if let Some(status) = status {
+            if !(200..=399).contains(&status) {
+                return Err((
+                    format!("its status is {status}"),
+                    "use a status from 200 through 399; for a failure, throw an error".to_owned(),
+                ));
+            }
+            if matches!(status, 204 | 205 | 304)
+                && matches!(answer, Answer::Text | Answer::Json { .. })
+            {
+                return Err((
+                    format!("its status is {status}, whose answer has no content"),
+                    "return `Void`, or use another status".to_owned(),
+                ));
+            }
+        }
+        let headers = match portable_component_field(&record.descriptor, "headers") {
+            Some(PortableFrameworkValue::Sequence(values)) => values
+                .iter()
+                .filter_map(portable_framework_string)
+                .map(str::to_owned)
+                .collect::<Vec<_>>(),
+            _ => Vec::new(),
+        };
+        if headers.len() % 2 != 0 {
+            return Err((
+                "its headers are not pairs".to_owned(),
+                "give the name and the value of each header".to_owned(),
+            ));
+        }
+        for pair in headers.chunks_exact(2) {
+            let (name, value) = (&pair[0], &pair[1]);
+            let lower = name.to_ascii_lowercase();
+            if matches!(
+                lower.as_str(),
+                "set-cookie" | "content-length" | "transfer-encoding" | "connection"
+            ) {
+                return Err((
+                    format!("its header `{lower}` cannot be declared"),
+                    "return an `HTTPResponse` and use `set_cookie` for cookies; the server writes the others"
+                        .to_owned(),
+                ));
+            }
+            let mut checked = zirk_runtime_core::http_values::Headers::new();
+            if checked.append(name, value.as_bytes()).is_err() {
+                return Err((
+                    format!("its header {} is not valid", zirk_string_literal(name)),
+                    "use letters, digits and `-` in the name, and one line in the value".to_owned(),
+                ));
+            }
+        }
+        Ok(Self { status, headers })
+    }
+
+    fn with_headers(&self, response: &str, created: bool) -> String {
+        if self.headers.is_empty() {
+            return response.to_owned();
+        }
+        let headers = (self.headers.iter())
+            .map(|text| zirk_string_literal(text))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("HTTPResponse._with_headers({response}, [{headers}], {created})")
+    }
+}
+
 impl Answer {
     /// The statements that call the handler and hand over the response:
     /// `target` is `return` or `response =`.
-    fn statement(&self, target: &str, call: &str) -> String {
+    fn statement(&self, success: &Success, target: &str, call: &str) -> String {
         let value = "_zirk_route_value";
+        let status = success.status.unwrap_or(match self {
+            Self::Empty => 204,
+            _ => 200,
+        });
+        let target = |response: &str| {
+            let response = success.with_headers(response, *self != Self::Response);
+            format!("{target} {response};")
+        };
         // The codec that writes `item`, when the class has one.
         let codec_of = |codec: &AnswerCodec, item: &str| match codec {
             AnswerCodec::Fields | AnswerCodec::Generated(_) => None,
@@ -432,35 +528,53 @@ impl Answer {
             AnswerCodec::Declared(codec) => Some(codec.clone()),
         };
         match self {
-            Self::Response => format!("{target} {call};"),
-            Self::Text => format!("{target} HTTPResponse.from_text(200, {call});"),
+            Self::Response => target(call),
+            Self::Text => target(&format!("HTTPResponse.from_text({status}, {call})")),
             Self::Json {
                 list: false,
                 codec: AnswerCodec::Generated(class),
             } => format!(
-                "inmut {value} = {call}; {target} HTTPResponse.from_json_text(200, JSON.stringify({class}.encode_json({value})));"
+                "inmut {value} = {call}; {}",
+                target(&format!(
+                    "HTTPResponse.from_json_text({status}, JSON.stringify({class}.encode_json({value})))"
+                ))
             ),
             Self::Json {
                 list: true,
                 codec: AnswerCodec::Generated(class),
             } => format!(
-                "mut {value}: List<Dynamic> = List(); for item in {call} {{ {value}.add({class}.encode_json(item)); }} {target} HTTPResponse.from_json_text(200, JSON.stringify({value}));"
+                "mut {value}: List<Dynamic> = List(); for item in {call} {{ {value}.add({class}.encode_json(item)); }} {}",
+                target(&format!(
+                    "HTTPResponse.from_json_text({status}, JSON.stringify({value}))"
+                ))
             ),
             Self::Json { list, codec } => match (codec_of(codec, value), list) {
                 (None, _) => format!(
-                    "inmut {value} = {call}; {target} HTTPResponse.from_json_text(200, JSON.stringify({value}));"
+                    "inmut {value} = {call}; {}",
+                    target(&format!(
+                        "HTTPResponse.from_json_text({status}, JSON.stringify({value}))"
+                    ))
                 ),
                 (Some(codec), false) => format!(
-                    "inmut {value} = {call}; {target} HTTPResponse.from_json_text(200, JSON.encode({value}, {codec}));"
+                    "inmut {value} = {call}; {}",
+                    target(&format!(
+                        "HTTPResponse.from_json_text({status}, JSON.encode({value}, {codec}))"
+                    ))
                 ),
                 (Some(_), true) => {
                     let codec = codec_of(codec, "item").unwrap_or_default();
                     format!(
-                        "mut {value}: List<Dynamic> = List(); for item in {call} {{ {value}.add({codec}.encode(item)); }} {target} HTTPResponse.from_json_text(200, JSON.stringify({value}));"
+                        "mut {value}: List<Dynamic> = List(); for item in {call} {{ {value}.add({codec}.encode(item)); }} {}",
+                        target(&format!(
+                            "HTTPResponse.from_json_text({status}, JSON.stringify({value}))"
+                        ))
                     )
                 }
             },
-            Self::Empty => format!("{call}; {target} HTTPResponse.from_bytes(204, []);"),
+            Self::Empty => format!(
+                "{call}; {}",
+                target(&format!("HTTPResponse.from_bytes({status}, [])"))
+            ),
         }
     }
 }
@@ -473,10 +587,14 @@ struct ResolvedRoute<'a> {
     /// The expression that is called with the bound arguments.
     callee: String,
     /// What turns the failed rule of a parameter into a rejection.
-    rejects: Option<String>,
+    rejects: Option<Rejects>,
+    /// The function that runs the rules of the parameters by themselves, when
+    /// something runs around the call.
+    rules: Option<String>,
     prelude: Vec<String>,
     arguments: Vec<String>,
     answer: Answer,
+    success: Success,
     errors: Vec<ErrorMapping>,
     throws: bool,
     has_unmapped_error: bool,
@@ -488,7 +606,28 @@ struct ResolvedRoute<'a> {
     controller: Option<Span>,
 }
 
+/// How a route answers when a parameter does not follow its rule.
+struct Rejects {
+    /// The class of the error, and what finds its parameter.
+    error: String,
+    places: String,
+}
+
+impl Rejects {
+    /// The clause that keeps the answer in `target`.
+    fn clause(&self, target: &str) -> String {
+        format!(
+            "catch {}(failed) {{ mut rejected: HTTPResponse? = null; {}if rejected == null {{ throw failed; }} {target} = rejected; }}",
+            self.error, self.places
+        )
+    }
+}
+
 impl ResolvedRoute<'_> {
+    fn statement(&self, target: &str, call: &str) -> String {
+        self.answer.statement(&self.success, target, call)
+    }
+
     fn has_steps(&self) -> bool {
         !self.before.is_empty() || !self.around.is_empty()
     }
@@ -938,7 +1077,7 @@ fn append_module_routes(
         ));
     }
     source.push_str(&format!(
-        "fn {}<T>(module: Class<T>, observer: Fn(HTTPModuleEvent) => Void): HTTPModule throws Throwable {{ {branches}throw InvalidArgumentError(\"the class is not a module of this program\"); }}\n",
+        "fn {}<T>(module: Class<T>, observer: Fn(HTTPModuleEvent) => Void, replacements: List<HTTPModuleObject>): HTTPModule throws Throwable {{ {branches}throw InvalidArgumentError(\"the class is not a module of this program\"); }}\n",
         placeholder.name.name
     ));
     Ok(())
@@ -1026,8 +1165,16 @@ fn start_module(context: &RouteContext<'_>, modules: &[Module<'_>], root: &Modul
             scope.type_name, scope.create_name
         )
     });
+    // An object that replaces nothing is an error, and nobody will close the
+    // application.
+    let finish = match &context.application {
+        Some(scope) if scope.holds_resources => {
+            "try { start.finish(); } catch InvalidArgumentError(unused) { application.close(); throw unused; } "
+        }
+        _ => "start.finish(); ",
+    };
     format!(
-        "mut modules: List<HTTPModuleEvent> = List(); {announced}mut objects: List<HTTPModuleEvent> = List(); mut before: List<UInt64> = List(); {created}mut start: HTTPModuleStart = HTTPModuleStart.of(observer, modules, objects, before); {create}start.finish(); "
+        "mut modules: List<HTTPModuleEvent> = List(); {announced}mut objects: List<HTTPModuleEvent> = List(); mut before: List<UInt64> = List(); {created}mut start: HTTPModuleStart = HTTPModuleStart.of(observer, modules, objects, before, replacements); {create}{finish}"
     )
 }
 
@@ -1350,6 +1497,7 @@ fn resolve_route<'a>(
     // The descriptor separately declares the body schema consumed by OpenAPI.
     let answer = resolve_answer(context, handler.returns, &mut imports)
         .map_err(|(cause, help)| fail(cause, &help))?;
+    let success = Success::of(record, &answer).map_err(|(cause, help)| fail(cause, &help))?;
     let writes_json = matches!(answer, Answer::Json { .. });
 
     let mut thrown = handler
@@ -1391,10 +1539,14 @@ fn resolve_route<'a>(
             &mut prelude,
             &mut imports,
         )
-        .inspect(|_| {
-            if matches!(binding.binding, RouteParameterBinding::Dependency) {
+        .inspect(|_| match binding.binding {
+            RouteParameterBinding::Dependency => {
                 thrown.extend(creation_effects(context, &binding.type_name));
             }
+            RouteParameterBinding::Created => {
+                thrown.extend(constructor_effects(context, &binding.type_name));
+            }
+            _ => {}
         })
         .map_err(|(cause, help)| {
             Box::new(RouteFailure {
@@ -1423,11 +1575,16 @@ fn resolve_route<'a>(
         method,
         path,
         imports,
+        rules: rejects
+            .as_ref()
+            .filter(|_| !around.is_empty())
+            .and(handler.rules),
         callee: handler.callee,
         rejects,
         prelude,
         arguments,
         answer,
+        success,
         errors,
         // Writing the JSON can fail too.
         throws: !thrown.is_empty() || writes_json,
@@ -1445,7 +1602,7 @@ fn reject_parameters(
     thrown: &[String],
     bindings: &[&PortableRouteParameterBinding],
     imports: &mut BTreeSet<String>,
-) -> Option<String> {
+) -> Option<Rejects> {
     let error = context.checked.classes.iter().find(|class| {
         thrown.contains(&class.name)
             && zirk_ast::declared_name(&class.name) == "ParameterError"
@@ -1454,12 +1611,13 @@ fn reject_parameters(
     })?;
     let places = bindings
         .iter()
-        .filter(|binding| binding.binding != RouteParameterBinding::Dependency)
+        .filter(|binding| binding.binding.is_sent())
         .filter_map(|binding| {
             let start = parameter_source(context, binding)?.start;
             let place = zirk_decorators::parameter_place(&binding.label, start);
             let text = match binding.binding {
                 RouteParameterBinding::JsonBody => "JSON body validation failed",
+                RouteParameterBinding::FormBody => "Form validation failed",
                 _ => "Invalid route parameter",
             };
             Some(format!(
@@ -1476,10 +1634,10 @@ fn reject_parameters(
         return None;
     }
     imports.insert(class_import(context, error)?);
-    Some(format!(
-        "catch {}(failed) {{ mut rejected: HTTPResponse? = null; {places}if rejected == null {{ throw failed; }} response = rejected; }}",
-        error.name
-    ))
+    Some(Rejects {
+        error: error.name.clone(),
+        places,
+    })
 }
 
 /// Adds the errors that choose their own answer to `errors`, orders them so
@@ -1722,6 +1880,8 @@ struct Handler<'a> {
     params: Vec<HandlerParameter<'a>>,
     returns: zirk_sema::Type,
     throws: Vec<zirk_sema::Type>,
+    /// The function that only runs the rules of its parameters.
+    rules: Option<String>,
 }
 
 struct HandlerParameter<'a> {
@@ -1771,8 +1931,16 @@ fn resolve_handler<'a>(
             })?;
             let callee = format!("_zirk_framework_route_{index}");
             imports.insert(format!("import {{ {name} -> {callee} }} from {source};"));
+            let rules = zirk_decorators::parameter_rules_name(name, declaration.span.start);
+            let has_rules = (context.program.functions.iter()).any(|item| item.name.name == rules);
+            let rules = has_rules.then(|| {
+                let alias = format!("{callee}_rules");
+                imports.insert(format!("import {{ {rules} -> {alias} }} from {source};"));
+                alias
+            });
             Ok(Handler {
                 callee,
+                rules,
                 params: handler_parameters(&declaration.params),
                 returns: signature.returns,
                 throws: signature.throws.clone(),
@@ -1802,8 +1970,11 @@ fn resolve_handler<'a>(
                 .and_then(|checked| checked.method(name))
                 .ok_or_else(missing)?;
             let instance = resolve_provider(context, class_name)?;
+            let rules = zirk_decorators::parameter_rules_name(name, method.span.start);
+            let has_rules = class.methods.iter().any(|item| item.name.name == rules);
             Ok(Handler {
                 callee: format!("{instance}.{name}"),
+                rules: has_rules.then(|| format!("{instance}.{rules}")),
                 params: handler_parameters(&method.params),
                 returns: info.returns,
                 throws: info.throws.clone(),
@@ -2029,10 +2200,12 @@ fn resolve_argument(
             "make the parameter required".to_owned(),
         )),
         RouteParameterBinding::Dependency => resolve_provider(context, &binding.type_name),
-        RouteParameterBinding::JsonBody if may_be_absent => Err((
-            "is an optional body".to_owned(),
-            "make the parameter required".to_owned(),
-        )),
+        RouteParameterBinding::JsonBody | RouteParameterBinding::FormBody if may_be_absent => {
+            Err((
+                "is an optional body".to_owned(),
+                "make the parameter required".to_owned(),
+            ))
+        }
         RouteParameterBinding::JsonBody => {
             let rejection = Rejection::new(binding, 400, "JSON body validation failed");
             imports.insert("import { JSON } from std.json;".to_owned());
@@ -2044,6 +2217,30 @@ fn resolve_argument(
             push_validators(binding, &parameter, &rejection, prelude)?;
             Ok(parameter)
         }
+        RouteParameterBinding::FormBody => {
+            push_form(context, binding, &parameter, prelude, imports)?;
+            Ok(parameter)
+        }
+        RouteParameterBinding::Request | RouteParameterBinding::Created if may_be_absent => Err((
+            "is optional or has a default value, and its source always has one".to_owned(),
+            "make the parameter required".to_owned(),
+        )),
+        RouteParameterBinding::Request if binding.type_name == "HTTPRequest" => {
+            Ok("request".to_owned())
+        }
+        RouteParameterBinding::Request => Err((
+            format!("has type `{}`", binding.type_name),
+            "declare it as `HTTPRequest`".to_owned(),
+        )),
+        RouteParameterBinding::ClientAddress => match binding.type_name.as_str() {
+            "String" => Ok("request.client_address() ?? \"\"".to_owned()),
+            "String?" => Ok("request.client_address()".to_owned()),
+            other => Err((
+                format!("has type `{other}`"),
+                "declare it as `String` or `String?`".to_owned(),
+            )),
+        },
+        RouteParameterBinding::Created => created_object(context, &binding.type_name, imports),
         RouteParameterBinding::Path => {
             let rejection = Rejection::new(binding, 400, "Invalid route parameter");
             let key = binding_key(binding);
@@ -2078,7 +2275,7 @@ fn rejected_source(binding: &PortableRouteParameterBinding) -> &'static str {
         RouteParameterBinding::Query => "query",
         RouteParameterBinding::Header => "header",
         RouteParameterBinding::Cookie => "cookie",
-        RouteParameterBinding::JsonBody | RouteParameterBinding::Dependency => "body",
+        _ => "body",
     }
 }
 
@@ -2311,6 +2508,142 @@ fn push_json_class(
         "mut {parameter}: {type_name}; try {{ {parameter} = {decode}; }} catch JsonConversionError(failed) {{ return {with_issues}; }} catch Throwable(_) {{ return {rejection}; }}"
     ));
     Ok(())
+}
+
+/// A new object of a class that needs nothing to be created.
+fn created_object(
+    context: &RouteContext<'_>,
+    type_name: &str,
+    imports: &mut BTreeSet<String>,
+) -> Result<String, ArgumentFailure> {
+    let class = (context.checked.classes.iter())
+        .find(|class| class.name == type_name && class.shared)
+        .filter(|class| {
+            class.constructors.iter().any(|params| params.is_empty())
+                || (class.constructors.is_empty() && class.fields.is_empty())
+        });
+    let import = class.and_then(|class| class_import(context, class));
+    imports.insert(import.ok_or_else(|| {
+        (
+            format!("has type `{type_name}`, which cannot be created for each request"),
+            "declare it as a `share class` with a constructor without parameters".to_owned(),
+        )
+    })?);
+    Ok(format!("{type_name}()"))
+}
+
+/// What the constructor without parameters of a class can throw.
+fn constructor_effects(context: &RouteContext<'_>, type_name: &str) -> Vec<String> {
+    (context.program.classes.iter())
+        .find(|class| class.name.name == type_name)
+        .and_then(|class| {
+            (class.constructors.iter()).find(|constructor| constructor.params.is_empty())
+        })
+        .and_then(|constructor| constructor.throws.as_ref())
+        .map(|throws| {
+            let others = throws.union_with.iter().map(|error| error.name.clone());
+            std::iter::once(throws.name.clone()).chain(others).collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Reads a form, as its fields or as a class of them.
+fn push_form(
+    context: &RouteContext<'_>,
+    binding: &PortableRouteParameterBinding,
+    parameter: &str,
+    prelude: &mut Vec<String>,
+    imports: &mut BTreeSet<String>,
+) -> Result<(), ArgumentFailure> {
+    let type_name = &binding.type_name;
+    let bad_form = Rejection::new(binding, 400, "Invalid form");
+    let too_large = Rejection::new(binding, 413, "Request body too large");
+    let bad_media = Rejection::new(binding, 415, "Unsupported media type");
+    imports.insert("import { HTTPError, HTTPFormData } from std.http;".to_owned());
+    let form = if type_name == "HTTPFormData" {
+        parameter.to_owned()
+    } else {
+        format!("{parameter}_form")
+    };
+    let read = format!(
+        "mut {parameter}_content_types: List<String> = List(); match request.header_values(\"content-type\") {{ Ok(values) => {{ {parameter}_content_types = values; }} Error(_) => {{ return {bad_media}; }} }} if {parameter}_content_types.length != 1 || {parameter}_content_types[0].split(\";\")[0].trim().to_lowercase() != \"application/x-www-form-urlencoded\" {{ return {bad_media}; }} if request.body().length > {MAX_BODY_BYTES} {{ return {too_large}; }} mut {form}: HTTPFormData = HTTPFormData.create(); match HTTPFormData.parse(request) {{ Ok(fields) => {{ {form} = fields; }} Error(_) => {{ return {bad_form}; }} }}"
+    );
+    if type_name == "HTTPFormData" {
+        prelude.push(read);
+        return Ok(());
+    }
+    let checked = context.checked;
+    let class = (checked.classes.iter())
+        .find(|class| class.name == *type_name && class.shared)
+        .filter(|_| {
+            matches!(
+                body_codec(checked, context.sources, type_name),
+                Ok(BodyCodec::Generated)
+            )
+        });
+    let import = class.and_then(|class| class_import(context, class));
+    let (Some(class), Some(import)) = (class, import) else {
+        return Err((
+            format!("has type `{type_name}`, which is not a class of only data"),
+            format!(
+                "use `HTTPFormData`, or declare `share class {type_name}` with public fields and no constructor"
+            ),
+        ));
+    };
+    let mut known = Vec::new();
+    for field in class.fields.iter().filter(|field| !field.is_static) {
+        let kind = form_kind(checked, field.ty).ok_or_else(|| {
+            (
+                format!(
+                    "has the field `{}` of type `{}`, which a form cannot hold",
+                    field.name,
+                    checked.describe_type(field.ty)
+                ),
+                "use text, numbers, booleans, enums without values, or lists of them".to_owned(),
+            )
+        })?;
+        known.push(format!("\"{kind}\""));
+        known.push(zirk_string_literal(
+            field.json_name.as_deref().unwrap_or(&field.name),
+        ));
+    }
+    imports.insert(import);
+    imports.insert("import { JSON } from std.json;".to_owned());
+    prelude.push(read);
+    let with_issues = bad_form.with("HTTPRequest._issues_of(failed)");
+    prelude.push(format!(
+        "mut {parameter}: {type_name}; try {{ {parameter} = {type_name}.decode_json(JSON.parse({form}._as_json([{}]))); }} catch JsonConversionError(failed) {{ return {with_issues}; }} catch Throwable(_) {{ return {bad_form}; }}",
+        known.join(", ")
+    ));
+    Ok(())
+}
+
+/// How `HTTPFormData` writes the text of a field of this type.
+fn form_kind(checked: &zirk_sema::CheckedProgram, ty: zirk_sema::Type) -> Option<String> {
+    use zirk_sema::Base;
+    let list = match ty.base {
+        Base::List(id) => Some(checked.list_types[id as usize]),
+        Base::Array(id) => Some(checked.array_types[id as usize]),
+        _ => None,
+    };
+    if let Some(element) = list {
+        if ty.nullable || matches!(element.base, Base::List(_) | Base::Array(_)) {
+            return None;
+        }
+        return Some(format!("{}[]", form_kind(checked, element)?));
+    }
+    let shown = checked.describe_type(ty);
+    let kind = match shown.trim_end_matches('?') {
+        // An empty text is a text, also where there can be none.
+        "String" | "Char" => return Some("text".to_owned()),
+        "Boolean" => "boolean",
+        "Int8" | "Int16" | "Int32" | "Int64" => "integer",
+        "UInt8" | "UInt16" | "UInt32" | "UInt64" => "unsigned",
+        "Float32" | "Float64" => "number",
+        _ if matches!(ty.base, Base::Enum(_)) => "text",
+        _ => return None,
+    };
+    Some(format!("{kind}{}", if ty.nullable { "?" } else { "" }))
 }
 
 /// How a JSON body becomes a value of a class.
@@ -2640,9 +2973,9 @@ fn handler_body(
             catches(&route.errors, route.has_unmapped_error, "response =")
         ));
     } else if closes_request {
-        body.push_str(&route.answer.statement("response =", &call));
+        body.push_str(&route.statement("response =", &call));
     } else {
-        body.push_str(&route.answer.statement("return", &call));
+        body.push_str(&route.statement("return", &call));
     }
     if closes_request {
         body.push_str(&format!(
@@ -2657,11 +2990,24 @@ fn handler_body(
 
 /// Calls a handler that can throw and keeps its answer in `response`.
 fn answer_of_call(route: &ResolvedRoute<'_>, call: &str) -> String {
-    let statement = route.answer.statement("response =", call);
+    let statement = route.statement("response =", call);
     match &route.rejects {
-        Some(rejects) => format!("try {{ {statement} }} {rejects}"),
+        Some(rejects) => format!("try {{ {statement} }} {}", rejects.clause("response")),
         None => statement,
     }
+}
+
+/// Rejects the request, before the steps around the call, when a parameter does
+/// not follow its rules. The handler has them too, for who calls it directly.
+fn check_rules(route: &ResolvedRoute<'_>) -> String {
+    let (Some(rules), Some(rejects)) = (&route.rules, &route.rejects) else {
+        return String::new();
+    };
+    format!(
+        "mut refused: HTTPResponse? = null; try {{ try {{ {rules}({}); }} {} }} catch Throwable(_) {{ refused = {INTERNAL_ERROR}; }} if refused != null {{ return refused; }} ",
+        route.arguments.join(", "),
+        rejects.clause("refused")
+    )
 }
 
 /// Calls the handler, whose parameters were already read, and returns its
@@ -2669,7 +3015,7 @@ fn answer_of_call(route: &ResolvedRoute<'_>, call: &str) -> String {
 fn call_body(route: &ResolvedRoute<'_>) -> String {
     let call = format!("{}({})", route.callee, route.arguments.join(", "));
     if !route.throws {
-        return route.answer.statement("return", &call);
+        return route.statement("return", &call);
     }
     format!(
         "mut response: HTTPResponse = {INTERNAL_ERROR}; try {{ {} }}{} return response;",
@@ -2727,8 +3073,9 @@ fn steps_body(
         .chain(std::iter::once("request".to_owned()))
         .collect::<Vec<_>>();
     let inner = format!(
-        "{} {}",
+        "{} {}{}",
         route.prelude.join(" "),
+        check_rules(route),
         run_steps(&route.around, "around", &around, call_body(route))
     );
     let mut body = run_steps(&route.before, "before", &before, inner);
