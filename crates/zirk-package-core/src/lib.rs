@@ -3,6 +3,7 @@
 //! process, or persistent-cache access.
 
 pub mod api;
+mod api_text;
 pub mod decorators;
 
 use std::collections::{BTreeMap, HashMap};
