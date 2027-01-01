@@ -383,7 +383,10 @@ how many there can be:
 share class Upload {
     inmut name: String;
     private inmut content: Array<Byte>;
-    construct(part: HTTPMultipartPart) { this.name = part.filename() ?? ""; this.content = part.bytes(); }
+    construct(part: HTTPMultipartPart) {
+        this.name = part.filename() ?? "";
+        this.content = part.bytes();
+    }
 }
 ```
 
