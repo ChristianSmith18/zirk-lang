@@ -1,0 +1,17 @@
+// What follows a `return` is never run, also when building it takes several
+// steps.
+import { stdout } from std.io;
+import { Once } from std.sync;
+
+fn apply(make: Fn() => List<String>): UInt64 { return make().length; }
+
+fn main(): Void {
+    stdout.println(
+        apply((): List<String> => {
+        return ["x", "y"];
+        inmut::strict other: Once<String> = Once();
+    }),
+    );
+}
+
+main();

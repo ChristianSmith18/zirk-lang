@@ -1,0 +1,35 @@
+// The decorators run before the bodies are checked. A field that no class has
+// is still told, wherever it is written.
+import { stdout } from std.io;
+
+class Box {
+    mut size: Int32 = 0;
+
+    grow(): Void { this.height = 1; }
+}
+
+fn changed(): Int32 {
+    mut box = Box();
+    box.width = 3;
+    box.depth++;
+    return box.size;
+}
+
+fn dec Named(name: String) {
+    class(target) {
+        match target.transform {
+            Augment(builder) => { _ = "changed"; }
+            _ => { }
+        }
+    }
+}
+
+@Named("a")
+class First { }
+
+@Named("b")
+class Second { }
+
+fn main(): Void { stdout.println(changed()); }
+
+main();

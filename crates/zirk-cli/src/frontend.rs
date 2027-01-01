@@ -97,7 +97,8 @@ enum Bodies {
 pub(crate) struct ReadBodies {
     /// Those of the functions and classes at these places.
     pub used: Vec<zirk_diagnostics::Span>,
-    pub every: bool,
+    /// And every body that writes a field with one of these names.
+    pub writing: Vec<String>,
 }
 
 /// The check of a program that nothing else will change.
@@ -3316,7 +3317,7 @@ fn check_and_expand_decorators(
         result.framework_metadata,
         ReadBodies {
             used: result.used_by_decorators,
-            every: result.reads_every_body,
+            writing: result.fields_with_rules,
         },
     ))
 }

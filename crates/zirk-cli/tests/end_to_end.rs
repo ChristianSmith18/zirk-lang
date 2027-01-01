@@ -22992,9 +22992,18 @@ fn a_program_left_behind_by_an_interrupted_harness_is_ended() {
             .success()
     };
 
-    let mut watcher = orphans::watch(harness.id()).expect("start the watcher");
-    // Long enough for the watcher to have seen the program once.
-    std::thread::sleep(std::time::Duration::from_secs(3));
+    let seen = std::env::temp_dir().join(format!("zirk-orphans-{}", harness.id()));
+    let mut watcher = orphans::watch(harness.id(), Some(&seen)).expect("start the watcher");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while !std::fs::read_to_string(&seen)
+        .is_ok_and(|seen| seen.split_whitespace().any(|one| one == program))
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the watcher never saw the program"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
     assert!(running(), "the program must run while its harness does");
     harness.kill().expect("interrupt the harness");
     harness.wait().expect("reap the harness");
@@ -23008,6 +23017,7 @@ fn a_program_left_behind_by_an_interrupted_harness_is_ended() {
         let _ = Command::new("/bin/kill").args(["-9", &program]).status();
     }
     watcher.wait().expect("the watcher ends with its harness");
+    let _ = std::fs::remove_file(&seen);
     assert!(!survived, "the program outlived its harness");
 }
 

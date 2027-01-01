@@ -115,7 +115,7 @@ fn each_body(program: &mut Program, visit: &mut dyn FnMut(Declared, &mut Block))
 /// was and the answer is `None`.
 pub(crate) fn replace_body(program: &mut FrontendResult, path: &Path, text: &str) -> Option<()> {
     let origin = program.origin.as_mut()?;
-    if origin.reads_places || origin.read_bodies.every {
+    if origin.reads_places {
         return None;
     }
     let named = (program.sources.files())
@@ -157,10 +157,20 @@ pub(crate) fn replace_body(program: &mut FrontendResult, path: &Path, text: &str
     {
         return None;
     }
+    let opens = file.position_in_written(place.body.start);
+    let after = before.len() as u32 - file.position_in_written(place.body.end - 1);
+    let inside = opens..text.len() as u32 - after;
     let file = file.edited(text, place.body.start + 1, place.body.end - 1)?;
     let mut sink = DiagnosticSink::new();
     let read = SourceFile::new(file.name(), text);
     let tokens = zirk_lexer::tokenize(&read, &mut sink);
+    // A rule is put where its field is written. A body that wrote one is not
+    // as it was written, which is found below.
+    let body = (tokens.iter()).filter(|token| inside.contains(&token.span.start));
+    let body = body.map(|token| &token.kind).collect::<Vec<_>>();
+    if writes_any(&body, &origin.read_bodies.writing) {
+        return None;
+    }
     let tokens = tokens.into_iter().map(|token| placed(&file, token));
     let renames = unit.renames.clone();
     let mut now = parse_file(&file, tokens.collect(), |_| renames, &mut sink);
@@ -309,6 +319,49 @@ fn trade(program: &mut Program, place: &Place, block: Block) -> Option<Block> {
         }
     });
     old
+}
+
+/// Whether `body` may write a field with one of `names`. It may say so of one
+/// that only reads it.
+fn writes_any(body: &[&TokenKind], names: &[String]) -> bool {
+    let counts = |kind: &TokenKind| matches!(kind, TokenKind::PlusPlus | TokenKind::MinusMinus);
+    let changes_by_one = body.iter().any(|kind| counts(kind));
+    body.iter().enumerate().any(|(at, kind)| match kind {
+        TokenKind::InterpolatedStr(parts) => parts.iter().any(|part| {
+            matches!(part, StrPart::Expr { text, .. }
+                if names.iter().any(|name| text.contains(name.as_str()))
+                    && ["=", "++", "--"].iter().any(|sign| text.contains(sign)))
+        }),
+        TokenKind::Dot | TokenKind::QuestionDot => {
+            let named = match body.get(at + 1) {
+                Some(TokenKind::Identifier(name)) => names.contains(name),
+                Some(TokenKind::Keyword(word)) => names.iter().any(|name| name == word.as_str()),
+                _ => false,
+            };
+            // `a.x, a.y = 1, 2;` writes both.
+            let mut rest = (body.iter().skip(at + 2)).take_while(|kind| {
+                !matches!(
+                    kind,
+                    TokenKind::Semicolon | TokenKind::LBrace | TokenKind::RBrace
+                )
+            });
+            named && (changes_by_one || rest.any(|kind| assigns(kind)))
+        }
+        _ => false,
+    })
+}
+
+fn assigns(kind: &TokenKind) -> bool {
+    let symbol = kind.symbol();
+    symbol.ends_with('=')
+        && !matches!(
+            kind,
+            TokenKind::Eq
+                | TokenKind::NotEq
+                | TokenKind::LtEq
+                | TokenKind::GtEq
+                | TokenKind::DotDotEq
+        )
 }
 
 /// `token`, read from what `file` contains, at the position that `file` gives
@@ -774,7 +827,11 @@ mod tests {
             }
             let mut sink = DiagnosticSink::new();
             let right = check(&mut program, &mut sink);
-            assert_eq!(told(&sink), told(&fresh_sink), "{}", about());
+            // What is told of an error comes from a build from the start,
+            // where the decorators can find some first.
+            if !sink.has_errors() {
+                assert_eq!(told(&sink), told(&fresh_sink), "{}", about());
+            }
             assert_eq!(right, fresh.is_some(), "{}", about());
             let Some(fresh) = fresh else {
                 edits.wrong += 1;
@@ -994,6 +1051,68 @@ mod tests {
             std::fs::write(&copy.entry, &other).expect("write");
             let fresh = copy.build().expect("a build from the start");
             assert_eq!(lowered(&program), lowered(&fresh));
+        });
+    }
+
+    #[test]
+    fn a_body_that_does_not_write_a_field_with_a_rule_can_change() {
+        const RULED: &str = "import { stdout } from std.io;
+import { ValidationError } from std.data;
+import { Max } from std.data::validate;
+class Item {
+    @Max(10)
+    public mut count: Int32;
+    public mut other: Int32 = 0;
+    construct(count: Int32) { this.count = count; }
+    add(): Void { this.count += 1; }
+    shown(): Int32 { return this.other; }
+}
+fn main(): Void {
+    try {
+        mut item = Item(1);
+        item.other = 2;
+        stdout.println(item.shown());
+    } catch ValidationError(error) { stdout.println(error.issues().length); }
+}
+main();
+";
+        crate::on_compiler_stack(|| {
+            let copy = Copy::written("ruled", RULED);
+            let mut program = copy.build().expect("the program");
+            for writes in [
+                "this.count = 99; return 1;",
+                "this.count += 1; return 1;",
+                "this.count++; return 1;",
+                "++this.count; return 1;",
+                "(this.count) = 3; return 1;",
+                "this.count, this.other = 99, 1; return 1;",
+                "this.other, this.count = 1, 99; return 1;",
+                "inmut set = (): Void => { this.count = 99; }; set(); return 1;",
+                "stdout.println(\"{this.count++}\"); return 1;",
+            ] {
+                let now = RULED.replace("return this.other;", writes);
+                assert!(
+                    replace_body(&mut program, &copy.entry, &now).is_none(),
+                    "{writes}"
+                );
+            }
+            let now = RULED.replace("this.count += 1;", "this.other += 1;");
+            assert!(
+                replace_body(&mut program, &copy.entry, &now).is_none(),
+                "it has the check of the rule"
+            );
+            for reads in [
+                "return this.count + 1;",
+                "if this.count <= 3 { return 1; } return this.count == 4 ? 2 : 3;",
+                "this.other = this.count; return this.other;",
+            ] {
+                let now = RULED.replace("return this.other;", reads);
+                replace_body(&mut program, &copy.entry, &now).expect(reads);
+                assert!(checks(&mut program), "{reads}");
+                std::fs::write(&copy.entry, &now).expect("write");
+                let fresh = copy.build().expect("a build from the start");
+                assert_eq!(lowered(&program), lowered(&fresh), "{reads}");
+            }
         });
     }
 }
