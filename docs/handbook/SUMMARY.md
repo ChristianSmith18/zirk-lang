@@ -276,6 +276,7 @@ This file defines the handbook hierarchy. Linked entries are published in the cu
   - [`std.reflect`](./04-standard-library/16-std-reflect.md)
   - [`std.system`](./04-standard-library/17-std-system.md)
   - [`std.environment`](./04-standard-library/18-std-environment.md)
+  - [`std.data`](./04-standard-library/18a-std-data.md)
   - [Standard Library Indexes](./04-standard-library/19-standard-library-indexes.md)
 - [Native and Low-Level Programming](./05-native-and-low-level/README.md)
   - [C ABI](./05-native-and-low-level/01-c-abi.md)
