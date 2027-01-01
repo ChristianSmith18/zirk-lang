@@ -3971,7 +3971,18 @@ struct FramingGuardIo {
     validated: bool,
     /// Present when the connection may carry several requests.
     kept: Option<KeptFraming>,
+    lingering: Option<Lingering>,
 }
+
+/// The wait for what a peer still sends after the last answer. Closing with
+/// unread data resets the connection, and the peer could lose that answer.
+struct Lingering {
+    ends: tokio::time::Instant,
+    quiet: Pin<Box<tokio::time::Sleep>>,
+}
+
+const LONGEST_LINGER: Duration = Duration::from_secs(5);
+const LINGER_READS: usize = 16;
 
 /// Where each request of a kept connection ends. Bytes past that point are held
 /// back until they form a header block that passes the same checks as the
@@ -4007,6 +4018,7 @@ impl FramingGuardIo {
             offset: 0,
             validated: false,
             kept: None,
+            lingering: None,
         }
     }
 }
@@ -4222,7 +4234,39 @@ impl AsyncWrite for FramingGuardIo {
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+        let this = self.get_mut();
+        let lingering = match &mut this.lingering {
+            Some(lingering) => lingering,
+            None => {
+                std::task::ready!(Pin::new(&mut this.inner).poll_shutdown(cx))?;
+                let has_unread = this.kept.as_ref().is_some_and(|kept| {
+                    kept.left > 0 || kept.unframed.load(std::sync::atomic::Ordering::Acquire)
+                });
+                if !has_unread {
+                    return Poll::Ready(Ok(()));
+                }
+                this.lingering.insert(Lingering {
+                    ends: tokio::time::Instant::now() + LONGEST_LINGER,
+                    quiet: Box::pin(tokio::time::sleep(REFUSED_BODY_IDLE)),
+                })
+            }
+        };
+        // A peer that never stops leaves its turn to the others.
+        for _ in 0..LINGER_READS {
+            let mut raw = [const { std::mem::MaybeUninit::uninit() }; 8192];
+            let mut ignored = ReadBuf::uninit(&mut raw);
+            let now = tokio::time::Instant::now();
+            match Pin::new(&mut this.inner).poll_read(cx, &mut ignored) {
+                Poll::Ready(Ok(())) if !ignored.filled().is_empty() && now < lingering.ends => {
+                    let next = (now + REFUSED_BODY_IDLE).min(lingering.ends);
+                    lingering.quiet.as_mut().reset(next);
+                }
+                Poll::Ready(_) => return Poll::Ready(Ok(())),
+                Poll::Pending => return lingering.quiet.as_mut().poll(cx).map(Ok),
+            }
+        }
+        cx.waker().wake_by_ref();
+        Poll::Pending
     }
 }
 

@@ -342,6 +342,40 @@ fn a_refused_request_ends_the_connection() {
     }
 }
 
+/// A peer that sends its whole body before it reads gets the answer, and a load
+/// balancer does not take the end of the connection for a failure.
+#[test]
+fn a_refused_body_of_any_size_receives_its_answer() {
+    let limits = ServerLimits {
+        body_bytes: 1000,
+        ..ServerLimits::default()
+    };
+    for chunked in [false, true] {
+        let (answer, seen, _) = serve_with(limits, BOUND, BOUND, 2, move |mut stream| {
+            let (size, piece) = (60 << 20, vec![b'x'; 1 << 20]);
+            let framing = if chunked {
+                "Transfer-Encoding: chunked".to_owned()
+            } else {
+                format!("Content-Length: {size}")
+            };
+            let head = format!("POST / HTTP/1.1\r\nHost: x\r\n{framing}\r\n\r\n");
+            stream.write_all(head.as_bytes()).unwrap();
+            for _ in 0..size / piece.len() {
+                if chunked {
+                    stream.write_all(b"100000\r\n").unwrap();
+                }
+                stream.write_all(&piece).unwrap();
+                if chunked {
+                    stream.write_all(b"\r\n").unwrap();
+                }
+            }
+            read_one(&mut stream).unwrap()
+        });
+        assert!(answer.0.contains("413"), "{answer:?}");
+        assert!(seen.is_empty());
+    }
+}
+
 /// A load balancer keeps its connections for longer than a peer may take to send
 /// the headers of a request.
 #[test]

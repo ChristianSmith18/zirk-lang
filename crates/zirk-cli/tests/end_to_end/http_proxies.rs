@@ -40,5 +40,10 @@ fn the_address_of_a_client_is_counted_from_the_last_proxy() {
     let expected = [
         own, client, client, client, own, own, client, other, other, own, own,
     ];
-    assert_eq!(output.stdout.lines().collect::<Vec<_>>(), expected, "{}", output.stderr);
+    assert_eq!(
+        output.stdout.lines().collect::<Vec<_>>(),
+        expected,
+        "{}",
+        output.stderr
+    );
 }
