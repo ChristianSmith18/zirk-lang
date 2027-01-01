@@ -114,9 +114,6 @@ impl Running {
                     return Err(format!("the signature of `{}` changed", shown(name)));
                 }
                 if before.functions.contains_key(name) {
-                    if zirk_ir::is_constructor(name) {
-                        return Err(format!("`{}` prepares an object", shown(name)));
-                    }
                     if prepares.contains(name.as_str()) || !answers.contains(name.as_str()) {
                         return Err(format!("`{}` does not only answer requests", shown(name)));
                     }

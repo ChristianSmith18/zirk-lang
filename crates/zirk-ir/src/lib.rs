@@ -85,11 +85,6 @@ pub fn is_native_raiser(function: &str) -> bool {
     function.starts_with(NATIVE_RAISER) || function.contains("$$raise$")
 }
 
-/// Whether `function` is a constructor of a class.
-pub fn is_constructor(function: &str) -> bool {
-    function.contains("$construct$")
-}
-
 /// Whether `function` only fills a dispatch table slot that no call reaches.
 pub fn is_unreachable_method(function: &str) -> bool {
     function.ends_with(lower::UNREACHABLE_ABSTRACT_METHOD)
