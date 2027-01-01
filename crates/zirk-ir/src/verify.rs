@@ -755,7 +755,12 @@ fn verify_abstract_tables(module: &Module, errors: &mut Vec<IrError>) {
 }
 
 fn verify_module_layouts(module: &Module, errors: &mut Vec<IrError>) {
-    fn check_type(module: &Module, errors: &mut Vec<IrError>, ty: IrType, context: std::fmt::Arguments<'_>) {
+    fn check_type(
+        module: &Module,
+        errors: &mut Vec<IrError>,
+        ty: IrType,
+        context: std::fmt::Arguments<'_>,
+    ) {
         let valid = match ty {
             // Borrowed views are instruction-local capabilities, never
             // admissible in a module-level layout table.
@@ -1486,7 +1491,15 @@ fn verify_function(
                 }
             }
 
-            verify_instruction(module, functions, function, inst, &values, &position, &mut report);
+            verify_instruction(
+                module,
+                functions,
+                function,
+                inst,
+                &values,
+                &position,
+                &mut report,
+            );
 
             if let Some(result) = inst.result {
                 if values.contains_key(&result) {

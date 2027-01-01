@@ -512,10 +512,7 @@ impl Checker<'_> {
     /// Forgets what a check added since `mark`. Diagnostics stay: there are
     /// no errors among them, and a warning repeated is reported once.
     fn rewind(&mut self, mark: Mark) {
-        for reference in self
-            .resolved_semantic_references
-            .drain(mark.references..)
-        {
+        for reference in self.resolved_semantic_references.drain(mark.references..) {
             self.semantic_reference_at.remove(&reference.span);
         }
         self.classes.truncate(mark.classes);
