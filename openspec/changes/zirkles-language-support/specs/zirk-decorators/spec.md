@@ -231,3 +231,12 @@ The OpenAPI document SHALL give the fields of a class the names, and only the fi
 
 - **WHEN** a body class has a renamed field, an ignored field and a method marked as output only
 - **THEN** the component of the answer has the new name and the method, the component of the body has the new name without the method, and neither has the ignored field
+
+### Requirement: A decorator reads the other decorators of its target
+
+`target.decorators` SHALL list the decorators applied to the target, in source order, with the same fields as `member.decorators`. Reading it SHALL NOT read the arguments of the decorators of the members.
+
+#### Scenario: Roles on a controller
+
+- **WHEN** a class has `@Controller` and `@Roles(Role.Admin)`
+- **THEN** `@Controller` finds `Roles` and its values in `target.decorators`

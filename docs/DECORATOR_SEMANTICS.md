@@ -188,6 +188,10 @@ share fn dec Get(path: String = "") {
 }
 ```
 
+Any target has its own decorators in `target.decorators`, in source order and
+with the same fields, including the one that reads them. A controller uses it
+to apply to all its routes what another decorator says about the class.
+
 This is how a controller adds its prefix to the routes of its methods:
 
 ```zirk

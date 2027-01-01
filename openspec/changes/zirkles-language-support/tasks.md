@@ -73,3 +73,9 @@
 - [ ] 11.7 Make the OpenAPI document follow what `std.data` says about each field; verify renamed, hidden and answer-only fields, and a strict class.
 - [ ] 11.8 Write the objects of a list in one writer instead of one text for each; measure a route that answers a list.
 - [ ] 11.9 Run the full suite and `openspec validate --strict`.
+
+## 12. What the first version of Zirkles found
+
+- [ ] 12.1 Give every target its own decorators in `target.decorators`, without reading the ones of its members.
+- [ ] 12.2 Move a triple-quoted text with its opening delimiter when formatting.
+- [ ] 12.3 Run the full suite and `openspec validate --strict`.

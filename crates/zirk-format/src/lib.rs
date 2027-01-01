@@ -591,12 +591,26 @@ fn normalize_indentation(source: &str) -> String {
     // a line started at.
     let mut pipes: Vec<usize> = Vec::new();
     let mut triple_quoted = false;
-    let mut output = Vec::new();
+    // How far the line that opens a triple-quoted text moved. The text moves
+    // with it, since its left edge is the column of the opening delimiter.
+    let mut moved = 0isize;
+    let mut output: Vec<String> = Vec::new();
     for line in source.lines() {
         if triple_quoted {
-            output.push(line.to_owned());
-            if line.contains("'''") {
-                triple_quoted = false;
+            let spaces = line.len() - line.trim_start_matches(' ').len();
+            output.push(if line.trim().is_empty() {
+                String::new()
+            } else {
+                let indentation = spaces.saturating_add_signed(moved);
+                format!("{}{}", " ".repeat(indentation), &line[spaces..])
+            });
+            if let Some(end) = line.find("'''") {
+                let deltas = delimiter_deltas(&line[end + 3..], &mut stack);
+                triple_quoted = deltas.opens_triple;
+                pipes.retain(|&height| height < stack.len());
+                depth = depth
+                    .saturating_add(deltas.brace_opens)
+                    .saturating_sub(deltas.brace_closes);
             }
             continue;
         }
@@ -605,13 +619,13 @@ fn normalize_indentation(source: &str) -> String {
             output.push(String::new());
             continue;
         }
-        let closing_brace = !triple_quoted && trimmed.starts_with('}');
-        let closing_delimiter =
-            !triple_quoted && matches!(trimmed.as_bytes().first(), Some(b'}' | b')' | b']'));
+        let closing_brace = trimmed.starts_with('}');
+        let closing_delimiter = matches!(trimmed.as_bytes().first(), Some(b'}' | b')' | b']'));
         let triple_continuation = trimmed.starts_with("'''")
-            && output
-                .last()
-                .is_some_and(|previous| previous.trim_end().ends_with('='));
+            && output.last().is_some_and(|previous| {
+                let previous = previous.trim();
+                previous.ends_with('=') || previous == "return" || previous.ends_with(" return")
+            });
         let continuation = matches!(stack.last(), Some(b'(' | b'['));
         let pipe = trimmed.starts_with("|>");
         // A function type broken before its result.
@@ -623,19 +637,16 @@ fn normalize_indentation(source: &str) -> String {
             " ".repeat((depth + shift).saturating_sub(usize::from(closing_brace)) * INDENT_WIDTH)
         };
         output.push(format!("{indentation}{trimmed}"));
+        moved = indentation.len() as isize - (line.len() - trimmed.len()) as isize;
         if pipe {
             pipes.push(stack.len());
         }
-        let deltas = delimiter_deltas(trimmed, triple_quoted, &mut stack);
+        let deltas = delimiter_deltas(trimmed, &mut stack);
         pipes.retain(|&height| height < stack.len());
-        if deltas.toggles_triple {
-            triple_quoted = !triple_quoted;
-        }
-        if !triple_quoted {
-            depth = depth
-                .saturating_add(deltas.brace_opens)
-                .saturating_sub(deltas.brace_closes);
-        }
+        triple_quoted = deltas.opens_triple;
+        depth = depth
+            .saturating_add(deltas.brace_opens)
+            .saturating_sub(deltas.brace_closes);
     }
     let mut result = output.join("\n");
     if had_newline {
@@ -647,26 +658,22 @@ fn normalize_indentation(source: &str) -> String {
 struct Deltas {
     brace_opens: usize,
     brace_closes: usize,
-    toggles_triple: bool,
+    opens_triple: bool,
 }
 
-fn delimiter_deltas(line: &str, initially_triple_quoted: bool, stack: &mut Vec<u8>) -> Deltas {
+fn delimiter_deltas(line: &str, stack: &mut Vec<u8>) -> Deltas {
     let mut deltas = Deltas {
         brace_opens: 0,
         brace_closes: 0,
-        toggles_triple: false,
+        opens_triple: false,
     };
-    if initially_triple_quoted {
-        deltas.toggles_triple = line.contains("'''");
-        return deltas;
-    }
     let bytes = line.as_bytes();
     let mut quoted = None;
     let mut escaped = false;
     let mut index = 0;
     while index < bytes.len() {
-        if bytes[index..].starts_with(b"'''") {
-            deltas.toggles_triple = true;
+        if quoted.is_none() && bytes[index..].starts_with(b"'''") {
+            deltas.opens_triple = true;
             return deltas;
         }
         let byte = bytes[index];
@@ -1975,6 +1982,25 @@ fn canonical_literal(text: &str, start: usize, end: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_triple_quoted_text_moves_with_its_opening_delimiter() {
+        let formatted = |source: &str| {
+            let once = format("text.zrk", source).unwrap();
+            assert_eq!(format("text.zrk", &once).unwrap(), once);
+            once
+        };
+        assert_eq!(
+            formatted("fn page(): String {\n    return\n'''\na\n  b\n\n''';\n}\n"),
+            "fn page(): String {\n    return\n        '''\n        a\n          b\n\n        ''';\n}\n"
+        );
+        assert_eq!(
+            formatted(
+                "fn page(): Void {\n    show(\n'''\na\n''');\n    inmut text =\n            '''\n            a\n            ''';\n}\n"
+            ),
+            "fn page(): Void {\n    show(\n        '''\n        a\n        ''');\n    inmut text =\n        '''\n        a\n        ''';\n}\n"
+        );
+    }
 
     /// Formats the range of `source` from the first occurrence of `from` to the
     /// end of the first occurrence of `to`, and applies the edit.

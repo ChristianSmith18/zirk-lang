@@ -2904,6 +2904,7 @@ fn decorator_target_metadata_classes(name: &str, span: Span) -> Vec<ClassDecl> {
                 list_field("contracts", "String"),
                 // Last, because packages read the others by position.
                 list_field("owner_decorators", &decorator_name),
+                list_field("decorators", &decorator_name),
             ])
             .collect(),
         ),
@@ -3104,6 +3105,7 @@ fn decorator_target_metadata_input(
                 .collect(),
         ),
         member_decorators::of_owner(program, application),
+        member_decorators::of_target(application),
     ])
 }
 

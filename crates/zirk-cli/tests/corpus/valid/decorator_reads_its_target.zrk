@@ -1,0 +1,45 @@
+// A class decorator reads the other decorators of its class. It does not ask
+// for the ones of the members, so their arguments stay unread.
+import { stdout } from std.io;
+
+class FieldInitializerDescriptor {
+    construct(public field: String, public function: String, public arguments: List<String>) { }
+}
+
+enum Role { Reader, Admin -> "boss" }
+
+fn joined(parts: String): String { return parts; }
+fn computed(): String { return "never read"; }
+
+fn dec Note(text: String) { method(target) { } }
+
+fn dec Roles(...roles: Role) { class(target) { } }
+
+fn dec Described() {
+    class(target) { match target.transform { Augment(builder) => {
+                mut text: String = "";
+                for applied in target.decorators {
+                    text = text + applied.name + "(";
+                    for argument in applied.arguments {
+                        for value in argument.values { text = text + value + ";"; }
+                    }
+                    text = text + ")";
+                }
+                builder.initialize_field(FieldInitializerDescriptor("about", "joined", [text]));
+            } _ => { } } }
+}
+
+@Roles(Role.Reader, Role.Admin)
+@Described
+class Guarded {
+    about: String;
+
+    construct() { }
+
+    @Note(computed())
+    show(): String { return this.about; }
+}
+
+fn main(): Void { stdout.println(Guarded().show()); }
+
+main();
