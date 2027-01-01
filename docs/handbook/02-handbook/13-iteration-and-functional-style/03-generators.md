@@ -49,7 +49,7 @@ fn gen lines(): String {
     } finally { println("closed"); }
 }
 
-for line in lines() { break; }   // prints `closed`
+for line in lines() { break; } // prints `closed`
 ```
 
 After that the generator has no more values. To read one by hand, call `next()`
