@@ -120,6 +120,7 @@ pub(super) fn compile_time_intrinsic_operation(name: &str) -> Option<&str> {
             | "builder.require_max_length"
             | "builder.require_at_least"
             | "builder.require_at_most"
+            | "builder.require_that"
             | "wrapper.add"
     )
     .then_some(operation)

@@ -1006,7 +1006,7 @@ impl<'a> Parser<'a> {
         self.eat_keyword(Keyword::Dec);
         let name = self.expect_identifier("after `fn dec`")?;
         self.expect(&TokenKind::LParen, "after the decorator name");
-        let parameters = self.parse_params(false, false);
+        let parameters = self.parse_decorator_params();
         self.expect(&TokenKind::RParen, "to close the decorator parameter list");
 
         let mut dependencies = Vec::new();
@@ -2499,7 +2499,22 @@ impl<'a> Parser<'a> {
     /// Parameters, with the optional, default and variadic forms of
     /// `ZIRK_LANGUAGE_SPEC.md` section 6.
     fn parse_params(&mut self, allow_promotion: bool, allow_inference: bool) -> Vec<Param> {
-        let mut params = Vec::new();
+        self.parse_param_list(allow_promotion, allow_inference, false)
+    }
+
+    /// Those of a decorator, which may have parameters with a default after the
+    /// variadic one. An application gives them by name.
+    fn parse_decorator_params(&mut self) -> Vec<Param> {
+        self.parse_param_list(false, false, true)
+    }
+
+    fn parse_param_list(
+        &mut self,
+        allow_promotion: bool,
+        allow_inference: bool,
+        named_after_variadic: bool,
+    ) -> Vec<Param> {
+        let mut params: Vec<Param> = Vec::new();
         let mut variadic_at: Option<Span> = None;
 
         while !matches!(self.peek(), TokenKind::RParen) && !self.at_eof() {
@@ -2514,7 +2529,11 @@ impl<'a> Parser<'a> {
 
             // A variadic that is not last would make the remaining parameters
             // unreachable by position.
-            if let Some(previous) = variadic_at {
+            let by_name = named_after_variadic
+                && params
+                    .last()
+                    .is_some_and(|last| last.variadic || last.default.is_some());
+            if let Some(previous) = variadic_at.filter(|_| !by_name) {
                 self.error(
                     codes::VARIADIC_NOT_LAST,
                     previous,
@@ -2596,6 +2615,15 @@ impl<'a> Parser<'a> {
             };
 
             let end = default.as_ref().map_or(ty.span, |d| d.span());
+            if let Some(previous) = variadic_at.filter(|_| variadic || default.is_none()) {
+                self.error(
+                    codes::VARIADIC_NOT_LAST,
+                    previous,
+                    "only parameters with a default can follow the variadic one",
+                    "an application gives them by name, and the positional values go to the variadic",
+                    Some(format!("give `{}` a default, or move `...` to the end", name.name)),
+                );
+            }
             if variadic {
                 variadic_at = Some(start.to(end));
             }

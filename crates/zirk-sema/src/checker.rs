@@ -257,6 +257,13 @@ fn empty_constructor(span: Span) -> ConstructDecl {
     }
 }
 
+/// Whether a decorator added the field. It has the place of the decorator or of
+/// the call that added it, and neither is in the body of the class.
+fn is_added_field(class: &ClassDecl, field: &FieldDecl) -> bool {
+    let (at, name) = (field.span, class.name.span);
+    at.file != name.file || at.start < name.start || at.start >= class.span.end
+}
+
 /// A constructor with a parameter for each public field of a class without
 /// one. It has the span of the name of the class, which tells it apart. What
 /// decorators added to the implicit constructor runs in it too, and the fields
@@ -275,6 +282,7 @@ fn constructor_by_name(class: &ClassDecl) -> ConstructDecl {
         !field.is_static
             && field.visibility == Visibility::Public
             && !filled.contains(&field.name.name)
+            && (!is_added_field(class, field) || field.default.is_some() || field.ty.nullable)
     }) {
         let default = match &field.default {
             None if field.ty.nullable => Some(Expr::Null(NullLit { span: field.span })),
@@ -3629,6 +3637,9 @@ struct Checker<'a> {
     /// The classes without a written constructor, and the fields that the one
     /// the compiler adds gives a value to.
     implicit_constructors: HashMap<u32, HashSet<String>>,
+    /// The fields that a decorator added to a class. They start at zero, since
+    /// who creates the object did not write them.
+    added_fields: HashSet<Span>,
     /// The position of the constructor that receives the fields by name, in
     /// the classes that have one.
     named_constructors: HashMap<u32, usize>,
@@ -4991,6 +5002,7 @@ impl<'a> Checker<'a> {
             invalid_json_codec_implementations: HashSet::new(),
             data_classes: HashSet::new(),
             implicit_constructors: HashMap::new(),
+            added_fields: HashSet::new(),
             named_constructors: HashMap::new(),
             fn_types: Vec::new(),
             job_types: Vec::new(),
@@ -14243,6 +14255,12 @@ impl<'a> Checker<'a> {
             });
         }
 
+        self.added_fields.extend(
+            decl.fields
+                .iter()
+                .filter(|field| is_added_field(decl, field))
+                .map(|field| field.span),
+        );
         if decl.constructors.is_empty() {
             self.implicit_constructors.insert(id, HashSet::new());
         }
@@ -16332,7 +16350,7 @@ impl<'a> Checker<'a> {
             })
             .map(|field| field.name.as_str())
             .collect::<Vec<_>>();
-        if missing.is_empty() {
+        if missing.is_empty() || self.decorator_expansion_mode {
             return true;
         }
         self.error(
@@ -16348,6 +16366,10 @@ impl<'a> Checker<'a> {
     /// Reports a class built without arguments whose implicit constructor
     /// leaves a field with no value, which would fail when it is read.
     fn require_implicit_values(&mut self, id: u32, at: Span) {
+        // A decorator can still fill them, and the program is checked again.
+        if self.decorator_expansion_mode {
+            return;
+        }
         let Some(assigned) = self.implicit_constructors.get(&id) else {
             return;
         };
@@ -16358,7 +16380,9 @@ impl<'a> Checker<'a> {
             .filter(|field| {
                 // Who creates the object can give a public field, so it is not
                 // zero without saying it.
-                let required = field.visibility == Visibility::Public && !field.ty.nullable;
+                let required = field.visibility == Visibility::Public
+                    && !field.ty.nullable
+                    && !self.added_fields.contains(&field.span);
                 // Zero is a value of these, and a type parameter may be any of
                 // them.
                 let has_zero = field.ty.has_default()

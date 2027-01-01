@@ -635,6 +635,7 @@ fn scan_expression<'a>(
                             | "builder.require_max_length"
                             | "builder.require_at_least"
                             | "builder.require_at_most"
+                            | "builder.require_that"
                             | "wrapper.before"
                             | "wrapper.after"
                             | "wrapper.catch"
