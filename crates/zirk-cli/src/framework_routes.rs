@@ -3070,6 +3070,8 @@ fn push_files(
     let key = binding_key(binding);
     let bad_media = Rejection::new(binding, 415, "Unsupported media type");
     let bad_form = Rejection::new(binding, 400, "Invalid form");
+    // None of them, except `required`, says something about a file.
+    push_validators(binding, parameter, &bad_form, prelude)?;
     let files = format!("{parameter}_files");
     let mut read = format!(
         "if request._media_type() != \"multipart/form-data\" {{ return {bad_media}; }} match request._form_files({key}) {{ Ok(found) => {{ {files} = found; }} Error(_) => {{ return {bad_form}; }} }}"

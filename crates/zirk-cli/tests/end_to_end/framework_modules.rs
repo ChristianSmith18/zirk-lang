@@ -1778,6 +1778,12 @@ fn a_route_receives_the_files_of_a_form() {
         ),
     );
     assert!(error.contains("which is not a file of a form"), "{error}");
+    // A rule that would check nothing is not ignored.
+    let error = refused(
+        "file_rule",
+        &FILES.replace("\"photos\", \"required\"", "\"photos\", \"min_length:1\""),
+    );
+    assert!(error.contains("route `all` cannot be served"), "{error}");
 }
 
 /// Bodies over 1 MiB: only the server limits their size.

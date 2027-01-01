@@ -209,7 +209,7 @@ impl Tape<'_> {
             let name = shape.last_name;
             if shape.rest.byte()? == b'1' {
                 let members = shape.rest.bytes;
-                self.members(None, &mut shape.rest, true)?;
+                self.members(None, shape.rest, true)?;
                 if self.text(tag).is_some_and(|text| text.as_bytes() == name) {
                     chosen = Some(members);
                 }
