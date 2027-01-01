@@ -5541,7 +5541,8 @@ class HTTPRouteIndex {
     overlapping(pattern: String): List<UInt64> {
         mut found: List<UInt64> = List();
         this.collect_overlapping(HTTPRouteIndex.segments(pattern), 0, found);
-        return found.sort();
+        found.sort();
+        return found;
     }
 
     private collect_overlapping(
