@@ -206,6 +206,32 @@ What the constructor of a provider throws is answered in the same way when the
 provider lives for one request; what an application provider throws reaches the
 code that asks for the routes.
 
+What the client sends can be missing, not valid or too large. Then the route
+answers 400, 413 or 415 with a short text, without calling the handler.
+`HTTPRouter.on_rejection` replaces that answer. Its function receives the
+request and an `HTTPRejection`:
+
+| Field | Meaning |
+|---|---|
+| `status` | 400, 413 or 415 |
+| `source` | `HTTPRejectionSource`: `Path`, `Query`, `Header`, `Cookie` or `Body` |
+| `name` | The name of the value, or the parameter that receives the body |
+| `message` | The text that the route answers by default |
+| `issues` | The rules that failed, each with `path`, `rule` and `message` |
+
+```zirk
+router.on_rejection((request: HTTPRequest, rejection: HTTPRejection): HTTPResponse => {
+    mut text = rejection.message;
+    for issue in rejection.issues { text += "\n" + issue.path + ": " + issue.message; }
+    return HTTPResponse.from_text(rejection.status, text);
+});
+```
+
+A body has issues when its class uses the rules of `std.data`. The message of
+any other error that reading it throws is not given to the function, because it
+can have details that are not for the client. Guards answer before the values
+are read, so what they refuse is not a rejection.
+
 A class without a codec is refused when writing its fields could show more than
 its type declares: a subclass that adds public fields, a field whose class has
 its own `JSONCodec`, or a field typed as a contract. Give the class a codec, or

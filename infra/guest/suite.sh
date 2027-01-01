@@ -182,8 +182,9 @@ step tools tools
 # shellcheck disable=SC2181
 [[ $? -eq 0 ]] || exit 1
 cd "$ZIRK_WORK/src" || exit 1
-# The parity tests start the interpreter harness as a separate program.
-step build bash -c 'cargo build --workspace && cargo build -p zirk-browser --example interp_repro'
+# The parity tests start the interpreter harness as a separate program. It goes in the same
+# command: a build of its package alone turns on other features and compiles everything again.
+step build cargo build --workspace --lib --bins --example interp_repro
 step link-check link_check
 # shellcheck disable=SC2181
 [[ $? -eq 0 ]] || exit 1

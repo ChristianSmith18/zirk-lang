@@ -579,6 +579,9 @@ impl Loader<'_> {
             .filter(|(_, root)| path.starts_with(root))
             .max_by_key(|(name, root)| (root.components().count(), *name != "local"));
         match (innermost, importer) {
+            // As it was written, like the paths of its files: an import is
+            // compared with this root before the links are resolved.
+            (Some(("local", _)), _) => ("local".into(), self.local_root.clone()),
             (Some((name, root)), _) => (name.to_owned(), root.to_path_buf()),
             (None, Some(importer)) => (
                 importer.package.clone(),
@@ -1444,6 +1447,56 @@ mod tests {
                 .iter()
                 .any(|diagnostic| diagnostic.code.as_str() == "E0512")
         );
+    }
+
+    /// `/tmp` is a link on macOS, and a Windows temporary folder may have a
+    /// short name: neither path is the one that `canonicalize` answers.
+    #[cfg(unix)]
+    #[test]
+    fn a_project_reached_through_a_link_keeps_its_boundary() {
+        use std::os::unix::fs::symlink;
+
+        let dir = fs::canonicalize(scratch("linked-root")).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("real/inner")).unwrap();
+        let real = dir.join("real");
+        symlink(&real, dir.join("linked")).unwrap();
+        write(&dir, "outside.zrk", "fn secret() { }\n");
+        symlink(dir.join("outside.zrk"), real.join("escape.zrk")).unwrap();
+        symlink(&dir, real.join("up")).unwrap();
+        write(
+            &real,
+            "lib.zrk",
+            "import { deep } from \"./inner/deep\";\nfn helper() { }\n",
+        );
+        write(
+            &real.join("inner"),
+            "deep.zrk",
+            "import { helper } from \"../lib\";\nfn deep() { }\n",
+        );
+
+        for root in [&real, &dir.join("linked")] {
+            let entry = write(root, "main.zrk", "import { helper } from \"./lib\";\n");
+            let mut sink = DiagnosticSink::new();
+            let krate = load(&entry, &mut sink).unwrap();
+            assert!(!sink.has_errors(), "{:?}", sink.diagnostics());
+            assert_eq!(krate.units.len(), 3);
+
+            for outside in [
+                "../outside",
+                "./escape",
+                "./up/outside",
+                "./inner/../../outside",
+            ] {
+                let text = format!("import {{ secret }} from \"{outside}\";\n");
+                let entry = write(root, "main.zrk", &text);
+                let mut sink = DiagnosticSink::new();
+                let krate = load(&entry, &mut sink).unwrap();
+                assert_eq!(krate.units.len(), 1, "{outside} must not be loaded");
+                let codes: Vec<_> = sink.diagnostics().iter().map(|d| d.code.as_str()).collect();
+                assert_eq!(codes, ["E0512"], "{outside}");
+            }
+        }
     }
 
     #[cfg(unix)]

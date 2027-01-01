@@ -14,21 +14,15 @@ final-status-level = "flaky"
 [profile.platform.junit]
 path = "junit.xml"
 
-# These measure time or depend on short deadlines, so nothing else runs beside them.
+# Starts four compilers of its own, and is the longest: it starts first, so that the others
+# fill the machine until the end.
 [[profile.platform.overrides]]
-filter = '''
-binary(/_bench$/) | binary(=executor_model) | binary(=executor_cancel_model) | binary(=cli_os_signals)
-| (package(zirk-fuzz) & binary(=limits))
-| test(/(^|::)(hostile_peer_tests|http3_hostile_tests|limits_tests|executor|[a-z_]*_bench)::/)
-'''
-threads-required = "num-test-threads"
-
-# Starts four compilers of its own.
-[[profile.platform.overrides]]
+priority = 100
 filter = 'test(/^the_valid_corpus_matches_in_release_builds$/)'
 threads-required = 4
 
 # One test that walks a whole corpus takes far longer than any other.
 [[profile.platform.overrides]]
 filter = 'test(/^(the_valid_corpus|demos_and_examples)_/)'
+priority = 90
 slow-timeout = { period = "300s", terminate-after = 10 }

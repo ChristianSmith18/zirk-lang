@@ -337,6 +337,19 @@ fn constructor_by_name(class: &ClassDecl) -> ConstructDecl {
     }
 }
 
+/// Whether the last constructor is the one of `constructor_by_name`, and the
+/// class has no other that a program or a codec wrote.
+fn is_given_by_name(class: &ClassDecl) -> bool {
+    let Some((last, others)) = class.constructors.split_last() else {
+        return false;
+    };
+    last.span == class.name.span
+        && !last.params.is_empty()
+        && others.iter().all(|constructor| {
+            constructor.params.is_empty() && constructor.span == constructor.body.span
+        })
+}
+
 /// Whether the class is only data, so a codec can build it without asking the
 /// author for anything: public fields, and no constructor or one that only
 /// declares them.
@@ -6129,6 +6142,15 @@ impl<'a> Checker<'a> {
         for c in &program.contracts {
             self.declare_contract(c);
         }
+        // A program that was checked before has them already, and a codec may
+        // be asked for only now.
+        if program.classes.iter().any(is_given_by_name) {
+            for class in &mut program.to_mut().classes {
+                if is_given_by_name(class) {
+                    class.constructors.pop();
+                }
+            }
+        }
         let named_fields = self.classes_given_by_name(&program);
         self.expand_json_codec_classes(&mut program);
         if !named_fields.is_empty() {
@@ -7906,13 +7928,30 @@ impl<'a> Checker<'a> {
                     Some(constructor) => json_codec_added_rules(constructor, &checker.places),
                     None => Vec::new(),
                 };
+                // The objects that a field holds are read before the rules of
+                // the field run, so their failures come first until here.
+                let (count_issues, order_issues) =
+                    rules.map_or((String::new(), String::new()), |rules| {
+                        let names = fields
+                            .iter()
+                            .map(|(name, ..)| name.as_str())
+                            .collect::<Vec<_>>()
+                            .join(",");
+                        (
+                            "inmut __json_first: UInt64 = __json_issues.length;".to_owned(),
+                            format!(
+                                "if __json_issues.length > __json_first + 1 {{ {}.__ordered(__json_issues, __json_first, \"{names}\"); }}\n",
+                                rules.issue
+                            ),
+                        )
+                    });
                 // With `std.data`, what the rules find goes to the list of the
                 // document. Without an object there is nothing else to read.
                 let failed_rules = rules.map_or(String::new(), |rules| {
                     let after = if implicit_constructor || only_declares_fields {
                         String::new()
                     } else {
-                        format!("throw {}(__json_issues); ", rules.json_error)
+                        format!("{order_issues}throw {}(__json_issues); ", rules.json_error)
                     };
                     format!(
                         " catch {}(__json_error) {{ for __json_issue in __json_error.issues() {{ __json_issues.add(__json_issue); }} {after}}}",
@@ -8051,8 +8090,10 @@ impl<'a> Checker<'a> {
                      {decode_all}\
                      static {decode_signature}: {name} throws JsonConversionError {{\n\
                          if !JSON.__codec_matches(__json_document, __json_node, \"{shape}\") {{ throw JsonConversionError(\"JSON value does not match the declared `{name}` fields\"); }}\n\
+                         {count_issues}\n\
                          {decode_field_bindings}\n\
                          {construct_instance}\n\
+                         {order_issues}\
                          return __json_instance;\n\
                      }}\n\
                      #override\n\
@@ -28266,6 +28307,23 @@ impl<'a> Checker<'a> {
             (Base::Pointer(_), Base::Pointer(_))
         ) {
             self.require_unsafe(expr.span, "`.cast<U>()`");
+        }
+
+        // The library finds an object by its class, and returns it as such.
+        if actual == Type::of(Base::Object)
+            && matches!(target.base, Base::Param(_))
+            && !target.nullable
+            && self
+                .sources
+                .file(expr.span.file)
+                .identity()
+                .is_some_and(|identity| identity.package.starts_with("std."))
+        {
+            return if expr.optional {
+                target.as_nullable()
+            } else {
+                target
+            };
         }
 
         if !self.casts_are_related(actual, target) {

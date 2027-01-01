@@ -5,7 +5,7 @@ use super::*;
 use std::net::SocketAddr;
 
 const FRAMEWORK: &str = r#"
-import { HTTPModule, HTTPModuleEvent, HTTPModuleEventKind, HTTPNext, HTTPRequest, HTTPResponder, HTTPResponse, HTTPRouter, HTTPRouteStep, HTTPServer } from std.http;
+import { HTTPModule, HTTPModuleEvent, HTTPModuleEventKind, HTTPNext, HTTPRejection, HTTPRejectionSource, HTTPRequest, HTTPResponder, HTTPResponse, HTTPRouter, HTTPRouteStep, HTTPServer } from std.http;
 import { stdout } from std.io;
 
 class RouteDescriptor { construct(public method: String, public path: String, public handler: String, public response_type: String, public media_types: String) {} }
@@ -37,6 +37,7 @@ share fn dec Get(path: String) { method(target) { } }
 share fn dec Guards(guard: Class<Guard>) { method(target) { } }
 share fn dec Wrap(step: Class<HTTPRouteStep>) { method(target) { } }
 share fn dec Path(key: String) { parameter(target) { match target.transform { Augment(builder) => { builder.emit_metadata("route_parameter", RouteParameterDescriptor(target.name, target.position, target.name, target.type_name, "path", key, no_strings())); } _ => {} } } }
+share fn dec From(source: String, key: String, rule: String) { parameter(target) { match target.transform { Augment(builder) => { builder.emit_metadata("route_parameter", RouteParameterDescriptor(target.name, target.position, target.name, target.type_name, source, key, [rule])); } _ => {} } } }
 share fn dec Body() { parameter(target) { match target.transform { Augment(builder) => { builder.emit_metadata("route_parameter", RouteParameterDescriptor(target.name, target.position, target.name, target.type_name, "json_body", "", no_strings())); } _ => {} } } }
 share fn dec Length(minimum: Int32) { attribute(target) { match target.transform { Augment(builder) => { builder.require_min_length(minimum); } _ => {} } } }
 share fn dec Injectable(scope: String = "application") { class(target) { match target.transform { Augment(builder) => {
@@ -89,6 +90,18 @@ share class App {
             stdout.println(text);
         }));
     }
+    // Every detail of a rejection, so that a test can compare it.
+    explaining(): App {
+        this.router.on_rejection((request: HTTPRequest, rejection: HTTPRejection): HTTPResponse => {
+            inmut source = match rejection.source { HTTPRejectionSource.Path => "path"; HTTPRejectionSource.Query => "query"; HTTPRejectionSource.Header => "header"; HTTPRejectionSource.Cookie => "cookie"; HTTPRejectionSource.Body => "body"; };
+            mut text = request.path() + "|" + source + "|" + rejection.name + "|" + rejection.message;
+            for issue in rejection.issues { text += "|" + issue.path + " " + issue.rule + " " + issue.message; }
+            return HTTPResponse.from_text(rejection.status == 400 ? 422 : rejection.status, text);
+        });
+        return this;
+    }
+    answer(request: HTTPRequest): HTTPResponse { return this.router.dispatch(request); }
+    service<S>(service: Class<S>): S throws InvalidArgumentError { return this.application.service(service); }
     everywhere<S>(step: Class<S>): App throws Throwable {
         _ = this.router.add_step(this.application.step(step));
         return this;
@@ -180,14 +193,20 @@ fn write_project(name: &str, application: &str, address: &str, requests: usize) 
     project
 }
 
-/// The errors of an application that must not compile.
-fn refused(name: &str, application: &str) -> String {
+/// An application that asks for no permission.
+fn write_quiet_project(name: &str, application: &str) -> PathBuf {
     let project = write_project(name, application, "127.0.0.1:1", 0);
     std::fs::write(
         project.join(".zkinit"),
         "project {\n    name: \"framework.modules.fixture\";\n    version: \"0.1.0\";\n    type: application;\n    entry: \"src/main.zrk\";\n}\n",
     )
     .unwrap();
+    project
+}
+
+/// The errors of an application that must not compile.
+fn refused(name: &str, application: &str) -> String {
+    let project = write_quiet_project(name, application);
     let output = TestCommand::new(compiler())
         .args(["check", "."])
         .current_dir(&project)
@@ -259,11 +278,16 @@ fn send(
             }
         }
     };
+    let json = if headers.starts_with("Content-Type") {
+        ""
+    } else {
+        "Content-Type: application/json\r\n"
+    };
     let exchange = |stream: &mut std::net::TcpStream| -> std::io::Result<String> {
         stream.set_read_timeout(Some(std::time::Duration::from_secs(30)))?;
         stream.write_all(
             format!(
-                "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{headers}Connection: close\r\n\r\n{body}",
+                "POST {path} HTTP/1.1\r\nHost: localhost\r\n{json}Content-Length: {}\r\n{headers}Connection: close\r\n\r\n{body}",
                 body.len()
             )
             .as_bytes(),
@@ -567,4 +591,286 @@ fn a_provider_that_is_not_shared_is_reported_at_its_class() {
     assert!(error.contains("class `Secret` must be `share`"), "{error}");
     assert!(error.contains("main.zrk"), "{error}");
     assert!(!error.contains("generated"), "{error}");
+}
+
+const REJECTING: &str = r#"
+import { App, Body, Controlled, Controller, From, Get, Length, Module, Path, Wrap, Injectable } from "./framework";
+import { HTTPNext, HTTPRequest, HTTPResponse, HTTPRouteStep } from std.http;
+import { JSON, JSONCodec, JsonConversionError } from std.json;
+import { ValidationError } from std.data::validate;
+import { stdout } from std.io;
+
+share class City { @Length(3) name: String; }
+share class NewItem { @Length(3) name: String; amount: Int32 = 1; city: City?; @Length(2) tag: String = "none"; }
+share class Manual { public mut text: String; construct(text: String) { this.text = text; } }
+share class ManualCodec implements JSONCodec<Manual> {
+    construct() {}
+    decode(value: Dynamic): Manual throws JsonConversionError { throw JsonConversionError("private detail"); }
+    encode(value: Manual): Dynamic { return value.text; }
+}
+@Injectable() share class Marker implements HTTPRouteStep {
+    construct() {}
+    run(request: HTTPRequest, next: HTTPNext): HTTPResponse { return HTTPResponse.from_text(200, "marked"); }
+}
+@Controller("/items") share class Items implements Controlled {
+    construct() {}
+    @Get("/new") create(@Body() data: NewItem): String { return data.name; }
+    @Get("/manual") manual(@Body() data: Manual): String { return data.text; }
+    @Get("/by/:id") by(@Path("id") id: Int32): String { return id.to_string(); }
+    @Get("/limited/:id") limited(@From("path", "id", "min:1") id: Int32): String { return id.to_string(); }
+    @Get("/list") list(@From("query", "page", "max:9") page: Int32 = 1): String { return page.to_string(); }
+    @Get("/key") key(@From("header", "x-key", "min_length:4") key: String): String { return key; }
+    @Get("/session") session(@From("cookie", "session", "non_empty") session: String): String { return session; }
+}
+@Module([Items], [], [Marker], []) share class AppModule implements Controlled { construct() {} }
+
+fn main(): Void {
+    try { inmut app: App = App.create(AppModule)EXPLAINING; app.listen("ADDRESS", REQUESTS); } catch Throwable(_) { stdout.println("not started"); }
+}
+main();
+"#;
+
+#[test]
+fn a_framework_writes_the_answer_to_what_a_route_rejects() {
+    let long = format!("{{\"name\":\"{}\"}}", "a".repeat(1_100_000));
+    let requests = [
+        (
+            "/items/new",
+            "",
+            r#"{"name":"la","amount":0,"city":{"name":"x"},"tag":"y"}"#,
+        ),
+        ("/items/new", "", r#"{"name":"lamp"}"#),
+        ("/items/new", "", r#"{"amount":2}"#),
+        ("/items/new", "", "{"),
+        ("/items/new", "Content-Type: text/plain\r\n", "{}"),
+        // What the program wrote in its own error stays in the server.
+        ("/items/manual", "", "{}"),
+        ("/items/by/x", "", ""),
+        ("/items/limited/0", "", ""),
+        ("/items/list?page=10", "", ""),
+        ("/items/list?page=x", "", ""),
+        ("/items/list", "", ""),
+        ("/items/key", "", ""),
+        ("/items/key", "X-Key: abc\r\n", ""),
+        ("/items/session", "Cookie: session=\r\n", ""),
+        ("/items/new", "", long.as_str()),
+    ];
+    let application = REJECTING.replace("EXPLAINING", ".explaining()");
+    let (_, answers) = serve("rejecting", &application, &requests);
+    let expected = [
+        (
+            422,
+            "/items/new|body|data|Invalid JSON request body\
+             |name Length must have at least 3 characters\
+             |city.name Length must have at least 3 characters\
+             |tag Length must have at least 2 characters",
+        ),
+        (200, "lamp"),
+        (422, "/items/new|body|data|Invalid JSON request body"),
+        (422, "/items/new|body|data|Invalid JSON request body"),
+        (415, "/items/new|body|data|Unsupported media type"),
+        (422, "/items/manual|body|data|Invalid JSON request body"),
+        (422, "/items/by/x|path|id|Invalid route parameter"),
+        (
+            422,
+            "/items/limited/0|path|id|Invalid route parameter|id Min must be at least 1",
+        ),
+        (
+            422,
+            "/items/list|query|page|Invalid query parameter: page|page Max must be at most 9",
+        ),
+        (422, "/items/list|query|page|Invalid query parameter: page"),
+        (200, "1"),
+        (
+            422,
+            "/items/key|header|x-key|Missing header parameter: x-key",
+        ),
+        (
+            422,
+            "/items/key|header|x-key|Invalid header parameter: x-key\
+             |x-key Length must have a length of at least 4",
+        ),
+        (
+            422,
+            "/items/session|cookie|session|Invalid cookie parameter: session\
+             |session NotEmpty must not be empty",
+        ),
+        (413, "/items/new|body|data|Request body too large"),
+    ];
+    for ((answer, expected), request) in answers.iter().zip(expected).zip(requests) {
+        assert_eq!((answer.0, answer.1.as_str()), expected, "{}", request.0);
+    }
+
+    // Without a hook, no answer says more than it did.
+    let application = REJECTING.replace("EXPLAINING", "");
+    let (_, answers) = serve("rejecting_plainly", &application, &requests);
+    let plain = [
+        (400, "Invalid JSON request body"),
+        (200, "lamp"),
+        (400, "Invalid JSON request body"),
+        (400, "Invalid JSON request body"),
+        (415, "Unsupported media type"),
+        (400, "Invalid JSON request body"),
+        (400, "Invalid route parameter"),
+        (400, "Invalid route parameter"),
+        (400, "Invalid query parameter: page"),
+        (400, "Invalid query parameter: page"),
+        (200, "1"),
+        (400, "Missing header parameter: x-key"),
+        (400, "Invalid header parameter: x-key"),
+        (400, "Invalid cookie parameter: session"),
+        (413, "Request body too large"),
+    ];
+    for ((answer, expected), request) in answers.iter().zip(plain).zip(requests) {
+        assert_eq!((answer.0, answer.1.as_str()), expected, "{}", request.0);
+    }
+}
+
+/// Requests and objects of an application that no client reaches.
+const IN_MEMORY: &str = r#"
+import { App, Body, Controlled, Controller, Get, Injectable, Length, Module, Path, Wrap } from "./framework";
+import { HTTPError, HTTPHeaders, HTTPMethod, HTTPNext, HTTPRequest, HTTPResponse, HTTPRouteStep } from std.http;
+import { stdout } from std.io;
+
+share class NewItem { @Length(3) name: String; }
+@Injectable() share class Store { public mut names: List<String> = ["lamp"]; construct() {} }
+@Injectable() share class ItemsService {
+    construct(private store: Store) {}
+    add(name: String): UInt64 { this.store.names.add(name); return this.store.names.length; }
+}
+@Injectable() share class Marker implements HTTPRouteStep {
+    construct() {}
+    run(request: HTTPRequest, next: HTTPNext): HTTPResponse { return next.proceed(request); }
+}
+@Controller("/items") share class Items implements Controlled {
+    construct(private items: ItemsService) {}
+    @Get("/count") count(): String { return this.items.add("x").to_string(); }
+    @Get("/new") create(@Body() item: NewItem): String { return item.name; }
+}
+share class Unlisted { construct() {} }
+@Module([Items], [], [Store, ItemsService, Marker], []) share class ItemsModule implements Controlled { construct() {} }
+@Module([], [ItemsModule], [], []) share class AppModule implements Controlled { construct() {} }
+@Module([], [], [], []) share class EmptyModule implements Controlled { construct() {} }
+
+fn bytes(text: String): Array<Byte> {
+    inmut read = text.bytes();
+    mut all: Array<Byte> = Array(read.length);
+    mut at: UInt64 = 0;
+    while at < read.length { all[at] = read[at]; at += 1; }
+    return all;
+}
+fn show(app: App, method: HTTPMethod, target: String, headers: HTTPHeaders, body: String): Void {
+    match HTTPRequest.create(method, target, headers, bytes(body)) {
+        Error(error) => {
+            inmut why = match error { HTTPError.InvalidUrl => "url"; HTTPError.InvalidArgument => "argument"; HTTPError.Protocol => "protocol"; _ => "other"; };
+            stdout.println("refused " + why);
+        }
+        Ok(request) => {
+            inmut answer = app.answer(request);
+            inmut shown = match answer.text() { Ok(text) => text; Error(_) => "-"; };
+            stdout.println(request.target() + " " + answer.status_code().to_string() + " " + shown);
+        }
+    }
+}
+fn header(name: String, value: String): HTTPHeaders {
+    mut headers = HTTPHeaders.create();
+    _ = headers.add(name, value);
+    return headers;
+}
+fn main(): Void {
+    try {
+        inmut app: App = App.create(AppModule);
+        stdout.println(app.service(Store).names.length);
+        stdout.println(app.service(ItemsService).add("desk"));
+        // Each request creates its controller.
+        try { _ = app.service(Items); } catch InvalidArgumentError(error) { stdout.println(error.message()); }
+        inmut json = header("Content-Type", "application/json");
+        show(app, HTTPMethod.Post, "/items/count?a=1", HTTPHeaders.create(), "");
+        show(app, HTTPMethod.Post, "/items/new", json, "\{\"name\":\"desk\"}");
+        show(app, HTTPMethod.Post, "/items/new", json, "\{\"name\":\"d\"}");
+        show(app, HTTPMethod.Post, "/other", HTTPHeaders.create(), "");
+        show(app, HTTPMethod.Post, "items", HTTPHeaders.create(), "");
+        show(app, HTTPMethod.Post, "/a b", HTTPHeaders.create(), "");
+        show(app, HTTPMethod.Post, "/a#b", HTTPHeaders.create(), "");
+        show(app, HTTPMethod.Post, "", HTTPHeaders.create(), "");
+        show(app, HTTPMethod.Post, "/items/new", header("Content-Encoding", "gzip"), "x");
+        show(app, HTTPMethod.Query, "/items/count", HTTPHeaders.create(), "x");
+        try { _ = app.service(Unlisted); } catch InvalidArgumentError(error) { stdout.println(error.message()); }
+        try { _ = App.create(EmptyModule).service(Store); } catch InvalidArgumentError(error) { stdout.println(error.message()); }
+    } catch Throwable(error) { stdout.println("failed " + error.message()); }
+}
+main();
+"#;
+
+#[test]
+fn an_application_answers_requests_and_gives_its_objects_without_a_server() {
+    let project = write_quiet_project("in_memory", IN_MEMORY);
+    let output = TestCommand::new(compiler())
+        .args(["run", "."])
+        .current_dir(&project)
+        .output()
+        .unwrap();
+    assert_eq!(
+        normalize(&String::from_utf8_lossy(&output.stdout)),
+        "1\n2\n\
+         `Items` has no object in the application of `AppModule`: it is not a provider of its modules, or each request creates its own\n\
+         /items/count?a=1 200 3\n\
+         /items/new 200 desk\n\
+         /items/new 400 Invalid JSON request body\n\
+         /other 404 not found\n\
+         refused url\nrefused url\nrefused url\nrefused url\n\
+         refused argument\nrefused protocol\n\
+         `Unlisted` has no object in the application of `AppModule`: it is not a provider of its modules, or each request creates its own\n\
+         `Store` has no object in the application of `EmptyModule`: it is not a provider of its modules, or each request creates its own\n",
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// An application that only its test file starts.
+const TESTED: &str = r#"
+import { Body, Controlled, Controller, Get, Injectable, Length, Module } from "./framework";
+
+share class NewItem { @Length(3) name: String; }
+@Injectable() share class Store { construct() throws InvalidArgumentError { throw InvalidArgumentError("no store"); } }
+@Injectable() share class Names { construct() {} first(): String { return "lamp"; } }
+@Controller("/items") share class Items implements Controlled {
+    construct(private names: Names) {}
+    @Get("/new") create(@Body() item: NewItem): String { return item.name + " " + this.names.first(); }
+}
+@Module([Items], [], [Names], []) share class ItemsModule implements Controlled { construct() {} }
+@Module([], [], [Store], []) share class StoreModule implements Controlled { construct() {} }
+"#;
+
+const TEST_FILE: &str = r#"
+import { ItemsModule, NewItem } from "./app";
+import { App } from "./framework";
+import { expect } from std.testing;
+
+@test
+fn a_test_creates_the_class_of_a_body(): Void throws Throwable {
+    inmut item = NewItem(name: "lamp");
+    expect(item.name).to_equal("lamp");
+    mut told = "";
+    try { _ = App.create(ItemsModule); } catch Throwable(error) { told = error.message(); }
+    expect(told).to_equal("could not create `Store` of `StoreModule`: no store");
+}
+"#;
+
+#[test]
+fn a_test_file_uses_a_body_class_and_an_error_of_the_language() {
+    let project = write_quiet_project("tested", "import { Names } from \"./app\";\n_ = Names();\n");
+    std::fs::write(project.join("src/app.zrk"), TESTED).unwrap();
+    std::fs::write(project.join("src/app.spec.zrk"), TEST_FILE).unwrap();
+    let output = TestCommand::new(compiler())
+        .args(["test"])
+        .current_dir(&project)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
 }

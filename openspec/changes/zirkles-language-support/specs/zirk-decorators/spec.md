@@ -72,3 +72,31 @@ A decorator on a `construct` parameter that declares a field SHALL run its `para
 
 - **WHEN** a class declares `construct(@Length(3, 40) public name: String)`, and `Length` has both targets
 - **THEN** building it with `"la"`, or reading it from JSON, fails with `InvalidArgumentError` or `JsonConversionError`
+
+### Requirement: A framework can write rejections
+
+A generated route that cannot use a value of the request SHALL answer with what `HTTPRouter.on_rejection` returns, when it is set, and with its short text otherwise. The function MUST receive the status, the source, the name and every failed rule of `std.data`. It MUST NOT receive the message of any other error.
+
+#### Scenario: Two rules fail in a body
+
+- **WHEN** a body does not follow the rules of two fields
+- **THEN** the function receives both, in the order of the fields of the class
+
+#### Scenario: A codec written by hand fails
+
+- **WHEN** the codec of a body throws an error with a message
+- **THEN** the function receives no issue and not that message
+
+### Requirement: An application can be tested without a server
+
+`HTTPRequest.create` SHALL make a request that `HTTPRouter.dispatch` accepts, and MUST refuse a target, a body or a `QUERY` that the server would refuse. `HTTPModule.service` SHALL return the application object of a class, the same one that the routes receive, and MUST throw `InvalidArgumentError` when there is none.
+
+#### Scenario: Request in memory
+
+- **WHEN** a program dispatches a request made with `HTTPRequest.create`
+- **THEN** it receives the answer that a client would, without a listener or a permission
+
+#### Scenario: Object of an imported module
+
+- **WHEN** a program asks for a provider that an imported module does not export
+- **THEN** it receives the object that the routes of that module use

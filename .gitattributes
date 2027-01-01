@@ -1,5 +1,6 @@
-# Normalización de finales de línea.
-*                                text=auto
+# Normalización de finales de línea. Siempre LF, también en Windows: hay pruebas
+# que leen archivos del repositorio y comparan su texto.
+*                                text=auto eol=lf
 
 # El corpus de tests es de entrada y salida exactas: git no debe traducir sus
 # finales de línea. Un `.out` convertido a CRLF deja de coincidir con lo que el

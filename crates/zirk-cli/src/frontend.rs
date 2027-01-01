@@ -37,8 +37,11 @@ pub struct FrontendResult {
 ///
 /// On failure it returns `None` and `sink` contains the diagnostics that
 /// explain why. On success it returns the merged program and the checked tree.
+///
+/// It brings its own stack: the one of an ordinary thread does not hold the
+/// check of a framework in an unoptimized build.
 pub fn run_frontend(path: &Path, sink: &mut DiagnosticSink) -> Option<FrontendResult> {
-    run_frontend_twice(path, &|_, _| {}, true, sink)
+    crate::on_compiler_stack(|| run_frontend_twice(path, &|_, _| {}, true, sink))
 }
 
 /// A change to the loaded program made before it is checked.
@@ -744,6 +747,12 @@ pub(crate) fn provider_declaration_file<'a>(
         return None;
     }
     Some(file.name())
+}
+
+/// Whether the language itself declares what has this place, such as
+/// `InvalidArgumentError`. No file does, and every file knows its name.
+pub(crate) fn is_built_in(declared_at: zirk_diagnostics::Span) -> bool {
+    declared_at == zirk_diagnostics::Span::empty(0)
 }
 
 pub(crate) fn relative_import_path(from_file: &str, to_file: &str) -> Option<String> {
@@ -2100,10 +2109,11 @@ fn check_generated_provider_factories(
                     .chars()
                     .all(|character| character == '_' || character.is_alphanumeric())
             {
-                let effect_source = existing
-                    .classes
-                    .iter()
-                    .find(|class| class.name == effect)
+                let declaration = existing.classes.iter().find(|class| class.name == effect);
+                if declaration.is_some_and(|class| is_built_in(class.span)) {
+                    continue;
+                }
+                let effect_source = declaration
                     .and_then(|class| {
                         let declaration_source = sources.file(class.span.file);
                         match declaration_source.identity() {
@@ -2465,7 +2475,7 @@ fn append_provider_scope_containers(
         .collect::<Vec<_>>();
     for ty in value_types.values() {
         for (name, span) in &declared_types {
-            if !type_mentions_name(ty, name) {
+            if is_built_in(*span) || !type_mentions_name(ty, name) {
                 continue;
             }
             let type_source = sources.file(span.file);

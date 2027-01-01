@@ -64,6 +64,12 @@ blue "== VS Code extension tests =="
 green "  ok"
 echo
 
+blue "== cleanup of the builds =="
+python3 scripts/test_shared_libraries.py
+python3 scripts/test_old_programs.py
+green "  ok"
+echo
+
 blue "== formatting =="
 cargo fmt --all --check
 green "  ok"

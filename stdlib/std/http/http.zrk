@@ -2664,6 +2664,46 @@ share contract HTTPRequestScope {
     close(): Void;
 }
 
+// The part of a request that a route could not use.
+share enum HTTPRejectionSource { Path, Query, Header, Cookie, Body }
+
+// One rule that a value of a request does not follow. It never has the value.
+share class HTTPRejectionIssue {
+    construct(
+        // Where the value is, such as `address.city`.
+        public inmut path: String,
+        // The rule, such as `Length`.
+        public inmut rule: String,
+        // What the value has to be.
+        public inmut message: String
+    ) { }
+}
+
+// Why a route declared with decorators answers without calling its handler:
+// what the client sent is missing, is not valid or is too large. Nothing here
+// comes from an error that the program wrote, or has a value of the request.
+share class HTTPRejection {
+    construct(
+        // 400, 413 or 415.
+        public inmut status: Int32,
+        public inmut source: HTTPRejectionSource,
+        // The name in the path, the query, the header or the cookie. For a
+        // body, the parameter that receives it.
+        public inmut name: String,
+        // What the route answers when nothing else is set.
+        public inmut message: String,
+        // The rules that failed. Empty when the value could not be read.
+        public inmut issues: List<HTTPRejectionIssue>
+    ) { }
+
+    // The answer of a route when nothing else is set.
+    response(): HTTPResponse { return HTTPResponse.from_text(this.status, this.message); }
+
+    static _plain_answer(): Fn(HTTPRequest, HTTPRejection) => HTTPResponse {
+        return (request: HTTPRequest, rejection: HTTPRejection): HTTPResponse => rejection.response();
+    }
+}
+
 // The server writes the first four fields itself, in this order, and leaves
 // the rest null.
 share class HTTPRequest {
@@ -2672,6 +2712,9 @@ share class HTTPRequest {
     private inmut header_data: Array<Byte>;
     private inmut body_value: Array<Byte>;
     private mut scope_value: HTTPRequestScope?;
+    // Without this, the next one is not set.
+    private mut has_writer: Boolean;
+    private mut rejection_writer: Fn(HTTPRequest, HTTPRejection) => HTTPResponse;
 
     private construct(method: String, target: String, headers: Array<Byte>, body: Array<Byte>) {
         this.method_value = method;
@@ -2679,12 +2722,93 @@ share class HTTPRequest {
         this.header_data = headers;
         this.body_value = body;
         this.scope_value = null;
+        this.has_writer = false;
+        this.rejection_writer = HTTPRejection._plain_answer();
+    }
+
+    // A request that did not arrive from a client, to give it to
+    // `HTTPRouter.dispatch`, for example in a test. It follows the rules of the
+    // ones that the server receives. The body is the one a handler reads, so
+    // `Content-Encoding` is not accepted.
+    static create(
+        method: HTTPMethod,
+        target: String,
+        headers: HTTPHeaders = HTTPHeaders.create(),
+        body: Array<Byte> = Array(0),
+    ): Result<HTTPRequest, HTTPError> {
+        inmut shown = target.bytes();
+        if shown.length == 0 || shown.length > 65534 || shown[0] != 47 {
+            return Error(HTTPError.InvalidUrl);
+        }
+        for code in shown {
+            // Spaces, controls, `#` and what is not ASCII are sent encoded.
+            if code <= 32 || code >= 127 || code == 35 { return Error(HTTPError.InvalidUrl); }
+        }
+        if body.length > 16777216 { return Error(HTTPError.BodyTooLarge); }
+        if headers.get("content-encoding") != null { return Error(HTTPError.InvalidArgument); }
+        if method == HTTPMethod.Query {
+            inmut types = headers.get_all("content-type");
+            if types.length != 1 { return Error(HTTPError.Protocol); }
+            inmut parts = types[0].split(";")[0].trim().split("/");
+            if parts.length != 2 || parts[0] == "" || parts[1] == "" || types[0].contains("*") {
+                return Error(HTTPError.Protocol);
+            }
+        }
+        return match URL.parse("http://localhost" + target) {
+            Error(error) => Error<HTTPRequest, HTTPError>(error);
+            Ok(url) => {
+                mut received = url.path();
+                inmut query = url.query();
+                if query != null { received += "?" + query; }
+                Ok<HTTPRequest, HTTPError>(HTTPRequest(
+                    HTTP.method_name(method),
+                    received,
+                    headers.encode_for_transport(),
+                    body,
+                ))
+            }
+        };
     }
 
     // For the generated code of a module: every step and the route of a
     // request receive the same objects.
     _scope(): HTTPRequestScope? { return this.scope_value; }
     _share_scope(scope: HTTPRequestScope): Void { this.scope_value = scope; }
+
+    // For the router and the generated code of a route. `found` has the path,
+    // the rule and the message of each issue, one after the other.
+    _answer_rejections(writer: Fn(HTTPRequest, HTTPRejection) => HTTPResponse): Void {
+        this.rejection_writer = writer;
+        this.has_writer = true;
+    }
+    static _issues_of(error: JsonConversionError): List<String> {
+        if error is JsonIssuesError { return error._issues(); }
+        return List();
+    }
+    _reject(
+        status: Int32,
+        source: String,
+        name: String,
+        message: String,
+        found: List<String> = [],
+    ): HTTPResponse {
+        if !this.has_writer { return HTTPResponse.from_text(status, message); }
+        mut issues: List<HTTPRejectionIssue> = List();
+        mut at: UInt64 = 0;
+        while at + 2 < found.length {
+            issues.add(HTTPRejectionIssue(found[at], found[at + 1], found[at + 2]));
+            at += 3;
+        }
+        inmut part = match source {
+            "path" => HTTPRejectionSource.Path;
+            "query" => HTTPRejectionSource.Query;
+            "header" => HTTPRejectionSource.Header;
+            "cookie" => HTTPRejectionSource.Cookie;
+            _ => HTTPRejectionSource.Body;
+        };
+        mut writer: Fn(HTTPRequest, HTTPRejection) => HTTPResponse = this.rejection_writer;
+        return writer(this, HTTPRejection(status, part, name, message, issues));
+    }
 
     method(): String { return this.method_value; }
     target(): String { return this.target_value; }
@@ -3537,7 +3661,7 @@ import { DNSResolver } from std.net::dns;
 import { TCPError, TCPListener, TCPResourceError, TCPStream } from std.net::tcp;
 import { TLSError, TLSListener, TLSResourceError, TLSStream } from std.net::tls;
 import { SecretString } from std.environment;
-import { JSON } from std.json;
+import { JSON, JsonIssuesError } from std.json;
 
 // Shareable, project-scoped signal used to stop a listening HTTP server from
 // another task. Owner-task exit revokes the native capability and signals
@@ -4586,6 +4710,24 @@ share class HTTPModuleStart {
     private static now_native(): Int64 { return 0; }
 }
 
+// An object of an application, found by its class.
+share class HTTPModuleObject {
+    private inmut service: Class<Object>;
+    private inmut value: Object;
+
+    private construct(service: Class<Object>, value: Object) {
+        this.service = service;
+        this.value = value;
+    }
+
+    static create(service: Class<Object>, value: Object): HTTPModuleObject {
+        return HTTPModuleObject(service, value);
+    }
+
+    provides<S>(service: Class<S>): Boolean { return this.service == service; }
+    object(): Object { return this.value; }
+}
+
 // The application of a module: its objects, created once, with the routes of
 // the controllers that the module reaches. The compiler writes the answer for
 // each module of the program, so any other class is an error. What the
@@ -4595,15 +4737,18 @@ share class HTTPModule {
     private inmut name: String;
     private inmut routes_value: List<HTTPRouteHandler>;
     private inmut steps: List<HTTPModuleStep>;
+    private inmut objects: List<HTTPModuleObject>;
 
     private construct(
         name: String,
         routes: List<HTTPRouteHandler>,
         steps: List<HTTPModuleStep>,
+        objects: List<HTTPModuleObject>,
     ) {
         this.name = name;
         this.routes_value = routes;
         this.steps = steps;
+        this.objects = objects;
     }
 
     static create<T>(
@@ -4617,8 +4762,9 @@ share class HTTPModule {
         name: String,
         routes: List<HTTPRouteHandler>,
         steps: List<HTTPModuleStep>,
+        objects: List<HTTPModuleObject>,
     ): HTTPModule {
-        return HTTPModule(name, routes, steps);
+        return HTTPModule(name, routes, steps, objects);
     }
 
     routes(): List<HTTPRouteHandler> { return this.routes_value; }
@@ -4633,6 +4779,20 @@ share class HTTPModule {
         throw InvalidArgumentError(
             "`" + step.name + "` is not a step that `" + this.name +
             "` has in its `providers` or receives from the modules it imports",
+        );
+    }
+
+    // The object of a class, the same one that the routes use. The class is a
+    // provider or a controller of the module or of one that it imports,
+    // exported or not. The classes that each request creates have no object
+    // here.
+    service<S>(service: Class<S>): S throws InvalidArgumentError {
+        for known in this.objects {
+            if known.provides(service) { return known.object() as S; }
+        }
+        throw InvalidArgumentError(
+            "`" + service.name + "` has no object in the application of `" + this.name +
+            "`: it is not a provider of its modules, or each request creates its own",
         );
     }
 }
@@ -4678,6 +4838,8 @@ share class HTTPRouter {
     private inmut route_patterns: List<String>;
     private inmut route_methods: List<String>;
     private inmut middleware: List<HTTPMiddleware>;
+    private mut has_rejection_writer: Boolean;
+    private mut rejection_writer: Fn(HTTPRequest, HTTPRejection) => HTTPResponse;
 
     construct() {
         mut empty: List<HTTPRouteHandler> = List();
@@ -4688,6 +4850,16 @@ share class HTTPRouter {
         this.route_patterns = patterns;
         this.route_methods = methods;
         this.middleware = middleware;
+        this.has_rejection_writer = false;
+        this.rejection_writer = HTTPRejection._plain_answer();
+    }
+
+    // Writes the answer of every route declared with decorators when it cannot
+    // use the request. Without it, they answer `rejection.response()`. Call it
+    // before passing the router to HTTPServer.
+    on_rejection(callback: Fn(HTTPRequest, HTTPRejection) => HTTPResponse): Void {
+        this.rejection_writer = callback;
+        this.has_rejection_writer = true;
     }
 
     route(
@@ -4885,6 +5057,7 @@ share class HTTPRouter {
             return HTTPRouter.not_found();
         }
         mut selected: HTTPRouteHandler = this.routes[selected_index as UInt64];
+        if this.has_rejection_writer { request._answer_rejections(this.rejection_writer); }
         return selected.invoke(request, selected_values);
     }
 

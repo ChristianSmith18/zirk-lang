@@ -829,6 +829,7 @@ fn append_module_routes(
             "HTTPModule",
             "HTTPModuleEvent",
             "HTTPModuleEventKind",
+            "HTTPModuleObject",
             "HTTPModuleStart",
             "HTTPModuleStep",
             "HTTPNext",
@@ -853,9 +854,10 @@ fn append_module_routes(
             steps.extend(step.map(|step| format!("steps.add({step}); ")));
         }
         branches.push_str(&format!(
-            "if module == {} {{ {}mut routes: List<HTTPRouteHandler> = List(); {registrations}mut steps: List<HTTPModuleStep> = List(); {steps}return HTTPModule.of({}, routes, steps); }} ",
+            "if module == {} {{ {}mut routes: List<HTTPRouteHandler> = List(); {registrations}mut steps: List<HTTPModuleStep> = List(); {steps}mut services: List<HTTPModuleObject> = List(); {}return HTTPModule.of({}, routes, steps, services); }} ",
             module.class.name,
             start_module(context, &modules, module),
+            module_objects(context, &modules, module, imports),
             zirk_string_literal(zirk_ast::declared_name(&module.class.name))
         ));
     }
@@ -951,6 +953,44 @@ fn start_module(context: &RouteContext<'_>, modules: &[Module<'_>], root: &Modul
     format!(
         "mut modules: List<HTTPModuleEvent> = List(); {announced}mut objects: List<HTTPModuleEvent> = List(); mut before: List<UInt64> = List(); {created}mut start: HTTPModuleStart = HTTPModuleStart.of(observer, modules, objects, before); {create}start.finish(); "
     )
+}
+
+/// The statements that list the objects of a module and of every module it
+/// imports, each with its class.
+fn module_objects(
+    context: &RouteContext<'_>,
+    modules: &[Module<'_>],
+    root: &Module<'_>,
+    imports: &mut BTreeSet<String>,
+) -> String {
+    if context.application.is_none() {
+        return String::new();
+    }
+    let reached = import_order(modules, root);
+    let controllers = reachable_controllers(modules, root);
+    context
+        .steps
+        .iter()
+        .filter(|step| step.scope == ProviderScope::Application)
+        .filter_map(|step| {
+            let id = step.implementation.stable_id();
+            let name = context.value_types.get(id)?;
+            let class = context
+                .checked
+                .classes
+                .iter()
+                .find(|class| class.name == *name && class.shared)?;
+            let belongs = controllers.contains(&class.span)
+                || modules
+                    .iter()
+                    .any(|module| reached.contains(&module.class.span) && module.has(step));
+            let index = context.indices.get(id).filter(|_| belongs)?;
+            imports.insert(class_import(context, class)?);
+            Some(format!(
+                "services.add(HTTPModuleObject.create({name}, application.provider_{index}())); "
+            ))
+        })
+        .collect()
 }
 
 /// A module and every module it imports, once each, after the ones it imports.
@@ -1341,10 +1381,14 @@ fn complete_error_mappings(
     }
     errors.sort_by_key(|mapping| std::cmp::Reverse(ancestors(checked, &mapping.type_name)));
     for mapping in &*errors {
-        let import = checked
+        let class = checked
             .classes
             .iter()
-            .find(|class| class.name == mapping.type_name)
+            .find(|class| class.name == mapping.type_name);
+        if class.is_some_and(|class| crate::frontend::is_built_in(class.span)) {
+            continue;
+        }
+        let import = class
             .and_then(|class| class_import(context, class))
             .ok_or_else(|| {
                 (
@@ -1868,18 +1912,18 @@ fn resolve_argument(
             "make the parameter required".to_owned(),
         )),
         RouteParameterBinding::JsonBody => {
-            let rejection = "HTTPResponse.from_text(400, \"JSON body validation failed\")";
+            let rejection = Rejection::new(binding, 400, "JSON body validation failed");
             imports.insert("import { JSON } from std.json;".to_owned());
             if binding.type_name == "Int32" {
-                push_json_scalar(&parameter, prelude);
+                push_json_scalar(binding, &parameter, prelude);
             } else {
                 push_json_class(context, binding, &parameter, prelude, imports)?;
             }
-            push_validators(binding, &parameter, rejection, prelude)?;
+            push_validators(binding, &parameter, &rejection, prelude)?;
             Ok(parameter)
         }
         RouteParameterBinding::Path => {
-            let rejection = "HTTPResponse.from_text(400, \"Invalid route parameter\")";
+            let rejection = Rejection::new(binding, 400, "Invalid route parameter");
             let key = binding_key(binding);
             if binding.type_name == "String" {
                 prelude.push(format!(
@@ -1891,9 +1935,9 @@ fn resolve_argument(
                     "mut {parameter}_raw: String = parameters.get({key}) ?? \"\"; mut {parameter}: {} = {empty};",
                     binding.type_name
                 ));
-                push_scalar(binding, &parameter, rejection, prelude);
+                push_scalar(binding, &parameter, &rejection, prelude);
             }
-            push_validators(binding, &parameter, rejection, prelude)?;
+            push_validators(binding, &parameter, &rejection, prelude)?;
             Ok(parameter)
         }
         RouteParameterBinding::Query
@@ -1902,6 +1946,43 @@ fn resolve_argument(
             push_field(context, binding, default, &parameter, prelude)?;
             Ok(parameter)
         }
+    }
+}
+
+/// The part of the request that a parameter comes from, as `_reject` names it.
+fn rejected_source(binding: &PortableRouteParameterBinding) -> &'static str {
+    match binding.binding {
+        RouteParameterBinding::Path => "path",
+        RouteParameterBinding::Query => "query",
+        RouteParameterBinding::Header => "header",
+        RouteParameterBinding::Cookie => "cookie",
+        RouteParameterBinding::JsonBody | RouteParameterBinding::Dependency => "body",
+    }
+}
+
+/// The answer of a route that cannot use a parameter, which the program can
+/// write with `HTTPRouter.on_rejection`.
+struct Rejection(String);
+
+impl Rejection {
+    fn new(binding: &PortableRouteParameterBinding, status: u16, text: &str) -> Self {
+        Self(format!(
+            "request._reject({status}, \"{}\", {}, {}",
+            rejected_source(binding),
+            binding_key(binding),
+            zirk_string_literal(text)
+        ))
+    }
+
+    /// The answer with the issues of the list `found`.
+    fn with(&self, found: &str) -> String {
+        format!("{}, {found})", self.0)
+    }
+}
+
+impl std::fmt::Display for Rejection {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{})", self.0)
     }
 }
 
@@ -1934,7 +2015,7 @@ fn scalar_zero(binding: &PortableRouteParameterBinding) -> Result<&'static str, 
 fn push_scalar(
     binding: &PortableRouteParameterBinding,
     parameter: &str,
-    rejection: &str,
+    rejection: &Rejection,
     prelude: &mut Vec<String>,
 ) {
     prelude.push(match scalar_type(binding) {
@@ -1958,20 +2039,13 @@ fn push_field(
     prelude: &mut Vec<String>,
 ) -> Result<(), ArgumentFailure> {
     let key = binding_key(binding);
-    let source = match binding.binding {
-        RouteParameterBinding::Query => "query",
-        RouteParameterBinding::Header => "header",
-        _ => "cookie",
-    };
+    let source = rejected_source(binding);
     let respond = |status: u16, problem: &str| {
         let text = format!(
             "{problem} {source} parameter: {}",
             binding.key.as_deref().unwrap_or(&binding.label)
         );
-        format!(
-            "HTTPResponse.from_text({status}, {})",
-            zirk_string_literal(&text)
-        )
+        Rejection::new(binding, status, &text)
     };
     let (invalid, too_large) = (respond(400, "Invalid"), respond(413, "Too large"));
     let values = format!("{parameter}_values");
@@ -2104,11 +2178,15 @@ fn push_json_class(
             )
         })?;
     imports.insert(import);
-    push_json_text(parameter, prelude);
+    push_json_text(binding, parameter, prelude);
     // A codec written by hand can fail with any error, and none of them may
     // reach the client.
+    let rejection = Rejection::new(binding, 400, "Invalid JSON request body");
+    // Only the rules of `std.data` say what failed: they are written for who
+    // sent the values.
+    let with_issues = rejection.with("HTTPRequest._issues_of(failed)");
     prelude.push(format!(
-        "mut {parameter}: {type_name}; try {{ {parameter} = {decode}; }} catch Throwable(_) {{ return HTTPResponse.from_text(400, \"Invalid JSON request body\"); }}"
+        "mut {parameter}: {type_name}; try {{ {parameter} = {decode}; }} catch JsonConversionError(failed) {{ return {with_issues}; }} catch Throwable(_) {{ return {rejection}; }}"
     ));
     Ok(())
 }
@@ -2175,10 +2253,14 @@ pub(crate) fn body_codec<'a>(
 }
 
 /// Checks the media type and reads the body into `{parameter}_text`.
-fn push_json_text(parameter: &str, prelude: &mut Vec<String>) {
-    let bad_text = "HTTPResponse.from_text(400, \"Invalid UTF-8 request body\")";
-    let too_large = "HTTPResponse.from_text(413, \"Request body too large\")";
-    let bad_media = "HTTPResponse.from_text(415, \"Unsupported media type\")";
+fn push_json_text(
+    binding: &PortableRouteParameterBinding,
+    parameter: &str,
+    prelude: &mut Vec<String>,
+) {
+    let bad_text = Rejection::new(binding, 400, "Invalid UTF-8 request body");
+    let too_large = Rejection::new(binding, 413, "Request body too large");
+    let bad_media = Rejection::new(binding, 415, "Unsupported media type");
     prelude.push(format!(
         "mut {parameter}_content_types: List<String> = List(); match request.header_values(\"content-type\") {{ Ok(values) => {{ {parameter}_content_types = values; }} Error(_) => {{ return {bad_media}; }} }} if {parameter}_content_types.length != 1 {{ return {bad_media}; }}"
     ));
@@ -2191,10 +2273,14 @@ fn push_json_text(parameter: &str, prelude: &mut Vec<String>) {
     ));
 }
 
-fn push_json_scalar(parameter: &str, prelude: &mut Vec<String>) {
-    let bad_json = "HTTPResponse.from_text(400, \"Malformed JSON request body\")";
-    let bad_scalar = "HTTPResponse.from_text(400, \"Invalid JSON scalar\")";
-    push_json_text(parameter, prelude);
+fn push_json_scalar(
+    binding: &PortableRouteParameterBinding,
+    parameter: &str,
+    prelude: &mut Vec<String>,
+) {
+    let bad_json = Rejection::new(binding, 400, "Malformed JSON request body");
+    let bad_scalar = Rejection::new(binding, 400, "Invalid JSON scalar");
+    push_json_text(binding, parameter, prelude);
     prelude.push(format!(
         "mut {parameter}_json: Dynamic = JSON.null_value(); try {{ {parameter}_json = JSON.parse({parameter}_text); }} catch JsonConversionError(_) {{ return {bad_json}; }}"
     ));
@@ -2209,7 +2295,7 @@ fn push_json_scalar(parameter: &str, prelude: &mut Vec<String>) {
 fn push_validators(
     binding: &PortableRouteParameterBinding,
     parameter: &str,
-    rejection: &str,
+    rejection: &Rejection,
     prelude: &mut Vec<String>,
 ) -> Result<(), ArgumentFailure> {
     for validator in &binding.validators {
@@ -2223,17 +2309,33 @@ fn push_validators(
         } else {
             ""
         };
-        let check = match validator {
+        let (check, rule, message) = match validator {
             RouteValidator::Required => continue,
-            RouteValidator::MinValue(value) if number => {
-                format!("{parameter} < {value}{fraction}")
-            }
-            RouteValidator::MaxValue(value) if number => {
-                format!("{parameter} > {value}{fraction}")
-            }
-            RouteValidator::NonEmpty if text => format!("{parameter}.length == 0"),
-            RouteValidator::MinLength(value) if text => format!("{parameter}.length < {value}"),
-            RouteValidator::MaxLength(value) if text => format!("{parameter}.length > {value}"),
+            RouteValidator::MinValue(value) if number => (
+                format!("{parameter} < {value}{fraction}"),
+                "Min",
+                format!("must be at least {value}"),
+            ),
+            RouteValidator::MaxValue(value) if number => (
+                format!("{parameter} > {value}{fraction}"),
+                "Max",
+                format!("must be at most {value}"),
+            ),
+            RouteValidator::NonEmpty if text => (
+                format!("{parameter}.length == 0"),
+                "NotEmpty",
+                "must not be empty".to_owned(),
+            ),
+            RouteValidator::MinLength(value) if text => (
+                format!("{parameter}.length < {value}"),
+                "Length",
+                format!("must have a length of at least {value}"),
+            ),
+            RouteValidator::MaxLength(value) if text => (
+                format!("{parameter}.length > {value}"),
+                "Length",
+                format!("must have a length of at most {value}"),
+            ),
             _ => {
                 return Err((
                     format!(
@@ -2245,7 +2347,11 @@ fn push_validators(
                 ));
             }
         };
-        prelude.push(format!("if {check} {{ return {rejection}; }}"));
+        let found = format!("[{}, \"{rule}\", \"{message}\"]", binding_key(binding));
+        prelude.push(format!(
+            "if {check} {{ return {}; }}",
+            rejection.with(&found)
+        ));
     }
     Ok(())
 }
