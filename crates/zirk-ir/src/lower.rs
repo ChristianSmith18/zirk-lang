@@ -26443,26 +26443,24 @@ impl<'a> FunctionLowering<'a> {
         self.emit(InstKind::Binary { op, left, right }, result_type, span)
     }
 
-    /// Whether the last instruction gave `value` as the length of something
-    /// that is in memory, which is never more than an `Int64` holds.
+    /// Whether the last instruction gave `value` as the length of a collection,
+    /// which is never more than an `Int64` holds.
     fn is_length(&self, value: Operand) -> bool {
         let last = (self.blocks.iter())
             .find(|block| block.id == self.current)
             .and_then(|block| block.instructions.last());
         last.is_some_and(|instruction| {
             instruction.result == Some(value.0)
-                && match &instruction.kind {
+                && instruction.ty == IrType::Int(IntWidth::U64)
+                && matches!(
+                    instruction.kind,
                     InstKind::ArrayLength(_)
-                    | InstKind::ListLength(_)
-                    | InstKind::DequeLength(_)
-                    | InstKind::PriorityQueueLength(_)
-                    | InstKind::MapLength(_)
-                    | InstKind::SetLength(_) => true,
-                    InstKind::Call { callee, .. } => {
-                        callee == "zirk_str_length" || callee == "zirk_str_byte_length"
-                    }
-                    _ => false,
-                }
+                        | InstKind::ListLength(_)
+                        | InstKind::DequeLength(_)
+                        | InstKind::PriorityQueueLength(_)
+                        | InstKind::MapLength(_)
+                        | InstKind::SetLength(_)
+                )
         })
     }
 
