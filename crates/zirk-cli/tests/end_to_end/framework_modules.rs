@@ -761,16 +761,18 @@ fn bytes(text: String): Array<Byte> {
 }
 fn show(app: App, method: HTTPMethod, target: String, headers: HTTPHeaders, body: String): Void {
     match HTTPRequest.create(method, target, headers, bytes(body)) {
-        Error(error) => stdout.println("refused " + match error {
-            HTTPError.InvalidUrl => "url"; HTTPError.InvalidArgument => "argument"; HTTPError.Protocol => "protocol"; _ => "other";
-        });
+        Error(error) => {
+            inmut why = match error { HTTPError.InvalidUrl => "url"; HTTPError.InvalidArgument => "argument"; HTTPError.Protocol => "protocol"; _ => "other"; };
+            stdout.println("refused " + why);
+        }
         Ok(request) => {
             inmut answer = app.answer(request);
-            stdout.println(request.target() + " " + answer.status_code().to_string() + " " + (match answer.text() { Ok(text) => text; Error(_) => "-"; }));
+            inmut shown = match answer.text() { Ok(text) => text; Error(_) => "-"; };
+            stdout.println(request.target() + " " + answer.status_code().to_string() + " " + shown);
         }
     }
 }
-fn with(name: String, value: String): HTTPHeaders {
+fn header(name: String, value: String): HTTPHeaders {
     mut headers = HTTPHeaders.create();
     _ = headers.add(name, value);
     return headers;
@@ -780,17 +782,18 @@ fn main(): Void {
         inmut app: App = App.create(AppModule);
         stdout.println(app.service(Store).names.length);
         stdout.println(app.service(ItemsService).add("desk"));
-        stdout.println(app.service(Items).count());
-        inmut json = with("Content-Type", "application/json");
+        // Each request creates its controller.
+        try { _ = app.service(Items); } catch InvalidArgumentError(error) { stdout.println(error.message()); }
+        inmut json = header("Content-Type", "application/json");
         show(app, HTTPMethod.Post, "/items/count?a=1", HTTPHeaders.create(), "");
-        show(app, HTTPMethod.Post, "/items/new", json, "{\"name\":\"desk\"}");
-        show(app, HTTPMethod.Post, "/items/new", json, "{\"name\":\"d\"}");
+        show(app, HTTPMethod.Post, "/items/new", json, "\{\"name\":\"desk\"}");
+        show(app, HTTPMethod.Post, "/items/new", json, "\{\"name\":\"d\"}");
         show(app, HTTPMethod.Post, "/other", HTTPHeaders.create(), "");
         show(app, HTTPMethod.Post, "items", HTTPHeaders.create(), "");
         show(app, HTTPMethod.Post, "/a b", HTTPHeaders.create(), "");
         show(app, HTTPMethod.Post, "/a#b", HTTPHeaders.create(), "");
         show(app, HTTPMethod.Post, "", HTTPHeaders.create(), "");
-        show(app, HTTPMethod.Post, "/items/new", with("Content-Encoding", "gzip"), "x");
+        show(app, HTTPMethod.Post, "/items/new", header("Content-Encoding", "gzip"), "x");
         show(app, HTTPMethod.Query, "/items/count", HTTPHeaders.create(), "x");
         try { _ = app.service(Unlisted); } catch InvalidArgumentError(error) { stdout.println(error.message()); }
         try { _ = App.create(EmptyModule).service(Store); } catch InvalidArgumentError(error) { stdout.println(error.message()); }
@@ -809,11 +812,12 @@ fn an_application_answers_requests_and_gives_its_objects_without_a_server() {
         .unwrap();
     assert_eq!(
         normalize(&String::from_utf8_lossy(&output.stdout)),
-        "1\n2\n3\n\
-         /items/count?a=1 200 4\n\
+        "1\n2\n\
+         `Items` has no object in the application of `AppModule`: it is not a provider of its modules, or each request creates its own\n\
+         /items/count?a=1 200 3\n\
          /items/new 200 desk\n\
          /items/new 400 Invalid JSON request body\n\
-         /other 404 Not Found\n\
+         /other 404 not found\n\
          refused url\nrefused url\nrefused url\nrefused url\n\
          refused argument\nrefused protocol\n\
          `Unlisted` has no object in the application of `AppModule`: it is not a provider of its modules, or each request creates its own\n\

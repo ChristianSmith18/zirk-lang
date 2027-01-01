@@ -48,4 +48,4 @@
 ## 9. Tests without a server
 
 - [x] 9.1 Add `HTTPRequest.create` with the checks of the server; verify valid requests and each refusal.
-- [x] 9.2 Add `HTTPModule.service`; verify a provider, a controller, a module that is not exported, and each error.
+- [x] 9.2 Add `HTTPModule.service`; verify a provider, one that its module does not export, one that each request creates, and each error.

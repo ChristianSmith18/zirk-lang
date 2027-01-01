@@ -12,7 +12,7 @@ use serde::ser::{self, Serialize};
 use zirk_ir as ir;
 
 /// What a piece of a program says, for comparing it with a later one.
-pub(crate) type Hash = u64;
+pub type Hash = u64;
 
 pub(crate) struct Scan<'a> {
     module: &'a ir::Module,
@@ -102,6 +102,13 @@ impl<'a> Scan<'a> {
         self.read(&(array_types, list_types, map_types, set_types, externs));
     }
 
+    fn place(&mut self, value: &(impl Serialize + ?Sized)) -> Result<(), Never> {
+        let start = self.bytes.len();
+        value.serialize(&mut *self)?;
+        same_place(&mut self.bytes[start..]);
+        Ok(())
+    }
+
     pub(crate) fn hash(&self) -> Hash {
         hash_of(&self.bytes)
     }
@@ -116,6 +123,9 @@ impl<'a> Scan<'a> {
     }
 
     fn field(&mut self, name: &str, value: &(impl Serialize + ?Sized)) -> Result<(), Never> {
+        if name == "span" {
+            return self.place(value);
+        }
         self.number = if name == "class" || name == "classes" || name.ends_with("class_id") {
             Number::Class
         } else {
@@ -125,6 +135,19 @@ impl<'a> Scan<'a> {
         self.number = Number::Itself;
         Ok(())
     }
+}
+
+/// Where a piece of code is in its file is only for a debugger, and it changes
+/// with everything before it. What matters is the file, and whether it was
+/// written there or the compiler made it.
+fn same_place(bytes: &mut [u8]) {
+    let (place, _) = bytes.as_chunks_mut::<4>();
+    let [_, start, end] = place else {
+        unreachable!("a place is a file and two offsets");
+    };
+    let empty = u32::from_le_bytes(*start) >= u32::from_le_bytes(*end);
+    *start = u32::from(empty).to_le_bytes();
+    *end = [0; 4];
 }
 
 pub(crate) fn hash_of(bytes: &[u8]) -> Hash {

@@ -102,19 +102,26 @@ Until stage 5, the old server stops accepting, finishes its requests, and then t
 A change is applied when all of it can be:
 
 - **A body, or a new function:** the next call runs the new code. Calls in progress finish with the old code. Objects, singletons, and connections stay.
-- **Fields of a class, an enum, a contract, a global, the start of the program, or a decorator that changes any of them:** the program restarts, and `watch` says why.
+- **Fields of a class, an enum, a contract, a global, a closure, the start of the program, or a decorator that changes any of them:** the program restarts, and `watch` says why.
 
-An object made with the old layout is never given to code that expects the new one. In a Zirkles server, editing a handler is the first case. Adding a route changes the generated table of routes, which is a function, so it is meant to be the first case too; this needs a trial.
+An object made with the old layout is never given to code that expects the new one. In a Zirkles server, editing a handler is the first case, and adding a route is the second.
 
 The build already knows most of the answer. The objects of a build say which shares were written. If the tables of the module are the same, the share of the types was not written, and every changed function keeps its signature, then no layout, global, or descriptor changed, and the new shares can be loaded beside the old ones. They take the types and the globals from the first load.
 
-That is not enough: a function that already ran would not run again. Changing what the program does when it starts, such as the constructor of a singleton or the function that registers the routes, would seem to be applied and do nothing. So a change is applied only when every changed function is reached from the functions that answer requests and from nothing that runs at the start. The checker already finds the functions that answer requests and everything they may run. Any other change restarts the program, and a program that is not a server always restarts.
+That is not enough: a function that already ran would not run again. Changing what the program does when it starts, such as the constructor of a singleton or the function that registers the routes, would seem to be applied and do nothing. So a change is applied only when two checks agree:
+
+- **Before sending it:** every changed function is reached from the functions that answer requests, and is not named by anything that leads there from the entry of the program.
+- **In the program:** each door keeps whether its function first ran before the server answered. This covers the calls through the table of a class, whose target is not known from the names.
+
+Any other change restarts the program, and a program that is not a server always restarts. A second server makes the program stop receiving changes, since what ran between the two may have prepared the second one.
+
+A table of routes runs when the server starts, so a new route restarts it. So does a handler written inside another function, because a change there gives every function inside it a new name.
 
 Only under `zirk watch`, each function has a door: a small function with its name and signature that jumps to the address kept in a slot of its own. Calls, tables of classes, and closures hold the address of the door, which never moves, so none of them has to be found and corrected. The code itself has a name made from its content, so two versions never collide. The doors and the slots are weak: loading a share again keeps the ones that are there.
 
 To apply a change, `zirk watch` sends the changed objects and their digests to the program through a pipe that only the two of them have. The program checks each digest, loads every object, finds every new address, and only then writes the slots. If anything fails before that, nothing was changed and the program restarts. A request in progress may call an old function and then a new one, which is safe because neither their signatures nor any layout changed. Old code is never released.
 
-A restart loses what the program held in memory, and applying a change keeps it. A person who wants a clean start asks for it with a key.
+A restart loses what the program held in memory, and applying a change keeps it. A person who wants a clean start every time uses `--restart`. A key was considered, but the keyboard belongs to the program.
 
 ### Permissions
 `zirk watch` asks and remembers as `zirk run` does. Under `zirk run` an answer is already saved for the package, in the signed store of the user, so a restart does not ask again, and no rule changes. An operation not asked before is always asked. The rule that a `y` lasts until the program ends is for an executable opened directly, which `watch` never does.
