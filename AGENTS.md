@@ -36,6 +36,9 @@
   `target/`; the main worktree keeps its own up to 20 GB. A kept `target/` loses
   the programs that a later build replaced and nobody used for an hour. If more
   runs will follow in the same task, add `--keep "<reason>"`.
+- The external libraries of a successful build are kept once for every worktree,
+  in the Git directory, up to 4 GB; a missing `target/` starts from them. The
+  oldest go by themselves. `ZIRK_LIBRARIES_LIMIT_GB=0` turns this off.
 - **Failure, and you will continue:** the cache is kept so you can resume, without
   the programs that the tests built (`target/tmp`). You
   now own that cleanup: do not report the task as finished until a final `run`
