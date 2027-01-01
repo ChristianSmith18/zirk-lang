@@ -28,7 +28,9 @@ fn one(@MaxSize(3) @Kind("png") file: Photo): Void { }
 fn many(@Length(0, 1) @MaxSize(3) @Kind("png") files: List<Photo>): Void { }
 fn two(@Min(5) a: Int32, @Length(4) b: String): Void { }
 fn show(error: ValidationError): Void {
-    for issue in error.issues() { stdout.println(issue.path + "|" + issue.rule + "|" + issue.message); } stdout.println("--");
+    for issue in error.issues() { stdout.println(issue.path + "|" + issue.rule + "|" + issue.message); } stdout.println(
+        "--",
+    );
 }
 try { one(Photo(9, "gif")); } catch ValidationError(error) { show(error); }
 try { many([Photo(9, "gif"), Photo(1, "gif")]); } catch ValidationError(error) { show(error); }
