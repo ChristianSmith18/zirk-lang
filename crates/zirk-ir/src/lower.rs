@@ -17192,10 +17192,12 @@ impl<'a> FunctionLowering<'a> {
                                 .expect("HTTP multipart result wraps HTTPMultipartData");
                             let body = self.lower_expr(&e.args[0].value);
                             let content_type = self.lower_expr_as(&e.args[1].value, IrType::String);
+                            let keeps_files = self.lower_expr_as(&e.args[2].value, IrType::Boolean);
                             self.emit(
                                 InstKind::HttpMultipartParse {
                                     body,
                                     content_type,
+                                    keeps_files,
                                     enum_id,
                                     data_class_id,
                                 },

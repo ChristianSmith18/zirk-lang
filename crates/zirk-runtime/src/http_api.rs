@@ -412,6 +412,7 @@ pub struct HttpMultipartOut {
 /// Parses a multipart request into parallel managed lists. Optional text uses
 /// a string list and parallel Boolean presence list, matching Zirk's inline
 /// nullable ABI. Filenames remain untrusted metadata only.
+/// `keeps_files` also writes each file to a temporary one of the task.
 ///
 /// # Safety
 /// `body` and `content_type` must be live Zirk values; `out` must point to a
@@ -420,6 +421,7 @@ pub struct HttpMultipartOut {
 pub unsafe extern "C" fn zirk_http_multipart_parse(
     body: *mut c_void,
     content_type: *const c_void,
+    keeps_files: bool,
     out: *mut HttpMultipartOut,
 ) {
     if out.is_null() {
@@ -484,15 +486,11 @@ pub unsafe extern "C" fn zirk_http_multipart_parse(
         if rooted_body.is_null() {
             return HttpMultipartOut::failure(0);
         }
-        let body_len = unsafe { crate::array::zirk_rt_array_length(rooted_body) };
-        if body_len > zirk_runtime_core::http_values::MAX_HTTP_BUFFERED_BODY_BYTES {
+        let limit = zirk_runtime_core::http_values::MAX_HTTP_BUFFERED_BODY_BYTES;
+        let Some(body_bytes) = (unsafe { crate::array::copy_byte_array(rooted_body, limit) })
+        else {
             return HttpMultipartOut::failure(4);
-        }
-        let mut body_bytes = Vec::with_capacity(body_len);
-        for index in 0..body_len {
-            let slot = unsafe { crate::array::zirk_rt_array_element(rooted_body, index as i64, 1) };
-            body_bytes.push(unsafe { *slot.cast::<u8>() });
-        }
+        };
         let parts = match zirk_runtime_core::http_multipart::parse_multipart(&body_bytes, &boundary)
         {
             Ok(parts) => parts,
@@ -524,7 +522,7 @@ pub unsafe extern "C" fn zirk_http_multipart_parse(
             )
         };
         for part in parts {
-            let upload_handle = if part.filename.is_some() {
+            let upload_handle = if keeps_files && part.filename.is_some() {
                 match create_http_upload(&part.body, crate::executor::current_task()) {
                     Ok(handle) => {
                         created_uploads.push(handle);

@@ -14190,11 +14190,13 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
             ir::InstKind::HttpMultipartParse {
                 body,
                 content_type,
+                keeps_files,
                 enum_id,
                 data_class_id,
             } => {
                 let body = self.operand(*body);
                 let content_type = self.operand(*content_type);
+                let keeps_files = self.operand(*keeps_files);
                 let ptr = self.context.ptr_type(AddressSpace::default());
                 let out_ty = self.context.struct_type(
                     &[
@@ -14214,7 +14216,12 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 self.builder
                     .build_call(
                         self.runtime.http_multipart_parse,
-                        &[body.into(), content_type.into(), out.into()],
+                        &[
+                            body.into(),
+                            content_type.into(),
+                            keeps_files.into(),
+                            out.into(),
+                        ],
                         "http.multipart.parse",
                     )
                     .expect("parse HTTP multipart data");

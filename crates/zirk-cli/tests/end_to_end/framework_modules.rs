@@ -1275,7 +1275,7 @@ fn a_route_declares_its_status_its_headers_and_other_parameters() {
             "\n",
             "422 (text/plain; charset=utf-8) /a/form|body|order|Invalid form|amount Min must be at least 1\n",
             "422 (text/plain; charset=utf-8) /a/form|body|order|Invalid form|amount Type must be an integer\n",
-            "422 (text/plain; charset=utf-8) /a/form|body|order|Invalid form|amount Type must be an integer\n",
+            "422 (text/plain; charset=utf-8) /a/form|body|order|Invalid form|amount Type must be only one value\n",
             "422 (text/plain; charset=utf-8) /a/form|body|order|Invalid form\n",
             "415 (text/plain; charset=utf-8) /a/form|body|order|Unsupported media type\n",
             "200 (text/plain; charset=utf-8) 1-3-\n",
@@ -1317,6 +1317,12 @@ share class ManualCodec implements JSONCodec<Manual> {
     @Get("/many") many(@Body() data: List<Item>): List<Item> { return data; }
     @Get("/plains") plains(@Body() data: List<Plain>): String { return data.length.to_string(); }
     @Get("/manuals") manuals(@Body() data: List<Manual>): String { mut all: String = ""; for one in data { all += one.text; } return all; }
+    @Get("/texts") texts(@Body() data: List<String>): List<String> { return data; }
+    @Get("/numbers") numbers(@Body() data: List<Int32>): List<Int32> { return data; }
+    @Get("/longs") longs(@Body() data: List<Int64>): List<Int64> { return data; }
+    @Get("/naturals") naturals(@Body() data: List<UInt64>): List<UInt64> { return data; }
+    @Get("/fractions") fractions(@Body() data: List<Float64>): List<Float64> { return data; }
+    @Get("/flags") flags(@Body() data: List<Boolean>): List<Boolean> { return data; }
     @Get("/count") count(@Body() data: Int32): String { return data.to_string(); }
     @Get("/maybe") maybe(@Body() data: Item?): String { if data != null { return data.name; } return "nothing"; }
     @Get("/maybe/many") maybe_many(@Body() data: List<Item>?): String { if data != null { return data.length.to_string(); } return "nothing"; }
@@ -1470,6 +1476,44 @@ fn a_route_reads_lists_and_optional_bodies_and_names_what_is_wrong() {
             json,
             "422 /a/manuals|body|data|Invalid JSON request body",
         ),
+        ("/texts", r#"["a","\u00f1"]"#, json, r#"200 ["a","ñ"]"#),
+        (
+            "/texts",
+            r#"["a",1,null]"#,
+            json,
+            "422 /a/texts|body|data|Invalid JSON request body|[1] Type must be text|[2] Type must be text",
+        ),
+        ("/numbers", "[1,-2]", json, "200 [1,-2]"),
+        (
+            "/numbers",
+            r#"[1,2.5,3000000000,"4"]"#,
+            json,
+            "422 /a/numbers|body|data|Invalid JSON request body\
+             |[1] Type must be an integer\
+             |[2] Type must be an integer between -2147483648 and 2147483647\
+             |[3] Type must be an integer",
+        ),
+        (
+            "/longs",
+            "[-9223372036854775808]",
+            json,
+            "200 [-9223372036854775808]",
+        ),
+        (
+            "/naturals",
+            "[18446744073709551615]",
+            json,
+            "200 [18446744073709551615]",
+        ),
+        (
+            "/naturals",
+            "[-1]",
+            json,
+            "422 /a/naturals|body|data|Invalid JSON request body\
+             |[0] Type must be an integer between 0 and 18446744073709551615",
+        ),
+        ("/fractions", "[1.5,2]", json, "200 [1.5,2.0]"),
+        ("/flags", "[true,false]", json, "200 [true,false]"),
         ("/count", "7", json, "200 7"),
         (
             "/count",
@@ -1535,9 +1579,17 @@ fn a_route_reads_lists_and_optional_bodies_and_names_what_is_wrong() {
             FORM,
             "422 /a/maybe/form|body|data|Invalid form|zip Type must be an integer",
         ),
+        (
+            "/maybe/form",
+            "city=x&zip=1&zip=2&other=a&other=b",
+            FORM,
+            "422 /a/maybe/form|body|data|Invalid form|zip Type must be only one value",
+        ),
         ("/maybe/fields", "", "", "200 nothing"),
         ("/maybe/fields", "city=x", FORM, "200 x"),
     ];
+    // A long list stops at one hundred failures.
+    let many = format!("[{}{{}}]", "{},".repeat(5000));
     let quoted = |text: &str| {
         let text = text
             .replace('\\', "\\\\")
@@ -1547,12 +1599,13 @@ fn a_route_reads_lists_and_optional_bodies_and_names_what_is_wrong() {
     };
     let application = BODIES.replace(
         "CALLS",
-        &calls
+        &(calls
             .iter()
             .map(|(target, body, media, _)| {
                 format!("show(app, \"{target}\", {}, \"{media}\");\n", quoted(body))
             })
-            .collect::<String>(),
+            .collect::<String>()
+            + &format!("show(app, \"/many\", {});\n", quoted(&many))),
     );
     let project = write_quiet_project("bodies", &application);
     let output = TestCommand::new(compiler())
@@ -1562,11 +1615,169 @@ fn a_route_reads_lists_and_optional_bodies_and_names_what_is_wrong() {
         .unwrap();
     let errors = String::from_utf8_lossy(&output.stderr);
     let printed = normalize(&String::from_utf8_lossy(&output.stdout));
-    assert_eq!(printed.lines().count(), calls.len(), "{printed}{errors}");
+    assert_eq!(
+        printed.lines().count(),
+        calls.len() + 1,
+        "{printed}{errors}"
+    );
+    let issues = printed.lines().last().unwrap().matches('|').count() - 3;
+    assert_eq!(issues, 100);
     let wrong: Vec<_> = (printed.lines().zip(calls))
         .filter(|(line, call)| *line != call.3)
         .collect();
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Forms with files, as `HTTPMultipartPart` and as a class of the program.
+const FILES: &str = r#"
+import { App, Body, Controlled, Controller, From, Get, Module } from "./framework";
+import { Length } from std.data::validate;
+import { HTTPFormData, HTTPHeaders, HTTPMethod, HTTPMultipartPart, HTTPRequest } from std.http;
+import { stdout } from std.io;
+
+share class Upload {
+    inmut name: String;
+    private inmut content: Array<Byte>;
+    construct(part: HTTPMultipartPart) { this.name = part.filename() ?? ""; this.content = part.bytes(); }
+    shown(): String { return this.name + ":" + this.content.length.to_string(); }
+}
+share class Album { @Length(2) title: String; year: Int32 = 2000; tags: List<String>; }
+fn shown(files: List<Upload>): String { mut all = ""; for file in files { all += file.shown() + " "; } return all; }
+
+@Controller("/a") share class Files implements Controlled {
+    construct() {}
+    @Get("/one") one(@From("form_file", "cover", "required") file: Upload): String { return file.shown(); }
+    @Get("/part") part(@From("form_file", "cover", "required") file: HTTPMultipartPart): String {
+        return (file.content_type() ?? "-") + " " + file.has_temporary_upload().to_string();
+    }
+    @Get("/maybe") maybe(@From("form_file", "cover", "required") file: Upload?): String { if file != null { return file.shown(); } return "nothing"; }
+    @Get("/list") list(@From("form_file", "photos[]", "required") @Length(0, 2) files: List<Upload>): String { return "<" + shown(files) + ">"; }
+    @Get("/all") all(
+        @From("form_file", "cover", "required") cover: Upload,
+        @From("form_file", "photos", "required") photos: List<Upload>,
+        @From("form_body", "", "required") data: Album,
+    ): String {
+        return data.title + " " + data.year.to_string() + " " + data.tags.length.to_string() + " " + cover.shown() + " " + shown(photos);
+    }
+    @Get("/fields") fields(@From("form_body", "", "required") data: HTTPFormData): String { return (data.get("title") ?? "-") + (data.get("cover") ?? "-"); }
+}
+@Module([Files], [], [], []) share class AppModule implements Controlled { construct() {} }
+
+fn bytes(text: String): Array<Byte> {
+    inmut read = text.bytes();
+    mut all: Array<Byte> = Array(read.length);
+    mut at: UInt64 = 0;
+    while at < read.length { all[at] = read[at]; at += 1; }
+    return all;
+}
+fn field(name: String, value: String): String { return "--XX\r\nContent-Disposition: form-data; name=\"" + name + "\"\r\n\r\n" + value + "\r\n"; }
+fn file(name: String, filename: String, value: String): String {
+    return "--XX\r\nContent-Disposition: form-data; name=\"" + name + "\"; filename=\"" + filename + "\"\r\nContent-Type: image/png\r\n\r\n" + value + "\r\n";
+}
+fn show(app: App, target: String, parts: String, media: String = "multipart/form-data; boundary=XX"): Void {
+    mut headers = HTTPHeaders.create();
+    _ = headers.add("Content-Type", media);
+    inmut body = parts == "" ? "" : parts + "--XX--\r\n";
+    match HTTPRequest.create(HTTPMethod.Post, "/a" + target, headers, bytes(body)) {
+        Error(_) => { stdout.println("refused"); }
+        Ok(request) => {
+            inmut answer = app.answer(request);
+            stdout.println(answer.status_code().to_string() + " " + (match answer.text() { Ok(text) => text; Error(_) => "-"; }));
+        }
+    }
+}
+fn main(): Void {
+    try {
+        inmut app: App = App.create(AppModule).explaining();
+        inmut cover = file("cover", "a.png", "12345");
+        show(app, "/one", cover);
+        show(app, "/one", file("cover", "", "1"));
+        show(app, "/one", field("title", "x"));
+        show(app, "/one", file("cover", "", ""));
+        show(app, "/one", field("cover", "x"));
+        show(app, "/one", cover + cover);
+        show(app, "/one", "broken");
+        show(app, "/one", "a=1", "application/x-www-form-urlencoded");
+        show(app, "/one", "");
+        show(app, "/part", cover);
+        show(app, "/maybe", "");
+        show(app, "/maybe", field("title", "x"));
+        show(app, "/maybe", cover);
+        show(app, "/maybe", cover + cover);
+        show(app, "/maybe", "\{}", "application/json");
+        show(app, "/list", "");
+        show(app, "/list", field("title", "x"));
+        show(app, "/list", file("photos[]", "a", "1") + cover + file("photos[]", "b", "22"));
+        show(app, "/list", file("photos[]", "a", "1") + file("photos[]", "b", "1") + file("photos[]", "c", "1"));
+        show(app, "/all", field("title", "Sea") + cover + field("tags", "a") + file("photos", "b", "1") + field("tags", "b") + field("year", "2026"));
+        show(app, "/all", field("title", "S") + cover);
+        show(app, "/all", cover + field("year", "x"));
+        show(app, "/fields", field("title", "Sea") + cover);
+        show(app, "/fields", "title=Sun&x=", "application/x-www-form-urlencoded");
+    } catch Throwable(error) { stdout.println("failed " + error.message()); }
+}
+main();
+"#;
+
+#[test]
+fn a_route_receives_the_files_of_a_form() {
+    let project = write_quiet_project("files", FILES);
+    let output = TestCommand::new(compiler())
+        .args(["run", "."])
+        .current_dir(&project)
+        .output()
+        .unwrap();
+    assert_eq!(
+        normalize(&String::from_utf8_lossy(&output.stdout)),
+        concat!(
+            "200 a.png:5\n",
+            "200 :1\n",
+            "422 /a/one|body|cover|Missing file: cover|cover Required is required\n",
+            "422 /a/one|body|cover|Missing file: cover|cover Required is required\n",
+            "422 /a/one|body|cover|Missing file: cover|cover Required is required\n",
+            "422 /a/one|body|cover|More than one file: cover|cover Type must be only one file\n",
+            "422 /a/one|body|cover|Invalid form\n",
+            "415 /a/one|body|cover|Unsupported media type\n",
+            "422 /a/one|body|cover|Invalid form\n",
+            "200 image/png false\n",
+            "200 nothing\n",
+            "200 nothing\n",
+            "200 a.png:5\n",
+            "422 /a/maybe|body|cover|More than one file: cover|cover Type must be only one file\n",
+            "415 /a/maybe|body|cover|Unsupported media type\n",
+            "200 <>\n",
+            "200 <>\n",
+            "200 <a:1 b:2 >\n",
+            "422 /a/list|body|photos[]|File validation failed| Length must have a length between 0 and 2\n",
+            "200 Sea 2026 2 a.png:5 b:1 \n",
+            "422 /a/all|body|data|Invalid form|title Length must have a length of at least 2\n",
+            "422 /a/all|body|data|Invalid form|title Required is required|year Type must be an integer\n",
+            "200 Sea-\n",
+            "200 Sun-\n",
+        ),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let error = refused(
+        "file_and_body",
+        &FILES.replace(
+            "@From(\"form_body\", \"\", \"required\") data: Album",
+            "@Body() data: Album",
+        ),
+    );
+    assert!(
+        error.contains("`cover` is a file of a form, and `data` reads the same body"),
+        "{error}"
+    );
+    let error = refused(
+        "file_type",
+        &FILES.replace(
+            "construct(part: HTTPMultipartPart)",
+            "construct(part: HTTPMultipartPart, other: String = \"\")",
+        ),
+    );
+    assert!(error.contains("which is not a file of a form"), "{error}");
 }
 
 /// Bodies over 1 MiB: only the server limits their size.

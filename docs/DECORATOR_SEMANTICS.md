@@ -248,7 +248,20 @@ router.on_rejection((request: HTTPRequest, rejection: HTTPRejection): HTTPRespon
 });
 ```
 
-A body has issues when its class uses the rules of `std.data`. The message of
+A body has issues when a field is missing, has another type or does not follow a
+rule of `std.data`. For the first two, `rule` is `Required`, `Type` or `OneOf`:
+
+| What the client sends | `path` | `rule` | `message` |
+|---|---|---|---|
+| No `name` | `name` | `Required` | `is required` |
+| `"zip": "x"` in `address`, which is an `Int32` | `address.zip` | `Type` | `must be an integer` |
+| A list whose third item has a wrong `name` | `[2].name` | `Type` | `must be text` |
+| `"color": "Blue"`, which the enum does not have | `color` | `OneOf` | `must be one of: Red, Green` |
+
+Types are read before rules, and the fields of an object before the ones of what
+it holds, so the client can receive other issues after it corrects the first
+ones. A body that is a list has the issues of each item, and stops after one
+hundred. JSON that cannot be read has no issues. The message of
 any other error that reading it throws is not given to the function, because it
 can have details that are not for the client. Guards answer before the values
 are read, so what they refuse is not a rejection.
@@ -305,8 +318,9 @@ comes from:
 |---|---|---|
 | `path` | A part of the path | Text, number or `Boolean` |
 | `query`, `header`, `cookie` | One with the name of `key` | The same, which can be null or have a default value |
-| `json_body` | The body | A class, or `Int32` |
-| `form_body` | The fields of an `application/x-www-form-urlencoded` body | A class with only public fields, or `HTTPFormData` |
+| `json_body` | The body | A class, `Int32`, or a list of a class, `String`, `Boolean`, `Int32`, `Int64`, `UInt64` or `Float64` |
+| `form_body` | The texts of a form, `application/x-www-form-urlencoded` or `multipart/form-data` | A class with only public fields, or `HTTPFormData` |
+| `form_file` | The files of a `multipart/form-data` body with the name of `key` | `HTTPMultipartPart`, or a class made of one |
 | `body` | The body as it was sent, of any media type | `String`, which has to be UTF-8, or `Array<Byte>` |
 | `dependency` | A provider | Its class |
 | `request` | The request that the last `"before"` step passes on | `HTTPRequest` |
@@ -347,8 +361,37 @@ values, and lists of them, and its decorators of `std.data` apply as in JSON. Th
 text `5` is accepted for a number, `on` and `off` for a `Boolean`, and an empty
 one is null where the field can be null and is not text. A box that is not
 marked is not sent, so give its field the default value `false`. A list has the
-values of a repeated field, or none. A file needs `multipart/form-data`, which a
-handler reads from the request.
+values of a repeated field, or none.
+
+The three kinds of body can be optional. With `T?` the parameter is null when the
+request has no body, and also for the JSON `null`; with a default value it has
+that one. A body that is there and is not valid is still rejected.
+
+The files of a form go in their own parameters, with `form_file`. The type says
+how many there can be:
+
+| Type | Files with that name |
+|---|---|
+| `T` | Exactly one |
+| `T?` | One, or null |
+| `List<T>` | All of them, or an empty list |
+
+`T` is `HTTPMultipartPart`, or a shared class whose constructor receives only an
+`HTTPMultipartPart` and throws nothing. The route creates the object:
+
+```zirk
+share class Upload {
+    inmut name: String;
+    private inmut content: Array<Byte>;
+    construct(part: HTTPMultipartPart) { this.name = part.filename() ?? ""; this.content = part.bytes(); }
+}
+```
+
+A file input that nobody filled counts as no file. The name of a file is what the
+client wrote, so never use it as a path. Several parameters can read the same
+form, and the body is read once. These parts stay in memory:
+`has_temporary_upload()` is false. A route with files cannot have a `json_body`
+or a `body`.
 
 #### The document of a module
 

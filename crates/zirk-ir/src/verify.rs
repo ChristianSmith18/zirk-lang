@@ -6688,6 +6688,7 @@ fn verify_instruction(
         InstKind::HttpMultipartParse {
             body,
             content_type,
+            keeps_files,
             enum_id,
             data_class_id,
         } => {
@@ -6709,6 +6710,14 @@ fn verify_instruction(
             {
                 report(format!(
                     "{position}: HttpMultipartParse content type must be String, received {}",
+                    actual.as_str()
+                ));
+            }
+            if let Some(actual) = type_of(keeps_files)
+                && actual != IrType::Boolean
+            {
+                report(format!(
+                    "{position}: HttpMultipartParse choice of files must be Boolean, received {}",
                     actual.as_str()
                 ));
             }

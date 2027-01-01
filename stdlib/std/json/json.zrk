@@ -88,6 +88,54 @@ share class JsonItems {
     _node(): UInt64 { return this.node; }
     _value(): Dynamic { return JSON.__codec_value(this.document, this.node); }
 
+    // An item that is not of a class.
+    _text(): String throws JsonConversionError {
+        this.expect("s");
+        return JSON.__codec_text(this.document, this.node);
+    }
+    _boolean(): Boolean throws JsonConversionError {
+        this.expect("b");
+        return JSON.__codec_kind(this.document, this.node) == 2;
+    }
+    _float64(): Float64 throws JsonConversionError {
+        this.expect("n");
+        return match Float64.parse(JSON.__codec_text(this.document, this.node)) {
+            Ok(value) => value;
+            Error(_) => {
+                this.refuse("=must be a number");
+                0 as Float64
+            }
+        };
+    }
+    _int32(): Int32 throws JsonConversionError {
+        this.expect("i");
+        if !JSON.__codec_fits_int32(this.document, this.node) {
+            this.refuse("=must be an integer between -2147483648 and 2147483647");
+        }
+        return JSON.__codec_int32(this.document, this.node);
+    }
+    _int64(): Int64 throws JsonConversionError {
+        this.expect("i");
+        if !JSON.__codec_fits_int64(this.document, this.node) {
+            this.refuse("=must be an integer between -9223372036854775808 and 9223372036854775807");
+        }
+        return JSON.__codec_int64(this.document, this.node);
+    }
+    _uint64(): UInt64 throws JsonConversionError {
+        this.expect("i");
+        if !JSON.__codec_fits_uint64(this.document, this.node) {
+            this.refuse("=must be an integer between 0 and 18446744073709551615");
+        }
+        return JSON.__codec_uint64(this.document, this.node);
+    }
+
+    private expect(shape: String): Void throws JsonConversionError {
+        if !JSON.__codec_matches(this.document, this.node, shape) { this.refuse(shape); }
+    }
+    private refuse(shape: String): Void throws JsonConversionError {
+        JSON.__codec_refuse(this.document, this.node, shape, "JSON item is not of the declared type");
+    }
+
     _advance(): Void {
         this.node = JSON.__codec_next(this.document, this.node);
         this.position += 1;
@@ -748,6 +796,11 @@ share class JSON {
         inmut differences = JSON.__codec_explain(document, node, shape);
         if differences.length == 0 { throw JsonConversionError(message); }
         throw JsonShapeError(differences.split("\n"), message);
+    }
+
+    // For a form: `found` has the path, the rule and the message of each failure.
+    static __codec_fail(found: List<String>, message: String): Void throws JsonConversionError {
+        throw JsonShapeError(found, message);
     }
 
     static __codec_field(document: Dynamic, node: UInt64, name: String): UInt64 {

@@ -2913,6 +2913,9 @@ pub enum InstKind {
     HttpMultipartParse {
         body: Operand,
         content_type: Operand,
+        /// Whether each file also goes to a temporary one, which the program
+        /// can read in parts.
+        keeps_files: Operand,
         enum_id: u32,
         data_class_id: u32,
     },
@@ -4866,8 +4869,11 @@ impl InstKind {
                 body, content_type, ..
             } => vec![body, content_type],
             InstKind::HttpMultipartParse {
-                body, content_type, ..
-            } => vec![body, content_type],
+                body,
+                content_type,
+                keeps_files,
+                ..
+            } => vec![body, content_type, keeps_files],
             InstKind::HttpUploadRead {
                 handle,
                 offset,

@@ -92,6 +92,9 @@ fn generate_document(
             .collect::<Vec<_>>();
         let mut parameters = Vec::new();
         let mut request_body = None;
+        // A form with files is one body of several parameters.
+        let mut form = None;
+        let mut files = Vec::new();
         for binding in route_bindings {
             if binding.is_variadic || !binding.binding.is_sent() {
                 continue;
@@ -108,6 +111,11 @@ fn generate_document(
                 };
                 request_body =
                     Some(serde_json::json!({ "required": required, "content": content }));
+                continue;
+            }
+            if binding.binding == RouteParameterBinding::FormFile {
+                let name = binding.key.as_deref().unwrap_or(&binding.label);
+                files.push((name, binding.type_name.starts_with("List<"), required));
                 continue;
             }
             // A form has no null: without one there is no body.
@@ -154,14 +162,12 @@ fn generate_document(
                     request_body =
                         Some(serde_json::json!({ "required": required, "content": content }));
                 }
-                RouteParameterBinding::FormBody => {
-                    request_body = Some(serde_json::json!({
-                        "required": required,
-                        "content": { "application/x-www-form-urlencoded": { "schema": schema } },
-                    }));
-                }
+                RouteParameterBinding::FormBody => form = Some((required, schema)),
                 _ => {}
             }
+        }
+        if form.is_some() || !files.is_empty() {
+            request_body = Some(schemas.form_body(form, &files));
         }
         let response_schema = if response_type == "Void" || response_type == "Unit" {
             None
@@ -346,23 +352,73 @@ impl Schemas<'_> {
             "Float64" => serde_json::json!({ "type": "number", "format": "double" }),
             "List" | "Array" => return None,
             _ => {
-                for container in ["List<", "Array<"] {
-                    if let Some(inner) = base
-                        .strip_prefix(container)
-                        .and_then(|value| value.strip_suffix('>'))
-                    {
-                        return Some(
-                            serde_json::json!({ "type": "array", "items": self.schema_for(inner, direction)? }),
-                        );
+                let element = (["List<", "Array<"].iter())
+                    .find_map(|container| base.strip_prefix(container)?.strip_suffix('>'));
+                match element {
+                    Some(element) => {
+                        serde_json::json!({ "type": "array", "items": self.schema_for(element, direction)? })
                     }
+                    None => self.class_schema(base, direction)?,
                 }
-                self.class_schema(base, direction)?
             }
         };
         if nullable {
             schema = serde_json::json!({ "anyOf": [schema, { "type": "null" }] });
         }
         Some(schema)
+    }
+
+    /// The body of a form: the schema of its texts, and the name of each file
+    /// with whether it is a list and whether it is required.
+    fn form_body(
+        &self,
+        form: Option<(bool, serde_json::Value)>,
+        files: &[(&str, bool, bool)],
+    ) -> serde_json::Value {
+        let (texts_required, texts) = form.unzip();
+        if files.is_empty() {
+            return serde_json::json!({
+                "required": texts_required,
+                "content": {
+                    "application/x-www-form-urlencoded": { "schema": texts },
+                    "multipart/form-data": { "schema": texts },
+                },
+            });
+        }
+        // The fields of the class go beside the files: a strict class would
+        // refuse them if the schema only referred to it.
+        let mut schema = texts
+            .as_ref()
+            .and_then(|texts| texts["$ref"].as_str()?.rsplit('/').next())
+            .and_then(|component| self.components.get(component))
+            .cloned()
+            .or(texts)
+            .unwrap_or_else(|| serde_json::json!({ "type": "object" }));
+        let mut required = match schema["required"].take() {
+            serde_json::Value::Array(names) if texts_required == Some(true) => names,
+            _ => Vec::new(),
+        };
+        for (name, is_list, is_required) in files {
+            let file = serde_json::json!({ "type": "string", "format": "binary" });
+            schema["properties"][*name] = match is_list {
+                true => serde_json::json!({ "type": "array", "items": file }),
+                false => file,
+            };
+            if *is_required && !is_list {
+                required.push(serde_json::json!(name));
+            }
+        }
+        let is_needed = texts_required == Some(true) || !required.is_empty();
+        if let Some(schema) = schema.as_object_mut() {
+            schema.remove("required");
+            if !required.is_empty() {
+                schema.insert("required".into(), serde_json::Value::Array(required));
+            }
+        }
+        serde_json::json!({
+            "required": is_needed,
+            "content": { "multipart/form-data": { "schema": schema } },
+        })
     }
 
     /// A reference to the schema of a class with a generated codec, or of one

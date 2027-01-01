@@ -93,3 +93,12 @@
 - [x] 13.9 Refuse a body by its announced length without waiting for it, and name a port that is taken.
 - [x] 13.10 Read the dates of a certificate with `TLSCertificate`.
 - [x] 13.11 Run the full suite and `openspec validate --strict`.
+
+## 14. Every form of body
+
+- [x] 14.1 Let a body be optional, as null or its default value; verify JSON, forms, text and bytes, without a body and with one that is not valid.
+- [x] 14.2 Read and answer lists: of a class, of text, numbers and `Boolean`; verify the issues of each item and where a long list stops.
+- [x] 14.3 Name the field and the reason when one is missing or has another type; verify nested objects, lists, ranges, enums and forms.
+- [x] 14.4 Answer a case of an enum with its name, and describe it in the OpenAPI document.
+- [x] 14.5 Add `form_file`, and read the texts of a form with files in `form_body`; verify one, several, none, an empty input, and that the body is read once.
+- [ ] 14.6 Run the full suite and `openspec validate --strict`.

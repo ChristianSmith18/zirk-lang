@@ -14059,6 +14059,7 @@ mod tests {
             InstKind::HttpMultipartParse {
                 body: value,
                 content_type: value,
+                keeps_files: value,
                 enum_id: 0,
                 data_class_id: 0,
             },

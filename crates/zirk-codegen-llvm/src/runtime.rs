@@ -2905,7 +2905,15 @@ pub fn declare<'ctx>(context: &'ctx Context, module: &Module<'ctx>, loaded: bool
     );
     let http_multipart_parse = module.add_function(
         symbols::HTTP_MULTIPART_PARSE,
-        void.fn_type(&[ptr.into(), ptr.into(), ptr.into()], false),
+        void.fn_type(
+            &[
+                ptr.into(),
+                ptr.into(),
+                context.bool_type().into(),
+                ptr.into(),
+            ],
+            false,
+        ),
         external,
     );
     let http_upload_read = module.add_function(
