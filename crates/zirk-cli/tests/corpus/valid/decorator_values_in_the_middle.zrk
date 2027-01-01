@@ -1,16 +1,37 @@
 import { ValidationError } from std.data::validate;
 import { stdout } from std.io;
-fn dec Pick(first: Int32, second: Int32 = 7, third?: String, ...values: Dynamic, message: String = "no") {
+fn dec Pick(
+    first: Int32,
+    second: Int32 = 7,
+    third?: String,
+    ...values: Dynamic,
+    message: String = "no",
+) {
     attribute(target) {
         match target.transform {
-            Augment(builder) => { builder.require_that("integer", "$value > {first} && $value < {second}", "between {first} and {second}, {third == null}, {values.length}", message == "no" ? "" : message, false); }
+            Augment(builder) => { builder.require_that(
+                    "integer",
+                    "$value > {first} && $value < {second}",
+                    "between {first} and {second}, {third == null}, {values.length}",
+                    message == "no" ? "" : message,
+                    false,
+                ); }
             _ => { }
         }
     }
 }
-class A { @Pick(first: 1, 5, "x", 9, 9) a: Int32; }
-class B { @Pick(1) b: Int32; }
-class C { @Pick(1, message: "told") c: Int32; }
+class A {
+    @Pick(first: 1, 5, "x", 9, 9)
+    a: Int32;
+}
+class B {
+    @Pick(1)
+    b: Int32;
+}
+class C {
+    @Pick(1, message: "told")
+    c: Int32;
+}
 try { _ = A(a: 6); } catch Throwable(e) { stdout.println(e.message()); }
 try { _ = B(b: 8); } catch Throwable(e) { stdout.println(e.message()); }
 try { _ = C(c: 8); } catch Throwable(e) { stdout.println(e.message()); }

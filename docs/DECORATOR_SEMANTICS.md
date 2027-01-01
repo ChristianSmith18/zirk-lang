@@ -461,7 +461,14 @@ writes the check as Zirk source, for a rule that the others do not cover:
 fn dec Even() {
     attribute(target) {
         match target.transform {
-            Augment(builder) => { builder.require_that("integer", "$value % $0 == 0", "must be even", "", false, 2); }
+            Augment(builder) => { builder.require_that(
+                    "integer",
+                    "$value % $0 == 0",
+                    "must be even",
+                    "",
+                    false,
+                    2,
+                ); }
             _ => { }
         }
     }
