@@ -826,3 +826,51 @@ fn an_application_answers_requests_and_gives_its_objects_without_a_server() {
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+/// An application that only its test file starts.
+const TESTED: &str = r#"
+import { Body, Controlled, Controller, Get, Injectable, Length, Module } from "./framework";
+
+share class NewItem { @Length(3) name: String; }
+@Injectable() share class Store { construct() throws InvalidArgumentError { throw InvalidArgumentError("no store"); } }
+@Injectable() share class Names { construct() {} first(): String { return "lamp"; } }
+@Controller("/items") share class Items implements Controlled {
+    construct(private names: Names) {}
+    @Get("/new") create(@Body() item: NewItem): String { return item.name + " " + this.names.first(); }
+}
+@Module([Items], [], [Names], []) share class ItemsModule implements Controlled { construct() {} }
+@Module([], [], [Store], []) share class StoreModule implements Controlled { construct() {} }
+"#;
+
+const TEST_FILE: &str = r#"
+import { ItemsModule, NewItem } from "./app";
+import { App } from "./framework";
+import { expect } from std.testing;
+
+@test
+fn a_test_creates_the_class_of_a_body(): Void throws Throwable {
+    inmut item = NewItem(name: "lamp");
+    expect(item.name).to_equal("lamp");
+    mut told = "";
+    try { _ = App.create(ItemsModule); } catch Throwable(error) { told = error.message(); }
+    expect(told).to_equal("could not create `Store` of `StoreModule`: no store");
+}
+"#;
+
+#[test]
+fn a_test_file_uses_a_body_class_and_an_error_of_the_language() {
+    let project = write_quiet_project("tested", "import { Names } from \"./app\";\n_ = Names();\n");
+    std::fs::write(project.join("src/app.zrk"), TESTED).unwrap();
+    std::fs::write(project.join("src/app.spec.zrk"), TEST_FILE).unwrap();
+    let output = TestCommand::new(compiler())
+        .args(["test"])
+        .current_dir(&project)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}

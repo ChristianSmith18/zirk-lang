@@ -337,6 +337,19 @@ fn constructor_by_name(class: &ClassDecl) -> ConstructDecl {
     }
 }
 
+/// Whether the last constructor is the one of `constructor_by_name`, and the
+/// class has no other that a program or a codec wrote.
+fn is_given_by_name(class: &ClassDecl) -> bool {
+    let Some((last, others)) = class.constructors.split_last() else {
+        return false;
+    };
+    last.span == class.name.span
+        && !last.params.is_empty()
+        && others.iter().all(|constructor| {
+            constructor.params.is_empty() && constructor.span == constructor.body.span
+        })
+}
+
 /// Whether the class is only data, so a codec can build it without asking the
 /// author for anything: public fields, and no constructor or one that only
 /// declares them.
@@ -6120,6 +6133,15 @@ impl<'a> Checker<'a> {
         // and a field or signature may name one.
         for c in &program.contracts {
             self.declare_contract(c);
+        }
+        // A program that was checked before has them already, and a codec may
+        // be asked for only now.
+        if program.classes.iter().any(is_given_by_name) {
+            for class in &mut program.to_mut().classes {
+                if is_given_by_name(class) {
+                    class.constructors.pop();
+                }
+            }
         }
         let named_fields = self.classes_given_by_name(&program);
         self.expand_json_codec_classes(&mut program);
