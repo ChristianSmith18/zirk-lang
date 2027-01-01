@@ -493,9 +493,13 @@ requires { network.listen; }
                 scope.spawn(|| {
                     let mut answers = 0;
                     while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                        let answer = server::ask(address, REQUEST).expect("an answer");
+                        let answer = server::try_to_ask(address, REQUEST).expect("an answer");
                         assert!(answer.ends_with(".label"), "{answer}");
                         answers += 1;
+                        // Each request is a connection: without a pause the
+                        // system runs out of ports to give, and refuses some
+                        // also when nothing changes.
+                        std::thread::sleep(Duration::from_millis(4));
                     }
                     answers
                 })

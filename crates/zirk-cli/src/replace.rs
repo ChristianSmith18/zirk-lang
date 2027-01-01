@@ -70,6 +70,14 @@ impl Running {
         !self.code.answering.is_empty()
     }
 
+    /// Whether some function calls `HTTPRequest.create`.
+    fn makes_requests(&self) -> bool {
+        (self.code.modules.values())
+            .flat_map(|summary| summary.functions.values())
+            .flat_map(|function| &function.functions)
+            .any(|name| shown(name) == "HTTPRequest.create")
+    }
+
     /// The program has this from now on.
     pub(crate) fn has(&mut self, code: Code, objects: &[Object]) {
         for (module, summary) in &code.modules {
@@ -106,11 +114,15 @@ impl Running {
             if changed.is_empty() {
                 continue;
             }
-            let answering = of_module(&self.code.answering, module);
-            let mut serving = of_module(&self.code.receiving, module);
-            serving.extend(&answering);
+            let mut serving = of_module(&self.code.answering, module);
+            let receiving = of_module(&self.code.receiving, module);
+            // Without a request of its own, a program cannot call what
+            // receives one before a client sends it.
+            if !self.makes_requests() {
+                serving.extend(receiving);
+            }
             let answers = reached(before, &serving, true);
-            let prepares = prepares(before, &answering);
+            let prepares = prepares(before, &serving);
             for (name, function) in changed {
                 let door = self.doors.get(&(module.clone(), name.clone()));
                 if door.is_some_and(|signature| *signature != function.signature) {

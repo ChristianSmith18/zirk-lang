@@ -109,6 +109,11 @@ Commands and permissions:
   that names a directory it cannot reach.
 - A `.zpkg` built by an earlier version is refused; build the package again.
 
+- In a `concurrent` block, a binding may use another one inside a `match`, an
+  `if`, or a function; the compiler failed. Reading a binding early from there is
+  now an error, as it was elsewhere.
+- An `if` used as a value may give `null` in one branch.
+
 ### Added
 
 - `zirk watch` runs a program and starts it again on every change (macOS and

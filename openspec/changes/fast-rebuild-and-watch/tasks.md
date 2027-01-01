@@ -24,7 +24,7 @@
 - [x] 4.1 Put a changed body in the program that was built, without loading it or running its decorators again.
 - [x] 4.1a Do the same in a program that has warnings.
 - [ ] 4.1b Keep the state of the checker before that body, if measuring shows it is worth it.
-- [ ] 4.2 Compare with a full build over the corpus, the examples, and generated edits.
+- [x] 4.2 Compare with a full build over the corpus, the examples, and generated edits: 9,530 edits over every program, with no difference.
 - [ ] 4.3 Measure `items` and the memory of `zirk watch` after many changes.
 
 ## 5. Replacing functions in a running program

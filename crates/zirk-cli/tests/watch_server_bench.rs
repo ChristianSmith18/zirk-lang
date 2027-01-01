@@ -200,6 +200,8 @@ fn save_to_answer() {
                             answer.starts_with("HTTP/1.1 ") && answer.contains(&measurement)
                         });
                         asked[usize::from(!right)].fetch_add(1, Ordering::Relaxed);
+                        // Faster than this, the system runs out of ports.
+                        std::thread::sleep(Duration::from_millis(20));
                     }
                 }));
             }
