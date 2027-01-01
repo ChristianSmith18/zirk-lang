@@ -698,7 +698,9 @@ validation, and so does `field++` inside a larger expression; as a statement it
 is checked like an assignment.
 Parameter builders generate ordinary checked entry validation. A violation
 raises `InvalidArgumentError`, or `ParameterError` of `std.data::validate` when
-the program uses that library.
+the program uses that library. That error has every rule that the parameter does
+not follow. On a file of a form, the path of each failure starts with the name of
+the field, such as `photos[1]` for the second file of `photos[]`.
 
 `builder.require_that(kinds, condition, requirement, message, each, ...values)`
 writes the check as Zirk source, for a rule that the others do not cover:

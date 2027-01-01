@@ -1,0 +1,35 @@
+// One error tells every rule that a parameter does not follow.
+import { stdout } from std.io;
+import { Length, Min, Max, ValidationError } from std.data::validate;
+share class Photo { public size: Int32; public kind: String; construct(size: Int32, kind: String) {
+        this.size = size; this.kind = kind;
+    } }
+fn dec MaxSize(size: Int32) { parameter(target) { match target.transform { Augment(builder) => {
+                builder.require_that(
+                    "any",
+                    "$value.size <= $0",
+                    "must have at most $0",
+                    "",
+                    target.type_name[:5] == "List<",
+                    size,
+                );
+            } _ => { } } } }
+fn dec Kind(...types: String) { parameter(target) { match target.transform { Augment(builder) => {
+                builder.require_that(
+                    "any",
+                    "$0.contains($value.kind)",
+                    "must be of type $0",
+                    "",
+                    target.type_name[:5] == "List<",
+                    [...types],
+                );
+            } _ => { } } } }
+fn one(@MaxSize(3) @Kind("png") file: Photo): Void { }
+fn many(@Length(0, 1) @MaxSize(3) @Kind("png") files: List<Photo>): Void { }
+fn two(@Min(5) a: Int32, @Length(4) b: String): Void { }
+fn show(error: ValidationError): Void {
+    for issue in error.issues() { stdout.println(issue.path + "|" + issue.rule + "|" + issue.message); } stdout.println("--");
+}
+try { one(Photo(9, "gif")); } catch ValidationError(error) { show(error); }
+try { many([Photo(9, "gif"), Photo(1, "gif")]); } catch ValidationError(error) { show(error); }
+try { two(1, "a"); } catch ValidationError(error) { show(error); }

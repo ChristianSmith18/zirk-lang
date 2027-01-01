@@ -117,11 +117,17 @@ share class ParameterError extends ValidationError {
 
     // Each issue as `_reject` of a request takes them: its path in the value,
     // its rule and its message.
-    __texts(name: String): List<String> {
+    __texts(name: String): List<String> { return this.__texts_in(name, ""); }
+
+    // The same, for a value that is in the field `field` of a form. Of the
+    // field `photos[]`, the second value is `photos[1]`.
+    __texts_in(name: String, field: String): List<String> {
         mut texts: List<String> = List();
         for issue in this.issues() {
             inmut path = issue.path;
-            texts.add(path.starts_with(name) ? path.substring(name.length, path.length) : path);
+            inmut rest = path.starts_with(name) ? path.substring(name.length, path.length) : path;
+            inmut is_list = field.ends_with("[]") && rest.starts_with("[");
+            texts.add((is_list ? field.substring(0, field.length - 2) : field) + rest);
             texts.add(issue.rule);
             texts.add(issue.message);
         }

@@ -140,7 +140,7 @@ position, such as `tags[2]`. A null value follows every rule. Using a rule on a
 type that it does not accept is a compile error.
 
 On a parameter of a function, a rule throws a `ParameterError`, which is a
-`ValidationError`. When the function is the handler of a route declared with
+`ValidationError` with every rule that the parameter does not follow. When the function is the handler of a route declared with
 decorators, the request is rejected with status 400 and never runs the handler.
 
 A decorator of your own can have a rule too, with `builder.require_that` or
