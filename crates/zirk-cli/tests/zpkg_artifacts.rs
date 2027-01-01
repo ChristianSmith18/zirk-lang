@@ -1280,3 +1280,77 @@ share fn first_over(source: Iterator<Int32>, limit: Int32): Int32 {
     }
     let _ = std::fs::remove_dir_all(root);
 }
+
+/// `fixtures/package-of-ade41245.zpkg` is a real package, created with the
+/// Zirk of that commit: `share fn hello(): String { return "hello"; }`. When
+/// the format changes on purpose, this must become an error that says what to
+/// do.
+fn package_of_an_earlier_zirk() -> Vec<u8> {
+    include_bytes!("fixtures/package-of-ade41245.zpkg").to_vec()
+}
+
+#[test]
+fn a_package_created_before_table_mappings_were_removed_still_installs() {
+    let root = workspace().join("earlier-package");
+    let app = root.join("app");
+    std::fs::create_dir_all(app.join("src")).unwrap();
+    std::fs::write(root.join("plain.zpkg"), package_of_an_earlier_zirk()).unwrap();
+    std::fs::write(
+        app.join(".zkinit"),
+        "project { name: \"demo.app\"; version: \"1.0.0\"; type: application; entry: \"src/main.zrk\"; }\ndependencies { acme.plain: { from: \"path:../plain.zpkg\"; version: \"=1.0.0\"; } }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        app.join("src/main.zrk"),
+        "import { hello } from acme.plain;\nimport { stdout } from std.io;\nstdout.println(hello());\n",
+    )
+    .unwrap();
+    install_project(&app);
+    let ran = Command::new(compiler())
+        .args(["run", "."])
+        .current_dir(&app)
+        .output()
+        .unwrap();
+    assert!(
+        ran.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ran.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&ran.stdout), "hello\n");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_package_with_table_mappings_says_what_to_do() {
+    let root = workspace().join("table-mappings");
+    std::fs::create_dir_all(&root).unwrap();
+    let path = root.join("plain.zpkg");
+    std::fs::write(&path, package_of_an_earlier_zirk()).unwrap();
+    let artifact = zirk_cli::zpkg::read(&path).unwrap();
+    let error_with = |field: &str, value: serde_json::Value| {
+        let mut changed = artifact.clone();
+        let entry = changed.entries.get_mut("framework-metadata.json").unwrap();
+        let mut metadata: serde_json::Value = serde_json::from_slice(entry).unwrap();
+        assert_eq!(metadata["persistence_mappings"], serde_json::json!([]));
+        metadata[field] = value;
+        *entry = serde_json::to_vec(&metadata).unwrap();
+        zirk_cli::zpkg::verify_payload(&changed).unwrap_err().0
+    };
+
+    let mapped = error_with(
+        "persistence_mappings",
+        serde_json::json!([{ "field": "id" }]),
+    );
+    assert!(
+        mapped.contains("`persistence`, which Zirk no longer has"),
+        "{mapped}"
+    );
+    assert!(mapped.contains("create it again"), "{mapped}");
+
+    let unknown = error_with("other_mappings", serde_json::json!([]));
+    assert!(
+        unknown.contains("unknown field `other_mappings`"),
+        "{unknown}"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
