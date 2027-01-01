@@ -277,6 +277,10 @@ def run(args):
     # Tests create Unix sockets, whose paths are limited to 104 bytes, and the
     # default macOS temporary directory already takes half of that.
     tmp = tempfile.mkdtemp(prefix="zirk-run-", dir=os.path.realpath("/tmp"))
+    # Programs get it through a link, as a person gets /tmp on macOS, so a path
+    # that is compared before it is resolved fails here and not at theirs.
+    os.mkdir(f"{tmp}/d")
+    os.symlink("d", f"{tmp}/t")
     path = state / f"run-{uuid.uuid4().hex}.json"
     record = {
         "state": "running",
@@ -305,7 +309,7 @@ def run(args):
     signal.signal(signal.SIGHUP, forward)
     signal.signal(signal.SIGINT, lambda *_: None)  # the terminal signals the child
     try:
-        environment = {**os.environ, "TMPDIR": tmp, "ZIRK_ARTIFACTS_RUN": "1"}
+        environment = {**os.environ, "TMPDIR": f"{tmp}/t", "ZIRK_ARTIFACTS_RUN": "1"}
         child = subprocess.Popen(command, env=environment)
         code = child.wait()
     except OSError as error:
