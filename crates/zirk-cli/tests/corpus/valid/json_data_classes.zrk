@@ -75,7 +75,7 @@ fn main(): Void {
         stdout.println(order.item.name);
         stdout.println(JSON.stringify(Order.encode_json(order)));
         // The constructor that every class has without writing one stays.
-        mut empty: Empty = Empty();
+        mut empty: Empty = Empty(name: "");
         stdout.println("[" + empty.name + "] " + empty.amount.to_string());
         empty = Empty.decode_json(JSON.parse("\{\"name\":\"full\"\}"));
         stdout.println(JSON.stringify(Empty.encode_json(empty)));

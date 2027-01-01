@@ -7323,6 +7323,7 @@ impl<'a> Checker<'a> {
 
         let rules = self.json_rules(program, &codec_fields, &generated_enums);
 
+        #[allow(clippy::too_many_arguments)] // Every class shares the same tables.
         fn expand_nested(
             checker: &mut Checker<'_>,
             classes: &mut [ClassDecl],
@@ -7497,11 +7498,11 @@ impl<'a> Checker<'a> {
                     || only_declares_fields
                     || !immutable_default_fields.is_empty();
                 // Reads the field at `node` into `target`.
-                let mut read_field = |reference: &TypeRef,
-                                      node: &str,
-                                      target: &str,
-                                      next_id: &mut u32,
-                                      name: &str| {
+                let read_field = |reference: &TypeRef,
+                                  node: &str,
+                                  target: &str,
+                                  next_id: &mut u32,
+                                  name: &str| {
                     let held = rules.filter(|rules| rules.mentions(reference));
                     let value = match held {
                         Some(_) => format!("{target}_value"),
@@ -7743,7 +7744,7 @@ impl<'a> Checker<'a> {
                         ""
                     };
                     generated_constructor = format!(
-                        "class {class_name} {{\n{implicit}construct({parameters}) {{\n{constructor_body}}}\n}}\n",
+                        "class {class_name} {{\n{implicit}construct({parameters}) throws JsonConversionError {{\n{constructor_body}}}\n}}\n",
                         class_name = class.name.name
                     );
                     format!(
@@ -9836,6 +9837,20 @@ impl<'a> Checker<'a> {
         // sole additional import in that generated scope.
         if generated_owner.is_some() && used.name == "JSON" {
             return;
+        }
+        // Rules report with the classes of `std.data` in any file that has
+        // them, when the program uses it. What a person wrote has the same
+        // text as the name.
+        if self
+            .sources
+            .file(owner.file)
+            .identity()
+            .is_some_and(|identity| identity.package == "std.data")
+        {
+            let written = self.sources.file(used.span.file).slice(used.span);
+            if generated_owner.is_some() || written != zirk_ast::declared_name(&used.name) {
+                return;
+            }
         }
 
         // `Result` is a language-native generic enum, not a declaration a
@@ -14179,7 +14194,12 @@ impl<'a> Checker<'a> {
                 );
             }
         }
-        if !promoted.is_empty() && decl.constructors.len() != 1 {
+        let written = decl
+            .constructors
+            .iter()
+            .filter(|constructor| !self.in_generated_codec(constructor.span))
+            .count();
+        if !promoted.is_empty() && written != 1 {
             self.error(
                 codes::PROMOTION_MULTIPLE_CONSTRUCTORS,
                 promoted[0].span,
@@ -14254,6 +14274,10 @@ impl<'a> Checker<'a> {
         for (index, params) in constructors.iter().enumerate() {
             for (previous_index, previous) in constructors[..index].iter().enumerate() {
                 if !constructors_overlap_positionally(previous, params) {
+                    continue;
+                }
+                // It is never called by position.
+                if self.named_constructors.get(&id) == Some(&index) {
                     continue;
                 }
                 let previous_span = decl.constructors[previous_index].span;
@@ -16259,7 +16283,7 @@ impl<'a> Checker<'a> {
 
     /// The constructor that receives the fields by name, for each class
     /// without one of its own that the program creates that way.
-    fn classes_given_by_name(&self, program: &Program) -> HashMap<String, ConstructDecl> {
+    fn classes_given_by_name(&mut self, program: &Program) -> HashMap<String, ConstructDecl> {
         let called = program
             .named_calls
             .iter()
@@ -37192,10 +37216,13 @@ impl<'a> Checker<'a> {
             return Type::UNKNOWN;
         }
 
+        // Only a generated codec calls the constructor it added.
+        let in_codec = self.in_generated_codec(expr.span);
         let by_name = self.named_constructors.get(&id).copied();
         if expr.args.is_empty() {
             self.require_implicit_values(id, expr.span);
-        } else if let Some(index) = by_name
+        } else if !in_codec
+            && let Some(index) = by_name
             && !self.accepts_fields_by_name(expr, &class_name, &constructors[index])
         {
             for argument in &expr.args {
@@ -37289,8 +37316,6 @@ impl<'a> Checker<'a> {
         }
 
         let arity = expr.args.len();
-        // Only a generated codec calls the constructor it added.
-        let in_codec = self.in_generated_codec(expr.span);
         let is_hidden = |params: &[ParamInfo]| {
             !in_codec
                 && params
@@ -37301,7 +37326,7 @@ impl<'a> Checker<'a> {
             .iter()
             .enumerate()
             .filter(|(_, params)| !is_hidden(params))
-            .filter(|(index, _)| by_name != Some(*index) || arity > 0)
+            .filter(|(index, _)| by_name != Some(*index) || arity > 0 && !in_codec)
             .filter_map(|(index, params)| admits_arity(params, arity).then_some(index))
             .collect();
 

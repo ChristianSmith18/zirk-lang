@@ -6387,6 +6387,9 @@ impl<'a> Parser<'a> {
 
         if matches!(self.peek(), TokenKind::LParen) {
             let args = self.parse_args(Some(&ident.name))?;
+            if args.iter().any(|arg| arg.name.is_some()) {
+                self.named_calls.push(ident.clone());
+            }
             let end = self.peek_span();
             self.expect(&TokenKind::RParen, "to close the argument list");
 
@@ -6531,11 +6534,6 @@ impl<'a> Parser<'a> {
                 }
                 TokenKind::LParen => {
                     let args = self.parse_args(None)?;
-                    if let Expr::Path(class) = &object
-                        && args.iter().any(|arg| arg.name.is_some())
-                    {
-                        self.named_calls.push(class.clone());
-                    }
                     let end = self.peek_span();
                     self.expect(&TokenKind::RParen, "to close the argument list");
 

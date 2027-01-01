@@ -9830,6 +9830,8 @@ fn apply_constructor_field_validators(
 struct IssueClasses {
     error: String,
     issue: String,
+    /// How many places each decorator has given to generated expressions.
+    places: std::sync::Mutex<HashMap<Span, u32>>,
 }
 
 impl IssueClasses {
@@ -9851,123 +9853,136 @@ impl IssueClasses {
         Some(Self {
             error: named("ValidationError")?,
             issue: named("ValidationIssue")?,
+            places: std::sync::Mutex::default(),
         })
     }
 
-    fn call(callee: Expr, args: Vec<Expr>, span: Span) -> Expr {
+    /// A place inside `at` that no other generated expression has. The type of
+    /// an expression is kept by its place, so two of them cannot share one.
+    fn place(&self, at: Span) -> Span {
+        let mut places = self
+            .places
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let used = places.entry(at).or_default();
+        // Every range inside the decorator, from the shortest to the longest
+        // but the decorator itself.
+        let (length, mut left) = (at.end - at.start, *used);
+        *used += 1;
+        for size in 0..length {
+            let ranges = length - size + 1;
+            if left < ranges {
+                let start = at.start + left;
+                return Span::in_file(at.file, start, start + size);
+            }
+            left -= ranges;
+        }
+        at
+    }
+
+    fn path(&self, name: &str, at: Span) -> Expr {
+        Expr::Path(Ident::new(name, self.place(at)))
+    }
+
+    fn call(&self, callee: Expr, args: Vec<Expr>, at: Span) -> Expr {
         Expr::Call(CallExpr {
             callee: Box::new(callee),
             type_args: Vec::new(),
             args: args.into_iter().map(Arg::positional).collect(),
-            span,
+            span: self.place(at),
         })
     }
 
-    fn member(object: Expr, name: &str, span: Span) -> Expr {
+    fn member(&self, object: Expr, name: &str, at: Span) -> Expr {
         Expr::Field(FieldExpr {
             object: Box::new(object),
-            name: Ident::new(name, span),
+            name: Ident::new(name, self.place(at)),
             safe: false,
             access: FieldAccess::Dot,
-            span,
+            span: self.place(at),
         })
+    }
+
+    fn found(&self, at: Span) -> Expr {
+        self.path(zirk_ast::VALIDATION_ISSUES, at)
     }
 
     fn issue(&self, validator: &StagedGeneratedValidator, path: &str) -> Expr {
-        let span = validator.application_span;
+        let at = validator.application_span;
         let rule = zirk_ast::declared_name(&validator.decorator_name);
-        let texts = [path, rule, &validator.rule.requirement()];
-        Self::call(
-            Expr::Path(Ident::new(&self.issue, span)),
-            texts
-                .map(|text| {
-                    Expr::Str(StrLit {
-                        value: text.to_owned(),
-                        span,
-                    })
-                })
-                .into(),
-            span,
-        )
+        let texts = [path, rule, &validator.rule.requirement()].map(|text| {
+            Expr::Str(StrLit {
+                value: text.to_owned(),
+                span: self.place(at),
+            })
+        });
+        self.call(self.path(&self.issue, at), texts.into(), at)
+    }
+
+    fn throw(&self, issues: Expr, at: Span) -> Stmt {
+        Stmt::Throw(ThrowStmt {
+            value: Some(self.call(self.path(&self.error, at), vec![issues], at)),
+            span: at,
+        })
     }
 
     /// Makes a check throw a `ValidationError` with its failure.
     fn report_one(&self, check: &mut Stmt, validator: &StagedGeneratedValidator, path: &str) {
-        let span = validator.application_span;
-        let found = Expr::Collection(CollectionLiteralExpr {
+        let at = validator.application_span;
+        let issues = Expr::Collection(CollectionLiteralExpr {
             elements: vec![CollectionElement::Scalar(self.issue(validator, path))],
-            span,
+            span: self.place(at),
         });
-        replace_throw(
-            check,
-            &Stmt::Throw(ThrowStmt {
-                value: Some(Self::call(
-                    Expr::Path(Ident::new(&self.error, span)),
-                    vec![found],
-                    span,
-                )),
-                span,
-            }),
-        );
+        replace_throw(check, &self.throw(issues, at));
     }
 
     /// Makes a check add its failure to the list of [`Self::report_all`].
     fn collect(&self, check: &mut Stmt, validator: &StagedGeneratedValidator, path: &str) {
-        let span = validator.application_span;
-        let found = Expr::Path(Ident::new(zirk_ast::VALIDATION_ISSUES, span));
+        let at = validator.application_span;
+        let add = self.member(self.found(at), "add", at);
         replace_throw(
             check,
             &Stmt::Expr(ExprStmt {
-                expr: Self::call(
-                    Self::member(found, "add", span),
-                    vec![self.issue(validator, path)],
-                    span,
-                ),
-                span,
+                expr: self.call(add, vec![self.issue(validator, path)], at),
+                span: at,
             }),
         );
     }
 
     /// Runs every check and throws once, with what they found.
-    fn report_all(&self, checks: Vec<Stmt>, span: Span) -> Stmt {
-        let found = || Expr::Path(Ident::new(zirk_ast::VALIDATION_ISSUES, span));
-        let mut list = TypeRef::new("List", span);
-        list.arguments.push(TypeRef::new(&self.issue, span));
+    fn report_all(&self, checks: Vec<Stmt>, at: Span) -> Stmt {
+        let mut list = TypeRef::new("List", at);
+        list.arguments.push(TypeRef::new(&self.issue, at));
         let mut statements = vec![Stmt::Let(LetStmt {
             mutability: Mutability::Mutable,
-            pattern: Pattern::Binding(Ident::new(zirk_ast::VALIDATION_ISSUES, span)),
+            pattern: Pattern::Binding(Ident::new(zirk_ast::VALIDATION_ISSUES, self.place(at))),
             ty: Some(list),
-            init: Some(Self::call(
-                Expr::Path(Ident::new("List", span)),
-                Vec::new(),
-                span,
-            )),
-            span,
+            init: Some(self.call(self.path("List", at), Vec::new(), at)),
+            span: at,
         })];
         statements.extend(checks);
         statements.push(Stmt::If(IfStmt {
             condition: Expr::Binary(BinaryExpr {
                 op: BinaryOp::Gt,
-                left: Box::new(Self::member(found(), "length", span)),
-                right: Box::new(Expr::Int(IntLit { value: 0, span })),
-                op_span: span,
-                span,
+                left: Box::new(self.member(self.found(at), "length", at)),
+                right: Box::new(Expr::Int(IntLit {
+                    value: 0,
+                    span: self.place(at),
+                })),
+                op_span: at,
+                span: self.place(at),
             }),
             then_branch: Block {
-                statements: vec![Stmt::Throw(ThrowStmt {
-                    value: Some(Self::call(
-                        Expr::Path(Ident::new(&self.error, span)),
-                        vec![found()],
-                        span,
-                    )),
-                    span,
-                })],
-                span,
+                statements: vec![self.throw(self.found(at), at)],
+                span: at,
             },
             else_branch: None,
-            span,
+            span: at,
         }));
-        Stmt::Block(Block { statements, span })
+        Stmt::Block(Block {
+            statements,
+            span: at,
+        })
     }
 }
 

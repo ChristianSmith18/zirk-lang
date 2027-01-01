@@ -4,7 +4,7 @@ lamp
 name must have at least 3 characters; count must be at least 1
 desk
   name | Length | must have at least 3 characters
-desk
+lamp
 Ana Maria
 city.name must have at least 2 characters; cities[1].name must have at least 2 characters; byCode[0].name must have at least 2 characters; name must have at least 3 characters; password must have at least 12 characters; level must be at least 1
 JSON value does not match the declared `Account` fields

@@ -20,7 +20,7 @@ class Item {
     tags: List<String> = [];
     private used: Int32;
 
-    use(): Int32 { this.used += 1; return this.used; }
+    take(): Int32 { this.used += 1; return this.used; }
 }
 
 class Options { retries: Int32 = 3; }
@@ -35,8 +35,8 @@ fn main(): Void {
         show(Item(name: "lamp", price: 5));
         inmut item: Item = Item(price: 7, city: City(name: "Lota"), name: "desk", tags: ["new"]);
         show(item);
-        _ = item.use();
-        stdout.println(item.use().to_string());
+        _ = item.take();
+        stdout.println(item.take().to_string());
         // Each object has its own list.
         item.tags.add("red");
         show(item);
