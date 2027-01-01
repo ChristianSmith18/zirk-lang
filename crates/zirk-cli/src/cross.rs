@@ -95,7 +95,7 @@ impl Pieces {
             .args([
                 "-static",
                 "--gc-sections",
-                "--strip-debug",
+                "--strip-all",
                 "--eh-frame-hdr",
             ])
             .args(["-z", "noexecstack", "-z", "relro", "-z", "now"])

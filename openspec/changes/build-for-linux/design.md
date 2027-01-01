@@ -21,16 +21,21 @@ The runtime for macOS has 52 MB, so the one for Linux can surely be smaller.
 2. **Link everything inside, with musl.** One file that runs on any Linux, also in an empty image. Its allocator is slow with several threads, a program cannot load a shared library with `extern`, and the runtime has to be built and tested for one more system.
 3. **Build inside Docker.** Nothing to link on the Mac, but it needs Docker, an image of several hundred MB, and emulation for x86_64.
 
-The recommendation is the first one, with the files of glibc 2.34 or older. The second can come later as another target, without changing this one.
+The first one was approved on 2027-01-01, with a request to try Alpine too. The trial changed the choice to the second one:
+
+- One file of 1.4 MB ran on Alpine, Debian 12, Ubuntu 22.04 and an empty image, for both processors. One target is enough.
+- A server on Linux ARM, with 4 processors and 32 connections, answered 174,000 lists of 50 users per second with glibc 2.31, 83,000 with musl, and 207,000 with musl and mimalloc as the allocator. Its memory went from 13 MB with glibc to 21 MB.
+- The files that a link needs are smaller, and the license of musl (MIT) asks for less.
 
 ## Decisions
 
-- The linker is LLD. Apple's does not write ELF. Linking it into the compiler is smaller than another program (its ELF part has 2.5 MB, because LLVM is already inside) and is the first thing to try; the fallback is `rust-lld` in the download.
-- The pieces of a target live beside the compiler of the same commit, with a checksum in its manifest. A runtime of another commit is refused, because both share an internal interface.
-- `zirk build --target` never downloads by itself. Without the pieces, the error gives the command that installs them.
+- Everything inside, with musl and mimalloc. The allocator of musl has one lock for every thread.
+- The linker is LLD, because Apple's does not write ELF: `ld.lld` beside the pieces, or the one in the path. Linking it into the compiler would be smaller (its ELF part has 2.5 MB, because LLVM is already inside) and can come later.
+- The pieces of a target live beside the compiler of the same commit, and say which commit that is. A runtime of another commit is refused, because both share an internal interface.
+- `zirk build --target` never downloads by itself. Without the pieces, the error says what is missing.
 - `zirk run` stays on the host.
 
 ## Risks
 
-- Programs with `extern` need the library of the other system. They are refused with a clear error until there is a way to name it.
-- The license of the files of glibc allows linking with them; the package has to carry its text.
+- Programs with `extern` can call the C library and nothing else of the system. The linker names what it does not find.
+- mimalloc is code in C, and a new dependency. It is only in programs for musl.

@@ -5,9 +5,9 @@
 
 ## 2. From a Mac
 
-- [ ] 2.1 Choose between glibc and musl.
+- [x] 2.1 Choose between glibc and musl, with a measurement of both.
 - [ ] 2.2 Emit and link for the target that was asked for; verify both processors by running the corpus.
-- [ ] 2.3 Package the pieces of each target, and install them with a command; verify a wrong checksum and another commit.
+- [ ] 2.3 Build the pieces of each target with a script, and put them in the package; verify a missing piece and another commit.
 - [ ] 2.4 Refuse a program with `extern` libraries with a clear error.
 - [ ] 2.5 Document it, with a container of a Zirk server.
 - [ ] 2.6 Run the full suite and `openspec validate --strict`.
