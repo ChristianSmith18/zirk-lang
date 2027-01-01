@@ -15855,12 +15855,12 @@ mod tests {
         let source = "enum Mode { Fast, Slow }\n\
             enum Code { Accepted -> 202, Gone -> 410 }\n\
             fn dec Status(code: Code, mode: Mode = Mode.Slow, others: List<Mode> = [Mode.Fast, Mode.Slow]) { method(target) {} }\n\
-            fn dec Get() { method(target) { for applied in target.decorators { for argument in applied.arguments {\n\
+            fn dec Controller() { class(target) { for member in target.members { for applied in member.decorators { for argument in applied.arguments {\n\
                 mut text: String = argument.value;\n\
                 for one in argument.values { text = text + \"+\" + one; }\n\
                 target.error(argument.name + \" \" + text);\n\
-            } } } }\n\
-            class Items { construct() {} @Get @Status(Code.Accepted) show(): Void {} }";
+            } } } } }\n\
+            @Controller class Items { construct() {} @Status(Code.Accepted) show(): Void {} }";
         let (mut sources, program, mut sink) = parsed(source);
         assert!(expand(&mut sources, &program, &mut sink).is_none());
         let rendered = sink.render(zirk_diagnostics::RenderStyle::Human);
