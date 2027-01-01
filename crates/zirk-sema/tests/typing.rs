@@ -14113,6 +14113,266 @@ fn a_narrowing_every_loop_turn_keeps_holds_at_the_top() {
     }
 }
 
+/// A body with `k: Int32` declared and no value in it.
+fn with_empty(body: &str) -> String {
+    format!(
+        "class Bad implements Throwable {{ message(): String {{ return \"b\"; }} code(): String {{ return \"B\"; }} cause(): Error? {{ return null; }} stack_trace(): StackTrace {{ return StackTrace(); }} }}
+         class Other {{ construct() {{}} take(n: Int32): Int32 {{ return n; }} }}
+         fn go(): Boolean {{ return true; }}
+         fn maybe(): Int32? {{ return null; }}
+         fn may(): Int32 throws Bad {{ if go() {{ throw Bad(); }} return 1; }}
+         fn stop(): Never {{ fatalError(\"x\"); }}
+         fn f(other: Other?): Void throws Bad {{ mut k: Int32; {body} }}
+         fn main(): Void {{}}"
+    )
+}
+
+#[test]
+fn a_local_is_read_only_where_every_path_gave_it_a_value() {
+    for body in [
+        "if go() { k = 1; } mut n = k;",
+        "if go() { k = 1; } else if go() { k = 2; } mut n = k;",
+        "if go() { } else { k = 1; } mut n = k;",
+        "if go() { k = 1; } k += 1;",
+        "if go() { k = 1; } k++;",
+        "if go() { k = 1; } inmut g = () => k;",
+        "if go() { k = 1; } mut s = \"${k}\";",
+        "match go() { true => { k = 1; }, _ => { }, } mut n = k;",
+        "mut m = if go() { k = 1; 1 } else { 2 }; mut n = k;",
+        "mut m = maybe() ?? (match go() { _ => { k = 1; 1 }, }); mut n = k;",
+        "mut m = go() && (match go() { _ => { k = 1; true }, }); mut n = k;",
+        "other?.take(match go() { _ => { k = 1; 1 }, }); mut n = k;",
+        "while go() { k = 1; } mut n = k;",
+        "for i in 0..3 { k = i; } mut n = k;",
+        "for mut i = 0; i < 3; i += 1 { k = i; } mut n = k;",
+        "for mut i = 0; i < 3; i += k { if go() { continue; } k = 1; }",
+        "do { if go() { continue; } k = 1; } while go(); mut n = k;",
+        "do { if go() { break; } k = 1; } while go(); mut n = k;",
+        "loop { if go() { break; } k = 1; } mut n = k;",
+        "while true { if go() { break; } k = 1; } mut n = k;",
+        "if go() { loop { match go() { true => { break; }, _ => { }, } return; } } else { k = 1; } mut n = k;",
+        "if go() { loop { try { break; } finally { go(); } return; } } else { k = 1; } mut n = k;",
+        "loop { if go() { mut n = k; } k = 1; }",
+        "while go() { if go() { continue; } k = 1; } mut n = k;",
+        "try { k = may(); } catch Bad(e) { } mut n = k;",
+        "try { may(); k = 1; } catch Bad(e) { mut n = k; }",
+        "try { k = may(); } catch Bad(e) { k = 2; } finally { mut n = k; }",
+        "loop { try { if go() { break; } k = 1; } finally { go(); } break; } mut n = k;",
+    ] {
+        let output = rejected(&with_empty(body));
+        assert!(
+            output.contains(codes::USE_BEFORE_INITIALIZATION.as_str()),
+            "{body}: {output}"
+        );
+    }
+    for body in [
+        "if go() { k = 1; } else { k = 2; } mut n = k;",
+        "if go() { k = 1; } else { return; } mut n = k;",
+        "if go() { k = 1; } else { throw Bad(); } mut n = k;",
+        "if go() { k = 1; } else { stop(); } mut n = k;",
+        "if go() { k = 1; } else if go() { k = 2; } else { k = 3; } k++; k += 1; mut n = k;",
+        "match go() { true => { k = 1; }, false => { k = 2; }, } mut n = k;",
+        "match go() { true => { k = 1; }, _ => { return; }, } mut n = k;",
+        "mut m = if go() { k = 1; 1 } else { k = 2; 2 }; mut n = k;",
+        "loop { if go() { k = 1; break; } } mut n = k;",
+        "while true { k = 1; if go() { break; } } mut n = k;",
+        "do { k = 1; } while go(); mut n = k;",
+        "while go() { if go() { k = 1; } else { continue; } mut n = k; }",
+        "while go() { if go() { k = 1; } else { break; } mut n = k; }",
+        "for i in 0..3 { k = i; mut n = k; }",
+        "try { k = may(); } catch Bad(e) { k = 2; } mut n = k;",
+        "try { k = may(); } catch Bad(e) { return; } mut n = k;",
+        "try { may(); } catch Bad(e) { } finally { k = 1; } mut n = k;",
+        "try { k = may(); } catch Bad(e) { k = 2; } finally { go(); } mut n = k;",
+        "if go() { k = 1; mut n = k; }",
+    ] {
+        accepted(&with_empty(body));
+    }
+}
+
+#[test]
+fn a_loop_left_inside_another_statement_goes_on_after_it() {
+    for body in [
+        "loop { match go() { true => { break; }, _ => { }, } return 1; }",
+        "loop { try { break; } finally { go(); } return 1; }",
+    ] {
+        let output = rejected(&format!(
+            "fn go(): Boolean {{ return true; }} fn f(): Int32 {{ {body} }} fn main(): Void {{}}"
+        ));
+        assert!(
+            output.contains(codes::MISSING_RETURN.as_str()),
+            "{body}: {output}"
+        );
+    }
+}
+
+#[test]
+fn a_constructor_gives_every_field_a_value_on_every_path() {
+    let source = |body: &str| {
+        format!(
+            "class P {{ construct() {{}} hi(): Void {{}} }}
+             class Bad implements Throwable {{ message(): String {{ return \"b\"; }} code(): String {{ return \"B\"; }} cause(): Error? {{ return null; }} stack_trace(): StackTrace {{ return StackTrace(); }} }}
+             class Q {{ mut p: P; mut n: Int32; construct(c: Boolean) throws Bad {{ {body} }} }}
+             fn main(): Void {{}}"
+        )
+    };
+    for body in [
+        "if c { this.p = P(); }",
+        "if c { return; } this.p = P();",
+        "while c { this.p = P(); }",
+        "match c { true => { this.p = P(); }, _ => { }, }",
+        "inmut f = () => { mut q = P(); };",
+        "loop { match c { true => { break; }, _ => { }, } this.p = P(); return; }",
+    ] {
+        let output = rejected(&source(body));
+        assert!(
+            output.contains(codes::UNINITIALIZED_FIELD.as_str()),
+            "{body}: {output}"
+        );
+    }
+    for body in [
+        "this.p.hi(); this.p = P();",
+        "if c { this.p = P(); } this.p.hi(); this.p = P();",
+        "mut q = this.p; this.p = q;",
+        "inmut f = () => this.p; this.p = P();",
+    ] {
+        let output = rejected(&source(body));
+        assert!(
+            output.contains(codes::USE_BEFORE_INITIALIZATION.as_str()),
+            "{body}: {output}"
+        );
+    }
+    for body in [
+        "this.p = P(); this.p.hi();",
+        "if c { this.p = P(); } else { this.p = P(); } this.p.hi();",
+        "if c { throw Bad(); } this.p = P();",
+        "if c { this.p = P(); return; } this.p = P();",
+        "match c { true => { this.p = P(); }, _ => { this.p = P(); }, } this.n += 1;",
+        "inmut f = () => this.n; this.p = P();",
+    ] {
+        accepted(&source(body));
+    }
+}
+
+/// A turn of each kind of loop, with `x: P?` and `v: Int32 | String` at hand.
+fn in_every_loop(body: &str, after: &str) -> Vec<String> {
+    [
+        "for i in 0..3 { BODY }",
+        "while go() { BODY }",
+        "loop { BODY if go() { break; } }",
+        "do { BODY } while go();",
+        "for mut i = 0; go(); i += 1 { BODY }",
+    ]
+    .iter()
+    .map(|kind| {
+        format!(
+            "class P {{ construct() {{}} hi(): Void {{}} }}
+             class Bad implements Throwable {{ message(): String {{ return \"b\"; }} code(): String {{ return \"B\"; }} cause(): Error? {{ return null; }} stack_trace(): StackTrace {{ return StackTrace(); }} }}
+             class Other {{ construct() {{}} take(n: Int32): Void {{}} }}
+             fn go(): Boolean {{ return true; }}
+             fn maybe(): Int32? {{ return null; }}
+             fn f(given: P?, y: P, start: Int32 | String, other: Other?): Void throws Bad {{
+                 mut x: P? = given;
+                 mut v: Int32 | String = start;
+                 {}
+                 {after}
+             }}
+             fn main(): Void {{}}",
+            kind.replace("BODY", body)
+        )
+    })
+    .collect()
+}
+
+#[test]
+fn a_path_that_leaves_the_turn_takes_nothing_from_what_follows() {
+    for leave in ["continue;", "break;", "throw Bad();", "return;"] {
+        for body in [
+            "if x == null { LEAVE } x.hi();",
+            "if x != null { x.hi(); } else { LEAVE } x.hi();",
+            "inmut item = x; if item == null { LEAVE } item.hi();",
+            "if x == null { if go() { LEAVE } else { LEAVE } } x.hi();",
+            "if x == null { match go() { true => { LEAVE }, _ => { LEAVE }, } } x.hi();",
+            "if x == null || go() { LEAVE } x.hi();",
+            "if !(v is Int32) { LEAVE } mut n: Int32 = v;",
+            "if v is String { LEAVE } mut n: Int32 = v;",
+            "match go() { true => { if x == null { LEAVE } }, _ => { LEAVE }, } x.hi();",
+        ] {
+            for source in in_every_loop(&body.replace("LEAVE", leave), "") {
+                accepted(&source);
+            }
+        }
+    }
+    for leave in ["continue;", "break;"] {
+        let body = "if x == null { try { LEAVE } finally { go(); } } x.hi();";
+        for source in in_every_loop(&body.replace("LEAVE", leave), "") {
+            accepted(&source);
+        }
+    }
+}
+
+#[test]
+fn what_holds_after_a_loop_holds_on_every_way_out_of_it() {
+    for body in [
+        "if x == null { break; } x.hi();",
+        "if x == null { continue; } x.hi(); if go() { x = null; break; }",
+        "if x == null { if go() { break; } continue; } x.hi();",
+        "if x == null { return; } x.hi(); try { break; } finally { x = null; }",
+    ] {
+        for source in in_every_loop(body, "x.hi();") {
+            let output = rejected(&source);
+            assert!(output.contains("may be absent"), "{source}: {output}");
+        }
+    }
+    // No turn may run at all.
+    for source in &in_every_loop("if x == null { return; }", "x.hi();")[..2] {
+        let output = rejected(source);
+        assert!(output.contains("may be absent"), "{source}: {output}");
+    }
+    // The next turn starts after a `continue` too.
+    let sources = in_every_loop(
+        "if x != null { x.hi(); x = null; continue; } x = y;",
+        "x.hi();",
+    );
+    for source in [&sources[1], &sources[3], &sources[4]] {
+        rejected(source);
+    }
+    // Every way out of it has a value.
+    let source = in_every_loop("if x == null { x = y; continue; } x.hi(); break;", "");
+    let source = source[2].replace(" if go() { break; } }", " }\n x.hi();");
+    accepted(&source);
+}
+
+#[test]
+fn what_one_branch_of_a_value_learns_does_not_hold_in_the_others() {
+    for guard in ["break;", "continue;", "return;", "throw Bad();"] {
+        for body in [
+            "mut n = if go() { if x == null { GUARD } 1 } else { x.hi(); 2 };",
+            "mut n = if go() { if x == null { GUARD } 1 } else { 2 }; x.hi();",
+            "mut n = if go() { 1 } else { if x == null { GUARD } 2 }; x.hi();",
+            "mut n = go() ? (if go() { if x == null { GUARD } 1 } else { 1 }) : 2; x.hi();",
+            "mut n = maybe() ?? (match go() { _ => { if x == null { GUARD } 1 }, }); x.hi();",
+            "mut b = go() && (match go() { _ => { if x == null { GUARD } true }, }); x.hi();",
+            "other?.take(match go() { _ => { if x == null { GUARD } 1 }, }); x.hi();",
+        ] {
+            for source in in_every_loop(&body.replace("GUARD", guard), "") {
+                let output = rejected(&source);
+                assert!(output.contains("may be absent"), "{source}: {output}");
+            }
+        }
+    }
+    // Both branches learned it, or the other one does not get there.
+    for body in [
+        "mut n = if go() { if x == null { break; } 1 } else { if x == null { continue; } 2 }; x.hi();",
+        "if x != null { mut n = if go() { 1 } else { 2 }; x.hi(); }",
+        "if x != null { mut n = go() ? 1 : 2; mut m = maybe() ?? 1; other?.take(1); x.hi(); }",
+    ] {
+        for source in in_every_loop(body, "") {
+            accepted(&source);
+        }
+    }
+}
+
 #[test]
 fn a_union_narrowed_by_is_is_checked_again_when_a_loop_replaces_it() {
     let source = |write: &str| {

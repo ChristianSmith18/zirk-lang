@@ -27,6 +27,17 @@ pub(super) enum Exit {
     Jumps,
 }
 
+/// How a loop is left without a `break`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Turns {
+    /// Before any turn, or after one.
+    Any,
+    /// After a turn.
+    AtLeastOne,
+    /// It is not.
+    Endless,
+}
+
 /// A `wait()` or a `transfer` written inside a loop.
 #[derive(Clone)]
 struct Consumed {
@@ -38,11 +49,15 @@ struct Consumed {
 /// The places the enclosing loop relies on, and the ways out of the turn.
 #[derive(Default)]
 pub(super) struct LoopFrame {
+    /// What held where the turn started.
+    entry: FlowState,
     facts: Vec<FlowPath>,
     breaks: Vec<FlowState>,
     continues: Vec<FlowState>,
     /// What was moved on the `break`s and `continue`s that a join left out.
     left_moves: Vec<MoveSnapshot>,
+    /// The same for every `break`.
+    break_moves: Vec<MoveSnapshot>,
     /// What had been moved where another turn follows.
     turn_moves: Vec<MoveSnapshot>,
     /// What the body consumes.
@@ -118,8 +133,14 @@ struct Mark {
 impl Checker<'_> {
     /// Checks one loop. `turn` checks what a turn runs, calling
     /// [`Self::end_loop_body`] after the body, and is run again while a
-    /// narrowing in force at the start turns out not to survive a turn.
-    pub(super) fn check_turns<R>(&mut self, span: Span, mut turn: impl FnMut(&mut Self) -> R) -> R {
+    /// narrowing in force at the start turns out not to survive a turn. Also
+    /// answers what held at each `break`.
+    pub(super) fn check_turns<R>(
+        &mut self,
+        span: Span,
+        turns: Turns,
+        mut turn: impl FnMut(&mut Self) -> R,
+    ) -> (R, Vec<FlowState>) {
         let mut header = self.flow_state.checkpoint();
         let outer_written = self.flow_state.take_written();
         let outer_dead = self.flow_state.is_dead();
@@ -131,6 +152,7 @@ impl Checker<'_> {
             self.flow_state.restore(header.clone());
             self.flow_state.set_dead(false);
             self.loops.push(LoopFrame {
+                entry: self.flow_state.checkpoint(),
                 facts: facts.iter().map(|(path, _)| path.clone()).collect(),
                 ..LoopFrame::default()
             });
@@ -172,6 +194,17 @@ impl Checker<'_> {
         let mut moves = vec![self.scopes.move_snapshot()];
         moves.extend(frame.left_moves);
         self.scopes.join_moves(&moves);
+        let mut ends = frame.break_moves;
+        match turns {
+            Turns::Any => ends.push(entry),
+            Turns::AtLeastOne => ends.extend(frame.turn_moves),
+            Turns::Endless => {}
+        }
+        // Nothing follows a loop without an end.
+        if ends.is_empty() {
+            ends.extend(moves);
+        }
+        self.scopes.join_values(&ends);
 
         // The ways out of the loop carry what was written to the loops
         // around it. A loop may run no turn at all.
@@ -181,7 +214,7 @@ impl Checker<'_> {
         let joined = self.join_written(&exits, span);
         self.flow_state.set_written(joined);
         self.flow_state.set_dead(outer_dead);
-        result
+        (result, frame.breaks)
     }
 
     pub(super) fn record_consumption(&mut self, name: &str, at: Span) {
@@ -263,7 +296,19 @@ impl Checker<'_> {
                 frame.turn_moves.push(moves);
             }
         }
+        // The step, or the next turn, follows every one of them.
+        let ends = &self.loops.last().expect("checked above").turn_moves;
+        self.scopes.join_values(ends);
         let back_edge = (!edges.is_empty()).then(|| self.join_written(&edges, span));
+        // What holds there is what holds on each of those paths.
+        let frame = self.loops.last().expect("checked above");
+        let (entry, mut ends) = (frame.entry.clone(), frame.continues.clone());
+        if !ends.is_empty() {
+            if !body_returns {
+                ends.push(self.flow_state.checkpoint());
+            }
+            self.join_flow_states(&entry, &ends, span);
+        }
         // What runs next, the step, is checked on top of it.
         self.flow_state
             .set_written(back_edge.clone().unwrap_or_default());
@@ -291,6 +336,7 @@ impl Checker<'_> {
         if let Some(frame) = self.loops.last_mut() {
             if leaves_loop {
                 frame.breaks.push(state);
+                frame.break_moves.push(moves);
             } else {
                 frame.continues.push(state);
                 frame.turn_moves.push(moves);
@@ -441,19 +487,31 @@ impl Checker<'_> {
             .map_or((0, 0), |frame| (frame.breaks.len(), frame.continues.len()))
     }
 
-    /// Adds what a `finally` wrote to the jumps that ran it on their way out.
+    /// Adds what a `finally` wrote to the jumps that ran it on their way out,
+    /// and takes from them what it may have changed. `ran` followed it.
     pub(super) fn apply_finally_writes(
         &mut self,
         since: (usize, usize),
         written: &HashMap<FlowPath, Option<Type>>,
+        ran: &TryFrame,
     ) {
         if let Some(frame) = self.loops.last_mut() {
+            let facts = &frame.facts;
+            let kept = |path: &FlowPath| {
+                facts.contains(path) && !written.contains_key(path)
+                    || !ran.touched(path) && ran.facts.iter().any(|(fact, _)| fact == path)
+            };
             for state in frame
                 .breaks
                 .iter_mut()
                 .skip(since.0)
                 .chain(frame.continues.iter_mut().skip(since.1))
             {
+                for (path, _) in state.narrowed() {
+                    if !kept(&path) {
+                        state.invalidate(&path);
+                    }
+                }
                 for (path, ty) in written {
                     state.record_write(path.clone(), *ty);
                 }

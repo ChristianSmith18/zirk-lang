@@ -14,7 +14,9 @@ use crate::ide::{
     ReferenceRole, SemanticIndex, SemanticSymbolData, SemanticSymbolKind, SemanticVisibility,
     UnresolvedSemanticReference,
 };
-use crate::scope::{Binding, OpenTemplatePattern, ParamInfo, Scopes, Signature};
+use crate::scope::{
+    Binding, MoveSnapshot, OpenTemplatePattern, ParamInfo, Scopes, Signature, field_name,
+};
 use crate::types::{
     AssociatedFieldInfo, Base, ClassType, ContractMethod, ContractProperty, ContractType, EnumType,
     EnumVariantInfo, FieldInfo, FloatWidth, FnType, GenericContractInstance, GenericEnumInstance,
@@ -1621,6 +1623,15 @@ fn file_is_generated_application(name: &str) -> bool {
 fn is_standard_io_source(file: &zirk_diagnostics::SourceFile) -> bool {
     file.identity()
         .is_some_and(|identity| identity.package == "std.io")
+}
+
+/// Whether `callee` is a member after a `?.`, which may not be reached.
+fn is_reached_safely(callee: &Expr) -> bool {
+    match callee {
+        Expr::Field(field) => field.safe || is_reached_safely(&field.object),
+        Expr::Call(call) => is_reached_safely(&call.callee),
+        _ => false,
+    }
 }
 
 fn is_borrowed_scalar_value(ty: Type) -> bool {
@@ -3900,6 +3911,8 @@ struct Checker<'a> {
     /// Whether the body being checked is a constructor, which is the one place
     /// an `inmut` field may be written.
     in_constructor: bool,
+    /// The fields that some way out of the constructor leaves without a value.
+    empty_fields: HashSet<String>,
     /// How many loops enclose the statement being checked.
     ///
     /// Zero means `break` and `continue` have nothing to jump out of.
@@ -5206,6 +5219,7 @@ impl<'a> Checker<'a> {
             this_type: None,
             current_class_body: None,
             in_constructor: false,
+            empty_fields: HashSet::new(),
             loop_depth: 0,
             loops: Vec::new(),
             tries: Vec::new(),
@@ -8060,35 +8074,55 @@ impl<'a> Checker<'a> {
                     });
                 // With `std.data`, what the rules find goes to the list of the
                 // document. Without an object there is nothing else to read.
-                let failed_rules = rules.map_or(String::new(), |rules| {
-                    let after = if implicit_constructor || only_declares_fields {
-                        String::new()
-                    } else {
-                        format!("{order_issues}throw {}(__json_issues); ", rules.json_error)
-                    };
-                    format!(
-                        " catch {}(__json_error) {{ for __json_issue in __json_error.issues() {{ __json_issues.add(__json_issue); }} {after}}}",
-                        rules.error
-                    )
-                });
+                let failed_rules = |stops: bool| {
+                    rules.map_or(String::new(), |rules| {
+                        let after = if stops {
+                            format!("{order_issues}throw {}(__json_issues); ", rules.json_error)
+                        } else {
+                            String::new()
+                        };
+                        format!(
+                            " catch {}(__json_error) {{ for __json_issue in __json_error.issues() {{ __json_issues.add(__json_issue); }} {after}}}",
+                            rules.error
+                        )
+                    })
+                };
                 let construct_instance = if class
                     .constructors
                     .iter()
                     .any(|constructor| constructor.throws.is_some())
                 {
-                    let created = format!("mut __json_instance: {} = ", class.name.name);
+                    let name = &class.name.name;
+                    let created = format!("mut __json_instance: {name} = ");
                     let (before, after) = construct_instance
                         .split_once(&created)
                         .expect("every form of the codec creates the instance this way");
-                    format!(
-                        "{before}mut __json_instance: {name};\ntry {{\n__json_instance = {after}\n{validate}}}{failed_rules} catch JsonConversionError(__json_error) {{ throw __json_error; }} catch Throwable(__json_error) {{ throw JsonConversionError(__json_error.message()); }}",
-                        name = class.name.name,
-                        validate = if validations.is_empty() {
-                            ""
+                    let validate = if validations.is_empty() {
+                        ""
+                    } else {
+                        "__json_instance.__json_validate();\n"
+                    };
+                    let attempt = |body: &str, stops: bool| {
+                        let failed_rules = failed_rules(stops);
+                        format!(
+                            "try {{\n{body}}}{failed_rules} catch JsonConversionError(__json_error) {{ throw __json_error; }} catch Throwable(__json_error) {{ throw JsonConversionError(__json_error.message()); }}\n"
+                        )
+                    };
+                    let steps = if implicit_constructor || only_declares_fields {
+                        // The object exists when its rules are checked, so the
+                        // rest of the document is read after they fail.
+                        let (create, rest) = after.split_once(");").expect("a call");
+                        let rest = format!("{rest}\n{validate}");
+                        let create = attempt(&format!("__json_instance = {create});\n"), true);
+                        if rest.trim().is_empty() {
+                            create
                         } else {
-                            "__json_instance.__json_validate();\n"
-                        },
-                    )
+                            create + &attempt(&rest, false)
+                        }
+                    } else {
+                        attempt(&format!("__json_instance = {after}\n{validate}"), true)
+                    };
+                    format!("{before}mut __json_instance: {name};\n{steps}")
                 } else {
                     construct_instance
                 };
@@ -16472,6 +16506,7 @@ impl<'a> Checker<'a> {
 
         for (constructor_index, constructor) in decl.constructors.iter().enumerate() {
             self.in_constructor = true;
+            let outer_fields = std::mem::take(&mut self.empty_fields);
             self.constructor_spans
                 .entry(id as u32)
                 .or_default()
@@ -16490,13 +16525,17 @@ impl<'a> Checker<'a> {
                 true,
                 constructor.span,
                 |checker| {
-                    checker.check_block(&constructor.body);
+                    checker.follow_fields(id as u32, constructor);
+                    if !checker.check_block(&constructor.body) {
+                        checker.record_empty_fields();
+                    }
                 },
             );
             self.report_uncaught_throws(ctor_span, "construct");
             self.pending_throws = outer_pending;
             self.in_constructor = false;
             self.require_fields_initialized(decl, constructor);
+            self.empty_fields = outer_fields;
         }
 
         for method in &decl.methods {
@@ -16897,25 +16936,8 @@ impl<'a> Checker<'a> {
         // attribute receives its default before any initializer or constructor
         // runs (`ZIRK_LANGUAGE_SPEC.md` section 7), so leaving one out is not
         // leaving it undefined.
-        // A `super(...)` runs the base's constructor, so everything the base
-        // declares is its responsibility rather than this one's.
-        let delegates = calls_super(&constructor.body);
-        let base = self.classes[id as usize].base;
-
-        let unset: Vec<FieldInfo> = self.classes[id as usize]
-            .fields
-            .iter()
-            .filter(|f| {
-                !f.is_static
-                    && !f.ty.has_default()
-                    && f.default.is_none()
-                    && !assigned.contains(&f.name)
-            })
-            // The hidden `outer` of an `inner class` is supplied by the
-            // construction itself, never written by a `construct` body.
-            .filter(|f| !(f.name == "outer" && self.classes[f.owner as usize].enclosing.is_some()))
-            .filter(|f| !(delegates && base.is_some() && f.owner != id))
-            .cloned()
+        let unset: Vec<FieldInfo> = (self.required_fields(id, constructor).into_iter())
+            .filter(|f| self.empty_fields.contains(&f.name))
             .collect();
 
         if unset.is_empty() {
@@ -16952,14 +16974,79 @@ impl<'a> Checker<'a> {
                 .map(|f| f.name.as_str())
                 .collect::<Vec<_>>()
                 .join("`, `");
+            let on_a_path = reachable.iter().any(|f| assigned.contains(&f.name));
             self.error(
                 codes::UNINITIALIZED_FIELD,
                 constructor.span,
                 format!("`{names}` is not initialized by this constructor"),
-                "every field must hold a value once the constructor returns",
+                if on_a_path {
+                    "every field must hold a value once the constructor returns, and a path through it leaves this one without any"
+                } else {
+                    "every field must hold a value once the constructor returns"
+                },
                 Some(format!("assign it with `this.{} = ...`", first.name)),
             );
         }
+    }
+
+    /// The fields that `constructor` has to write, besides its promoted ones.
+    fn required_fields(&self, id: u32, constructor: &ConstructDecl) -> Vec<FieldInfo> {
+        // A `super(...)` runs the base's constructor, so everything the base
+        // declares is its responsibility rather than this one's.
+        let delegates = calls_super(&constructor.body);
+        let base = self.classes[id as usize].base;
+        let promoted = |name: &str| {
+            (constructor.params.iter())
+                .any(|param| param.promoted.is_some() && param.name.name == name)
+        };
+        self.classes[id as usize]
+            .fields
+            .iter()
+            .filter(|f| {
+                !f.is_static && !f.ty.has_default() && f.default.is_none() && !promoted(&f.name)
+            })
+            // The hidden `outer` of an `inner class` is supplied by the
+            // construction itself, never written by a `construct` body.
+            .filter(|f| !(f.name == "outer" && self.classes[f.owner as usize].enclosing.is_some()))
+            .filter(|f| !(delegates && base.is_some() && f.owner != id))
+            .cloned()
+            .collect()
+    }
+
+    /// Follows which of those have a value while the body is checked.
+    fn follow_fields(&mut self, id: u32, constructor: &ConstructDecl) {
+        if self.is_implicit_constructor(constructor) {
+            return;
+        }
+        for field in self.required_fields(id, constructor) {
+            self.scopes.declare(Binding {
+                name: field_name(&field.name),
+                ty: field.ty,
+                mutability: Mutability::Mutable,
+                span: field.span,
+                initialized: false,
+                moved: false,
+                pinned: false,
+            });
+        }
+    }
+
+    fn record_empty_fields(&mut self) {
+        let empty = self.scopes.empty_fields();
+        self.empty_fields.extend(empty);
+    }
+
+    fn read_without_value(&mut self, name: &Ident, declared: Span) {
+        let line = self.sources.location(declared).line;
+        self.error(
+            codes::USE_BEFORE_INITIALIZATION,
+            name.span,
+            format!("`{}` is read before it holds a value", name.name),
+            format!(
+                "it was declared without an initializer on line {line}, and a path gets here without giving it one"
+            ),
+            Some("assign a value to it on every path before reading it".into()),
+        );
     }
 
     /// Registers every `type` alias's target, unresolved.
@@ -23054,6 +23141,9 @@ impl<'a> Checker<'a> {
             }
             Stmt::Return(s) => {
                 self.check_return(s);
+                if self.in_constructor {
+                    self.record_empty_fields();
+                }
                 true
             }
             Stmt::Yield(s) => {
@@ -26164,6 +26254,12 @@ impl<'a> Checker<'a> {
                 }
             }
             AssignTarget::Field(field) => {
+                if self.in_constructor && matches!(&*field.object, Expr::This(_)) {
+                    let name = field_name(&field.name.name);
+                    if (self.scopes.resolve(&name)).is_some_and(|field| !field.captured) {
+                        self.scopes.mark_initialized(&name);
+                    }
+                }
                 if let Some(path) = self.flow_path_for_expr(&field.object) {
                     self.record_loop_write(&path.project(field.name.name.clone()), Some(value));
                     let object_type = self.flow_state.current(&path);
@@ -26910,10 +27006,22 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// What holds where several paths meet. One that left with a `break` or a
+    /// `continue` does not get there, so it takes nothing away.
     fn join_flow_states(&mut self, base: &FlowState, alternatives: &[FlowState], span: Span) {
+        let reaching: Vec<&FlowState> = alternatives
+            .iter()
+            .filter(|state| !state.is_dead())
+            .collect();
+        let dead = !alternatives.is_empty() && reaching.is_empty();
+        let alternatives = if reaching.is_empty() {
+            alternatives.iter().collect()
+        } else {
+            reaching
+        };
         let paths = alternatives
             .iter()
-            .flat_map(FlowState::paths)
+            .flat_map(|state| state.paths())
             .collect::<std::collections::BTreeSet<_>>();
         self.flow_state.restore(base.clone());
         for path in paths {
@@ -26938,10 +27046,32 @@ impl<'a> Checker<'a> {
             .filter(|state| !state.is_dead())
             .map(|state| state.written().clone())
             .collect();
-        let dead = !alternatives.is_empty() && written.is_empty();
         let written = self.join_written(&written, span);
         self.flow_state.set_written(written);
         self.flow_state.set_dead(dead);
+    }
+
+    /// [`Self::join_flow_states`] for the branches of a value, each with
+    /// whether it never produces one.
+    fn join_value_flows(&mut self, base: &FlowState, flows: [(FlowState, bool); 2], span: Span) {
+        let all = flows.iter().all(|(_, never)| *never);
+        let flows: Vec<FlowState> = (flows.into_iter())
+            .filter(|(_, never)| all || !never)
+            .map(|(flow, _)| flow)
+            .collect();
+        self.join_flow_states(base, &flows, span);
+    }
+
+    fn before_skippable(&self) -> (FlowState, MoveSnapshot) {
+        (self.flow_state.checkpoint(), self.scopes.move_snapshot())
+    }
+
+    /// Joins what holds now with what held before something that may not have
+    /// run.
+    fn join_skipped_flow(&mut self, (skipped, values): (FlowState, MoveSnapshot), span: Span) {
+        self.scopes.restore_values(&values);
+        let ran = self.flow_state.checkpoint();
+        self.join_flow_states(&skipped, &[skipped.clone(), ran], span);
     }
 
     fn condition_literal_type(&mut self, expression: &Expr) -> Option<Type> {
@@ -27230,7 +27360,12 @@ impl<'a> Checker<'a> {
         // Conditions are re-evaluated on every iteration, just like the body
         // and the step clause. They therefore share the loop transfer gate.
         self.loop_depth += 1;
-        let (body_returns, body_flow) = self.check_turns(stmt.span, |checker| {
+        let turns = match &stmt.condition {
+            None | Some(Expr::Bool(BoolLit { value: true, .. })) => loop_flow::Turns::Endless,
+            Some(_) if stmt.kind == LoopKind::DoWhile => loop_flow::Turns::AtLeastOne,
+            Some(_) => loop_flow::Turns::Any,
+        };
+        let ((body_returns, body_flow), breaks) = self.check_turns(stmt.span, turns, |checker| {
             if let Some(condition) = &stmt.condition {
                 let entry = checker.flow_state.checkpoint();
                 let ty = checker.check_expr(condition);
@@ -27256,10 +27391,17 @@ impl<'a> Checker<'a> {
         // loop wrote for the loops around it.
         let written = self.flow_state.written().clone();
 
-        let has_break = self.contains_break(&stmt.body);
+        let has_break = !breaks.is_empty();
+        // The next turn starts from the end of this one, if anything gets
+        // there, and what follows the loop from each `break` too.
+        let turns = !body_flow.is_dead();
         if let Some(condition) = &stmt.condition {
-            if stmt.kind == LoopKind::DoWhile && body_returns {
-                self.flow_state.restore(loop_entry_flow.clone());
+            if stmt.kind == LoopKind::DoWhile && !turns {
+                if breaks.is_empty() {
+                    self.flow_state.restore(loop_entry_flow.clone());
+                } else {
+                    self.join_flow_states(&loop_entry_flow, &breaks, stmt.span);
+                }
             } else {
                 let mut header = if stmt.kind == LoopKind::DoWhile {
                     body_flow.clone()
@@ -27283,7 +27425,7 @@ impl<'a> Checker<'a> {
                         break;
                     }
                     let mut predecessors = vec![header.clone()];
-                    if !body_returns {
+                    if turns {
                         predecessors.push(body_flow.clone());
                     }
                     self.join_flow_states(&loop_entry_flow, &predecessors, stmt.span);
@@ -27295,7 +27437,7 @@ impl<'a> Checker<'a> {
                     }
                     header = next;
                 }
-                if !converged && !body_returns {
+                if !converged && turns {
                     // Keep the last computed safe over-approximation after
                     // reporting deterministic budget exhaustion.
                     self.flow_state.restore(header.clone());
@@ -27303,13 +27445,11 @@ impl<'a> Checker<'a> {
                 self.flow_state.restore(header);
                 self.apply_condition_refinement(condition, false);
                 let mut exits = vec![self.flow_state.checkpoint()];
-                if has_break {
-                    exits.push(body_flow);
-                }
+                exits.extend(breaks);
                 self.join_flow_states(&loop_entry_flow, &exits, stmt.span);
             }
-        } else if has_break {
-            self.join_flow_states(&loop_entry_flow, &[body_flow], stmt.span);
+        } else if !breaks.is_empty() {
+            self.join_flow_states(&loop_entry_flow, &breaks, stmt.span);
         } else {
             self.flow_state.restore(loop_entry_flow.clone());
         }
@@ -27322,31 +27462,6 @@ impl<'a> Checker<'a> {
         // unreachable, which is what lets a function end on one without a
         // `return`. A conditional loop may run zero times.
         stmt.condition.is_none() && !has_break && body_returns
-    }
-
-    /// Whether a block can leave its loop through `break`.
-    ///
-    /// Nested loops are skipped: their `break` belongs to them.
-    fn contains_break(&self, block: &Block) -> bool {
-        fn in_stmt(stmt: &Stmt) -> bool {
-            match stmt {
-                Stmt::Break(_) => true,
-                Stmt::Block(b) => b.statements.iter().any(in_stmt),
-                Stmt::If(i) => {
-                    i.then_branch.statements.iter().any(in_stmt)
-                        || match &i.else_branch {
-                            Some(ElseBranch::Block(b)) => b.statements.iter().any(in_stmt),
-                            Some(ElseBranch::If(nested)) => in_stmt(&Stmt::If((**nested).clone())),
-                            None => false,
-                        }
-                }
-                // A `break` inside a nested loop exits that one, not this.
-                Stmt::Loop(_) | Stmt::ForIn(_) => false,
-                _ => false,
-            }
-        }
-
-        block.statements.iter().any(in_stmt)
     }
 
     fn check_for_in(&mut self, stmt: &ForInStmt) {
@@ -27378,12 +27493,23 @@ impl<'a> Checker<'a> {
             pinned: false,
         });
 
+        let entry = self.flow_state.checkpoint();
         self.loop_depth += 1;
-        self.check_turns(stmt.span, |checker| {
+        let turns = loop_flow::Turns::Any;
+        let (end, breaks) = self.check_turns(stmt.span, turns, |checker| {
             let body_returns = checker.check_block(&stmt.body);
             checker.end_loop_body(body_returns, stmt.span);
+            checker.flow_state.checkpoint()
         });
         self.loop_depth -= 1;
+        // It may run no turn at all.
+        let written = self.flow_state.written().clone();
+        let dead = self.flow_state.is_dead();
+        let mut exits = vec![entry.clone(), end];
+        exits.extend(breaks);
+        self.join_flow_states(&entry, &exits, stmt.span);
+        self.flow_state.set_written(written);
+        self.flow_state.set_dead(dead);
 
         self.scopes.pop();
     }
@@ -27827,7 +27953,7 @@ impl<'a> Checker<'a> {
         if let Some(finally) = &stmt.finally {
             // It also follows the paths that left.
             let before = self.scopes.move_snapshot();
-            let mut entries = vec![before.clone()];
+            let mut entries = vec![before.clone(), incoming_moves.clone()];
             entries.extend_from_slice(left_early.left_moves());
             self.scopes.join_moves(&entries);
             let entry = self.scopes.move_snapshot();
@@ -27856,7 +27982,7 @@ impl<'a> Checker<'a> {
                 }
             }
             let added = self.flow_state.take_written();
-            self.apply_finally_writes(jumps, &added);
+            self.apply_finally_writes(jumps, &added, &ran);
             let mut written = after.written().clone();
             written.extend(added);
             self.flow_state.set_written(written);
@@ -29353,14 +29479,7 @@ impl<'a> Checker<'a> {
         }
 
         if !resolved.binding.initialized {
-            let line = self.sources.location(resolved.binding.span).line;
-            self.error(
-                codes::USE_BEFORE_INITIALIZATION,
-                ident.span,
-                format!("`{}` is read before it holds a value", ident.name),
-                format!("it was declared without an initializer on line {line}"),
-                Some("assign a value to it before reading it".into()),
-            );
+            self.read_without_value(ident, resolved.binding.span);
         }
 
         // Reading a name from outside this lambda is what makes it a capture.
@@ -29730,14 +29849,15 @@ impl<'a> Checker<'a> {
         if let Some(target) = type_test_target {
             self.type_test_targets.insert(expr.span, target);
         }
-        let logical_flow =
-            matches!(expr.op, BinaryOp::And | BinaryOp::Or).then(|| self.flow_state.checkpoint());
-        if logical_flow.is_some() {
+        // The right side of these may not run.
+        let skipped = matches!(expr.op, BinaryOp::And | BinaryOp::Or | BinaryOp::Coalesce)
+            .then(|| self.before_skippable());
+        if matches!(expr.op, BinaryOp::And | BinaryOp::Or) {
             self.apply_condition_refinement(&expr.left, expr.op == BinaryOp::And);
         }
         let right = type_test_target.unwrap_or_else(|| self.check_expr(&expr.right));
-        if let Some(checkpoint) = logical_flow {
-            self.flow_state.restore(checkpoint);
+        if let Some(skipped) = skipped {
+            self.join_skipped_flow(skipped, expr.span);
         }
 
         if operand_expected.is_none()
@@ -31939,6 +32059,7 @@ impl<'a> Checker<'a> {
         self.expect_boolean(condition, stmt.condition.span(), "the condition of an `if`");
 
         let incoming = self.scopes.move_snapshot();
+        let incoming_flow = self.flow_state.checkpoint();
         self.preserve_block_value_result(&stmt.then_branch);
         let saved_expected = self.expected_type;
         self.expected_type = expected.filter(|ty| self.result_type_arguments(*ty).is_some());
@@ -31946,7 +32067,9 @@ impl<'a> Checker<'a> {
         self.expected_type = saved_expected;
         let then_exit = self.branch_exit(then_type.base == Base::Never);
         let then_moves = self.scopes.move_snapshot();
+        let then_flow = self.flow_state.checkpoint();
         self.scopes.restore_moves(&incoming);
+        self.flow_state.restore(incoming_flow.clone());
 
         let (else_type, else_moves) = match &stmt.else_branch {
             Some(ElseBranch::Block(b)) => {
@@ -31971,12 +32094,23 @@ impl<'a> Checker<'a> {
                     Some("add `else { ... }`, or use the `if` as a statement".into()),
                 );
                 self.scopes.join_moves(&[then_moves, incoming]);
+                self.join_flow_states(
+                    &incoming_flow,
+                    &[then_flow, incoming_flow.clone()],
+                    stmt.span,
+                );
                 return Type::UNKNOWN;
             }
         };
 
         let else_exit = self.branch_exit(else_type.base == Base::Never);
         self.join_branch_moves(&[(then_moves, then_exit), (else_moves, else_exit)]);
+        let else_flow = self.flow_state.checkpoint();
+        let flows = [
+            (then_flow, then_type.base == Base::Never),
+            (else_flow, else_type.base == Base::Never),
+        ];
+        self.join_value_flows(&incoming_flow, flows, stmt.span);
 
         match then_type.unify(else_type) {
             Some(ty) => {
@@ -32070,14 +32204,23 @@ impl<'a> Checker<'a> {
         );
 
         let incoming = self.scopes.move_snapshot();
+        let incoming_flow = self.flow_state.checkpoint();
         self.preserve_result_exprs.insert(expr.when_true.span());
         self.preserve_result_exprs.insert(expr.when_false.span());
         let when_true = self.check_expr(&expr.when_true);
         let true_moves = self.scopes.move_snapshot();
+        let true_flow = self.flow_state.checkpoint();
         self.scopes.restore_moves(&incoming);
+        self.flow_state.restore(incoming_flow.clone());
         let when_false = self.check_expr(&expr.when_false);
         let false_moves = self.scopes.move_snapshot();
         self.scopes.join_moves(&[true_moves, false_moves]);
+        let false_flow = self.flow_state.checkpoint();
+        let flows = [
+            (true_flow, when_true.base == Base::Never),
+            (false_flow, when_false.base == Base::Never),
+        ];
+        self.join_value_flows(&incoming_flow, flows, expr.op_span);
 
         if let Some(shared) = self.shared_closure_type(when_true, when_false) {
             return shared;
@@ -32117,6 +32260,11 @@ impl<'a> Checker<'a> {
         let Some(ty) = self.require_writable(name) else {
             return Type::UNKNOWN;
         };
+        if let Some(resolved) = self.scopes.resolve(&name.name)
+            && !resolved.binding.initialized
+        {
+            self.read_without_value(name, resolved.binding.span);
+        }
 
         if !ty.is_unknown() && !matches!(ty.base, Base::Int(_) | Base::Float(_)) {
             let found = self.name(ty);
@@ -32273,14 +32421,19 @@ impl<'a> Checker<'a> {
     }
 
     fn check_grouped_match(&mut self, expr: &MatchExpr, _as_value: bool) -> Type {
+        let incoming_values = self.scopes.move_snapshot();
         let mut acquired: Vec<(Type, Type)> = Vec::new();
         let mut error_type = Type::UNKNOWN;
         let mut first_error = true;
 
+        // The `error` branch can follow any of them, or the body, when a
+        // resource does not close.
+        let mut failed_flows = Vec::new();
         for acquisition in &expr.acquisitions {
             self.preserve_result_exprs.insert(acquisition.expr.span());
             let scrutinee = self.check_expr(&acquisition.expr);
             self.check_resource_match_scrutinee(&acquisition.binding, scrutinee);
+            failed_flows.push(self.flow_state.checkpoint());
 
             if let Type {
                 nullable: false,
@@ -32328,16 +32481,28 @@ impl<'a> Checker<'a> {
             });
         }
 
-        if let Some(body) = &expr.body {
-            match body.as_ref() {
-                ArmBody::Expr(e) => {
-                    self.check_expr(e);
-                }
-                ArmBody::Block(b) => {
-                    self.check_block(b);
-                }
+        let incoming_flow = self.flow_state.checkpoint();
+        self.tries.push(loop_flow::TryFrame::new(&self.flow_state));
+        let body_returns = match expr.body.as_deref() {
+            Some(ArmBody::Expr(e)) => self.check_expr(e).base == Base::Never,
+            Some(ArmBody::Block(b)) => self.check_block(b),
+            None => false,
+        };
+        let body_exit = self.branch_exit(body_returns);
+        let body_moves = self.scopes.move_snapshot();
+        self.scopes.restore_values(&incoming_values);
+        let body_flow = self.flow_state.checkpoint();
+        let ran = self.tries.pop().expect("the frame pushed above");
+        failed_flows.push(body_flow.clone());
+        for state in &mut failed_flows {
+            state.set_dead(false);
+            for path in ran.broken() {
+                state.invalidate(path);
+                state.record_write(path.clone(), None);
             }
         }
+        self.join_flow_states(&incoming_flow, &failed_flows, expr.span);
+        let mut error_returns = false;
 
         if let Some(error) = &expr.error {
             // This branch binds its pattern without testing it.
@@ -32361,15 +32526,17 @@ impl<'a> Checker<'a> {
             for binding in bindings {
                 self.declare_local(binding);
             }
-            match &error.body {
-                ArmBody::Expr(e) => {
-                    self.check_expr(e);
-                }
-                ArmBody::Block(b) => {
-                    self.check_block(b);
-                }
-            }
+            error_returns = match &error.body {
+                ArmBody::Expr(e) => self.check_expr(e).base == Base::Never,
+                ArmBody::Block(b) => self.check_block(b),
+            };
         }
+        let error_exit = self.branch_exit(error_returns);
+        let error_moves = self.scopes.move_snapshot();
+        self.join_branch_moves(&[(body_moves, body_exit), (error_moves, error_exit)]);
+        let error_flow = self.flow_state.checkpoint();
+        let flows = [(body_flow, body_returns), (error_flow, error_returns)];
+        self.join_value_flows(&incoming_flow, flows, expr.span);
 
         self.scopes.pop();
 
@@ -32393,10 +32560,6 @@ impl<'a> Checker<'a> {
         let scrutinee_path = self.flow_path_for_expr(&expr.scrutinee);
         let incoming_moves = self.scopes.move_snapshot();
         let mut arm_moves = Vec::with_capacity(expr.arms.len() + 1);
-        // If exhaustiveness is not proven below, the unmatched path retains
-        // the incoming state. Including it unconditionally is conservative
-        // and also handles unknown/open scrutinee types safely.
-        arm_moves.push((incoming_moves.clone(), loop_flow::Exit::Falls));
 
         if let Some(with_binding) = &expr.with_binding {
             self.check_resource_match_scrutinee(with_binding, scrutinee);
@@ -32576,8 +32739,6 @@ impl<'a> Checker<'a> {
             arm_types.push((ty, arm.body.span()));
         }
 
-        self.join_branch_moves(&arm_moves);
-
         let exhaustive = if tuple_shaped {
             let exhaustive = self.check_tuple_match(expr, scrutinee);
             if exhaustive {
@@ -32590,9 +32751,13 @@ impl<'a> Checker<'a> {
                     .finite_match_cases(scrutinee)
                     .is_some_and(|cases| cases.iter().all(|(key, _)| covered.contains(key)))
         };
+        // If exhaustiveness is not proven, the unmatched path retains the
+        // incoming state.
         if !exhaustive {
             arm_flows.push(incoming_flow.clone());
+            arm_moves.push((incoming_moves, loop_flow::Exit::Falls));
         }
+        self.join_branch_moves(&arm_moves);
         if exhaustive && every_arm_returns {
             self.returning_matches.insert(expr.span);
         }
@@ -34097,6 +34262,13 @@ impl<'a> Checker<'a> {
         // object-field lookup, preserving the declaration's actual type.
         if let Some(qualified) = self.imported_module_member(expr) {
             return self.check_path(&qualified);
+        }
+        if self.in_constructor
+            && matches!(&*expr.object, Expr::This(_))
+            && let Some(field) = self.scopes.resolve(&field_name(&expr.name.name))
+            && !field.binding.initialized
+        {
+            self.read_without_value(&expr.name, field.binding.span);
         }
 
         if let Expr::Path(base) = &*expr.object
@@ -41922,7 +42094,12 @@ impl<'a> Checker<'a> {
             .is_some_and(|argument| argument.span.end <= expr.callee.span().start)
             .then(|| (expr.span, expr.callee.span()));
         let enclosing = std::mem::replace(&mut self.piped_call, piped);
+        // The arguments of `a?.b(...)` may not run.
+        let skipped = is_reached_safely(&expr.callee).then(|| self.before_skippable());
         let ty = self.check_written_call(expr, expected);
+        if let Some(skipped) = skipped {
+            self.join_skipped_flow(skipped, expr.span);
+        }
         self.piped_call = enclosing;
         // A call rejected before it reached its receiver leaves nothing behind.
         if let Expr::Field(field) = &*expr.callee {
