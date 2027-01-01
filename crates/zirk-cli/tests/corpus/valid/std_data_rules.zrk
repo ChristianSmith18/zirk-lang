@@ -131,9 +131,10 @@ try {
 } catch ValidationError(error) { show(error); }
 
 try {
+    inmut none: Map<String, Int32> = Map();
     _ = Lists(
         few: [1, 2, 3], unique: ["a", "a"], contains: [1], each: ["ab", "C"], skus: ["SKU-1", "x"],
-        map: Map()
+        map: none
     );
 } catch ValidationError(error) { show(error); }
 
@@ -152,7 +153,8 @@ try {
     person.tags.add("c");
     person.tags.add("d");
     for issue in validate.check(person) { stdout.println(issue.path, issue.message); }
-    person.city.name = "x";
+    mut city = person.city;
+    city.name = "x";
 } catch ValidationError(error) { show(error); }
 
 try {

@@ -1,0 +1,19 @@
+{"id":7,"name":"Ana","email":"ana@example.com","birth_year":1990,"slug":"a-b","code":"X","addresses":[{"city_name":"Lima"}],"shown_as":"Ana <ana@example.com>"}
+User(id: 7, name: Ana, email: ana@example.com, year: 1990, cache: internal, slug: a-b, code: X, addresses: [Address(city: Lima)])
+{"id":7,"name":"Ana","email":"ana@example.com","birth_year":null,"slug":null,"code":"none","addresses":[],"shown_as":"Ana <ana@example.com>"}
+User(id: 7, name: Ana, email: ana@example.com, year: <Null>, cache: internal, slug: <Null>, code: none, addresses: [])
+name [Length] must have a length between 2 and 40
+email [Email] write a valid email
+password [Length] must have a length of at least 5
+birth_year [Min] must be at least 1900
+addresses[1].city_name [Length] must have a length of at least 3
+ [Json] JSON value does not match the declared `User` fields
+ [Json] JSON document is invalid or exceeds conversion limits
+2 3
+{x: 1, y: 0}
+[1].z [Strict] is not a field of this object
+[1].w [Strict] is not a field of this object
+{"first":"Ana","kind":"promoted"} Promoted(name: Ana, kind: promoted)
+Login(user: ana) Login(user: ana) <object> 3
+{"user":"ana"}
+[Login(user: ana)] 6

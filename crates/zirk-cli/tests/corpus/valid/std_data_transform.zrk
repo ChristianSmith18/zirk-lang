@@ -1,5 +1,5 @@
 import { stdout } from std.io;
-import { JSON } from std.json;
+import { JSON, JsonConversionError } from std.json;
 import { transform, validate } from std.data;
 import { Email, Length, Min, ValidationError } from std.data::validate;
 import {
@@ -113,5 +113,5 @@ try {
 inmut login = Login(user: "ana", password: "secret");
 inmut opened: Object = login;
 stdout.println(login, login.to_string(), opened, login.tries());
-stdout.println(JSON.stringify(opened));
+try { stdout.println(JSON.stringify(opened)); } catch JsonConversionError(error) { stdout.println(error.message()); }
 stdout.println([login], login.password.length);

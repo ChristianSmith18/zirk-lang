@@ -66,7 +66,7 @@ share class ValidationIssue {
             mut index: UInt64 = 0;
             while index < fields.length {
                 if fields[index] == field {
-                    inmut rest: String = issue.path.slice(field.length, issue.path.length);
+                    inmut rest: String = issue.path.substring(field.length, issue.path.length);
                     issues[at] = ValidationIssue(names[index] + rest, issue.rule, issue.message);
                 }
                 index += 1;

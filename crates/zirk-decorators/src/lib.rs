@@ -1569,6 +1569,15 @@ fn synthesize_decorator_callable(
     for parameter in &mut parameters {
         parameter.decorators.clear();
     }
+    // A function ends with its list of values, and a decorator may have more
+    // parameters after it: `@OneOf(1, 2, message: "...")`.
+    let values_before_the_end = variadic_before_the_end(&declaration.parameters);
+    if let Some(index) = values_before_the_end
+        && application_group.is_none()
+    {
+        let values = parameters.remove(index);
+        parameters.push(values);
+    }
     let target_parameter_name = "$zirk.decorator.target_value";
     if let Some((_, application_class)) = &group_types {
         let mut list_type = TypeRef::new("List", target.span);
@@ -1845,8 +1854,10 @@ fn synthesize_decorator_callable(
             target_parameter_name,
             call_span,
         )))];
-        call_arguments.extend(application.arguments.iter().map(|argument| {
-            Arg {
+        let given = application
+            .arguments
+            .iter()
+            .map(|argument| Arg {
                 name: argument
                     .name
                     .as_ref()
@@ -1854,8 +1865,12 @@ fn synthesize_decorator_callable(
                 value: argument.expression.clone(),
                 is_spread: argument.is_spread,
                 span: argument.span,
-            }
-        }));
+            })
+            .collect::<Vec<_>>();
+        call_arguments.extend(match values_before_the_end {
+            Some(index) => with_values_last(&declaration.parameters, index, given),
+            None => given,
+        });
         let call = Expr::Call(CallExpr {
             callee: Box::new(Expr::Path(Ident::new(body_entry, target.span))),
             type_args: Vec::new(),
@@ -2290,6 +2305,13 @@ fn rewrite_compile_time_diagnostics(
                                         4 => "Boolean",
                                         _ => "Dynamic",
                                     }
+                                } else if operation == "builder.validate_with" && index == 3 {
+                                    "Boolean"
+                                } else if matches!(
+                                    operation.as_str(),
+                                    "builder.validate_with" | "builder.data_option"
+                                ) {
+                                    "String"
                                 } else if is_diagnostic
                                     || (operation == "builder.add_descriptor" && index == 0)
                                     || (operation == "builder.add_registry_entry" && index == 0)
@@ -2604,6 +2626,51 @@ fn rewrite_compile_time_diagnostics(
     let mut intrinsics = Vec::new();
     visit_block(block, target_binding, payload_binding, &mut intrinsics)?;
     Ok(intrinsics)
+}
+
+/// Where the list of values of a decorator is, when other parameters follow.
+fn variadic_before_the_end(parameters: &[Param]) -> Option<usize> {
+    parameters
+        .iter()
+        .position(|parameter| parameter.variadic)
+        .filter(|index| index + 1 < parameters.len())
+}
+
+/// The arguments of an application in the order of its function, where the
+/// list of values that is at `values` comes last. The parameters after the
+/// list are only given by name, so the others take their default.
+fn with_values_last(parameters: &[Param], values: usize, given: Vec<Arg>) -> Vec<Arg> {
+    let mut fixed: Vec<Option<Arg>> = parameters.iter().map(|_| None).collect();
+    let mut listed = Vec::new();
+    let mut next = 0;
+    for mut argument in given {
+        let index = match argument.name.take() {
+            Some(name) => parameters
+                .iter()
+                .position(|parameter| parameter.name.name == name.name)
+                .unwrap_or(values),
+            None if argument.is_spread => values,
+            None => {
+                let index = next.min(values);
+                next += 1;
+                index
+            }
+        };
+        if index == values {
+            listed.push(argument);
+        } else {
+            fixed[index] = Some(argument);
+        }
+    }
+    parameters
+        .iter()
+        .zip(fixed)
+        .filter(|(parameter, _)| !parameter.variadic)
+        .filter_map(|(parameter, argument)| {
+            argument.or_else(|| parameter.default.clone().map(Arg::positional))
+        })
+        .chain(listed)
+        .collect()
 }
 
 fn decorator_target_metadata_classes(name: &str, span: Span) -> Vec<ClassDecl> {
