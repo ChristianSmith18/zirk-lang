@@ -925,9 +925,6 @@ fn invalid_constructs_from_other_phases_say_which() {
         // `parallel` is implemented as of `parallel-cpu-regions`; `thread`
         // stays deferred to its own Phase 5 sub-step.
         ("fn main(): Void { thread { } }", "thread", "Phase 5"),
-        // Generators belong to the functional style, not to the objects of
-        // Phase 3 they used to be filed under.
-        ("fn gen numbers(): Int32 { }", "gen", "Phase 7b"),
         // `default` labels the catch-all arm of a `try`.
         ("fn main(): Void { default { } }", "default", "Phase 4"),
     ] {
@@ -945,6 +942,23 @@ fn invalid_constructs_from_other_phases_say_which() {
             "the diagnostic must say `{phase}` for `{text}`:\n{output}"
         );
     }
+}
+
+#[test]
+fn a_generator_is_a_function_whose_body_yields() {
+    let program =
+        program("fn gen numbers(): Int32 { yield 1 + 2; }\nfn plain(): Int32 { return 1; }");
+    assert!(program.functions[0].is_generator);
+    assert!(matches!(
+        program.functions[0].body.statements[..],
+        [Stmt::Yield(_)]
+    ));
+    assert!(!program.functions[1].is_generator);
+}
+
+#[test]
+fn a_yield_needs_a_value() {
+    assert!(errors("fn gen numbers(): Int32 { yield; }").contains("yield"));
 }
 
 #[test]

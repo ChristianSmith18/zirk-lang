@@ -2433,8 +2433,13 @@ impl<'a> Parser<'a> {
     fn parse_fn(&mut self, shared: bool, is_unsafe: bool, is_const: bool) -> Option<FnDecl> {
         let start = self.peek_span();
         self.eat_keyword(Keyword::Fn);
+        let is_generator = self.eat_keyword(Keyword::Gen);
 
-        let name = self.expect_identifier("after `fn`")?;
+        let name = self.expect_identifier(if is_generator {
+            "after `fn gen`"
+        } else {
+            "after `fn`"
+        })?;
         let type_params = self.parse_type_params();
 
         self.expect(&TokenKind::LParen, "after the function name");
@@ -2458,6 +2463,7 @@ impl<'a> Parser<'a> {
             shared,
             is_unsafe,
             is_const,
+            is_generator,
             span,
         })
     }
@@ -3910,6 +3916,9 @@ impl<'a> Parser<'a> {
         if self.check_keyword(Keyword::Return) {
             return self.parse_return();
         }
+        if self.check_keyword(Keyword::Yield) {
+            return self.parse_yield();
+        }
         if self.check_keyword(Keyword::Throw) {
             return self.parse_throw();
         }
@@ -4432,6 +4441,19 @@ impl<'a> Parser<'a> {
         let end = self.end_of_statement();
 
         Some(Stmt::Return(ReturnStmt {
+            value,
+            span: start.to(end),
+        }))
+    }
+
+    /// `yield expr;`. Whether it is inside a `fn gen` is the checker's
+    /// question, as it is for `break` outside a loop.
+    fn parse_yield(&mut self) -> Option<Stmt> {
+        let start = self.peek_span();
+        self.eat_keyword(Keyword::Yield);
+        let value = self.parse_expr()?;
+        let end = self.end_of_statement();
+        Some(Stmt::Yield(YieldStmt {
             value,
             span: start.to(end),
         }))

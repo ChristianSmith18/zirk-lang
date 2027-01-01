@@ -120,6 +120,10 @@ impl FlowState {
         });
     }
 
+    pub(crate) fn clear_projections(&mut self) {
+        self.refined.retain(|path, _| !path.is_projection());
+    }
+
     pub(crate) fn clear_refinements(&mut self) {
         self.refined.clear();
     }

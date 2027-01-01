@@ -64,6 +64,7 @@ impl<'a> Scan<'a> {
             equality_functions: _,
             render_functions: _,
             native_raisers: _,
+            generators: _,
             // It only says which functions are there.
             called_from_outside: _,
             // Rejected before code is generated.

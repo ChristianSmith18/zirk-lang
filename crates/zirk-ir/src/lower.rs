@@ -16,6 +16,7 @@ mod carry;
 mod compound;
 #[path = "lower_equality.rs"]
 mod equality;
+mod generators;
 mod instantiate;
 mod routes;
 mod temporal_library;
@@ -37,6 +38,8 @@ use zirk_sema::{
 
 /// The runtime consent check emitted before a package's native call.
 const NATIVE_CALL_CHECK: &str = "zirk_rt_native_call_check";
+
+pub use generators::Generators;
 
 /// Where a class keeps the members of an abstract class it adopts, or of
 /// itself when it is the abstract one.
@@ -101,16 +104,27 @@ pub fn lower(program: &ast::Program, checked: &CheckedProgram) -> Module {
         .functions
         .iter()
         .any(|function| function.name.name == ast::GENERATED_ENTRYPOINT);
-    lower_reporting(program, checked, has_entry)
+    lower_reporting(program, checked, has_entry, false)
+}
+
+/// Lowers a package to be linked with programs it does not know, which may
+/// hand it generators.
+pub fn lower_package(program: &ast::Program, checked: &CheckedProgram) -> Module {
+    lower_reporting(program, checked, false, true)
 }
 
 /// Like [`lower`], with [`crate::UNCAUGHT_REPORT`] for a host that enters the
 /// module at a function of its own, as the browser does at `main`.
 pub fn lower_for_host(program: &ast::Program, checked: &CheckedProgram) -> Module {
-    lower_reporting(program, checked, true)
+    lower_reporting(program, checked, true, false)
 }
 
-fn lower_reporting(program: &ast::Program, checked: &CheckedProgram, report: bool) -> Module {
+fn lower_reporting(
+    program: &ast::Program,
+    checked: &CheckedProgram,
+    report: bool,
+    library: bool,
+) -> Module {
     // Specialization comes first (roadmap task 11.1, D5): one concrete copy
     // of a generic class per combination of type arguments the program
     // actually uses (`checked.generic_instances`, deduplicated by the
@@ -162,6 +176,15 @@ fn lower_reporting(program: &ast::Program, checked: &CheckedProgram, report: boo
     // instantiation. Materialize those layouts under each monomorphization
     // before the IR enum/class tables are frozen below.
     for (declaration, substitution) in &generic_function_specializations {
+        if declaration.is_generator
+            && let Some(iteration) = (checked.functions.values())
+                .find(|signature| {
+                    signature.span == declaration.name.span && !signature.type_params.is_empty()
+                })
+                .and_then(|signature| generators::iteration_of(&checked, signature.returns))
+        {
+            materialize_specialized_type(&mut checked, iteration, substitution);
+        }
         let types = types_of_body(&checked, declaration.span, Some(&declaration.body));
         for ty in types {
             materialize_specialized_type(&mut checked, ty, substitution);
@@ -444,9 +467,14 @@ fn lower_reporting(program: &ast::Program, checked: &CheckedProgram, report: boo
                             .iter()
                             .filter(|required| !required.is_static)
                             .map(|required| {
-                                let supplied = class
-                                    .method(&required.name)
-                                    .expect("the checker verified conformance");
+                                let Some(supplied) = class.method(&required.name) else {
+                                    assert_eq!(
+                                        required.name,
+                                        zirk_sema::CLOSE_ITERATOR,
+                                        "the checker verified conformance"
+                                    );
+                                    return generators::NOTHING_TO_CLOSE.to_string();
+                                };
                                 if !required.type_params.is_empty() {
                                     UNREACHABLE_ABSTRACT_METHOD.to_string()
                                 } else {
@@ -2904,6 +2932,21 @@ fn lower_reporting(program: &ast::Program, checked: &CheckedProgram, report: boo
         gc_roots: Vec::new(),
     });
 
+    module.generators.present = library || generators::has_generators(program);
+    if module
+        .objects
+        .iter()
+        .flat_map(|object| &object.contracts)
+        .any(|table| {
+            table
+                .methods
+                .iter()
+                .any(|m| m == generators::NOTHING_TO_CLOSE)
+        })
+    {
+        module.functions.push(generators::nothing_to_close());
+    }
+
     // Default values are written in the declaration but evaluated at the call
     // site, so the lowering needs the declarations while lowering the calls.
     let mut declarations: HashMap<&str, &ast::FnDecl> = program
@@ -3224,6 +3267,7 @@ fn lower_reporting(program: &ast::Program, checked: &CheckedProgram, report: boo
     }
 
     carry::carry_values_across_blocks(&mut module);
+    generators::split_at_yields(&mut module);
     insert_safepoint_polls(&mut module);
     module
 }
@@ -6755,6 +6799,8 @@ struct FunctionLowering<'a> {
     /// The `cores` of the innermost `parallel` block of this function, for the
     /// pipelines in it: a budget kind and the slots of its two operands.
     region_cores: Option<(u8, SlotId, SlotId)>,
+    /// Set while the body of a `fn gen` is lowered.
+    generator: Option<generators::OpenGenerator>,
 }
 
 /// A branch body handed to [`FunctionLowering::lift_branch_body`]: a `spawn`
@@ -6784,6 +6830,9 @@ struct TryFrame {
     /// The frame is a `concurrent` block, or the entry file's own scope, and
     /// this slot holds its id: it closes on every way out of it.
     closes: Option<SlotId>,
+    /// The frame is a loop over an iterator that may have something to finish
+    /// when it is left before its end.
+    leaves_iterator: Option<LeftIterator>,
     /// Push order relative to `unsafe_stack` frames (`FunctionLowering::next_scope_seq`,
     /// `fase-4e-unsafe-journal` design D2) — see
     /// `FunctionLowering::lower_pending_exception_dispatch`.
@@ -6824,6 +6873,16 @@ struct CatchFrame {
     name: String,
 }
 
+/// How a loop over an iterator is left before its end.
+#[derive(Clone, Copy)]
+struct LeftIterator {
+    iterator: SlotId,
+    /// Where anything thrown in the loop goes, kept in `thrown`: one place
+    /// closes the iterator and throws it again.
+    landing: BlockId,
+    thrown: SlotId,
+}
+
 /// The two blocks a loop exposes to the jumps inside it.
 #[derive(Clone, Copy)]
 struct LoopTargets {
@@ -6834,6 +6893,8 @@ struct LoopTargets {
     /// the loop, never ones enclosing it, so only `try_stack[try_depth..]`
     /// runs its `finally` on the way out (`Self::lower_break`/`lower_continue`).
     try_depth: usize,
+    /// The same for `break`, which also leaves the iterator of the loop.
+    break_try_depth: usize,
     /// How many `unsafe` frames were active when this loop started — so
     /// `break`/`continue` can roll back the journals of `unsafe` blocks they
     /// are leaving, the same way exceptions already do
@@ -7219,6 +7280,7 @@ impl<'a> FunctionLowering<'a> {
             scope_stack: Vec::new(),
             parallel_depth: 0,
             region_cores: None,
+            generator: None,
         }
     }
 
@@ -9513,6 +9575,18 @@ impl<'a> FunctionLowering<'a> {
     // --- Function ---------------------------------------------------------
 
     fn run(mut self, function: &ast::FnDecl) -> (Function, Vec<Function>) {
+        if function.is_generator {
+            let signature = (self.checked.functions)
+                .get(&function.name.name)
+                .expect("the checker records every declared function");
+            let params = (signature.params.iter().zip(&function.params))
+                .map(|(info, param)| {
+                    let ty = self.ir_parameter_type(info.ty, info.variadic);
+                    (param.name.name.clone(), ty, param.name.span)
+                })
+                .collect();
+            return self.run_generator(function, signature.returns, params);
+        }
         // Read off `checked.functions`, not re-derived from the written
         // annotation (`Self::ir_type_from_ref`): when the declared return
         // type is a capturing `Fn(...) => R`, the checker narrows the
@@ -10482,6 +10556,7 @@ impl<'a> FunctionLowering<'a> {
             ast::Stmt::Break(s) => self.lower_break(s),
             ast::Stmt::Continue(s) => self.lower_continue(s),
             ast::Stmt::Return(s) => self.lower_return(s),
+            ast::Stmt::Yield(s) => self.lower_yield(s),
             // `null` alone has no type of its own, and does nothing.
             ast::Stmt::Expr(s) if matches!(s.expr, ast::Expr::Null(_)) => {}
             ast::Stmt::Expr(s) => {
@@ -11373,6 +11448,7 @@ impl<'a> FunctionLowering<'a> {
             break_to: continue_block,
             continue_to: step_block,
             try_depth: self.try_stack.len(),
+            break_try_depth: self.try_stack.len(),
             unsafe_depth: self.unsafe_stack.len(),
             watch_scope_depth: self.watch_scopes.len(),
         });
@@ -11860,6 +11936,7 @@ impl<'a> FunctionLowering<'a> {
             break_to: continue_block,
             continue_to: step_block,
             try_depth: self.try_stack.len(),
+            break_try_depth: self.try_stack.len(),
             unsafe_depth: self.unsafe_stack.len(),
             watch_scope_depth: self.watch_scopes.len(),
         });
@@ -12323,6 +12400,7 @@ impl<'a> FunctionLowering<'a> {
             break_to: continue_block,
             continue_to: step_block,
             try_depth: self.try_stack.len(),
+            break_try_depth: self.try_stack.len(),
             unsafe_depth: self.unsafe_stack.len(),
             watch_scope_depth: self.watch_scopes.len(),
         });
@@ -12596,6 +12674,7 @@ impl<'a> FunctionLowering<'a> {
             break_to: continue_block,
             continue_to: step_block,
             try_depth: self.try_stack.len(),
+            break_try_depth: self.try_stack.len(),
             unsafe_depth: self.unsafe_stack.len(),
             watch_scope_depth: self.watch_scopes.len(),
         });
@@ -12719,6 +12798,7 @@ impl<'a> FunctionLowering<'a> {
             break_to: continue_block,
             continue_to: step_block,
             try_depth: self.try_stack.len(),
+            break_try_depth: self.try_stack.len(),
             unsafe_depth: self.unsafe_stack.len(),
             watch_scope_depth: self.watch_scopes.len(),
         });
@@ -12823,8 +12903,42 @@ impl<'a> FunctionLowering<'a> {
             let iterator = self.lower_throws_check(iterator, iterator_ty, stmt.span);
             (iterator, iterator_ty)
         };
+        // Another contract that is an iterator too, as `Generator<T>` is.
+        let advanced = IrType::Contract(iterator_contract);
+        let (iterator, iterator_ty) =
+            if matches!(iterator_ty, IrType::Contract(_)) && iterator_ty != advanced {
+                let iterator = self.emit(InstKind::Retype(iterator), advanced, stmt.span);
+                (iterator, advanced)
+            } else {
+                (iterator, iterator_ty)
+            };
         let iterator_slot = self.declare_slot("<iterator>", iterator_ty, stmt.span);
         self.emit_effect(InstKind::Store(iterator_slot, iterator), stmt.span);
+
+        // `break`, a `return` and anything thrown, by `next()` too, leave the
+        // iterator where it is. The end of the loop finds it finished.
+        let outside = self.try_stack.len();
+        let left = self.may_have_to_close(iterator_ty).then(|| {
+            let thrown = IrType::Object(self.throwable_object_id());
+            LeftIterator {
+                iterator: iterator_slot,
+                landing: self.new_block(),
+                thrown: self.declare_slot("<thrown>", thrown, stmt.span),
+            }
+        });
+        if left.is_some() {
+            let pushed_at = self.new_scope_seq();
+            self.try_stack.push(TryFrame {
+                catches: Vec::new(),
+                finally: None,
+                names: self.scopes.clone(),
+                watch_scope_depth: self.watch_scopes.len(),
+                releases_shutdown: false,
+                closes: None,
+                leaves_iterator: left,
+                pushed_at,
+            });
+        }
 
         self.scopes.push(HashMap::new());
         let binding = self.declare_slot(&stmt.binding.name, element_ty, stmt.binding.span);
@@ -12898,6 +13012,7 @@ impl<'a> FunctionLowering<'a> {
                 watch_scope_depth: self.watch_scopes.len(),
                 releases_shutdown: true,
                 closes: None,
+                leaves_iterator: None,
                 pushed_at,
             });
         }
@@ -12905,6 +13020,11 @@ impl<'a> FunctionLowering<'a> {
             break_to: continue_block,
             continue_to: header,
             try_depth: self.try_stack.len(),
+            break_try_depth: if left.is_some() {
+                outside
+            } else {
+                self.try_stack.len()
+            },
             unsafe_depth: self.unsafe_stack.len(),
             watch_scope_depth: self.watch_scopes.len(),
         });
@@ -12924,6 +13044,16 @@ impl<'a> FunctionLowering<'a> {
         self.terminate(Terminator::Jump(header));
 
         self.loops.pop();
+
+        if let Some(left) = left {
+            self.try_stack.pop();
+            self.current = left.landing;
+            self.close_iterator(left.iterator, stmt.span);
+            let ty = self.slot_type(left.thrown);
+            let thrown = self.emit(InstKind::Load(left.thrown), ty, stmt.span);
+            self.emit_effect(InstKind::Throw(thrown), stmt.span);
+            self.lower_pending_exception_dispatch(stmt.span);
+        }
 
         self.current = continue_block;
         if observes_shutdown {
@@ -12963,7 +13093,11 @@ impl<'a> FunctionLowering<'a> {
             .expect("a verified program only breaks inside a loop");
         let target = loop_target.break_to;
         self.close_watch_scopes_from(loop_target.watch_scope_depth, _stmt.span);
-        self.run_exit_cleanup(loop_target.try_depth, loop_target.unsafe_depth, _stmt.span);
+        self.run_exit_cleanup(
+            loop_target.break_try_depth,
+            loop_target.unsafe_depth,
+            _stmt.span,
+        );
         self.terminate(Terminator::Jump(target));
 
         // Statements after a `break` are unreachable, but the block they would
@@ -13012,6 +13146,9 @@ impl<'a> FunctionLowering<'a> {
             holder.filter(|(_, ty)| self.global_subscription_object_id(*ty).is_some());
         self.close_watch_scopes_from_except(0, returning_watch, stmt.span);
         self.run_exit_cleanup(0, 0, stmt.span);
+        if self.end_generator(stmt.span) {
+            return;
+        }
         let value = holder.map(|(slot, ty)| self.emit(InstKind::Load(slot), ty, stmt.span));
         self.terminate(Terminator::Return(value));
     }
@@ -13027,6 +13164,7 @@ impl<'a> FunctionLowering<'a> {
             watch_scope_depth: self.watch_scopes.len(),
             releases_shutdown: false,
             closes: Some(slot),
+            leaves_iterator: None,
             pushed_at,
         });
     }
@@ -13116,6 +13254,9 @@ impl<'a> FunctionLowering<'a> {
                     self.lower_frame_finally(frame);
                     if let Some(slot) = frame.closes {
                         self.close_scope_on_exit(slot, span);
+                    }
+                    if let Some(left) = frame.leaves_iterator {
+                        self.close_iterator(left.iterator, span);
                     }
                 }
                 Scope::Unsafe(frame) => {
@@ -23319,6 +23460,7 @@ impl<'a> FunctionLowering<'a> {
                     watch_scope_depth: self.watch_scopes.len(),
                     releases_shutdown: false,
                     closes: None,
+                    leaves_iterator: None,
                     pushed_at,
                 });
             }
@@ -24186,6 +24328,7 @@ impl<'a> FunctionLowering<'a> {
             watch_scope_depth: self.watch_scopes.len(),
             releases_shutdown: false,
             closes: None,
+            leaves_iterator: None,
             pushed_at,
         });
 
@@ -26715,6 +26858,15 @@ impl<'a> FunctionLowering<'a> {
 
             match &scopes[index] {
                 Scope::Try(frame) => {
+                    if let Some(left) = frame.leaves_iterator {
+                        let exception = self.emit(InstKind::Load(holder), throwable_ty, span);
+                        self.emit_effect(InstKind::Store(left.thrown, exception), span);
+                        self.close_watch_scopes_from(frame.watch_scope_depth, span);
+                        self.terminate(Terminator::Jump(left.landing));
+                        self.try_stack = full_try_stack;
+                        self.unsafe_stack = full_unsafe_stack;
+                        return;
+                    }
                     for catch in &frame.catches {
                         let exception = self.emit(InstKind::Load(holder), throwable_ty, span);
                         let matches = self.emit(
@@ -27508,6 +27660,7 @@ impl<'a> FunctionLowering<'a> {
     ) -> bool {
         match stmt {
             ast::Stmt::Return(_)
+            | ast::Stmt::Yield(_)
             | ast::Stmt::Break(_)
             | ast::Stmt::Continue(_)
             | ast::Stmt::Throw(_) => true,
@@ -27925,6 +28078,7 @@ impl<'a> FunctionLowering<'a> {
             watch_scope_depth: self.watch_scopes.len(),
             releases_shutdown: false,
             closes: None,
+            leaves_iterator: None,
             pushed_at,
         });
         self.lower_block(&stmt.body);

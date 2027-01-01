@@ -50,7 +50,8 @@ pub use ir::{
 };
 pub use layout::{RuntimeLayoutField, RuntimeLayoutKind, RuntimeTypeLayout};
 pub use lower::{
-    constructor_symbol, contract_method_symbol, gc_roots, lower, lower_for_host, method_symbol,
+    constructor_symbol, contract_method_symbol, gc_roots, lower, lower_for_host, lower_package,
+    method_symbol,
 };
 pub use stack_strings::stack_strings;
 pub use unions::{

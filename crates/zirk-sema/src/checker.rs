@@ -34,6 +34,7 @@ mod erasure;
 mod explicit_type_args;
 mod failure_text;
 mod field_throws;
+mod generators;
 mod lambda_context;
 mod loop_flow;
 mod native_memory;
@@ -52,6 +53,10 @@ use zirk_ast::*;
 use zirk_diagnostics::{Code, Diagnostic, DiagnosticSink, FileId, Places, SourceMap, Span};
 use zirk_runtime_core::collections::{CollectionHashEq, CollectionTextKind};
 use zirk_runtime_core::permission_grant::APPLICATION_REQUESTER;
+
+/// The method of `Iterator<T>` that finishes an iterator left before its end.
+/// No program names it: a class that does not declare it does nothing there.
+pub const CLOSE_ITERATOR: &str = "__zirk_close";
 
 /// The permission requester of each source file (see
 /// [`CheckedProgram::source_packages`]).
@@ -3901,6 +3906,11 @@ struct Checker<'a> {
     /// 4e). Zero means a pointer operation or an extern call has nothing
     /// justifying it. Mirrors `loop_depth` exactly.
     unsafe_depth: u32,
+    /// How many `finally` blocks of the function enclose the statement.
+    finally_depth: u32,
+    /// The type of each `yield` of the function being checked, when it is a
+    /// `fn gen`.
+    generator: Option<Type>,
     /// How many `commit {}` boundaries enclose the statement being checked
     /// (design D3, roadmap Phase 4e). Zero means an extern call is still
     /// missing its irreversible-effect boundary even inside `unsafe`.
@@ -4506,6 +4516,7 @@ fn collect_statement_lambdas(statement: &Stmt, targets: &mut Vec<DecoratorTarget
                 collect_expr_lambdas(expr, targets);
             }
         }
+        Stmt::Yield(value) => collect_expr_lambdas(&value.value, targets),
         Stmt::Expr(value) => collect_expr_lambdas(&value.expr, targets),
         Stmt::Block(value) => collect_block_lambdas(value, targets),
         Stmt::Concurrent(value) => collect_block_lambdas(&value.body, targets),
@@ -4818,6 +4829,8 @@ struct NativeIteration {
     iterable: u32,
     iterator: u32,
     iteration: u32,
+    /// `Generator<T>`, what a call to a `fn gen` answers.
+    generator: u32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -5182,6 +5195,8 @@ impl<'a> Checker<'a> {
             branch_bodies: Vec::new(),
             nesting_branches: HashSet::new(),
             unsafe_depth: 0,
+            finally_depth: 0,
+            generator: None,
             commit_depth: 0,
             parallel_depth: 0,
             capture_stack: Vec::new(),
@@ -10261,7 +10276,8 @@ impl<'a> Checker<'a> {
                 "Error" | "Throwable" | "RuntimeError" | "JsonConversionError"
             ))
             || (what == "contract" && used.name == "Resource")
-            || (what == "contract" && matches!(used.name.as_str(), "Iterable" | "Iterator"))
+            || (what == "contract"
+                && matches!(used.name.as_str(), "Iterable" | "Iterator" | "Generator"))
             || (what == "enum" && used.name == "Iteration")
         {
             return;
@@ -10486,10 +10502,15 @@ impl<'a> Checker<'a> {
                 is_static: false,
             });
 
+        self.contracts[iterator as usize]
+            .methods
+            .push(generators::closing_method(CLOSE_ITERATOR, 1));
+        let generator = self.register_native_generator_contract(iterable, iterator);
         self.native_iteration = Some(NativeIteration {
             iterable,
             iterator,
             iteration,
+            generator,
         });
     }
 
@@ -11911,7 +11932,7 @@ impl<'a> Checker<'a> {
     fn is_native_contract_name(name: &str) -> bool {
         matches!(
             name,
-            "Iterable" | "Iterator" | "Resource" | "TransferableResource" | "Clone"
+            "Iterable" | "Iterator" | "Generator" | "Resource" | "TransferableResource" | "Clone"
         )
     }
 
@@ -12210,7 +12231,7 @@ impl<'a> Checker<'a> {
         };
         let native = self
             .native_iteration
-            .is_some_and(|n| contract == n.iterable || contract == n.iterator)
+            .is_some_and(|n| [n.iterable, n.iterator, n.generator].contains(&contract))
             || self.native_resource.is_some_and(|n| contract == n.resource);
         let class_params = &self.classes[class as usize].type_params;
         let directly_lowerable = args.iter().all(|arg| {
@@ -12654,6 +12675,10 @@ impl<'a> Checker<'a> {
                     self.adopt_default(class, contract, method);
                     continue;
                 }
+                // Most iterators have nothing to finish.
+                if method.name == CLOSE_ITERATOR {
+                    continue;
+                }
 
                 self.error(
                     codes::MISSING_IMPLEMENTATION,
@@ -12892,7 +12917,10 @@ impl<'a> Checker<'a> {
     /// Registers a class by name, before anything about it is resolved.
     fn register_class(&mut self, decl: &ClassDecl) {
         if Self::is_native_type_name(&decl.name.name)
-            || matches!(decl.name.name.as_str(), "Iterable" | "Iterator")
+            || matches!(
+                decl.name.name.as_str(),
+                "Iterable" | "Iterator" | "Generator"
+            )
         {
             self.error(
                 codes::DUPLICATE_DECLARATION,
@@ -16605,6 +16633,8 @@ impl<'a> Checker<'a> {
         let previous_return = self.current_return;
         let previous_this = self.this_type;
         let previous_class_body = self.current_class_body;
+        let previous_generator = std::mem::take(&mut self.generator);
+        let previous_finally = std::mem::take(&mut self.finally_depth);
         self.current_return = returns;
         self.this_type = if bind_this { Some(class_type) } else { None };
         self.current_class_body = match class_type.base {
@@ -16672,6 +16702,8 @@ impl<'a> Checker<'a> {
         self.scopes.pop();
         self.flow_state.restore(outer_flow);
         self.current_function = previous_function;
+        self.generator = previous_generator;
+        self.finally_depth = previous_finally;
         self.current_return = previous_return;
         self.this_type = previous_this;
         self.current_class_body = previous_class_body;
@@ -17316,6 +17348,11 @@ impl<'a> Checker<'a> {
             .as_ref()
             .map(|r| self.resolve_type(r))
             .unwrap_or(Type::UNKNOWN);
+        let returns = if f.is_generator {
+            self.declared_generator_return(f, returns)
+        } else {
+            returns
+        };
         let throws = self.resolve_throws_clause(&f.throws);
         let signature = Signature {
             name: f.name.name.clone(),
@@ -22773,6 +22810,16 @@ impl<'a> Checker<'a> {
             .as_ref()
             .map(|s| s.returns)
             .unwrap_or(Type::UNKNOWN);
+        // The body of a generator only ends; its values leave by `yield`.
+        let outer_generator = std::mem::take(&mut self.generator);
+        if f.is_generator {
+            self.generator = Some(
+                self.generator_element(self.current_return)
+                    .unwrap_or(Type::UNKNOWN),
+            );
+            self.current_return = Type::VOID;
+        }
+        let outer_finally = std::mem::take(&mut self.finally_depth);
         self.current_throws = signature
             .as_ref()
             .map(|s| s.throws.clone())
@@ -22869,7 +22916,8 @@ impl<'a> Checker<'a> {
         // sees the pre-narrowed signature — a known limitation of doing this
         // structurally, in one pass, without real interprocedural
         // dataflow (see `design.md`'s D14 addendum).
-        if let Some(mut updated) = self.functions.get(&f.name.name).cloned()
+        if !f.is_generator
+            && let Some(mut updated) = self.functions.get(&f.name.name).cloned()
             && updated.returns != self.current_return
         {
             updated.returns = self.current_return;
@@ -22880,6 +22928,8 @@ impl<'a> Checker<'a> {
         self.pending_throws.extend(spawned);
         self.report_uncaught_throws(f.body.span, &f.name.name);
         self.pending_throws = outer_pending;
+        self.generator = outer_generator;
+        self.finally_depth = outer_finally;
         self.in_main_scope = outer_main_scope;
         self.leave_type_params();
         self.current_function = enclosing_function;
@@ -22986,6 +23036,10 @@ impl<'a> Checker<'a> {
             Stmt::Return(s) => {
                 self.check_return(s);
                 true
+            }
+            Stmt::Yield(s) => {
+                self.check_yield(s);
+                false
             }
             // A `match` whose arms all return, and which covers every case,
             // guarantees the function returned — the same way an `if` with
@@ -23402,7 +23456,10 @@ impl<'a> Checker<'a> {
     /// produces (tasks.md 2.6).
     fn infer_return_types(&mut self, program: &Program) {
         for f in &program.functions {
-            if f.return_type.is_none() && self.functions.contains_key(&f.name.name) {
+            if f.return_type.is_none()
+                && !f.is_generator
+                && self.functions.contains_key(&f.name.name)
+            {
                 self.pending_fn_decls.insert(f.name.name.clone(), f.clone());
             }
         }
@@ -24027,6 +24084,11 @@ impl<'a> Checker<'a> {
                 }
                 Stmt::Expr(s) => {
                     if self.expr_mutates_receiver(ctx, &s.expr, aliases) {
+                        return true;
+                    }
+                }
+                Stmt::Yield(s) => {
+                    if self.expr_mutates_receiver(ctx, &s.value, aliases) {
                         return true;
                     }
                 }
@@ -27473,6 +27535,17 @@ impl<'a> Checker<'a> {
             return;
         }
 
+        if self.generator.is_some() && stmt.value.is_some() {
+            self.error(
+                codes::INVALID_GENERATOR,
+                stmt.span,
+                "a generator cannot return a value",
+                "its values leave by `yield`, and `return;` ends it",
+                Some("write `yield` before the value, then `return;`".into()),
+            );
+            return;
+        }
+
         if self.current_return == Type::VOID && stmt.value.is_some() {
             self.error(
                 codes::TYPE_MISMATCH,
@@ -27749,7 +27822,9 @@ impl<'a> Checker<'a> {
             self.flow_state.set_written(Default::default());
             self.flow_state.set_dead(after.is_dead());
             self.tries.push(loop_flow::TryFrame::new(&after));
+            self.finally_depth += 1;
             self.check_block(finally);
+            self.finally_depth -= 1;
             self.scopes.keep_moves_since(&before, &entry);
             let ran = self.tries.pop().expect("the frame pushed above");
             // Past it only the paths that did not throw go on, so what held
@@ -28420,6 +28495,7 @@ impl<'a> Checker<'a> {
         let enclosing_return = self.current_return;
         let outer_flow = self.flow_state.checkpoint();
         let enclosing_depth = self.begin_capture_scope();
+        let enclosing_generator = std::mem::take(&mut self.generator);
         // What the task throws leaves where its scope closes, not at the
         // `spawn`, so it is kept apart from what a `try` here would receive.
         let outer_pending = std::mem::take(&mut self.pending_throws);
@@ -28439,6 +28515,7 @@ impl<'a> Checker<'a> {
                 value
             }
         };
+        self.generator = enclosing_generator;
         self.branch_bodies.pop();
         self.inferred_returns = outer_inferred;
         let thrown = std::mem::replace(&mut self.pending_throws, outer_pending);
@@ -35692,6 +35769,7 @@ impl<'a> Checker<'a> {
                 self.check_recursive_reference_block(&s.body, name, nested);
             }
             Stmt::Break(_) | Stmt::Continue(_) => {}
+            Stmt::Yield(s) => self.check_recursive_reference(&s.value, name, nested),
             Stmt::Return(s) => {
                 if let Some(value) = &s.value {
                     self.check_recursive_reference(value, name, nested);
@@ -36009,6 +36087,8 @@ impl<'a> Checker<'a> {
             && params[0].ty == Type::SERVICE_CONTEXT
             && returns == Type::VOID;
 
+        let enclosing_generator = std::mem::take(&mut self.generator);
+        let enclosing_finally = std::mem::take(&mut self.finally_depth);
         let enclosing_return = self.current_return;
         // A lambda is its own function context: a `return` inside its block
         // body belongs to the lambda, not to the enclosing function — so it
@@ -36124,6 +36204,8 @@ impl<'a> Checker<'a> {
         self.catch_type = enclosing_catch_type;
         let captures = self.finish_capture_scope(enclosing_depth);
         self.flow_state.restore(outer_flow);
+        self.generator = enclosing_generator;
+        self.finally_depth = enclosing_finally;
         self.current_return = enclosing_return;
         self.inferred_returns = enclosing_inferred;
 
@@ -36209,8 +36291,12 @@ impl<'a> Checker<'a> {
     fn check_contract_call(&mut self, expr: &CallExpr, field: &FieldExpr, id: u32) -> Type {
         let contract = &self.contracts[id as usize];
         let contract_name = contract.name.clone();
-        let Some(method) = contract.method(&field.name.name).cloned() else {
-            let known: Vec<&str> = contract.methods.iter().map(|m| m.name.as_str()).collect();
+        let hidden = field.name.name == CLOSE_ITERATOR && !self.is_pipeline_source(expr.span);
+        let Some(method) = (contract.method(&field.name.name).cloned()).filter(|_| !hidden) else {
+            let known: Vec<&str> = (contract.methods.iter())
+                .map(|m| m.name.as_str())
+                .filter(|name| *name != CLOSE_ITERATOR)
+                .collect();
             let help = if known.is_empty() {
                 format!("`{contract_name}` declares no methods")
             } else {
@@ -36420,8 +36506,12 @@ impl<'a> Checker<'a> {
             .collect();
         let contract = &self.contracts[instance.contract as usize];
         let contract_name = contract.name.clone();
-        let Some(method) = contract.method(&field.name.name).cloned() else {
-            let known: Vec<&str> = contract.methods.iter().map(|m| m.name.as_str()).collect();
+        let hidden = field.name.name == CLOSE_ITERATOR && !self.is_pipeline_source(expr.span);
+        let Some(method) = (contract.method(&field.name.name).cloned()).filter(|_| !hidden) else {
+            let known: Vec<&str> = (contract.methods.iter())
+                .map(|m| m.name.as_str())
+                .filter(|name| *name != CLOSE_ITERATOR)
+                .collect();
             let help = if known.is_empty() {
                 format!("`{contract_name}` declares no methods")
             } else {
@@ -47493,6 +47583,7 @@ fn each_expression_of_statement(statement: &Stmt, visit: &mut dyn FnMut(&Expr)) 
             each_expression_of_block(&s.body, visit);
         }
         Stmt::Return(s) => s.value.iter().for_each(|e| each_expression(e, visit)),
+        Stmt::Yield(s) => each_expression(&s.value, visit),
         Stmt::Throw(s) => s.value.iter().for_each(|e| each_expression(e, visit)),
         Stmt::Expr(s) => each_expression(&s.expr, visit),
         Stmt::Block(b) => each_expression_of_block(b, visit),
@@ -47805,6 +47896,7 @@ fn collect_stmt_path_names(stmt: &Stmt, out: &mut Vec<(String, Span)>) {
             }
         }
         Stmt::Assign(s) => collect_path_names(&s.value, out),
+        Stmt::Yield(s) => collect_path_names(&s.value, out),
         Stmt::Return(s) => {
             if let Some(value) = &s.value {
                 collect_path_names(value, out);

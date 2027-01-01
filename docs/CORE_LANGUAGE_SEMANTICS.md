@@ -104,7 +104,7 @@ binding type. Closures may escape and the compiler chooses efficient storage:
 - callable identity uses `is`; callables do not implement `==`.
 
 A bound method retains its receiver; an unbound method receives it first.
-Receiver-mutation metadata stays compiler-internal. Generators (planned, not available) use `fn gen`,
+Receiver-mutation metadata stays compiler-internal. Generators use `fn gen`,
 start lazily, suspend at `yield`, clean up deterministically when abandoned, and
 expose failures through their declared `Result`-shaped contract rather than
 hiding them in completion. `value |> f(a)` lowers to `f(value, a)` and performs

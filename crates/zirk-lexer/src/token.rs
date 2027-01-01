@@ -309,9 +309,6 @@ impl Keyword {
             // `concurrent` / `spawn` are the delivered I/O surface. `parallel`
             // / `thread` / `sync` stay deferred to their Phase 5 sub-changes.
             Parallel | Thread | Sync => Phase::FIVE,
-            // Generators are the functional style of `LANGUAGE_SPEC` section 8,
-            // which the roadmap places after the collections they iterate.
-            Gen | Yield => Phase::SEVEN_B,
             _ => return None,
         })
     }

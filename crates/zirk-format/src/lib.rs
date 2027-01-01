@@ -872,7 +872,10 @@ fn type_argument_list(tokens: &[&zirk_lexer::Token], open: usize) -> Option<Vec<
             Identifier(_) => true,
             Keyword(keyword) => !matches!(
                 keyword,
-                zirk_lexer::Keyword::Return | zirk_lexer::Keyword::Throw | zirk_lexer::Keyword::In
+                zirk_lexer::Keyword::Return
+                    | zirk_lexer::Keyword::Yield
+                    | zirk_lexer::Keyword::Throw
+                    | zirk_lexer::Keyword::In
             ),
             _ => false,
         });
@@ -991,6 +994,7 @@ fn token_gap(
                     | DotDotEq
                     | Keyword(
                         zirk_lexer::Keyword::Return
+                            | zirk_lexer::Keyword::Yield
                             | zirk_lexer::Keyword::Throw
                             | zirk_lexer::Keyword::In
                     )
@@ -1385,6 +1389,7 @@ fn collect_long_call_replacements(
         let candidate = match statement {
             Stmt::Let(statement) => statement.init.as_ref(),
             Stmt::Return(statement) => statement.value.as_ref(),
+            Stmt::Yield(statement) => Some(&statement.value),
             Stmt::Throw(statement) => statement.value.as_ref(),
             Stmt::Expr(statement) => Some(&statement.expr),
             Stmt::Block(block) => {
