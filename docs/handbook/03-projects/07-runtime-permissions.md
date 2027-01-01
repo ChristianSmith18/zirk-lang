@@ -39,6 +39,35 @@ written either with resources or without one. `process.execute` and
 `process.shell` cannot name theirs. A package can name its own resources: the
 question shows which package asks, and the approval is only for it.
 
+What the application names is also for its packages that need it. The question
+shows them under each resource:
+
+```text
+Zirk permission request
+  Project: shop
+  Requested by: shop (application)
+    environment.read: PORT
+      also for the package zirkles
+    network.listen: 127.0.0.1:8080
+      also for the package zirkles
+    secrets.read: DATABASE_URL
+Allow these 3 exact operations? [y/N]
+```
+
+These are the packages in `dependencies` of the application whose own `requires`
+has the same capability. Each one receives an approval for that exact resource,
+saved apart from the one of the application. A package of a package, and a
+resource that the application does not name, are still asked for when they are
+used. `secrets.read` and `native.call` are never shared.
+
+A package with `environment.read` can therefore read every variable that the
+application names with `environment.read`. Name a password or a key with
+`secrets.read` instead.
+
+To take back what one package can do, use
+`zirk permissions revoke . --only zirkles`. The name of the project takes back
+only what the application can do.
+
 Requirements propagate through the locked dependency graph. Zirk retains each
 requester's package identity, version/integrity, and full dependency path, even
 when multiple requesters use the same effective scope. A package requests a

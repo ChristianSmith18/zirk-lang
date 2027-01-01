@@ -5,7 +5,7 @@ use super::*;
 use std::net::SocketAddr;
 
 const FRAMEWORK: &str = r#"
-import { HTTPModule, HTTPModuleEvent, HTTPModuleEventKind, HTTPModuleObject, HTTPNext, HTTPRejection, HTTPRejectionSource, HTTPRequest, HTTPResponder, HTTPResponse, HTTPRouter, HTTPRouteStep, HTTPServer } from std.http;
+import { HTTPModule, HTTPModuleEvent, HTTPModuleEventKind, HTTPModuleObject, HTTPNext, HTTPRejection, HTTPRejectionSource, HTTPRequest, HTTPResponder, HTTPResponse, HTTPRouter, HTTPRouteStep, HTTPServer, HTTPStatus } from std.http;
 import { stdout } from std.io;
 
 class RouteDescriptor { construct(public method: String, public path: String, public handler: String, public response_type: String, public media_types: String, public status: String, public headers: Array<String>) {} }
@@ -39,6 +39,7 @@ share fn dec Get(path: String) { method(target) {
     if !served { target.error("@Get needs a class with @Controller"); }
 } }
 share fn dec Status(code: Int32) { method(target) { } }
+share fn dec Code(code: HTTPStatus = HTTPStatus.Ok) { method(target) { } }
 share repeatable fn dec Header(name: String, value: String) { method(target) { } }
 share fn dec Guards(guard: Class<Guard>) { method(target) { } }
 share fn dec Wrap(step: Class<HTTPRouteStep>) { method(target) { } }
@@ -60,7 +61,7 @@ share fn dec Controller(prefix: String) { class(target) { match target.transform
         mut status: String = "";
         for applied in member.decorators { for argument in applied.arguments {
             if applied.name == "Header" { headers = [...headers, argument.value]; }
-            if applied.name == "Status" { status = argument.value; }
+            if applied.name == "Status" || applied.name == "Code" { status = argument.value; }
         } }
         for applied in member.decorators { for argument in applied.arguments {
             if applied.name == "Get" { builder.emit_metadata("route", RouteDescriptor("POST", prefix + argument.value, member.name, member.type_name, "text/plain", status, headers)); }
@@ -1003,12 +1004,17 @@ fn the_decorators_of_std_data_work_in_the_routes() {
 /// What a route says about its answer, and the parameters that are not a part
 /// of the path.
 const ANSWERS: &str = r#"
-import { App, Controlled, Controller, From, Get, Header, Module, Path, Status } from "./framework";
-import { HTTPFormData, HTTPHeaders, HTTPMethod, HTTPRequest, HTTPResponse, HTTPResponseEditor } from std.http;
+import { App, Code, Controlled, Controller, From, Get, Header, Module, Path, Status } from "./framework";
+import { HTTPFormData, HTTPHeaders, HTTPMethod, HTTPRequest, HTTPResponse, HTTPResponseEditor, HTTPStatus } from std.http;
 import { Min } from std.data::validate;
 import { Name, Trim } from std.data::transform;
 import { stdout } from std.io;
 
+share type Request = HTTPRequest;
+type Asked = Request;
+type Id = Int32;
+type Known = String?;
+type Sent = Order;
 share enum Color { Red, Blue }
 share class Order {
     @Trim name: String;
@@ -1049,7 +1055,7 @@ share class Reply implements HTTPResponseEditor {
         reply.status(code);
         return Shown(code);
     }
-    @Get("/sent") sent(@From("created", "", "required") reply: Reply): Void { reply.status(202).send("sent"); }
+    @Header("X-Two", "declared") @Header("Content-Type", "text/csv") @Get("/sent") sent(@From("created", "", "required") reply: Reply): Void { reply.status(202).send("sent"); }
     @Get("/nothing") nothing(@From("created", "", "required") reply: Reply): Void { }
     @Get("/whole") whole(@From("created", "", "required") reply: Reply): HTTPResponse {
         reply.status(202);
@@ -1057,22 +1063,22 @@ share class Reply implements HTTPResponseEditor {
     }
     construct() {}
     @Status(201) @Header("X-One", "1") @Header("X-Two", "two words") @Get("/text") text(): String { return "made"; }
-    @Status(202) @Header("Content-Type", "application/problem+json") @Get("/list") list(): List<Order> { return []; }
+    @Code(HTTPStatus.Accepted) @Header("Content-Type", "application/problem+json") @Get("/list") list(): List<Order> { return []; }
     @Status(201) @Get("/empty") empty(): Void { }
     @Header("x-one", "route") @Header("x-two", "route") @Status(201) @Get("/own") own(): HTTPResponse {
         inmut answer = HTTPResponse.from_text(203, "own");
         _ = answer.add_header("X-One", "handler");
         return answer;
     }
-    @Get("/request/:id") request(@From("request", "", "required") request: HTTPRequest, @Path("id") id: Int32): String {
+    @Get("/request/:id") request(@From("request", "", "required") request: Asked, @Path("id") id: Id): String {
         return request.method() + " " + request.path() + " " + id.to_string();
     }
     @Get("/address") address(
         @From("client_address", "", "required") shown: String,
-        @From("client_address", "", "required") known: String?,
+        @From("client_address", "", "required") known: Known,
     ): String { return "[" + shown + "] " + (known == null).to_string(); }
     @Get("/draft") draft(@From("created", "", "required") draft: Draft): HTTPResponse { return draft.with_code(206).text("draft"); }
-    @Get("/form") form(@From("form_body", "", "required") order: Order): Order { return order; }
+    @Get("/form") form(@From("form_body", "", "required") order: Sent): Order { return order; }
     @Get("/fields") fields(@From("form_body", "", "required") form: HTTPFormData): String { mut all: String = ""; for one in form.get_all("a") { all = all + one + "-"; } return all; }
 }
 @Module([Answers], [], [], []) share class AppModule implements Controlled { construct() {} }
@@ -1151,7 +1157,7 @@ fn a_route_declares_its_status_its_headers_and_other_parameters() {
             "201 (application/json) (edited) {\"code\":201}\n",
             "200 (application/json) (edited) (refused) {\"code\":204}\n",
             "422 (text/plain; charset=utf-8) /a/edited/7|path|code|Invalid route parameter| Min must be at least 100\n",
-            "202 (text/plain; charset=utf-8) sent\n",
+            "202 (text/plain; charset=utf-8) (declared) sent\n",
             "204 (edited) \n",
             "203 (text/plain; charset=utf-8) whole\n",
             r#"200 (application/json) {"name":"Ana","amount":5,"e_mail":"a@b.cl","gift":true,"price":2.5,"color":"Blue","tags":["x","y"],"sizes":[1,2]}"#,

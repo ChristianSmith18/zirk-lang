@@ -86,7 +86,12 @@ impl Checker<'_> {
     }
 
     /// The signature's return type of `f`, once its written type is resolved.
-    pub(super) fn declared_generator_return(&mut self, f: &FnDecl, element: Type) -> Type {
+    pub(super) fn declared_generator_return(
+        &mut self,
+        f: &FnDecl,
+        params: &[ParamInfo],
+        element: Type,
+    ) -> Type {
         let Some(written) = &f.return_type else {
             self.error(
                 codes::INVALID_GENERATOR,
@@ -142,12 +147,39 @@ impl Checker<'_> {
                 "yield a `Result`, or throw a `RuntimeError`",
             );
         }
+        // The arguments wait in the generator until it is asked for a value.
+        for param in params {
+            self.reject_kept(param.ty, f.name.span);
+        }
         if element.borrowed_scope().is_some()
             || self.reject_pointer_escape(element, written.span, "yielded from a generator")
         {
             return Type::UNKNOWN;
         }
         self.generator_type(element)
+    }
+
+    /// Refuses a value that is only good in the call that made it, where a
+    /// generator would keep it from one call of its body to another.
+    pub(super) fn reject_kept(&mut self, ty: Type, span: Span) -> bool {
+        if ty.borrowed_scope().is_some() {
+            self.borrowed_view_escape(span, "kept by a generator across a `yield`");
+            return true;
+        }
+        if let Base::Tuple(id) = ty.base {
+            let elements = self.tuple_types[id as usize].elements.clone();
+            return elements.into_iter().any(|ty| self.reject_kept(ty, span));
+        }
+        self.reject_pointer_escape(ty, span, "kept by a generator across a `yield`")
+    }
+
+    /// The same for what a call gives the type parameters of a generator.
+    pub(super) fn reject_kept_arguments(&mut self, returns: Type, given: &[Type], span: Span) {
+        if self.generator_element(returns).is_some() {
+            for &ty in given {
+                self.reject_kept(ty, span);
+            }
+        }
     }
 
     pub(super) fn check_yield(&mut self, stmt: &YieldStmt) {
@@ -186,6 +218,14 @@ impl Checker<'_> {
                 cause,
                 Some(help.into()),
             );
+        }
+        if expected.is_some() {
+            let kept: Vec<Type> = self.scopes.locals().map(|local| local.ty).collect();
+            for ty in kept {
+                if self.reject_kept(ty, stmt.span) {
+                    break;
+                }
+            }
         }
         self.expected_type = expected;
         let actual = self.check_expr(&stmt.value);

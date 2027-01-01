@@ -24,14 +24,14 @@
 - [x] 4.1 Put a changed body in the program that was built, without loading it or running its decorators again.
 - [x] 4.1a Do the same in a program that has warnings.
 - [ ] 4.1b Keep the state of the checker before that body, if measuring shows it is worth it.
-- [x] 4.2 Compare with a full build over the corpus, the examples, and generated edits: of 9,701 edits over every program, 3,688 were put in the program that was kept and gave the same as a full build; the others are built from the start.
-- [ ] 4.3 Measure `items` and the memory of `zirk watch` after many changes.
+- [x] 4.2 Compare with a full build over the corpus, the examples, and generated edits: with two seeds, of some 19,400 edits over every program, 7,436 were put in the program that was kept and gave the same as a full build; the others are built from the start.
+- [x] 4.3 Measure `items` and the memory of `zirk watch` after many changes: 300 changes, 198 ms from saving to the new answer; `zirk watch` starts at 464 MB and then moves between 600 and 780 MB without growing more; the server grows some 5 MB every 100 changes, with the code it had before.
 
 ## 5. Replacing functions in a running program
 
 - [x] 5.1 Replace bodies and add functions; verify calls in progress, closures, and tables of contracts.
 - [x] 5.2 Restart, and say why, when a layout, a global, or the start of the program changes; verify that no old object reaches new code.
-- [ ] 5.3 Try it with Zirkles under load, keeping connections and singletons. Done so far: `items` receives a change in 0.17 s, and a `std.http` server keeps its objects under load.
+- [x] 5.3 Try it with Zirkles under load: 500 changes in `items` and `guards` while 8 clients asked, 51,658 answers, none lost, and no restart. A `std.http` server keeps its objects and its open connections.
 
 ## 6. Close
 

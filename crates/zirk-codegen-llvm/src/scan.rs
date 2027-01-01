@@ -62,6 +62,7 @@ impl<'a> Scan<'a> {
             functions: _,
             strings: _,
             equality_functions: _,
+            lifted_places: _,
             render_functions: _,
             native_raisers: _,
             generators: _,

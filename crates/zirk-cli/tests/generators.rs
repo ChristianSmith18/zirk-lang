@@ -404,28 +404,28 @@ fn a_resource_held_across_a_yield_is_closed_when_the_loop_leaves() {
         r#"
 class DoorError implements Error {
     construct() { }
-    #override message(): String { return "stuck"; }
-    #override code(): String { return "DOOR"; }
-    #override cause(): Error? { return null; }
+    message(): String { return "stuck"; }
+    code(): String { return "DOOR"; }
+    cause(): Error? { return null; }
 }
 class Door implements Resource<DoorError> {
     inmut name: String;
     mut shut: Boolean;
     construct(name: String) { this.name = name; this.shut = false; stdout.println("open {name}"); }
     nothing(): Void { return; }
-    #override close(): Result<Void, DoorError> {
+    close(): Result<Void, DoorError> {
         this.shut = true;
         stdout.println("shut {this.name}");
         return Ok(this.nothing());
     }
-    #override is_closed(): Boolean { return this.shut; }
+    is_closed(): Boolean { return this.shut; }
 }
 fn door(name: String): Result<Door, DoorError> { return Ok(Door(name)); }
 fn gen through(name: String): String {
     match door(name) with held {
-        Ok(door) => {
-            yield door.name;
-            yield "{door.name}!";
+        Ok(held) => {
+            yield held.name;
+            yield "{held.name}!";
         },
         Error(failure) => { },
     }

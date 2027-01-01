@@ -15717,3 +15717,21 @@ fn closing_an_iterator_is_not_a_member_anyone_can_name() {
             .all(|diagnostic| !diagnostic.help.iter().any(|help| help.contains("__zirk")))
     );
 }
+
+#[test]
+fn a_generator_keeps_no_pointer_between_values() {
+    for source in [
+        "fn gen g(): Int32 { mut x: Int32 = 1; mut p: Pointer<Int32>; unsafe { p = Pointer.from(x); } yield 1; }",
+        "fn gen g(p: Pointer<Int32>): Int32 { yield 1; }",
+        "fn gen g<T>(held: T): Int32 { yield 1; }\n\
+         fn keep(): Void { mut x: Int32 = 1; unsafe { inmut made = g(Pointer.from(x)); } }",
+    ] {
+        let found = codes_of(&format!("{source}\nfn main(): Void {{ }}"));
+        assert!(
+            found
+                .iter()
+                .any(|code| code == codes::POINTER_ESCAPES.as_str()),
+            "{source}: {found:?}"
+        );
+    }
+}

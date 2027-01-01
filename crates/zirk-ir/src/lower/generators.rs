@@ -657,6 +657,14 @@ fn split(module: &mut Module, function: &mut Function, body: &GeneratorBody) {
     let mut blank = BTreeSet::new();
     for ((stopped, _), slots) in body.yields.iter().zip(&kept) {
         for slot in slots {
+            // It would name a place of a call that already returned. The
+            // checker refuses the ones it sees; a type argument may hide one.
+            let ty = function.slots[slot.0 as usize].ty;
+            assert!(
+                !names_a_frame(module, ty),
+                "`{}` keeps a {ty:?} across a `yield`, which may only live in one call",
+                function.name
+            );
             fields.entry(*slot).or_insert_with(|| {
                 let layout = &mut module.objects[body.frame as usize].fields;
                 layout.push(ObjectField {
@@ -819,6 +827,23 @@ fn split(module: &mut Module, function: &mut Function, body: &GeneratorBody) {
         );
     }
     editor.function.blocks[index].terminator = Some(Terminator::Jump(next));
+}
+
+/// Whether a value of `ty` is only good while the call that made it runs.
+fn names_a_frame(module: &Module, ty: IrType) -> bool {
+    let within = |id: u32| {
+        (module.values[id as usize].fields.iter()).any(|field| names_a_frame(module, field.ty))
+    };
+    match ty {
+        IrType::Pointer(_)
+        | IrType::NativeSlice(_)
+        | IrType::NativeSliceMut(_)
+        | IrType::Dependent(_)
+        | IrType::JournalHandle
+        | IrType::BorrowedView { .. } => true,
+        IrType::Value(id) | IrType::Nullable(Nullable::Value(id)) => within(id),
+        _ => false,
+    }
 }
 
 fn successors(block: &Block) -> Vec<usize> {

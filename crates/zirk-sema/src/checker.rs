@@ -17349,7 +17349,7 @@ impl<'a> Checker<'a> {
             .map(|r| self.resolve_type(r))
             .unwrap_or(Type::UNKNOWN);
         let returns = if f.is_generator {
-            self.declared_generator_return(f, returns)
+            self.declared_generator_return(f, &params, returns)
         } else {
             returns
         };
@@ -45631,6 +45631,10 @@ impl<'a> Checker<'a> {
                 .iter()
                 .map(|parameter| self.substitute(parameter.ty, &substitution))
                 .collect();
+            let given: Vec<Type> = (signature.type_params.iter())
+                .filter_map(|parameter| substitution.get(parameter).copied())
+                .collect();
+            self.reject_kept_arguments(signature.returns, &given, expr.span);
             self.generic_call_substitutions.insert(
                 expr.span,
                 GenericCallInfo {

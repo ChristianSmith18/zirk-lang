@@ -125,6 +125,24 @@ fn lower_reporting(
     report: bool,
     library: bool,
 ) -> Module {
+    let mut module = lower_everything(program, checked, report, library);
+    module.lifted_places.clear();
+    module
+}
+
+/// Whether the function `name` is the body of a lambda or of a branch, which
+/// has a number among the others instead of a name that somebody wrote.
+pub fn is_lifted(name: &str) -> bool {
+    (name.split('.').skip(1))
+        .any(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
+fn lower_everything(
+    program: &ast::Program,
+    checked: &CheckedProgram,
+    report: bool,
+    library: bool,
+) -> Module {
     // Specialization comes first (roadmap task 11.1, D5): one concrete copy
     // of a generic class per combination of type arguments the program
     // actually uses (`checked.generic_instances`, deduplicated by the
@@ -22908,9 +22926,13 @@ impl<'a> FunctionLowering<'a> {
 
     /// The symbol of a function lifted out of the body being lowered. Each
     /// specialization of a generic body lifts its own, with its own types, so
-    /// the substitution is part of the name.
-    fn lifted_name(&self, kind: &str, span: Span) -> String {
-        let name = format!("{kind}.{}.{}", span.file.0, span.start);
+    /// the substitution is part of the name. It has a number and not a
+    /// position, so a change of the text before it leaves its name as it was.
+    fn lifted_name(&mut self, kind: &str, span: Span) -> String {
+        let places = &mut self.module.lifted_places;
+        let next = places.len();
+        let number = *places.entry((span.file.0, span.start)).or_insert(next);
+        let name = format!("{kind}.{number}");
         if self.type_substitution.is_empty() {
             return name;
         }

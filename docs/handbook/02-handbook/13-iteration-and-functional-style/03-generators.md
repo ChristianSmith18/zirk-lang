@@ -73,6 +73,9 @@ failure, which is never turned into `Iteration.Done`.
   which have to finish once they start.
 - `unsafe`, `const` and decorators do not apply to a `fn gen`, and class methods
   cannot be generators yet. A method can return the generator of a function.
+- A `Pointer<T>`, a native view or a borrowed view cannot be a parameter of a
+  `fn gen`, nor be in scope at a `yield`: each is only good in the call that made
+  it.
 - A generator that asks itself for a value while it is running throws
   `IteratorInvalidatedError`.
 

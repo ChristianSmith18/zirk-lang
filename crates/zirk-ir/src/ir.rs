@@ -811,6 +811,10 @@ pub struct Module {
     /// fills this.
     #[serde(skip)]
     pub generators: crate::lower::Generators,
+    /// The number of each place whose body became a function of its own. Only
+    /// lowering reads or fills this.
+    #[serde(skip)]
+    pub lifted_places: std::collections::HashMap<(u32, u32), usize>,
     pub functions: Vec<Function>,
     /// The requester each source file's code runs as: the application or a
     /// package name. Standard-library files are absent and inherit their
