@@ -15557,7 +15557,7 @@ fn an_implicit_constructor_cannot_leave_an_object_without_value() {
     let build = |field: &str| {
         format!(
             "class Address {{ city: String; }}\n\
-             class Item {{ name: String; {field} }}\n\
+             class Item {{ {field} }}\n\
              fn main(): Void {{ let item = Item(); }}"
         )
     };
@@ -15566,6 +15566,8 @@ fn an_implicit_constructor_cannot_leave_an_object_without_value() {
         "tags: List<String>;",
         "counts: Map<String, Int32>;",
         "label: Fn() => String;",
+        "name: String;",
+        "amount: Int32;",
     ] {
         let (_, sink) = parse_and_check(&build(field));
         assert!(
@@ -15580,8 +15582,62 @@ fn an_implicit_constructor_cannot_leave_an_object_without_value() {
         "address: Address?;",
         "address: Address = Address();",
         "tags: List<String> = [];",
-        "amount: Int32;",
+        "amount: Int32 = 1;",
+        "private amount: Int32;",
     ] {
         assert!(!parse_and_check(&build(field)).1.has_errors(), "{field}");
     }
+}
+
+#[test]
+fn a_class_without_constructor_receives_its_fields_by_name() {
+    let build = |arguments: &str| {
+        format!(
+            "class Item {{ name: String; price: Int32; stock: Int32 = 1; note: String?; }}\n\
+             fn main(): Void {{ let item = Item({arguments}); }}"
+        )
+    };
+    for arguments in [
+        "name: \"lamp\", price: 5",
+        "price: 5, name: \"lamp\"",
+        "name: \"lamp\", price: 5, stock: 2, note: \"new\"",
+    ] {
+        assert!(
+            !parse_and_check(&build(arguments)).1.has_errors(),
+            "{arguments}"
+        );
+    }
+    for (arguments, expected) in [
+        ("", "`name`, `price` has no value"),
+        ("name: \"lamp\"", "`price` has no value"),
+        ("\"lamp\", price: 5", "its fields are given by name"),
+    ] {
+        let (_, sink) = parse_and_check(&build(arguments));
+        assert!(
+            sink.diagnostics()
+                .iter()
+                .any(|diagnostic| diagnostic.message.contains(expected)),
+            "{arguments}"
+        );
+    }
+    assert!(parse_and_check(&build("name: 1, price: 5")).1.has_errors());
+    assert!(
+        parse_and_check(&build("name: \"lamp\", price: 5, size: 2"))
+            .1
+            .has_errors()
+    );
+}
+
+#[test]
+fn a_subclass_without_constructor_does_not_skip_the_one_of_its_base() {
+    let (_, sink) = parse_and_check(
+        "class Base { value: Int32; construct() { this.value = 1; } }\n\
+         class Item extends Base { name: String = \"\"; }\n\
+         fn main(): Void { let item = Item(name: \"lamp\"); }",
+    );
+    assert!(
+        sink.diagnostics()
+            .iter()
+            .any(|diagnostic| diagnostic.code == codes::WRONG_ARGUMENT_COUNT)
+    );
 }

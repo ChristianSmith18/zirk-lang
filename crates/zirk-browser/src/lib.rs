@@ -571,6 +571,7 @@ fn check_isolated_source(
             .decorator_syntax_spans
             .extend(package_program.decorator_syntax_spans);
         program.json_requests.extend(package_program.json_requests);
+        program.named_calls.extend(package_program.named_calls);
         program.type_aliases.extend(package_program.type_aliases);
         program.externs.extend(package_program.externs);
     }

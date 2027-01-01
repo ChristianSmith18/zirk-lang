@@ -105,6 +105,11 @@ pub struct Program {
     /// something asks for them.
     #[serde(default)]
     pub json_requests: Vec<Ident>,
+    /// The names called with a named argument, such as `Item` in
+    /// `Item(name: "lamp")`. A class without a constructor receives its fields
+    /// that way only when something does.
+    #[serde(default)]
+    pub named_calls: Vec<Ident>,
     pub type_aliases: Vec<TypeAliasDecl>,
     /// `extern "C" fn name(...): T;` (roadmap Phase 4e, `ADR-015`).
     pub externs: Vec<ExternFnDecl>,
@@ -773,6 +778,7 @@ mod decorator_ast_tests {
             decorator_declarations: vec![declaration.clone()],
             decorator_syntax_spans: vec![first.span, declaration.span],
             json_requests: Vec::new(),
+            named_calls: Vec::new(),
             type_aliases: Vec::new(),
             externs: Vec::new(),
             body: Vec::new(),

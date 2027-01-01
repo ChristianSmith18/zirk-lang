@@ -3234,6 +3234,7 @@ fn merge(loaded: &mut crate::modules::Crate, sink: &mut DiagnosticSink) -> zirk_
         decorator_declarations: Vec::new(),
         decorator_syntax_spans: Vec::new(),
         json_requests: Vec::new(),
+        named_calls: Vec::new(),
         type_aliases: Vec::new(),
         externs: Vec::new(),
         body: Vec::new(),
@@ -3268,6 +3269,9 @@ fn merge(loaded: &mut crate::modules::Crate, sink: &mut DiagnosticSink) -> zirk_
         program
             .json_requests
             .extend(unit.program.json_requests.iter().cloned());
+        program
+            .named_calls
+            .extend(unit.program.named_calls.iter().cloned());
         program
             .type_aliases
             .extend(unit.program.type_aliases.iter().cloned());

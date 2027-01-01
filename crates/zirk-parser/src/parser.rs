@@ -90,6 +90,7 @@ struct Parser<'a> {
     renames: Option<&'a Renames>,
     decorator_syntax_spans: Vec<Span>,
     json_requests: Vec<Ident>,
+    named_calls: Vec<Ident>,
     /// How many expressions and blocks enclose the one being parsed.
     depth: u32,
     /// What is left of a `>>`, `>>=` or `>=` token after [`Self::eat_gt`] has
@@ -142,6 +143,7 @@ impl<'a> Parser<'a> {
             renames: None,
             decorator_syntax_spans: Vec::new(),
             json_requests: Vec::new(),
+            named_calls: Vec::new(),
             depth: 0,
             pending_gt: None,
             block_follows: 0,
@@ -896,6 +898,7 @@ impl<'a> Parser<'a> {
             decorator_declarations,
             decorator_syntax_spans: self.decorator_syntax_spans,
             json_requests: self.json_requests,
+            named_calls: self.named_calls,
             type_aliases,
             externs,
             body,
@@ -1263,6 +1266,7 @@ impl<'a> Parser<'a> {
             .extend(body.decorator_syntax_spans.iter().copied());
         self.json_requests
             .extend(body.json_requests.iter().cloned());
+        self.named_calls.extend(body.named_calls.iter().cloned());
         Some(ModuleDecl {
             name,
             shared,
@@ -6124,6 +6128,7 @@ impl<'a> Parser<'a> {
                     sub.renames = self.renames;
                     let expr = sub.parse_expr()?;
                     self.json_requests.append(&mut sub.json_requests);
+                    self.named_calls.append(&mut sub.named_calls);
                     if !sub.at_eof() {
                         let extra = sub.peek_span();
                         self.error(
@@ -6526,6 +6531,11 @@ impl<'a> Parser<'a> {
                 }
                 TokenKind::LParen => {
                     let args = self.parse_args(None)?;
+                    if let Expr::Path(class) = &object
+                        && args.iter().any(|arg| arg.name.is_some())
+                    {
+                        self.named_calls.push(class.clone());
+                    }
                     let end = self.peek_span();
                     self.expect(&TokenKind::RParen, "to close the argument list");
 
@@ -6659,6 +6669,7 @@ impl<'a> Parser<'a> {
             renames: self.renames,
             decorator_syntax_spans: Vec::new(),
             json_requests: Vec::new(),
+            named_calls: Vec::new(),
             depth: self.depth,
             pending_gt: None,
             block_follows: self.block_follows,

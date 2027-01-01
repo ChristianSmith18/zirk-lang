@@ -243,6 +243,75 @@ fn has_no_written_constructor(class: &ClassDecl) -> bool {
     })
 }
 
+/// The constructor of a class that has none, as decorators write it.
+fn empty_constructor(span: Span) -> ConstructDecl {
+    ConstructDecl {
+        params: Vec::new(),
+        throws: None,
+        body: Block {
+            statements: Vec::new(),
+            span,
+        },
+        visibility: Visibility::Public,
+        span,
+    }
+}
+
+/// A constructor with a parameter for each public field of a class without
+/// one. It has the span of the name of the class, which tells it apart. What
+/// decorators added to the implicit constructor runs in it too, and the fields
+/// they fill are not asked for.
+fn constructor_by_name(class: &ClassDecl) -> ConstructDecl {
+    let span = class.name.span;
+    let added = class
+        .constructors
+        .first()
+        .cloned()
+        .unwrap_or_else(|| empty_constructor(span));
+    let filled = assigned_fields(&added.body);
+    let mut params = Vec::new();
+    let mut statements = Vec::new();
+    for field in class.fields.iter().filter(|field| {
+        !field.is_static
+            && field.visibility == Visibility::Public
+            && !filled.contains(&field.name.name)
+    }) {
+        let default = match &field.default {
+            None if field.ty.nullable => Some(Expr::Null(NullLit { span: field.span })),
+            default => default.clone(),
+        };
+        params.push(Param {
+            name: field.name.clone(),
+            decorators: Vec::new(),
+            ty: field.ty.clone(),
+            promoted: None,
+            optional: false,
+            default,
+            variadic: false,
+            span: field.span,
+        });
+        statements.push(Stmt::Assign(AssignStmt {
+            target: AssignTarget::Field(FieldExpr {
+                object: Box::new(Expr::This(ThisExpr { span: field.span })),
+                name: field.name.clone(),
+                safe: false,
+                access: FieldAccess::Dot,
+                span: field.span,
+            }),
+            value: Expr::Path(field.name.clone()),
+            span: field.span,
+        }));
+    }
+    statements.extend(added.body.statements);
+    ConstructDecl {
+        params,
+        throws: added.throws,
+        body: Block { statements, span },
+        visibility: Visibility::Public,
+        span,
+    }
+}
+
 /// Whether the class is only data, so a codec can build it without asking the
 /// author for anything: public fields, and no constructor or one that only
 /// declares them.
@@ -3560,6 +3629,9 @@ struct Checker<'a> {
     /// The classes without a written constructor, and the fields that the one
     /// the compiler adds gives a value to.
     implicit_constructors: HashMap<u32, HashSet<String>>,
+    /// The position of the constructor that receives the fields by name, in
+    /// the classes that have one.
+    named_constructors: HashMap<u32, usize>,
     /// The classes that a codec can be generated for without asking for it.
     data_classes: HashSet<String>,
     fn_types: Vec<FnType>,
@@ -4919,6 +4991,7 @@ impl<'a> Checker<'a> {
             invalid_json_codec_implementations: HashSet::new(),
             data_classes: HashSet::new(),
             implicit_constructors: HashMap::new(),
+            named_constructors: HashMap::new(),
             fn_types: Vec::new(),
             job_types: Vec::new(),
             lambdas: HashMap::new(),
@@ -5964,7 +6037,16 @@ impl<'a> Checker<'a> {
         for c in &program.contracts {
             self.declare_contract(c);
         }
+        let named_fields = self.classes_given_by_name(program);
         self.expand_json_codec_classes(program);
+        for class in &mut program.classes {
+            if let Some(constructor) = named_fields.get(&class.name.name) {
+                if class.constructors.is_empty() {
+                    class.constructors.push(empty_constructor(class.span));
+                }
+                class.constructors.push(constructor.clone());
+            }
+        }
 
         for decl in Self::class_decls_flat(program) {
             if let Some(id) = self.class_decl_id(decl) {
@@ -14144,7 +14226,10 @@ impl<'a> Checker<'a> {
         if decl.constructors.is_empty() {
             self.implicit_constructors.insert(id, HashSet::new());
         }
-        for constructor in &decl.constructors {
+        for (index, constructor) in decl.constructors.iter().enumerate() {
+            if constructor.span == decl.name.span {
+                self.named_constructors.insert(id, index);
+            }
             if self.is_implicit_constructor(constructor) {
                 self.implicit_constructors
                     .insert(id, assigned_fields(&constructor.body));
@@ -16172,6 +16257,70 @@ impl<'a> Checker<'a> {
                 || self.in_generated_codec(constructor.span))
     }
 
+    /// The constructor that receives the fields by name, for each class
+    /// without one of its own that the program creates that way.
+    fn classes_given_by_name(&self, program: &Program) -> HashMap<String, ConstructDecl> {
+        let called = program
+            .named_calls
+            .iter()
+            .map(|call| self.resolved_name(&call.name, call.span))
+            .collect::<HashSet<_>>();
+        program
+            .classes
+            .iter()
+            .filter(|class| called.contains(&class.name.name))
+            .filter(|class| class.kind == ClassKind::Class && has_no_written_constructor(class))
+            // The implicit constructor of a subclass runs the one of its base,
+            // which this one would skip.
+            .filter(|class| class.extends.is_none())
+            .map(|class| (class.name.name.clone(), constructor_by_name(class)))
+            .filter(|(_, constructor)| !constructor.params.is_empty())
+            .collect()
+    }
+
+    /// Whether every argument names a field and no required one is missing.
+    fn accepts_fields_by_name(
+        &mut self,
+        expr: &CallExpr,
+        class: &str,
+        fields: &[ParamInfo],
+    ) -> bool {
+        let class = zirk_ast::declared_name(class);
+        if let Some(argument) = expr.args.iter().find(|arg| arg.name.is_none()) {
+            self.error(
+                codes::WRONG_ARGUMENT_COUNT,
+                argument.span,
+                format!("`{class}` has no constructor, so its fields are given by name"),
+                "the order of the fields does not say which one this is",
+                Some("write the name of the field before the value, as in `name: value`".into()),
+            );
+            return false;
+        }
+        let missing = fields
+            .iter()
+            .filter(|field| !field.has_default)
+            .filter(|field| {
+                !expr.args.iter().any(|arg| {
+                    arg.name
+                        .as_ref()
+                        .is_some_and(|name| name.name == field.name)
+                })
+            })
+            .map(|field| field.name.as_str())
+            .collect::<Vec<_>>();
+        if missing.is_empty() {
+            return true;
+        }
+        self.error(
+            codes::UNINITIALIZED_FIELD,
+            expr.span,
+            format!("`{}` has no value in this `{class}`", missing.join("`, `")),
+            "a field without a value in the class is required, unless it can be `null`",
+            Some(format!("add `{}: ...`", missing[0])),
+        );
+        false
+    }
+
     /// Reports a class built without arguments whose implicit constructor
     /// leaves a field with no value, which would fail when it is read.
     fn require_implicit_values(&mut self, id: u32, at: Span) {
@@ -16183,11 +16332,14 @@ impl<'a> Checker<'a> {
             .fields
             .iter()
             .filter(|field| {
-                !field.is_static
-                    && !matches!(
+                // Who creates the object can give a public field, so it is not
+                // zero without saying it.
+                let required = field.visibility == Visibility::Public && !field.ty.nullable;
+                // Zero is a value of these, and a type parameter may be any of
+                // them.
+                let has_zero = field.ty.has_default()
+                    || matches!(
                         field.ty.base,
-                        // Zero is a value of these, and a type parameter may
-                        // be any of them.
                         Base::Void
                             | Base::Null
                             | Base::Char
@@ -16202,8 +16354,9 @@ impl<'a> Checker<'a> {
                             | Base::DateTime
                             | Base::Dynamic
                             | Base::Param(_)
-                    )
-                    && !field.ty.has_default()
+                    );
+                !field.is_static
+                    && (required || !has_zero)
                     && field.default.is_none()
                     && !assigned.contains(&field.name)
             })
@@ -16225,9 +16378,9 @@ impl<'a> Checker<'a> {
                 "`{}` has no value in this `{class_name}`",
                 missing.join("`, `")
             ),
-            "the class has no constructor, and the type of the field has no default value",
+            "the class has no constructor, so each field needs a value here or in the class",
             Some(format!(
-                "give `{first}` a value in `{class_name}`, or receive it in a `construct(...)`"
+                "write `{class_name}({first}: ...)`, or give `{first}` a value in `{class_name}`"
             )),
         );
     }
@@ -37039,8 +37192,16 @@ impl<'a> Checker<'a> {
             return Type::UNKNOWN;
         }
 
+        let by_name = self.named_constructors.get(&id).copied();
         if expr.args.is_empty() {
             self.require_implicit_values(id, expr.span);
+        } else if let Some(index) = by_name
+            && !self.accepts_fields_by_name(expr, &class_name, &constructors[index])
+        {
+            for argument in &expr.args {
+                self.check_expr(&argument.value);
+            }
+            return Type::of(Base::Class(id));
         }
         if constructors.is_empty() {
             if expr.args.is_empty() {
@@ -37110,8 +37271,16 @@ impl<'a> Checker<'a> {
                     "no constructor of `{class_name}` takes {} arguments",
                     expr.args.len()
                 ),
-                "the implicit constructor takes zero arguments",
-                Some("declare a `construct(...)` for arguments".into()),
+                if base.is_some() {
+                    "the implicit constructor of a class that extends another one takes no arguments"
+                } else {
+                    "a class without a constructor receives its public fields by name"
+                },
+                Some(if base.is_some() {
+                    "declare a `construct(...)` that calls `super(...)`".into()
+                } else {
+                    "write the name of each field, as in `Item(name: \"lamp\")`, or declare a `construct(...)`".into()
+                }),
             );
             for arg in &expr.args {
                 self.check_expr(&arg.value);
@@ -37132,6 +37301,7 @@ impl<'a> Checker<'a> {
             .iter()
             .enumerate()
             .filter(|(_, params)| !is_hidden(params))
+            .filter(|(index, _)| by_name != Some(*index) || arity > 0)
             .filter_map(|(index, params)| admits_arity(params, arity).then_some(index))
             .collect();
 

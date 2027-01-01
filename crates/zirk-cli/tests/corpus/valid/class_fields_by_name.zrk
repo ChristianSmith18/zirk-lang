@@ -1,0 +1,51 @@
+import { ValidationError } from std.data;
+import { stdout } from std.io;
+
+fn dec Min(minimum: Int32) {
+    attribute(target) {
+        match target.transform {
+            Augment(builder) => { builder.require_at_least(minimum); }
+            _ => { }
+        }
+    }
+}
+
+class City { name: String; }
+
+class Item {
+    name: String;
+    @Min(1)
+    price: Int32;
+    city: City?;
+    tags: List<String> = [];
+    private used: Int32;
+
+    use(): Int32 { this.used += 1; return this.used; }
+}
+
+class Options { retries: Int32 = 3; }
+
+fn show(item: Item): Void {
+    stdout.println(item.name + " " + item.price.to_string() + " "
+        + (item.city?.name ?? "-") + " " + item.tags.length.to_string());
+}
+
+fn main(): Void {
+    try {
+        show(Item(name: "lamp", price: 5));
+        inmut item: Item = Item(price: 7, city: City(name: "Lota"), name: "desk", tags: ["new"]);
+        show(item);
+        _ = item.use();
+        stdout.println(item.use().to_string());
+        // Each object has its own list.
+        item.tags.add("red");
+        show(item);
+        show(Item(name: "chair", price: 1));
+        show(Item(name: "table", price: 0));
+    }
+    catch ValidationError(error) { stdout.println(error.message()); }
+    stdout.println(Options().retries.to_string());
+    stdout.println(Options(retries: 9).retries.to_string());
+}
+
+main();
