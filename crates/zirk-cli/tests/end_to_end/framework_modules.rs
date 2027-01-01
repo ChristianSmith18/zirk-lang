@@ -966,6 +966,7 @@ fn a_test_creates_the_class_of_a_body(): Void throws Throwable {
 "#;
 
 #[test]
+#[cfg_attr(not(unix), ignore = "`zirk test` needs a Unix host")]
 fn a_test_file_uses_a_body_class_and_an_error_of_the_language() {
     let project = write_quiet_project("tested", "import { Names } from \"./app\";\n_ = Names();\n");
     std::fs::write(project.join("src/app.zrk"), TESTED).unwrap();
