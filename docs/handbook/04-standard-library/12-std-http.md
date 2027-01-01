@@ -1311,7 +1311,8 @@ fn main(): Void {
   of 1 KiB per second. `handler_timeout_ms` counts only the time that the handler
   takes between two reads, not the time that the client takes to send.
 - Half of `max_handler_tasks` can receive these bodies at the same time, from 16 to
-  256: 256 without configuration. The next one is answered with 503, and the other
+  256: 256 without configuration, and fewer in a container with less than 512 MiB.
+  The next one is answered with 503, and the other
   handlers stay free for the rest of the requests.
 - The parts that the handler takes whole are in memory, and count in
   `max_body_memory_bytes`. When there is no room in 30 seconds, the handler gets
