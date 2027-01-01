@@ -10,8 +10,9 @@
 //!   and swapped pages; `VmRSS + VmSwap` on Linux). This is polling, not a
 //!   kernel limit: a tree can pass the limit by what it allocates between two
 //!   samples. It fails closed: if a running child, or a member of its tree,
-//!   cannot be found or measured for [`UNMEASURED_SAMPLES`] samples in a row,
-//!   the tree is killed and the run ends as [`Ending::Unmeasured`].
+//!   cannot be found or measured for [`UNMEASURED_SAMPLES`] samples in a row
+//!   and is not already exiting, the tree is killed and the run ends as
+//!   [`Ending::Unmeasured`].
 //!
 //! The child leads its own process group. The tree is that group, every
 //! descendant found through parent ids, and everything seen earlier that is
@@ -163,6 +164,9 @@ mod unix {
         group: i32,
         /// Tells a process from a later one with the same id.
         start: u64,
+        /// Its threads are gone and the system is giving back what it held,
+        /// which a busy machine can take many samples to do.
+        exiting: bool,
     }
 
     /// Where the process list and memory figures come from, replaced in tests.
@@ -194,6 +198,8 @@ mod unix {
         // SAFETY: the buffer holds `size` bytes.
         let found = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), size) };
         pids.truncate(found.max(0) as usize);
+        /// From `sys/proc_info.h`: the process is inside `exit`.
+        const PROC_FLAG_INEXIT: u32 = 4;
         pids.into_iter()
             .filter_map(|pid| {
                 // SAFETY: an all-zero proc_bsdinfo is a valid value.
@@ -208,6 +214,7 @@ mod unix {
                     parent: info.pbi_ppid as i32,
                     group: info.pbi_pgid as i32,
                     start: info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec,
+                    exiting: info.pbi_flags & PROC_FLAG_INEXIT != 0,
                 })
             })
             .collect()
@@ -238,6 +245,8 @@ mod unix {
                     parent: fields.get(1)?.parse().ok()?,
                     group: fields.get(2)?.parse().ok()?,
                     start: fields.get(19)?.parse().ok()?,
+                    // A zombie here can have threads that go on running.
+                    exiting: false,
                 })
             })
             .collect()
@@ -304,6 +313,7 @@ mod unix {
             for &pid in self.seen.keys() {
                 match probe.memory_of(pid) {
                     Some(memory) => total += memory,
+                    None if exiting(&rows, pid) => {}
                     None => {
                         failed.insert(pid, 0);
                     }
@@ -339,6 +349,10 @@ mod unix {
             self.sample(probe);
             self.signal(libc::SIGKILL);
         }
+    }
+
+    fn exiting(rows: &[Row], pid: i32) -> bool {
+        rows.iter().any(|row| row.pid == pid && row.exiting)
     }
 
     /// Whether the child has ended, without reaping it.
@@ -538,6 +552,8 @@ mod unix {
             until: u32,
             samples: u32,
             list_fails: bool,
+            /// Those that cannot be measured are on their way out.
+            exiting: bool,
         }
 
         impl Failing {
@@ -547,6 +563,7 @@ mod unix {
                     until,
                     samples: 0,
                     list_fails,
+                    exiting: false,
                 }
             }
 
@@ -561,7 +578,11 @@ mod unix {
                 if self.broken() && self.list_fails {
                     return Vec::new();
                 }
-                System.processes()
+                let mut rows = System.processes();
+                if self.broken() && self.exiting {
+                    rows.iter_mut().for_each(|row| row.exiting = true);
+                }
+                rows
             }
 
             fn memory_of(&mut self, pid: i32) -> Option<u64> {
@@ -598,6 +619,14 @@ mod unix {
                     assert!(started.elapsed() < Duration::from_secs(5));
                 }
             }
+        }
+
+        #[test]
+        fn a_process_slow_to_exit_is_waited_for() {
+            let mut probe = Failing::new(1, u32::MAX, false);
+            probe.exiting = true;
+            assert_eq!(run("sleep 0.5; exit 3", &mut probe), Ending::Exited(3));
+            assert!(probe.samples > super::super::UNMEASURED_SAMPLES + 1);
         }
 
         #[test]

@@ -11,15 +11,19 @@ tests. A test that fails next to others goes into ALONE, with the reason.
 Nothing is retried and nothing is left out: the run fails unless every test
 that the binaries list was run or is marked `#[ignore]`.
 
-The number of jobs is --jobs, or RUST_TEST_THREADS, or a third of the
-processors. How long each job took is kept in the target directory, to start
-with the longest ones the next time.
+How many jobs run at once follows the machine: one for each processor, as long
+as each one has JOB_MEMORY_GB of free memory. While the system is short of
+memory, fewer start. --jobs, or RUST_TEST_THREADS, sets another number.
+
+How long each job took is kept in the Git directory, which every worktree
+shares, to start with the longest ones the next time.
 """
 
 import argparse
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -35,19 +39,69 @@ CORPUS = {
     "end_to_end::the_valid_corpus_compiles_and_produces_the_expected_output",
     "end_to_end::the_valid_corpus_matches_in_release_builds",
 }
-CORPUS_PARTS = 8
+CORPUS_PARTS = 36
 # Tests marked `#[ignore]` that the full run includes, and the processes that
 # each one starts at once.
 INCLUDED = {"end_to_end::only_the_known_demos_are_rooted_per_slot": 4}
 # Tests in one process: those of these packages build and run whole programs.
-HEAVY = {"zirk-cli", "zirk-browser"}
-LIGHT_TESTS_PER_JOB = 25
+HEAVY = {"zirk-cli", "zirk-browser", "zirk-fuzz"}
+LIGHT_TESTS_PER_JOB = 3
 RESULT = re.compile(r"^test result: \w+\. (\d+) passed; (\d+) failed; (\d+) ignored", re.M)
 TIME_LIMIT_S = 40 * 60
 # With this many failures something common to all is broken: waiting for the
 # rest only delays the news.
 MOST_FAILURES = 10
 TELL_EVERY_S = 30
+JOB_MEMORY_GB = 1
+
+
+def output(*command):
+    return subprocess.run(command, capture_output=True, text=True).stdout
+
+
+def free_memory_gb():
+    """Memory that programs can take now. None where it cannot be told."""
+    try:
+        if sys.platform == "darwin":
+            text = output("vm_stat")
+            page = int(re.search(r"page size of (\d+)", text)[1])
+            free = re.findall(r"Pages (?:free|inactive|speculative|purgeable):\s+(\d+)", text)
+            return sum(map(int, free)) * page / 1e9
+        return int(re.search(r"MemAvailable:\s+(\d+)", Path("/proc/meminfo").read_text())[1]) / 1e6
+    except (OSError, TypeError):
+        return None
+
+
+def short_of_memory():
+    if sys.platform == "darwin":
+        return output("sysctl", "-n", "kern.memorystatus_vm_pressure_level").strip() not in ("1", "")
+    free = free_memory_gb()
+    return free is not None and free < 2 * JOB_MEMORY_GB
+
+
+def jobs_for_this_machine():
+    if hasattr(os, "sched_getaffinity"):
+        processors = len(os.sched_getaffinity(0))
+    else:
+        processors = os.cpu_count() or 1
+    free = free_memory_gb()
+    room = processors if free is None else int(free / JOB_MEMORY_GB)
+    return max(1, min(processors, room))
+
+
+def end(process):
+    """Ends a job and the programs it started."""
+    if os.name == "nt":
+        subprocess.run(["taskkill", "/F", "/T", "/PID", str(process.pid)], capture_output=True)
+        return
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        process.kill()
+
+
+def interrupted(*_):
+    raise KeyboardInterrupt
 
 
 class Job:
@@ -129,12 +183,27 @@ class Runner:
         self.begin = self.told = time.monotonic()
         self.finished = 0
 
+    def follow_memory(self, most):
+        """Halves the jobs while memory is short, and gives them back after."""
+        while not self.stopped:
+            time.sleep(2)
+            short = short_of_memory()
+            with self.free:
+                before = self.limit
+                self.limit = max(1, self.limit // 2) if short else min(most, self.limit + 1)
+                self.free.notify_all()
+            if short and self.limit != before:
+                print(f"[tests] memory is short: {self.limit} jobs at once", flush=True)
+
     def run(self, jobs):
         threads = []
         for job in jobs:
-            weight = min(job.weight, self.limit)
+            weight = job.weight
             with self.free:
-                self.free.wait_for(lambda: self.stopped or self.used + weight <= self.limit)
+                # One that weighs more than the limit runs with nothing else.
+                self.free.wait_for(
+                    lambda: self.stopped or not self.used or self.used + weight <= self.limit
+                )
                 if self.stopped:
                     break
                 self.used += weight
@@ -176,15 +245,16 @@ class Runner:
             process = subprocess.Popen(
                 job.command, cwd=job.cwd, env=env,
                 stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT,
+                start_new_session=True,  # So that what it starts can be ended with it.
             )
             with self.free:
                 self.running.add(process)
                 if self.stopped:
-                    process.terminate()
+                    end(process)
             try:
                 code = process.wait(TIME_LIMIT_S)
             except subprocess.TimeoutExpired:
-                process.kill()
+                end(process)
                 code = f"none: it took over {TIME_LIMIT_S // 60} minutes"
                 process.wait()
             with self.free:
@@ -202,7 +272,7 @@ class Runner:
         with self.free:
             self.stopped = True
             for process in self.running:
-                process.terminate()
+                end(process)
             self.free.notify_all()
 
 
@@ -226,16 +296,21 @@ def main():
     parser.add_argument("packages", nargs="*")
     options = parser.parse_args()
     limit = options.jobs or int(os.environ.get("RUST_TEST_THREADS") or 0)
-    limit = max(1, limit or (os.cpu_count() or 3) // 3)
+    limit = limit if limit > 0 else jobs_for_this_machine()
 
+    for name in ("SIGTERM", "SIGHUP"):
+        if hasattr(signal, name):
+            signal.signal(getattr(signal, name), interrupted)
+    # The tests spend their time in the compiler, compiling programs: optimized,
+    # it saves far more than the minute it takes to build. Its checks stay on.
+    os.environ.setdefault("CARGO_PROFILE_DEV_OPT_LEVEL", "1")
     begin = time.monotonic()
     found = binaries(options.packages)
     jobs, alone = plan(found)
     print(f"[tests] built in {time.monotonic() - begin:.0f} s: {len(found)} binaries, "
           f"{len(jobs) + len(alone)} jobs, {limit} at once", flush=True)
 
-    target = Path(os.environ.get("CARGO_TARGET_DIR") or ROOT / "target")
-    record = target / "test-times.json"
+    record = ROOT / output("git", "rev-parse", "--git-common-dir").strip() / "test-times.json"
     try:
         times = json.loads(record.read_text())
     except (OSError, ValueError):
@@ -244,6 +319,7 @@ def main():
     jobs.sort(key=lambda job: (-job.weight, -times.get(job.name, 1e9)))
 
     runner = Runner(limit)
+    threading.Thread(target=runner.follow_memory, args=(limit,), daemon=True).start()
     start = time.monotonic()
     try:
         runner.run(jobs)
@@ -260,7 +336,9 @@ def main():
 
     every = jobs + alone
     times.update({job.name: round(job.seconds, 2) for job in every})
-    record.write_text(json.dumps(times, indent=0))
+    fresh = record.with_name(f"{record.name}.{os.getpid()}")
+    fresh.write_text(json.dumps(times, indent=0))
+    fresh.replace(record)
     for job in sorted(every, key=lambda job: -job.seconds)[:15]:
         print(f"[tests] {job.seconds:6.1f} s  {job.name}")
     # A test divided into parts counts once.
@@ -280,4 +358,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except KeyboardInterrupt:
+        sys.exit("[tests] interrupted")

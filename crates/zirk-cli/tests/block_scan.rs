@@ -74,7 +74,8 @@ fn search(name: &str, ty: &str, shape: usize, op: &str, extra: &str, after: &str
     )
 }
 
-fn program() -> String {
+/// `t` is the position of `ty` among the types.
+fn program(t: usize, ty: &str) -> String {
     let mut out = String::from(
         "import { stdout } from std.io;\n\
          import { JSON } from std.json;\n\
@@ -93,56 +94,55 @@ fn program() -> String {
         seed % below
     };
     let mut calls = String::new();
-    for (t, ty) in TYPES.iter().enumerate() {
-        // Arrays that mostly hold one of three values, so that every operator
-        // has long runs to pass.
-        for length in 0..LENGTHS {
-            let common = [2, PIVOT, 8][(length + t) % 3];
-            let odd = 2 + random(3) * 8;
-            let values: Vec<String> = (0..length)
-                .map(|_| {
-                    let value = if ty.starts_with("Float") && random(24) == 0 {
-                        NAN
-                    } else if random(odd) == 0 {
-                        [2, PIVOT, 8][random(3) as usize]
-                    } else {
-                        common
-                    };
-                    literal(ty, value)
-                })
-                .collect();
-            writeln!(
-                out,
-                "fn make_{ty}_{length}(): Array<{ty}> {{ return [{}]; }}",
-                values.join(", ")
-            )
-            .unwrap();
-        }
-        for (op_name, op) in OPS {
-            for shape in 0..6 {
-                let fast = format!("fast_{ty}_{op_name}_{shape}");
-                let slow = format!("slow_{ty}_{op_name}_{shape}");
-                out += &search(&fast, ty, shape, op, "", "");
-                // Counting the turns keeps a loop from being a scan.
-                out += &search(&slow, ty, shape, op, "turns = turns + 1;", " + turns * 0");
-            }
-        }
+    // Arrays that mostly hold one of three values, so that every operator
+    // has long runs to pass.
+    for length in 0..LENGTHS {
+        let common = [2, PIVOT, 8][(length + t) % 3];
+        let odd = 2 + random(3) * 8;
+        let values: Vec<String> = (0..length)
+            .map(|_| {
+                let value = if ty.starts_with("Float") && random(24) == 0 {
+                    NAN
+                } else if random(odd) == 0 {
+                    [2, PIVOT, 8][random(3) as usize]
+                } else {
+                    common
+                };
+                literal(ty, value)
+            })
+            .collect();
         writeln!(
             out,
-            "fn run_{ty}(a: Array<{ty}>, length: Int64, x: {ty}): Int64 {{\n\
+            "fn make_{ty}_{length}(): Array<{ty}> {{ return [{}]; }}",
+            values.join(", ")
+        )
+        .unwrap();
+    }
+    for (op_name, op) in OPS {
+        for shape in 0..6 {
+            let fast = format!("fast_{ty}_{op_name}_{shape}");
+            let slow = format!("slow_{ty}_{op_name}_{shape}");
+            out += &search(&fast, ty, shape, op, "", "");
+            // Counting the turns keeps a loop from being a scan.
+            out += &search(&slow, ty, shape, op, "turns = turns + 1;", " + turns * 0");
+        }
+    }
+    writeln!(
+        out,
+        "fn run_{ty}(a: Array<{ty}>, length: Int64, x: {ty}): Int64 {{\n\
              mut wrong: Int64 = 0;\n\
              mut s: Int64 = -length - 1;\n\
              while s <= length {{",
-        )
-        .unwrap();
-        for (op_name, _) in OPS {
-            for shape in 0..6 {
-                let bounds = match shape {
-                    0 | 1 => "[0]",
-                    2 | 4 => "[length, length - 3, 7]",
-                    _ => "[0, 3, -2]",
-                };
-                writeln!(
+    )
+    .unwrap();
+    for (op_name, _) in OPS {
+        for shape in 0..6 {
+            let bounds = match shape {
+                0 | 1 => "[0]",
+                2 | 4 => "[length, length - 3, 7]",
+                _ => "[0, 3, -2]",
+            };
+            writeln!(
                     out,
                     "for n in {bounds} {{\n\
                      inmut got = fast_{ty}_{op_name}_{shape}(a, s, x, n);\n\
@@ -154,24 +154,23 @@ fn program() -> String {
                      }}"
                 )
                 .unwrap();
-            }
         }
-        out += "s = s + 1;\n}\nreturn wrong;\n}\n";
-        for length in 0..LENGTHS {
-            writeln!(
-                calls,
-                "wrong = wrong + run_{ty}(make_{ty}_{length}(), {length}, {});",
-                literal(ty, PIVOT)
-            )
-            .unwrap();
-        }
-        if ty.starts_with("Float") {
-            writeln!(
-                calls,
-                "wrong = wrong + run_{ty}(make_{ty}_40(), 40, nan{ty}());"
-            )
-            .unwrap();
-        }
+    }
+    out += "s = s + 1;\n}\nreturn wrong;\n}\n";
+    for length in 0..LENGTHS {
+        writeln!(
+            calls,
+            "wrong = wrong + run_{ty}(make_{ty}_{length}(), {length}, {});",
+            literal(ty, PIVOT)
+        )
+        .unwrap();
+    }
+    if ty.starts_with("Float") {
+        writeln!(
+            calls,
+            "wrong = wrong + run_{ty}(make_{ty}_40(), 40, nan{ty}());"
+        )
+        .unwrap();
     }
     writeln!(
         out,
@@ -250,7 +249,7 @@ fn thrower(name: &str, extra: &str) -> String {
     )
 }
 
-fn recursive_program() -> String {
+fn recursive_program(ty: &str) -> String {
     let mut out = String::from(
         "import { stdout } from std.io;\n\
          import { JSON } from std.json;\n\
@@ -263,37 +262,38 @@ fn recursive_program() -> String {
     let mut calls = String::new();
     // What a choice hands back: a managed value or an exception, over values
     // in no order and sorted ones.
-    out += &thrower("fast_throw", "");
-    out += &thrower("slow_throw", "turns = turns + 1;");
-    calls.push_str(
-        "for kind in [0, 1] {\n\
-         inmut a: Array<Int32> = fill_Int32(kind);\n\
-         for p in [0, 1, 2, 3, 33, 34, 5000, 9999] {\n\
-         inmut got = outcome_fast_throw(a, a[p]);\n\
-         inmut want = outcome_slow_throw(a, a[p]);\n\
-         if got != want {\n\
-         stdout.println(\"throw kind {kind} at {p}: {got}, not {want}\");\n\
-         wrong = wrong + 1;\n\
-         }\n\
-         }\n\
-         }\n",
-    );
-    for ty in WIDE {
-        let convert = if ty.starts_with("Float") {
-            format!("v as {ty}")
-        } else {
-            format!("{ty}(v)")
-        };
-        // Kinds: in no order, sorted, reversed, one value, two, sixteen, a
-        // saw, and in no order with a `NaN` where the sample does not read.
-        let nan = if ty.starts_with("Float") {
-            format!("if kind == 7 && i % 156 == 100 {{ a[i] = nan{ty}(); }}\n")
-        } else {
-            String::new()
-        };
-        write!(
-            out,
-            "fn fill_{ty}(kind: Int64): Array<{ty}> {{\n\
+    if ty == "Int32" {
+        out += &thrower("fast_throw", "");
+        out += &thrower("slow_throw", "turns = turns + 1;");
+        calls.push_str(
+            "for kind in [0, 1] {\n\
+             inmut a: Array<Int32> = fill_Int32(kind);\n\
+             for p in [0, 1, 2, 3, 33, 34, 5000, 9999] {\n\
+             inmut got = outcome_fast_throw(a, a[p]);\n\
+             inmut want = outcome_slow_throw(a, a[p]);\n\
+             if got != want {\n\
+             stdout.println(\"throw kind {kind} at {p}: {got}, not {want}\");\n\
+             wrong = wrong + 1;\n\
+             }\n\
+             }\n\
+             }\n",
+        );
+    }
+    let convert = if ty.starts_with("Float") {
+        format!("v as {ty}")
+    } else {
+        format!("{ty}(v)")
+    };
+    // Kinds: in no order, sorted, reversed, one value, two, sixteen, a
+    // saw, and in no order with a `NaN` where the sample does not read.
+    let nan = if ty.starts_with("Float") {
+        format!("if kind == 7 && i % 156 == 100 {{ a[i] = nan{ty}(); }}\n")
+    } else {
+        String::new()
+    };
+    write!(
+        out,
+        "fn fill_{ty}(kind: Int64): Array<{ty}> {{\n\
              inmut a: Array<{ty}> = Array({LONG});\n\
              mut seed: Int64 = 42;\n\
              for mut i: Int64 = 0; i < {LONG}; i++ {{\n\
@@ -310,17 +310,17 @@ fn recursive_program() -> String {
              }}\n\
              return a;\n\
              }}\n"
-        )
-        .unwrap();
-        out += &sort(&format!("fast_sort_{ty}"), ty, "");
-        out += &sort(&format!("slow_sort_{ty}"), ty, "turns = turns + 1;");
-        for (op_name, op) in OPS {
-            for (down, way) in [(false, "up"), (true, "down")] {
-                let fast = format!("fast_{ty}_{op_name}_{way}");
-                let slow = format!("slow_{ty}_{op_name}_{way}");
-                out += &chase(&fast, ty, down, op, "", "");
-                out += &chase(&slow, ty, down, op, "turns = turns + 1;", " + turns * 0");
-                write!(
+    )
+    .unwrap();
+    out += &sort(&format!("fast_sort_{ty}"), ty, "");
+    out += &sort(&format!("slow_sort_{ty}"), ty, "turns = turns + 1;");
+    for (op_name, op) in OPS {
+        for (down, way) in [(false, "up"), (true, "down")] {
+            let fast = format!("fast_{ty}_{op_name}_{way}");
+            let slow = format!("slow_{ty}_{op_name}_{way}");
+            out += &chase(&fast, ty, down, op, "", "");
+            out += &chase(&slow, ty, down, op, "turns = turns + 1;", " + turns * 0");
+            write!(
                     calls,
                     "for kind in [0, 3, 4, 7] {{\n\
                      inmut a: Array<{ty}> = fill_{ty}(kind);\n\
@@ -337,12 +337,12 @@ fn recursive_program() -> String {
                      }}\n"
                 )
                 .unwrap();
-            }
         }
-        // A `NaN` ends every scan of a sort, which then has no order to reach.
-        write!(
-            calls,
-            "for kind in [0, 1, 2, 3, 4, 5, 6] {{\n\
+    }
+    // A `NaN` ends every scan of a sort, which then has no order to reach.
+    write!(
+        calls,
+        "for kind in [0, 1, 2, 3, 4, 5, 6] {{\n\
              inmut fast: Array<{ty}> = fill_{ty}(kind);\n\
              inmut slow: Array<{ty}> = fill_{ty}(kind);\n\
              fast_sort_{ty}(fast, 0, {LONG} - 1);\n\
@@ -351,9 +351,8 @@ fn recursive_program() -> String {
              if fast[i] != slow[i] {{ wrong = wrong + 1; }}\n\
              }}\n\
              }}\n"
-        )
-        .unwrap();
-    }
+    )
+    .unwrap();
     writeln!(
         out,
         "fn main(): Void {{\nmut wrong: Int64 = 0;\n{calls}stdout.println(\"wrong: {{wrong}}\");\n}}\nmain();"
@@ -373,16 +372,32 @@ fn compiler() -> PathBuf {
 
 #[test]
 fn a_scan_ends_where_the_plain_loop_does() {
-    check("block_scan", &program());
+    check(
+        "block_scan",
+        &std::array::from_fn::<_, 6, _>(|t| (TYPES[t], program(t, TYPES[t]))),
+    );
 }
 
 #[test]
 fn a_recursive_scan_ends_where_the_plain_loop_does() {
-    check("block_scan_recursive", &recursive_program());
+    check(
+        "block_scan_recursive",
+        &WIDE.map(|ty| (ty, recursive_program(ty))),
+    );
+}
+
+/// Checks the programs of every type at once: one program for all of them
+/// takes most of a minute to compile.
+fn check(name: &str, programs: &[(&str, String)]) {
+    std::thread::scope(|scope| {
+        for (ty, source) in programs {
+            scope.spawn(move || check_program(&format!("{name}_{ty}"), source));
+        }
+    });
 }
 
 /// Builds `source` optimized and expects it to report nothing wrong.
-fn check(name: &str, source: &str) {
+fn check_program(name: &str, source: &str) {
     let directory = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
     std::fs::create_dir_all(&directory).expect("create the directory");
     std::fs::write(directory.join("scan.zrk"), source).expect("write the program");

@@ -91,6 +91,21 @@ tokio-tungstenite = { version = "0.30.0", default-features = false, features = [
 # inkwell no se declara acá: su conjunto de features depende del target y se
 # define en crates/zirk-codegen-llvm/Cargo.toml. Ver el issue #2.
 
+# The tests build and run more than a thousand programs with the compiler of
+# this profile, which spends much of its time in the digests and the parsers of
+# its dependencies. They are compiled once, so optimizing them costs little. The
+# crates of the compiler change all the time, and optimizing them takes minutes.
+[profile.dev.package."*"]
+opt-level = 3
+
+# These two go into every program the tests build and run: a loop of a program
+# calls them at each step, and what they weigh is linked each time.
+[profile.dev.package.zirk-runtime]
+opt-level = 1
+
+[profile.dev.package.zirk-runtime-core]
+opt-level = 1
+
 [profile.release]
 lto = true
 codegen-units = 1

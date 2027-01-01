@@ -178,8 +178,9 @@ fn an_inner_layer_is_held_to_the_expansion_limit() {
 
 #[test]
 fn input_that_yields_nothing_is_held_to_the_time_budget() {
-    // One poll of the codec would read all of it.
-    let body = empty_blocks(200_000);
+    // One poll of the codec would read all of it, and an optimized one takes
+    // well over the budget to do so.
+    let body = empty_blocks(4_000_000);
     let length = body.len();
     let (result, read) = bounded(async move {
         let (input, compressed) = HttpBodyReader::new(HttpStreamingBody::Buffered {
