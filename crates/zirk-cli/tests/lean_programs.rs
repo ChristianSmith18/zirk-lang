@@ -1,0 +1,176 @@
+//! What a program built with `--release` leaves out: the parts of a library
+//! and of the runtime that it cannot reach.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+const LIBRARY: &str = r#"
+fn wrap(name: String): String { return "inner " + name; }
+
+share fn greet(name: String): String { return wrap(name); }
+
+share fn report(name: String): String { return "marker-function " + name; }
+
+share class Counter {
+    value: Int32;
+    public construct(value: Int32) { this.value = value; }
+    public show(): String { return "marker-class " + this.value.to_string(); }
+}
+
+share class Greeter {
+    name: String;
+    public construct(name: String) { this.name = name; }
+    public hello(): String { return "hello " + this.name; }
+    public bye(): String { return "marker-method " + this.name; }
+}
+"#;
+
+struct Workspace(PathBuf);
+
+impl Workspace {
+    fn new(name: &str) -> Self {
+        let root =
+            std::env::temp_dir().join(format!("zirk-lean-programs-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("home")).unwrap();
+        Self(root)
+    }
+
+    fn write(&self, path: &str, text: &str) {
+        let path = self.0.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+
+    fn zirk(&self, directory: &str, arguments: &[&str]) -> String {
+        let output = Command::new(env!("CARGO_BIN_EXE_zirk"))
+            .args(arguments)
+            .current_dir(self.0.join(directory))
+            .env("HOME", self.0.join("home"))
+            .env("LOCALAPPDATA", self.0.join("home"))
+            .output()
+            .expect("run the compiler");
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{arguments:?}: {error}");
+        String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n")
+    }
+
+    fn with_library(name: &str, main: &str) -> Self {
+        let it = Self::new(name);
+        it.write(
+            "tools/.zkinit",
+            "project { name: \"acme.tools\"; version: \"1.0.0\"; type: package; root: \"src/package.zrk\"; }\n",
+        );
+        it.write("tools/src/package.zrk", LIBRARY);
+        it.zirk(
+            "tools",
+            &["package", "create", ".", "--output", "../tools.zpkg"],
+        );
+        it.write(
+            "app/.zkinit",
+            "project { name: \"app\"; version: \"1.0.0\"; type: application; entry: \"src/main.zrk\"; }\ndependencies { acme.tools: { from: \"path:../tools.zpkg\"; version: \"=1.0.0\"; } }\n",
+        );
+        it.write("app/src/main.zrk", main);
+        it.zirk("app", &["install"]);
+        it
+    }
+}
+
+impl Drop for Workspace {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn program(directory: &Path, name: &str) -> PathBuf {
+    directory
+        .join("build")
+        .join(format!("{name}{}", std::env::consts::EXE_SUFFIX))
+}
+
+fn holds(bytes: &[u8], text: &str) -> bool {
+    bytes
+        .windows(text.len())
+        .any(|window| window == text.as_bytes())
+}
+
+fn output_of(program: &Path) -> String {
+    let output = Command::new(program).output().expect("run the program");
+    assert!(output.status.success());
+    String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n")
+}
+
+#[test]
+fn a_program_takes_from_a_library_only_what_it_calls() {
+    let workspace = Workspace::with_library(
+        "library",
+        r#"import { stdout } from std.io;
+import { greet, Greeter } from acme.tools;
+stdout.println(greet("Ada"));
+stdout.println(Greeter("Ada").hello());
+"#,
+    );
+    workspace.zirk("app", &["build", "--release"]);
+    let program = program(&workspace.0.join("app"), "app");
+    let bytes = std::fs::read(&program).unwrap();
+    for (text, expected) in [
+        ("inner ", true),
+        ("marker-function", false),
+        ("marker-class", false),
+        ("marker-method", false),
+    ] {
+        assert_eq!(holds(&bytes, text), expected, "{text}");
+    }
+    assert_eq!(output_of(&program), "inner Ada\nhello Ada\n");
+}
+
+/// The class that answers is not known where the call is, so every class that
+/// can answer keeps the method.
+#[test]
+fn a_method_called_through_a_base_class_stays() {
+    let workspace = Workspace::with_library(
+        "base",
+        r#"import { stdout } from std.io;
+import { Greeter } from acme.tools;
+
+class Loud extends Greeter {
+    public construct(name: String) { super(name); }
+    #override
+    public bye(): String { return "BYE"; }
+}
+
+abstract class Shape {
+    abstract area(): Int32;
+}
+class Square implements Shape {
+    side: Int32;
+    public construct(side: Int32) { this.side = side; }
+    public area(): Int32 { return this.side * this.side; }
+}
+
+fn leave(greeter: Greeter): String { return greeter.bye(); }
+fn measure(shape: Shape): Int32 { return shape.area(); }
+
+stdout.println(leave(Greeter("Ada")));
+stdout.println(leave(Loud("Ada")));
+stdout.println(measure(Square(3)));
+"#,
+    );
+    workspace.zirk("app", &["build", "--release"]);
+    let program = program(&workspace.0.join("app"), "app");
+    assert_eq!(output_of(&program), "marker-method Ada\nBYE\n9\n");
+}
+
+#[test]
+fn the_declarations_of_an_installed_library_can_be_listed() {
+    let workspace = Workspace::with_library("declarations", "");
+    let listed = workspace.zirk("app", &["api", "acme.tools"]);
+    for declaration in [
+        "share fn greet(name: String): String",
+        "share class Greeter",
+        "bye(): String",
+    ] {
+        assert!(listed.contains(declaration), "{declaration}: {listed}");
+    }
+    assert!(!listed.contains("wrap"), "{listed}");
+}

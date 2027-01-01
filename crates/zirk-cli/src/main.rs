@@ -1728,7 +1728,9 @@ fn help_text() -> String {
     line!(
         "  info FILE --routes  tell which HTTP routes may run on several threads, and why the others may not"
     );
-    line!("  api <target> [name]  list the public API of a file, project, or std package");
+    line!(
+        "  api <target> [name]  list the public API of a file, project, dependency, or std package"
+    );
     line!("  lint [path]...     report likely mistakes (--json, --fail-on=error)");
     line!("  doc [project]      write the API page to build/doc (--all, --out)");
     line!("  openapi [project-or-source] [--output FILE]  emit checked route API metadata");

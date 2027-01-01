@@ -430,6 +430,12 @@ fn finish(
         ir.called_from_outside = Some(outside);
     }
 
+    if Names::kept_by(product, optimization) == Names::LeftOut {
+        let packages = (portable_packages.iter_mut()).map(|package| &mut package.module);
+        let mut modules: Vec<_> = std::iter::once(&mut ir).chain(packages).collect();
+        zirk_ir::leave_out_uncalled_methods(&mut modules);
+    }
+
     // A malformed IR is a compiler bug, not a user error. It is reported as
     // such so nobody wastes time looking for the mistake in their own code.
     if let Err(errors) = zirk_ir::verify(&ir) {
@@ -1109,11 +1115,7 @@ fn write_compiled_package_union_metadata(
 }
 
 /// Links the object with the Zirk runtime.
-fn link(
-    objects: &[PathBuf],
-    executable: &Path,
-    names: Names,
-) -> Result<(), Box<Diagnostic>> {
+fn link(objects: &[PathBuf], executable: &Path, names: Names) -> Result<(), Box<Diagnostic>> {
     let runtime = locate_runtime()?;
     let driver = link_driver();
 

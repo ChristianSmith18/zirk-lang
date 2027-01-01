@@ -370,8 +370,23 @@ fn symbol_answer(
     }
 }
 
-/// Lists the public API of a source file, a project directory, or a bundled
-/// standard-library package, optionally only the declarations called `name`.
+/// The folder of a dependency of the project of the current folder. A package
+/// without sources has there the declarations of what it shares.
+fn dependency_folder(name: &str) -> Option<PathBuf> {
+    use crate::project;
+
+    let manifest_path = project::discover(Path::new("."))?;
+    let root = manifest_path.parent()?;
+    let manifest = project::read_manifest(&manifest_path).ok()?;
+    let lock = project::read_lockfile(&root.join("zirk.lock")).ok()?;
+    let entries = project::resolve_package_roots_with_dev(root, &manifest, &lock, true).ok()?;
+    let manifest_path = project::discover(entries.get(name)?)?;
+    Some(manifest_path.parent()?.to_path_buf())
+}
+
+/// Lists the public API of a source file, a project directory, a dependency of
+/// the current project, or a bundled standard-library package, optionally only
+/// the declarations called `name`.
 pub fn api_answer(target: &str, name: Option<&str>) -> Result<ApiAnswer, QueryFailure> {
     let mut sink = DiagnosticSink::new();
     let raw = Path::new(target);
@@ -405,13 +420,18 @@ pub fn api_answer(target: &str, name: Option<&str>) -> Result<ApiAnswer, QueryFa
             .map(|name| format!("{name}/package.zrk"))
             .filter(|relative| bundled::source(relative).is_some());
         let Some(entry) = entry else {
+            if let Some(folder) = dependency_folder(target) {
+                let mut answer = api_answer(&folder.to_string_lossy(), name)?;
+                target.clone_into(&mut answer.target);
+                return Ok(answer);
+            }
             return Err(QueryFailure::diagnostic(
                 Diagnostic::error(codes::INVALID_USAGE, format!("unknown target: `{target}`"))
                     .with_cause(
-                        "it is not a source file, a project directory, or a standard-library package",
+                        "it is not a source file, a project directory, a dependency of this project, or a standard-library package",
                     )
                     .with_help(
-                        "write `zirk api program.zrk`, `zirk api .`, or `zirk api std.path`",
+                        "write `zirk api program.zrk`, `zirk api .`, `zirk api acme.http`, or `zirk api std.path`",
                     ),
             ));
         };

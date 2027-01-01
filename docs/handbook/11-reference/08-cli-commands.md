@@ -76,7 +76,7 @@ columns counted in Unicode characters.
 | `zirk info FILE:LINE:COLUMN` | The symbol at a position: kind, type, signature, documentation, and definition |
 | `zirk info FILE:LINE:COLUMN --references` | The same, plus its references in the loaded program |
 | `zirk info FILE --routes` | Which HTTP routes may run on several threads, and what keeps each of the others on one |
-| `zirk api TARGET [NAME]` | The public API of a source file, a project directory, or a standard-library package such as `std.path`; `NAME` keeps one declaration and its members |
+| `zirk api TARGET [NAME]` | The public API of a source file, a project directory, a dependency of the current project, or a standard-library package such as `std.path`; `NAME` keeps one declaration and its members |
 
 Add `--json` for one JSON object on standard output. The line and column of
 `info` are read from the right, so a path may contain colons. Diagnostics in an

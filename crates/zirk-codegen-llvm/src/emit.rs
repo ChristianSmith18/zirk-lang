@@ -8842,9 +8842,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                             self.context.const_struct(
                                 &[
                                     key_global.as_pointer_value().into(),
-                                    usize_type
-                                        .const_int(key.len() as u64, false)
-                                        .into(),
+                                    usize_type.const_int(key.len() as u64, false).into(),
                                     self.context
                                         .i32_type()
                                         .const_int(u64::from(requirement.tag), false)

@@ -31,9 +31,7 @@ fn tasks() -> std::sync::MutexGuard<'static, HashMap<TaskId, Causes>> {
     static CAUSES: OnceLock<Mutex<HashMap<TaskId, Causes>>> = OnceLock::new();
     CAUSES
         .get_or_init(|| {
-            crate::network_hooks::on_task_end_close_sockets(
-                crate::network_api::close_task_streams,
-            );
+            crate::network_hooks::on_task_end_close_sockets(crate::network_api::close_task_streams);
             Mutex::default()
         })
         .lock()
