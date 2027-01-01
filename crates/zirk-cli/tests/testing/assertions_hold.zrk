@@ -45,6 +45,8 @@ assert.contains("hello", "ell");
 assert.empty(nothing);
 assert.length([1, 2], 2);
 assert.sequence_equal([1, 2, 3], [1, 2, 3]);
+assert.sequence_equal([1, 2, 3].filter((value) => value > 3), []);
+assert.sequence_equal([], []);
 assert.approx(0.1 + 0.2, 0.3, tolerance: 0.000001);
 assert.is_ok(good());
 assert.is_error(bad());

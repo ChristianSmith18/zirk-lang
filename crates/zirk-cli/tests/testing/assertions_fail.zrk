@@ -38,6 +38,8 @@ try {
         (): Void => assert.length(nothing, 2),
         (): Void => assert.sequence_equal([1, 2, 3], [1, 5, 3]),
         (): Void => assert.sequence_equal([1], [1, 2]),
+        (): Void => assert.sequence_equal([4, 5], []),
+        (): Void => assert.sequence_equal([], [6]),
         (): Void => assert.approx(1.0, 2.0, tolerance: 0.5),
         (): Void => assert.is_ok(bad()),
         (): Void => assert.is_error(good()),

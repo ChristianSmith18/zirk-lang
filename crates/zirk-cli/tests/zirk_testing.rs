@@ -168,6 +168,11 @@ fn a_failed_assertion_reports_its_values_and_its_own_line() {
             "assert.sequence_equal([1], [1, 2])",
             "expected [1, 2], actual [1]",
         ),
+        (
+            "assert.sequence_equal([4, 5], [])",
+            "expected [], actual [4, 5]",
+        ),
+        ("assert.sequence_equal([], [6])", "expected [6], actual []"),
         ("assert.approx(1.0", "expected 2 within 0.5, actual 1"),
         ("assert.is_ok(bad())", "expected Ok, actual Error: no"),
         ("assert.is_error(good())", "expected Error, actual Ok: 3"),
