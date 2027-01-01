@@ -44,6 +44,7 @@ const REGISTERS: &[&str] = &[
     "HTTPRouter.route_result",
     "HTTPRouter.add_middleware",
     "HTTPRouter.add_middleware_result",
+    "HTTPRouter.on_rejection",
     "HTTPRouteHandler.create",
     "HTTPRouteHandler.create_with_lifecycle",
 ];

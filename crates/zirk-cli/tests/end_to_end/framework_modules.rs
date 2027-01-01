@@ -5,7 +5,7 @@ use super::*;
 use std::net::SocketAddr;
 
 const FRAMEWORK: &str = r#"
-import { HTTPModule, HTTPModuleEvent, HTTPModuleEventKind, HTTPNext, HTTPRequest, HTTPResponder, HTTPResponse, HTTPRouter, HTTPRouteStep, HTTPServer } from std.http;
+import { HTTPModule, HTTPModuleEvent, HTTPModuleEventKind, HTTPNext, HTTPRejection, HTTPRejectionSource, HTTPRequest, HTTPResponder, HTTPResponse, HTTPRouter, HTTPRouteStep, HTTPServer } from std.http;
 import { stdout } from std.io;
 
 class RouteDescriptor { construct(public method: String, public path: String, public handler: String, public response_type: String, public media_types: String) {} }
@@ -37,6 +37,7 @@ share fn dec Get(path: String) { method(target) { } }
 share fn dec Guards(guard: Class<Guard>) { method(target) { } }
 share fn dec Wrap(step: Class<HTTPRouteStep>) { method(target) { } }
 share fn dec Path(key: String) { parameter(target) { match target.transform { Augment(builder) => { builder.emit_metadata("route_parameter", RouteParameterDescriptor(target.name, target.position, target.name, target.type_name, "path", key, no_strings())); } _ => {} } } }
+share fn dec From(source: String, key: String, rule: String) { parameter(target) { match target.transform { Augment(builder) => { builder.emit_metadata("route_parameter", RouteParameterDescriptor(target.name, target.position, target.name, target.type_name, source, key, [rule])); } _ => {} } } }
 share fn dec Body() { parameter(target) { match target.transform { Augment(builder) => { builder.emit_metadata("route_parameter", RouteParameterDescriptor(target.name, target.position, target.name, target.type_name, "json_body", "", no_strings())); } _ => {} } } }
 share fn dec Length(minimum: Int32) { attribute(target) { match target.transform { Augment(builder) => { builder.require_min_length(minimum); } _ => {} } } }
 share fn dec Injectable(scope: String = "application") { class(target) { match target.transform { Augment(builder) => {
@@ -88,6 +89,16 @@ share class App {
             if elapsed != null { text += elapsed >= 0ms && elapsed < 1m ? " done" : " wrong time"; }
             stdout.println(text);
         }));
+    }
+    // Every detail of a rejection, so that a test can compare it.
+    explaining(): App {
+        this.router.on_rejection((request: HTTPRequest, rejection: HTTPRejection): HTTPResponse => {
+            inmut source = match rejection.source { HTTPRejectionSource.Path => "path"; HTTPRejectionSource.Query => "query"; HTTPRejectionSource.Header => "header"; HTTPRejectionSource.Cookie => "cookie"; HTTPRejectionSource.Body => "body"; };
+            mut text = request.path() + "|" + source + "|" + rejection.name + "|" + rejection.message;
+            for issue in rejection.issues { text += "|" + issue.path + " " + issue.rule + " " + issue.message; }
+            return HTTPResponse.from_text(rejection.status == 400 ? 422 : rejection.status, text);
+        });
+        return this;
     }
     everywhere<S>(step: Class<S>): App throws Throwable {
         _ = this.router.add_step(this.application.step(step));
@@ -259,11 +270,16 @@ fn send(
             }
         }
     };
+    let json = if headers.starts_with("Content-Type") {
+        ""
+    } else {
+        "Content-Type: application/json\r\n"
+    };
     let exchange = |stream: &mut std::net::TcpStream| -> std::io::Result<String> {
         stream.set_read_timeout(Some(std::time::Duration::from_secs(30)))?;
         stream.write_all(
             format!(
-                "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{headers}Connection: close\r\n\r\n{body}",
+                "POST {path} HTTP/1.1\r\nHost: localhost\r\n{json}Content-Length: {}\r\n{headers}Connection: close\r\n\r\n{body}",
                 body.len()
             )
             .as_bytes(),
@@ -567,4 +583,137 @@ fn a_provider_that_is_not_shared_is_reported_at_its_class() {
     assert!(error.contains("class `Secret` must be `share`"), "{error}");
     assert!(error.contains("main.zrk"), "{error}");
     assert!(!error.contains("generated"), "{error}");
+}
+
+const REJECTING: &str = r#"
+import { App, Body, Controlled, Controller, From, Get, Length, Module, Path, Wrap, Injectable } from "./framework";
+import { HTTPNext, HTTPRequest, HTTPResponse, HTTPRouteStep } from std.http;
+import { JSON, JSONCodec, JsonConversionError } from std.json;
+import { ValidationError } from std.data::validate;
+import { stdout } from std.io;
+
+share class City { @Length(3) name: String; }
+share class NewItem { @Length(3) name: String; amount: Int32 = 1; city: City?; @Length(2) tag: String = "none"; }
+share class Manual { public mut text: String; construct(text: String) { this.text = text; } }
+share class ManualCodec implements JSONCodec<Manual> {
+    construct() {}
+    decode(value: Dynamic): Manual throws JsonConversionError { throw JsonConversionError("private detail"); }
+    encode(value: Manual): Dynamic { return value.text; }
+}
+@Injectable() share class Marker implements HTTPRouteStep {
+    construct() {}
+    run(request: HTTPRequest, next: HTTPNext): HTTPResponse { return HTTPResponse.from_text(200, "marked"); }
+}
+@Controller("/items") share class Items implements Controlled {
+    construct() {}
+    @Get("/new") create(@Body() data: NewItem): String { return data.name; }
+    @Get("/manual") manual(@Body() data: Manual): String { return data.text; }
+    @Get("/by/:id") by(@Path("id") id: Int32): String { return id.to_string(); }
+    @Get("/limited/:id") limited(@From("path", "id", "min:1") id: Int32): String { return id.to_string(); }
+    @Get("/list") list(@From("query", "page", "max:9") page: Int32 = 1): String { return page.to_string(); }
+    @Get("/key") key(@From("header", "x-key", "min_length:4") key: String): String { return key; }
+    @Get("/session") session(@From("cookie", "session", "non_empty") session: String): String { return session; }
+}
+@Module([Items], [], [Marker], []) share class AppModule implements Controlled { construct() {} }
+
+fn main(): Void {
+    try { inmut app: App = App.create(AppModule)EXPLAINING; app.listen("ADDRESS", REQUESTS); } catch Throwable(_) { stdout.println("not started"); }
+}
+main();
+"#;
+
+#[test]
+fn a_framework_writes_the_answer_to_what_a_route_rejects() {
+    let long = format!("{{\"name\":\"{}\"}}", "a".repeat(1_100_000));
+    let requests = [
+        (
+            "/items/new",
+            "",
+            r#"{"name":"la","amount":0,"city":{"name":"x"},"tag":"y"}"#,
+        ),
+        ("/items/new", "", r#"{"name":"lamp"}"#),
+        ("/items/new", "", r#"{"amount":2}"#),
+        ("/items/new", "", "{"),
+        ("/items/new", "Content-Type: text/plain\r\n", "{}"),
+        // What the program wrote in its own error stays in the server.
+        ("/items/manual", "", "{}"),
+        ("/items/by/x", "", ""),
+        ("/items/limited/0", "", ""),
+        ("/items/list?page=10", "", ""),
+        ("/items/list?page=x", "", ""),
+        ("/items/list", "", ""),
+        ("/items/key", "", ""),
+        ("/items/key", "X-Key: abc\r\n", ""),
+        ("/items/session", "Cookie: session=\r\n", ""),
+        ("/items/new", "", long.as_str()),
+    ];
+    let application = REJECTING.replace("EXPLAINING", ".explaining()");
+    let (_, answers) = serve("rejecting", &application, &requests);
+    let expected = [
+        (
+            422,
+            "/items/new|body|data|Invalid JSON request body\
+             |name Length must have at least 3 characters\
+             |city.name Length must have at least 3 characters\
+             |tag Length must have at least 2 characters",
+        ),
+        (200, "lamp"),
+        (422, "/items/new|body|data|Invalid JSON request body"),
+        (422, "/items/new|body|data|Invalid JSON request body"),
+        (415, "/items/new|body|data|Unsupported media type"),
+        (422, "/items/manual|body|data|Invalid JSON request body"),
+        (422, "/items/by/x|path|id|Invalid route parameter"),
+        (
+            422,
+            "/items/limited/0|path|id|Invalid route parameter|id Min must be at least 1",
+        ),
+        (
+            422,
+            "/items/list|query|page|Invalid query parameter: page|page Max must be at most 9",
+        ),
+        (422, "/items/list|query|page|Invalid query parameter: page"),
+        (200, "1"),
+        (
+            422,
+            "/items/key|header|x-key|Missing header parameter: x-key",
+        ),
+        (
+            422,
+            "/items/key|header|x-key|Invalid header parameter: x-key\
+             |x-key Length must have a length of at least 4",
+        ),
+        (
+            422,
+            "/items/session|cookie|session|Invalid cookie parameter: session\
+             |session NotEmpty must not be empty",
+        ),
+        (413, "/items/new|body|data|Request body too large"),
+    ];
+    for ((answer, expected), request) in answers.iter().zip(expected).zip(requests) {
+        assert_eq!((answer.0, answer.1.as_str()), expected, "{}", request.0);
+    }
+
+    // Without a hook, no answer says more than it did.
+    let application = REJECTING.replace("EXPLAINING", "");
+    let (_, answers) = serve("rejecting_plainly", &application, &requests);
+    let plain = [
+        (400, "Invalid JSON request body"),
+        (200, "lamp"),
+        (400, "Invalid JSON request body"),
+        (400, "Invalid JSON request body"),
+        (415, "Unsupported media type"),
+        (400, "Invalid JSON request body"),
+        (400, "Invalid route parameter"),
+        (400, "Invalid route parameter"),
+        (400, "Invalid query parameter: page"),
+        (400, "Invalid query parameter: page"),
+        (200, "1"),
+        (400, "Missing header parameter: x-key"),
+        (400, "Invalid header parameter: x-key"),
+        (400, "Invalid cookie parameter: session"),
+        (413, "Request body too large"),
+    ];
+    for ((answer, expected), request) in answers.iter().zip(plain).zip(requests) {
+        assert_eq!((answer.0, answer.1.as_str()), expected, "{}", request.0);
+    }
 }
