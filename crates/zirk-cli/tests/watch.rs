@@ -430,6 +430,29 @@ requires { network.listen; }
         server.session.interrupt();
     }
 
+    /// An object made before the change does not have the new field.
+    #[test]
+    fn a_server_starts_again_when_a_class_has_another_field() {
+        let mut server = Server::start("field");
+        assert_eq!(server.count("hello ", ".label"), 1);
+        assert_eq!(server.count("hello ", ".label"), 2);
+        let program = Server::program(server.address, GREETING, LABEL)
+            .replace(
+                "private mut count: Int64;",
+                "private mut step: Int64; private mut count: Int64;",
+            )
+            .replace("this.count = 0;", "this.step = 10; this.count = 0;")
+            .replace("this.count += 1;", "this.count += this.step;");
+        server.session.write(&program);
+        let seen = server.session.wait_for("listening");
+        assert!(
+            seen.iter().any(|line| line.contains("restarting: a type")),
+            "{seen:#?}"
+        );
+        assert_eq!(server.count("hello ", ".label"), 10);
+        server.session.interrupt();
+    }
+
     #[test]
     fn a_mistake_leaves_the_server_as_it_was() {
         let mut server = Server::start("mistake");

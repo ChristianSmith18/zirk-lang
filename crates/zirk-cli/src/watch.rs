@@ -31,8 +31,21 @@ const TIME_TO_END: Duration = Duration::from_secs(5);
 /// Files of a directory that are looked at after a build that failed.
 const MOST_FILES: usize = 20_000;
 
+pub struct Options {
+    pub json: bool,
+    /// Starts the program again on every change, also when it could receive
+    /// the change while it runs.
+    pub restart: bool,
+    pub color: Color,
+}
+
 /// Watches the program at `path` until the user interrupts it.
-pub fn run(path: &Path, output_dir: &Path, json: bool, color: Color) -> i32 {
+pub fn run(path: &Path, output_dir: &Path, options: Options) -> i32 {
+    let Options {
+        json,
+        restart,
+        color,
+    } = options;
     let Some(interruptions) = Interruptions::listen() else {
         eprintln!("ERROR: could not listen to the signals of this process");
         return 1;
@@ -85,7 +98,10 @@ pub fn run(path: &Path, output_dir: &Path, json: bool, color: Color) -> i32 {
         }
         if built {
             let launch = Launch::now(path, json);
-            match program.replace(&launch, &compilation) {
+            let replaced = (!restart)
+                .then(|| program.replace(&launch, &compilation))
+                .flatten();
+            match replaced {
                 Some(Ok(())) => {
                     let took = start.elapsed().as_secs_f64();
                     let file = changed.as_deref().map_or_else(String::new, shown);

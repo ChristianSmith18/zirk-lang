@@ -147,6 +147,7 @@ zirk watch src/dev.zrk
 
 `watch` takes the same path as `run`. It builds the program, starts it, and
 does both again when one of the files it was built from changes, until Ctrl-C.
+On macOS, a server receives some changes without starting again.
 
 - A build that fails reports its errors and leaves the previous version running.
 - The previous program gets the signal to end, and has five seconds to finish

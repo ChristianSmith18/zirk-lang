@@ -113,10 +113,10 @@ impl Running {
                 if door.is_some_and(|signature| *signature != function.signature) {
                     return Err(format!("the signature of `{}` changed", shown(name)));
                 }
-                if before.functions.contains_key(name) {
-                    if prepares.contains(name.as_str()) || !answers.contains(name.as_str()) {
-                        return Err(format!("`{}` does not only answer requests", shown(name)));
-                    }
+                if before.functions.contains_key(name)
+                    && (prepares.contains(name.as_str()) || !answers.contains(name.as_str()))
+                {
+                    return Err(format!("`{}` does not only answer requests", shown(name)));
                 }
                 update.replacements.push(function.symbols(module, name));
                 update.names.push(shown(name));
