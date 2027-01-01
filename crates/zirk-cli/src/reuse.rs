@@ -159,7 +159,7 @@ struct Packages {
 
 impl Packages {
     /// Resolves them the way the loader does, with the same checks.
-    fn resolve(manifest_path: &Path) -> Option<(Self, project::ProjectManifest)> {
+    fn resolve(manifest_path: &Path) -> Option<Self> {
         let root = manifest_path.parent()?;
         let manifest = project::read_manifest(manifest_path).ok()?;
         let lock_path = root.join("zirk.lock");
@@ -183,14 +183,11 @@ impl Packages {
             .into_iter()
             .map(|(name, content)| (name, (content.version, content.content)))
             .collect();
-        Some((
-            Self {
-                entries,
-                artifacts: resolved.artifacts,
-                contents,
-            },
-            manifest,
-        ))
+        Some(Self {
+            entries,
+            artifacts: resolved.artifacts,
+            contents,
+        })
     }
 
     /// The files of each package that a build reads besides its sources.
@@ -236,12 +233,7 @@ impl Surroundings {
             Input::read(&manifest)?,
             Input::read(&manifest.with_file_name("zirk.lock"))?,
         ];
-        let (packages, manifest) = Packages::resolve(&manifest)?;
-        // A generator is a program of the project: what it reads is not known
-        // here.
-        if !manifest.generators.is_empty() {
-            return None;
-        }
+        let packages = Packages::resolve(&manifest)?;
         Some(Self {
             manifest_files,
             package_files: packages.files()?,
@@ -350,7 +342,7 @@ impl Launch {
             return None;
         }
         let packages = match &self.conditions.manifest {
-            Some(manifest) => Some(Packages::resolve(manifest)?.0),
+            Some(manifest) => Some(Packages::resolve(manifest)?),
             None => None,
         };
         let package_files = match &packages {
@@ -382,12 +374,7 @@ impl Launch {
         inputs.extend(self.manifest_files.iter().cloned());
         let (packages, package_files) = match &self.conditions.manifest {
             Some(manifest) => {
-                let (packages, manifest) = Packages::resolve(manifest)?;
-                // A generator is a program of the project: what it reads is
-                // not known here.
-                if !manifest.generators.is_empty() {
-                    return None;
-                }
+                let packages = Packages::resolve(manifest)?;
                 let files = packages.files()?;
                 (Some(packages), files)
             }

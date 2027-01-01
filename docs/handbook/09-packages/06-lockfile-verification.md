@@ -18,8 +18,8 @@ package can import only files that the hash covers. An earlier `zirk.lock`, whos
 hashes of sources start with `sha256:`, is refused until `zirk install` rewrites
 it; permissions for a project with such dependencies are then asked for again.
 
-A source dependency (Git, path, or workspace) is compiled from its sources,
-including a generator it provides. Precompiled files in its tree are ignored.
+A source dependency (Git, path, or workspace) is compiled from its sources.
+Precompiled files in its tree are ignored.
 Only a package the package manager materialized from a `.zpkg` is built from
 precompiled files, and every build checks those files, for direct and
 transitive dependencies alike, against the artifact the lock entry names.

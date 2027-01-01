@@ -1145,7 +1145,6 @@ fn standalone_manifest(script: &Path) -> Result<(PathBuf, ProjectManifest), Appr
         globals: BTreeMap::new(),
         requires: BTreeSet::new(),
         resources: BTreeMap::new(),
-        generators: BTreeMap::new(),
         spans: Default::default(),
         environment_permissions: Default::default(),
         network_permissions: Default::default(),

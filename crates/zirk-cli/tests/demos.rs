@@ -52,7 +52,6 @@ const PROJECTS: &[(&str, Project)] = &[
         "60-signed-decorator-package/producer",
         Project::Check("publishes with a generated key; see its run.sh"),
     ),
-    ("61-angular-component", Project::Run),
     (
         "61-decorator-delivery",
         Project::Skip("only a README over other demos"),
@@ -183,19 +182,7 @@ fn cases(root: &Path) -> Vec<Case> {
 fn verify(root: &Path, case: &Case, build: &[&str]) -> Result<(), String> {
     let mut directory = root.to_path_buf();
     let mut target = case.path.clone();
-    if case.path == "demo/61-angular-component" {
-        // The application consumes the component through its packed artifact.
-        let component = root.join(&case.path);
-        zirk(root, &component, &["install"])?;
-        zirk(
-            root,
-            &component,
-            &["package", "create", "--output", "component.zpkg"],
-        )?;
-        directory = component.join("app");
-        zirk(root, &directory, &["install"])?;
-        target = ".".to_owned();
-    } else if root.join(&case.path).is_dir() {
+    if root.join(&case.path).is_dir() {
         // A project builds into `build/` of the current directory, under the
         // name of its manifest, so projects running at once each need their own.
         directory = root.join(&case.path);

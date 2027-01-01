@@ -175,41 +175,6 @@ fn a_transitive_artifact_is_checked_against_its_digest_at_build() {
     );
 }
 
-/// A generator whose single generated file holds `value`.
-fn generator(value: &str) -> String {
-    format!(
-        "import {{ List }} from std.collections;\nshare fn generate_view(inputs: List<Array<UInt8>>, config: String): String {{ return \"\\{{\\\"schema_version\\\":1,\\\"files\\\":[\\{{\\\"path\\\":\\\"view.txt\\\",\\\"content\\\":\\\"{value}\\\"}}]}}\"; }}"
-    )
-}
-
-#[test]
-fn a_source_generator_is_compiled_from_its_sources() {
-    let root = workspace("generator");
-    package(&root, "pre", &generator("sources"));
-    add_precompiled_files(&root, &generator("precompiled"), "pre");
-    application(
-        &root,
-        "acme.pre: { from: \"path:../pre\"; version: \"=1.0.0\"; }",
-    );
-    let manifest = root.join("app/.zkinit");
-    let mut text = fs::read_to_string(&manifest).unwrap();
-    text.push_str(
-        "generators { view: { package: \"acme.pre\"; version: \"1.0.0\"; inputs: [\"input.txt\"]; output: \"generated/view\"; budget: { max_steps: 10000; max_input_bytes: 100; max_output_bytes: 1000; max_files: 4; }; } }\n",
-    );
-    fs::write(&manifest, text).unwrap();
-    write(&root.join("app/input.txt"), "input");
-    write(
-        &root.join("app/src/main.zrk"),
-        "fn main(): Void {}\nmain();\n",
-    );
-    succeed(zirk(&root, "app", &["install"]));
-    succeed(zirk(&root, "app", &["generate"]));
-    assert_eq!(
-        fs::read_to_string(root.join("app/generated/view/view.txt")).unwrap(),
-        "sources"
-    );
-}
-
 /// Writes a package whose one public function, `name`, returns `body`.
 fn library(
     root: &Path,

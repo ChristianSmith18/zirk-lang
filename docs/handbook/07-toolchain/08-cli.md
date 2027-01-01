@@ -99,25 +99,6 @@ documentation comment (`/** ... */` or `///`) of each shared declaration;
 parsed. The page has no scripts and loads nothing; source text is escaped, and
 `[label](address)` in a comment becomes a link only for `http` and `https`.
 
-## Run declared framework generators
-
-```bash
-zirk generate [PROJECT]
-zirk generate [PROJECT] --check
-```
-
-Generation is explicit: ordinary `check`, `build`, and `run` do not execute
-project generators. The command requires the project's `zirk.lock`, verifies
-the exact locked package, takes its portable IR from the verified artifact or
-compiles a source package, reads only manifest-declared
-inputs, and runs the exported generator in the bounded compile-time profile.
-Output paths, file count, and total bytes are checked before publication.
-Generated roots are staged and replaced as a rollback-capable batch;
-`--check` executes the generator and verifies its fingerprint and file hashes
-without writing files. Generator functions use the `generate_<id>` export and
-return the versioned JSON file bundle described in the project generator
-specification.
-
 ## Run an application
 
 ```bash

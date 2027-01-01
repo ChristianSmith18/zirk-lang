@@ -13,7 +13,6 @@ use zirk_decorators::{
 };
 use zirk_diagnostics::{Code, Diagnostic, SourceMap, Span};
 
-use crate::component_templates::zirk_string_literal;
 use crate::frontend::{
     FRAMEWORK_ROUTE_FACTORY, is_framework_route_placeholder, module_routes_placeholder,
     portable_component_field, portable_framework_string, provider_declaration_file,
@@ -3442,4 +3441,25 @@ fn route_handler(context: &RouteContext<'_>, route: &ResolvedRoute<'_>) -> Strin
     } else {
         format!("HTTPRouteHandler.create({method}, {path}, -1, {callback}){described}")
     }
+}
+
+pub(crate) fn zirk_string_literal(value: &str) -> String {
+    let mut output = String::with_capacity(value.len() + 2);
+    output.push('"');
+    for character in value.chars() {
+        match character {
+            '\\' => output.push_str("\\\\"),
+            '"' => output.push_str("\\\""),
+            '\n' => output.push_str("\\n"),
+            '\r' => output.push_str("\\r"),
+            '\t' => output.push_str("\\t"),
+            '\0' => output.push_str("\\0"),
+            // Braces would otherwise open an interpolation.
+            '{' => output.push_str("\\{"),
+            '}' => output.push_str("\\}"),
+            value => output.push(value),
+        }
+    }
+    output.push('"');
+    output
 }

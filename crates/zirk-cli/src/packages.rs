@@ -1118,20 +1118,6 @@ impl Resolver {
         include_root_dev_dependencies: bool,
         importer_is_artifact: bool,
     ) -> Result<(), ProjectError> {
-        let build_only_generators = if !importer_is_artifact {
-            BTreeSet::new()
-        } else {
-            portable_runtime_dependencies(importer_root)
-                .map(|runtime_dependencies| {
-                    manifest
-                        .generators
-                        .values()
-                        .map(|generator| generator.package.as_str())
-                        .filter(|package| !runtime_dependencies.contains(*package))
-                        .collect()
-                })
-                .unwrap_or_default()
-        };
         let importer = Importer {
             name: manifest.name.clone(),
             is_artifact: importer_is_artifact,
@@ -1141,12 +1127,7 @@ impl Resolver {
             .then(|| manifest.dev_dependencies.values())
             .into_iter()
             .flatten();
-        for dependency in manifest
-            .dependencies
-            .values()
-            .filter(|dependency| !build_only_generators.contains(dependency.name.as_str()))
-            .chain(dev_dependencies)
-        {
+        for dependency in manifest.dependencies.values().chain(dev_dependencies) {
             self.importer = importer.clone();
             self.resolve_one(importer_root, dependency)?;
         }
@@ -2167,23 +2148,6 @@ impl Resolver {
             ))
         })
     }
-}
-
-/// A verified artifact's portable IR lists the packages needed at runtime.
-/// Locked generator packages absent from that list were build-only inputs and
-/// must not be resolved again when a consumer installs the produced artifact.
-/// A source package resolves every declared dependency.
-fn portable_runtime_dependencies(importer_root: &Path) -> Option<BTreeSet<String>> {
-    let bytes = fs::read(importer_root.join(".zirk/portable.ir.json")).ok()?;
-    let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
-    let dependencies = value.get("dependencies")?.as_array()?;
-    Some(
-        dependencies
-            .iter()
-            .filter_map(|dependency| dependency.get("package")?.as_str())
-            .map(str::to_owned)
-            .collect(),
-    )
 }
 
 fn select_https_release(
