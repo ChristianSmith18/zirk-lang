@@ -308,7 +308,8 @@ A class of a `created` parameter that implements `HTTPResponseEditor` of
 `std.http` takes part in the answer. The route calls its `edit_response` with the
 response that it made from what the handler returned, with the declared status and
 headers, and sends the one that it returns. For a `Void` handler that response is
-empty, so the object can return the one that the handler prepared:
+empty, so the object can return the one that the handler prepared. The route adds
+the declared headers that a returned response does not have:
 
 ```zirk
 share class Reply implements HTTPResponseEditor {

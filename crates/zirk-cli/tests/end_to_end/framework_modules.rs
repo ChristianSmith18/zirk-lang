@@ -1055,7 +1055,7 @@ share class Reply implements HTTPResponseEditor {
         reply.status(code);
         return Shown(code);
     }
-    @Get("/sent") sent(@From("created", "", "required") reply: Reply): Void { reply.status(202).send("sent"); }
+    @Header("X-Two", "declared") @Header("Content-Type", "text/csv") @Get("/sent") sent(@From("created", "", "required") reply: Reply): Void { reply.status(202).send("sent"); }
     @Get("/nothing") nothing(@From("created", "", "required") reply: Reply): Void { }
     @Get("/whole") whole(@From("created", "", "required") reply: Reply): HTTPResponse {
         reply.status(202);
@@ -1157,7 +1157,7 @@ fn a_route_declares_its_status_its_headers_and_other_parameters() {
             "201 (application/json) (edited) {\"code\":201}\n",
             "200 (application/json) (edited) (refused) {\"code\":204}\n",
             "422 (text/plain; charset=utf-8) /a/edited/7|path|code|Invalid route parameter| Min must be at least 100\n",
-            "202 (text/plain; charset=utf-8) sent\n",
+            "202 (text/plain; charset=utf-8) (declared) sent\n",
             "204 (edited) \n",
             "203 (text/plain; charset=utf-8) whole\n",
             r#"200 (application/json) {"name":"Ana","amount":5,"e_mail":"a@b.cl","gift":true,"price":2.5,"color":"Blue","tags":["x","y"],"sizes":[1,2]}"#,
