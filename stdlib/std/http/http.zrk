@@ -1885,6 +1885,19 @@ share class HTTPResponse {
         return HTTPResponse(status_code, HTTPResponse.utf8_bytes(body), headers);
     }
 
+    // The text that `write` puts in a JSON writer, for the generated code of a
+    // route. A list is opened and closed here.
+    static _json_document(
+        is_list: Boolean,
+        write: Fn(Dynamic) => Void,
+    ): String throws JsonConversionError {
+        inmut writer = JSON.__codec_write_new();
+        if is_list { _ = JSON.__codec_write_open(writer, false); }
+        write(writer);
+        if is_list { _ = JSON.__codec_write_close(writer, false); }
+        return JSON.__codec_write_finish(writer);
+    }
+
     static from_json(status_code: Int32, body: Object): HTTPResponse throws JsonConversionError {
         return HTTPResponse.from_json_text(status_code, JSON.stringify(body));
     }

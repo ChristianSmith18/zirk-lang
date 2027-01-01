@@ -590,18 +590,18 @@ impl Answer {
                 list: false,
                 codec: AnswerCodec::Generated(class),
             } => format!(
-                "inmut {value} = {call}; mut {value}_writer: Dynamic = JSON.__codec_write_new(); {class}.__encode_into({value}_writer, {value}); {}",
+                "inmut {value} = {call}; {}",
                 target(&format!(
-                    "HTTPResponse.from_json_text({status}, JSON.__codec_write_finish({value}_writer))"
+                    "HTTPResponse.from_json_text({status}, HTTPResponse._json_document(false, (writer: Dynamic): Void => {{ {class}.__encode_into(writer, {value}); }}))"
                 ))
             ),
             Self::Json {
                 list: true,
                 codec: AnswerCodec::Generated(class),
             } => format!(
-                "inmut {value} = {call}; mut {value}_writer: Dynamic = JSON.__codec_write_new(); _ = JSON.__codec_write_open({value}_writer, false); for item in {value} {{ {class}.__encode_into({value}_writer, item); }} _ = JSON.__codec_write_close({value}_writer, false); {}",
+                "inmut {value} = {call}; {}",
                 target(&format!(
-                    "HTTPResponse.from_json_text({status}, JSON.__codec_write_finish({value}_writer))"
+                    "HTTPResponse.from_json_text({status}, HTTPResponse._json_document(true, (writer: Dynamic): Void => {{ for item in {value} {{ {class}.__encode_into(writer, item); }} }}))"
                 ))
             ),
             Self::Json { list, codec } => match (codec_of(codec, value), list) {

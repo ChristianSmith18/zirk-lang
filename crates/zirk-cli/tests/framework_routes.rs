@@ -183,8 +183,8 @@ fn a_route_answers_with_the_value_its_handler_returns() {
     )
     .expect("the values a route can return compile");
     for answer in [
-        "inmut _zirk_route_value = _zirk_framework_route_0(); response = HTTPResponse.from_json_text(200, JSON.stringify(_zirk_route_value));",
-        "inmut _zirk_route_value = _zirk_framework_route_1(); response = HTTPResponse.from_json_text(200, JSON.stringify(_zirk_route_value));",
+        "inmut _zirk_route_value = _zirk_framework_route_0(); response = HTTPResponse.from_json_text(200, HTTPResponse._json_document(false, (writer: Dynamic): Void => { Item.__encode_into(writer, _zirk_route_value); }));",
+        "inmut _zirk_route_value = _zirk_framework_route_1(); response = HTTPResponse.from_json_text(200, HTTPResponse._json_document(true, (writer: Dynamic): Void => { for item in _zirk_route_value { Item.__encode_into(writer, item); } }));",
         "return HTTPResponse.from_text(200, _zirk_framework_route_2());",
         "_zirk_framework_route_3(); return HTTPResponse.from_bytes(204, []);",
     ] {
@@ -564,7 +564,7 @@ main();
     let app = &generated[position(&generated, "if module == AppModule {")..];
     let app = &app[..position(
         app,
-        "return HTTPModule.of(\"AppModule\", routes, steps, services); }",
+        "return HTTPModule.of(\"AppModule\", routes, steps, services, null); }",
     )];
     assert_eq!(app.matches("routes.add(").count(), 2, "{app}");
     let loose = generated
