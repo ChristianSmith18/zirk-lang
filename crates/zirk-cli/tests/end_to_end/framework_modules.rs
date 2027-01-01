@@ -304,7 +304,11 @@ fn a_module_serves_guarded_routes_and_checks_the_body() {
         ("/items/new", "", r#"{"name":"lamp","tag":"x"}"#),
         // A class with fields alone is enough to read a body.
         ("/items/draft", "", r#"{"name":"lamp"}"#),
-        ("/items/draft", "", r#"{"name":"lamp","amount":4,"note":"new"}"#),
+        (
+            "/items/draft",
+            "",
+            r#"{"name":"lamp","amount":4,"note":"new"}"#,
+        ),
         ("/items/draft", "", r#"{"name":"a"}"#),
         ("/items/draft", "", r#"{"amount":4}"#),
         ("/hidden/", "", ""),
