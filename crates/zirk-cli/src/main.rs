@@ -971,6 +971,11 @@ fn openapi(args: &[String]) -> i32 {
 
 #[cfg(feature = "backend")]
 fn compile(args: &[String], action: Action) -> i32 {
+    // What follows `--` belongs to the program.
+    let (args, program_args) = match args.iter().position(|argument| argument == "--") {
+        Some(end) if action == Action::Run => (&args[..end], &args[end + 1..]),
+        _ => (args, &[][..]),
+    };
     let json = args.iter().any(|a| a == "--json");
     let debug_info = args.iter().any(|a| a == "--debug-info");
     let optimization = if args.iter().any(|a| a == "--release") {
@@ -1096,7 +1101,7 @@ fn compile(args: &[String], action: Action) -> i32 {
         .flatten();
     if let Some(reused) = launch.as_ref().and_then(zirk_cli::reuse::Launch::reuse) {
         eprint!("{}", reused.diagnostics);
-        return start(&path, &reused.executable, json, color);
+        return start(&path, &reused.executable, program_args, json, color);
     }
     let compilation = if debug_info {
         driver::compile_with_debug_info(&path, &output_dir, optimization)
@@ -1123,7 +1128,7 @@ fn compile(args: &[String], action: Action) -> i32 {
             println!("{}", executable.display());
             0
         }
-        Action::Run => start(&path, &executable, json, color),
+        Action::Run => start(&path, &executable, program_args, json, color),
     }
 }
 
@@ -1260,6 +1265,7 @@ fn watch(_args: &[String]) -> i32 {
 fn start(
     path: &std::path::Path,
     executable: &std::path::Path,
+    arguments: &[String],
     json: bool,
     color: zirk_diagnostics::Color,
 ) -> i32 {
@@ -1279,6 +1285,7 @@ fn start(
     };
     match driver::run_with_runtime_permissions(
         executable,
+        arguments,
         grant.as_deref(),
         json,
         runtime_environment.as_ref(),
@@ -1660,6 +1667,7 @@ fn help_text() -> String {
         line!("      --target NAME  select one supported build target");
         line!("      --release      optimize the generated code");
         line!("  run [file]         compile and run");
+        line!("      -- ARG...      give the program everything that follows");
         line!("      --release      optimize the generated code");
         line!("  watch [file]       run, and apply every change");
     }

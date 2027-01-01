@@ -1777,7 +1777,7 @@ pub fn run_with_runtime_grant(
     token: Option<&str>,
     json_diagnostics: bool,
 ) -> Result<i32, Box<Diagnostic>> {
-    run_with_runtime_permissions(executable, token, json_diagnostics, None)
+    run_with_runtime_permissions(executable, &[], token, json_diagnostics, None)
 }
 
 /// Runs with the authenticated grant and project identity issued by the
@@ -1785,11 +1785,13 @@ pub fn run_with_runtime_grant(
 /// trusted values are installed.
 pub fn run_with_runtime_permissions(
     executable: &Path,
+    arguments: &[String],
     token: Option<&str>,
     json_diagnostics: bool,
     runtime_environment: Option<&std::collections::BTreeMap<String, String>>,
 ) -> Result<i32, Box<Diagnostic>> {
     let mut command = runtime_command(executable, token, runtime_environment);
+    command.args(arguments);
     if json_diagnostics {
         command.env("ZIRK_RUNTIME_DIAGNOSTIC_JSON", "1");
     }
