@@ -2598,6 +2598,51 @@ fn crate_of_with_input(name: &str, source: &str, input: &[u8]) -> Output {
     }
 }
 
+/// A class with the name of something the language provides hides it only in
+/// the files that can name the class.
+#[test]
+fn a_shared_class_hides_a_builtin_name_only_where_it_is_imported() {
+    let output = crate_of(
+        "builtin_names_by_file",
+        &[
+            (
+                "main.zrk",
+                r#"import { stdout } from std.io;
+import { App, Concurrent, Parallel } from "./framework";
+import { prepare } from "./waits";
+prepare();
+stdout.println(App.set_shutdown_grace("own"));
+stdout.println(Concurrent.protect(3));
+stdout.println(Parallel.each(4));
+"#,
+            ),
+            (
+                "framework.zrk",
+                r#"share class App { static set_shutdown_grace(text: String): String { return "{text} app"; } }
+share class Concurrent { static protect(value: Int32): Int32 { return value + 1; } }
+share class Parallel { static each(value: Int32): Int32 { return value * 2; } }
+"#,
+            ),
+            (
+                "waits.zrk",
+                r#"import { stdout } from std.io;
+share fn prepare(): Void {
+    App.on_background_error = (error: Throwable): Void => stdout.println("failed");
+    mut negative = -1ms;
+    try { App.set_shutdown_grace(negative); } catch InvalidArgumentError(_) { stdout.println("negative rejected"); }
+    App.set_shutdown_grace(20s);
+    stdout.println(Concurrent.of((): Int32 => 5, (): Int32 => 5).first());
+    inmut::strict values: List<Int32> = [1, 2];
+    stdout.println(Concurrent.each(values, (value: Int32): Int32 => value * 2).length);
+}
+"#,
+            ),
+        ],
+    );
+    assert_eq!(output.status, 0, "{}", output.stderr);
+    assert_eq!(output.stdout, "negative rejected\n5\n2\nown app\n4\n8\n");
+}
+
 #[test]
 fn concurrent_of_terminals_compile_with_inferred_bindings_in_every_position() {
     let output = crate_of(

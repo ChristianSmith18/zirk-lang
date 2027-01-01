@@ -10933,10 +10933,7 @@ impl<'a> FunctionLowering<'a> {
         };
         if let ast::AssignTarget::Field(field) = &stmt.target
             && field.name.name == "on_background_error"
-            && matches!(&*field.object, ast::Expr::Path(base) if base.name == "App")
-            && !self.scopes.iter().any(|scope| scope.contains_key("App"))
-            && !self.checked.functions.contains_key("App")
-            && !self.checked.classes.iter().any(|class| class.name == "App")
+            && self.names_builtin_namespace(&field.object)
         {
             let callable = self.lower_expr(&stmt.value);
             let IrType::Callable(layout) = self.type_of_operand(callable) else {
@@ -19996,19 +19993,13 @@ impl<'a> FunctionLowering<'a> {
     fn is_concurrent_protect_call(&self, call: &ast::CallExpr) -> bool {
         matches!(&*call.callee, ast::Expr::Field(field)
             if field.name.name == "protect"
-                && matches!(&*field.object, ast::Expr::Path(base)
-                    if base.name == "Concurrent"
-                        && self.try_lookup_slot(&base.name).is_none()
-                        && !self.checked.classes.iter().any(|class| class.name == base.name)))
+                && self.names_builtin_namespace(&field.object))
     }
 
     fn is_concurrent_detach_call(&self, call: &ast::CallExpr) -> bool {
         matches!(&*call.callee, ast::Expr::Field(field)
             if field.name.name == "detach"
-                && matches!(&*field.object, ast::Expr::Path(base)
-                    if base.name == "Concurrent"
-                        && self.try_lookup_slot(&base.name).is_none()
-                        && !self.checked.classes.iter().any(|class| class.name == base.name)))
+                && self.names_builtin_namespace(&field.object))
     }
 
     /// Lowers the bounded `Concurrent.each` and `each_settled` operations.
@@ -22653,10 +22644,14 @@ impl<'a> FunctionLowering<'a> {
     fn is_app_shutdown_grace_call(&self, call: &ast::CallExpr) -> bool {
         matches!(&*call.callee, ast::Expr::Field(field)
             if field.name.name == "set_shutdown_grace"
-                && matches!(&*field.object, ast::Expr::Path(base) if base.name == "App")
-                && !self.checked.functions.contains_key("App")
-                && !self.scopes.iter().any(|scope| scope.contains_key("App"))
-                && !self.checked.classes.iter().any(|class| class.name == "App"))
+                && self.names_builtin_namespace(&field.object))
+    }
+
+    /// Whether the checker found that `name` is the `App` or the `Concurrent`
+    /// of the language, and not a class with that name.
+    fn names_builtin_namespace(&self, name: &ast::Expr) -> bool {
+        matches!(name, ast::Expr::Path(base)
+            if self.checked.builtin_namespace_uses.contains(&base.span))
     }
 
     fn lower_app_shutdown_grace_call(&mut self, call: &ast::CallExpr, span: Span) -> Operand {
