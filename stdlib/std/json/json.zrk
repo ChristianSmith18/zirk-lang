@@ -675,6 +675,10 @@ share class JSON {
         return "";
     }
 
+    static __codec_key(document: Dynamic, node: UInt64): String {
+        return "";
+    }
+
     static __codec_fits_int8(document: Dynamic, node: UInt64): Boolean {
         return false;
     }

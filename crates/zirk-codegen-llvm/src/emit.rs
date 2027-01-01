@@ -2798,6 +2798,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
             Op::WriteFinish => 22,
             Op::ReadWithLimits => 23,
             Op::ReadRows => 25,
+            Op::Key => 26,
             Op::Value(list) => {
                 arguments.push(i32.const_int(u64::from(list), false).into());
                 24

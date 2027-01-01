@@ -242,7 +242,7 @@ fn dec Component() { class(target) { match target.transform { Augment(builder) =
     .unwrap();
     std::fs::write(
         app.join("src/main.zrk"),
-        "import { Card } from acme.components;\nimport { _zirk_render_Card } from acme.components::zirk_framework_components_generated;\nfn main(): Void { mut rendered: String = _zirk_render_Card(Card()); }\n",
+        "import { Card } from acme.components;\nimport { _zirk_render_Card } from acme.components::zirk_framework_components_generated;\nfn main(): Void { mut rendered: String = _zirk_render_Card(Card(title: \"Hello\")); }\n",
     )
     .unwrap();
     let installed = Command::new(compiler())
@@ -437,7 +437,7 @@ fn dec Entity() { class(target) { match target.transform { Augment(builder) => {
         .find(|declaration| declaration.name.starts_with("_zirk_to_row_"))
         .unwrap();
     let main = format!(
-        "import {{ User }} from acme.persistence;\nimport {{ {} }} from acme.persistence::zirk_framework_persistence_generated;\nfn main(): Void {{ mut user = User(); mut row = {}(user); }}\n",
+        "import {{ User }} from acme.persistence;\nimport {{ {} }} from acme.persistence::zirk_framework_persistence_generated;\nfn main(): Void {{ mut user = User(id: 1, name: \"Ana\"); mut row = {}(user); }}\n",
         adapter.name, adapter.name
     );
     std::fs::write(app.join("src/main.zrk"), main).unwrap();

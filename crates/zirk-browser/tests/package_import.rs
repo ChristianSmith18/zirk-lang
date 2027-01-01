@@ -215,7 +215,7 @@ fn browser_check_imports_verified_source_free_decorator_api() {
     .expect("shared package verification");
     let response = zirk_browser::check(Request {
         api_version: zirk_browser::API_VERSION,
-        source: "import { User } from acme.browser::api;\nfn main(): Void { inmut user: User = User(); inmut id: Int32 = user.id; }".into(),
+        source: "import { User } from acme.browser::api;\nfn main(): Void { inmut user: User = User(id: 1); inmut id: Int32 = user.id; }".into(),
         virtual_name: "client.zrk".into(),
         limits: None,
         trace: None,

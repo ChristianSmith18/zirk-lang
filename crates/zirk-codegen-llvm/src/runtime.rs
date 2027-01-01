@@ -749,7 +749,7 @@ pub mod symbols {
     pub const JSON_POINTER_ERROR_KIND_DYNAMIC: &str = "zirk_rt_json_pointer_error_kind_dynamic";
     pub const JSONPATH_DYNAMIC: &str = "zirk_rt_jsonpath_dynamic";
     pub const JSONPATH_ERROR_KIND_DYNAMIC: &str = "zirk_rt_jsonpath_error_kind_dynamic";
-    pub const JSON_TAPE: [&str; 26] = [
+    pub const JSON_TAPE: [&str; 27] = [
         "zirk_rt_json_tape_read",
         "zirk_rt_json_tape_index",
         "zirk_rt_json_tape_matches",
@@ -776,6 +776,7 @@ pub mod symbols {
         "zirk_rt_json_tape_read_with_limits",
         "zirk_rt_json_tape_value",
         "zirk_rt_json_tape_read_rows",
+        "zirk_rt_json_tape_key",
     ];
     pub const JSON_SCHEMA_VALIDATE_DYNAMIC: &str = "zirk_rt_json_schema_validate_dynamic";
     /// `zirk_rt_set_new_with_layout(element_offsets, count, element_size,
@@ -3978,6 +3979,7 @@ pub fn declare<'ctx>(context: &'ctx Context, module: &Module<'ctx>, loaded: bool
                 ],
                 false,
             ),
+            ptr.fn_type(&[ptr.into(), i64.into()], false),
         ];
         std::array::from_fn(|index| {
             module.add_function(symbols::JSON_TAPE[index], types[index], external)

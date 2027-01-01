@@ -572,6 +572,7 @@ fn check_isolated_source(
             .extend(package_program.decorator_syntax_spans);
         program.json_requests.extend(package_program.json_requests);
         program.named_calls.extend(package_program.named_calls);
+        program.data_options.extend(package_program.data_options);
         program.type_aliases.extend(package_program.type_aliases);
         program.externs.extend(package_program.externs);
     }
@@ -1018,7 +1019,10 @@ fn bundled_standard_sources(
         (
             "data",
             bundled_text("data/package.zrk"),
-            vec![("validate", bundled_text("data/validate.zrk"))],
+            vec![
+                ("validate", bundled_text("data/validate.zrk")),
+                ("transform", bundled_text("data/transform.zrk")),
+            ],
         ),
         (
             "environment",

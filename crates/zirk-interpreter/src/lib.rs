@@ -10703,6 +10703,13 @@ impl<'module> Interpreter<'module> {
                     .to_owned();
                 self.allocate_string(text).map(Value::Heap)
             }
+            Op::Key => {
+                let key = tape
+                    .and_then(|tape| tape.key(node))
+                    .unwrap_or_default()
+                    .to_owned();
+                self.allocate_string(key).map(Value::Heap)
+            }
             Op::Fits(width) => {
                 let bits = width.bits();
                 let (low, high) = if width.signed() {

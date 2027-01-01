@@ -6,6 +6,7 @@ use super::*;
 const VALUE: &str = "__zirk_internal_rule_value";
 const HELD: &str = "__zirk_internal_rule_held";
 const UNIQUE: &str = "$value.to_set().length == $value.length";
+const ANSWER: &str = "__zirk_internal_rule_answer";
 const INDEX: &str = "__zirk_internal_rule_index";
 
 /// `builder.require_that(kinds, condition, requirement, message, each, values…)`.
@@ -75,7 +76,65 @@ pub(super) fn decode(
             .iter()
             .flat_map(value_kinds)
             .collect(),
+        class: None,
+        has_message: !message.is_empty(),
     })
+}
+
+/// `builder.validate_with(name, package, message, each)`: a class that
+/// implements `Validator` checks the value.
+#[allow(clippy::result_large_err)] // Staging returns diagnostics by value.
+pub(super) fn decode_class(
+    sources: &SourceMap,
+    decorator_name: &str,
+    intrinsic: &CompileTimeIntrinsicEvent,
+) -> Result<WrittenRule, Diagnostic> {
+    let [
+        CompileTimeInput::String(name),
+        CompileTimeInput::String(package),
+        CompileTimeInput::String(message),
+        CompileTimeInput::Value(Value::Boolean(each)),
+    ] = intrinsic.arguments.as_slice()
+    else {
+        return Err(source_error(
+            sources,
+            Code::new("E0497"),
+            format!("decorator `@{decorator_name}` cannot prepare its rule"),
+            intrinsic.span,
+            "`builder.validate_with` takes the name and the package of a class, a message and a Boolean",
+            None,
+        ));
+    };
+    Ok(WrittenRule {
+        kinds: "any".to_owned(),
+        condition: String::new(),
+        requirement: message.clone(),
+        each: *each,
+        values: Vec::new(),
+        class: Some((package.clone(), name.clone())),
+        has_message: !message.is_empty(),
+    })
+}
+
+/// The name that the program knows a class of a package by.
+pub(super) fn class_name(
+    sources: &SourceMap,
+    program: &Program,
+    package: &str,
+    name: &str,
+) -> Option<String> {
+    program
+        .classes
+        .iter()
+        .find(|class| {
+            declared_name(&class.name.name) == name
+                && sources
+                    .file(class.name.span.file)
+                    .identity()
+                    .map_or("local", |identity| identity.package.as_str())
+                    == package
+        })
+        .map(|class| class.name.name.clone())
 }
 
 /// A regular expression that the whole text has to follow.
@@ -222,6 +281,11 @@ pub(super) fn target_type(
                 .or_else(|| in_classes(&class.nested, span))
         })
     }
+    if validator.target_kind == DecoratorTargetKind::Class {
+        return find_class_at_span_mut(program, validator.target_span)
+            .filter(|class| class.type_params.is_empty())
+            .map(|class| TypeRef::new(&class.name.name, class.name.span));
+    }
     if validator.is_on_field() {
         return find_field(&program.classes, validator.target_span)
             .filter(|field| !field.is_static)
@@ -252,6 +316,14 @@ fn kind(ty: &TypeRef) -> &'static str {
 }
 
 impl WrittenRule {
+    pub(super) fn find_class(&mut self, sources: &SourceMap, program: &Program) {
+        if let Some((package, name)) = &mut self.class
+            && let Some(known) = class_name(sources, program, package, name)
+        {
+            *name = known;
+        }
+    }
+
     /// The type that the condition receives: the value, or each element.
     fn checked_type<'a>(&self, ty: &'a TypeRef) -> Option<&'a TypeRef> {
         if !ty.union_with.is_empty() || !ty.intersection_with.is_empty() {
@@ -338,7 +410,12 @@ impl WrittenRule {
             .replace("$now", now)
             .replace("$unique", UNIQUE)
             .replace("$value", VALUE);
-        let mut body = format!("if !({condition}) {{ throw 0; }}");
+        let mut body = match &self.class {
+            Some((_, class)) => format!(
+                "inmut {ANSWER}: String? = {class}().check({VALUE});\nif {ANSWER} != null {{ throw 0; }}"
+            ),
+            None => format!("if !({condition}) {{ throw 0; }}"),
+        };
         if checked.nullable {
             body = format!(
                 "inmut {HELD}_item = {VALUE}_item;\nif {HELD}_item != null {{\ninmut {VALUE} = {HELD}_item;\n{body}\n}}"
@@ -383,7 +460,12 @@ impl WrittenRule {
         } else {
             issues.text(shown_name, validator.application_span)
         };
-        let issue = issues.issue_at(validator, path);
+        let issue = if self.class.is_some() && !self.has_message {
+            let answer = issues.path(ANSWER, validator.application_span);
+            issues.issue_saying(validator, path, answer)
+        } else {
+            issues.issue_at(validator, path)
+        };
         issues.collect_issue(&mut check, validator, issue);
         Some(check)
     }

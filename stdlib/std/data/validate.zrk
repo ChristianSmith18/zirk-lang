@@ -16,8 +16,22 @@ share class ValidationIssue {
         mut at: UInt64 = first;
         while at < issues.length {
             inmut issue = issues[at];
-            inmut separator: String = issue.path.starts_with("[") ? "" : ".";
+            inmut separator: String = issue.path.length == 0 || issue.path.starts_with("[") ? "" : ".";
             issues[at] = ValidationIssue(path + separator + issue.path, issue.rule, issue.message);
+            at += 1;
+        }
+    }
+
+    // Gives a field the name that it has in a document, in the issues from the
+    // position `first`.
+    static __renamed(issues: List<ValidationIssue>, first: UInt64, field: String, name: String): Void {
+        mut at: UInt64 = first;
+        while at < issues.length {
+            inmut issue = issues[at];
+            if issue.path == field || issue.path.starts_with(field + ".") || issue.path.starts_with(field + "[") {
+                inmut rest: String = issue.path.slice(field.length, issue.path.length);
+                issues[at] = ValidationIssue(name + rest, issue.rule, issue.message);
+            }
             at += 1;
         }
     }
@@ -27,7 +41,8 @@ fn describe_issues(issues: List<ValidationIssue>): String {
     mut text: String = "";
     for issue in issues {
         if text.length > 0 { text = text + "; "; }
-        text = text + issue.path + " " + issue.message;
+        if issue.path.length > 0 { text = text + issue.path + " "; }
+        text = text + issue.message;
     }
     return text;
 }
@@ -480,3 +495,45 @@ share fn dec SemVer(message: String = "", each: Boolean = false) {
         }
     }
 }
+
+// What `@Validate` accepts. A rule of its own implements `Validator`.
+share contract ValueRule { }
+
+// A rule that a program writes. `check` returns what is wrong with the value,
+// or null.
+share contract Validator<T> implements ValueRule {
+    check(value: T): String?;
+}
+
+// A class that implements `Validator` checks the value, or the whole object
+// when it is on the class. A null value is not checked.
+share fn dec Validate(rule: Class<ValueRule>, message: String = "", each: Boolean = false) {
+    class(target) {
+        match target.transform {
+            Augment(builder) => { builder.validate_with(rule.name, rule.package_name, message, each); }
+            _ => { }
+        }
+    }
+    attribute(target) {
+        match target.transform {
+            Augment(builder) => { builder.validate_with(rule.name, rule.package_name, message, each); }
+            _ => { }
+        }
+    }
+    parameter(target) {
+        match target.transform {
+            Augment(builder) => { builder.validate_with(rule.name, rule.package_name, message, each); }
+            _ => { }
+        }
+    }
+}
+
+// An object whose class has rules, or holds one that does. The compiler gives
+// it to those classes when a program uses `check`.
+share contract Validated {
+    __issues(): List<ValidationIssue>;
+}
+
+// The rules that an object does not follow now. Creating it and changing its
+// fields check them already, and adding to one of its lists does not.
+share fn check(value: Validated): List<ValidationIssue> { return value.__issues(); }

@@ -64,6 +64,8 @@ pub enum JsonTapeOp {
     Kind,
     /// `(document, node)`: the text of a string or number.
     Text,
+    /// `(document, node)`: the key of a member of an object.
+    Key,
     /// `(document, node)`: the ordinary value of the node. It holds the id of
     /// `List<Dynamic>`.
     Value(u32),
@@ -102,7 +104,7 @@ impl JsonTapeOp {
             Self::Matches | Self::Fits(_) => IrType::Boolean,
             Self::Field | Self::Child | Self::Next | Self::Length => IrType::Int(IntWidth::U64),
             Self::Kind => IrType::Int(IntWidth::I32),
-            Self::Text => IrType::String,
+            Self::Text | Self::Key => IrType::String,
             Self::Integer(width) => IrType::Int(width),
             Self::WriteOpen
             | Self::WriteClose

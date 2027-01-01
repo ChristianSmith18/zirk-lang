@@ -121,6 +121,8 @@ pub(super) fn compile_time_intrinsic_operation(name: &str) -> Option<&str> {
             | "builder.require_at_least"
             | "builder.require_at_most"
             | "builder.require_that"
+            | "builder.validate_with"
+            | "builder.data_option"
             | "wrapper.add"
     )
     .then_some(operation)

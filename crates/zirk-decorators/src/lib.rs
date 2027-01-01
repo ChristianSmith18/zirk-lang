@@ -7,6 +7,8 @@
 #![forbid(unsafe_code)]
 
 mod cache;
+mod data_options;
+mod failures;
 mod field_initializers;
 mod framework_metadata;
 mod member_decorators;
@@ -170,6 +172,11 @@ struct WrittenRule {
     each: bool,
     /// The kinds of its values, such as `integer`.
     values: Vec<&'static str>,
+    /// The class that checks the value instead of a condition: its package and
+    /// its name, and then the name that the program knows it by.
+    class: Option<(String, String)>,
+    /// Whether the decorator has its own message.
+    has_message: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -215,6 +222,8 @@ struct StagedGeneratedValidator {
     rule: GeneratedValidationRule,
     /// What reports a failure, when the program uses `std.data`.
     issues: Option<Arc<IssueClasses>>,
+    /// The declared type of the value.
+    ty: Option<TypeRef>,
 }
 
 impl StagedGeneratedValidator {
@@ -229,6 +238,10 @@ impl StagedGeneratedValidator {
     /// constructors and at every later assignment, or a parameter.
     fn is_on_field(&self) -> bool {
         self.target_kind == DecoratorTargetKind::Attribute
+    }
+
+    fn is_on_parameter(&self) -> bool {
+        self.target_kind == DecoratorTargetKind::Parameter
     }
 }
 
@@ -364,7 +377,7 @@ impl ExpansionBudget {
                 | "builder.require_max_length"
                 | "builder.require_at_least"
                 | "builder.require_at_most" => 12,
-                "builder.require_that" => 32,
+                "builder.require_that" | "builder.validate_with" => 32,
                 _ => 0,
             };
             let copied_helper_bytes = if event.operation == "builder.add_method" {
@@ -2198,6 +2211,8 @@ fn rewrite_compile_time_diagnostics(
                                         | "require_at_least"
                                         | "require_at_most"
                                         | "require_that"
+                                        | "validate_with"
+                                        | "data_option"
                                         | "add"
                                 )
                             })
@@ -2230,6 +2245,8 @@ fn rewrite_compile_time_diagnostics(
                                 | "builder.require_at_most"
                         ) && call.args.len() != 1)
                         || (operation == "builder.require_that" && call.args.len() < 5)
+                        || (operation == "builder.validate_with" && call.args.len() != 4)
+                        || (operation == "builder.data_option" && call.args.len() != 3)
                         || (operation == "builder.apply_to_target" && call.args.len() != 1)
                         || (operation == "builder.emit_metadata" && call.args.len() != 2)
                         || call
@@ -4783,6 +4800,7 @@ fn expand_inner_round(
     let mut staged_generated_contracts = Vec::new();
     let mut staged_registry_entries = Vec::new();
     let mut staged_field_initializers = Vec::new();
+    let mut staged_data_options = Vec::new();
     let mut staged_framework_metadata = Vec::new();
     let mut staged_generated_applications = Vec::new();
     let mut staged_generated_validators = Vec::new();
@@ -5293,6 +5311,7 @@ fn expand_inner_round(
                             &mut staged_framework_metadata,
                             &mut staged_generated_applications,
                             &mut staged_generated_validators,
+                            &mut staged_data_options,
                         ) {
                             sink.emit(diagnostic);
                             unsupported = true;
@@ -5420,6 +5439,7 @@ fn expand_inner_round(
                                 &mut staged_framework_metadata,
                                 &mut staged_generated_applications,
                                 &mut staged_generated_validators,
+                                &mut staged_data_options,
                             ) {
                                 sink.emit(diagnostic);
                                 unsupported = true;
@@ -5485,6 +5505,9 @@ fn expand_inner_round(
         sink,
     ) || sink.has_errors()
     {
+        return None;
+    }
+    if !data_options::apply(sources, &mut erased, staged_data_options, sink) {
         return None;
     }
     if !field_initializers::apply(sources, &mut erased, staged_field_initializers, sink) {
@@ -8030,6 +8053,20 @@ fn decode_generated_validator(
         {
             GeneratedValidationRule::That(written_rule::decode(sources, decorator_name, intrinsic)?)
         }
+        "builder.validate_with"
+            if matches!(
+                target_kind,
+                DecoratorTargetKind::Parameter
+                    | DecoratorTargetKind::Attribute
+                    | DecoratorTargetKind::Class
+            ) && phase == "Augment" =>
+        {
+            GeneratedValidationRule::That(written_rule::decode_class(
+                sources,
+                decorator_name,
+                intrinsic,
+            )?)
+        }
         "builder.require_min_length"
             if target_kind == DecoratorTargetKind::Attribute && phase == "Augment" =>
         {
@@ -8191,6 +8228,7 @@ fn decode_generated_validator(
         application_span,
         rule,
         issues: None,
+        ty: None,
     })
 }
 
@@ -9729,7 +9767,25 @@ fn apply_staged_generated_validators(
     mut validators: Vec<StagedGeneratedValidator>,
     sink: &mut DiagnosticSink,
 ) -> bool {
+    // A parameter that is also a field has the rule once, as a field: the
+    // failures of all the fields are told together.
+    let on_fields = validators
+        .iter()
+        .filter(|validator| validator.is_on_field())
+        .map(|validator| (validator.target_span, validator.application_span))
+        .collect::<HashSet<_>>();
+    validators.retain(|validator| {
+        !validator.is_on_parameter()
+            || !matches!(validator.rule, GeneratedValidationRule::That(_))
+            || !on_fields.contains(&(validator.target_span, validator.application_span))
+    });
     let mut valid = true;
+    for validator in &mut validators {
+        validator.ty = written_rule::target_type(program, validator);
+        if let GeneratedValidationRule::That(rule) = &mut validator.rule {
+            rule.find_class(sources, program);
+        }
+    }
     for validator in &validators {
         let supported = match &validator.rule {
             GeneratedValidationRule::NonEmptyString => {
@@ -9753,7 +9809,7 @@ fn apply_staged_generated_validators(
                 type_name.is_some_and(|name| numeric_bound_matches_parameter(bound, &name))
             }
             GeneratedValidationRule::That(rule) => {
-                written_rule::target_type(program, validator).is_some_and(|ty| rule.accepts(&ty))
+                validator.ty.as_ref().is_some_and(|ty| rule.accepts(ty))
             }
         };
         if !supported {
@@ -9808,15 +9864,13 @@ fn apply_staged_generated_validators(
     // assignments, immediately before every normal exit.
     for validator in validators.iter().rev() {
         match &validator.rule {
-            _ if validator.is_on_field() => {}
+            _ if !validator.is_on_parameter() => {}
             GeneratedValidationRule::That(rule) => {
-                let (Some(issues), Some(ty)) =
-                    (&issues, written_rule::target_type(program, validator))
-                else {
+                let (Some(issues), Some(ty)) = (&issues, &validator.ty) else {
                     return false;
                 };
                 let name = &validator.target_name;
-                let Some(check) = rule.check(sources, validator, issues, name, name, &ty) else {
+                let Some(check) = rule.check(sources, validator, issues, name, name, ty) else {
                     return false;
                 };
                 let statement = issues.report_all(vec![check], validator.application_span);
@@ -9889,12 +9943,11 @@ fn apply_constructor_field_validators(
         };
         let class = class.span;
         if let GeneratedValidationRule::That(rule) = &validator.rule {
-            let (Some(issues), Some(ty)) = (issues, written_rule::target_type(program, validator))
-            else {
+            let (Some(issues), Some(ty)) = (issues, &validator.ty) else {
                 return false;
             };
             let value = format!("this.{field_name}");
-            let Some(check) = rule.check(sources, validator, issues, &value, &field_name, &ty)
+            let Some(check) = rule.check(sources, validator, issues, &value, &field_name, ty)
             else {
                 return false;
             };
@@ -9949,12 +10002,53 @@ fn apply_constructor_field_validators(
             None => by_class.push((class, validator.application_span, vec![check])),
         }
     }
+    // A rule on the whole class compares fields, so it runs when each of them
+    // follows its own.
+    let mut on_class: Vec<(Span, Vec<Stmt>)> = Vec::new();
+    for validator in validators
+        .iter()
+        .filter(|item| item.target_kind == DecoratorTargetKind::Class)
+    {
+        let GeneratedValidationRule::That(rule) = &validator.rule else {
+            return false;
+        };
+        let (Some(issues), Some(ty)) = (issues, &validator.ty) else {
+            return false;
+        };
+        let Some(check) = rule.check(sources, validator, issues, "this", "", ty) else {
+            return false;
+        };
+        let at = validator.application_span;
+        match on_class
+            .iter_mut()
+            .find(|(span, _)| *span == validator.target_span)
+        {
+            Some((_, known)) => known.push(check),
+            None => on_class.push((validator.target_span, vec![check])),
+        }
+        if !by_class
+            .iter()
+            .any(|(span, _, _)| *span == validator.target_span)
+        {
+            by_class.push((validator.target_span, at, Vec::new()));
+        }
+    }
+    let mut known = Vec::new();
     for (class, at, mut checks) in by_class {
+        let on_class = on_class
+            .iter()
+            .find(|(span, _)| *span == class)
+            .map_or_else(Vec::new, |(_, checks)| checks.clone());
+        known.push((class, checks.clone(), on_class.clone()));
         let Some(class) = find_class_at_span_mut(program, class) else {
             return false;
         };
         let validations = match issues {
-            Some(issues) => vec![issues.report_all(checks, at)],
+            Some(issues) => [checks, on_class]
+                .into_iter()
+                .filter(|checks| !checks.is_empty())
+                .map(|checks| issues.report_all(checks, at))
+                .collect(),
             None => {
                 // The last rule goes first, as it always did.
                 checks.reverse();
@@ -9984,7 +10078,7 @@ fn apply_constructor_field_validators(
             }
         }
     }
-    true
+    issues.is_none_or(|issues| failures::add(sources, program, issues, known))
 }
 
 /// The classes of `std.data` that report the rules a value does not follow,
@@ -10077,10 +10171,19 @@ impl IssueClasses {
     }
 
     fn issue_at(&self, validator: &StagedGeneratedValidator, path: Expr) -> Expr {
+        let requirement = self.text(&validator.rule.requirement(), validator.application_span);
+        self.issue_saying(validator, path, requirement)
+    }
+
+    fn issue_saying(
+        &self,
+        validator: &StagedGeneratedValidator,
+        path: Expr,
+        requirement: Expr,
+    ) -> Expr {
         let at = validator.application_span;
         let rule = zirk_ast::declared_name(&validator.decorator_name);
         let rule = self.text(rule, at);
-        let requirement = self.text(&validator.rule.requirement(), at);
         self.call(
             self.path(&self.issue, at),
             vec![path, rule, requirement],
@@ -10828,7 +10931,10 @@ fn apply_field_assignment_validators(
                             let mut statements = vec![Stmt::Let(LetStmt {
                                 mutability: Mutability::Immutable,
                                 pattern: Pattern::Binding(Ident::new(&value_name, generated_span)),
-                                ty: Some(TypeRef::new(&value_type, generated_span)),
+                                ty: matching
+                                    .iter()
+                                    .find_map(|validator| validator.ty.clone())
+                                    .or_else(|| Some(TypeRef::new(&value_type, generated_span))),
                                 init: Some(original_value),
                                 span,
                             })];
@@ -10837,14 +10943,16 @@ fn apply_field_assignment_validators(
                                     let Some(issues) = &validator.issues else {
                                         return Err(());
                                     };
-                                    let ty = TypeRef::new(&value_type, generated_span);
+                                    let Some(ty) = &validator.ty else {
+                                        return Err(());
+                                    };
                                     let Some(check) = rule.check(
                                         sources,
                                         validator,
                                         issues,
                                         &value_name,
                                         &field_name,
-                                        &ty,
+                                        ty,
                                     ) else {
                                         return Err(());
                                     };
@@ -12932,6 +13040,7 @@ fn compile_time_execution_diagnostic(
     staged_framework_metadata: &mut Vec<TargetMetadataEmission>,
     staged_applications: &mut Vec<StagedDecoratorApplication>,
     staged_validators: &mut Vec<StagedGeneratedValidator>,
+    staged_data_options: &mut Vec<data_options::StagedDataOption>,
 ) -> Option<Diagnostic> {
     if let Some(diagnostic) = compile_time_result_diagnostic(
         sources,
@@ -13094,6 +13203,8 @@ fn compile_time_execution_diagnostic(
                     | "builder.require_max_length"
                     | "builder.require_at_least"
                     | "builder.require_at_most"
+                    | "builder.require_that"
+                    | "builder.validate_with"
             ) {
                 match decode_generated_validator(
                     sources,
@@ -13107,6 +13218,23 @@ fn compile_time_execution_diagnostic(
                 ) {
                     Ok(validator) => {
                         staged_validators.push(validator);
+                        continue;
+                    }
+                    Err(diagnostic) => return Some(diagnostic),
+                }
+            }
+            if intrinsic.operation == "builder.data_option" {
+                match data_options::decode(
+                    sources,
+                    decorator_name,
+                    target_name,
+                    target_kind,
+                    target_span,
+                    application_span,
+                    &intrinsic,
+                ) {
+                    Ok(option) => {
+                        staged_data_options.push(option);
                         continue;
                     }
                     Err(diagnostic) => return Some(diagnostic),
@@ -17226,7 +17354,8 @@ mod tests {
                      target.contracts.length == 2 &&\n\
                      target.members.length == 2 && target.source_file == \"decorator-expansion.zrk\" &&\n\
                      target.source_start != \"\" && target.source_end != \"\" { return 1; } return 0; }\n\
-                 attribute(target) { if target.name == \"label\" && target.type_name == \"String\" &&\n\
+                 attribute(target) { if target.name == \"initial\" && target.type_name == \"Int32\" { return 1; }\n\
+                     if target.name == \"label\" && target.type_name == \"String\" &&\n\
                      target.visibility == \"public\" && target.mutability == \"mutable\" { return 1; } return 0; }\n\
                  function(target) { if target.name == \"run\" && target.signature == \"(value: Int32) -> Void\" &&\n\
                      target.parameters.length == 1 && target.has_body && !target.is_static &&\n\
@@ -17250,7 +17379,8 @@ mod tests {
             "{}",
             sink.render(zirk_diagnostics::RenderStyle::Human)
         );
-        assert_eq!(resolved.decorator_applications.len(), 7);
+        // The parameter that is also a field has both blocks.
+        assert_eq!(resolved.decorator_applications.len(), 8);
         for application in &resolved.decorator_applications {
             let prepared = lower_decorator_application_callable(
                 &mut sources,

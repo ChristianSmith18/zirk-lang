@@ -47036,6 +47036,7 @@ fn json_tape_op(binding: &str) -> JsonTapeOp {
         "length" => JsonTapeOp::Length,
         "kind" => JsonTapeOp::Kind,
         "text" => JsonTapeOp::Text,
+        "key" => JsonTapeOp::Key,
         "write_new" => JsonTapeOp::WriteNew,
         "write_open" => JsonTapeOp::WriteOpen,
         "write_close" => JsonTapeOp::WriteClose,

@@ -53,6 +53,7 @@ pub(crate) fn reachable_from(program: &Program, roots: &[String]) -> Program {
         decorator_syntax_spans: program.decorator_syntax_spans.clone(),
         json_requests: program.json_requests.clone(),
         named_calls: program.named_calls.clone(),
+        data_options: program.data_options.clone(),
         type_aliases: keep(&program.type_aliases, &kept, Declaration::Alias),
         externs: program.externs.clone(),
         body: program.body.clone(),
