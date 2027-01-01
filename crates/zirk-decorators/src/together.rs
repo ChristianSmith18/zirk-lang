@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use zirk_ast::Program;
+use zirk_ast::{ClassDecl, FnDecl, Program};
 use zirk_diagnostics::{DiagnosticSink, SourceMap, Span};
 use zirk_interpreter::{CompileTimeBudget, CompileTimeLimits};
 use zirk_sema::{
@@ -18,7 +18,7 @@ use zirk_sema::{
 use crate::{
     PreparedCompileTimeCallable, SynthesizedCallable, decorator_execution_phases,
     decorator_target_metadata_input, erase_program_decorators, phase_reports,
-    prepare_compile_time_callable, synthesize_decorator_callable,
+    prepare_compile_time_callables, synthesize_decorator_callable,
 };
 
 /// The target, the application when it runs alone, the decorator and the phase.
@@ -72,50 +72,40 @@ pub(crate) fn prepare(
     let mut prepared = PreparedTogether::default();
     // One alone gains nothing here.
     while waiting.len() > 1 {
-        let (batch, mut rest) = compatible(waiting);
+        let mut batch = Batch::default();
+        waiting = waiting
+            .into_iter()
+            .filter_map(|request| batch.add(request))
+            .collect();
         let mut joined = program.clone();
         erase_program_decorators(&mut joined);
-        for request in &batch {
-            for class in &request.callable.classes {
-                if !joined.classes.contains(class) {
-                    joined.classes.push(class.clone());
-                }
-            }
-            for function in &request.callable.functions {
-                if !joined.functions.contains(function) {
-                    joined.functions.push(function.clone());
-                }
-            }
-        }
-        let roots = batch
-            .iter()
-            .map(|request| request.callable.entry.clone())
-            .collect::<Vec<_>>();
-        let part = crate::needed::reachable_from(&joined, &roots);
+        joined.classes.append(&mut batch.classes);
+        joined.functions.append(&mut batch.functions);
+        let part = crate::needed::reachable_from(&joined, &batch.roots);
         let lowered = match lower(sources, &part, cancellation)? {
             Some(lowered) => Some(lowered),
             None => lower(sources, &joined, cancellation)?,
         };
         if let Some((module, checked)) = lowered {
-            for request in batch {
-                let Ok(mut callable) = prepare_compile_time_callable(
-                    module.clone(),
-                    &checked,
-                    request.callable.entry,
-                    CompileTimeLimits::default(),
-                    budget.clone(),
-                ) else {
+            let callables = prepare_compile_time_callables(
+                &module,
+                &checked,
+                &batch.roots,
+                CompileTimeLimits::default(),
+                budget,
+            );
+            for ((key, application), callable) in batch.requests.into_iter().zip(callables) {
+                let Ok(mut callable) = callable else {
                     continue;
                 };
                 callable.application_metadata = Some(decorator_target_metadata_input(
                     sources,
                     program,
-                    request.application,
+                    application,
                 ));
-                prepared.0.insert(request.key, callable);
+                prepared.0.insert(key, callable);
             }
         }
-        waiting = std::mem::take(&mut rest);
     }
     Some(prepared)
 }
@@ -200,35 +190,56 @@ fn requests<'a>(
     requests
 }
 
-/// Separates the requests that can share a program from those that declare
-/// something else under a name the others already use, such as the body of a
-/// decorator in another phase.
-fn compatible(requests: Vec<Request<'_>>) -> (Vec<Request<'_>>, Vec<Request<'_>>) {
-    let mut batch: Vec<Request<'_>> = Vec::new();
-    let mut rest = Vec::new();
-    for request in requests {
-        let clashes = batch.iter().any(|other| {
-            other.callable.entry == request.callable.entry
-                || other.callable.classes.iter().any(|class| {
-                    request
-                        .callable
-                        .classes
-                        .iter()
-                        .any(|own| own.name.name == class.name.name && own != class)
-                })
-                || other.callable.functions.iter().any(|function| {
-                    request
-                        .callable
-                        .functions
-                        .iter()
-                        .any(|own| own.name.name == function.name.name && own != function)
-                })
+/// Requests that share a program, and what they declare in it. Most declare the
+/// same body, so each declaration is kept once.
+#[derive(Default)]
+struct Batch<'a> {
+    /// In the order of `roots`, the entry of each one.
+    requests: Vec<(Key, &'a ResolvedDecoratorApplication)>,
+    roots: Vec<String>,
+    classes: Vec<ClassDecl>,
+    functions: Vec<FnDecl>,
+    /// Where each declaration is, by its name.
+    class_places: HashMap<String, usize>,
+    function_places: HashMap<String, usize>,
+}
+
+impl<'a> Batch<'a> {
+    /// Gives the request back when it declares something else under a name
+    /// that is already used, such as the body of a decorator in another phase.
+    fn add(&mut self, request: Request<'a>) -> Option<Request<'a>> {
+        let callable = &request.callable;
+        let clashes = callable.classes.iter().any(|class| {
+            self.class_places
+                .get(&class.name.name)
+                .is_some_and(|&place| self.classes[place] != *class)
+        }) || callable.functions.iter().any(|function| {
+            function.name.name == callable.entry
+                && self.function_places.contains_key(&callable.entry)
+                || self
+                    .function_places
+                    .get(&function.name.name)
+                    .is_some_and(|&place| self.functions[place] != *function)
         });
         if clashes {
-            rest.push(request);
-        } else {
-            batch.push(request);
+            return Some(request);
         }
+        for class in request.callable.classes {
+            if !self.class_places.contains_key(&class.name.name) {
+                self.class_places
+                    .insert(class.name.name.clone(), self.classes.len());
+                self.classes.push(class);
+            }
+        }
+        for function in request.callable.functions {
+            if !self.function_places.contains_key(&function.name.name) {
+                self.function_places
+                    .insert(function.name.name.clone(), self.functions.len());
+                self.functions.push(function);
+            }
+        }
+        self.roots.push(request.callable.entry);
+        self.requests.push((request.key, request.application));
+        None
     }
-    (batch, rest)
 }
