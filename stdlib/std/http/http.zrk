@@ -2732,6 +2732,50 @@ share class HTTPRequest {
         this.rejection_value = null;
     }
 
+    // A request that did not arrive from a client, to give it to
+    // `HTTPRouter.dispatch`, for example in a test. It follows the rules of the
+    // ones that the server receives. The body is the one a handler reads, so
+    // `Content-Encoding` is not accepted.
+    static create(
+        method: HTTPMethod,
+        target: String,
+        headers: HTTPHeaders = HTTPHeaders.create(),
+        body: Array<Byte> = Array(0),
+    ): Result<HTTPRequest, HTTPError> {
+        inmut shown = target.bytes();
+        if shown.length == 0 || shown.length > 65534 || shown[0] != 47 {
+            return Error(HTTPError.InvalidUrl);
+        }
+        for code in shown {
+            // Spaces, controls, `#` and what is not ASCII are sent encoded.
+            if code <= 32 || code >= 127 || code == 35 { return Error(HTTPError.InvalidUrl); }
+        }
+        if body.length > 16777216 { return Error(HTTPError.BodyTooLarge); }
+        if headers.get("content-encoding") != null { return Error(HTTPError.InvalidArgument); }
+        if method == HTTPMethod.Query {
+            inmut types = headers.get_all("content-type");
+            if types.length != 1 { return Error(HTTPError.Protocol); }
+            inmut parts = types[0].split(";")[0].trim().split("/");
+            if parts.length != 2 || parts[0] == "" || parts[1] == "" || types[0].contains("*") {
+                return Error(HTTPError.Protocol);
+            }
+        }
+        return match URL.parse("http://localhost" + target) {
+            Error(error) => Error<HTTPRequest, HTTPError>(error);
+            Ok(url) => {
+                mut received = url.path();
+                inmut query = url.query();
+                if query != null { received += "?" + query; }
+                Ok<HTTPRequest, HTTPError>(HTTPRequest(
+                    HTTP.method_name(method),
+                    received,
+                    headers.encode_for_transport(),
+                    body,
+                ))
+            }
+        };
+    }
+
     // For the generated code of a module: every step and the route of a
     // request receive the same objects.
     _scope(): HTTPRequestScope? { return this.scope_value; }
@@ -4669,6 +4713,24 @@ share class HTTPModuleStart {
     private static now_native(): Int64 { return 0; }
 }
 
+// An object of an application, found by its class.
+share class HTTPModuleObject {
+    private inmut service: Class<Object>;
+    private inmut value: Object;
+
+    private construct(service: Class<Object>, value: Object) {
+        this.service = service;
+        this.value = value;
+    }
+
+    static create(service: Class<Object>, value: Object): HTTPModuleObject {
+        return HTTPModuleObject(service, value);
+    }
+
+    provides<S>(service: Class<S>): Boolean { return this.service == service; }
+    object(): Object { return this.value; }
+}
+
 // The application of a module: its objects, created once, with the routes of
 // the controllers that the module reaches. The compiler writes the answer for
 // each module of the program, so any other class is an error. What the
@@ -4678,15 +4740,18 @@ share class HTTPModule {
     private inmut name: String;
     private inmut routes_value: List<HTTPRouteHandler>;
     private inmut steps: List<HTTPModuleStep>;
+    private inmut objects: List<HTTPModuleObject>;
 
     private construct(
         name: String,
         routes: List<HTTPRouteHandler>,
         steps: List<HTTPModuleStep>,
+        objects: List<HTTPModuleObject>,
     ) {
         this.name = name;
         this.routes_value = routes;
         this.steps = steps;
+        this.objects = objects;
     }
 
     static create<T>(
@@ -4700,8 +4765,9 @@ share class HTTPModule {
         name: String,
         routes: List<HTTPRouteHandler>,
         steps: List<HTTPModuleStep>,
+        objects: List<HTTPModuleObject>,
     ): HTTPModule {
-        return HTTPModule(name, routes, steps);
+        return HTTPModule(name, routes, steps, objects);
     }
 
     routes(): List<HTTPRouteHandler> { return this.routes_value; }
@@ -4716,6 +4782,20 @@ share class HTTPModule {
         throw InvalidArgumentError(
             "`" + step.name + "` is not a step that `" + this.name +
             "` has in its `providers` or receives from the modules it imports",
+        );
+    }
+
+    // The object of a class, the same one that the routes use. The class is a
+    // provider or a controller of the module or of one that it imports,
+    // exported or not. The classes that each request creates have no object
+    // here.
+    service<S>(service: Class<S>): S throws InvalidArgumentError {
+        for known in this.objects {
+            if known.provides(service) { return known.object() as S; }
+        }
+        throw InvalidArgumentError(
+            "`" + service.name + "` has no object in the application of `" + this.name +
+            "`: it is not a provider of its modules, or each request creates its own",
         );
     }
 }

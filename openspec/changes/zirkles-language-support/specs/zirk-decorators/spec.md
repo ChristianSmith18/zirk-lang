@@ -86,3 +86,17 @@ A generated route that cannot use a value of the request SHALL answer with what 
 
 - **WHEN** the codec of a body throws an error with a message
 - **THEN** the function receives no issue and not that message
+
+### Requirement: An application can be tested without a server
+
+`HTTPRequest.create` SHALL make a request that `HTTPRouter.dispatch` accepts, and MUST refuse a target, a body or a `QUERY` that the server would refuse. `HTTPModule.service` SHALL return the application object of a class, the same one that the routes receive, and MUST throw `InvalidArgumentError` when there is none.
+
+#### Scenario: Request in memory
+
+- **WHEN** a program dispatches a request made with `HTTPRequest.create`
+- **THEN** it receives the answer that a client would, without a listener or a permission
+
+#### Scenario: Object of an imported module
+
+- **WHEN** a program asks for a provider that an imported module does not export
+- **THEN** it receives the object that the routes of that module use

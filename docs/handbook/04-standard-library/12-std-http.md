@@ -1126,6 +1126,33 @@ it to 1 to run one handler at a time, or to at least the number of processors to
 use them all. Middleware always runs on the thread of the program. In a server
 that runs in a browser, so do all handlers.
 
+### Requests without a server
+
+`HTTPRequest.create` makes a request that no client sent. Give it to
+`router.dispatch` to test an application without a port or a permission:
+
+```zirk
+import { HTTPMethod, HTTPRequest, HTTPResponse, HTTPRouter } from std.http;
+import { stdout } from std.io;
+
+fn main(): Void {
+    mut router = HTTPRouter();
+    _ = router.route(HTTPMethod.Get, "/health", (request: HTTPRequest): HTTPResponse =>
+        HTTPResponse.from_text(200, "ok"));
+    match HTTPRequest.create(HTTPMethod.Get, "/health") {
+        Ok(request) => stdout.println(router.dispatch(request).status_code());
+        Error(_) => stdout.println("invalid request");
+    }
+}
+main();
+```
+
+Headers and body are optional. The request follows the rules of a received one:
+the target starts with `/` and has its special characters encoded, the body has
+at most 16 MiB, and `QUERY` needs one `Content-Type`. It has no `Host` header,
+because `HTTPHeaders` does not accept it. `Content-Encoding` is not accepted
+either, because the body is the one that the handler reads.
+
 ## Response construction
 
 The current public constructors are:
@@ -1204,7 +1231,11 @@ A step that belongs to one generated route implements `HTTPRouteStep`, whose
 injects. `HTTPModule.create(module)` creates the objects of an application once:
 its `routes()` are the generated routes that the module reaches, ready for
 `HTTPRouter.register_route_table`, and its `step(class)` is an injected
-`HTTPModuleStep` that `HTTPRouter.add_step` runs around every request.
+`HTTPModuleStep` that `HTTPRouter.add_step` runs around every request. Its
+`service(class)` returns the object that the routes use, of a provider or a
+controller of the module or of one that it imports; it throws
+`InvalidArgumentError` for any other class, and for one that each request
+creates.
 `HTTPModuleRoutes.of(module)` returns only the routes. Both accept a second
 argument, a function that receives an `HTTPModuleEvent` for each module and each
 object while the application starts; an `HTTPModuleError` names the object that
