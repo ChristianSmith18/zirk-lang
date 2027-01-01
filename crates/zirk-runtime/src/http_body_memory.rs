@@ -26,11 +26,11 @@ pub(crate) struct BodyMemory {
     longest_wait: Duration,
 }
 
-/// [`DEFAULT_BYTES`], or a quarter of the memory of a container that has less
-/// than four times that: a body is copied once to reach the program, and what it
-/// leaves is not collected at once.
+/// [`DEFAULT_BYTES`], or an eighth of the memory of a container that has less
+/// than eight times that: a body is copied once to reach the program, and what it
+/// leaves stays until the heap, which plans with half, is collected.
 fn usual_bytes() -> usize {
-    crate::machine_memory::bytes().map_or(DEFAULT_BYTES, |memory| (memory / 4).min(DEFAULT_BYTES))
+    crate::machine_memory::bytes().map_or(DEFAULT_BYTES, |memory| (memory / 8).min(DEFAULT_BYTES))
 }
 
 impl BodyMemory {

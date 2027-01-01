@@ -1958,7 +1958,7 @@ fn main(): Void {
 | `max_body_bytes` | 16777216 (16 MiB) | 0 to 16777216 |
 | `max_multipart_parts` | 256 | 1 to 256 |
 | `handler_timeout_ms` | 30000 (30 s) | 1 to 3600000 (1 h) |
-| `max_body_memory_bytes` | 268435456 (256 MiB), or a quarter of the memory of the container when that is less | 1048576 to 1099511627776 (1 TiB) |
+| `max_body_memory_bytes` | 268435456 (256 MiB), or an eighth of the memory of the container when that is less | 1048576 to 1099511627776 (1 TiB) |
 
 A value outside its range gives `HTTPError.InvalidArgument` from `create`, so
 it is reported before anything listens.
