@@ -2016,14 +2016,15 @@ dependencies {
 
     fn locked(name: &str, source: &str, hash: &str) -> String {
         format!(
-            "{{\"lock_version\":3,\"packages\":{{\"{name}\":{{\"name\":\"{name}\",\"version\":\"1.0.0\",\"source\":\"{source}\",\"hash\":\"{hash}\",\"package_root\":\"src/package.zrk\"}}}}}}"
+            "{{\"lock_version\":3,\"packages\":{{\"{name}\":{{\"name\":\"{name}\",\"version\":\"1.0.0\",\"source\":\"{source}\",\"locator\":\"dep\",\"revision\":null,\"hash\":\"{hash}\",\"package_root\":\"src/package.zrk\"}}}}}}"
         )
     }
 
     #[test]
     fn malformed_lock_integrity_is_rejected_deterministically() {
-        assert!(parse_lockfile(&locked("acme.web", "local", "-")).is_err());
-        assert!(parse_lockfile(&locked("acme.web", "local", "sha256:ok")).is_ok());
+        for hash in ["-", "sha256:ok", "sha256-v2:ok"] {
+            assert!(!valid_lock_integrity(hash), "accepted `{hash}`");
+        }
         let text = parse_lockfile("acme.web 1.0 local sha256:ok src/package.zrk").unwrap_err();
         assert!(text.to_string().contains("zirk install"), "{text}");
     }
@@ -2085,7 +2086,7 @@ dependencies {
     #[test]
     fn lockfile_must_cover_each_dependency_with_the_declared_transport() {
         let manifest = parse_manifest(
-            "project { name: \"app\"; version: \"1.0.0\"; type: application; entry: \"src/main.zrk\"; }\ndependencies { acme.web: { version: \"^1\"; path: \"dep\"; }; }",
+            "project { name: \"app\"; version: \"1.0.0\"; type: application; entry: \"src/main.zrk\"; }\ndependencies { acme.web: { from: \"path:dep\"; version: \"^1\"; } }",
         )
         .unwrap();
         let lock = parse_lockfile(&locked("acme.web", "git", "sha256:ok")).unwrap();
