@@ -28,7 +28,7 @@ pub(crate) struct BodyMemory {
 
 /// [`DEFAULT_BYTES`], or an eighth of the memory of a container that has less
 /// than eight times that: a body is copied once to reach the program, and what it
-/// leaves stays until the heap, which plans with half, is collected.
+/// leaves stays until the heap, which plans with a quarter, is collected.
 fn usual_bytes() -> usize {
     crate::machine_memory::bytes().map_or(DEFAULT_BYTES, |memory| (memory / 8).min(DEFAULT_BYTES))
 }

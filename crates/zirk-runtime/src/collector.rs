@@ -759,13 +759,13 @@ const MAX_EXTRA_HEADROOM: usize = 64 << 20;
 /// more than [`MAX_EXTRA_HEADROOM`].
 ///
 /// Where the `memory` is known, such as in a container, a heap does not plan to
-/// pass half of it while what it keeps leaves a quarter more to allocate: the
+/// pass a quarter of it while what it keeps leaves a quarter more to allocate: the
 /// rest is for what is outside the heap.
 fn next_threshold(minimum: usize, live: usize, memory: Option<usize>) -> usize {
     let doubled = live.saturating_mul(2);
     let planned = doubled.saturating_add(doubled.min(MAX_EXTRA_HEADROOM));
     let allowed = memory.map_or(usize::MAX, |memory| {
-        (memory / 2).max(live.saturating_add(live / 4))
+        (memory / 4).max(live.saturating_add(live / 4))
     });
     minimum.max(planned.min(allowed))
 }
@@ -3574,9 +3574,9 @@ mod tests {
             2 * large + MAX_EXTRA_HEADROOM
         );
         assert_eq!(next_threshold(16, usize::MAX, None), usize::MAX);
-        // In a container it stays under half of the memory, while it can.
+        // In a container it stays under a quarter of the memory, while it can.
         assert_eq!(next_threshold(16, 1000, Some(100_000)), 4000);
-        assert_eq!(next_threshold(16, 20_000, Some(100_000)), 50_000);
+        assert_eq!(next_threshold(16, 10_000, Some(100_000)), 25_000);
         assert_eq!(next_threshold(16, 60_000, Some(100_000)), 75_000);
 
         // Once nothing survives, the threshold returns to the minimum.
