@@ -292,7 +292,7 @@ struct Node {
     /// A task writes it.
     task_written: Option<Written>,
     /// The HTTP routes that share it.
-    routes: Vec<u32>,
+    routes: Bits,
     /// What is written of it, and where the program does.
     places: Bits,
 }
@@ -373,11 +373,8 @@ impl Graph {
             let reader = self.nodes[right].read_on_thread.take();
             let task_written = self.nodes[right].task_written.take();
             self.nodes[left].in_task |= self.nodes[right].in_task;
-            for route in std::mem::take(&mut self.nodes[right].routes) {
-                if !self.nodes[left].routes.contains(&route) {
-                    self.nodes[left].routes.push(route);
-                }
-            }
+            let routes = std::mem::take(&mut self.nodes[right].routes);
+            self.nodes[left].routes.add(&routes);
             let places = std::mem::take(&mut self.nodes[right].places);
             self.place(left, &places);
             self.nodes[right].parent = left;
@@ -481,9 +478,8 @@ impl Graph {
         if let Some(written) = self.nodes[from].task_written.clone() {
             self.write_from_task(to, &written);
         }
-        for route in self.nodes[from].routes.clone() {
-            self.share_with_route(to, route);
-        }
+        let routes = self.nodes[from].routes.clone();
+        self.share_with_routes(to, &routes);
     }
 
     fn places(&mut self, id: usize) -> Bits {
@@ -599,6 +595,11 @@ struct Walk<'a, 'p> {
     /// The function values that each variable and field gets, in any round.
     held: held::Held,
     known_candidates: RefCell<held::Candidates>,
+    /// For each class, itself and every one that derives from it.
+    kinds: Vec<Vec<u32>>,
+    /// The last question about what a route shares, and the last one that
+    /// looked at each value.
+    looked_at: RefCell<(u32, Vec<u32>)>,
 }
 
 /// What a value is for the body a call runs.
@@ -2984,6 +2985,8 @@ impl Checker<'_> {
             parameters: HashMap::new(),
             held: held::Held::default(),
             known_candidates: RefCell::default(),
+            kinds: self.kinds_of_classes(),
+            looked_at: RefCell::default(),
         };
         loop {
             walk.graph.changed = false;

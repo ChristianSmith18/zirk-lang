@@ -24,7 +24,7 @@ pub(super) enum Place {
     Inside(Base),
 }
 
-/// A set of places, by their number in [`Places::known`].
+/// A set of numbers: of places in [`Places::known`], or of routes.
 #[derive(Clone, Default)]
 pub(super) struct Bits(Rc<Vec<u64>>);
 
@@ -35,13 +35,17 @@ impl Bits {
         bits
     }
 
-    fn insert(&mut self, place: u32) {
+    pub(super) fn insert(&mut self, place: u32) {
         let (word, bit) = (place as usize / 64, place % 64);
         let words = Rc::make_mut(&mut self.0);
         if words.len() <= word {
             words.resize(word + 1, 0);
         }
         words[word] |= 1 << bit;
+    }
+
+    pub(super) fn contains(&self, number: u32) -> bool {
+        (self.0.get(number as usize / 64)).is_some_and(|word| word & (1 << (number % 64)) != 0)
     }
 
     pub(super) fn is_empty(&self) -> bool {
@@ -69,6 +73,10 @@ impl Bits {
             *own |= word;
         }
         true
+    }
+
+    fn meets(&self, other: &Bits) -> bool {
+        (self.0.iter().zip(other.0.iter())).any(|(own, word)| own & word != 0)
     }
 
     /// The places that both have.
@@ -130,7 +138,15 @@ pub(super) struct Reached {
     functions: Vec<Type>,
 }
 
-pub(super) type KnownReached = HashMap<BTreeSet<Start>, Rc<Reached>>;
+type KnownReached = HashMap<BTreeSet<Start>, Rc<Reached>>;
+
+/// What was already answered once every place is known, for all the routes.
+#[derive(Default)]
+pub(super) struct Answered {
+    reached: KnownReached,
+    /// For each place written, the reads that can be of the same memory.
+    reads: HashMap<u32, Bits>,
+}
 
 /// Whether a type says nothing about what its values are.
 fn is_open(base: Base) -> bool {
@@ -152,6 +168,28 @@ fn is_open(base: Base) -> bool {
 
 fn is_number(base: Base) -> bool {
     matches!(base, Base::Int(_) | Base::Float(_) | Base::Decimal)
+}
+
+impl Checker<'_> {
+    /// For each class, itself and every one that derives from it.
+    pub(super) fn kinds_of_classes(&self) -> Vec<Vec<u32>> {
+        let mut kinds = vec![Vec::new(); self.classes.len()];
+        for id in 0..self.classes.len() as u32 {
+            let mut above = vec![id];
+            let mut next = 0;
+            while let Some(&class) = above.get(next) {
+                kinds[class as usize].push(id);
+                let info = &self.classes[class as usize];
+                for &base in info.base.iter().chain(&info.abstract_bases) {
+                    if !above.contains(&base) {
+                        above.push(base);
+                    }
+                }
+                next += 1;
+            }
+        }
+        kinds
+    }
 }
 
 impl Walk<'_, '_> {
@@ -533,10 +571,7 @@ impl Walk<'_, '_> {
     /// An object of `class`, which can be of any class that derives from it or
     /// adopts it.
     fn reach_class(&self, class: u32, in_instance: bool, reached: &mut Reached) {
-        for id in 0..self.checker.classes.len() as u32 {
-            if !self.checker.implements_abstract_class(id, class) {
-                continue;
-            }
+        for &id in &self.kinds[class as usize] {
             reached.classes.insert(id);
             for field in &self.checker.classes[id as usize].fields {
                 if !field.is_static {
@@ -586,8 +621,8 @@ impl Walk<'_, '_> {
                 Place::Any | Place::Inside(_) => true,
                 Place::Static(class, _) => reached.statics.contains(class),
                 Place::Field(base, _) => match self.class_id(*base) {
-                    Some(class) => (reached.classes.iter())
-                        .any(|&other| self.checker.implements_abstract_class(other, class)),
+                    Some(class) => (self.kinds[class as usize].iter())
+                        .any(|kind| reached.classes.contains(kind)),
                     None => true,
                 },
                 Place::Elements(base) => {
@@ -626,14 +661,24 @@ impl Walk<'_, '_> {
         writes: &Bits,
         accesses: &Bits,
         starts: &BTreeSet<Start>,
-        reached: &mut KnownReached,
+        answered: &mut Answered,
     ) -> bool {
-        let shared = self.reached_once(starts, reached);
-        writes.iter().any(|write| {
-            let write = &self.places.known[write as usize];
-            self.holds(&shared, write)
-                && (accesses.iter())
-                    .any(|read| self.meet(&self.places.known[read as usize], write, reached))
+        let shared = self.reached_once(starts, &mut answered.reached);
+        writes.iter().any(|number| {
+            let write = &self.places.known[number as usize];
+            if !self.holds(&shared, write) {
+                return false;
+            }
+            let reads = answered.reads.entry(number).or_insert_with(|| {
+                let mut reads = Bits::default();
+                for (read, place) in self.places.known.iter().enumerate() {
+                    if self.meet(place, write, &mut answered.reached) {
+                        reads.insert(read as u32);
+                    }
+                }
+                reads
+            });
+            reads.meets(accesses)
         })
     }
 }
