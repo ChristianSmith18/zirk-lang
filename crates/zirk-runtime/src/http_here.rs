@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use zirk_runtime_core::http_values::HttpRequestValues;
 
-use crate::collector::MutatorRegistration;
+use crate::collector::{MutatorRegistration, RestingMutator};
 use crate::http_runtime::HttpResponseValues;
 use crate::managed_blocking::{MANAGED_CALL_PANICKED, MANAGED_CALL_PENDING, ManagedCallThunk};
 use crate::task::TaskId;
@@ -132,6 +132,8 @@ thread_local! {
     /// Until when the request this thread answers may take.
     static DEADLINE: Cell<Option<Instant>> = const { Cell::new(None) };
     static JOINED: RefCell<Option<MutatorRegistration>> = const { RefCell::new(None) };
+    /// Of a reactor that has answered and waits for the system.
+    static RESTING: Cell<Option<RestingMutator>> = const { Cell::new(None) };
     /// The pattern of the route that the program is registering.
     static REGISTERING: RefCell<Option<String>> = const { RefCell::new(None) };
     static NEXT_IS_SHARED: Cell<bool> = const { Cell::new(false) };
@@ -235,7 +237,12 @@ impl Here {
             crate::network_future::load::answered_here();
             JOINED.with_borrow_mut(|joined| match joined {
                 Some(_) => crate::collector::safepoint_poll(),
-                None => *joined = Some(crate::collector::register_managed_mutator()),
+                None => {
+                    *joined = Some(RESTING.take().map_or_else(
+                        crate::collector::register_managed_mutator,
+                        RestingMutator::resume,
+                    ));
+                }
             });
             return Ok(run(&*self.handler, request, deadline));
         }
@@ -307,9 +314,12 @@ fn run(handler: &Handler, request: HttpRequestValues, deadline: Instant) -> Http
     }
 }
 
-/// Leaves the collector, before this thread waits for the system.
+/// Lets the collector go on without this thread, which may wait for the system.
+/// It stays registered, as the next request needs it again very soon.
 pub(crate) fn leave() {
-    JOINED.take();
+    if let Some(joined) = JOINED.take() {
+        RESTING.set(Some(joined.rest()));
+    }
 }
 
 /// Where a program is asked to run a function for another thread.

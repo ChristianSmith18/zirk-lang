@@ -929,6 +929,31 @@ pub(crate) fn take_run(
     count * size
 }
 
+/// Empties the runs of mutators that are stopped, when their heap ends. Nobody
+/// else may have them running meanwhile.
+pub(crate) fn empty_runs_of(mutators: &[u64]) {
+    let mut used = 0;
+    holders().retain(|holder| {
+        if !holder.mutator.is_some_and(|id| mutators.contains(&id)) {
+            return true;
+        }
+        // SAFETY: as in `retire_all`.
+        let thread = unsafe { &mut *(holder.thread as *mut ThreadHeap) };
+        let runs = thread.runs.iter_mut().zip(&mut thread.starts);
+        for ((run, start), size) in runs.zip(CLASS_SIZES) {
+            used += ((run.cursor - *start) / size) as u64;
+            *run = Run {
+                cursor: 0,
+                limit: 0,
+            };
+            *start = 0;
+        }
+        thread.heap = 0;
+        false
+    });
+    crate::collector::count_objects(used);
+}
+
 /// Takes back the runs of every thread that holds some of `space`, so that its
 /// allocation bits are exact and the sweep may free what was not used.
 ///
