@@ -8,8 +8,12 @@
 /// is smaller.
 ///
 /// Of those four, the first is zero in every kind. A `String` keeps what it
-/// knows about its text in the others; everything else leaves them zero.
+/// knows about its text in the others. A class instance has [`OBJECT_SEALED`] in
+/// the second, and everything else leaves them zero.
 pub const HEADER_BYTES: u64 = 16;
+/// Offset of the byte that is one in a class instance that takes no more
+/// properties, and zero in a new one.
+pub const OBJECT_SEALED: u64 = 13;
 /// Offset of the `u32` of the header that holds the size, or `u32::MAX` for a
 /// larger one, which only the collector's record of large objects then has.
 /// It is never read or written as part of a wider word: the bytes after it can

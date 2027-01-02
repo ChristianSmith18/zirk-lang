@@ -332,6 +332,117 @@ mod relief {
         WAKE_DRIVER.notify_one();
     }
 
+    /// The end of a short wait, in time. The timers of tokio count whole
+    /// milliseconds and round up, so a task that slept woke 1 ms late.
+    mod alarm {
+        use std::time::Duration;
+
+        #[cfg(not(target_os = "linux"))]
+        pub(super) async fn after(wait: Duration) {
+            tokio::time::sleep(wait).await;
+        }
+
+        #[cfg(target_os = "linux")]
+        pub(super) async fn after(wait: Duration) {
+            if linux::after(wait).await.is_err() {
+                tokio::time::sleep(wait).await;
+            }
+        }
+
+        /// Only the thread that runs the reactor waits here, one at a time.
+        #[cfg(target_os = "linux")]
+        pub(super) mod linux {
+            use std::io;
+            use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+            use std::sync::OnceLock;
+            use std::time::Duration;
+
+            use tokio::io::unix::AsyncFd;
+
+            fn timer() -> io::Result<AsyncFd<OwnedFd>> {
+                let flags = libc::TFD_NONBLOCK | libc::TFD_CLOEXEC;
+                // SAFETY: the call takes numbers alone.
+                let fd = unsafe { libc::timerfd_create(libc::CLOCK_MONOTONIC, flags) };
+                if fd < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                // SAFETY: the system just gave this descriptor, and nothing else
+                // has it.
+                let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+                let interest = tokio::io::Interest::READABLE;
+                // SAFETY: an `OwnedFd` is always the same descriptor, which stays
+                // open until the registration drops it.
+                Ok(unsafe { AsyncFd::register_with_interest(fd, interest) }?)
+            }
+
+            pub(in super::super) async fn after(wait: Duration) -> io::Result<()> {
+                static TIMER: OnceLock<Option<AsyncFd<OwnedFd>>> = OnceLock::new();
+                let timer = TIMER
+                    .get_or_init(|| timer().ok())
+                    .as_ref()
+                    .ok_or(io::ErrorKind::Unsupported)?;
+                wait_with(timer, wait).await
+            }
+
+            async fn wait_with(timer: &AsyncFd<OwnedFd>, wait: Duration) -> io::Result<()> {
+                let fd = timer.get_ref().as_raw_fd();
+                // SAFETY: every field is a number, and zero is one of its values.
+                let mut when: libc::itimerspec = unsafe { std::mem::zeroed() };
+                when.it_value.tv_sec = wait.as_secs() as _;
+                // Zero would stop the timer.
+                when.it_value.tv_nsec = wait.subsec_nanos().max(1) as _;
+                // SAFETY: the descriptor is open, and `when` lives through the
+                // call, which may leave the previous value out.
+                if unsafe { libc::timerfd_settime(fd, 0, &when, std::ptr::null_mut()) } != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                loop {
+                    let mut ready = timer.readable().await?;
+                    let mut times = 0u64;
+                    // An earlier wait that ended before its time leaves the
+                    // descriptor marked as ready, with nothing to read.
+                    // SAFETY: the system writes up to 8 bytes into `times`.
+                    let read = unsafe { libc::read(fd, (&raw mut times).cast(), 8) };
+                    if read == 8 {
+                        ready.clear_ready();
+                        return Ok(());
+                    }
+                    let error = io::Error::last_os_error();
+                    match error.kind() {
+                        io::ErrorKind::WouldBlock => ready.clear_ready(),
+                        io::ErrorKind::Interrupted => {}
+                        _ => return Err(error),
+                    }
+                }
+            }
+
+            #[cfg(test)]
+            #[test]
+            fn an_alarm_ends_in_time_also_after_one_that_was_left() {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                runtime.block_on(async {
+                    let timer = timer().unwrap();
+                    let left = tokio::time::timeout(
+                        Duration::from_millis(5),
+                        wait_with(&timer, Duration::from_millis(1)),
+                    );
+                    left.await.unwrap().unwrap();
+                    let early = wait_with(&timer, Duration::from_secs(60));
+                    let early = tokio::time::timeout(Duration::from_millis(1), early).await;
+                    assert!(early.is_err());
+                    for wait in [Duration::ZERO, Duration::from_micros(300)] {
+                        let start = std::time::Instant::now();
+                        wait_with(&timer, wait).await.unwrap();
+                        assert!(start.elapsed() >= wait);
+                    }
+                });
+            }
+        }
+    }
+
     /// Runs the reactor on this thread until [`wake_driver`] or `limit`.
     /// Returns `false` at once where there is no reactor, or someone else has to
     /// run it.
@@ -354,9 +465,18 @@ mod relief {
         while !crate::host_signal::is_pending() {
             let left = deadline.saturating_duration_since(Instant::now());
             let woken = runtime.block_on(async {
-                tokio::time::timeout(left.min(signal_poll), until(&WAKE_DRIVER)).await
+                if left > signal_poll {
+                    return tokio::time::timeout(signal_poll, until(&WAKE_DRIVER))
+                        .await
+                        .is_ok();
+                }
+                tokio::select! {
+                    () = until(&WAKE_DRIVER) => {}
+                    () = alarm::after(left) => {}
+                }
+                true
             });
-            if woken.is_ok() || left <= signal_poll {
+            if woken {
                 break;
             }
         }
@@ -1810,21 +1930,45 @@ mod tests {
 
         const CONNECTIONS: usize = 4;
         const ROUNDS: u8 = 60;
+        /// In the first ones the peers wait for each other around each change,
+        /// so all of them ask while the connections are shared. Later, one that
+        /// stays in the first reactor may end it before the second one wakes.
+        const TOGETHER: u8 = 20;
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
+        let met = Arc::new(AtomicUsize::new(0));
+        let meet = move |times: usize| {
+            met.fetch_add(1, Ordering::AcqRel);
+            let start = std::time::Instant::now();
+            while met.load(Ordering::Acquire) < times * CONNECTIONS {
+                assert!(start.elapsed() < std::time::Duration::from_secs(20));
+                std::thread::yield_now();
+            }
+        };
         // Each byte comes back one higher, whoever serves it.
         let peers: Vec<_> = (0..CONNECTIONS)
             .map(|number| {
                 let mut peer = std::net::TcpStream::connect(address).unwrap();
                 let (served, _) = listener.accept().unwrap();
                 served.set_nonblocking(true).unwrap();
+                let meet = meet.clone();
                 let asks = std::thread::spawn(move || {
                     let limit = Some(std::time::Duration::from_secs(20));
                     peer.set_read_timeout(limit).unwrap();
                     for round in 0..ROUNDS {
                         // The sharing starts and ends while they wait and ask.
-                        if number == 0 && round % 10 == 9 {
-                            SHARING.fetch_add(1, Ordering::AcqRel);
+                        if round % 10 == 9 {
+                            let change = usize::from(round / 10);
+                            let together = round < TOGETHER;
+                            if together {
+                                meet(2 * change + 1);
+                            }
+                            if number == 0 {
+                                SHARING.fetch_add(1, Ordering::AcqRel);
+                            }
+                            if together {
+                                meet(2 * change + 2);
+                            }
                         }
                         std::io::Write::write_all(&mut peer, &[round]).unwrap();
                         let mut byte = [0];
