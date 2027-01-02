@@ -604,19 +604,26 @@ fn reactor_in(sharing: usize) -> usize {
     let next = NEXT.fetch_add(1, Ordering::Relaxed);
     if ANSWERS_HERE.load(Ordering::Relaxed) {
         // The first one answers nothing by itself.
-        1 + next % answering(others, answer_time::is_little())
+        let moving = OPEN_MOVING.load(Ordering::Relaxed);
+        1 + next % answering(others, moving, answer_time::is_little())
     } else {
         next % (others + 1)
     }
 }
 
-/// How many of the reactors besides the first answer.
-fn answering(others: usize, little: bool) -> usize {
-    others.min(if little {
-        MOST_WITH_LITTLE
-    } else {
-        MOST_ANSWERING
-    })
+/// How many of the reactors besides the first answer. On macOS one answers a
+/// few connections faster than two, with two thirds of the processor time. On
+/// Linux three answered four connections almost twice as fast as one.
+fn answering(others: usize, connections: usize, little: bool) -> usize {
+    others.min(
+        if cfg!(target_os = "macos") && connections <= ConnectionPlace::FEW {
+            1
+        } else if little {
+            MOST_WITH_LITTLE
+        } else {
+            MOST_ANSWERING
+        },
+    )
 }
 
 /// A stream that follows its connection from one reactor to the other.
@@ -682,6 +689,9 @@ fn lost_stream() -> std::io::Error {
 /// Server connections open now.
 static OPEN: AtomicUsize = AtomicUsize::new(0);
 
+/// Those that change reactor with the load.
+static OPEN_MOVING: AtomicUsize = AtomicUsize::new(0);
+
 pub(crate) fn open_connections() -> usize {
     OPEN.load(Ordering::Relaxed)
 }
@@ -699,6 +709,10 @@ pub(crate) struct ConnectionPlace {
 impl ConnectionPlace {
     /// Connections that the thread of the program serves faster alone.
     const FEW: usize = 4;
+    /// Connections whose requests may arrive together in such a number that the
+    /// last one waits for milliseconds while the thread of the program reads
+    /// the others, although it has little to do the rest of the time.
+    const MANY: usize = 64;
 
     /// For a connection over a [`MovingStream`].
     pub(crate) fn moving() -> Self {
@@ -712,18 +726,25 @@ impl ConnectionPlace {
 
     fn new(moves: bool) -> Self {
         OPEN.fetch_add(1, Ordering::Relaxed);
+        if moves {
+            OPEN_MOVING.fetch_add(1, Ordering::Relaxed);
+        }
         Self::count();
         Self { moves }
     }
 
     fn count() {
         let before = CROWDED.load(Ordering::Relaxed);
+        let answers_here = ANSWERS_HERE.load(Ordering::Relaxed);
         let now = processors() > 1
-            && load::is_full()
-            && Self::crowded(before, open_connections())
-            && (processors() >= PROCESSORS_FOR_TWO
-                || ANSWERS_HERE.load(Ordering::Relaxed)
-                || answer_time::is_long());
+            && (answers_here
+                && (without_program::is_usual()
+                    || Self::many(before, OPEN_MOVING.load(Ordering::Relaxed)))
+                || load::is_full()
+                    && Self::crowded(before, open_connections())
+                    && (processors() >= PROCESSORS_FOR_TWO
+                        || answers_here
+                        || answer_time::is_long()));
         if now != before
             && CROWDED
                 .compare_exchange(before, now, Ordering::AcqRel, Ordering::Relaxed)
@@ -738,6 +759,10 @@ impl ConnectionPlace {
     /// connection that comes and goes does not change it every time.
     fn crowded(before: bool, served: usize) -> bool {
         served > if before { Self::FEW / 2 } else { Self::FEW }
+    }
+
+    fn many(before: bool, moving: usize) -> bool {
+        moving >= if before { Self::MANY / 2 } else { Self::MANY }
     }
 
     pub(crate) fn spawn<F>(&self, future: F) -> ReactorTask<F::Output>
@@ -764,7 +789,72 @@ impl ConnectionPlace {
 impl Drop for ConnectionPlace {
     fn drop(&mut self) {
         OPEN.fetch_sub(1, Ordering::Relaxed);
+        if self.moves {
+            OPEN_MOVING.fetch_sub(1, Ordering::Relaxed);
+        }
         Self::count();
+    }
+}
+
+/// Whether the requests are mostly of routes that answer without the program.
+///
+/// Their connections are faster on the other reactors even when there is only
+/// one, because nothing there changes threads and the thread of the program
+/// looks at everything else between two requests. For a route that needs the
+/// program it is the opposite: its request and its response change threads.
+pub(crate) mod without_program {
+    use super::*;
+    use std::cell::Cell;
+    use std::sync::Mutex;
+    use std::time::Instant;
+
+    /// How many more there have to be of one kind than of the other. A program
+    /// that gets fewer requests never starts the other reactors.
+    const MORE: u32 = 16;
+
+    static IS_USUAL: AtomicBool = AtomicBool::new(false);
+    static CHANGES: Mutex<answer_time::Changes> = Mutex::new(answer_time::Changes {
+        last: None,
+        hold: answer_time::HOLD,
+    });
+
+    pub(super) fn is_usual() -> bool {
+        IS_USUAL.load(Ordering::Relaxed)
+    }
+
+    /// The count after one more request, and whether the other kind is now the
+    /// usual one.
+    pub(super) fn counted(unusual: u32, is_unusual: bool) -> (u32, bool) {
+        if !is_unusual {
+            (unusual.saturating_sub(1), false)
+        } else if unusual + 1 < MORE {
+            (unusual + 1, false)
+        } else {
+            (0, true)
+        }
+    }
+
+    /// Notes a request of a connection that can change reactor, and whether its
+    /// route needs the program.
+    pub(crate) fn request(needs_program: bool) {
+        thread_local! {
+            /// Those of the kind that is not the usual one, less the others.
+            static UNUSUAL: Cell<u32> = const { Cell::new(0) };
+        }
+        let usual = is_usual();
+        let (unusual, changes) = counted(UNUSUAL.get(), needs_program == usual);
+        UNUSUAL.set(unusual);
+        if !changes {
+            return;
+        }
+        let allowed = CHANGES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .allows(Instant::now());
+        if allowed {
+            IS_USUAL.store(!usual, Ordering::Relaxed);
+            ConnectionPlace::count();
+        }
     }
 }
 
@@ -1464,14 +1554,39 @@ mod tests {
         assert!(ConnectionPlace::crowded(false, few + 1));
         assert!(ConnectionPlace::crowded(true, few));
         assert!(!ConnectionPlace::crowded(true, few / 2));
+        let many = ConnectionPlace::MANY;
+        assert!(!ConnectionPlace::many(false, many - 1));
+        assert!(ConnectionPlace::many(false, many));
+        assert!(ConnectionPlace::many(true, many - 1));
+        assert!(!ConnectionPlace::many(true, many / 2 - 1));
+    }
+
+    #[test]
+    fn a_few_requests_of_another_kind_do_not_move_the_connections() {
+        // Whether the kind changes while one request in `every` is of the other.
+        let changes = |every: u32| {
+            let mut unusual = 0;
+            (0..1_000).any(|number| {
+                let (after, changes) = without_program::counted(unusual, number % every == 0);
+                unusual = after;
+                changes
+            })
+        };
+        assert!(changes(1));
+        assert!(!changes(2) && !changes(10));
     }
 
     #[test]
     fn fewer_reactors_answer_little_only_where_they_answer_more() {
         let little = if cfg!(target_os = "macos") { 2 } else { 3 };
-        assert_eq!([1, 2, 3].map(|others| answering(others, false)), [1, 2, 3]);
-        assert_eq!(answering(1, true), 1);
-        assert_eq!(answering(3, true), little);
+        assert_eq!(
+            [1, 2, 3].map(|others| answering(others, 64, false)),
+            [1, 2, 3]
+        );
+        assert_eq!(answering(1, 64, true), 1);
+        assert_eq!(answering(3, 64, true), little);
+        let for_few = if cfg!(target_os = "macos") { 1 } else { 3 };
+        assert_eq!(answering(3, ConnectionPlace::FEW, false), for_few);
     }
 
     #[test]

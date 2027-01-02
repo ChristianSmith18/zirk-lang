@@ -204,6 +204,8 @@ pub(crate) struct Here {
     /// Whether the places include the handlers that run on the workers.
     counts_workers: bool,
     pub(crate) client: Option<IpAddr>,
+    /// Whether the connection can change reactor.
+    pub(crate) moves: bool,
 }
 
 impl Here {
@@ -214,6 +216,7 @@ impl Here {
             handler,
             counts_workers,
             client: None,
+            moves: false,
         }
     }
 
@@ -224,6 +227,9 @@ impl Here {
         limit: Duration,
     ) -> Result<HttpResponseValues, HttpRequestValues> {
         let way = way(request.url.path());
+        if self.moves {
+            crate::network_future::without_program::request(way == Way::Program);
+        }
         if way == Way::Program || (way == Way::Here && !crate::network_future::runs_a_reactor()) {
             return Err(request);
         }
