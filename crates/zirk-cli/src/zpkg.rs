@@ -1280,6 +1280,10 @@ pub fn create_from_project(root: &Path, output: &Path) -> Result<VerifiedArtifac
     )?;
     canonicalize_portable_module(&mut module);
     namespace_portable_module(&mut module, &manifest.name)?;
+    let api = build_portable_api(&manifest.name, &manifest.version, &frontend)?;
+    let exports = build_portable_ir_exports(&api, &module)?;
+    crate::precompiled::leave_out_unused_library(&mut module, &manifest.name, &exports)
+        .map_err(|error| ProjectError(format!("could not read package IR: {error}")))?;
     let (generic_source_files, generic_templates) =
         build_generic_templates(&frontend, project_root)?;
     zirk_ir::verify(&module).map_err(|errors| {
@@ -1293,8 +1297,6 @@ pub fn create_from_project(root: &Path, output: &Path) -> Result<VerifiedArtifac
         ))
     })?;
 
-    let api = build_portable_api(&manifest.name, &manifest.version, &frontend)?;
-    let exports = build_portable_ir_exports(&api, &module)?;
     let mut built_against = frontend
         .module_roots
         .contents

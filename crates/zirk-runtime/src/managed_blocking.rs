@@ -22,15 +22,24 @@ pub const MAX_QUEUE_CAPACITY: usize = 1024;
 
 static ACTIVE_POOL_WORKERS: AtomicUsize = AtomicUsize::new(0);
 
+type Pool = Mutex<Option<ManagedBlockingPool>>;
+
 /// Threads that run managed callbacks, started when the first one arrives.
+///
+/// How they start is a constant apart from the pool, which every program reads
+/// when it ends: one that gives them no work does not carry what starts them.
+#[derive(Clone, Copy)]
 pub(crate) struct Workers {
-    pool: Mutex<Option<ManagedBlockingPool>>,
+    pool: &'static Pool,
     start: fn() -> Result<ManagedBlockingPool, NewPoolError>,
 }
 
+static MANAGED_POOL: Pool = Mutex::new(None);
+static ROUTE_POOL: Pool = Mutex::new(None);
+
 /// For `Thread.run` and native work that blocks.
-static MANAGED_WORKERS: Workers = Workers {
-    pool: Mutex::new(None),
+const MANAGED_WORKERS: Workers = Workers {
+    pool: &MANAGED_POOL,
     start: || ManagedBlockingPool::new(processors(MAX_WORKERS), MAX_QUEUE_CAPACITY),
 };
 
@@ -43,8 +52,8 @@ const ROUTE_STACK_BYTES: usize = crate::context::DEFAULT_TASK_STACK_BYTES + (64 
 
 /// For the requests that the server hands over. They compute until they end,
 /// so sharing their threads with native work would leave it waiting.
-pub(crate) static ROUTE_WORKERS: Workers = Workers {
-    pool: Mutex::new(None),
+pub(crate) const ROUTE_WORKERS: Workers = Workers {
+    pool: &ROUTE_POOL,
     start: || {
         ManagedBlockingPool::start(
             route_workers(processors(MAX_ROUTE_WORKERS)),
@@ -71,7 +80,7 @@ fn processors(most: usize) -> usize {
 
 impl Workers {
     fn with<R>(&self, f: impl FnOnce(&ManagedBlockingPool) -> R) -> R {
-        let mut pool = lock(&self.pool);
+        let mut pool = lock(self.pool);
         f(pool.get_or_insert_with(|| {
             (self.start)().unwrap_or_else(|_| {
                 crate::failure::fatal("managed thread pool initialization failed")
@@ -82,21 +91,11 @@ impl Workers {
     /// Whether these threads run, starting them if they do not. No where the
     /// system gives no more threads.
     pub(crate) fn are_ready(&self) -> bool {
-        let mut pool = lock(&self.pool);
+        let mut pool = lock(self.pool);
         if pool.is_none() {
             *pool = (self.start)().ok();
         }
         pool.is_some()
-    }
-
-    fn is_running(&self) -> bool {
-        lock(&self.pool).is_some()
-    }
-
-    fn shutdown(&self) {
-        if let Some(mut active) = lock(&self.pool).take() {
-            let _ = active.shutdown();
-        }
     }
 }
 
@@ -180,15 +179,20 @@ fn with_managed_pool<R>(f: impl FnOnce(&ManagedBlockingPool) -> R) -> R {
 /// Whether a program that is ending has managed workers to join. Meaningful
 /// once no task is left that could submit the first callback.
 pub fn managed_pool_is_running() -> bool {
-    MANAGED_WORKERS.is_running() || ROUTE_WORKERS.is_running()
+    [&MANAGED_POOL, &ROUTE_POOL]
+        .into_iter()
+        .any(|pool| lock(pool).is_some())
 }
 
 /// Stops accepting managed callbacks at runtime shutdown, drains every
 /// accepted callback, joins the fixed workers, and releases the process-wide
 /// worker reservation. An already-running callback cannot be forcibly stopped.
 pub fn shutdown_managed_pool() {
-    ROUTE_WORKERS.shutdown();
-    MANAGED_WORKERS.shutdown();
+    for pool in [&ROUTE_POOL, &MANAGED_POOL] {
+        if let Some(mut active) = lock(pool).take() {
+            let _ = active.shutdown();
+        }
+    }
 }
 
 /// Submit one compiler-verified Zirk callback and cooperatively join it.

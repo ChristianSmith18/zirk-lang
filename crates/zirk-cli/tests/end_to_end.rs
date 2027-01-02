@@ -26767,5 +26767,9 @@ fn a_chain_of_25_optional_calls_costs_what_its_links_cost() {
 
 #[path = "end_to_end/framework_modules.rs"]
 mod framework_modules;
+#[path = "end_to_end/http_proxies.rs"]
+mod http_proxies;
 #[path = "end_to_end/http_refusals.rs"]
 mod http_refusals;
+#[path = "end_to_end/http_uploads.rs"]
+mod http_uploads;

@@ -321,7 +321,9 @@ fn announce_pool_event() {
         true,
     );
     if !was_set {
-        crate::network_future::wake_driver();
+        if let Some(driver) = crate::network_hooks::driver() {
+            (driver.wake)();
+        }
         cv.notify_all();
     }
 }
@@ -329,10 +331,7 @@ fn announce_pool_event() {
 /// Native network resources are scoped to their creating task. Closes any
 /// handles the program did not explicitly release.
 fn close_task_network(task: TaskId) {
-    crate::network_api::close_task_streams(task);
-    crate::http_api::close_task_streams(task);
-    crate::http_api::close_task_server_producers(task);
-    crate::http_api::close_task_server_controls(task);
+    crate::network_hooks::task_ended(task);
 }
 
 /// Gives up what the work done so far by the current task left open, as its
@@ -472,6 +471,9 @@ const SIGNAL_POLL: Duration = Duration::from_millis(50);
 fn wait_pool_event(timeout: Duration) {
     let deadline = Instant::now() + timeout;
     let (flag, cv) = &POOL_EVENT;
+    // Looked up before the flag: whoever sets the flag after this thread read
+    // it then finds the driver too, and wakes it.
+    let mut driver = crate::network_hooks::driver();
     let mut set = flag.lock().unwrap();
     while !*set && !crate::host_signal::is_pending() {
         let left = deadline.saturating_duration_since(Instant::now());
@@ -479,7 +481,8 @@ fn wait_pool_event(timeout: Duration) {
             break;
         }
         drop(set);
-        let drove = crate::network_future::drive_while_idle(left, SIGNAL_POLL);
+        let drove = driver.is_some_and(|driver| (driver.run_while_idle)(left, SIGNAL_POLL));
+        driver = crate::network_hooks::driver();
         set = flag.lock().unwrap();
         if drove || *set {
             continue;
@@ -1056,7 +1059,7 @@ impl Executor {
         crate::collector::set_task_root_walker(Some(walk_all_task_roots));
         let restore = Restore(previous);
         drive(terminate_on_deadline);
-        crate::http_api::close_executor_clients(self.id);
+        crate::network_hooks::executor_ended(self.id);
         // The scheduler has joined every service callback (including
         // cancellation cleanup); now release captures of registrations that
         // never started as well as any residual lifecycle metadata, before

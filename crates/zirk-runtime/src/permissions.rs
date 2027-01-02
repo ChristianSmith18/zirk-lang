@@ -38,7 +38,7 @@ static PROGRAM_NAME: OnceLock<String> = OnceLock::new();
 static NEXT_TEMP_FILE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 pub(crate) use crate::context::requester::{
-    capture as capture_active_requester, with as with_active_requester,
+    Requester, capture as capture_active_requester, with as with_active_requester,
 };
 
 /// Makes `requester` the active package and returns the previous one.
