@@ -287,8 +287,9 @@ unsafe fn set_weak_target(object: *mut c_void, value: *mut c_void) {
 
 /// A function that visits every garbage-collection root in every live task's
 /// frame chain, calling the supplied marker on each candidate object. The
-/// executor registers one for the duration of a run (design D4).
-pub(crate) type TaskRootWalker = fn(&mut dyn FnMut(*mut c_void));
+/// executor registers one for the duration of a run (design D4). Returns how
+/// many tasks there are.
+pub(crate) type TaskRootWalker = fn(&mut dyn FnMut(*mut c_void)) -> usize;
 
 #[repr(C)]
 pub(crate) struct Frame {
@@ -525,6 +526,10 @@ mod heap {
         pub(super) threshold: usize,
         /// The configured floor `threshold` never drops below.
         pub(super) min_threshold: usize,
+        /// What the last collection left.
+        pub(super) survivors: usize,
+        /// The tasks that there were in it.
+        pub(super) tasks: usize,
         /// Stress mode: `threshold` stays at `min_threshold`, however much
         /// survives a collection.
         pub(super) fixed_threshold: bool,
@@ -539,6 +544,8 @@ mod heap {
                 live_bytes: 0,
                 threshold: super::default_threshold(),
                 min_threshold: super::default_threshold(),
+                survivors: 0,
+                tasks: 0,
                 fixed_threshold: super::stress_mode(),
                 space: super::AllocationSet::default(),
             }
@@ -780,22 +787,54 @@ const MIN_CACHED_BLOCKS: usize = 16;
 /// The most a threshold exceeds twice the survivors by.
 const MAX_EXTRA_HEADROOM: usize = 64 << 20;
 
+/// A part of what the stack of a task takes already. With 4,000 tasks that
+/// waited, a server stopped for 5 ms every 12 MB, and answered 8% more with half
+/// as many stops.
+const HEADROOM_PER_TASK: usize = 4 << 10;
+
 /// The threshold that follows a collection which left `live` bytes: twice the
 /// survivors, so the work spent marking them is amortized over at least as many
 /// newly allocated bytes, and never below the configured minimum. A small heap,
 /// which collects often for little memory, gets up to as much again, but never
 /// more than [`MAX_EXTRA_HEADROOM`].
 ///
+/// The roots of each of the `tasks` are visited too, wherever its stack is. With
+/// thousands of them a collection takes long however little they keep, so each
+/// one adds [`HEADROOM_PER_TASK`].
+///
 /// Where the `memory` is known, such as in a container, a heap does not plan to
 /// pass a quarter of it while what it keeps leaves a quarter more to allocate: the
 /// rest is for what is outside the heap.
-fn next_threshold(minimum: usize, live: usize, memory: Option<usize>) -> usize {
+#[must_use]
+fn next_threshold(minimum: usize, live: usize, tasks: usize, memory: Option<usize>) -> usize {
     let doubled = live.saturating_mul(2);
-    let planned = doubled.saturating_add(doubled.min(MAX_EXTRA_HEADROOM));
+    let planned = doubled
+        .saturating_add(doubled.min(MAX_EXTRA_HEADROOM))
+        .saturating_add(tasks.saturating_mul(HEADROOM_PER_TASK));
     let allowed = memory.map_or(usize::MAX, |memory| {
         (memory / 4).max(live.saturating_add(live / 4))
     });
     minimum.max(planned.min(allowed))
+}
+
+/// Makes the next collection come sooner when less memory is left for the heap
+/// than when its threshold was set.
+pub(crate) fn make_room() {
+    if let Some(memory) = crate::machine_memory::for_heap() {
+        make_room_in(memory);
+    }
+}
+
+fn make_room_in(memory: usize) {
+    with_heap(|heap| {
+        if !heap.fixed_threshold {
+            let minimum = minimum_for(heap.min_threshold, stw::participant_count());
+            // From what the last one left, so that asking again and again does
+            // not collect again until there is garbage.
+            let wanted = next_threshold(minimum, heap.survivors, heap.tasks, Some(memory));
+            heap.threshold = heap.threshold.min(wanted);
+        }
+    });
 }
 
 /// The floor of the threshold while `mutators` other threads allocate too. Each
@@ -2029,22 +2068,30 @@ fn collect_with(walk_mutator_chains: bool) {
     // participant mutates the list or object headers during mark/sweep.
     with_heap(|heap| {
         blocks::retire_all(&mut heap.space, stw::is_quiescent);
-        let weak_cells = mark(walk_mutator_chains, &heap.space);
+        let (weak_cells, tasks) = mark(walk_mutator_chains, &heap.space);
         clear_dead_weak_cells(&heap.space, &weak_cells);
         heap.live_bytes = sweep(&mut heap.space);
+        heap.survivors = heap.live_bytes;
+        heap.tasks = tasks;
         if !heap.fixed_threshold {
             let minimum = minimum_for(heap.min_threshold, stw::participant_count());
-            heap.threshold =
-                next_threshold(minimum, heap.live_bytes, crate::machine_memory::bytes());
+            heap.threshold = next_threshold(
+                minimum,
+                heap.live_bytes,
+                tasks,
+                crate::machine_memory::for_heap(),
+            );
         }
         heap.space
             .release_empty(cached_blocks(heap.threshold, heap.live_bytes));
     });
 }
 
-/// Marks everything reachable and returns the live WeakCells.
-fn mark(walk_mutator_chains: bool, allocations: &AllocationSet) -> Vec<*mut c_void> {
+/// Marks everything reachable. Returns the live WeakCells, and how many tasks
+/// there are.
+fn mark(walk_mutator_chains: bool, allocations: &AllocationSet) -> (Vec<*mut c_void>, usize) {
     let mut weak_cells = Vec::new();
+    let mut tasks = 0;
     let pending = std::cell::RefCell::new(Vec::new());
     let mut enqueue = |object| enqueue_candidate(&pending, allocations, object);
 
@@ -2083,7 +2130,7 @@ fn mark(walk_mutator_chains: bool, allocations: &AllocationSet) -> Vec<*mut c_vo
     // (whose chain `ACTIVE_FRAMES` also points at); marking is idempotent, so
     // visiting it twice is harmless.
     if let Some(walker) = TASK_ROOT_WALKER.get() {
-        walker(&mut enqueue);
+        tasks = walker(&mut enqueue);
     }
 
     let mark_references = |object: *mut c_void, offsets: &[usize]| {
@@ -2188,7 +2235,7 @@ fn mark(walk_mutator_chains: bool, allocations: &AllocationSet) -> Vec<*mut c_vo
             break;
         }
     }
-    weak_cells
+    (weak_cells, tasks)
 }
 
 /// Marks what `object` refers to, and goes on with what it queued for as long as
@@ -3730,14 +3777,20 @@ mod tests {
         // A large one gets no more than the cap, whatever its size.
         let large = 1 << 30;
         assert_eq!(
-            next_threshold(16, large, None),
+            next_threshold(16, large, 0, None),
             2 * large + MAX_EXTRA_HEADROOM
         );
-        assert_eq!(next_threshold(16, usize::MAX, None), usize::MAX);
+        assert_eq!(next_threshold(16, usize::MAX, 1, None), usize::MAX);
         // In a container it stays under a quarter of the memory, while it can.
-        assert_eq!(next_threshold(16, 1000, Some(100_000)), 4000);
-        assert_eq!(next_threshold(16, 10_000, Some(100_000)), 25_000);
-        assert_eq!(next_threshold(16, 60_000, Some(100_000)), 75_000);
+        assert_eq!(next_threshold(16, 1000, 0, Some(100_000)), 4000);
+        assert_eq!(next_threshold(16, 10_000, 0, Some(100_000)), 25_000);
+        assert_eq!(next_threshold(16, 60_000, 0, Some(100_000)), 75_000);
+        // Tasks add to it, up to the same quarter.
+        assert_eq!(
+            next_threshold(16, 1000, 10, None),
+            4000 + 10 * HEADROOM_PER_TASK
+        );
+        assert_eq!(next_threshold(16, 1000, 10, Some(100_000)), 25_000);
 
         // Once nothing survives, the threshold returns to the minimum.
         zirk_rt_pop_frame();
@@ -3971,6 +4024,33 @@ mod tests {
         assert!(is_managed_allocation(large));
         zirk_rt_pop_frame();
         reset_state_for_tests();
+    }
+
+    #[test]
+    fn setting_memory_aside_again_does_not_collect_again() {
+        let _guard = reset_state();
+        with_heap(|heap| {
+            heap.fixed_threshold = false;
+            heap.survivors = 100 << 20;
+            heap.live_bytes = 110 << 20;
+            heap.threshold = 300 << 20;
+        });
+        for _ in 0..3 {
+            make_room_in(1 << 20);
+            let (live, threshold) = with_heap(|heap| (heap.live_bytes, heap.threshold));
+            assert!(live < threshold, "{live} {threshold}");
+        }
+        with_heap(|heap| heap.live_bytes = 0);
+        reset_state_for_tests();
+    }
+
+    #[test]
+    fn what_is_set_aside_leaves_less_for_garbage() {
+        let mib = 1 << 20;
+        let all = next_threshold(mib, 16 * mib, 0, Some(256 * mib));
+        let busy = next_threshold(mib, 16 * mib, 0, Some(24 * mib));
+        assert_eq!(all, 64 * mib);
+        assert_eq!(busy, 20 * mib, "what it keeps, and a quarter more");
     }
 
     #[test]

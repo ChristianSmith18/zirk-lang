@@ -226,21 +226,24 @@ mod beside {
     {
         let (sender, result) = oneshot::channel();
         let operation = spawn_alone(
-            async move {
+            Box::pin(tokio::task::unconstrained(async move {
                 let _ = sender.send(future.await);
-            },
+            })),
             moves,
         );
         Handle { operation, result }
     }
 
     /// As [`spawn`], for what nobody waits for.
+    ///
+    /// `future` is already boxed: each function that takes one by value and
+    /// awaits it makes room for it twice.
     pub(super) fn spawn_alone(
-        future: impl Future<Output = ()> + Send + 'static,
+        future: Pin<Box<dyn Future<Output = ()> + Send>>,
         moves: bool,
     ) -> Arc<Operation> {
         let operation = Arc::new(Operation {
-            future: Mutex::new(Some(Box::pin(tokio::task::unconstrained(future)))),
+            future: Mutex::new(Some(future)),
             queued: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
             reactor: AtomicUsize::new(0),
@@ -747,17 +750,14 @@ impl ConnectionPlace {
     }
 
     /// As [`Self::spawn`], for what ends by itself. It keeps its place until
-    /// then, and nobody waits for it.
-    pub(crate) fn spawn_alone(self, future: impl Future<Output = ()> + Send + 'static) {
+    /// then, for which the future takes it, and nobody waits for it.
+    pub(crate) fn spawn_alone<F>(self, future: impl FnOnce(Self) -> F)
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
         runtime();
         let moves = self.moves;
-        beside::spawn_alone(
-            async move {
-                let _place = self;
-                future.await;
-            },
-            moves,
-        );
+        beside::spawn_alone(Box::pin(tokio::task::unconstrained(future(self))), moves);
     }
 }
 

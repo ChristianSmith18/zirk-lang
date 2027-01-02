@@ -302,7 +302,7 @@ fn hold_little_memory() {
 
 /// What one client takes at most while it waits for an answer: its buffers, a
 /// task and what the system keeps of its socket.
-const BYTES_PER_CONNECTION: usize = 58 * 1024;
+pub(crate) const BYTES_PER_CONNECTION: usize = 58 * 1024;
 
 /// What is left for the program itself.
 const BYTES_OF_PROGRAM: usize = 24 * 1024 * 1024;

@@ -8,6 +8,7 @@
 
 use super::*;
 use crate::http_reuse::{KeptConnection, Reuse};
+use crate::machine_memory::Aside;
 use crate::task::TaskId;
 use std::sync::PoisonError;
 use tokio::sync::mpsc;
@@ -42,13 +43,17 @@ impl OpenConnections {
 
     pub(crate) fn add(&self) -> Arc<Open> {
         self.0.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-        Arc::new(Open(self.clone()))
+        Arc::new(Open(
+            self.clone(),
+            Aside::new(crate::http_serve::BYTES_PER_CONNECTION),
+        ))
     }
 }
 
 /// The place of one connection, shared by all that it still has to do: the
-/// handler of a client that left may go on.
-pub(crate) struct Open(OpenConnections);
+/// handler of a client that left may go on. It keeps the memory of the
+/// connection out of the heap.
+pub(crate) struct Open(OpenConnections, #[expect(dead_code)] Aside);
 
 impl Drop for Open {
     fn drop(&mut self) {
@@ -150,7 +155,8 @@ impl Connection {
             transfer_timeout,
         );
         let claim = kept.claim();
-        let serving = serve_http1_stream(
+        // Boxed, or the future below would make room for it twice.
+        let serving = Box::pin(serve_http1_stream(
             stream,
             self.secure,
             HttpTimeouts {
@@ -167,8 +173,9 @@ impl Connection {
                 queue: Mutex::new(None),
             }),
             Arc::default(),
-        );
-        place.spawn_alone(async move {
+        ));
+        place.spawn_alone(|place| async move {
+            let _place = place;
             // However it ends, its peer was answered or is gone.
             let ended = tokio::select! {
                 biased;

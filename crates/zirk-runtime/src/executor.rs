@@ -463,6 +463,20 @@ fn drain_external_cancel_requests() {
 /// may only publish an atomic flag.
 const SIGNAL_POLL: Duration = Duration::from_millis(50);
 
+/// How long to wait at once for what is `left`, so as not to wake late.
+///
+/// macOS joins the ends of waits that are close, and delays each one in
+/// proportion to how long it is: one of 50 ms ended up to 10 ms late. So the
+/// last wait before a deadline is a short one.
+fn without_delay(left: Duration) -> Duration {
+    const SHORT: Duration = Duration::from_millis(1);
+    if cfg!(target_os = "macos") && left > SHORT && left <= SIGNAL_POLL {
+        (left * 3 / 4).max(SHORT)
+    } else {
+        left
+    }
+}
+
 /// The executor thread waits here when it has nothing ready to run but a
 /// `parallel` region or an event from another thread is outstanding. `timeout`
 /// is a backstop; a [`notify_pool_event`] wakes it immediately.
@@ -479,6 +493,7 @@ fn wait_pool_event(timeout: Duration) {
             break;
         }
         drop(set);
+        let left = without_delay(left);
         let drove = driver.is_some_and(|driver| (driver.run_while_idle)(left, SIGNAL_POLL));
         driver = crate::network_hooks::driver();
         set = flag.lock().unwrap();
@@ -2547,8 +2562,8 @@ fn complete_cancellation(exec: &mut Executor, task: TaskId) {
 /// Visits the roots in every live task's frame chain — registered with the
 /// collector for the duration of a run (design D4). Marking is idempotent, so
 /// visiting the running task's chain here as well as through `ACTIVE_FRAMES` is
-/// harmless.
-fn walk_all_task_roots(mark: &mut dyn FnMut(*mut std::ffi::c_void)) {
+/// harmless. Tells how many tasks have not ended.
+fn walk_all_task_roots(mark: &mut dyn FnMut(*mut std::ffi::c_void)) -> usize {
     with_exec(|exec| {
         for pending in &exec.pending_background_failures {
             if let Some(throwable) = pending.throwable {
@@ -2592,7 +2607,8 @@ fn walk_all_task_roots(mark: &mut dyn FnMut(*mut std::ffi::c_void)) {
                 crate::collector::mark_frame_roots(frame, mark);
             }
         }
-    });
+        exec.active_tasks
+    })
 }
 
 /// A completed task can remain joinable while another task triggers a GC.

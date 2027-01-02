@@ -363,9 +363,12 @@ and is not registered with the Zirk heap; it cannot safely access managed
 objects.
 
 A collection runs when an allocation would take the heap past its threshold.
-After each collection the threshold becomes twice the memory that survived, so
-marking work stays proportional to allocation, and it never drops below the
-configured minimum (1 MiB, or `ZIRK_GC_THRESHOLD` bytes). `ZIRK_GC_STRESS=1`
+After each collection the threshold becomes at least twice the memory that
+survived, so marking work stays proportional to allocation, and it never drops
+below the configured minimum (1 MiB, or `ZIRK_GC_THRESHOLD` bytes). Each task
+that has not ended adds 4 KiB, because its roots are visited too. In a
+container the heap does not plan to pass a quarter of the memory that the
+open connections of a server leave, while that is possible. `ZIRK_GC_STRESS=1`
 keeps the threshold at that minimum for collector testing.
 
 The compiler inserts GC safepoint polls on generated CFG back-edges, including
