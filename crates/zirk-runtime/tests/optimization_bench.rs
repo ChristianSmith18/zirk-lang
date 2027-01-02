@@ -50,25 +50,12 @@ mod memory;
 mod ordered;
 #[path = "../src/priority_queue.rs"]
 mod priority_queue;
-// This benchmark compiles selected runtime modules into a deliberately
-// minimal test crate. None of its measured task paths own network resources.
-mod network_api {
-    pub(crate) fn close_task_streams(_: crate::task::TaskId) {}
-}
-mod network_future {
-    pub(crate) fn wake_driver() {}
-    pub(crate) fn drive_while_idle(_: std::time::Duration, _: std::time::Duration) -> bool {
-        false
-    }
-}
-mod http_api {
-    pub(crate) fn close_task_streams(_: crate::task::TaskId) {}
-    pub(crate) fn close_task_server_controls(_: crate::task::TaskId) {}
-    pub(crate) fn close_task_server_producers(_: crate::task::TaskId) {}
-    pub(crate) fn close_executor_clients(_: u64) {}
-}
+// Nothing registers in it here: none of the measured tasks owns a resource of
+// the network.
 #[path = "../src/native_slice.rs"]
 mod native_slice;
+#[path = "../src/network_hooks.rs"]
+mod network_hooks;
 #[path = "../src/object.rs"]
 mod object;
 #[path = "../src/pool.rs"]

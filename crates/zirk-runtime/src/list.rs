@@ -561,7 +561,7 @@ pub unsafe extern "C" fn zirk_rt_list_element_or_null(
     if !list.is_null()
         && unsafe { read_ptr(list, 0) } == crate::priority_queue::priority_queue_descriptor()
     {
-        return unsafe { crate::priority_queue::zirk_rt_priority_queue_element(list, index) };
+        return unsafe { crate::priority_queue::element_of(list, index) };
     }
     let data = unsafe { data_pointer(list) };
     if data.is_null() {

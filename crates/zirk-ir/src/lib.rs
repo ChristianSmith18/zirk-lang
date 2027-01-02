@@ -30,6 +30,7 @@ mod excluded;
 mod ir;
 mod layout;
 mod lower;
+mod reach;
 pub mod runtime_externs;
 mod scan;
 mod stack_strings;
@@ -53,6 +54,7 @@ pub use lower::{
     constructor_symbol, contract_method_symbol, gc_roots, is_lifted, lower, lower_for_host,
     lower_package, lower_with_packages, method_symbol,
 };
+pub use reach::leave_out_uncalled_methods;
 pub use stack_strings::stack_strings;
 pub use unions::{
     MAX_INLINE_UNION_PAYLOAD_BYTES, PORTABLE_IR_SCHEMA_MAJOR,
