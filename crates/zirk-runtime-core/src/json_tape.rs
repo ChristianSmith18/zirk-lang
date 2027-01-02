@@ -1083,22 +1083,31 @@ impl<'a> Reader<'a> {
     }
 }
 
+/// The high bit of each of eight bytes that is a quote, a backslash or a control
+/// character. A borrow may also mark a later byte, never an earlier one.
+#[inline]
+fn special_bytes(chunk: u64) -> u64 {
+    const ONES: u64 = 0x0101_0101_0101_0101;
+    const HIGH: u64 = 0x8080_8080_8080_8080;
+    // The bytes that are zero after the XOR, or below 0x20.
+    let zero = |value: u64| value.wrapping_sub(ONES) & !value & HIGH;
+    let control = chunk.wrapping_sub(ONES * 0x20) & !chunk & HIGH;
+    zero(chunk ^ (ONES * u64::from(b'"'))) | zero(chunk ^ (ONES * u64::from(b'\\'))) | control
+}
+
+/// Whether none of eight bytes is a quote, a backslash or a control character.
+#[inline]
+pub(crate) fn is_plain(chunk: u64) -> bool {
+    special_bytes(chunk) == 0
+}
+
 /// How many bytes come before the first quote, backslash or control character.
 /// Eight are looked at together.
 pub fn plain_length(bytes: &[u8]) -> usize {
-    const ONES: u64 = 0x0101_0101_0101_0101;
-    const HIGH: u64 = 0x8080_8080_8080_8080;
     let special = |byte: u8| byte == b'"' || byte == b'\\' || byte < 0x20;
     let mut at = 0;
     while let Some(chunk) = bytes.get(at..at + 8) {
-        let chunk = u64::from_le_bytes(chunk.try_into().expect("eight bytes"));
-        // The high bit of each byte that is zero after the XOR, or below 0x20.
-        // A borrow may also mark a later byte, never an earlier one.
-        let zero = |value: u64| value.wrapping_sub(ONES) & !value & HIGH;
-        let control = chunk.wrapping_sub(ONES * 0x20) & !chunk & HIGH;
-        let found = zero(chunk ^ (ONES * u64::from(b'"')))
-            | zero(chunk ^ (ONES * u64::from(b'\\')))
-            | control;
+        let found = special_bytes(u64::from_le_bytes(chunk.try_into().expect("eight bytes")));
         if found != 0 {
             return at + found.trailing_zeros() as usize / 8;
         }

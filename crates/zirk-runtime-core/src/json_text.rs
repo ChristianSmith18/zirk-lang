@@ -1,6 +1,6 @@
 //! Writing JSON text straight into one buffer, without a tree of values.
 
-use crate::json_tape::plain_length;
+use crate::json_tape::{is_plain, plain_length};
 
 /// The values one document may be written from.
 pub const MAX_VALUES: usize = 100_000;
@@ -56,8 +56,20 @@ impl Text {
         }
     }
 
+    /// Writes up to 24 bytes, the last ones of `bytes` being of no use. Copying
+    /// always as many takes no call.
+    #[inline]
+    fn first_of(&mut self, bytes: [u8; 24], length: usize) {
+        let end = self.out.len() + length;
+        self.out.extend_from_slice(&bytes);
+        self.out.truncate(end);
+    }
+
     fn quoted(&mut self, text: &str) {
         let bytes = text.as_bytes();
+        if let Some(short) = Short::plain(bytes) {
+            return self.first_of(short.quoted(), bytes.len() + 2);
+        }
         if plain_length(bytes) == bytes.len() {
             self.out.reserve(bytes.len() + 3);
             self.out.push(b'"');
@@ -78,7 +90,12 @@ impl Text {
 
     pub fn signed(&mut self, value: i64) {
         self.separate();
-        serde_json::to_writer(&mut self.out, &value).expect("a Vec takes every write");
+        match Short::number(value) {
+            Some((digits, length)) => self.first_of(digits, length),
+            None => {
+                serde_json::to_writer(&mut self.out, &value).expect("a Vec takes every write");
+            }
+        }
     }
 
     pub fn string(&mut self, text: &str) {
@@ -93,6 +110,12 @@ impl Text {
 
     pub fn key(&mut self, name: &str) {
         self.separate();
+        let bytes = name.as_bytes();
+        if let Some(short) = Short::plain(bytes) {
+            let mut quoted = short.quoted();
+            quoted[bytes.len() + 2] = b':';
+            return self.first_of(quoted, bytes.len() + 3);
+        }
         self.quoted(name);
         self.out.push(b':');
     }
@@ -111,6 +134,75 @@ impl Text {
     pub fn json(&mut self, text: &str) {
         self.separate();
         self.out.extend_from_slice(text.as_bytes());
+    }
+}
+
+/// A text of up to 16 bytes in one number, with its first byte the lowest. Nearly
+/// every key and many values are this short, and as a number they are looked at
+/// and copied whole.
+struct Short {
+    bytes: u128,
+    length: usize,
+}
+
+impl Short {
+    /// None for a longer text, or one with something to escape.
+    #[inline]
+    fn plain(text: &[u8]) -> Option<Self> {
+        const SPACES: u128 = u128::from_le_bytes([b' '; 16]);
+        let length = text.len();
+        // The first bytes and the last ones, which may be some of the same.
+        let bytes = if let Some((first, last)) = text.first_chunk().zip(text.last_chunk()) {
+            if length > 16 {
+                return None;
+            }
+            let (first, last) = (u64::from_le_bytes(*first), u64::from_le_bytes(*last));
+            u128::from(first) | u128::from(last) << (8 * (length - 8))
+        } else if let Some((first, last)) = text.first_chunk().zip(text.last_chunk()) {
+            let (first, last) = (u32::from_le_bytes(*first), u32::from_le_bytes(*last));
+            u128::from(first) | u128::from(last) << (8 * (length - 4))
+        } else {
+            (text.iter().rev()).fold(0, |bytes, &byte| bytes << 8 | u128::from(byte))
+        };
+        // Spaces after it, which need no escape.
+        let padding = SPACES.checked_shl(8 * length as u32).unwrap_or(0);
+        let padded = bytes | padding;
+        let plain = is_plain(padded as u64) && is_plain((padded >> 64) as u64);
+        plain.then_some(Self { bytes, length })
+    }
+
+    #[inline]
+    fn quoted(&self) -> [u8; 24] {
+        let mut quoted = [0; 24];
+        quoted[0] = b'"';
+        quoted[1..17].copy_from_slice(&self.bytes.to_le_bytes());
+        quoted[self.length + 1] = b'"';
+        quoted
+    }
+
+    /// The digits of a number of up to 15, and how many bytes they are.
+    #[inline]
+    fn number(value: i64) -> Option<([u8; 24], usize)> {
+        let mut rest = value.unsigned_abs();
+        if rest >= 1_000_000_000_000_000 {
+            return None;
+        }
+        let (mut bytes, mut length) = (0_u128, 0);
+        loop {
+            bytes = bytes << 8 | u128::from(b'0' + (rest % 10) as u8);
+            rest /= 10;
+            length += 1;
+            if rest == 0 {
+                break;
+            }
+        }
+        if value < 0 {
+            bytes = bytes << 8 | u128::from(b'-');
+            length += 1;
+        }
+        let mut digits = [0; 24];
+        digits[..16].copy_from_slice(&bytes.to_le_bytes());
+        Some((digits, length))
     }
 }
 
@@ -269,6 +361,40 @@ impl Writer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn short_texts_and_numbers_are_written_as_the_long_ones() {
+        let every = "abcdefghijklmnopqrstuvwxyz";
+        let mut texts: Vec<String> = (0..=every.len()).map(|end| every[..end].into()).collect();
+        for length in 1..=18 {
+            for at in 0..length {
+                for odd in ["\"", "\\", "\u{1f}", "\0", "\n", " ", "\u{7f}", "é", "🙂"] {
+                    let rest = &every[..length - at - 1];
+                    texts.push(format!("{}{odd}{rest}", &every[..at]));
+                }
+            }
+        }
+        for text in &texts {
+            let expected = serde_json::to_string(text).unwrap();
+            let mut written = Text::default();
+            written.string(text);
+            assert_eq!(written.finish(), expected);
+            let mut written = Text::default();
+            written.key(text);
+            written.signed(1);
+            assert_eq!(written.finish(), format!("{expected}:1"));
+        }
+        let mut numbers = vec![0, 7, 10, i64::MAX, i64::MIN];
+        for power in 0..19 {
+            let round = 10_i64.pow(power);
+            numbers.extend([round - 1, round, round + 1, round / 7]);
+        }
+        for number in numbers.iter().flat_map(|&n| [n, n.wrapping_neg()]) {
+            let mut written = Text::default();
+            written.signed(number);
+            assert_eq!(written.finish(), number.to_string());
+        }
+    }
 
     #[test]
     fn integers_keep_their_sign_and_every_digit() {
