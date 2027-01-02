@@ -300,14 +300,19 @@ fn hold_little_memory() {
     }
 }
 
-/// What one client takes while it waits for an answer, with a margin: its
-/// buffers, a task and what the system keeps of its socket.
-const BYTES_PER_CONNECTION: usize = 64 * 1024;
+/// What one client takes at most while it waits for an answer: its buffers, a
+/// task and what the system keeps of its socket.
+const BYTES_PER_CONNECTION: usize = 58 * 1024;
+
+/// What is left for the program itself.
+const BYTES_OF_PROGRAM: usize = 24 * 1024 * 1024;
 
 /// The connections that fit in `memory`, when the system says how much there is.
 /// The next clients wait to be accepted instead of ending the program.
 fn that_fit(connections: usize, memory: Option<usize>) -> usize {
-    let most = memory.map_or(usize::MAX, |memory| memory / BYTES_PER_CONNECTION);
+    let most = memory.map_or(usize::MAX, |memory| {
+        memory.saturating_sub(BYTES_OF_PROGRAM) / BYTES_PER_CONNECTION
+    });
     connections.min(most.max(1))
 }
 
@@ -667,12 +672,13 @@ mod tests {
         assert_eq!(that_fit(8_000, None), 8_000);
         assert_eq!(that_fit(8_000, Some(512 * mib)), 8_000);
         assert_eq!(that_fit(8_000, Some(256 * mib)), 4_096);
+        assert_eq!(that_fit(8_000, Some(128 * mib)), 1_836);
         assert_eq!(that_fit(100, Some(256 * mib)), 100);
         assert_eq!(that_fit(8_000, Some(1)), 1);
         // Nor does it take more HTTP/2 requests because of that.
         let streams = [64, 256, 512, 4096].map(|memory| streams(8_000, 8_000, Some(memory * mib)));
         assert!(streams.is_sorted(), "{streams:?}");
-        assert_eq!(streams[0], 1_024);
+        assert_eq!(streams[0], that_fit(8_000, Some(64 * mib)));
     }
 
     #[test]
