@@ -88,7 +88,7 @@ mod beside {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    struct Operation {
+    pub(super) struct Operation {
         future: Mutex<Option<Pin<Box<dyn Future<Output = ()> + Send>>>>,
         queued: AtomicBool,
         stopped: AtomicBool,
@@ -225,17 +225,29 @@ mod beside {
         F::Output: Send + 'static,
     {
         let (sender, result) = oneshot::channel();
-        let operation = Arc::new(Operation {
-            future: Mutex::new(Some(Box::pin(tokio::task::unconstrained(async move {
+        let operation = spawn_alone(
+            async move {
                 let _ = sender.send(future.await);
-            })))),
+            },
+            moves,
+        );
+        Handle { operation, result }
+    }
+
+    /// As [`spawn`], for what nobody waits for.
+    pub(super) fn spawn_alone(
+        future: impl Future<Output = ()> + Send + 'static,
+        moves: bool,
+    ) -> Arc<Operation> {
+        let operation = Arc::new(Operation {
+            future: Mutex::new(Some(Box::pin(tokio::task::unconstrained(future)))),
             queued: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
             reactor: AtomicUsize::new(0),
             sharing: moves.then(|| AtomicUsize::new(0)),
         });
         Arc::clone(&operation).wake();
-        Handle { operation, result }
+        operation
     }
 
     impl<T> Future for Handle<T> {
@@ -715,6 +727,20 @@ impl ConnectionPlace {
     {
         runtime();
         ReactorTask(Running::Beside(beside::spawn(future, self.moves)))
+    }
+
+    /// As [`Self::spawn`], for what ends by itself. It keeps its place until
+    /// then, and nobody waits for it.
+    pub(crate) fn spawn_alone(self, future: impl Future<Output = ()> + Send + 'static) {
+        runtime();
+        let moves = self.moves;
+        beside::spawn_alone(
+            async move {
+                let _place = self;
+                future.await;
+            },
+            moves,
+        );
     }
 }
 

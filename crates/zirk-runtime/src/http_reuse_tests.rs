@@ -1,5 +1,6 @@
 //! Several HTTP/1.1 requests over one connection, against real loopback peers.
 
+use super::kept::serve_kept_http1;
 use super::*;
 use crate::executor::{Executor, await_task, spawn};
 use crate::http_limits::ServerLimits;
@@ -54,7 +55,7 @@ fn serve_with<T: Send + 'static>(
                 .unwrap();
                 let (_phase, updates) = tokio::sync::watch::channel(Phase::Open);
                 assert!(budget.take());
-                let _ = serve_kept_http1(
+                serve_kept_http1(
                     HttpServerIo::from(accepted),
                     false,
                     header_timeout,
@@ -191,7 +192,7 @@ fn requests_that_follow_closely_share_a_task_and_nothing_else() {
                 let budget = Budget::new(u64::MAX);
                 let (_phase, updates) = tokio::sync::watch::channel(Phase::Open);
                 assert!(budget.take());
-                let _ = serve_kept_http1(
+                serve_kept_http1(
                     HttpServerIo::from(accepted),
                     false,
                     BOUND,
@@ -612,6 +613,17 @@ fn listen<T: Send + 'static>(
     max_connections: usize,
     peer: impl FnOnce(SocketAddr, tokio::sync::watch::Sender<bool>) -> T + Send + 'static,
 ) -> (T, Result<u64, HttpRuntimeError>) {
+    let ok = |_| simple_response(200, b"ok");
+    listen_answering(max_accepted, max_connections, ok, peer)
+}
+
+/// As [`listen`], with the function that answers.
+fn listen_answering<T: Send + 'static>(
+    max_accepted: u64,
+    max_connections: usize,
+    handler: impl Fn(HttpRequestValues) -> HttpResponseValues + Clone + Send + Sync + 'static,
+    peer: impl FnOnce(SocketAddr, tokio::sync::watch::Sender<bool>) -> T + Send + 'static,
+) -> (T, Result<u64, HttpRuntimeError>) {
     let _gc_guard = crate::collector::test_support::test_guard();
     within(2 * BOUND, move || {
         let reserved = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -648,7 +660,7 @@ fn listen<T: Send + 'static>(
                     &Listener::Tcp(listener),
                     &limits,
                     stopped,
-                    |_| simple_response(200, b"ok"),
+                    handler,
                 ));
                 0
             });
@@ -712,6 +724,38 @@ fn an_idle_connection_gives_its_place_to_a_waiting_peer() {
     assert!(waited < BOUND / 4, "{waited:?}");
     assert_eq!(idle, None);
     assert_eq!(served, Ok(2));
+}
+
+/// A client that leaves does not make room for another while what it asked for
+/// goes on, or a few clients could pile up any amount of work.
+#[test]
+fn a_connection_keeps_its_place_until_its_handler_ends() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let most = Arc::new(AtomicUsize::new(0));
+    let (running, seen) = (Arc::new(AtomicUsize::new(0)), Arc::clone(&most));
+    let handler = move |_: HttpRequestValues| {
+        seen.fetch_max(running.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+        // It never looks at its cancellation.
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_millis(300) {
+            crate::executor::yield_now();
+        }
+        running.fetch_sub(1, Ordering::SeqCst);
+        simple_response(200, b"ok")
+    };
+    let ((), served) = listen_answering(4, 1, handler, |address, _stop| {
+        for _ in 0..3 {
+            let mut leaving = connect(address);
+            leaving.write_all(GET.as_bytes()).unwrap();
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let mut last = connect(address);
+        last.write_all(GET.as_bytes()).unwrap();
+        read_one(&mut last).unwrap();
+    });
+    assert_eq!(served, Ok(4));
+    assert_eq!(most.load(Ordering::SeqCst), 1);
 }
 
 #[test]

@@ -1,9 +1,9 @@
 //! The bounded, concurrent admission loop behind every HTTP listener entry
 //! point for TCP and TLS.
 //!
-//! The owner task accepts; each connection runs on its own executor task, TLS
-//! handshake included, so a peer that stalls or misbehaves holds only its own
-//! slot. The loop returns once every admitted connection has finished, which
+//! The owner task accepts. Each connection runs by itself in the reactors, after
+//! its TLS handshake on an executor task of its own, so a peer that stalls or
+//! misbehaves holds only its own slot. The loop returns once every admitted connection has finished, which
 //! keeps the handler captures rooted on the owner's stack for as long as any
 //! connection can reach them.
 
@@ -17,7 +17,10 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use zirk_runtime_core::http_values::HttpRequestValues;
 
 use crate::http_limits::{ServerLimits, handler_expired};
-use crate::http_runtime::{HttpResponseValues, HttpRuntimeError, HttpServerIo};
+use crate::http_runtime::kept::{self, Connection, OpenConnections};
+use crate::http_runtime::{
+    HTTP_SERVER_TRANSFER_TIMEOUT, HttpResponseValues, HttpRuntimeError, HttpServerIo,
+};
 use crate::network_transport::{
     AcceptError, NetworkTransportError, TcpListener, classify_accept_error,
 };
@@ -292,8 +295,10 @@ where
     if limits.shared {
         crate::network_future::answer_on_reactors();
     }
+    // Connections open now, and the tasks that some of them have.
+    let open = OpenConnections::default();
     let mut tasks = Vec::new();
-    // Looking at every connection for each new one would take longer the more
+    // Looking at every task for each new connection would take longer the more
     // there are, so they are looked at once they doubled.
     let mut look_at = FEW_TASKS;
     let budget = Budget::new(limits.max_accepted);
@@ -311,6 +316,16 @@ where
             )
         }),
     });
+    // What of them waits for the program, and the task that attends to it.
+    let (line, answers) = kept::line();
+    if limits.reuse {
+        let gated = in_place(&places, limits.counts_elsewhere, &handler);
+        let server = limits.server;
+        tasks.push(crate::executor::spawn(move || {
+            answers.run(server, HTTP_SERVER_TRANSFER_TIMEOUT, gated);
+            0
+        }));
+    }
     let enter = |next| {
         phase.send_if_modified(|current| std::mem::replace(current, next) != next);
     };
@@ -322,9 +337,10 @@ where
             look_at = (tasks.len() * 2).max(FEW_TASKS);
         }
         // A kept connection returns the request it was promised, if it never
-        // sends it, before its task ends.
-        let refundable = limits.reuse && !tasks.is_empty();
-        let full = tasks.len() >= limits.max_connections;
+        // sends it, before it ends.
+        let connected = open.count();
+        let refundable = limits.reuse && connected > 0;
+        let full = connected >= limits.max_connections;
         if full || !budget.take() {
             if !full && !refundable {
                 break;
@@ -369,22 +385,31 @@ where
                 break;
             }
         };
-        let handler = handler.clone();
-        let places = Arc::clone(&places);
-        let counts_elsewhere = limits.counts_elsewhere;
+        let place = open.add();
+        let connection = reuse.clone().map(|reuse| Connection {
+            open: Arc::clone(&place),
+            secure: matches!(pending, Pending::Tls(_)),
+            header_timeout: limits.header_timeout,
+            limits: limits.server,
+            reuse,
+            line: line.clone(),
+        });
+        let (pending, connection) = match (pending, connection) {
+            (Pending::Tcp(stream), Some(connection)) => {
+                connection.start(HttpServerIo::from(stream));
+                continue;
+            }
+            other => other,
+        };
+        let gated = in_place(&places, limits.counts_elsewhere, &handler);
         let header_timeout = limits.header_timeout;
         let server = limits.server;
-        let reuse = reuse.clone();
         // At executor task capacity the connection is dropped, which closes it.
         if let Ok(task) = crate::executor::try_spawn(move || {
-            let gated = move |request: HttpRequestValues| match HandlerSlot::acquire(&places) {
-                Some(_slot) if counts_elsewhere => handler(request),
-                Some(slot) => slot.run_leaving(|| handler(request)),
-                None => handler_expired(),
-            };
+            let _place = place;
             // A failure belongs to this connection: its peer has already been
             // answered or disconnected.
-            let _ = serve_pending(pending, header_timeout, server, reuse, gated);
+            let _ = serve_pending(pending, header_timeout, server, connection, gated);
             0
         }) {
             tasks.push(task);
@@ -392,6 +417,7 @@ where
     }
 
     enter(Phase::Closing);
+    drop(line);
     // Only a shutdown request bounds the drain; a finished admission bound or a
     // failed accept lets every admitted connection complete under its own
     // deadlines.
@@ -417,11 +443,30 @@ where
     failure.map_or(Ok(budget.used()), Err)
 }
 
+/// `handler` with a place among those that may run at the same time.
+fn in_place<H>(
+    places: &Arc<Semaphore>,
+    counts_elsewhere: bool,
+    handler: &H,
+) -> impl Fn(HttpRequestValues) -> HttpResponseValues + Clone + Send + 'static
+where
+    H: Fn(HttpRequestValues) -> HttpResponseValues + Clone + Send + Sync + 'static,
+{
+    let (places, handler) = (Arc::clone(places), handler.clone());
+    move |request| match HandlerSlot::acquire(&places) {
+        Some(_slot) if counts_elsewhere => handler(request),
+        Some(slot) => slot.run_leaving(|| handler(request)),
+        None => handler_expired(),
+    }
+}
+
+/// Serves a connection that needs a task: one that starts with a handshake, or
+/// that carries a single request. A kept one goes on without it after that.
 fn serve_pending(
     pending: Pending,
     header_timeout: Duration,
     limits: ServerLimits,
-    mut reuse: Option<Reuse>,
+    connection: Option<Connection>,
     handler: impl Fn(HttpRequestValues) -> HttpResponseValues + Clone + Send + 'static,
 ) -> Result<(), HttpRuntimeError> {
     let (stream, secure) = match pending {
@@ -437,24 +482,14 @@ fn serve_pending(
             true,
         ),
     };
-    let client = stream.client();
-    if let Some(here) = reuse.as_mut().and_then(|reuse| reuse.here.as_mut()) {
-        here.client = client;
-    }
-    let handler = move |mut request: HttpRequestValues| {
-        request.client = client;
-        handler(request)
-    };
-    match reuse {
-        Some(reuse) => crate::http_runtime::serve_kept_connection(
-            stream,
-            secure,
-            header_timeout,
-            limits,
-            reuse,
-            handler,
-        ),
+    match connection {
+        Some(connection) => connection.serve(stream, handler),
         None => {
+            let client = stream.client();
+            let handler = move |mut request: HttpRequestValues| {
+                request.client = client;
+                handler(request)
+            };
             crate::http_runtime::serve_connection(stream, secure, header_timeout, limits, handler)
         }
     }
