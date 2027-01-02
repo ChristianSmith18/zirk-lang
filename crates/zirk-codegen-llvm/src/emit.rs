@@ -1954,32 +1954,12 @@ fn register_elements<'ctx>(
     name: &str,
     register: FunctionValue<'ctx>,
 ) {
-    use zirk_runtime_core::display::{LIST_ELEMENT_BOXED, LIST_ELEMENT_UNKNOWN};
     if elements.is_empty() {
         return;
     }
     let word = context.i64_type();
-    let entries: Vec<_> = elements
-        .iter()
-        .map(|&element| {
-            let llvm_type = llvm_type_in(
-                context,
-                element,
-                &module.closures,
-                &module.values,
-                &module.enums,
-            );
-            let tag = match element {
-                ir::IrType::Dynamic => Some(LIST_ELEMENT_BOXED),
-                ir::IrType::Union(_) => None,
-                _ => element.dynamic_tag(),
-            };
-            let (tag, size) = match (tag, llvm_type.and_then(|ty| ty.size_of())) {
-                (Some(tag), Some(size)) => (tag, size),
-                _ => (LIST_ELEMENT_UNKNOWN, word.const_zero()),
-            };
-            word.const_array(&[word.const_int(u64::from(tag), false), size])
-        })
+    let entries: Vec<_> = (element_words(context, module, elements).into_iter())
+        .map(|words| word.const_array(&words))
         .collect();
     let table = word.array_type(2).const_array(&entries);
     let global = llvm.add_global(table.get_type(), None, name);
@@ -1996,6 +1976,75 @@ fn register_elements<'ctx>(
             "",
         )
         .expect("call to register the element types");
+}
+
+/// The tag and the size of each element type.
+fn element_words<'ctx>(
+    context: &'ctx Context,
+    module: &ir::Module,
+    elements: &[ir::IrType],
+) -> Vec<[IntValue<'ctx>; 2]> {
+    use zirk_runtime_core::display::{LIST_ELEMENT_BOXED, LIST_ELEMENT_UNKNOWN};
+    let word = context.i64_type();
+    elements
+        .iter()
+        .map(|&element| {
+            let llvm_type = llvm_type_in(
+                context,
+                element,
+                &module.closures,
+                &module.values,
+                &module.enums,
+            );
+            let tag = match element {
+                ir::IrType::Dynamic => Some(LIST_ELEMENT_BOXED),
+                ir::IrType::Union(_) => None,
+                _ => element.dynamic_tag().map(|tag| module.program_tag(tag)),
+            };
+            let (tag, size) = match (tag, llvm_type.and_then(|ty| ty.size_of())) {
+                (Some(tag), Some(size)) => (tag, size),
+                _ => (LIST_ELEMENT_UNKNOWN, word.const_zero()),
+            };
+            [word.const_int(u64::from(tag), false), size]
+        })
+        .collect()
+}
+
+/// The names of the tables that [`write_package_collections`] writes.
+fn package_collection_tables(package: &str) -> [String; 2] {
+    ["list", "array"].map(|kind| format!("zk.{kind}.elements.{package}"))
+}
+
+/// What the collections of a package hold, for the entry of the program to
+/// register: the number of each type in the program, and its element.
+fn write_package_collections<'ctx>(
+    context: &'ctx Context,
+    llvm: &LlvmModule<'ctx>,
+    module: &ir::Module,
+) {
+    let Some(package) = &module.program_types.name else {
+        return;
+    };
+    let word = context.i64_type();
+    let [lists, arrays] = package_collection_tables(package);
+    let list_number: fn(&ir::Module, u32) -> u32 = ir::Module::program_list;
+    for (name, elements, number) in [
+        (lists, &module.list_types, list_number),
+        (arrays, &module.array_types, ir::Module::program_array),
+    ] {
+        let entries: Vec<_> = (element_words(context, module, elements)
+            .into_iter()
+            .zip(0..))
+        .map(|([tag, size], id)| {
+            let number = word.const_int(u64::from(number(module, id)), false);
+            word.const_array(&[number, tag, size])
+        })
+        .collect();
+        let table = word.array_type(3).const_array(&entries);
+        let global = llvm.add_global(table.get_type(), None, &name);
+        global.set_initializer(&table);
+        global.set_constant(true);
+    }
 }
 
 /// Emits the C `main` the operating system invokes.
@@ -2047,6 +2096,30 @@ fn emit_c_entrypoint<'ctx>(
         ),
     ] {
         register_elements(context, builder, llvm, module, elements, name, register);
+    }
+    for package in &module.program_types.packages {
+        let word = context.i64_type();
+        let counts = [package.lists, package.arrays];
+        let add = [runtime.add_list_elements, runtime.add_array_elements];
+        for ((name, count), add) in (package_collection_tables(&package.name).iter())
+            .zip(counts)
+            .zip(add)
+        {
+            if count == 0 {
+                continue;
+            }
+            let table = llvm.add_global(word.array_type(3).array_type(count as u32), None, name);
+            builder
+                .build_call(
+                    add,
+                    &[
+                        table.as_pointer_value().into(),
+                        word.const_int(count as u64, false).into(),
+                    ],
+                    "",
+                )
+                .expect("call to add the element types of a package");
+        }
     }
     if let Some(declared) = &module.declared_permissions {
         let declared = builder
@@ -6544,7 +6617,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
         let id = self
             .context
             .i64_type()
-            .const_int(abstract_table_id(class), false);
+            .const_int(abstract_table_id(self.module.program_class(class)), false);
         let descriptor = self
             .builder
             .build_load(ptr, receiver, "descriptor")
@@ -7676,7 +7749,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 let id = self
                     .context
                     .i64_type()
-                    .const_int(u64::from(*contract), false);
+                    .const_int(u64::from(self.module.program_contract(*contract)), false);
                 let open = self
                     .builder
                     .build_call(
@@ -7846,9 +7919,11 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                                     .i32_type()
                                     .const_int(
                                         u64::from(
-                                            ir::IrType::Callable(callable_id)
-                                                .dynamic_tag()
-                                                .unwrap(),
+                                            self.module.program_tag(
+                                                ir::IrType::Callable(callable_id)
+                                                    .dynamic_tag()
+                                                    .unwrap(),
+                                            ),
                                         ),
                                         false,
                                     )
@@ -8014,7 +8089,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 let target = self
                     .context
                     .i64_type()
-                    .const_int(u64::from(*target_class), false);
+                    .const_int(u64::from(self.module.program_class(*target_class)), false);
                 self.builder
                     .build_call(
                         self.runtime.check_cast,
@@ -8042,7 +8117,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 let target = self
                     .context
                     .i64_type()
-                    .const_int(u64::from(*target_class), false);
+                    .const_int(u64::from(self.module.program_class(*target_class)), false);
                 let call = self
                     .builder
                     .build_call(
@@ -8845,7 +8920,10 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                                     usize_type.const_int(key.len() as u64, false).into(),
                                     self.context
                                         .i32_type()
-                                        .const_int(u64::from(requirement.tag), false)
+                                        .const_int(
+                                            u64::from(self.module.program_tag(requirement.tag)),
+                                            false,
+                                        )
                                         .into(),
                                 ],
                                 false,
@@ -8878,7 +8956,10 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                             self.operand(*object).into(),
                             self.context
                                 .i32_type()
-                                .const_int(u64::from(*contract), false)
+                                .const_int(
+                                    u64::from(self.module.program_contract(*contract)),
+                                    false,
+                                )
                                 .into(),
                             requirement_pointer.into(),
                             usize_type
@@ -8925,7 +9006,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                                 &[
                                     self.context
                                         .i32_type()
-                                        .const_int(u64::from(tag), false)
+                                        .const_int(u64::from(self.module.program_tag(tag)), false)
                                         .into(),
                                     source_slot.into(),
                                     bytes.into(),
@@ -9187,7 +9268,10 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                             self.operand(*document).into(),
                             self.context
                                 .i32_type()
-                                .const_int(u64::from(*list_dynamic_id), false)
+                                .const_int(
+                                    u64::from(self.module.program_list(*list_dynamic_id)),
+                                    false,
+                                )
                                 .into(),
                             output.into(),
                         ],
@@ -9318,7 +9402,10 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                             self.operand(*handle).into(),
                             self.context
                                 .i32_type()
-                                .const_int(u64::from(*list_dynamic_id), false)
+                                .const_int(
+                                    u64::from(self.module.program_list(*list_dynamic_id)),
+                                    false,
+                                )
                                 .into(),
                             output.into(),
                         ],
@@ -9390,7 +9477,10 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                             self.operand(*max_number_bytes).into(),
                             self.context
                                 .i32_type()
-                                .const_int(u64::from(*list_dynamic_id), false)
+                                .const_int(
+                                    u64::from(self.module.program_list(*list_dynamic_id)),
+                                    false,
+                                )
                                 .into(),
                         ],
                         "json_stream_writer_handle",
@@ -9465,7 +9555,10 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                             self.operand(*document).into(),
                             self.context
                                 .i32_type()
-                                .const_int(u64::from(*list_dynamic_id), false)
+                                .const_int(
+                                    u64::from(self.module.program_list(*list_dynamic_id)),
+                                    false,
+                                )
                                 .into(),
                             output.into(),
                         ],
@@ -9527,7 +9620,10 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                             self.operand(*document).into(),
                             self.context
                                 .i32_type()
-                                .const_int(u64::from(*list_dynamic_id), false)
+                                .const_int(
+                                    u64::from(self.module.program_list(*list_dynamic_id)),
+                                    false,
+                                )
                                 .into(),
                             self.operand(*max_document_bytes).into(),
                             self.operand(*max_nesting_depth).into(),
@@ -9591,7 +9687,10 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                             self.operand(*pointer_value).into(),
                             self.context
                                 .i32_type()
-                                .const_int(u64::from(*list_dynamic_id), false)
+                                .const_int(
+                                    u64::from(self.module.program_list(*list_dynamic_id)),
+                                    false,
+                                )
                                 .into(),
                             output.into(),
                         ],
@@ -9668,7 +9767,10 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                             self.operand(*query).into(),
                             self.context
                                 .i32_type()
-                                .const_int(u64::from(*list_dynamic_id), false)
+                                .const_int(
+                                    u64::from(self.module.program_list(*list_dynamic_id)),
+                                    false,
+                                )
                                 .into(),
                             output.into(),
                         ],
@@ -9746,7 +9848,10 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                             self.operand(*schema).into(),
                             self.context
                                 .i32_type()
-                                .const_int(u64::from(*list_dynamic_id), false)
+                                .const_int(
+                                    u64::from(self.module.program_list(*list_dynamic_id)),
+                                    false,
+                                )
                                 .into(),
                             resolver.into(),
                             output.into(),
@@ -9810,7 +9915,9 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                         .build_int_compare(
                             IntPredicate::EQ,
                             actual,
-                            self.context.i32_type().const_int(u64::from(*tag), false),
+                            self.context
+                                .i32_type()
+                                .const_int(u64::from(self.module.program_tag(*tag)), false),
                             "dynamic_type_matches",
                         )
                         .expect("the Dynamic type tag is compared")
@@ -9832,7 +9939,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                             self.operand(*value).into(),
                             self.context
                                 .i32_type()
-                                .const_int(u64::from(*tag), false)
+                                .const_int(u64::from(self.module.program_tag(*tag)), false)
                                 .into(),
                             output.into(),
                             size.into(),

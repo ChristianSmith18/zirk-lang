@@ -370,6 +370,55 @@ fn publish_is_signed_immutable_idempotent_and_consumable_without_source() {
     assert_eq!(String::from_utf8_lossy(&local_run.stdout).trim(), "42");
 }
 
+/// A key file as `openssl genpkey -algorithm ed25519` writes it, and its public
+/// key in Base64.
+fn write_openssl_key(path: &Path, seed: [u8; 32]) -> String {
+    let base64 = base64::engine::general_purpose::STANDARD;
+    let start = [
+        0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04,
+        0x20,
+    ];
+    let body = base64.encode([&start[..], &seed].concat());
+    fs::write(
+        path,
+        format!("-----BEGIN PRIVATE KEY-----\n{body}\n-----END PRIVATE KEY-----\n"),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let key = ring::signature::Ed25519KeyPair::from_seed_unchecked(&seed).unwrap();
+    base64.encode(key.public_key().as_ref())
+}
+
+#[test]
+fn a_key_made_by_openssl_publishes_only_when_it_is_the_trusted_one() {
+    let fixture = Fixture::new("openssl");
+    let trusted = fixture.root.join("release.pem");
+    let public_key = write_openssl_key(&trusted, [7; 32]);
+    write_trust(
+        &fixture.config,
+        &fixture.registry_identity,
+        &public_key,
+        None,
+    );
+    let other = fixture.root.join("other.pem");
+    write_openssl_key(&other, [8; 32]);
+
+    let refused = fixture.publish_with("release", &other);
+    assert!(!refused.status.success());
+    assert!(!fixture.release_path().exists());
+
+    let published = fixture.publish_with("release", &trusted);
+    let errors = String::from_utf8_lossy(&published.stderr);
+    assert!(published.status.success(), "{errors}");
+    let installed = fixture.run(&fixture.app, &["install"]);
+    let errors = String::from_utf8_lossy(&installed.stderr);
+    assert!(installed.status.success(), "{errors}");
+}
+
 #[test]
 fn registry_rejects_tampering_revoked_keys_and_secret_credentials() {
     let fixture = Fixture::new("trust-failures");

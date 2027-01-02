@@ -2294,6 +2294,21 @@ struct Shapes {
 }
 
 impl CheckedProgram {
+    /// Makes every call to a method that a subclass may redefine look for the
+    /// redefinition: the code that uses a package can add subclasses that were
+    /// not there when the package was compiled.
+    pub fn expect_subclasses_outside(&mut self) {
+        let open = |class: &&mut ClassType| class.shared && !class.is_final;
+        for class in self.classes.iter_mut().filter(open) {
+            for method in &mut class.methods {
+                method.overridden |= !method.is_static
+                    && !method.is_final
+                    && method.visibility != Visibility::Private
+                    && method.type_params.is_empty();
+            }
+        }
+    }
+
     /// The nearest class that `id` extends with a written constructor: the one
     /// that runs when `id` is built without one of its own.
     pub fn base_with_constructor(&self, id: u32) -> Option<u32> {
@@ -5563,12 +5578,6 @@ impl<'a> Checker<'a> {
     /// Registers the compiler-known `RegexMatch` record class used by
     /// `Regex.find` and its `group` methods.
     fn register_regex_match_class(&mut self) {
-        // `Pointer<Regex>` is an implementation detail: it stores the regex
-        // handle needed to re-run captures in `group`, without being traced by
-        // the GC (it points at a leaked, process-wide cache entry).
-        let regex_pointer_id = self.pointer_types.len() as u32;
-        self.pointer_types.push(Type::REGEX);
-
         let span = Span::empty(0);
         let class_id = self.classes.len() as u32;
         let class = ClassType {
@@ -5630,7 +5639,8 @@ impl<'a> Checker<'a> {
                 },
                 FieldInfo {
                     name: "regex".to_string(),
-                    ty: Type::of(Base::Pointer(regex_pointer_id)),
+                    // What `group` looks the captures up with.
+                    ty: Type::REGEX,
                     visibility: zirk_ast::Visibility::Private,
                     mutability: zirk_ast::Mutability::Immutable,
                     span,
@@ -10412,7 +10422,10 @@ impl<'a> Checker<'a> {
             ))
             || (what == "contract" && used.name == "Resource")
             || (what == "contract"
-                && matches!(used.name.as_str(), "Iterable" | "Iterator" | "Generator"))
+                && matches!(
+                    used.name.as_str(),
+                    "Iterable" | "Iterator" | "Generator" | "Clone" | "TransferableResource"
+                ))
             || (what == "enum" && used.name == "Iteration")
         {
             return;

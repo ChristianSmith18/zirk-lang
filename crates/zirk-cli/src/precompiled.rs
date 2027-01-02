@@ -491,31 +491,112 @@ fn signature_key(
     parameters: impl Iterator<Item = IrType>,
     returns: IrType,
 ) -> String {
-    let parameters: Vec<String> = parameters.map(|ty| type_key(module, ty)).collect();
+    spelled_signature(module, parameters, returns, &mut None)
+}
+
+fn spelled_signature(
+    module: &Module,
+    parameters: impl Iterator<Item = IrType>,
+    returns: IrType,
+    within: &mut Option<Vec<IrType>>,
+) -> String {
+    let parameters: Vec<String> = parameters.map(|ty| spelled(module, ty, within)).collect();
     format!(
         "({}) -> {}",
         parameters.join(", "),
-        type_key(module, returns)
+        spelled(module, returns, within)
     )
 }
 
 /// A type written so that two modules, each with its own layout tables, agree
 /// on it.
-fn type_key(module: &Module, ty: IrType) -> String {
-    let inner = |table: &[IrType], id: u32| {
+pub(crate) fn type_key(module: &Module, ty: IrType) -> String {
+    spelled(module, ty, &mut None)
+}
+
+/// Like [`type_key`], with what each type that a module calls by a number of
+/// its own holds: the instances of generic declarations, tuples and objects
+/// without a class.
+pub(crate) fn layout_key(module: &Module, ty: IrType) -> String {
+    spelled(module, ty, &mut Some(Vec::new()))
+}
+
+/// The declaration that `name` is an instance of, as in `Option$5`.
+pub(crate) fn instance_of(name: &str) -> Option<&str> {
+    let end = name.trim_end_matches(|it: char| it.is_ascii_digit());
+    (end.len() < name.len()).then(|| end.strip_suffix('$').or(end.strip_prefix('$')))?
+}
+
+/// What a type of a numbered name holds, or `None` for one of another kind.
+/// `within` has the types that this one is part of.
+fn spelled_layout(module: &Module, ty: IrType, within: &mut Option<Vec<IrType>>) -> Option<String> {
+    let (kind, fields, rest) = match ty {
+        IrType::Object(id) => {
+            let layout = module.objects.get(id as usize)?;
+            let methods = layout.methods.len().to_string();
+            (instance_of(&layout.name)?, &layout.fields, methods)
+        }
+        IrType::Enum(id) => {
+            let layout = module.enums.get(id as usize)?;
+            let variants = format!("{:?}", layout.variants);
+            (instance_of(&layout.name)?, &layout.fields, variants)
+        }
+        IrType::Value(id) => {
+            let layout = module.values.get(id as usize)?;
+            ("Value", &layout.fields, String::new())
+        }
+        _ => return None,
+    };
+    // A module that has another type of this name puts the package before it.
+    let kind = zirk_ast::declared_name(kind);
+    let outer = within.as_mut()?;
+    if let Some(at) = outer.iter().rposition(|it| *it == ty) {
+        // How far out it is: two that hold each other are not the same as one
+        // that holds itself.
+        return Some(format!("{kind} {} out", outer.len() - at));
+    }
+    outer.push(ty);
+    let fields: Vec<String> = (fields.iter())
+        .map(|field| format!("{}: {}", field.name, spelled(module, field.ty, within)))
+        .collect();
+    within.as_mut()?.pop();
+    Some(format!("{kind}{{{}; {rest}}}", fields.join(", ")))
+}
+
+fn spelled(module: &Module, ty: IrType, within: &mut Option<Vec<IrType>>) -> String {
+    if within.is_some()
+        && let Some(layout) = spelled_layout(module, ty, within)
+    {
+        return layout;
+    }
+    let mut inner = |table: &[IrType], id: u32| {
         table
             .get(id as usize)
-            .map_or_else(|| "?".to_owned(), |&item| type_key(module, item))
+            .map_or_else(|| "?".to_owned(), |&item| spelled(module, item, within))
     };
     let name = |name: Option<&String>| name.map_or("?", String::as_str).to_owned();
+    let declared = |origins: &[String], id: u32, name: Option<&String>| {
+        name.map_or_else(
+            || "?".to_owned(),
+            |name| crate::program_types::written_name(origins.get(id as usize), name),
+        )
+    };
     match ty {
         IrType::Object(id) => format!(
             "Object({})",
-            name(module.objects.get(id as usize).map(|o| &o.name))
+            declared(
+                &module.origins.objects,
+                id,
+                module.objects.get(id as usize).map(|o| &o.name)
+            )
         ),
         IrType::Contract(id) => format!(
             "Contract({})",
-            name(module.contracts.get(id as usize).map(|c| &c.name))
+            declared(
+                &module.origins.contracts,
+                id,
+                module.contracts.get(id as usize).map(|c| &c.name)
+            )
         ),
         IrType::Value(id) => format!(
             "Value({})",
@@ -523,12 +604,21 @@ fn type_key(module: &Module, ty: IrType) -> String {
         ),
         IrType::Enum(id) => format!(
             "Enum({})",
-            name(module.enums.get(id as usize).map(|e| &e.name))
+            declared(
+                &module.origins.enums,
+                id,
+                module.enums.get(id as usize).map(|e| &e.name)
+            )
         ),
         IrType::Closure(id) | IrType::Callable(id) => match module.closures.get(id as usize) {
             Some(layout) => format!(
                 "Fn{}{:?}",
-                signature_key(module, layout.params.iter().copied(), layout.returns),
+                spelled_signature(
+                    module,
+                    layout.params.iter().copied(),
+                    layout.returns,
+                    within
+                ),
                 layout.variadic
             ),
             None => "Fn(?)".to_owned(),
@@ -538,13 +628,13 @@ fn type_key(module: &Module, ty: IrType) -> String {
                 let alternatives: Vec<String> = layout
                     .alternatives
                     .iter()
-                    .map(|&item| type_key(module, item))
+                    .map(|&item| spelled(module, item, within))
                     .collect();
                 format!("Union({})", alternatives.join(" | "))
             }
             None => "Union(?)".to_owned(),
         },
-        IrType::Nullable(value) => format!("{}?", type_key(module, value.inner())),
+        IrType::Nullable(value) => format!("{}?", spelled(module, value.inner(), within)),
         IrType::Array(id) => format!("Array({})", inner(&module.array_types, id)),
         IrType::List(id) => format!("List({})", inner(&module.list_types, id)),
         IrType::Set(id) => format!("Set({})", inner(&module.set_types, id)),
@@ -552,8 +642,8 @@ fn type_key(module: &Module, ty: IrType) -> String {
             Some(&(key, value)) => {
                 format!(
                     "Map({}, {})",
-                    type_key(module, key),
-                    type_key(module, value)
+                    spelled(module, key, within),
+                    spelled(module, value, within)
                 )
             }
             None => "Map(?)".to_owned(),

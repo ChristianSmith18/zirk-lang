@@ -146,7 +146,8 @@ Commands and permissions:
 - `zirk package create` and `zirk publish` warn about a dependency named by a
   path, which does not travel with the package. `zirk install` refuses a package
   that names a directory it cannot reach.
-- A `.zpkg` built by an earlier version is refused; build the package again.
+- Every `.zpkg` made by an earlier version has to be created again with
+  `zirk package create`. This version refuses the earlier ones and says so.
 
 - In a `concurrent` block, a binding may use another one inside a `match`, an
   `if`, or a function; the compiler failed. Reading a binding early from there is
@@ -176,6 +177,8 @@ Commands and permissions:
   type of their own.
 - `ZonedDateTime` and `TimeZone` have a text:
   `2024-07-01T08:00:00-04:00[America/New_York]`.
+- `zirk publish` signs with a key made by `openssl genpkey -algorithm ed25519`,
+  in PEM or DER and without a passphrase.
 - The pipe operator: `value |> step(argument)`.
 - `Ok()` builds and matches a `Result` whose success is `Void`.
 - `value as Shape` takes a class value up to a contract it implements, and a

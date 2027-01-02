@@ -559,7 +559,7 @@ fn publish(args: &[String]) -> i32 {
         return fail(
             codes::INVALID_USAGE,
             "`zirk publish` requires `--signing-key`",
-            "provide a path to an owner-only Ed25519 PKCS#8 credential file",
+            "provide a path to an owner-only Ed25519 PKCS#8 key file, in DER or PEM",
             Some("private key bytes are never accepted as command-line arguments"),
         );
     };
