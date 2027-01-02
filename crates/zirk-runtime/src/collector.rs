@@ -799,6 +799,7 @@ const HEADROOM_PER_TASK: usize = 4 << 10;
 /// Where the `memory` is known, such as in a container, a heap does not plan to
 /// pass a quarter of it while what it keeps leaves a quarter more to allocate: the
 /// rest is for what is outside the heap.
+#[must_use]
 fn next_threshold(minimum: usize, live: usize, tasks: usize, memory: Option<usize>) -> usize {
     let doubled = live.saturating_mul(2);
     let planned = doubled
@@ -808,6 +809,20 @@ fn next_threshold(minimum: usize, live: usize, tasks: usize, memory: Option<usiz
         (memory / 4).max(live.saturating_add(live / 4))
     });
     minimum.max(planned.min(allowed))
+}
+
+/// Makes the next collection come sooner when less memory is left for the heap
+/// than when its threshold was set.
+pub(crate) fn make_room() {
+    let Some(memory) = crate::machine_memory::for_heap() else {
+        return;
+    };
+    with_heap(|heap| {
+        if !heap.fixed_threshold {
+            let minimum = minimum_for(heap.min_threshold, stw::participant_count());
+            heap.threshold = heap.threshold.min(minimum.max(memory / 4));
+        }
+    });
 }
 
 /// The floor of the threshold while `mutators` other threads allocate too. Each
@@ -2050,7 +2065,7 @@ fn collect_with(walk_mutator_chains: bool) {
                 minimum,
                 heap.live_bytes,
                 tasks,
-                crate::machine_memory::bytes(),
+                crate::machine_memory::for_heap(),
             );
         }
         heap.space
@@ -3995,6 +4010,15 @@ mod tests {
         assert!(is_managed_allocation(large));
         zirk_rt_pop_frame();
         reset_state_for_tests();
+    }
+
+    #[test]
+    fn what_is_set_aside_leaves_less_for_garbage() {
+        let mib = 1 << 20;
+        let all = next_threshold(mib, 16 * mib, 0, Some(256 * mib));
+        let busy = next_threshold(mib, 16 * mib, 0, Some(24 * mib));
+        assert_eq!(all, 64 * mib);
+        assert_eq!(busy, 20 * mib, "what it keeps, and a quarter more");
     }
 
     #[test]

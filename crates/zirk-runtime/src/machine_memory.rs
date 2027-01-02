@@ -2,6 +2,37 @@
 //! container that passes its limit is ended at once.
 
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// What is set aside for other than the heap of the program.
+static SET_ASIDE: AtomicUsize = AtomicUsize::new(0);
+
+/// Bytes that the heap leaves free while this exists.
+pub(crate) struct Aside(usize);
+
+impl Aside {
+    pub(crate) fn new(bytes: usize) -> Self {
+        let before = SET_ASIDE.fetch_add(bytes, Ordering::AcqRel);
+        // The garbage that is there may be what these bytes need. Asking is
+        // cheap, and once for every few MB is soon enough.
+        const STEP: usize = 16 * 1024 * 1024;
+        if before / STEP != (before + bytes) / STEP {
+            crate::collector::make_room();
+        }
+        Self(bytes)
+    }
+}
+
+impl Drop for Aside {
+    fn drop(&mut self) {
+        SET_ASIDE.fetch_sub(self.0, Ordering::AcqRel);
+    }
+}
+
+/// How much memory the heap may plan with.
+pub(crate) fn for_heap() -> Option<usize> {
+    bytes().map(|bytes| bytes.saturating_sub(SET_ASIDE.load(Ordering::Acquire)))
+}
 
 /// The limit of the container, or the memory of the machine if it is less. Only
 /// Linux says it.
