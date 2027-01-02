@@ -178,7 +178,7 @@ Commands and permissions:
 - `ZonedDateTime` and `TimeZone` have a text:
   `2024-07-01T08:00:00-04:00[America/New_York]`.
 - `native { prices: { sources: ["native/prices.c"]; } }` in `.zkinit` compiles and
-  links C of the project on macOS and Linux, which needs Clang. `extern "C" fn`
+  links C of the project on macOS and Linux, which needs Clang 16. `extern "C" fn`
   calls it. The program asks for each library when it starts, since C is not
   limited by the other permissions.
 - `zirk publish` signs with a key made by `openssl genpkey -algorithm ed25519`,

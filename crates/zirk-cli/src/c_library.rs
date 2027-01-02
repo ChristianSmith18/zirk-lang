@@ -16,6 +16,9 @@ use crate::project::ProjectManifest;
 /// The time that one C file has.
 const PATIENCE: Duration = Duration::from_secs(120);
 
+/// The first one that can be told to read no configuration.
+const OLDEST_CLANG: u32 = 16;
+
 /// Everything that is passed to the compiler for a file, besides its name. No
 /// tables to unwind: one written in C could say what runs when the program
 /// fails. No assembly: it can read any file without the compiler telling.
@@ -179,25 +182,56 @@ impl Compiler {
             .canonicalize()
             .unwrap_or_else(|_| project_root.to_path_buf());
         let path = std::env::var_os("PATH").unwrap_or_default();
-        let program = std::env::split_paths(&path)
-            .filter(|folder| folder.is_absolute())
-            .map(|folder| folder.join("clang"))
-            .find(|program| {
-                // One that came with the project is not the one of the person.
-                program.is_file()
-                    && !program.starts_with(&root)
-                    && (program.canonicalize()).is_ok_and(|real| !real.starts_with(&root))
-            })
-            .ok_or(if cfg!(target_os = "macos") {
-                "it needs Clang; run `xcode-select --install`"
+        // Debian names one by its version when it is not the usual one.
+        let names = std::iter::once("clang".to_owned()).chain(
+            (OLDEST_CLANG..=40)
+                .rev()
+                .map(|version| format!("clang-{version}")),
+        );
+        let mut problem = None;
+        for name in names {
+            let program = std::env::split_paths(&path)
+                .filter(|folder| folder.is_absolute())
+                .map(|folder| folder.join(&name))
+                .find(|program| {
+                    // One that came with the project is not the one of the person.
+                    program.is_file()
+                        && !program.starts_with(&root)
+                        && (program.canonicalize()).is_ok_and(|real| !real.starts_with(&root))
+                });
+            let Some(program) = program else { continue };
+            match Self::of(program, &root) {
+                Ok(compiler) => return Ok(compiler),
+                Err(cause) => problem = problem.or(Some(cause)),
+            }
+        }
+        Err(problem.unwrap_or_else(|| {
+            if cfg!(target_os = "macos") {
+                "it needs Clang; run `xcode-select --install`".into()
             } else {
-                "it needs Clang; install it, such as with `apt install clang`. GCC cannot refuse the assembly that C may hide"
-            })?;
+                format!("it needs Clang {OLDEST_CLANG} or newer; install it, such as with `apt install clang`. GCC cannot refuse the assembly that C may hide")
+            }
+        }))
+    }
+
+    /// `program`, if it does what is needed.
+    fn of(program: PathBuf, root: &Path) -> Result<Self, String> {
         let mut compiler = Self {
             program,
             system: Vec::new(),
         };
         let workspace = Workspace::new().map_err(|error| error.to_string())?;
+        let empty = workspace.0.join("empty.c");
+        std::fs::write(&empty, "typedef int nothing;\n").map_err(|error| error.to_string())?;
+        let told = compiler.run(&["-E", "-v"], &empty, &workspace)?;
+        if !told.success {
+            let said = told.errors.lines().find(|line| line.contains("error"));
+            return Err(format!(
+                "`{}` does not work, and it must be Clang {OLDEST_CLANG} or newer: {}",
+                compiler.program.display(),
+                said.unwrap_or("it says nothing")
+            ));
+        }
         // Its name does not say what it refuses.
         for (name, text) in [
             ("outer.c", "__asm__(\".byte 0\");\n"),
@@ -212,15 +246,6 @@ impl Compiler {
                 ));
             }
         }
-        let empty = workspace.0.join("empty.c");
-        std::fs::write(&empty, "typedef int nothing;\n").map_err(|error| error.to_string())?;
-        let told = compiler.run(&["-E", "-v"], &empty, &workspace)?;
-        if !told.success {
-            return Err(format!(
-                "the C compiler does not work: {}",
-                told.errors.trim()
-            ));
-        }
         // What is installed by hand is not part of the system, and the approval
         // does not cover it.
         compiler.system = (told.errors.lines())
@@ -230,7 +255,7 @@ impl Compiler {
             .map(|line| line.trim().trim_end_matches(" (framework directory)"))
             .filter(|folder| !folder.starts_with("/usr/local"))
             .filter_map(|folder| Path::new(folder).canonicalize().ok())
-            .filter(|folder| folder.parent().is_some() && !folder.starts_with(&root))
+            .filter(|folder| folder.parent().is_some() && !folder.starts_with(root))
             .collect();
         Ok(compiler)
     }

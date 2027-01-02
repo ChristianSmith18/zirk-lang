@@ -1945,6 +1945,9 @@ pub struct CheckedProgram {
     /// by expression span, with the package whose consent it needs before it
     /// runs.
     pub native_consent_calls: HashMap<Span, String>,
+    /// The package that writes each call of a native function, by the span of
+    /// the call, whoever declared the function.
+    pub native_callers: HashMap<Span, String>,
     /// Transitive capability effects for functions, methods, and closures.
     pub callable_capability_effects: HashMap<Span, BTreeSet<String>>,
     /// Compiler-owned `std.json` conversions resolved from bundled declarations.
@@ -4282,6 +4285,8 @@ struct Checker<'a> {
     extern_files: HashMap<String, FileId>,
     /// See [`CheckedProgram::native_consent_calls`].
     native_consent_calls: HashMap<Span, String>,
+    /// See [`CheckedProgram::native_callers`].
+    native_callers: HashMap<Span, String>,
     /// Id of the language's own `Clone` contract, minted by
     /// [`Self::register_native_clone_contract`] (roadmap Phase 4e,
     /// `fase-4e-clone`, design D1) — unlike `Iterable`/`Resource`, it
@@ -5428,6 +5433,7 @@ impl<'a> Checker<'a> {
             externs: HashMap::new(),
             extern_files: HashMap::new(),
             native_consent_calls: HashMap::new(),
+            native_callers: HashMap::new(),
             native_clone: None,
             clone_cache: HashMap::new(),
             clone_answers: Vec::new(),
@@ -6712,6 +6718,7 @@ impl<'a> Checker<'a> {
             native_library: HashMap::new(),
             externs: self.externs,
             native_consent_calls: self.native_consent_calls,
+            native_callers: self.native_callers,
             expr_types: self.expr_types,
             result_projections: self.result_projections,
             type_map,
@@ -17737,6 +17744,9 @@ impl<'a> Checker<'a> {
     /// function, so re-exporting it changes nothing, or else of the package
     /// that calls it.
     fn record_native_call(&mut self, function: &str, call: Span) {
+        if let Some(caller) = self.dependency_package(call.file) {
+            self.native_callers.insert(call, caller);
+        }
         let package = self
             .extern_files
             .get(function)

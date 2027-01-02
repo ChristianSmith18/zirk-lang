@@ -820,8 +820,8 @@ approval throws `PermissionDeniedError`. A package with `native` declares
 `native.call`.
 
 > **Implementation status:** C libraries are built on macOS and Linux with
-> Clang, for the same system. Windows, `--target` and precompiled packages
-> refuse them.
+> Clang 16 or newer, for the same system. Windows, `--target` and precompiled
+> packages refuse them.
 
 `requires` is one finite list of capability identifiers shared by applications
 and packages. `permissions`, `compile_permissions`, and `during` are removed

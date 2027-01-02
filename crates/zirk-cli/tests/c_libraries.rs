@@ -244,6 +244,44 @@ fn a_package_that_calls_the_c_of_the_application_needs_its_own_consent() {
     );
 }
 
+#[test]
+fn a_package_that_calls_the_c_of_another_needs_its_own_consent() {
+    let project = package("between");
+    project.write(
+        ".zkinit",
+        "project { name: \"shop\"; version: \"0.1.0\"; type: application; }\nsource \"src\";\ndependencies { acme.prices: { from: \"path:vendor/prices\"; version: \"1.0.0\"; } acme.other: { from: \"path:vendor/other\"; version: \"1.0.0\"; } }\n",
+    );
+    project.write(
+        "vendor/other/.zkinit",
+        "project { name: \"acme.other\"; version: \"1.0.0\"; type: package; }\nsource \"src\";\nrequires { native.call; }\n",
+    );
+    project.write(
+        "vendor/other/src/package.zrk",
+        "share fn borrowed(): Int64 { unsafe { commit { return with_tax(1000, 19); } } }\n",
+    );
+    project.write(
+        "src/main.zrk",
+        &format!(
+            "import {{ borrowed }} from acme.other;\n{}",
+            MAIN.replace("\"./prices\"", "acme.prices")
+        )
+        .replace("total(1000, 19)", "total(0, 0) + borrowed()"),
+    );
+    let output = project.zirk(&["install"]);
+    assert!(output.status.success(), "{}", errors(&output));
+    let output = project.zirk(&["run", "--allow-all"]);
+    assert!(output.status.success(), "{}", errors(&output));
+    // Without `total`, which is refused first.
+    let main = std::fs::read_to_string(project.root.join("src/main.zrk")).unwrap();
+    project.write("src/main.zrk", &main.replace("total(0, 0) + ", ""));
+    let output = project.zirk(&["run"]);
+    assert!(
+        errors(&output).contains("native functions (requested by acme.other"),
+        "{}",
+        errors(&output)
+    );
+}
+
 /// The headers of the system have assembly in some places.
 #[test]
 fn c_can_use_the_usual_headers() {

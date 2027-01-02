@@ -45098,14 +45098,14 @@ impl<'a> FunctionLowering<'a> {
         // held-argument reordering below.
         if let Some(signature) = self.checked.externs.get(&name).cloned() {
             let library = self.checked.native_library.get(&name).cloned();
-            // Who calls the function of another also needs its own consent.
-            let consent = (self.checked.native_consent_calls.get(&call.span))
-                .filter(|package| {
-                    library
-                        .as_ref()
-                        .is_none_or(|own| own.requester != **package)
-                })
-                .cloned();
+            // Who calls the C of another also needs its own consent: that of
+            // the library is of its owner.
+            let consent = match &library {
+                Some(own) => (self.checked.native_callers.get(&call.span))
+                    .filter(|caller| own.requester != **caller),
+                None => self.checked.native_consent_calls.get(&call.span),
+            }
+            .cloned();
             if let Some(package) = consent {
                 self.lower_native_consent_check(
                     &package,
