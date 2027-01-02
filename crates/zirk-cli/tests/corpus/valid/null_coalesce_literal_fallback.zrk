@@ -1,0 +1,31 @@
+import { println } from std.io::stdout;
+fn none(): List<Int32>? { return null; }
+fn some(): List<Int32>? { return [1, 2]; }
+inmut a = none() ?? [];
+a.add(7);
+println(a);
+println((some() ?? []).length);
+inmut b = none() ?? [4, 5];
+println(b);
+inmut m: Map<String, Int32>? = null;
+inmut c = m ?? Map();
+c.set("x", 1);
+println(c);
+inmut s: Set<Int32>? = null;
+inmut d = s ?? Set();
+println(d.length);
+inmut arr: Array<Int32>? = null;
+println((arr ?? []).length);
+inmut nested: List<List<Int32>>? = null;
+println((nested ?? [[1], []]).length);
+for x in none() ?? [] { println(x); }
+inmut t: String? = null;
+println(t ?? "x");
+inmut big: Int64? = null;
+println(big ?? 3);
+fn take(l: List<Int32>): UInt64 { return l.length; }
+println(take(none() ?? []));
+println((none() ?? none() ?? []).length);
+mut z: List<Int32>? = null;
+z = z ?? [];
+println(z);

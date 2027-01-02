@@ -20,6 +20,8 @@ pub(crate) struct Driver {
 
 static DRIVER: OnceLock<Driver> = OnceLock::new();
 static SOCKETS: OnceLock<fn(TaskId)> = OnceLock::new();
+static SECURE_CLIENTS: OnceLock<fn(TaskId)> = OnceLock::new();
+static SECURE_SERVERS: OnceLock<fn(TaskId)> = OnceLock::new();
 static HTTP: OnceLock<fn(TaskId)> = OnceLock::new();
 static HTTP_CLIENTS: OnceLock<fn(u64)> = OnceLock::new();
 
@@ -37,6 +39,16 @@ pub(crate) fn on_task_end_close_sockets(close: fn(TaskId)) {
     let _ = SOCKETS.set(close);
 }
 
+/// Called before the first connection of a TLS client exists.
+pub(crate) fn on_task_end_close_secure_clients(close: fn(TaskId)) {
+    let _ = SECURE_CLIENTS.set(close);
+}
+
+/// Called before the first handle of a TLS server exists.
+pub(crate) fn on_task_end_close_secure_servers(close: fn(TaskId)) {
+    let _ = SECURE_SERVERS.set(close);
+}
+
 /// Called before the first handle of `std.http` that belongs to a task exists.
 pub(crate) fn on_task_end_close_http(close: fn(TaskId)) {
     let _ = HTTP.set(close);
@@ -49,7 +61,15 @@ pub(crate) fn on_executor_end_close_clients(close: fn(u64)) {
 
 /// Closes what a task that ended left open.
 pub(crate) fn task_ended(task: TaskId) {
-    for close in [SOCKETS.get(), HTTP.get()].into_iter().flatten() {
+    for close in [
+        SOCKETS.get(),
+        SECURE_CLIENTS.get(),
+        SECURE_SERVERS.get(),
+        HTTP.get(),
+    ]
+    .into_iter()
+    .flatten()
+    {
         close(task);
     }
 }

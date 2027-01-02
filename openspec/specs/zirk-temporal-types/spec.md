@@ -239,6 +239,11 @@ The constructor SHALL resolve IANA links to a canonical identifier and expose th
 - **WHEN** an `Instant` is represented in two different IANA zones
 - **THEN** both `ZonedDateTime` values retain the same instant while exposing the appropriate local components and zone identities
 
+#### Scenario: Show a zoned value as text
+
+- **WHEN** a `ZonedDateTime` is printed, interpolated, or asked for `to_string()`
+- **THEN** the text is its local date and time, offset, and zone, such as `2024-07-01T08:00:00-04:00[America/New_York]`, which `ZonedDateTime.parse` accepts; a `TimeZone` shows its canonical identifier
+
 #### Scenario: Construct an instant from Unix units
 
 - **WHEN** a caller constructs an `Instant` from seconds, milliseconds, or nanoseconds since the Unix epoch

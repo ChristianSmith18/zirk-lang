@@ -117,6 +117,7 @@ const EXCLUDED: &[(&str, &str)] = &[
     ("http_cookie_jar", "native HTTP transport"),
     ("http_response_add_header", "native HTTP transport"),
     ("http_response_set_cookie", "native HTTP transport"),
+    ("http_router_many_routes", "native HTTP transport"),
     ("instant_now", "extern `zirk_rt_instant_now`"),
     ("native_slice_basic", "`unsafe` journal blocks"),
     (

@@ -394,6 +394,7 @@ const RUNTIME_EXTERNS: &[&str] = &[
     "zirk_rt_zoned_datetime_offset_seconds",
     "zirk_rt_zoned_datetime_parse_ok",
     "zirk_rt_zoned_datetime_parse_value",
+    "zirk_rt_zoned_datetime_to_string",
     "zirk_rt_zoned_datetime_with_zone",
     "zirk_rt_zoned_datetime_zone",
     "zirk_str_byte_array",

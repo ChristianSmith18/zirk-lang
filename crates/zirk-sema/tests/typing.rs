@@ -11262,16 +11262,15 @@ fn mutex_handles_follow_reference_alias_rules() {
 }
 
 #[test]
-fn mutex_with_rejects_a_field_of_a_class_payload_until_it_lowers() {
+fn mutex_with_reads_and_writes_the_fields_of_a_class_payload() {
     for body in ["view.value = 1;", "_ = view.value;"] {
-        let report = rejected_mutex_with(&format!(
+        accepted(&format!(
             "class Box {{ mut value: Int32; construct() {{ this.value = 0; }} }}\n\
              fn main(): Void {{\n\
                mut mutex: Mutex<Box> = Mutex(Box());\n\
                mutex.with((view: Box): Void => {{ {body} }});\n\
              }}"
         ));
-        assert!(report.contains("is not compilable yet"), "{body}: {report}");
     }
 }
 

@@ -432,11 +432,126 @@ fn check_text_length(op: i32, text: &str) -> Result<(), i32> {
     })
 }
 
-/// Runs one jar or client operation. Operations 1–9 use jars and report
-/// `HTTPCookieError`; 20 attaches a jar and 22 opens a WebSocket, reporting
-/// `HTTPError`; 25 to 30 receive a request body by parts and keep its files on
-/// disk; 23 reads a `Retry-After` value; 21 sets a client identity and
-/// reports `HTTPIdentityError`.
+/// The operations of an `HTTPClient`: 20 attaches a jar, 22 opens a WebSocket,
+/// 23 reads a `Retry-After` value and 24 chooses how to resolve names,
+/// reporting `HTTPError`; 21 sets a client identity and reports
+/// `HTTPIdentityError`.
+fn client_operation(op: i32, handle: u64, text: &str, data: *mut c_void) -> Result<String, i32> {
+    match op {
+        20 => attach_jar(handle, text),
+        21 => {
+            let data = unsafe { crate::array::copy_byte_array(data, MAX_DATA_BYTES) }
+                .map(Zeroizing::new)
+                .ok_or(IDENTITY_TOO_LARGE)?;
+            set_identity(handle, text, &data)
+        }
+        22 => open_websocket(handle, text),
+        24 => {
+            let root = unsafe { crate::array::copy_byte_array(data, MAX_DATA_BYTES) }
+                .ok_or(HTTP_BODY_TOO_LARGE)?;
+            // Registered by the typed DNS operations, which every resolver
+            // goes through before it exists: naming them here would link
+            // them into every program with an `HTTPClient`.
+            let resolver =
+                crate::network_transport::read_resolver(text, root).ok_or(HTTP_INVALID_URL)?;
+            crate::http_api::set_client_resolver(handle, resolver)
+                .map(|()| String::new())
+                .map_err(|error| match error {
+                    1 => HTTP_PERMISSION_DENIED,
+                    _ => HTTP_TRANSPORT,
+                })
+        }
+        // Empty when the field is absent or unreadable.
+        23 => Ok(zirk_runtime_core::http_values::retry_after_delay(
+            text,
+            std::time::SystemTime::now(),
+        )
+        .map(|delay| delay.as_millis().to_string())
+        .unwrap_or_default()),
+        _ => Err(HTTP_TRANSPORT),
+    }
+}
+
+/// The operations of an `HTTPServer`: 25 to 33 receive a request body by parts
+/// and keep its files on disk, and 34 bounds the wait for the next request.
+fn server_operation(op: i32, handle: u64, text: &str, data: *mut c_void) -> Result<String, i32> {
+    match op {
+        25 => crate::http_upload::UploadRoutes::of(text)
+            .map(|routes| {
+                crate::http_limits::set_uploads(routes);
+                String::new()
+            })
+            .ok_or(HTTP_INVALID_URL),
+        // Empty when the request has its body, or none.
+        26 => Ok(crate::http_upload::of_current_task()
+            .map(|number| (number | crate::http_api::UPLOAD_HANDLE).to_string())
+            .unwrap_or_default()),
+        27 => next_upload_part(handle),
+        28 => chosen_folder(text).and_then(|folder| {
+            crate::http_upload::store_part(handle & !crate::http_api::UPLOAD_HANDLE, folder)
+                .map(|(number, file)| described(number, &file))
+                .map_err(upload_error)
+        }),
+        // The part of a request that no client sent.
+        29 => {
+            let data = unsafe { crate::array::copy_byte_array(data, MAX_STORED_BYTES) }
+                .ok_or(HTTP_BODY_TOO_LARGE)?;
+            crate::http_upload::store_bytes(data, chosen_folder(text)?)
+                .map(|(number, file)| described(number, &file))
+                .map_err(upload_error)
+        }
+        // Where the next read of a stored file starts.
+        30 => {
+            crate::http_upload::read_from(text.parse().unwrap_or(u64::MAX));
+            Ok(String::new())
+        }
+        32 => prepare_folder(text),
+        33 => own_route(),
+        34 => {
+            crate::http_limits::set_idle(text.parse().map_err(|_| HTTP_INVALID_TEXT)?);
+            Ok(String::new())
+        }
+        31 => {
+            let handles = crate::http_api::UPLOAD_HANDLE | crate::http_api::STORED_HANDLE;
+            crate::http_upload::keep_stored(handle & !handles);
+            Ok(String::new())
+        }
+        _ => Err(HTTP_TRANSPORT),
+    }
+}
+
+/// Reads the text, runs `body` and writes its outcome.
+///
+/// # Safety
+/// `text` must be a live Zirk `String` and `out` writable `HttpUrlOut` storage.
+unsafe fn run(
+    op: i32,
+    text: *const c_void,
+    out: *mut HttpUrlOut,
+    body: impl FnOnce(&str) -> Result<String, i32>,
+) {
+    if out.is_null() {
+        return;
+    }
+    let outcome = (|| {
+        let text = unsafe { crate::string::borrow(text) }.ok_or_else(|| unreadable_text(op))?;
+        // Copied before any allocation or suspension can move the handle.
+        let text = Zeroizing::new(unsafe { text.as_str() }.to_owned());
+        check_text_length(op, &text)?;
+        body(&text)
+    })();
+    let outcome = match outcome {
+        Ok(value) => {
+            let value = Zeroizing::new(value);
+            HttpUrlOut::ok(crate::string::alloc_owned(&value))
+        }
+        Err(error) => HttpUrlOut::error(error),
+    };
+    unsafe { out.write(outcome) };
+}
+
+/// Runs any of the operations below, for packages made before each group had
+/// its own entry: a program links only the code of the ones it uses.
 ///
 /// # Safety
 /// `text` must be a live Zirk `String`, `data` a live `Array<Byte>`, and `out`
@@ -449,96 +564,66 @@ pub unsafe extern "C" fn zirk_http_value_operation(
     data: *mut c_void,
     out: *mut HttpUrlOut,
 ) {
-    if out.is_null() {
-        return;
-    }
-    let outcome = (|| {
-        let text = unsafe { crate::string::borrow(text) }.ok_or_else(|| unreadable_text(op))?;
-        // Copied before any allocation or suspension can move the handle.
-        let text = Zeroizing::new(unsafe { text.as_str() }.to_owned());
-        check_text_length(op, &text)?;
-        match op {
-            20 => attach_jar(handle, &text),
-            21 => {
-                let data = unsafe { crate::array::copy_byte_array(data, MAX_DATA_BYTES) }
-                    .map(Zeroizing::new)
-                    .ok_or(IDENTITY_TOO_LARGE)?;
-                set_identity(handle, &text, &data)
-            }
-            22 => open_websocket(handle, &text),
-            24 => {
-                let root = unsafe { crate::array::copy_byte_array(data, MAX_DATA_BYTES) }
-                    .ok_or(HTTP_BODY_TOO_LARGE)?;
-                // Registered by the typed DNS operations, which every resolver
-                // goes through before it exists: naming them here would link
-                // them into every program with an `HTTPClient`.
-                let resolver =
-                    crate::network_transport::read_resolver(&text, root).ok_or(HTTP_INVALID_URL)?;
-                crate::http_api::set_client_resolver(handle, resolver)
-                    .map(|()| String::new())
-                    .map_err(|error| match error {
-                        1 => HTTP_PERMISSION_DENIED,
-                        _ => HTTP_TRANSPORT,
-                    })
-            }
-            25 => crate::http_upload::UploadRoutes::of(&text)
-                .map(|routes| {
-                    crate::http_limits::set_uploads(routes);
-                    String::new()
-                })
-                .ok_or(HTTP_INVALID_URL),
-            // Empty when the request has its body, or none.
-            26 => Ok(crate::http_upload::of_current_task()
-                .map(|number| (number | crate::http_api::UPLOAD_HANDLE).to_string())
-                .unwrap_or_default()),
-            27 => next_upload_part(handle),
-            28 => chosen_folder(&text).and_then(|folder| {
-                crate::http_upload::store_part(handle & !crate::http_api::UPLOAD_HANDLE, folder)
-                    .map(|(number, file)| described(number, &file))
-                    .map_err(upload_error)
-            }),
-            // The part of a request that no client sent.
-            29 => {
-                let data = unsafe { crate::array::copy_byte_array(data, MAX_STORED_BYTES) }
-                    .ok_or(HTTP_BODY_TOO_LARGE)?;
-                crate::http_upload::store_bytes(data, chosen_folder(&text)?)
-                    .map(|(number, file)| described(number, &file))
-                    .map_err(upload_error)
-            }
-            // Where the next read of a stored file starts.
-            30 => {
-                crate::http_upload::read_from(text.parse().unwrap_or(u64::MAX));
-                Ok(String::new())
-            }
-            32 => prepare_folder(&text),
-            33 => own_route(),
-            34 => {
-                crate::http_limits::set_idle(text.parse().map_err(|_| HTTP_INVALID_TEXT)?);
-                Ok(String::new())
-            }
-            31 => {
-                let handles = crate::http_api::UPLOAD_HANDLE | crate::http_api::STORED_HANDLE;
-                crate::http_upload::keep_stored(handle & !handles);
-                Ok(String::new())
-            }
-            // Empty when the field is absent or unreadable.
-            23 => Ok(zirk_runtime_core::http_values::retry_after_delay(
-                &text,
-                std::time::SystemTime::now(),
-            )
-            .map(|delay| delay.as_millis().to_string())
-            .unwrap_or_default()),
-            _ => cookie_operation(op, handle, &text),
-        }
-    })();
-    let outcome = match outcome {
-        Ok(value) => {
-            let value = Zeroizing::new(value);
-            HttpUrlOut::ok(crate::string::alloc_owned(&value))
-        }
-        Err(error) => HttpUrlOut::error(error),
+    unsafe {
+        run(op, text, out, |text| match op {
+            20..=24 => client_operation(op, handle, text, data),
+            25..=34 => server_operation(op, handle, text, data),
+            _ => cookie_operation(op, handle, text),
+        })
     };
-    unsafe { out.write(outcome) };
+}
+
+/// The operations of a `CookieJar`, 1 to 9, which report `HTTPCookieError`.
+///
+/// # Safety
+/// As [`zirk_http_value_operation`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zirk_http_cookie_operation(
+    op: i32,
+    handle: u64,
+    text: *const c_void,
+    _data: *mut c_void,
+    out: *mut HttpUrlOut,
+) {
+    unsafe { run(op, text, out, |text| cookie_operation(op, handle, text)) };
+}
+
+/// The operations of an `HTTPClient`.
+///
+/// # Safety
+/// As [`zirk_http_value_operation`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zirk_http_client_operation(
+    op: i32,
+    handle: u64,
+    text: *const c_void,
+    data: *mut c_void,
+    out: *mut HttpUrlOut,
+) {
+    unsafe {
+        run(op, text, out, |text| {
+            client_operation(op, handle, text, data)
+        })
+    };
+}
+
+/// The operations of an `HTTPServer`.
+///
+/// # Safety
+/// As [`zirk_http_value_operation`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zirk_http_server_operation(
+    op: i32,
+    handle: u64,
+    text: *const c_void,
+    data: *mut c_void,
+    out: *mut HttpUrlOut,
+) {
+    unsafe {
+        run(op, text, out, |text| {
+            server_operation(op, handle, text, data)
+        })
+    };
 }
 
 #[cfg(test)]

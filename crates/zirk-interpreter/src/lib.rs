@@ -9072,6 +9072,15 @@ impl<'module> Interpreter<'module> {
                     })?,
                 ))
             }
+            "zirk_rt_zoned_datetime_to_string" => {
+                let text = CoreZonedDateTime::parse_runtime_value(&text(0)?)
+                    .and_then(CoreZonedDateTime::to_iso_string)
+                    .map_err(|error| ExecutionFault::Runtime {
+                        category: "TemporalError".into(),
+                        message: format!("{error:?}"),
+                    })?;
+                self.allocate_string(text).map(Value::Heap)
+            }
             "zirk_rt_zoned_datetime_abbreviation" => {
                 let value = CoreZonedDateTime::parse_runtime_value(&text(0)?).map_err(|error| {
                     ExecutionFault::Runtime {

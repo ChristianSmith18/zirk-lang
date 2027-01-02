@@ -1076,7 +1076,6 @@ pub unsafe extern "C-unwind" fn zirk_http_server_serve_once(
     let server_limits = crate::http_limits::take();
     let stream = if secure != 0 {
         crate::network_api::take_tls_server_stream_for_http(handle)
-            .map(crate::http_runtime::HttpServerIo::from)
     } else {
         crate::network_api::take_tcp_stream_for_http(handle)
             .map(crate::http_runtime::HttpServerIo::from)
@@ -1457,7 +1456,6 @@ pub unsafe extern "C-unwind" fn zirk_http_server_websocket_serve_once(
         .map_err(|_| 0)?;
         let stream = if secure != 0 {
             crate::network_api::take_tls_server_stream_for_http(stream_handle)
-                .map(crate::http_runtime::HttpServerIo::from)
         } else {
             crate::network_api::take_tcp_stream_for_http(stream_handle)
                 .map(crate::http_runtime::HttpServerIo::from)

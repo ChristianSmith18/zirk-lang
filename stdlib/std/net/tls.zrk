@@ -348,7 +348,7 @@ share class TLSStream implements Resource<TLSResourceError> {
         };
     }
 
-    private static operation_native(
+    private static tls_native(
         op: Int32,
         handle: UInt64,
         text: String,
@@ -368,7 +368,7 @@ share class TLSStream implements Resource<TLSResourceError> {
 
     private static run(op: Int32, handle: UInt64, text: String): Result<String, TLSError> {
         mut data: Array<Byte> = Array(0);
-        return TLSStream.operation_native(op, handle, text, data);
+        return TLSStream.tls_native(op, handle, text, data);
     }
 
     private static done(): Result<Void, TLSError> { return Ok(TLSStream.nothing()); }

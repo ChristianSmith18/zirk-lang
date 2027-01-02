@@ -1371,6 +1371,20 @@ pub unsafe extern "C" fn zirk_rt_zoned_datetime_is_dst(value: *const c_void) -> 
         .unwrap_or_else(|_| crate::failure::zirk_rt_overflow())
 }
 
+/// The text of a zoned value, which `ZonedDateTime.parse` reads back.
+///
+/// # Safety
+/// `value` must be a String handle produced by this runtime.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zirk_rt_zoned_datetime_to_string(value: *const c_void) -> *mut c_void {
+    let value = CoreZonedDateTime::parse_runtime_value(unsafe { unit_str(value) })
+        .unwrap_or_else(|_| crate::failure::zirk_rt_overflow());
+    let text = value
+        .to_iso_string()
+        .unwrap_or_else(|_| crate::failure::zirk_rt_overflow());
+    alloc_owned(&text)
+}
+
 /// Returns the zone abbreviation at the value's instant.
 ///
 /// # Safety

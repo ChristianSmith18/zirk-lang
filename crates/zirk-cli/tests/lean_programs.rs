@@ -218,3 +218,42 @@ fn a_package_carries_only_what_its_functions_reach() {
     let program = program(&workspace.0.join("app"), "app");
     assert_eq!(output_of(&program), "inner Ada\n3\n");
 }
+
+/// The engine of `std.http` has the client, the server, TLS and cookies, and a
+/// server needs only one of them.
+#[test]
+fn a_server_without_a_certificate_does_not_carry_encryption() {
+    let workspace = Workspace::new("server");
+    workspace.write(
+        "main.zrk",
+        r#"import { HTTPMethod, HTTPRequest, HTTPResponse, HTTPRouteParameters, HTTPRouter, HTTPServer } from std.http;
+import { stdout } from std.io;
+
+fn answer(request: HTTPRequest, params: HTTPRouteParameters): HTTPResponse {
+    return HTTPResponse.from_json_text(200, "true");
+}
+
+fn main(): Void {
+    inmut router = HTTPRouter();
+    _ = router.route(HTTPMethod.Get, "/", answer);
+    match HTTPServer.bind("tcp://127.0.0.1:0") {
+        Error(error) => stdout.println(error);
+        Ok(listener) => {
+            match router.serve_forever(listener) {
+                Ok(count) => stdout.println(count);
+                Error(error) => stdout.println(error);
+            }
+        }
+    }
+}
+
+main();
+"#,
+    );
+    workspace.zirk(".", &["build", "--release", "main.zrk"]);
+    let bytes = std::fs::read(program(&workspace.0, "main")).unwrap();
+    // Texts of the handshake and of the engine of regular expressions.
+    for text in ["server CertificateVerify", "regex parse error"] {
+        assert!(!holds(&bytes, text), "{text}");
+    }
+}

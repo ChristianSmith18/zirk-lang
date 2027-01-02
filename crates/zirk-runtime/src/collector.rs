@@ -784,9 +784,17 @@ const MAX_EXTRA_HEADROOM: usize = 64 << 20;
 /// newly allocated bytes, and never below the configured minimum. A small heap,
 /// which collects often for little memory, gets up to as much again, but never
 /// more than [`MAX_EXTRA_HEADROOM`].
-fn next_threshold(minimum: usize, live: usize) -> usize {
+///
+/// Where the `memory` is known, such as in a container, a heap does not plan to
+/// pass a quarter of it while what it keeps leaves a quarter more to allocate: the
+/// rest is for what is outside the heap.
+fn next_threshold(minimum: usize, live: usize, memory: Option<usize>) -> usize {
     let doubled = live.saturating_mul(2);
-    minimum.max(doubled.saturating_add(doubled.min(MAX_EXTRA_HEADROOM)))
+    let planned = doubled.saturating_add(doubled.min(MAX_EXTRA_HEADROOM));
+    let allowed = memory.map_or(usize::MAX, |memory| {
+        (memory / 4).max(live.saturating_add(live / 4))
+    });
+    minimum.max(planned.min(allowed))
 }
 
 /// The floor of the threshold while `mutators` other threads allocate too. Each
@@ -1889,7 +1897,8 @@ fn collect_with(walk_mutator_chains: bool) {
         heap.live_bytes = sweep(&mut heap.space);
         if !heap.fixed_threshold {
             let minimum = minimum_for(heap.min_threshold, stw::participant_count());
-            heap.threshold = next_threshold(minimum, heap.live_bytes);
+            heap.threshold =
+                next_threshold(minimum, heap.live_bytes, crate::machine_memory::bytes());
         }
         heap.space
             .release_empty(cached_blocks(heap.threshold, heap.live_bytes));
@@ -3583,8 +3592,15 @@ mod tests {
         assert_eq!(with_heap(|heap| heap.threshold), 4 * live);
         // A large one gets no more than the cap, whatever its size.
         let large = 1 << 30;
-        assert_eq!(next_threshold(16, large), 2 * large + MAX_EXTRA_HEADROOM);
-        assert_eq!(next_threshold(16, usize::MAX), usize::MAX);
+        assert_eq!(
+            next_threshold(16, large, None),
+            2 * large + MAX_EXTRA_HEADROOM
+        );
+        assert_eq!(next_threshold(16, usize::MAX, None), usize::MAX);
+        // In a container it stays under a quarter of the memory, while it can.
+        assert_eq!(next_threshold(16, 1000, Some(100_000)), 4000);
+        assert_eq!(next_threshold(16, 10_000, Some(100_000)), 25_000);
+        assert_eq!(next_threshold(16, 60_000, Some(100_000)), 75_000);
 
         // Once nothing survives, the threshold returns to the minimum.
         zirk_rt_pop_frame();
