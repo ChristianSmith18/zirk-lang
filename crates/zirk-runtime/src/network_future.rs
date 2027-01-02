@@ -437,8 +437,9 @@ pub(crate) fn processors() -> usize {
 const PROCESSORS_FOR_TWO: usize = 4;
 
 /// The most reactors that answer by themselves. More than this take the time of
-/// each other without answering more.
-const MOST_ANSWERING: usize = 9;
+/// each other: with 18 processors, 7 and 9 answered fewer short requests than 5,
+/// and took more processor time for each one.
+const MOST_ANSWERING: usize = 5;
 /// Those and the first one.
 const REACTORS: usize = MOST_ANSWERING + 1;
 
