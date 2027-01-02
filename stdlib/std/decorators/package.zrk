@@ -1,0 +1,298 @@
+package std.decorators;
+
+// What a decorator needs to write code: the code itself, and what the program
+// declares. All of it is used while the program is compiled.
+
+// Code that a decorator writes. A block gives one, and `$(value)` puts a value
+// in it:
+//
+//     code { return $(name) + 1; }
+//
+// A text, a number or a `Boolean` goes as a literal, so nothing that a program
+// writes in a decorator can become code. A `Code` goes as it is, and a list of
+// them one after the other.
+//
+// A name in a block is the one that the file of the block has, whatever other
+// code it ends up with.
+share class Code {
+    // The file whose names the texts use, or what this is when it is negative.
+    private inmut file: Int32;
+    private inmut texts: List<String>;
+    private inmut parts: List<Code>;
+
+    private construct(file: Int32, texts: List<String>, parts: List<Code>) {
+        this.file = file;
+        this.texts = texts;
+        this.parts = parts;
+    }
+
+    // What a `code { .. }` block is.
+    static __zirk_code_written(file: Int32, texts: List<String>, parts: List<Code>): Code {
+        return Code(file, texts, parts);
+    }
+
+    static of(value: Code | String | Int64 | Boolean | List<Code>): Code {
+        if value is Code { return value; }
+        if value is String { return Code(-1, List<String>(value), List<Code>()); }
+        if value is Int64 { return Code(-2, List<String>("{value}"), List<Code>()); }
+        if value is Boolean { return Code(-2, List<String>("{value}"), List<Code>()); }
+        return Code(-3, List<String>(), value);
+    }
+
+    // The parts with commas between them, as arguments are written.
+    static list(parts: List<Code>): Code {
+        return Code(-4, List<String>(), parts);
+    }
+
+    // A name, such as the one of a field.
+    static name(text: String): Code {
+        return Code(-5, List<String>(text), List<Code>());
+    }
+
+    // Nothing.
+    static empty(): Code {
+        return Code(-3, List<String>(), List<Code>());
+    }
+}
+
+// Wherever something has an `id`, two of them are the same declaration when
+// their `id` is the same, and only then.
+
+share class ParameterInfo {
+    construct(
+        inmut id: String,
+        inmut name: String,
+        inmut type_code: Code,
+        inmut type_name: String,
+        // The `id` of the class, contract or enum of its type, or empty for others.
+        inmut type_id: String,
+        // The types between `<` and `>`, such as the one of the items of a list.
+        inmut type_arguments: List<TypeInfo>,
+        inmut position: Int32,
+        // It can receive `null`.
+        inmut is_nullable: Boolean,
+        // A call can leave it out.
+        inmut is_optional: Boolean,
+        inmut is_variadic: Boolean,
+        // The value that it has when a call leaves it out, if it declares one.
+        inmut default_value: Code?,
+    ) { }
+}
+
+// A type that a declaration names, such as an error that a function declares.
+share class TypeInfo {
+    construct(
+        // The `id` of its class, contract or enum, or empty for one of the
+        // language.
+        inmut id: String,
+        inmut name: String,
+        inmut reference: Code,
+        // The types between `<` and `>`.
+        inmut arguments: List<TypeInfo>,
+    ) { }
+}
+
+// A function, a method or a constructor.
+share class CallableInfo {
+    construct(
+        inmut id: String,
+        // `construct` for a constructor.
+        inmut name: String,
+        // What names it in the code that a decorator writes: a function even if
+        // its file does not import it, a method after an object and a dot, and
+        // for a constructor its class.
+        inmut reference: Code,
+        inmut parameters: List<ParameterInfo>,
+        // `Void` when it returns nothing.
+        inmut return_code: Code,
+        inmut return_name: String,
+        // The `id` of the class, contract or enum that it returns, or empty.
+        inmut return_id: String,
+        inmut return_arguments: List<TypeInfo>,
+        inmut errors: List<TypeInfo>,
+        inmut is_static: Boolean,
+        inmut is_private: Boolean,
+        inmut is_abstract: Boolean,
+        inmut is_generic: Boolean,
+        // What names, in the same way as `reference`, a function that receives
+        // the same and only checks the rules of its parameters, such as
+        // `@Min(1)`: it throws the `ParameterError` that the call would throw.
+        // `null` when no parameter has rules.
+        inmut rules: Code?,
+    ) { }
+}
+
+share class FieldInfo {
+    construct(
+        inmut id: String,
+        inmut name: String,
+        inmut type_code: Code,
+        inmut type_name: String,
+        inmut type_id: String,
+        inmut type_arguments: List<TypeInfo>,
+        inmut is_nullable: Boolean,
+        inmut is_static: Boolean,
+        inmut is_private: Boolean,
+        inmut can_change: Boolean,
+        inmut has_default: Boolean,
+        // What a document, such as one of JSON, has of it.
+        inmut document: DocumentField,
+    ) { }
+}
+
+// How a field is in a document: the decorators of `std.data::transform` can
+// change it.
+share class DocumentField {
+    construct(inmut name: String, inmut is_read: Boolean, inmut is_written: Boolean) { }
+}
+
+// A method whose result is written in a document, with its name there.
+share class DocumentMethod {
+    construct(inmut name: String, inmut method: String) { }
+}
+
+// An enum of the program.
+share class EnumInfo {
+    construct(
+        inmut id: String,
+        inmut name: String,
+        inmut package_name: String,
+        inmut reference: Code,
+        // The names of its cases, in order.
+        inmut cases: List<String>,
+        // A case has values of its own, such as `Loading(progress: Float64)`.
+        inmut has_values: Boolean,
+    ) { }
+}
+
+share class ContractInfo {
+    construct(
+        // Empty for one of the language itself, such as `Resource`.
+        inmut id: String,
+        inmut name: String,
+        inmut package_name: String,
+        // The types between `<` and `>`, as the class or the contract that
+        // declares it names them.
+        inmut arguments: List<TypeInfo>,
+        // What it asks for. The ones with a body, which are not abstract, are
+        // given to the classes that do not write them.
+        inmut methods: List<CallableInfo>,
+    ) { }
+}
+
+share class ClassInfo {
+    construct(
+        inmut id: String,
+        inmut name: String,
+        inmut package_name: String,
+        // What names the class in the code that a decorator writes, even if its
+        // file does not import it.
+        inmut reference: Code,
+        // The `id` of the class it extends, or empty.
+        inmut parent_id: String,
+        // Every contract that it implements, also through the class it extends
+        // or through another contract.
+        inmut contracts: List<ContractInfo>,
+        inmut constructors: List<CallableInfo>,
+        inmut fields: List<FieldInfo>,
+        inmut methods: List<CallableInfo>,
+        inmut is_abstract: Boolean,
+        inmut is_generic: Boolean,
+        // It has only public fields, and no constructor or one that only
+        // declares them, so the language can read and write it in a document.
+        inmut is_data: Boolean,
+        // A document with a field that the class does not have is refused.
+        inmut is_strict: Boolean,
+        inmut document_methods: List<DocumentMethod>,
+    ) { }
+}
+
+// What a decorator is on.
+share class Target {
+    construct(
+        inmut id: String,
+        // `class`, `attribute`, `function`, `method` or `parameter`.
+        inmut kind: String,
+        inmut name: String,
+        inmut package_name: String,
+        // The class it is, or the one that has it. Empty for a function.
+        inmut class_id: String,
+        inmut class_reference: Code,
+        // The function, method or constructor it is, or the one that has it.
+        inmut callable_id: String,
+        // What names a function or a class in the code that a decorator writes.
+        inmut reference: Code,
+        inmut callable: CallableInfo?,
+        inmut field: FieldInfo?,
+        inmut parameter: ParameterInfo?,
+    ) { }
+}
+
+// A value that a decorator left with `target.attach(value)`.
+share class Attached<T> {
+    construct(
+        // The place of the decorator, for `program.error`.
+        inmut id: String,
+        inmut value: T,
+        inmut target: Target,
+    ) { }
+}
+
+share class WrittenBody {
+    construct(inmut function: String, inmut body: Code) { }
+}
+
+share class WrittenError {
+    construct(inmut id: String, inmut message: String, inmut cause: String, inmut help: String) { }
+}
+
+// What the `program` block of a decorator receives. Besides the methods here,
+// and only in the block itself, it has:
+//
+// - `program.attached<T>()`: a list of the values of the class `T` that any
+//   decorator attached, in the order of the source.
+// - `program.classes()`: a list of `ClassInfo` with the classes of the program
+//   and of its packages.
+// - `program.enums()`: a list of `EnumInfo` with their enums.
+share class Program {
+    private inmut declarations: List<Code>;
+    private inmut bodies: List<WrittenBody>;
+    private inmut errors: List<WrittenError>;
+    private mut names: Int32;
+    // What the project says in its manifest. Without a project, the name is empty.
+    inmut project_name: String;
+    inmut project_version: String;
+
+    construct(project_name: String = "", project_version: String = "") {
+        this.declarations = List<Code>();
+        this.bodies = List<WrittenBody>();
+        this.errors = List<WrittenError>();
+        this.names = 0;
+        this.project_name = project_name;
+        this.project_version = project_version;
+    }
+
+    // Adds functions, classes or any other declaration.
+    add(declarations: Code): Void {
+        this.declarations.add(declarations);
+    }
+
+    // Writes the body of a function of the package of the decorator. The rest
+    // of the package calls it as any other, and its own body is the one it has
+    // when nothing writes it.
+    write_body(function: String, body: Code): Void {
+        this.bodies.add(WrittenBody(function, body));
+    }
+
+    // A name that nothing else in the program has, to declare something.
+    new_name(text: String): Code {
+        this.names += 1;
+        return Code.name("__zirk_internal_decorator_name_{this.names}_{text}");
+    }
+
+    // Reports an error in the program. `at` is the `id` of something attached,
+    // for the place of its decorator, or of any declaration.
+    error(at: String, message: String, cause: String = "", help: String = ""): Void {
+        this.errors.add(WrittenError(at, message, cause, help));
+    }
+}

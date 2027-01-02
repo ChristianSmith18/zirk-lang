@@ -67,14 +67,11 @@ impl Span {
 
     /// A span covering from the start of this one to the end of the other.
     ///
-    /// Both must belong to the same file: a range spanning two files names no
-    /// text, and making that impossible to write is half the point of carrying
-    /// the file at all (ADR-010).
+    /// The result is in the file of this one. Both belong to it, except in the
+    /// code that a decorator writes: its parts use the names of several files,
+    /// and each of those is then a [`SourceFile::reading_as`] of one text, in
+    /// which the positions of all of them mean the same.
     pub fn to(self, other: Span) -> Span {
-        debug_assert_eq!(
-            self.file, other.file,
-            "spans from different files cannot be combined"
-        );
         Span::in_file(
             self.file,
             self.start.min(other.start),
@@ -104,11 +101,14 @@ pub struct SourceFile {
     /// can build spans for it without threading a second parameter alongside.
     id: FileId,
     name: String,
-    text: String,
+    text: std::sync::Arc<str>,
     /// Byte offset where each line starts. Always begins with 0.
-    line_starts: Vec<u32>,
+    line_starts: std::sync::Arc<[u32]>,
     identity: Option<SourceIdentity>,
     generated_for: Option<FileId>,
+    /// The package that answers for what the code does, when it is not the
+    /// one whose names it has.
+    written_by: Option<String>,
     edited: Option<Edited>,
 }
 
@@ -212,11 +212,26 @@ impl SourceFile {
             // says otherwise, which keeps single-file use unchanged.
             id: FileId::ENTRY,
             name: name.into(),
-            line_starts: line_starts(&text),
-            text,
+            line_starts: line_starts(&text).into(),
+            text: text.into(),
             identity: None,
             generated_for: None,
+            written_by: None,
             edited: None,
+        }
+    }
+
+    /// The same text, whose code `writer` wrote, with the names that `owner`
+    /// has. It shares the text, so it costs almost nothing.
+    ///
+    /// The names are all that it takes from `owner`: what the code does is done
+    /// by the package of `writer`, which is the one that needs the permissions.
+    pub fn reading_as(&self, owner: &SourceFile, writer: &SourceFile) -> Self {
+        Self {
+            identity: owner.identity.clone(),
+            generated_for: Some(owner.id),
+            written_by: Some(writer.authority().unwrap_or("local").to_owned()),
+            ..self.clone()
         }
     }
 
@@ -275,7 +290,7 @@ impl SourceFile {
             }
         }
         Some(Self {
-            text,
+            text: text.into(),
             edited: Some(Edited {
                 line_starts: line_starts(now),
                 text: now.to_owned(),
@@ -288,7 +303,7 @@ impl SourceFile {
     /// What the file contains, which is not [`text`](Self::text) once it was
     /// [`edited`](Self::edited).
     pub fn written(&self) -> &str {
-        self.edited.as_ref().map_or(&self.text, |e| &e.text)
+        self.edited.as_ref().map_or(&*self.text, |e| &*e.text)
     }
 
     /// The position in [`written`](Self::written) of one in
@@ -361,6 +376,25 @@ impl SourceFile {
 
     pub fn set_identity(&mut self, identity: SourceIdentity) {
         self.identity = Some(identity);
+    }
+
+    /// Whether a decorator wrote this.
+    pub fn is_written(&self) -> bool {
+        self.written_by.is_some()
+    }
+
+    /// Whether a decorator wrote both at once, as parts of one code.
+    pub fn is_written_with(&self, other: &SourceFile) -> bool {
+        self.written_by.is_some()
+            && other.written_by.is_some()
+            && std::sync::Arc::ptr_eq(&self.text, &other.text)
+    }
+
+    /// The package that answers for what this code does: the one that asks for
+    /// its permissions. `None` for a file that is in no package.
+    pub fn authority(&self) -> Option<&str> {
+        let own = || self.identity.as_ref().map(|identity| &*identity.package);
+        self.written_by.as_deref().or_else(own)
     }
 
     pub fn identity(&self) -> Option<&SourceIdentity> {
@@ -681,6 +715,8 @@ pub struct SourceMap {
     /// The manifest name of the project being built, whose own files are
     /// identified as `local`. Absent for a file outside any project.
     pub project_name: Option<String>,
+    /// The version that its manifest gives it.
+    pub project_version: String,
     /// The imports that name what the imported file does not offer. Only the
     /// loader knows which file an import reads.
     pub refused_imports: Vec<RefusedImport>,

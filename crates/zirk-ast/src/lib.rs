@@ -602,6 +602,17 @@ pub struct DecoratorDecl {
     /// The contracts named by `implements`: the families of the decorator.
     pub families: Vec<TypeRef>,
     pub targets: Vec<DecoratorTargetBlock>,
+    /// What runs once, after every decorator, with what they attached.
+    #[serde(default)]
+    pub program: Option<DecoratorProgramBlock>,
+    pub span: Span,
+}
+
+/// `program(binding) { .. }` inside a decorator declaration.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct DecoratorProgramBlock {
+    pub binding: Ident,
+    pub body: Block,
     pub span: Span,
 }
 
@@ -711,6 +722,7 @@ mod decorator_ast_tests {
             dependencies: vec![dependency],
             families: Vec::new(),
             targets,
+            program: None,
             span: Span::new(98, 130),
         };
         let declaration_copy = declaration.clone();

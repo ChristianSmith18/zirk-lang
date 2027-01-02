@@ -33,6 +33,88 @@ pub enum CompileTimeInput {
         field_types: Vec<(String, String)>,
         fields: Vec<(String, CompileTimeInput)>,
     },
+    /// A case of an enum, by its position, with what it carries.
+    Variant {
+        index: u32,
+        fields: Vec<CompileTimeInput>,
+    },
+}
+
+impl CompileTimeInput {
+    /// The same value without the numbers that a module gave to its classes,
+    /// to tell whether two values of different modules are the same.
+    pub fn without_module(&self) -> Self {
+        let all = |values: &[Self]| values.iter().map(Self::without_module).collect();
+        match self {
+            Self::Sequence(values) => Self::Sequence(all(values)),
+            Self::Record(values) => Self::Record(all(values)),
+            Self::Variant { index, fields } => Self::Variant {
+                index: *index,
+                fields: all(fields),
+            },
+            Self::TypedRecord {
+                identity,
+                type_name,
+                field_types,
+                fields,
+            } => Self::TypedRecord {
+                identity: match identity {
+                    CompileTimeRecordIdentity::Object(_) => CompileTimeRecordIdentity::Object(0),
+                    CompileTimeRecordIdentity::Value(_) => CompileTimeRecordIdentity::Value(0),
+                },
+                type_name: type_name.clone(),
+                field_types: field_types.clone(),
+                fields: (fields.iter())
+                    .map(|(name, value)| (name.clone(), value.without_module()))
+                    .collect(),
+            },
+            Self::Value(_) | Self::String(_) => self.clone(),
+        }
+    }
+
+    /// The same value for another module that has its classes, which knows
+    /// them by other numbers. `None` when a class is not there.
+    pub fn for_module(self, module: &Module) -> Option<Self> {
+        let all = |values: Vec<Self>| {
+            values
+                .into_iter()
+                .map(|value| value.for_module(module))
+                .collect::<Option<Vec<_>>>()
+        };
+        Some(match self {
+            Self::Sequence(values) => Self::Sequence(all(values)?),
+            Self::Record(values) => Self::Record(all(values)?),
+            Self::Variant { index, fields } => Self::Variant {
+                index,
+                fields: all(fields)?,
+            },
+            Self::TypedRecord {
+                identity,
+                type_name,
+                field_types,
+                fields,
+            } => {
+                let identity = match identity {
+                    CompileTimeRecordIdentity::Object(_) => CompileTimeRecordIdentity::Object(
+                        (module.objects.iter()).position(|layout| layout.name == type_name)? as u32,
+                    ),
+                    CompileTimeRecordIdentity::Value(_) => CompileTimeRecordIdentity::Value(
+                        (module.values.iter()).position(|layout| layout.name == type_name)? as u32,
+                    ),
+                };
+                Self::TypedRecord {
+                    identity,
+                    type_name,
+                    field_types,
+                    fields: fields
+                        .into_iter()
+                        .map(|(name, value)| Some((name, value.for_module(module)?)))
+                        .collect::<Option<_>>()?,
+                }
+            }
+            value @ (Self::Value(_) | Self::String(_)) => value,
+        })
+    }
 }
 
 /// Returns a stable source-style spelling for the IR types used in detached
@@ -96,6 +178,17 @@ pub struct CompileTimeExecution {
     pub intrinsics: Vec<CompileTimeIntrinsicEvent>,
 }
 
+impl CompileTimeExecution {
+    /// What an execution did another time, without repeating it.
+    pub fn kept(intrinsics: Vec<CompileTimeIntrinsicEvent>) -> Self {
+        Self {
+            result: ExecutionResult::Completed { value: None },
+            detached_result: None,
+            intrinsics,
+        }
+    }
+}
+
 pub(super) fn compile_time_intrinsic_operation(name: &str) -> Option<&str> {
     let operation = name.strip_prefix("$zirk.decorator.intrinsic.")?;
     let (operation, suffix) = operation.rsplit_once('.')?;
@@ -107,6 +200,7 @@ pub(super) fn compile_time_intrinsic_operation(name: &str) -> Option<&str> {
         "target.error"
             | "target.warning"
             | "target.note"
+            | "target.attach"
             | "builder.add_member"
             | "builder.add_method"
             | "builder.add_contract"
@@ -410,6 +504,29 @@ fn static_callable_targets_for_function(function: &zirk_ir::Function) -> StaticC
 pub fn preflight_compile_time(module: &Module, entry: &str) -> Result<(), Vec<CapabilityFailure>> {
     let (reachable, failures) = reach(module, &Callees::of(module), entry)?;
     verified(module, &reachable, failures)
+}
+
+/// Takes out the bodies of the functions that `entry` cannot run. They keep
+/// their signatures, which other functions and the tables of methods name.
+///
+/// A module with something that compile-time code does not have stays whole, so
+/// that what runs it says so.
+pub fn keep_only_reachable_bodies(module: &mut Module, entry: &str) {
+    let reachable = match reach(module, &Callees::of(module), entry) {
+        Ok((reachable, failures)) if failures.is_empty() => reachable,
+        _ => return,
+    };
+    for function in &mut module.functions {
+        if reachable.contains(&function.name) {
+            continue;
+        }
+        let mut entry = zirk_ir::Block::new(function.entry);
+        entry.terminator = Some(zirk_ir::Terminator::Unreachable);
+        function.blocks = vec![entry];
+        let parameters = function.params.iter().map(|slot| slot.0 as usize + 1);
+        function.slots.truncate(parameters.max().unwrap_or(0));
+        function.gc_roots.clear();
+    }
 }
 
 /// What the calls of a module can reach, which is the same for every entry.
@@ -925,7 +1042,8 @@ impl CompileTimeExecutor {
                 &mut DeniedHost { cancellation },
             )
         })();
-        let detached_result = detach_compile_time_result(&interpreter, &result);
+        let detached_result =
+            detach_compile_time_result(&interpreter, &result, self.limits.allocations_bytes);
         let used_fuel = interpreter.executed_steps;
         let used_allocations = interpreter.heap.used_bytes();
         let used_builder_operations = interpreter.compile_time_builder_operations;
@@ -959,6 +1077,7 @@ impl CompileTimeExecutor {
 fn detach_compile_time_result(
     interpreter: &Interpreter<'_>,
     result: &ExecutionResult,
+    limit: usize,
 ) -> Option<CompileTimeInput> {
     let ExecutionResult::Completed { value: Some(value) } = result else {
         return None;
@@ -968,12 +1087,93 @@ fn detach_compile_time_result(
             HeapEntry::String(value) | HeapEntry::Char(value) => {
                 Some(CompileTimeInput::String(value.clone()))
             }
+            HeapEntry::Object { fields, .. } => {
+                detach_all(interpreter, fields, limit).map(CompileTimeInput::Record)
+            }
+            HeapEntry::List(values) => {
+                detach_all(interpreter, values, limit).map(CompileTimeInput::Sequence)
+            }
             _ => None,
         },
         Value::Nullable(Some(value)) => detach_compile_time_scalar(value),
         value => detach_compile_time_scalar(value),
     }
 }
+
+/// What a copy of a value can still take. Values that share an object are
+/// small, and their copies, which do not, can be as large as one wants.
+pub(crate) struct ValueCopy {
+    left: usize,
+    /// Whether the case of an enum is part of its value.
+    pub(crate) with_cases: bool,
+}
+
+impl ValueCopy {
+    pub(crate) fn new(limit: usize, with_cases: bool) -> Self {
+        Self {
+            left: limit,
+            with_cases,
+        }
+    }
+
+    /// Counts one more value. `None` when it does not fit.
+    pub(crate) fn take(&mut self, value: &Value, heap: &crate::Heap) -> Option<()> {
+        let text = match value {
+            Value::Heap(id) => match heap.get(*id) {
+                Some(HeapEntry::String(text) | HeapEntry::Char(text)) => text.len(),
+                _ => 0,
+            },
+            _ => 0,
+        };
+        let size = std::mem::size_of::<CompileTimeInput>() + text;
+        self.left = self.left.checked_sub(size)?;
+        Some(())
+    }
+}
+
+/// Detaches what an object or a list holds. An object can hold itself, which
+/// has no detached form.
+fn detach_all(
+    interpreter: &Interpreter<'_>,
+    values: &[Value],
+    limit: usize,
+) -> Option<Vec<CompileTimeInput>> {
+    fn detach(
+        interpreter: &Interpreter<'_>,
+        value: &Value,
+        depth: usize,
+        copy: &mut ValueCopy,
+    ) -> Option<CompileTimeInput> {
+        let depth = depth.checked_sub(1)?;
+        copy.take(value, &interpreter.heap)?;
+        let mut all = |values: &[Value]| {
+            values
+                .iter()
+                .map(|value| detach(interpreter, value, depth, copy))
+                .collect::<Option<Vec<_>>>()
+        };
+        match value {
+            Value::Heap(id) => match interpreter.heap.get(*id)? {
+                HeapEntry::String(value) | HeapEntry::Char(value) => {
+                    Some(CompileTimeInput::String(value.clone()))
+                }
+                HeapEntry::Object { fields, .. } => all(fields).map(CompileTimeInput::Record),
+                HeapEntry::List(values) => all(values).map(CompileTimeInput::Sequence),
+                _ => None,
+            },
+            Value::Nullable(Some(value)) => detach(interpreter, value, depth, copy),
+            value => detach_compile_time_scalar(value),
+        }
+    }
+    let mut copy = ValueCopy::new(limit, false);
+    values
+        .iter()
+        .map(|value| detach(interpreter, value, DETACHED_DEPTH, &mut copy))
+        .collect()
+}
+
+/// How deep the objects of a result can be one inside another.
+const DETACHED_DEPTH: usize = 200;
 
 fn detach_compile_time_scalar(value: &Value) -> Option<CompileTimeInput> {
     match value {
@@ -998,6 +1198,54 @@ fn materialize_input(
     match input {
         CompileTimeInput::Value(value) if compile_time_value_matches(value, expected) => {
             Ok(value.clone())
+        }
+        input if matches!(expected, zirk_ir::IrType::Nullable(_)) => {
+            let zirk_ir::IrType::Nullable(inner) = expected else {
+                unreachable!("the guard checked it");
+            };
+            materialize_input(input, inner.inner(), module, interpreter, limits, span)
+                .map(|value| Value::Nullable(Some(Box::new(value))))
+        }
+        CompileTimeInput::Variant { index, fields } => {
+            let zirk_ir::IrType::Enum(layout_id) = expected else {
+                return Err(ExecutionResult::InternalFailure(crate::InternalFailure {
+                    message: format!("compile-time enum does not match isolated type {expected:?}"),
+                    span: Some(span),
+                }));
+            };
+            let Some((layout, owned)) = module.enums.get(layout_id as usize).and_then(|layout| {
+                let owned = layout.variants.get(*index as usize)?;
+                (owned.len() == fields.len()).then_some((layout, owned))
+            }) else {
+                return Err(ExecutionResult::InternalFailure(crate::InternalFailure {
+                    message: "compile-time enum has no such case".into(),
+                    span: Some(span),
+                }));
+            };
+            let mut values = Vec::with_capacity(fields.len());
+            for (field, &place) in fields.iter().zip(owned) {
+                let ty = layout.fields[place as usize].ty;
+                values.push(materialize_input(
+                    field,
+                    ty,
+                    module,
+                    interpreter,
+                    limits,
+                    span,
+                )?);
+            }
+            let bytes = std::mem::size_of::<HeapEntry>() + std::mem::size_of_val(&values[..]);
+            ensure_input_allocation_fits(interpreter, bytes, limits)?;
+            let entry = HeapEntry::Enum {
+                layout: layout_id,
+                variant: *index,
+                fields: values,
+            };
+            let id = interpreter
+                .heap
+                .allocate(entry, bytes, limits)
+                .map_err(ExecutionResult::LimitFailure)?;
+            Ok(Value::Heap(id))
         }
         CompileTimeInput::String(value) if expected == zirk_ir::IrType::String => {
             let bytes = value

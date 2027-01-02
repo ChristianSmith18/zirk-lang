@@ -39,6 +39,7 @@ pub mod lint;
 mod manifest_edit;
 mod manifest_parser;
 pub mod modules;
+mod own_files;
 pub mod packages;
 mod portable_decorators;
 #[path = "../../zirk-runtime/src/private_storage.rs"]

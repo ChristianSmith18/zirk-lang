@@ -3,22 +3,23 @@
 //! Each body has to be checked with the whole program, so doing it once per
 //! application made the time to compile grow with the number of decorators.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use zirk_ast::{ClassDecl, FnDecl, Program};
 use zirk_diagnostics::{DiagnosticSink, SourceMap, Span};
-use zirk_interpreter::{CompileTimeBudget, CompileTimeLimits};
+use zirk_interpreter::{CompileTimeBudget, CompileTimeIntrinsicEvent, CompileTimeLimits};
 use zirk_sema::{
     CheckedProgram, DecoratorApplicationGroup, ResolvedDecoratorApplication,
-    check_for_decorator_expansion, check_for_decorator_expansion_with_globals_cancellable,
+    check_to_run_at_compile_time,
 };
 
+use crate::cache::{DecoratorExpansionCache, slot_from_parts};
 use crate::{
-    PreparedCompileTimeCallable, SynthesizedCallable, decorator_execution_phases,
-    decorator_target_metadata_input, erase_program_decorators, phase_reports,
-    prepare_compile_time_callables, synthesize_decorator_callable,
+    PreparedCompileTimeCallable, SynthesizedCallable, decorator_cache_slot,
+    decorator_execution_phases, decorator_target_metadata_input, erase_program_decorators,
+    phase_reports, prepare_compile_time_callables, synthesize_decorator_callable,
 };
 
 /// The target, the application when it runs alone, the decorator and the phase.
@@ -41,50 +42,153 @@ struct Request<'a> {
     key: Key,
     /// The application its metadata describes: the first one of a group.
     application: &'a ResolvedDecoratorApplication,
+    /// All those that it receives.
+    applications: &'a [ResolvedDecoratorApplication],
     callable: SynthesizedCallable,
 }
 
 /// The callables of a round. One that is missing has to be prepared alone,
 /// which is also what reports why it is not valid.
 #[derive(Default)]
-pub(crate) struct PreparedTogether(HashMap<Key, PreparedCompileTimeCallable>);
+pub(crate) struct PreparedTogether {
+    callables: HashMap<Key, PreparedCompileTimeCallable>,
+    known: HashMap<Key, Vec<CompileTimeIntrinsicEvent>>,
+    slots: HashMap<Key, String>,
+    /// The key of what each one does, for the cache to know it another time.
+    keys: HashMap<Key, String>,
+    /// Under that key, the one that its result has in the cache. Those of the
+    /// last time, and those of this one.
+    before: BTreeMap<String, String>,
+    now: BTreeMap<String, String>,
+}
 
 impl PreparedTogether {
+    /// What the cache has of this one, which was not prepared.
+    pub(crate) fn take_known(
+        &mut self,
+        group: &DecoratorApplicationGroup,
+        application: Option<&ResolvedDecoratorApplication>,
+        phase: &str,
+    ) -> Option<Vec<CompileTimeIntrinsicEvent>> {
+        self.known.remove(&key(group, application, phase))
+    }
+
+    /// Where the cache has the result of this one.
+    pub(crate) fn slot(
+        &self,
+        group: &DecoratorApplicationGroup,
+        application: Option<&ResolvedDecoratorApplication>,
+        phase: &str,
+    ) -> Option<String> {
+        self.slots.get(&key(group, application, phase)).cloned()
+    }
+
+    /// Notes under what key the cache has the result of this one.
+    pub(crate) fn has_result(
+        &mut self,
+        group: &DecoratorApplicationGroup,
+        application: Option<&ResolvedDecoratorApplication>,
+        phase: &str,
+        result: String,
+    ) {
+        if let Some(key) = self.keys.get(&key(group, application, phase)) {
+            self.now.insert(key.clone(), result);
+        }
+    }
+
+    /// Keeps what is known for another time.
+    pub(crate) fn keep(self, cache: &mut DecoratorExpansionCache, round: usize) {
+        if self.now != self.before {
+            cache.keep(&slot(round), KNOWN, &self.now);
+        }
+    }
+
     pub(crate) fn take(
         &mut self,
         group: &DecoratorApplicationGroup,
         application: Option<&ResolvedDecoratorApplication>,
         phase: &str,
     ) -> Option<PreparedCompileTimeCallable> {
-        self.0.remove(&key(group, application, phase))
+        self.callables.remove(&key(group, application, phase))
     }
 }
 
-/// Prepares what a round is going to run. Returns `None` when it is cancelled.
+const KNOWN: &str = "results";
+
+fn slot(round: usize) -> String {
+    format!("known results of round {round}")
+}
+
+/// Prepares what a round is going to run, without what the cache has. Returns
+/// `None` when it is cancelled.
 pub(crate) fn prepare(
     sources: &mut SourceMap,
     program: &Program,
     resolved: &CheckedProgram,
+    globals: &[zirk_sema::ProjectGlobalSpec],
+    cache: Option<(&mut DecoratorExpansionCache, usize)>,
     cancellation: &Option<Arc<AtomicBool>>,
     budget: &CompileTimeBudget,
 ) -> Option<PreparedTogether> {
     let mut waiting = requests(sources, program, resolved);
     let mut prepared = PreparedTogether::default();
-    // One alone gains nothing here.
-    while waiting.len() > 1 {
+    if let Some((cache, round)) = cache {
+        prepared.before = cache.kept(&slot(round), KNOWN).unwrap_or_default();
+        let mut dependencies = crate::needed::Dependencies::new(sources, program, globals);
+        let mut alike = HashMap::<String, usize>::new();
+        waiting.retain(|request| {
+            let Request {
+                key,
+                callable,
+                applications,
+                ..
+            } = request;
+            // Two methods with the same name have each its own.
+            let named = decorator_cache_slot(sources, request.application, &key.3, cache);
+            let index = alike.entry(named.clone()).or_default();
+            let slot = slot_from_parts(&[named, index.to_string()]);
+            *index += 1;
+            prepared.slots.insert(key.clone(), slot.clone());
+            let metadata = decorator_target_metadata_input(sources, program, request.application);
+            let input = format!("{}:{}:{applications:?}:{metadata:?}", callable.entry, key.3);
+            let own = (&callable.classes, &callable.functions);
+            let Some(of_what_it_does) =
+                (dependencies.as_mut()).and_then(|known| known.key_of(&own, &input))
+            else {
+                return true;
+            };
+            let result = prepared.before.get(&of_what_it_does);
+            let known = result
+                .and_then(|result| Some((result.clone(), cache.read(&slot, result, sources)?)));
+            prepared.keys.insert(key.clone(), of_what_it_does.clone());
+            if let Some((result, events)) = known {
+                prepared.now.insert(of_what_it_does, result);
+                prepared.known.insert(key.clone(), events);
+                return false;
+            }
+            true
+        });
+        if !waiting.is_empty() {
+            crate::program_blocks::read_code_early(sources, program, cache);
+        }
+    }
+    while !waiting.is_empty() {
         let mut batch = Batch::default();
         waiting = waiting
             .into_iter()
             .filter_map(|request| batch.add(request))
             .collect();
-        let mut joined = program.clone();
-        erase_program_decorators(&mut joined);
-        joined.classes.append(&mut batch.classes);
-        joined.functions.append(&mut batch.functions);
-        let part = crate::needed::reachable_from(&joined, &batch.roots);
+        let (classes, functions) = (batch.classes.clone(), batch.functions.clone());
+        let part = crate::needed::reachable_from(program, classes, functions);
         let lowered = match lower(sources, &part, cancellation)? {
             Some(lowered) => Some(lowered),
-            None => lower(sources, &joined, cancellation)?,
+            None => {
+                let mut joined = program.clone();
+                erase_program_decorators(&mut joined);
+                joined.classes.append(&mut batch.classes);
+                joined.functions.append(&mut batch.functions);
+                lower(sources, &joined, cancellation)?
+            }
         };
         if let Some((module, checked)) = lowered {
             let callables = prepare_compile_time_callables(
@@ -103,7 +207,7 @@ pub(crate) fn prepare(
                     program,
                     application,
                 ));
-                prepared.0.insert(key, callable);
+                prepared.callables.insert(key, callable);
             }
         }
     }
@@ -119,20 +223,12 @@ fn lower(
     cancellation: &Option<Arc<AtomicBool>>,
 ) -> Option<Option<(Arc<zirk_ir::Module>, CheckedProgram)>> {
     let mut sink = DiagnosticSink::new();
-    let checked = match cancellation {
-        Some(cancellation) => check_for_decorator_expansion_with_globals_cancellable(
-            sources,
-            program,
-            &[],
-            cancellation.clone(),
-            &mut sink,
-        )?,
-        None => check_for_decorator_expansion(sources, program, &mut sink),
-    };
+    let cancellation = cancellation.clone().unwrap_or_default();
+    let checked = check_to_run_at_compile_time(sources, program, &[], cancellation, &mut sink)?;
     if sink.has_errors() {
         return Some(None);
     }
-    let module = Arc::new(zirk_ir::lower(program, &checked));
+    let module = Arc::new(crate::program_blocks::lower_with_code(program, &checked));
     Some(Some((module, checked)))
 }
 
@@ -181,6 +277,11 @@ fn requests<'a>(
                     requests.push(Request {
                         key: key(group, alone, phase),
                         application,
+                        applications: if declaration.repeatable {
+                            &group.applications
+                        } else {
+                            std::slice::from_ref(application)
+                        },
                         callable,
                     });
                 }

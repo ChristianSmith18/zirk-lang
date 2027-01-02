@@ -1,0 +1,22 @@
+import { Injectable, Controller, Get } from "./web";
+import { NotFound, Store } from "./store";
+
+@Injectable
+share class Items {
+    construct(private store: Store) { }
+    find(id: Int64): String throws NotFound {
+        if id > 10 { throw NotFound(); }
+        return this.store.name + " " + id.to_string();
+    }
+}
+
+@Controller("/items")
+share class ItemsController {
+    construct(private items: Items) { }
+    @Get("/:id")
+    show(id: Int64): String throws NotFound { return this.items.find(id); }
+    @Get("/plain")
+    plain(name: String = "no" + "body"): String { return "plain " + name; }
+    @Get("/hello/:name")
+    hello(name: String): String { return "hello " + name; }
+}

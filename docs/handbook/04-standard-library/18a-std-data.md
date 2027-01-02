@@ -224,4 +224,4 @@ method: use `transform.to_json` for that.
 
 ---
 
-**Previous:** [← `std.environment`](18-std-environment.md) · **Next:** [Standard Library Indexes →](19-standard-library-indexes.md)
+**Previous:** [← `std.environment`](18-std-environment.md) · **Next:** [`std.decorators` →](18b-std-decorators.md)

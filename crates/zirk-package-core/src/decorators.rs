@@ -129,10 +129,14 @@ pub fn decode_decorators(
 /// decorators and private code.
 fn validate(decorators: &PortableDecorators) -> Result<(), PackageError> {
     let parse = |text: &str| {
+        // The imports are in the rest of the package, and a `code` block needs
+        // this one.
+        let text = format!("import {{ Code }} from std.decorators;\n{text}");
         let source = SourceFile::new("<package decorators>", text);
         let mut sink = DiagnosticSink::new();
         let tokens = zirk_lexer::tokenize(&source, &mut sink);
-        let program = zirk_parser::parse(&source, &tokens, &mut sink);
+        let mut program = zirk_parser::parse(&source, &tokens, &mut sink);
+        program.imports.remove(0);
         (!sink.has_errors()).then_some(program)
     };
     let refused = |file: &str| {

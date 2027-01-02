@@ -1198,6 +1198,8 @@ impl<'a> Lexer<'a> {
             ']' => RBracket,
             ',' => Comma,
             '#' => Hash,
+            // Only `$(`, which puts a value in a `code` block.
+            '$' if self.peek() == Some('(') => Dollar,
             '@' => At,
             ';' => Semicolon,
             ':' if self.eat(':') => ColonColon,

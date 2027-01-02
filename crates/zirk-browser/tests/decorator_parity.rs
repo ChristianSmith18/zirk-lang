@@ -228,6 +228,38 @@ fn native_and_browser_execution_match_for_each_decorator_target_and_wrapper_form
 }
 
 #[test]
+fn a_program_block_writes_code_in_the_browser() {
+    let source = r#"import { stdout } from std.io;
+import { Code } from std.decorators;
+class Command { construct(inmut name: String) { } }
+fn dec command(name: String) {
+    function(target) { match target.transform { Inspect(context) => { target.attach(Command(name)); } _ => { } } }
+    program(program) {
+        mut cases = List<Code>();
+        for found in program.attached<Command>() {
+            cases.add(code { if name == $(found.value.name) { $(found.target.reference)(); } });
+        }
+        program.write_body("run", code { $(cases) });
+    }
+}
+fn run(name: String): Void { }
+@command("hi")
+fn hi(): Void { stdout.println("hi!"); }
+fn main(): Void { run("hi"); run("other"); }
+main();
+"#;
+    let response = zirk_browser::run(Request {
+        api_version: zirk_browser::API_VERSION,
+        source: source.into(),
+        virtual_name: "main.zrk".into(),
+        limits: None,
+        trace: None,
+        package_graph: None,
+    });
+    assert_eq!(browser_output(&response, "stdout"), "hi!\n", "{response:?}");
+}
+
+#[test]
 fn native_and_browser_generated_code_errors_keep_the_same_primary_location_and_origin() {
     let relative_path = "demo/fixtures/51-atributo-tipo-invalido.zrk";
     let source = std::fs::read_to_string(root().join(relative_path)).expect("read invalid fixture");

@@ -3642,6 +3642,7 @@ dependencies = [
  "cap-fs-ext",
  "cap-std",
  "futures-util",
+ "getrandom 0.2.17",
  "hmac",
  "http",
  "http-body-util",
@@ -3709,9 +3710,11 @@ dependencies = [
 name = "zirk-decorators"
 version = "0.0.0"
 dependencies = [
+ "hmac",
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "sha2 0.11.3",
  "zirk-ast",
  "zirk-diagnostics",
  "zirk-interpreter",

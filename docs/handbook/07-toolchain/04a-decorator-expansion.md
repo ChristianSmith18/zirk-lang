@@ -113,7 +113,9 @@ Writes wait until final semantic validation succeeds; cancelled and failed
 expansions do not publish entries. Entries are written to a temporary file and
 renamed into place. Platforms that cannot replace a destination with rename may
 expose a temporary cache miss during replacement, never partial JSON. Corrupt,
-stale, oversized, and wrong-project entries are misses. Cache hits still pass
+stale, oversized, and wrong-project entries are misses, and so is any entry that
+this user's compiler did not write: each one is authenticated with a secret that
+is never in the project. Cache hits still pass
 through typed builder validation and ordinary semantic checking. Generated
 class fields, contracts, validators, descriptors and static registries return
 through normal semantic validation. Initial cache timings and deterministic

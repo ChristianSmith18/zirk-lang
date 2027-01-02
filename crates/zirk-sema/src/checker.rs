@@ -71,9 +71,7 @@ fn source_packages(sources: &SourceMap) -> BTreeMap<FileId, String> {
     let packages: BTreeMap<FileId, String> = sources
         .files()
         .filter_map(|(id, file)| {
-            let package = file
-                .identity()
-                .map_or(APPLICATION_REQUESTER, |identity| &identity.package);
+            let package = file.authority().unwrap_or(APPLICATION_REQUESTER);
             (!package.starts_with("std.")).then(|| (id, package.to_owned()))
         })
         .collect();
@@ -351,7 +349,7 @@ fn is_given_by_name(class: &ClassDecl) -> bool {
 /// Whether the class is only data, so a codec can build it without asking the
 /// author for anything: public fields, and no constructor or one that only
 /// declares them.
-fn is_data_class(class: &ClassDecl, places: &Places) -> bool {
+pub fn is_data_class(class: &ClassDecl, places: &Places) -> bool {
     let fields_of_constructor = match class.constructors.as_slice() {
         [constructor] => {
             constructor
@@ -3309,6 +3307,18 @@ pub fn check_for_decorator_expansion(
     Checker::new(sources, sink).run(program, true)
 }
 
+/// What tells a class from every other one of the program, whose name is the
+/// one it was written with.
+pub fn class_identity(name: &str, file: &zirk_diagnostics::SourceFile) -> String {
+    match file.identity() {
+        Some(identity) => format!(
+            "{name}|{}|{}",
+            identity.package, identity.canonical_module_path
+        ),
+        None => format!("{name}|local|{}", file.name()),
+    }
+}
+
 /// Decorator-resolution variant of [`check_with_globals`].
 pub fn check_for_decorator_expansion_with_globals(
     sources: &mut SourceMap,
@@ -3335,6 +3345,26 @@ pub fn check_for_decorator_expansion_with_globals_cancellable(
         cancellation.clone(),
     )
     .run(program, true);
+    (!cancellation.load(AtomicOrdering::Relaxed)).then_some(checked)
+}
+
+/// [`check_for_decorator_expansion_with_globals_cancellable`] for the part of
+/// a program that is going to run now: the result has nothing for tools.
+pub fn check_to_run_at_compile_time(
+    sources: &mut SourceMap,
+    program: &Program,
+    globals: &[ProjectGlobalSpec],
+    cancellation: Arc<AtomicBool>,
+    sink: &mut DiagnosticSink,
+) -> Option<CheckedProgram> {
+    let mut checker = Checker::with_project_globals_and_cancellation(
+        sources,
+        sink,
+        globals,
+        cancellation.clone(),
+    );
+    checker.for_tools = false;
+    let checked = checker.run(program, true);
     (!cancellation.load(AtomicOrdering::Relaxed)).then_some(checked)
 }
 
@@ -10430,7 +10460,9 @@ impl<'a> Checker<'a> {
     fn require_visible(&mut self, owner: Span, shared: bool, used: &Ident, what: &str) {
         let generated_owner = self.sources.file(used.span.file).generated_for();
         let used_file = generated_owner.unwrap_or(used.span.file);
-        if owner.file == used_file {
+        if owner.file == used_file
+            || (self.sources.file(owner.file)).is_written_with(self.sources.file(used.span.file))
+        {
             return;
         }
         // Decorator target snapshots are compiler-created, per-application
@@ -17735,9 +17767,9 @@ impl<'a> Checker<'a> {
     fn dependency_package(&self, file: FileId) -> Option<String> {
         self.sources
             .file(file)
-            .identity()
-            .map(|identity| identity.package.clone())
-            .filter(|package| package != APPLICATION_REQUESTER && !package.starts_with("std."))
+            .authority()
+            .filter(|package| *package != APPLICATION_REQUESTER && !package.starts_with("std."))
+            .map(str::to_owned)
     }
 
     /// A native call needs the consent of the package that declared the
@@ -20053,15 +20085,7 @@ impl<'a> Checker<'a> {
         }
         self.record_semantic_reference(ident.span, declared, ReferenceRole::Read);
         let file = self.sources.file(declared.file);
-        let identity = file.identity().map_or_else(
-            || format!("{name}|local|{}", file.name()),
-            |identity| {
-                format!(
-                    "{name}|{}|{}",
-                    identity.package, identity.canonical_module_path
-                )
-            },
-        );
+        let identity = class_identity(&name, file);
         self.class_values.insert(ident.span, identity);
         let id = self.intern_class_ref_type(Type::of(Base::Class(id)));
         Some(Type::of(Base::ClassRef(id)))
@@ -35058,7 +35082,7 @@ impl<'a> Checker<'a> {
                         .file(member.span.file)
                         .identity()
                         .is_some_and(|identity| identity.package.starts_with("std.")))
-                    && matches!(member.name.as_str(), "name" | "package_name") =>
+                    && matches!(member.name.as_str(), "name" | "package_name" | "id") =>
             {
                 return Type::STRING;
             }

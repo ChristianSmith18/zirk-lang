@@ -15,6 +15,11 @@ Entries are written to temporary files and renamed into place; platforms that
 cannot replace an existing file with rename may briefly expose a cache miss,
 never partial JSON. Ordinary semantic validation runs after each cache hit.
 
+What `program` blocks wrote is kept there too. Every entry is authenticated with
+a secret of the user, which is in `~/.local/share/zirk/expansions` and never in
+the project. An entry that came with a project from somewhere else, or that
+something changed, is not used.
+
 Decorator code cannot read environment values, secret stores, files, or other
 host state. The cache key contains only fingerprints of observed compiler
 inputs; project authors must not supply secret material as source-authored
@@ -25,4 +30,4 @@ boundary and consent contract must be specified before exposing it.
 
 ---
 
-**Previous:** [← Generated Diagnostics](08-generated-diagnostics.md) · **Next:** [Toolchain](../07-toolchain/README.md)
+**Previous:** [← Generated Diagnostics](08-generated-diagnostics.md) · **Next:** [Writing Code For The Program](10-writing-code.md)

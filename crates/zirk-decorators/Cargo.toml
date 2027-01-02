@@ -16,7 +16,9 @@ zirk-interpreter = { path = "../zirk-interpreter", default-features = false }
 zirk-runtime-core = { path = "../zirk-runtime-core" }
 serde.workspace = true
 serde_json.workspace = true
+hmac.workspace = true
 sha2.workspace = true
+sha2_of_processor.workspace = true
 
 [dev-dependencies]
 

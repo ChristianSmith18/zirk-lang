@@ -401,6 +401,7 @@ fn load_with_project(
         .collect();
     let mut sources = SourceMap::new();
     sources.project_name = Some(manifest.name.clone());
+    sources.project_version = manifest.version.to_string();
     sources.packages_without_native_call = resolved_package_roots
         .iter()
         .filter(|(_, entry)| !requires_native_call(entry))
@@ -1284,7 +1285,7 @@ mod tests {
         let fs_source = bundled::source("fs/fs.zrk").expect("bundled std.fs source");
         assert!(path_source.contains("share class Path"));
         assert!(fs_source.contains("share class File implements Resource<FileResourceError>"));
-        assert_eq!(bundled::packages().count(), 16);
+        assert_eq!(bundled::packages().count(), 17);
         assert!(zirk_sema::stdlib::standard_module("std.collections").is_some());
         assert!(zirk_sema::stdlib::standard_module("std.path::path").is_some());
         assert!(zirk_sema::stdlib::standard_module("std.fs::fs").is_some());

@@ -819,11 +819,13 @@ fn portable_framework_value(
             .map(portable_framework_value)
             .collect::<Result<Vec<_>, _>>()
             .map(PortableFrameworkValue::Sequence),
-        CompileTimeInput::Record(values) => values
-            .iter()
-            .map(portable_framework_value)
-            .collect::<Result<Vec<_>, _>>()
-            .map(PortableFrameworkValue::Record),
+        CompileTimeInput::Record(values) | CompileTimeInput::Variant { fields: values, .. } => {
+            values
+                .iter()
+                .map(portable_framework_value)
+                .collect::<Result<Vec<_>, _>>()
+                .map(PortableFrameworkValue::Record)
+        }
         CompileTimeInput::TypedRecord {
             type_name,
             field_types,

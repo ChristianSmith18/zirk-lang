@@ -74,6 +74,7 @@ boundary](../../development/STDLIB_SOURCE_AND_HOST_BOUNDARY.md).
 | Hash, encrypt, sign, derive keys, or generate secure randomness | [`std.crypto`](14-std-crypto.md) | secret handling, TLS |
 | Write assertions, suites, fixtures, snapshots, or benchmarks | [`std.testing`](15-std-testing.md) | testing handbook and CLI |
 | Compare safe runtime type identities | [`std.reflect`](16-std-reflect.md) | metaprogramming and generated descriptors |
+| Write code from a decorator | [`std.decorators`](18b-std-decorators.md) | [writing code for the program](../06-metaprogramming/10-writing-code.md) |
 | Inspect host/target or observe shutdown | [`std.system`](17-std-system.md) | `std.process`, permissions |
 | Read configuration or secrets from the environment | [`std.environment`](18-std-environment.md) | permissions and `std.process` |
 
@@ -100,6 +101,7 @@ boundary](../../development/STDLIB_SOURCE_AND_HOST_BOUNDARY.md).
 | `std.crypto` | **Specified, not implemented:** CSPRNG, hashes, passwords/KDF, MAC, AEAD, signatures and KEM | providers/storage/network only |
 | `std.testing` | **Implemented:** assertions, suites, hooks, fixtures, cases, snapshots and benchmarks (Unix hosts) | only effects used by test |
 | `std.reflect` | **Delivered:** safe `Type` identity and `TypeKind` | none |
+| `std.decorators` | `Code`, `Program` and what describes the program, all of it only while it is compiled | none |
 | `std.system` | **Delivered for native programs:** `System`, `Platform`, immediate exit and shutdown signals | Windows console signals not verified |
 | `std.environment` | `Environment` / preferred `Env`; typed reads, redacted secrets, and permission-filtered names in lexicographic order | environment and secrets |
 
@@ -142,6 +144,7 @@ This index lists prominent entry types rather than every helper or enum.
 | `JSON`, `JSONCodec<T>`, `JSONLimits`, `JsonConversionError` | [`std.json`](13-std-json.md) | ordinary `Object`/`Dynamic` values, RFC 6901/9535 lookup, bounded conversions, schema validation, and JSON5 |
 | `SecretBytes`, key types and `SealedMessage<A>` | [`std.crypto`](14-std-crypto.md) | secret-safe cryptographic material |
 | `Type`, `TypeKind` | [`std.reflect`](16-std-reflect.md) | representation-independent runtime identity |
+| `Code`, `Program`, `Attached<T>`, `Target`, `ClassInfo`, `CallableInfo` | [`std.decorators`](18b-std-decorators.md) | code that a decorator writes, and the program that it reads |
 | `System`, `Platform` | [`std.system`](17-std-system.md) | portable system boundary |
 | `Signal` | [`std.system`](17-std-system.md) | Delivered, native |
 | `Environment`, `Env`, `EnvironmentParsable<T>`, `SecretString` | [`std.environment`](18-std-environment.md) | permission-checked configuration, compile-time typed parsing, and redacted secrets |
@@ -253,4 +256,4 @@ semantics solely from these summary tables.
 
 ---
 
-**Previous:** [← std.data](18a-std-data.md) · **Next:** [Native and Low-Level →](../05-native-and-low-level/README.md)
+**Previous:** [← std.decorators](18b-std-decorators.md) · **Next:** [Native and Low-Level →](../05-native-and-low-level/README.md)

@@ -100,6 +100,8 @@ pub(crate) struct ReadBodies {
     /// The parameters with a rule, which is a statement before those of the
     /// body, once for each rule.
     pub rules_of_parameters: Vec<zirk_diagnostics::Span>,
+    /// The declarations that `program` blocks used.
+    pub used_by_blocks: Vec<zirk_diagnostics::Span>,
 }
 
 /// The check of a program that nothing else will change.
@@ -186,7 +188,7 @@ fn run_frontend_checking(
         );
     }
     #[cfg_attr(not(feature = "backend"), allow(unused_variables))]
-    let (program, checked, decorator_origins, framework_metadata, read_bodies) = expansion?;
+    let (program, mut checked, decorator_origins, framework_metadata, read_bodies) = expansion?;
     if sink.has_errors() {
         return None;
     }
@@ -199,7 +201,7 @@ fn run_frontend_checking(
             &program,
             sink,
         )?;
-    let mut program = checked.expanded_program.clone().unwrap_or(program);
+    let mut program = checked.expanded_program.take().unwrap_or(program);
     let checked = check_generated_provider_factories(
         &mut loaded.sources,
         &mut program,
@@ -218,6 +220,23 @@ fn run_frontend_checking(
         sink,
     )?;
     let checked = if checked.declarations_only {
+        // Packages that write code bring what writes it, which was checked when
+        // it ran. That of the project is checked again for its warnings. The
+        // older metadata can name a class that no code names.
+        if bodies == (Bodies::Once { for_tools: false }) && framework_metadata.is_empty() {
+            let of_package = |span: &&zirk_diagnostics::Span| {
+                (loaded.sources.file(span.file).identity()).is_some_and(|identity| {
+                    let package = identity.package.as_str();
+                    package != "local"
+                        && (!package.starts_with("std.") || package == "std.decorators")
+                })
+            };
+            let places: Vec<_> = (read_bodies.used_by_blocks.iter())
+                .filter(of_package)
+                .copied()
+                .collect();
+            zirk_decorators::leave_out_unused(&mut program, &places);
+        }
         let checked = check_complete(&mut loaded.sources, &program, &globals, bodies, sink);
         if sink.has_errors() {
             return None;
@@ -281,15 +300,16 @@ pub fn run_frontend_lenient_with_overlay(
         return None;
     }
     let globals = project_global_specs(loaded.project.as_ref());
-    let (program, checked, decorator_origins, framework_metadata, _) = check_and_expand_decorators(
-        &mut loaded.sources,
-        &program,
-        &globals,
-        loaded.project.as_ref(),
-        None,
-        Bodies::EveryStep,
-        sink,
-    )?;
+    let (program, mut checked, decorator_origins, framework_metadata, _) =
+        check_and_expand_decorators(
+            &mut loaded.sources,
+            &program,
+            &globals,
+            loaded.project.as_ref(),
+            None,
+            Bodies::EveryStep,
+            sink,
+        )?;
     let (framework_metadata_graph, provider_plan, route_parameter_bindings) =
         aggregate_framework_metadata_graph(
             &loaded,
@@ -299,7 +319,7 @@ pub fn run_frontend_lenient_with_overlay(
             &program,
             sink,
         )?;
-    let mut program = checked.expanded_program.clone().unwrap_or(program);
+    let mut program = checked.expanded_program.take().unwrap_or(program);
     let checked = check_generated_provider_factories(
         &mut loaded.sources,
         &mut program,
@@ -446,7 +466,7 @@ pub fn run_frontend_ide_with_overlay_cancellable(
             .with_help("reinstall the package artifact with `zirk install`"),
         );
     }
-    let (program, checked, decorator_origins, framework_metadata, _) = analysis?;
+    let (program, mut checked, decorator_origins, framework_metadata, _) = analysis?;
     if cancellation
         .as_ref()
         .is_some_and(|token| token.load(Ordering::Relaxed))
@@ -462,7 +482,7 @@ pub fn run_frontend_ide_with_overlay_cancellable(
             &program,
             sink,
         )?;
-    let mut program = checked.expanded_program.clone().unwrap_or(program);
+    let mut program = checked.expanded_program.take().unwrap_or(program);
     let checked = check_generated_provider_factories(
         &mut loaded.sources,
         &mut program,
@@ -2024,7 +2044,7 @@ fn check_and_expand_decorators(
             ReadBodies::default(),
         ));
     }
-    let cache_context = project.map(project_decorator_cache_context);
+    let cache_context = project.and_then(project_decorator_cache_context);
     let result = match (cancellation, cache_context) {
         (None, cache) if bodies != Bodies::EveryStep => {
             zirk_decorators::expand_before_checking_bodies(sources, program, globals, cache, sink)?
@@ -2061,11 +2081,16 @@ fn check_and_expand_decorators(
             used: result.used_by_decorators,
             writing: result.fields_with_rules,
             rules_of_parameters: result.rules_of_parameters,
+            used_by_blocks: result.used_by_blocks,
         },
     ))
 }
 
-fn project_decorator_cache_context(project: &crate::modules::ProjectContext) -> (PathBuf, String) {
+/// Where the expansions of a project are kept, and the identity that they need
+/// to be read again. `None` when nothing can be kept.
+fn project_decorator_cache_context(
+    project: &crate::modules::ProjectContext,
+) -> Option<(PathBuf, String)> {
     let canonical_root =
         std::fs::canonicalize(&project.root).unwrap_or_else(|_| project.root.clone());
     let identity = format!(
@@ -2074,7 +2099,8 @@ fn project_decorator_cache_context(project: &crate::modules::ProjectContext) -> 
         project.manifest.version,
         canonical_root.to_string_lossy()
     );
-    (project.root.join(".zirk/cache/decorators"), identity)
+    let identity = crate::own_files::private_name(&identity)?;
+    Some((project.root.join(".zirk/cache/decorators"), identity))
 }
 
 /// Renders the checker's type map as structured JSON — sibling to the

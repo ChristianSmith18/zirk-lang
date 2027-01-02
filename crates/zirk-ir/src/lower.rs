@@ -39275,6 +39275,7 @@ impl<'a> FunctionLowering<'a> {
             Base::TimeZone if member == "canonical_identifier" => {
                 Some(self.copy_text(receiver, span))
             }
+            Base::ClassRef(_) if member == "id" => Some(self.copy_text(receiver, span)),
             Base::ClassRef(_) if matches!(member, "name" | "package_name") => {
                 let part = self.lower_class_identity_part(receiver, false, span);
                 if member == "name" {

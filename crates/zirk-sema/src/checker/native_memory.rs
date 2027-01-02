@@ -45,8 +45,8 @@ impl Checker<'_> {
         let package = self
             .sources
             .file(file)
-            .identity()
-            .map_or(APPLICATION_REQUESTER, |identity| &identity.package);
+            .authority()
+            .unwrap_or(APPLICATION_REQUESTER);
         if !self.sources.packages_without_native_call.contains(package) {
             return None;
         }

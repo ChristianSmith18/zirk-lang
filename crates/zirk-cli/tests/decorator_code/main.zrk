@@ -1,0 +1,18 @@
+import { stdout } from std.io;
+import { HTTPRequest, HTTPMethod } from std.http;
+import { routes } from "./web";
+import { ItemsController } from "./svc";
+
+fn ask(path: String): Void {
+    match HTTPRequest.create(HTTPMethod.Get, path) {
+        Ok(request) => {
+            inmut answer = routes().dispatch(request);
+            stdout.println("{path} {answer.status_code()} {answer.text()}");
+        }
+        Error(_) => { stdout.println("bad request"); }
+    }
+}
+fn main(): Void {
+    ask("/items/3"); ask("/items/30"); ask("/items/x"); ask("/items/hello/ana"); ask("/items/plain");
+}
+main();

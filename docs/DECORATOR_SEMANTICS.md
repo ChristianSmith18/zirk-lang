@@ -974,6 +974,14 @@ Private generated bindings receive hygienic identities. Public names require exp
 
 Generated declarations do not acquire decorators implicitly. Explicit generated applications enter a later bounded round. Structural cycle detection rejects self-regeneration before hard time, memory, and round limits.
 
+### Code for the whole program
+
+`target.attach(value)` keeps a copy of an object with its target, and a `program(name) { .. }` block in a `fn dec` runs once, after the last round, if that decorator was applied or a value that it asks for was attached. It is pure and bounded: 20,000,000 instructions and 64 MB.
+
+The block adds declarations with `program.add`, gives the body of a function of its own package with `program.write_body`, and reports with `program.error`. In a package, `write_body` needs a `share fn`. Two blocks that write one function are an error that names both, and so is the body of a function with rules on its parameters or a wrapper, which the new body would leave out.
+
+Each name in `code { .. }` means what it means in the file of the block, and what the code does is done by the package that wrote it, with the permissions of that package. A text, a number or a boolean in `$(..)` is a literal. The default value of a parameter is made by the package that declares it. A `code` block of another package is an error, because it would act in the name of this one. Code written cannot have decorators, and no block sees what another one wrote. See [`std.decorators`](handbook/04-standard-library/18b-std-decorators.md).
+
 ## 11. Generics, inheritance, and overrides
 
 A decorator expands once on a generic declaration and its constraints. The validated form then specializes normally; it is not expanded per monomorphization.
@@ -1022,6 +1030,14 @@ builder validation and semantic checking still run after a hit. A changed
 target invalidates its own entry and semantic dependents. Compile-time code
 cannot read environment secrets or other host state; projects must not pass
 secret material as source-authored decorator arguments or generated values.
+
+The cache also keeps, of each `program` block, its compiled code and what it
+wrote, under a key of everything that the block read. Every entry is
+authenticated with a secret of the user, which is in
+`~/.local/share/zirk/expansions` and never in the project. An entry that came
+with a project from somewhere else, or that something changed, is a cache miss.
+When there is nowhere private to keep the secret, nothing is kept.
+
 Initial cache-path measurements and deterministic limits are recorded in
 [`docs/benchmarks/decorator-cache-2026-10-31.md`](benchmarks/decorator-cache-2026-10-31.md).
 

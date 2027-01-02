@@ -6,6 +6,9 @@ There are no module, contract, trait, enum, enum-case, property, accessor, or co
 
 One decorator may declare several supported target blocks. Each receives only operations valid for its category; applying it elsewhere is a focused compile-time error.
 
+A `program` block is not a target. It runs once, after every decorator, and can
+write code for the whole program: see [Writing code](10-writing-code.md).
+
 ---
 
 **Previous:** [← fn dec](02-fn-dec.md) · **Next:** [ Syntax API](04-syntax-api.md)

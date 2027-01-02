@@ -1526,7 +1526,9 @@ impl Module {
 
 impl Function {
     pub fn block(&self, id: BlockId) -> Option<&Block> {
-        self.blocks.iter().find(|b| b.id == id)
+        // A block is usually in the place that its number says.
+        let there = self.blocks.get(id.0 as usize).filter(|b| b.id == id);
+        there.or_else(|| self.blocks.iter().find(|b| b.id == id))
     }
 
     pub fn slot(&self, id: SlotId) -> Option<&Slot> {
