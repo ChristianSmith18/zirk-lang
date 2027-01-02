@@ -1830,6 +1830,7 @@ fn collect_or_wait() {
     } else {
         collect();
     }
+    crate::machine_memory::give_back();
 }
 
 /// A safepoint: called at every `parallel` loop back-edge, after each region

@@ -209,6 +209,7 @@ impl Connection {
         let client = stream.client();
         if let Some(here) = &mut self.reuse.here {
             here.client = client;
+            here.moves = matches!(stream, HttpServerIo::Plain(_));
         }
         client
     }
