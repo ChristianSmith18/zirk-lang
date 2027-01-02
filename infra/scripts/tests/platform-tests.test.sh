@@ -99,6 +99,12 @@ reset
 try run HEAD --dry-run || fail "dry run failed"
 [[ ! -s "$WORK/calls" ]] || fail "the dry run contacted the cloud"
 
+reset; mkdir "$WORK/kit"; touch "$WORK/kit/waits.sh" "$WORK/kit/other"
+tar czf "$WORK/kit.tar.gz" -C "$WORK/kit" . ; tar czf "$WORK/bad.tar.gz" -C "$WORK/kit" other
+try run HEAD --dry-run --kit "$WORK/kit.tar.gz" || fail "refused a good kit"
+try run HEAD --dry-run --kit "$WORK/bad.tar.gz" && fail "accepted a kit without waits.sh"
+try run HEAD --dry-run --only linux --kit "$WORK/kit.tar.gz" && fail "accepted a kit without its machine"
+
 reset
 try status || fail "status failed with nothing left"
 

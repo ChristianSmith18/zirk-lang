@@ -54,6 +54,16 @@ curl -sSf --retry 10 --retry-all-errors --retry-delay 6 -H "Authorization: Beare
 curl -sSf --retry 5 --retry-all-errors -X DELETE -H "Authorization: Bearer $(token)" "$source_url"
 tar xzf "$ZIRK_WORK/source.tar.gz" -C "$ZIRK_WORK/src"
 
+# Measurements that need the machine for themselves, when `run --kit` sent them.
+kit_url="$GCS/$ZIRK_BUCKET/source/$RUN/$ZIRK_SYSTEM/kit.tar.gz"
+KIT="$(mktemp -d)"
+code="$(curl -sS --retry 5 --retry-all-errors -H "Authorization: Bearer $(token)" -o "$KIT/kit.tar.gz" -w '%{http_code}' "$kit_url")"
+case "$code" in
+200) curl -sSf --retry 5 --retry-all-errors -X DELETE -H "Authorization: Bearer $(token)" "$kit_url" ;;
+404) KIT="" ;;
+*) echo "could not read the kit (HTTP $code)"; exit 1 ;;
+esac
+
 export DEBIAN_FRONTEND=noninteractive
 systemctl stop unattended-upgrades apt-daily.timer apt-daily-upgrade.timer || true
 curl -sSfL --retry 5 -o /etc/apt/keyrings/llvm.asc https://apt.llvm.org/llvm-snapshot.gpg.key
@@ -80,3 +90,22 @@ case $? in
 124 | 137) outcome="timeout" ;;
 *) outcome=suite-failed ;;
 esac
+
+# After the suite, so that nothing else uses the processors.
+waits() {
+    "${apt[@]}" install docker.io && tar xzf "$KIT/kit.tar.gz" -C "$KIT" && bash "$KIT/waits.sh"
+}
+if [[ -n "$KIT" ]]; then
+    echo waits >>"$ZIRK_WORK/out/planned.txt"
+    left=$((MINUTES * 60 - 600 - $(cut -d. -f1 /proc/uptime)))
+    if [[ "$left" -gt 0 ]]; then
+        started=$SECONDS result=pass
+        export -f waits
+        export KIT
+        timeout --kill-after=30 "$left" bash -c "$(declare -p apt); set -o pipefail; waits" \
+            >"$ZIRK_WORK/out/logs/waits.log" 2>&1 </dev/null || result=fail
+        printf 'waits\t%s\t%s\n' "$result" "$((SECONDS - started))" >>"$ZIRK_WORK/out/summary.tsv"
+        mkdir -p "$ZIRK_WORK/out/waits"
+        cp "$KIT"/out/* "$ZIRK_WORK/out/waits/"
+    fi
+fi

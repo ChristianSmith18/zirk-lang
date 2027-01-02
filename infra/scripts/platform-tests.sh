@@ -5,6 +5,7 @@
 #   platform-tests.sh run COMMIT [options]      tests a commit, brings the results, cleans up
 #       --only SYSTEM           linux, linux-arm, or windows; repeat it for two of them
 #       --filter EXPRESSION     only the tests that match a nextest filter
+#       --kit FILE              then runs waits.sh of this .tar.gz on the linux-arm machine
 #       --yes                   does not ask about the cost
 #       --dry-run               shows what it would do and changes nothing
 #   platform-tests.sh status                    machines, disks, and files that exist now
@@ -26,7 +27,7 @@ API="https://storage.googleapis.com/storage/v1/b"
 MAX_MINUTES=150
 
 die() { echo "error: $*" >&2; exit 1; }
-usage() { sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+usage() { sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
 
 [[ $# -ge 1 ]] || usage
 # shellcheck source=/dev/null
@@ -152,7 +153,7 @@ setup() {
 }
 
 run() {
-    local commit="" filter="" yes=false dry=false
+    local commit="" filter="" kit="" yes=false dry=false
     local sha systems=() run system json existing answer cents=0
     while [[ $# -gt 0 ]]; do
         case "$1" in
@@ -162,6 +163,7 @@ run() {
             shift 2
             ;;
         --filter) filter="${2:?}"; shift 2 ;;
+        --kit) kit="${2:?}"; shift 2 ;;
         --yes) yes=true; shift ;;
         --dry-run) dry=true; shift ;;
         -*) usage ;;
@@ -171,6 +173,10 @@ run() {
     [[ -n "$commit" ]] || usage
     sha="$(git -C "$INFRA" rev-parse --verify --quiet "$commit^{commit}")" || die "$commit is not a commit of this repository"
     [[ ${#systems[@]} -gt 0 ]] || systems=(linux linux-arm windows)
+    if [[ -n "$kit" ]]; then
+        [[ " ${systems[*]} " == *" linux-arm "* ]] || die "--kit needs the linux-arm machine"
+        tar tzf "$kit" 2>/dev/null | grep -xE '(\./)?waits\.sh' >/dev/null || die "$kit is not a .tar.gz with waits.sh"
+    fi
     run="$(date -u +%Y%m%d-%H%M%S)-${sha:0:8}"
     for system in "${systems[@]}"; do
         case "$system" in windows) cents=$((cents + 190)) ;; *) cents=$((cents + 100)) ;; esac
@@ -178,6 +184,7 @@ run() {
 
     echo "Commit   $sha $(git -C "$INFRA" log -1 --format=%s "$sha")"
     echo "Systems  ${systems[*]}"
+    [[ -z "$kit" ]] || echo "Kit      $kit"
     echo "Project  $ZIRK_GCP_PROJECT, as $ZIRK_GCP_ACCOUNT"
     echo "Limit    $MAX_MINUTES minutes, about USD $((cents / 100)).$((cents % 100 / 10))0 at most at list price"
     if $dry; then
@@ -207,6 +214,11 @@ $existing"
             die "could not upload the source"
         }
     done
+    if [[ -n "$kit" ]] && ! gcs -f -o /dev/null -T "$kit" \
+        "https://storage.googleapis.com/$BUCKET/source/$run/linux-arm/kit.tar.gz"; then
+        delete_objects "source/$run/" || true
+        die "could not upload the kit"
+    fi
     mkdir -p "$RESULTS/$run"
     echo "$sha" >"$RESULTS/$run/commit.txt"
 
