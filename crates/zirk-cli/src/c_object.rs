@@ -220,6 +220,7 @@ fn read_mach(bytes: &Bytes) -> Checked<Object> {
 const ELF_SECTIONS: &[&str] = &[
     "",
     ".text",
+    ".text.unlikely.",
     ".data",
     ".data.rel.ro",
     ".data.rel.ro.local",
@@ -277,7 +278,7 @@ fn read_elf(bytes: &Bytes) -> Checked<Object> {
         if !ELF_SECTIONS.contains(&relocated.unwrap_or(&name))
             || !KINDS.contains(&kind)
             || flags & !FLAGS != 0
-            || code && (flags & WRITABLE != 0 || name != ".text")
+            || code && (flags & WRITABLE != 0 || !name.starts_with(".text"))
         {
             return Err(format!("it has a section `{name}`"));
         }
@@ -441,11 +442,11 @@ mod tests {
     #[test]
     #[cfg(target_os = "macos")]
     fn each_system_gives_a_library_its_own_names() {
-        let c = "extern int outside(int); static int count; const char *names[] = { \"a\", \"b\" }; _Thread_local int each; double half = 0.5; int helper(int a) { return outside(a) + count++ + each++; } int total(int a) { return helper(a) + (int) (half * a) + names[a & 1][0]; }";
+        let c = "extern int outside(int); static int count; const char *names[] = { \"a\", \"b\" }; _Thread_local int each; double half = 0.5; int helper(int a) { return outside(a) + count++ + each++; } __attribute__((cold)) int rare(int a) { return a; } int total(int a) { return helper(a) + (int) (half * a) + names[a & 1][0]; }";
         for target in LINUX.into_iter().chain(MACOS) {
             let object = object(target, c);
             let own: BTreeSet<_> = defined(&object).unwrap().into_iter().collect();
-            let expected = ["each", "half", "helper", "names", "total"];
+            let expected = ["each", "half", "helper", "names", "rare", "total"];
             assert_eq!(own, expected.map(str::to_owned).into(), "{target}");
             let renamed = rename(&object, &own, "zirkc$local$a$").unwrap();
             let now: BTreeSet<_> = defined(&renamed).unwrap().into_iter().collect();

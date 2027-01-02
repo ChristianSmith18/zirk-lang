@@ -18,3 +18,7 @@ The program SHALL ask for each C library of the application and of its packages 
 #### Scenario: The C of the project changes
 - **WHEN** the person edits the C of the application and uses `zirk run` again
 - **THEN** it asks nothing, and a program approved as a file needs a new approval
+
+#### Scenario: A package calls the C of the application
+- **WHEN** a package calls a function of a C library that is not its own
+- **THEN** the call needs the approval of that library and the one of the package for native functions

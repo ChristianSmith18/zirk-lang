@@ -43,4 +43,4 @@ Once allowed, C can do all that the process can: read its memory, write the appr
 
 ## Systems
 
-macOS and Linux. On Windows Clang accepts `__asm { }` even with those options, and objects need tables to unwind, so C libraries are refused there until both are solved.
+macOS and Linux. The tests of whole programs pass on both, and one compares what starts by itself and what is loaded, with C and without it. On Windows Clang accepts `__asm { }` even with those options, and objects need tables to unwind, so C libraries are refused there until both are solved.

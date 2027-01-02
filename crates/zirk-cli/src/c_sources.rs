@@ -4,6 +4,7 @@
 //! once: a file that changes later changes none of them.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Read;
 use std::path::Path;
 
 use crate::project::{ProjectError, ProjectManifest, canonical_child_without_symlinks};
@@ -52,19 +53,22 @@ pub(crate) fn read(root: &Path, manifest: &ProjectManifest) -> Result<Files, Pro
         }
         let path = canonical_child_without_symlinks(root, Path::new(&name), "C file")?;
         let failed = |error| problem(format!("could not read the C file `{name}`: {error}"));
-        let metadata = std::fs::symlink_metadata(&path).map_err(failed)?;
-        if !metadata.is_file() {
+        if !std::fs::symlink_metadata(&path).map_err(failed)?.is_file() {
             return Err(problem(format!(
                 "the C file `{name}` is not a regular file"
             )));
         }
-        bytes += metadata.len();
+        // It may grow while it is read.
+        let mut content = Vec::new();
+        std::fs::File::open(&path)
+            .and_then(|file| file.take(MAX_BYTES + 1 - bytes).read_to_end(&mut content))
+            .map_err(failed)?;
+        bytes += content.len() as u64;
         if files.len() == MAX_FILES || bytes > MAX_BYTES {
             return Err(problem(
                 "the folders of the C sources have too many files; keep them in a folder of their own",
             ));
         }
-        let content = std::fs::read(&path).map_err(failed)?;
         files.insert(name, content);
     }
     Ok(files)

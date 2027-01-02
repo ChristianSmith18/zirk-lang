@@ -4,6 +4,6 @@
 - [x] 4. Give each function of C a name of its own.
 - [x] 5. Ask for each library, and check it before each call.
 - [x] 6. Document it: specification, feature status and release notes.
-- [ ] 7. Try it on Linux.
-- [ ] 8. Security review of the code.
+- [x] 7. Try it on Linux, and only then allow it there (ARM64).
+- [x] 8. Security review of the code, and what it asked for.
 - [ ] 9. Run the full suite and `openspec validate --strict`.

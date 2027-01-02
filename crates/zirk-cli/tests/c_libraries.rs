@@ -212,6 +212,169 @@ fn a_package_asks_again_when_its_c_changes() {
     assert!(shown.ends_with("started\n1200\n"), "{shown}");
 }
 
+/// A package does not use the approval of the application.
+#[test]
+fn a_package_that_calls_the_c_of_the_application_needs_its_own_consent() {
+    let project = package("borrowed");
+    project.write(
+        ".zkinit",
+        "project { name: \"shop\"; version: \"0.1.0\"; type: application; }\nsource \"src\";\nnative { own: { sources: [\"native/own.c\"]; } }\ndependencies { acme.prices: { from: \"path:vendor/prices\"; version: \"1.0.0\"; } }\n",
+    );
+    project.write("native/own.c", "long mine(void) { return 7; }\n");
+    project.write(
+        "src/main.zrk",
+        &format!(
+            "{}\nextern \"C\" fn mine(): Int64;\n",
+            MAIN.replace("\"./prices\"", "acme.prices")
+        ),
+    );
+    project.write(
+        "vendor/prices/src/package.zrk",
+        "share fn total(cents: Int64, percent: Int32): Int64 { unsafe { commit { return mine(); } } }\n",
+    );
+    project.zirk(&["install"]);
+    let output = project.zirk(&["run", "--allow-all"]);
+    assert!(output.status.success(), "{}", errors(&output));
+    let output = project.zirk(&["run"]);
+    assert!(
+        errors(&output)
+            .contains("denied native.call for native functions (requested by acme.prices"),
+        "{}",
+        errors(&output)
+    );
+}
+
+/// The headers of the system have assembly in some places.
+#[test]
+fn c_can_use_the_usual_headers() {
+    let project = Project::new("headers");
+    let headers: String = [
+        "assert",
+        "ctype",
+        "errno",
+        "fcntl",
+        "float",
+        "inttypes",
+        "limits",
+        "locale",
+        "math",
+        "netdb",
+        "poll",
+        "pthread",
+        "setjmp",
+        "signal",
+        "stdarg",
+        "stdatomic",
+        "stdio",
+        "stdlib",
+        "string",
+        "strings",
+        "sys/select",
+        "sys/socket",
+        "sys/stat",
+        "time",
+        "unistd",
+        "wchar",
+    ]
+    .iter()
+    .map(|name| format!("#include <{name}.h>\n"))
+    .collect();
+    project.write(
+        "native/prices.c",
+        &format!("#define _GNU_SOURCE\n{headers}{PRICES_C}\nint busy(int a) {{ fd_set set; FD_ZERO(&set); FD_SET(a, &set); assert(a > 0); errno = 0; switch (a) {{ case 1: return 7; case 2: return 9; case 3: return 1; case 4: return 12; case 5: return 3; default: return (int) sqrt(a) + printf(\"%d\\n\", htons((unsigned short) a)); }} }}\n"),
+    );
+    assert_eq!(project.allowed(), "started\n1190\n");
+}
+
+#[test]
+fn a_new_header_is_seen() {
+    let project = Project::new("new_header");
+    project.write(
+        "native/prices.c",
+        &format!("#if __has_include(\"more.h\")\n#include \"more.h\"\n#else\n#define MORE 0\n#endif\n{PRICES_C}").replace("+ EXTRA", "+ MORE"),
+    );
+    assert_eq!(project.allowed(), "started\n1190\n");
+    assert_eq!(project.allowed(), "started\n1190\n");
+    project.write("native/more.h", "#define MORE 1\n");
+    assert_eq!(project.allowed(), "started\n1200\n");
+}
+
+#[test]
+fn c_cannot_call_zirk_back() {
+    let project = Project::new("callback");
+    project.write(
+        "src/prices.zrk",
+        &format!("extern \"C\" fn each(call: Fn(Int32) => Int32): Void;\n{PRICES_ZRK}"),
+    );
+    let output = project.zirk(&["check"]);
+    assert!(!output.status.success());
+    assert!(errors(&output).contains("each"), "{}", errors(&output));
+    // The other way is a name of the runtime, which the refusals cover.
+}
+
+/// What starts by itself, and what the system loads, are those of a program
+/// without C.
+#[test]
+fn c_adds_nothing_that_the_system_runs_or_loads() {
+    let project = Project::new("same");
+    let about = || {
+        let output = project.zirk(&["build"]);
+        assert!(output.status.success(), "{}", errors(&output));
+        let tell = |tool: &str, option: &str| {
+            let output = Command::new(tool)
+                .arg(option)
+                .arg("build/shop")
+                .current_dir(&project.root)
+                .env("LC_ALL", "C")
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            String::from_utf8(output.stdout).unwrap()
+        };
+        let (sections, loaded) = if cfg!(target_os = "macos") {
+            (tell("otool", "-l"), tell("otool", "-L"))
+        } else {
+            let dynamic = tell("readelf", "-dW");
+            let loaded: Vec<_> = (dynamic.lines())
+                .filter(|line| line.contains("NEEDED"))
+                .collect();
+            (tell("readelf", "-SW"), loaded.join("\n"))
+        };
+        let lines: Vec<_> = sections.lines().map(str::trim).collect();
+        let mut starts = Vec::new();
+        for (at, line) in lines.iter().enumerate() {
+            if cfg!(target_os = "macos") {
+                if line.starts_with("sectname") && (line.contains("init") || line.contains("term"))
+                {
+                    // Its name, and its size three lines below.
+                    starts.push(format!("{line} {}", lines[at + 3]));
+                }
+            } else if [".init", ".preinit", ".fini", ".ctors", ".dtors"]
+                .iter()
+                .any(|name| line.contains(name))
+            {
+                // Its name and kind, then where it is, and then its size.
+                let words: Vec<_> = (line.split(']').nth(1).unwrap_or_default())
+                    .split_whitespace()
+                    .collect();
+                starts.push(format!("{} {} {}", words[0], words[1], words[4]));
+            }
+        }
+        (starts, loaded)
+    };
+    let with = about();
+    assert!(with.1.contains("lib"), "{}", with.1);
+    if cfg!(target_os = "linux") {
+        assert!(!with.0.is_empty());
+    }
+    project.write(".zkinit", manifest("").split("native").next().unwrap());
+    project.write(
+        "src/prices.zrk",
+        "share fn total(cents: Int64, percent: Int32): Int64 { return cents; }\n",
+    );
+    assert_eq!(with, about());
+}
+
 #[test]
 fn checking_a_project_compiles_no_c() {
     let project = Project::new("check");
@@ -287,7 +450,8 @@ fn c_never_takes_the_place_of_the_system_or_of_the_runtime() {
     project.write(
         "native/prices.c",
         &format!(
-            "{PRICES_C}\n#include <stdlib.h>\nlong write(int a, const void *b, unsigned long c) {{ abort(); }}\nvoid *malloc(unsigned long size) {{ abort(); }}\nchar *getenv(const char *name) {{ abort(); }}\nint main(void) {{ abort(); }}\nint zirk_rt_alloc(void) {{ abort(); }}\nint odd(void) __asm__(\"_free\");\nint odd(void) {{ abort(); }}\n"
+            "{PRICES_C}\n#include <stdlib.h>\nlong write(int a, const void *b, unsigned long c) {{ abort(); }}\nvoid *malloc(unsigned long size) {{ abort(); }}\nchar *getenv(const char *name) {{ abort(); }}\nint main(void) {{ abort(); }}\nint zirk_rt_alloc(void) {{ abort(); }}\nint odd(void) __asm__(\"{}\");\nint odd(void) {{ abort(); }}\n",
+            if cfg!(target_os = "macos") { "_free" } else { "free" }
         )
         .replace("#include <stdlib.h>\n", "void abort(void) __attribute__((noreturn));\n"),
     );
@@ -384,7 +548,8 @@ fn a_program_cannot_declare_the_c_of_a_package() {
 #[test]
 fn what_cannot_have_c_says_so() {
     let project = Project::new("others");
-    let target = if cfg!(target_os = "macos") {
+    // The other processor, since the build for this one is the usual one.
+    let target = if cfg!(target_arch = "aarch64") {
         "x86_64-linux"
     } else {
         "aarch64-linux"

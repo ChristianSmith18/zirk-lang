@@ -699,14 +699,11 @@ fn finish(
         link_objects.push(package_object);
     }
 
-    for library in &c_libraries {
+    for (number, library) in c_libraries.iter().enumerate() {
         for (index, content) in library.objects.iter().enumerate() {
-            let path = output_dir.join(format!(
-                "c-{}-{}-{index}{}",
-                library.requester,
-                library.library,
-                object_extension()
-            ));
+            // By number, since two names joined could be those of another. No
+            // project has a `+` in its name.
+            let path = output_dir.join(format!("c+{number}-{index}{}", object_extension()));
             if let Err(error) = std::fs::write(&path, content) {
                 sink.emit(
                     Diagnostic::error(

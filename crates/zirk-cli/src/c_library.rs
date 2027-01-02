@@ -31,6 +31,8 @@ pub(crate) const OPTIONS: &[&str] = &[
     "-fno-unwind-tables",
     "-fno-asynchronous-unwind-tables",
     "-fno-gnu-inline-asm",
+    // One apart would read what Clang takes as a name.
+    "-fintegrated-as",
     "-fstack-protector-strong",
     "-fno-modules",
     "-fno-addrsig",
@@ -109,8 +111,9 @@ pub(crate) fn build(
     if all.iter().all(|one| one.manifest.native.is_empty()) {
         return Ok(Vec::new());
     }
+    // Clang for Windows takes the assembly of `__asm { }` with every option.
     if !cfg!(any(target_os = "macos", target_os = "linux")) {
-        return Err("C libraries cannot be built on this system yet".into());
+        return Err("C libraries can be built only on macOS and Linux for now".into());
     }
     let mut compiler = None;
     let mut built = Vec::new();
@@ -202,7 +205,7 @@ impl Compiler {
         ] {
             let file = workspace.0.join(name);
             std::fs::write(&file, text).map_err(|error| error.to_string())?;
-            if compiler.compile(&file, &workspace)?.success {
+            if compiler.compile(&[], &file, &workspace)?.success {
                 return Err(format!(
                     "`{}` does not refuse assembly in C; install a newer Clang",
                     compiler.program.display()
@@ -276,11 +279,46 @@ impl Compiler {
     }
 
     /// Makes `object.o` of `file`.
-    fn compile(&self, file: &Path, workspace: &Workspace) -> Result<Ran, String> {
+    fn compile(&self, more: &[&str], file: &Path, workspace: &Workspace) -> Result<Ran, String> {
         let object = workspace.0.join("object.o");
         let _ = std::fs::remove_file(&object);
         let object = object.to_str().ok_or("the temporary folder is not UTF-8")?;
-        self.run(&["-c", "-o", object], file, workspace)
+        self.run(&[&["-c", "-o", object], more].concat(), file, workspace)
+    }
+
+    /// Refuses a list of `make` with a file of elsewhere, or without `file`.
+    fn check_included(
+        &self,
+        rule: &str,
+        source: &Path,
+        file: &Path,
+        copy: &Path,
+        workspace: &Workspace,
+    ) -> Result<(), String> {
+        let mut told = false;
+        for path in prerequisites(rule) {
+            let real = (workspace.0.join(&path).canonicalize())
+                .map_err(|_| format!("`{}` includes `{path}`", source.display()))?;
+            told |= real == file;
+            // The compiler of macOS also reads what the SDK says of itself.
+            let sdk = real.parent().filter(|_| real.ends_with("SDKSettings.json"));
+            let allowed = real.starts_with(copy)
+                || sdk.is_some_and(|sdk| self.system.iter().any(|one| one.starts_with(sdk)))
+                || self.system.iter().any(|folder| real.starts_with(folder));
+            if !allowed {
+                return Err(format!(
+                    "`{}` includes `{path}`, which is not in the folder of the library nor of the system",
+                    source.display()
+                ));
+            }
+        }
+        if !told {
+            return Err(format!(
+                "the C compiler does not say what `{}` includes",
+                source.display()
+            ));
+        }
+        Ok(())
     }
 
     fn library(
@@ -304,6 +342,8 @@ impl Compiler {
                 .trim()
                 .to_owned()
         };
+        // `__FILE__` tells the path in the project, and not that of this copy.
+        let map = format!("-ffile-prefix-map={}/=", copy.display());
         let mut objects = Vec::new();
         for source in sources {
             let file = copy.join(source);
@@ -321,22 +361,21 @@ impl Compiler {
                     shown(&lines.join("\n"))
                 });
             }
-            for path in prerequisites(&included.output) {
-                let real = (workspace.0.join(&path).canonicalize())
-                    .map_err(|_| format!("`{}` includes `{path}`", source.display()))?;
-                // The compiler of macOS also reads what the SDK says of itself.
-                let sdk = real.parent().filter(|_| real.ends_with("SDKSettings.json"));
-                let allowed = real.starts_with(&copy)
-                    || sdk.is_some_and(|sdk| self.system.iter().any(|one| one.starts_with(sdk)))
-                    || self.system.iter().any(|folder| real.starts_with(folder));
-                if !allowed {
-                    return Err(format!(
-                        "`{}` includes `{path}`, which is not in the folder of the library nor of the system",
-                        source.display()
-                    ));
-                }
-            }
-            let compiled = self.compile(&file, &workspace)?;
+            self.check_included(&included.output, source, &file, &copy, &workspace)?;
+            // The list of the files that it did read, and not of those that it
+            // would: the same rule, before its errors are shown.
+            let list = workspace.0.join("included");
+            let _ = std::fs::remove_file(&list);
+            let to = list.to_str().ok_or("the temporary folder is not UTF-8")?;
+            let compiled = self.compile(&[&map, "-MD", "-MF", to], &file, &workspace)?;
+            let read = std::fs::read(&list).map_err(|_| {
+                format!(
+                    "the C compiler does not say what `{}` includes",
+                    source.display()
+                )
+            })?;
+            let read = String::from_utf8_lossy(&read);
+            self.check_included(&read, source, &file, &copy, &workspace)?;
             if !compiled.success {
                 return Err(shown(&compiled.errors));
             }
@@ -437,6 +476,20 @@ pub(crate) fn bind(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    fn another_system_says_that_it_cannot() {
+        let manifest = crate::project::parse_manifest("project { name: \"shop\"; version: \"1.0.0\"; type: application; } native { a: { sources: [\"native/a.c\"] } }").unwrap();
+        let files = Files::from([("native/a.c".to_owned(), Vec::new())]);
+        let all = [Libraries {
+            requester: zirk_runtime_core::permission_grant::APPLICATION_REQUESTER,
+            manifest: &manifest,
+            files: &files,
+        }];
+        let error = build(&all, Path::new("/"), &mut Kept::default());
+        assert!(error.err().unwrap().contains("only on macOS"));
+    }
 
     #[test]
     fn reads_the_files_of_a_rule() {

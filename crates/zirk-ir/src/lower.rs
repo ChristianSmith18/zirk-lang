@@ -45097,18 +45097,27 @@ impl<'a> FunctionLowering<'a> {
         // every argument is positional, so this needs none of the
         // held-argument reordering below.
         if let Some(signature) = self.checked.externs.get(&name).cloned() {
-            if let Some(function) = self.checked.native_library.get(&name).cloned() {
+            let library = self.checked.native_library.get(&name).cloned();
+            // Who calls the function of another also needs its own consent.
+            let consent = (self.checked.native_consent_calls.get(&call.span))
+                .filter(|package| {
+                    library
+                        .as_ref()
+                        .is_none_or(|own| own.requester != **package)
+                })
+                .cloned();
+            if let Some(package) = consent {
+                self.lower_native_consent_check(
+                    &package,
+                    "no consent to call native code",
+                    call.span,
+                );
+            }
+            if let Some(function) = library {
                 self.lower_native_check(
                     NATIVE_LIBRARY_CHECK,
                     &[&function.requester, &function.library],
                     "no consent to call this C library",
-                    call.span,
-                );
-            } else if let Some(package) = self.checked.native_consent_calls.get(&call.span).cloned()
-            {
-                self.lower_native_consent_check(
-                    &package,
-                    "no consent to call native code",
                     call.span,
                 );
             }
