@@ -2,5 +2,5 @@
 - [x] 2. Check each address with it, and keep the credentials of a cloud closed.
 - [x] 3. Say it in the question, and say what to write when a name is refused.
 - [x] 4. Document it.
-- [ ] 5. Try it between two containers with `/etc/zirk/permissions`.
+- [x] 5. Try it between two containers with `/etc/zirk/permissions`.
 - [ ] 6. Run the full suite and `openspec validate --strict`.
